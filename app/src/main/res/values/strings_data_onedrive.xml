@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      区域 data_onedrive（data/onedrive/）的用户可见文案：中文默认资源。
+      英文在 app/src/main/res/values-en/ 的同名文件里，逐条同名、同顺序、同占位符。
+      新增与修改的约定见 CONTRIBUTING.md「界面文案」。
+      每条资源的取值由 app/src/test/resources/i18n/data_onedrive_expected.tsv 冻结（MigratedResourceValuesTest）。
+    -->
+
+    <!-- OneDriveAuthManager：粘贴回调、回调校验与登录状态 -->
+    <string name="data_onedrive_auth_pasted_callback_link_missing">没有识别到登录链接：请粘贴以 zoterood://oauth/callback 开头的完整地址</string>
+    <string name="data_onedrive_auth_callback_url_unrecognized">无法识别登录结果链接，请复制完整地址后重试</string>
+    <string name="data_onedrive_auth_callback_url_invalid">登录结果链接的地址不正确</string>
+    <string name="data_onedrive_auth_client_id_changed_relogin">OneDrive 授权应用 ID 已更改，请重新登录 OneDrive。</string>
+    <string name="data_onedrive_auth_state_mismatch_ignored">登录校验信息不匹配，已忽略这次回调。</string>
+    <string name="data_onedrive_auth_session_expired_restart">OneDrive 登录会话已过期，请重新发起授权。</string>
+    <string name="data_onedrive_auth_callback_missing_code">登录结果里没有授权码，请复制完整的链接后重试</string>
+    <string name="data_onedrive_auth_session_material_missing">登录会话信息缺失，请重新点击「登录 OneDrive」</string>
+    <string name="data_onedrive_auth_azure_client_id_missing">尚未配置 Azure 应用 ID，请先前往「设置」填写后再登录。</string>
+    <string name="data_onedrive_auth_sign_in_invalidated">OneDrive 登录信息已失效，请重新登录。</string>
+    <string name="data_onedrive_auth_sign_in_verification_failed">OneDrive 登录验证失败，请重试。</string>
+    <string name="data_onedrive_auth_client_id_changed_open_settings">OneDrive 授权应用 ID 已更改，请前往「设置」重新登录 OneDrive</string>
+    <string name="data_onedrive_auth_one_drive_not_configured_before_download">尚未配置 OneDrive，请前往「设置 → OneDrive（PDF 云端存储）」完成配置后再下载 PDF（文献元数据与笔记可完整离线浏览）</string>
+    <string name="data_onedrive_auth_one_drive_not_signed_in_before_download">尚未登录 OneDrive，请前往「设置」完成只读授权后再下载 PDF</string>
+    <string name="data_onedrive_auth_one_drive_session_expired_open_settings">OneDrive 登录已过期，请前往「设置」重新登录 OneDrive</string>
+    <string name="data_onedrive_auth_one_drive_not_configured_requires_reauth">尚未配置 OneDrive，请前往「设置 → OneDrive（PDF 云端存储）」完成配置后再下载 PDF（文献元数据与笔记可完整离线浏览）</string>
+    <string name="data_onedrive_auth_state_changed_relogin">OneDrive 登录状态已变化，请重新登录 OneDrive。</string>
+    <string name="data_onedrive_auth_state_check_failed_relogin">OneDrive 登录状态检查失败，请重新登录 OneDrive。</string>
+    <string name="data_onedrive_auth_token_expired_relogin">OneDrive 登录已过期，请重新登录 OneDrive。</string>
+    <string name="data_onedrive_auth_token_redirect_incomplete">OneDrive 登录没有完成，请重新登录；如果仍失败，请换个网络后重试。</string>
+    <string name="data_onedrive_auth_token_invalid_client">OneDrive 应用配置无效，请核对 Azure 应用 ID 与登录回调地址。</string>
+    <string name="data_onedrive_auth_token_failed_with_code">OneDrive 登录失败，请稍后重试。</string>
+    <string name="data_onedrive_auth_token_failed_unknown">OneDrive 登录失败，请稍后重试。</string>
+    <string name="data_onedrive_auth_token_missing_access_token">OneDrive 登录没有完成，请重新登录。</string>
+    <string name="data_onedrive_auth_token_invalid_token_type">OneDrive 登录没有完成，请重新登录。</string>
+    <string name="data_onedrive_auth_token_network_failed">连接 OneDrive 认证服务失败，请检查网络后重试。</string>
+    <string name="data_onedrive_auth_token_response_parse_failed">OneDrive 认证响应解析失败，请稍后重试。</string>
+    <string name="data_onedrive_auth_scope_too_broad">OneDrive 登录被拒绝：你的 Microsoft 账号对本应用的授权过宽，超出了本应用申请的只读范围，本应用不会保存或使用这组登录令牌。请到 Microsoft 账号的「应用与服务权限」页面撤销对本应用的授权，然后重新登录。</string>
+    <string name="data_onedrive_auth_callback_access_denied">已取消 OneDrive 授权登录。</string>
+    <string name="data_onedrive_auth_callback_consent_required">OneDrive 需要重新确认授权，请重试登录。</string>
+    <string name="data_onedrive_auth_callback_service_unavailable">Microsoft 认证服务暂时不可用，请稍后重试。</string>
+    <string name="data_onedrive_auth_callback_invalid_client">OneDrive 应用配置无效，请核对 Azure 应用 ID 与登录回调地址。</string>
+    <string name="data_onedrive_auth_callback_unknown_error">OneDrive 登录未完成，请重试。</string>
+
+    <!-- OneDriveFileManager：安全失败消息、本地镜像状态与等待提示 -->
+    <string name="data_onedrive_file_local_folder_permission_revoked">本地文件夹「%1$s」的读取权限已失效，请到「设置」重新选择文件夹</string>
+    <string name="data_onedrive_file_local_folder_not_readable">系统不允许读取本地文件夹「%1$s」，请到「设置」重新选择文件夹</string>
+    <string name="data_onedrive_file_local_folder_attachment_missing">本地文件夹里没有找到这份 PDF，请确认文件已同步，或在「设置」重新选择文件夹 / 登录 OneDrive</string>
+    <string name="data_onedrive_file_local_folder_copy_mismatch">本地文件夹里的这份 PDF 与 Zotero 记录的校验和不一致，可能是旧版本或不完整的文件；请确认文件已完整同步，或重新选择本地文件夹</string>
+    <string name="data_onedrive_file_auth_failed_sign_in_again">OneDrive 登录已失效，请重新登录</string>
+    <string name="data_onedrive_file_download_failed_retry">OneDrive 下载失败，请稍后重试</string>
+    <string name="data_onedrive_file_attachment_not_found">OneDrive 中未找到对应附件文件</string>
+    <string name="data_onedrive_file_download_link_expired">下载链接已过期，请重试</string>
+    <string name="data_onedrive_file_auth_failed_sign_in_again_unauthorized">OneDrive 登录已失效，请重新登录</string>
+    <string name="data_onedrive_file_download_throttled">OneDrive 请求过于频繁，请稍后再试</string>
+    <string name="data_onedrive_file_download_failed_retry_http">OneDrive 下载失败，请稍后重试</string>
+    <string name="data_onedrive_file_attachment_not_found_file">OneDrive 中未找到对应附件文件</string>
+    <string name="data_onedrive_file_network_failed">网络连接失败或超时，请稍后重试</string>
+    <string name="data_onedrive_file_invalid_attachment_path">附件路径参数无效，无法下载</string>
+    <string name="data_onedrive_file_download_failed_retry_unknown">OneDrive 下载失败，请稍后重试</string>
+    <string name="data_onedrive_file_mirror_grant_missing">系统没有授予文件夹「%1$s」的持久读取权限，仍在使用原来的 PDF 来源。请重新选择文件夹，或改为登录 OneDrive。</string>
+    <string name="data_onedrive_file_mirror_unavailable">当前无法访问文件夹「%1$s」（授权仍在，但提供方不可用或文件夹已移动），仍在使用原来的 PDF 来源。请重新选择文件夹，或改为登录 OneDrive。</string>
+    <string name="data_onedrive_file_mirror_direct_unreadable">系统不允许读取「%1$s」，仍在使用原来的 PDF 来源。请重新选择文件夹，或改为登录 OneDrive。</string>
+    <string name="data_onedrive_file_mirror_checking">正在检查文件夹权限，请稍后重试。</string>
+    <string name="data_onedrive_file_mirror_disabled">没有可用的本地文件夹，仍在使用原来的 PDF 来源。</string>
+    <string name="data_onedrive_file_mirror_permission_revoked_exception">本地文件夹读取权限已失效</string>
+    <string name="data_onedrive_file_mirror_unavailable_exception">本地文件夹不可读取</string>
+    <string name="data_onedrive_file_mirror_attachment_missing_exception">本地文件夹中未找到该 PDF</string>
+    <string name="data_onedrive_file_mirror_copy_mismatch_exception">本地文件夹中的这份 PDF 与 Zotero 记录的校验和不一致</string>
+    <string name="data_onedrive_file_mirror_no_provable_match_exception">本地文件夹中没有可证明匹配的文件</string>
+    <string name="data_onedrive_file_wait_reason_throttled">OneDrive 请求过于频繁</string>
+    <string name="data_onedrive_file_wait_reason_transient">OneDrive 传输中断</string>
+    <plurals name="data_onedrive_file_wait_label">
+        <item quantity="other">%1$s，约 %2$s 秒后自动重试</item>
+    </plurals>
+    <string name="data_onedrive_file_auth_expired_open_settings">OneDrive 登录已过期，请前往「设置」重新授权</string>
+    <string name="data_onedrive_file_resolve_throttled">OneDrive 请求过于频繁，请稍后再试</string>
+    <string name="data_onedrive_file_resolve_failed">OneDrive 下载失败，请稍后重试</string>
+    <string name="data_onedrive_file_cached_file_unreadable">下载完成但缓存文件不可读，请重试</string>
+    <string name="data_onedrive_file_internal_storage_path">内部存储/%1$s</string>
+
+    <!-- OneDriveGraphClient：解析/下载错误与附件匹配失败 -->
+    <string name="data_onedrive_graph_candidate_list_separator">、</string>
+    <string name="data_onedrive_graph_metadata_parse_failed">OneDrive 元数据解析失败</string>
+    <string name="data_onedrive_graph_path_is_folder">OneDrive 路径指向的是文件夹，不是文件</string>
+    <string name="data_onedrive_graph_pdf_not_found">OneDrive 中找不到这个 PDF，请检查路径与文件名</string>
+    <string name="data_onedrive_graph_file_info_failed">读取 OneDrive 文件信息失败，请稍后重试</string>
+    <string name="data_onedrive_graph_children_parse_failed">OneDrive 目录响应解析失败</string>
+    <string name="data_onedrive_graph_attachment_folder_missing">OneDrive 中找不到这个附件所在的文件夹</string>
+    <string name="data_onedrive_graph_folder_contents_failed">读取 OneDrive 文件夹内容失败，请稍后重试</string>
+    <string name="data_onedrive_graph_match_missing_filename">附件匹配失败：附件缺少文件名。</string>
+    <string name="data_onedrive_graph_match_ambiguous">附件匹配失败：文件夹里有多个相近文件，无法确定是哪一个。</string>
+    <string name="data_onedrive_graph_match_wrong_name_pdf">附件匹配失败：只找到文件名不匹配的 PDF。</string>
+    <string name="data_onedrive_graph_match_wrong_name_file">附件匹配失败：只找到文件名不匹配的文件。</string>
+    <string name="data_onedrive_graph_match_candidates_prefix">实际候选：</string>
+    <string name="data_onedrive_graph_match_sentence_end">。</string>
+    <string name="data_onedrive_graph_match_no_pdf">附件匹配失败：文件夹里没有 PDF 文件。</string>
+    <string name="data_onedrive_graph_match_no_usable_file">附件匹配失败：文件夹里没有可用文件。</string>
+    <string name="data_onedrive_graph_match_path_is_folder">OneDrive 路径指向的是文件夹，不是文件</string>
+    <string name="data_onedrive_graph_match_attachment_folder_missing">OneDrive 中找不到这个附件所在的文件夹</string>
+    <string name="data_onedrive_graph_match_invalid_path">OneDrive 附件路径不合法</string>
+</resources>

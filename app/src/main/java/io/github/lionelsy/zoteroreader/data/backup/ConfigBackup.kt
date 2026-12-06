@@ -1,0 +1,638 @@
+package io.github.lionelsy.zoteroreader.data.backup
+
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
+import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchPolicy
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.nio.ByteBuffer
+import java.security.GeneralSecurityException
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Portable, passphrase-encrypted backup of the credentials and settings that cannot be recovered
+ * by syncing. The library itself (items, notes, annotations) lives in Zotero and the PDFs live in
+ * OneDrive/local storage, so they are deliberately excluded: they can be re-synced or re-downloaded.
+ *
+ * The backup contains long-lived secrets (Zotero API Key, OneDrive refresh token). It is therefore
+ * never written as plaintext: [ConfigBackupCrypto] uses PBKDF2-HMAC-SHA256 and AES-256-GCM, and the
+ * app only writes the ciphertext to a user-selected SAF document.
+ *
+ * A decrypted payload is still all credentials, so none of the payload classes prints those from
+ * `toString()`: that is the road by which an object reaches logs, crash breadcrumbs and error text.
+ */
+@Serializable
+data class ConfigBackupPayload(
+    val schemaVersion: Int = ConfigBackupManager.SCHEMA_VERSION,
+    val exportedAtEpochMillis: Long = 0L,
+    val appPackage: String = ConfigBackupManager.APP_PACKAGE,
+    val zotero: ZoteroConfigBackup? = null,
+    val oneDrive: OneDriveConfigBackup? = null,
+    val preferences: PreferencesConfigBackup? = null
+) {
+    override fun toString(): String =
+        "ConfigBackupPayload(schemaVersion=$schemaVersion, exportedAtEpochMillis=$exportedAtEpochMillis, " +
+            "appPackage=$appPackage, zotero=$zotero, oneDrive=$oneDrive, preferences=$preferences)"
+}
+
+@Serializable
+data class ZoteroConfigBackup(
+    val apiKey: String? = null,
+    val userId: String? = null,
+    val username: String? = null,
+    val readOnlyVerified: Boolean = false
+) {
+    override fun toString(): String =
+        "ZoteroConfigBackup(hasApiKey=${!apiKey.isNullOrBlank()}, userId=$userId, " +
+            "username=$username, readOnlyVerified=$readOnlyVerified)"
+}
+
+@Serializable
+data class OneDriveConfigBackup(
+    val clientId: String? = null,
+    val basePath: String = "Zotero/storage",
+    /**
+     * Long-lived OAuth refresh token. The short-lived access token and its expiry are intentionally
+     * not exported: the first Graph call after a restore obtains a fresh access token.
+     */
+    val refreshToken: String? = null,
+    val accountEmail: String? = null,
+    val accountDisplayName: String? = null
+) {
+    override fun toString(): String =
+        "OneDriveConfigBackup(clientId=$clientId, basePath=$basePath, " +
+            "hasRefreshToken=${!refreshToken.isNullOrBlank()}, " +
+            "hasAccount=${!(accountEmail.isNullOrBlank() && accountDisplayName.isNullOrBlank())})"
+}
+
+@Serializable
+data class PreferencesConfigBackup(
+    val cacheLimitBytes: Long? = null,
+    val showAutoTags: Boolean? = null,
+    val pdfNightInvert: Boolean? = null,
+    val screenProtectionEnabled: Boolean? = null
+)
+
+data class ConfigBackupApplyReport(
+    val restoredZotero: Boolean,
+    val restoredOneDrive: Boolean,
+    val restoredPreferences: Boolean,
+    /**
+     * The backup carried a cache limit. PDFs above the restored limit are evicted on the next
+     * pass, so "downloaded PDFs are untouched" alone would not be strictly true.
+     */
+    val restoredCacheLimit: Boolean = false,
+    /**
+     * The import moved the device to another Zotero account and deleted the previous account's
+     * local library (with its read marks and reading positions) and downloaded PDFs first.
+     *
+     * Only [ConfigBackupImportStep.apply] sets this. [ConfigBackupManager.apply] never touches the
+     * library, so a report straight from it leaves the flag false, and its summary then correctly
+     * says the library was not modified.
+     */
+    val clearedPreviousAccountData: Boolean = false
+) {
+    /** What was restored, e.g. `Zotero Key、阅读偏好`; null when the backup held nothing to restore. */
+    fun restoredSummary(strings: AppStrings): String? =
+        restoredParts(restoredZotero, restoredOneDrive, restoredPreferences, strings)
+
+    /**
+     * Result line shown after an import. It states what happened to the local library and the
+     * downloaded PDFs instead of assuming: a backup from another Zotero account clears both.
+     */
+    fun summary(strings: AppStrings): String {
+        val restored = restoredSummary(strings)
+            ?: return strings[R.string.settings_backup_nothing_to_restore]
+        return when {
+            clearedPreviousAccountData ->
+                ZoteroAccountSwitchCopy.importSwitchedAccount(restored, strings)
+            restoredCacheLimit ->
+                strings.format(
+                    R.string.settings_backup_summary_restored_with_cache_limit,
+                    restored
+                )
+            else -> strings.format(R.string.settings_backup_summary_restored, restored)
+        }
+    }
+}
+
+/** The restored parts as one list, e.g. `Zotero Key、OneDrive 登录、阅读偏好`; null when there is none. */
+internal fun restoredParts(
+    restoredZotero: Boolean,
+    restoredOneDrive: Boolean,
+    restoredPreferences: Boolean,
+    strings: AppStrings
+): String? = buildList {
+    if (restoredZotero) add("Zotero Key")
+    if (restoredOneDrive) add(strings[R.string.settings_backup_restored_one_drive_login])
+    if (restoredPreferences) add(strings[R.string.settings_backup_restored_preferences])
+}.takeIf { it.isNotEmpty() }?.joinToString(strings[R.string.settings_backup_restored_separator])
+
+/**
+ * Step 1 of an import ("decrypt and decide"): what the decrypted backup would change, decided
+ * against the device's Zotero account. Nothing has been written when this exists.
+ *
+ * [decidedAgainstUserId] is the account the decision was made for. A confirmation the user gives
+ * for [accountSwitchConfirmation] is only honoured while that is still the configured account
+ * ([ConfigBackupImportStep.apply]), so it can never clear the local data of an account the user
+ * was not told about.
+ */
+data class ConfigBackupImportPlan(
+    val payload: ConfigBackupPayload,
+    val restoresZotero: Boolean,
+    val restoresOneDrive: Boolean,
+    val restoresPreferences: Boolean,
+    /** True when applying this backup moves the device to another Zotero account. */
+    val switchesZoteroAccount: Boolean,
+    /** The device's Zotero account this plan was decided against; null when none was configured. */
+    val decidedAgainstUserId: String?,
+    /** What the user must agree to before the account switch may happen; null when nothing is asked. */
+    val accountSwitchConfirmation: String? = null
+) {
+    /** Holds the decrypted backup, so this must not print it. */
+    override fun toString(): String =
+        "ConfigBackupImportPlan(restoresZotero=$restoresZotero, restoresOneDrive=$restoresOneDrive, " +
+            "restoresPreferences=$restoresPreferences, switchesZoteroAccount=$switchesZoteroAccount, " +
+            "decidedAgainstUserId=$decidedAgainstUserId, " +
+            "confirmationPending=${accountSwitchConfirmation != null})"
+}
+
+class ConfigBackupException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+object ConfigBackupManager {
+    const val SCHEMA_VERSION = 1
+    const val APP_PACKAGE = "io.github.lionelsy.zoteroreader"
+    const val MIME_TYPE = "application/octet-stream"
+    const val FILE_EXTENSION = "zoterood"
+    const val MIN_PASSPHRASE_LENGTH = 8
+    const val MAX_BACKUP_BYTES = ConfigBackupCrypto.MAX_BACKUP_BYTES
+
+    private val json = Json {
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+    }
+
+    fun capture(
+        prefs: AppPreferences,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ConfigBackupPayload = ConfigBackupPayload(
+        schemaVersion = SCHEMA_VERSION,
+        exportedAtEpochMillis = nowMillis,
+        appPackage = APP_PACKAGE,
+        zotero = ZoteroConfigBackup(
+            apiKey = prefs.zoteroApiKey?.takeIf { it.isNotBlank() },
+            userId = prefs.zoteroUserId?.takeIf { it.isNotBlank() },
+            username = prefs.zoteroUsername?.takeIf { it.isNotBlank() },
+            readOnlyVerified = prefs.zoteroReadOnlyVerified
+        ),
+        oneDrive = OneDriveConfigBackup(
+            clientId = prefs.oneDriveClientId?.takeIf { it.isNotBlank() },
+            basePath = prefs.oneDriveBasePath,
+            refreshToken = prefs.oneDriveRefreshToken?.takeIf { it.isNotBlank() },
+            accountEmail = prefs.oneDriveAccountEmail?.takeIf { it.isNotBlank() },
+            accountDisplayName = prefs.oneDriveAccountDisplayName?.takeIf { it.isNotBlank() }
+        ),
+        preferences = PreferencesConfigBackup(
+            cacheLimitBytes = prefs.cacheLimitBytes,
+            showAutoTags = prefs.showAutoTags,
+            pdfNightInvert = prefs.pdfNightInvert,
+            screenProtectionEnabled = prefs.screenProtectionEnabled
+        )
+    )
+
+    fun encode(
+        payload: ConfigBackupPayload,
+        passphrase: CharArray,
+        strings: AppStrings
+    ): ByteArray {
+        validatePayload(payload, strings)
+        val plaintext = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+        return try {
+            ConfigBackupCrypto.encrypt(plaintext, passphrase, strings)
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    fun decode(
+        encrypted: ByteArray,
+        passphrase: CharArray,
+        strings: AppStrings
+    ): ConfigBackupPayload {
+        if (encrypted.isEmpty()) {
+            throw ConfigBackupException(strings[R.string.settings_backup_file_empty])
+        }
+        if (encrypted.size > ConfigBackupCrypto.MAX_BACKUP_BYTES) {
+            throw ConfigBackupException(strings[R.string.settings_backup_file_too_large])
+        }
+        val plaintext = ConfigBackupCrypto.decrypt(encrypted, passphrase, strings)
+        val text = try {
+            plaintext.toString(Charsets.UTF_8)
+        } finally {
+            plaintext.fill(0)
+        }
+        val payload = try {
+            json.decodeFromString<ConfigBackupPayload>(text)
+        } catch (e: SerializationException) {
+            throw ConfigBackupException(strings[R.string.settings_backup_unparsable], e)
+        } catch (e: IllegalArgumentException) {
+            throw ConfigBackupException(
+                strings[R.string.settings_backup_unparsable_invalid_payload],
+                e
+            )
+        }
+        validatePayload(payload, strings)
+        return payload
+    }
+
+    fun apply(
+        prefs: AppPreferences,
+        payload: ConfigBackupPayload,
+        strings: AppStrings
+    ): ConfigBackupApplyReport {
+        validatePayload(payload, strings)
+
+        val zotero = payload.zotero
+        val restoredZotero = !zotero?.apiKey.isNullOrBlank()
+        if (restoredZotero) {
+            prefs.zoteroApiKey = zotero?.apiKey
+            // The Key is the identity anchor. Clear stale account fields when the backup does not
+            // carry them, otherwise a restored Key could be paired with the previous account name.
+            prefs.zoteroUserId = zotero?.userId
+            prefs.zoteroUsername = zotero?.username
+            prefs.zoteroReadOnlyVerified = zotero?.readOnlyVerified == true
+        }
+
+        val oneDrive = payload.oneDrive
+        val restoredOneDrive = !oneDrive?.refreshToken.isNullOrBlank()
+        if (restoredOneDrive) {
+            prefs.oneDriveClientId = oneDrive?.clientId
+            prefs.oneDriveBasePath = oneDrive?.basePath.orEmpty()
+            // Drop the old access token/expiry; the refresh token is the portable credential.
+            prefs.oneDriveAccessToken = null
+            prefs.oneDriveTokenExpiresAt = 0L
+            prefs.oneDriveRefreshToken = oneDrive?.refreshToken
+            prefs.oneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED
+            prefs.oneDriveAccountEmail = oneDrive?.accountEmail
+            prefs.oneDriveAccountDisplayName = oneDrive?.accountDisplayName
+        } else if (oneDrive != null && prefs.oneDriveRefreshToken.isNullOrBlank()) {
+            // A signed-out backup can still carry the Azure app ID/path. Only apply it when there
+            // is no live session: changing the Client ID under an existing refresh token would
+            // pair credentials issued by another Azure application.
+            oneDrive.clientId?.takeIf { it.isNotBlank() }?.let { prefs.oneDriveClientId = it }
+            if (oneDrive.basePath.isNotBlank()) prefs.oneDriveBasePath = oneDrive.basePath
+        }
+
+        val preferences = payload.preferences
+        val restoredPreferences = preferences != null
+        if (preferences != null) {
+            preferences.cacheLimitBytes?.let { prefs.cacheLimitBytes = it }
+            preferences.showAutoTags?.let { prefs.showAutoTags = it }
+            preferences.pdfNightInvert?.let { prefs.pdfNightInvert = it }
+            preferences.screenProtectionEnabled?.let { prefs.screenProtectionEnabled = it }
+        }
+
+        return ConfigBackupApplyReport(
+            restoredZotero = restoredZotero,
+            restoredOneDrive = restoredOneDrive,
+            restoredPreferences = restoredPreferences,
+            restoredCacheLimit = preferences?.cacheLimitBytes != null
+        )
+    }
+
+    /**
+     * Step 1 of an import: validates an already decrypted backup and decides whether applying it
+     * moves the device to another Zotero account. Apart from the two account labels passed in it
+     * reads nothing, and it writes nothing — clearing the previous account's data is left to
+     * [ConfigBackupImportStep], which only runs after the user agreed.
+     *
+     * The plan remembers the account it was decided against, so that a confirmation given for it
+     * cannot later be spent on another account.
+     */
+    fun planImport(
+        currentUserId: String?,
+        currentUsername: String?,
+        payload: ConfigBackupPayload,
+        strings: AppStrings
+    ): ConfigBackupImportPlan {
+        validatePayload(payload, strings)
+        val restoresZotero = !payload.zotero?.apiKey.isNullOrBlank()
+        val restoresOneDrive = !payload.oneDrive?.refreshToken.isNullOrBlank()
+        val restoresPreferences = payload.preferences != null
+        // Compared trimmed, like [ZoteroAccountSwitchPolicy] compares the incoming ID.
+        val decidedAgainstUserId = currentUserId?.trim()?.ifEmpty { null }
+        // Only a backup that brings its own Key can change the account.
+        val accountSwitch = if (restoresZotero) {
+            ZoteroAccountSwitchPolicy.between(
+                currentUserId = currentUserId,
+                currentUsername = currentUsername,
+                incomingUserId = payload.zotero?.userId,
+                incomingUsername = payload.zotero?.username
+            )
+        } else {
+            null
+        }
+        return ConfigBackupImportPlan(
+            payload = payload,
+            restoresZotero = restoresZotero,
+            restoresOneDrive = restoresOneDrive,
+            restoresPreferences = restoresPreferences,
+            switchesZoteroAccount = accountSwitch != null,
+            decidedAgainstUserId = decidedAgainstUserId,
+            accountSwitchConfirmation = accountSwitch?.let { switch ->
+                // The Key is always part of it here (that is what makes it a switch).
+                ZoteroAccountSwitchCopy.importConfirmation(
+                    switch,
+                    restored = requireNotNull(
+                        restoredParts(true, restoresOneDrive, restoresPreferences, strings)
+                    ),
+                    strings = strings
+                )
+            }
+        )
+    }
+
+    private fun validatePayload(payload: ConfigBackupPayload, strings: AppStrings) {
+        if (payload.schemaVersion != SCHEMA_VERSION) {
+            throw ConfigBackupException(
+                strings.format(R.string.settings_backup_schema_unsupported, payload.schemaVersion)
+            )
+        }
+        if (payload.appPackage.isNotBlank() && payload.appPackage != APP_PACKAGE) {
+            throw ConfigBackupException(strings[R.string.settings_backup_foreign_package])
+        }
+        payload.zotero?.apiKey?.let {
+            if (it.length > MAX_SECRET_CHARS) {
+                throw ConfigBackupException(strings[R.string.settings_backup_zotero_key_length_invalid])
+            }
+        }
+        payload.oneDrive?.refreshToken?.let {
+            if (it.length > MAX_SECRET_CHARS) {
+                throw ConfigBackupException(
+                    strings[R.string.settings_backup_one_drive_token_length_invalid]
+                )
+            }
+            if (payload.oneDrive.clientId.isNullOrBlank()) {
+                throw ConfigBackupException(
+                    strings[R.string.settings_backup_one_drive_client_id_missing]
+                )
+            }
+        }
+        payload.oneDrive?.clientId?.let {
+            if (it.length > 256) {
+                throw ConfigBackupException(
+                    strings[R.string.settings_backup_one_drive_client_id_length_invalid]
+                )
+            }
+        }
+        payload.oneDrive?.let { oneDrive ->
+            val segments = oneDrive.basePath.trim().trim('/').split('/').filter { it.isNotEmpty() }
+            if (
+                oneDrive.basePath.contains('\u0000') ||
+                    oneDrive.basePath.contains('\\') ||
+                    segments.any { it == "." || it == ".." }
+            ) {
+                // The Graph path encoder rejects these on the first request, which would leave the
+                // restored configuration unable to resolve any file until the user edits the path.
+                throw ConfigBackupException(strings[R.string.settings_backup_base_path_invalid])
+            }
+            if (!oneDrive.refreshToken.isNullOrBlank() && segments.isEmpty()) {
+                throw ConfigBackupException(strings[R.string.settings_backup_base_path_empty])
+            }
+        }
+    }
+
+    private const val MAX_SECRET_CHARS = 16_384
+}
+
+/** What [ConfigBackupImportStep.apply] did. */
+internal sealed interface ConfigBackupImportOutcome {
+    /** The backup is applied; [report] says what was restored and whether local data was cleared. */
+    data class Applied(val report: ConfigBackupApplyReport) : ConfigBackupImportOutcome
+
+    /**
+     * Nothing was touched: applying the backup would move the device to another Zotero account, and
+     * the user has not agreed to clear that account's local data — or agreed for another account
+     * than the one configured now.
+     */
+    data object NeedsAccountSwitchConfirmation : ConfigBackupImportOutcome
+}
+
+/**
+ * The side effects the apply step needs from the app. Injected as functions so the step carries no
+ * Android, Room or file dependency and a JVM test can drive it with an event log.
+ */
+internal class ConfigBackupImportEffects(
+    /** Deletes the previous account's library, parse-failure counts and downloaded PDFs. */
+    val clearPreviousAccountData: suspend () -> Unit,
+    /**
+     * Signs the device's OneDrive session out before the backup's token is written, so a refresh
+     * that is already on the wire cannot overwrite the imported token.
+     */
+    val signOutOneDrive: suspend () -> Unit,
+    /** Writes the whole payload to the preferences: `ConfigBackupManager.apply(prefs, payload)`. */
+    val writeConfiguration: () -> ConfigBackupApplyReport,
+    /**
+     * Runs the given write and rebinds the OneDrive auth manager to the restored Client ID without
+     * letting a token request in between (`OneDriveAuthService.adoptRestoredSession`); returns what
+     * the write produced.
+     */
+    val adoptRestoredOneDriveSession:
+        suspend (writeConfiguration: () -> ConfigBackupApplyReport) -> ConfigBackupApplyReport
+)
+
+/**
+ * Step 2 of an import ("apply"): the destructive half, in one fixed order, behind one decision.
+ *
+ * Kept free of Android/Room/files so the rules that matter are tested directly rather than read
+ * out of the ViewModel source:
+ *
+ * - the decision is made again here, against the account configured at apply time and from the
+ *   plan's decrypted backup alone: a backup from another Zotero account clears the previous
+ *   account's local data **only** after the user confirmed it; unconfirmed, nothing is cleared and
+ *   nothing is written;
+ * - a confirmation only counts for the switch that was described to the user. The plan remembers
+ *   the account it was decided against; once another account is configured, the same consent would
+ *   clear that account's data instead, so it is refused rather than reinterpreted;
+ * - a cancelled import stops after the wipe and writes nothing: a clear-all that gave up waiting
+ *   for it is about to erase the credentials, and the backup's must not reappear after that;
+ * - the old OneDrive session is signed out before the new token exists, and the auth manager is
+ *   rebound to the restored Client ID in the same critical section as the write.
+ */
+internal class ConfigBackupImportStep(
+    private val currentUserId: () -> String?,
+    private val currentUsername: () -> String?,
+    private val effects: ConfigBackupImportEffects,
+    private val strings: AppStrings
+) {
+    suspend fun apply(
+        plan: ConfigBackupImportPlan,
+        confirmedAccountSwitch: Boolean
+    ): ConfigBackupImportOutcome {
+        // Decided again now: what applies is the account configured at this moment, not the one
+        // step 1 happened to see.
+        val live = ConfigBackupManager.planImport(
+            currentUserId(),
+            currentUsername(),
+            plan.payload,
+            strings
+        )
+        val consentCoversThisSwitch = confirmedAccountSwitch &&
+            plan.switchesZoteroAccount &&
+            plan.decidedAgainstUserId == live.decidedAgainstUserId
+        if (live.switchesZoteroAccount && !consentCoversThisSwitch) {
+            return ConfigBackupImportOutcome.NeedsAccountSwitchConfirmation
+        }
+
+        if (live.switchesZoteroAccount) {
+            effects.clearPreviousAccountData()
+            // A clear-all that cancelled this import while the wipe ran is about to erase the
+            // credentials too: do not write the backup's back in after its generation.
+            currentCoroutineContext().ensureActive()
+        }
+        val report = if (live.restoresOneDrive) {
+            effects.signOutOneDrive()
+            effects.adoptRestoredOneDriveSession(effects.writeConfiguration)
+        } else {
+            effects.writeConfiguration()
+        }
+        return ConfigBackupImportOutcome.Applied(
+            report.copy(clearedPreviousAccountData = live.switchesZoteroAccount)
+        )
+    }
+}
+
+/**
+ * Self-contained encrypted container:
+ *
+ *     magic(15) | version(1) | iterations(4, big-endian) | salt(16) | iv(12) | ciphertext+tag
+ *
+ * The passphrase is never stored. PBKDF2-HMAC-SHA256 derives a 256-bit key; AES-GCM authenticates
+ * the ciphertext, so a wrong passphrase and a modified file both fail before any JSON is parsed.
+ */
+internal object ConfigBackupCrypto {
+    private const val MAGIC = "ZOTEROOD-BACKUP"
+    private const val FORMAT_VERSION: Byte = 1
+    private const val SALT_BYTES = 16
+    private const val IV_BYTES = 12
+    private const val GCM_TAG_BITS = 128
+    private const val KEY_BITS = 256
+    private const val PBKDF2_ITERATIONS = 210_000
+    private const val MIN_ITERATIONS = 10_000
+    private const val MAX_ITERATIONS = 1_000_000
+    internal const val MAX_BACKUP_BYTES = 1_048_576
+
+    private val secureRandom = SecureRandom()
+
+    fun encrypt(plaintext: ByteArray, passphrase: CharArray, strings: AppStrings): ByteArray {
+        requirePassphrase(passphrase, strings)
+        val salt = ByteArray(SALT_BYTES).also(secureRandom::nextBytes)
+        val iv = ByteArray(IV_BYTES).also(secureRandom::nextBytes)
+        val key = deriveKey(passphrase, salt, PBKDF2_ITERATIONS, strings)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.ENCRYPT_MODE,
+                SecretKeySpec(key, "AES"),
+                GCMParameterSpec(GCM_TAG_BITS, iv)
+            )
+            val ciphertext = cipher.doFinal(plaintext)
+            ByteBuffer.allocate(
+                MAGIC.length + 1 + 4 + SALT_BYTES + IV_BYTES + ciphertext.size
+            ).apply {
+                put(MAGIC.toByteArray(Charsets.US_ASCII))
+                put(FORMAT_VERSION)
+                putInt(PBKDF2_ITERATIONS)
+                put(salt)
+                put(iv)
+                put(ciphertext)
+            }.array()
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    fun decrypt(encrypted: ByteArray, passphrase: CharArray, strings: AppStrings): ByteArray {
+        requirePassphrase(passphrase, strings)
+        val headerSize = MAGIC.length + 1 + 4 + SALT_BYTES + IV_BYTES
+        if (encrypted.size <= headerSize) {
+            throw ConfigBackupException(strings[R.string.settings_backup_container_incomplete])
+        }
+        val buffer = ByteBuffer.wrap(encrypted)
+        val magic = ByteArray(MAGIC.length).also(buffer::get)
+        if (String(magic, Charsets.US_ASCII) != MAGIC) {
+            throw ConfigBackupException(strings[R.string.settings_backup_magic_mismatch])
+        }
+        val version = buffer.get()
+        if (version != FORMAT_VERSION) {
+            throw ConfigBackupException(strings[R.string.settings_backup_format_version_unsupported])
+        }
+        val iterations = buffer.int
+        if (iterations !in MIN_ITERATIONS..MAX_ITERATIONS) {
+            throw ConfigBackupException(strings[R.string.settings_backup_header_invalid])
+        }
+        val salt = ByteArray(SALT_BYTES).also(buffer::get)
+        val iv = ByteArray(IV_BYTES).also(buffer::get)
+        val ciphertext = ByteArray(buffer.remaining()).also(buffer::get)
+        val key = deriveKey(passphrase, salt, iterations, strings)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(key, "AES"),
+                GCMParameterSpec(GCM_TAG_BITS, iv)
+            )
+            cipher.doFinal(ciphertext)
+        } catch (e: GeneralSecurityException) {
+            // AEADBadTagException is the normal wrong-passphrase/corruption path. Do not expose
+            // crypto details or distinguish "wrong password" from "modified file".
+            throw ConfigBackupException(strings[R.string.settings_backup_wrong_passphrase_or_corrupt], e)
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    private fun requirePassphrase(passphrase: CharArray, strings: AppStrings) {
+        if (passphrase.size < ConfigBackupManager.MIN_PASSPHRASE_LENGTH) {
+            throw ConfigBackupException(
+                strings.format(
+                    R.string.settings_backup_passphrase_too_short,
+                    ConfigBackupManager.MIN_PASSPHRASE_LENGTH
+                )
+            )
+        }
+        if (passphrase.size > 1024) {
+            throw ConfigBackupException(strings[R.string.settings_backup_passphrase_too_long])
+        }
+    }
+
+    private fun deriveKey(
+        passphrase: CharArray,
+        salt: ByteArray,
+        iterations: Int,
+        strings: AppStrings
+    ): ByteArray {
+        val spec = PBEKeySpec(passphrase, salt, iterations, KEY_BITS)
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec)
+                .encoded
+        } catch (e: GeneralSecurityException) {
+            throw ConfigBackupException(strings[R.string.settings_backup_key_derivation_failed], e)
+        } finally {
+            spec.clearPassword()
+        }
+    }
+}

@@ -1,0 +1,272 @@
+package io.github.lionelsy.zoteroreader.data.onedrive
+
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class PdfCacheManagerTest {
+
+    private val strings = ResourceFileAppStrings()
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private lateinit var cacheDir: File
+    private lateinit var prefs: AppPreferences
+    private lateinit var metadataStore: FakeAttachmentCacheMetadataStore
+    private lateinit var stubFileService: StubOneDriveFileService
+    private lateinit var cacheManager: PdfCacheManager
+
+    @Before
+    fun setUp() {
+        cacheDir = tempFolder.newFolder("pdf_cache")
+        prefs = AppPreferences.createForTesting(strings = strings)
+        metadataStore = FakeAttachmentCacheMetadataStore()
+        stubFileService = StubOneDriveFileService(cacheDir)
+        cacheManager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = stubFileService,
+            strings = strings
+        )
+    }
+
+    @Test
+    fun getCacheStats_countsCompletedAndExternalPreviewFiles_ignoringPartAndHiddenMetadata() = runBlocking {
+        createCachedAttachment(key = "ATT00001", itemKey = "ITEM1", sizeBytes = 400, lastOpenedAt = 1_000L)
+        createCachedAttachment(key = "ATT00002", itemKey = "ITEM2", sizeBytes = 600, lastOpenedAt = 2_000L)
+
+        // Create an in-flight .part file and hidden metadata file that should NOT be counted,
+        // plus an external_preview staged file that MUST be counted and LRU-evictable.
+        File(cacheDir, "ATT00003").apply { mkdirs() }
+        File(cacheDir, "ATT00003/downloading.pdf.part").writeBytes(ByteArray(999))
+        File(cacheDir, ".DS_Store").writeBytes(ByteArray(123))
+        val previewDir = File(cacheDir, "external_preview").apply { mkdirs() }
+        val stagedPreview = File(previewDir, "temp.pdf").apply { writeBytes(ByteArray(500)) }
+
+        val stats = cacheManager.getCacheStats()
+        assertEquals(3, stats.fileCount)
+        assertEquals(1_500L, stats.totalBytes)
+        assertEquals(prefs.cacheLimitBytes, stats.limitBytes)
+        assertEquals(cacheDir.absolutePath, stats.cacheDirectoryPath)
+
+        // When cache limit is 1000 bytes, orphan external_preview file is evicted FIRST.
+        cacheManager.cacheLimitProvider = { 1_000L }
+        val evicted = cacheManager.evictIfNeeded()
+        assertEquals(1, evicted)
+        assertFalse("Staged external_preview file must be evicted by LRU", stagedPreview.exists())
+        assertEquals(1_000L, cacheManager.getCacheStats().totalBytes)
+    }
+
+    @Test
+    fun removeStaleCachePaths_deletesOnlyFilesInsideCacheDir() = runBlocking {
+        val cached = createCachedAttachment(key = "STALE1", itemKey = "IS1", sizeBytes = 256, lastOpenedAt = 100L)
+        val outsideFile = tempFolder.newFile("outside_should_stay.pdf").apply { writeBytes(ByteArray(64)) }
+
+        val deleted = cacheManager.removeStaleCachePaths(listOf(cached.absolutePath, outsideFile.absolutePath))
+        assertEquals(1, deleted)
+        assertFalse(cached.exists())
+        assertTrue("Files outside pdf_cache must never be deleted", outsideFile.exists())
+    }
+
+    @Test
+    fun evictIfNeeded_evictsLeastRecentlyOpenedFilesFirst_untilWithinLimit() = runBlocking {
+        // 4 files x 500 bytes = 2000 bytes total; limit = 1000 bytes -> must evict 2 oldest (OLD1, OLD2).
+        val old1 = createCachedAttachment(key = "OLD1", itemKey = "I1", sizeBytes = 500, lastOpenedAt = 100L)
+        val recent1 = createCachedAttachment(key = "REC1", itemKey = "I3", sizeBytes = 500, lastOpenedAt = 300L)
+        val old2 = createCachedAttachment(key = "OLD2", itemKey = "I2", sizeBytes = 500, lastOpenedAt = 200L)
+        val recent2 = createCachedAttachment(key = "REC2", itemKey = "I4", sizeBytes = 500, lastOpenedAt = 400L)
+
+        cacheManager.cacheLimitProvider = { 1_000L }
+
+        val evictedCount = cacheManager.evictIfNeeded()
+        assertEquals(2, evictedCount)
+
+        // Oldest two files must be deleted from disk and cleared in metadata store.
+        assertFalse(old1.exists())
+        assertFalse(old2.exists())
+        assertNull(metadataStore.getAttachmentByKey("OLD1")?.localCachePath)
+        assertEquals(0L, metadataStore.getAttachmentByKey("OLD1")?.cachedSizeBytes)
+        assertNull(metadataStore.getAttachmentByKey("OLD2")?.localCachePath)
+        assertTrue("I1" in metadataStore.refreshedItemKeys)
+        assertTrue("I2" in metadataStore.refreshedItemKeys)
+
+        // Most recently opened two files must remain intact.
+        assertTrue(recent1.exists())
+        assertTrue(recent2.exists())
+        assertNotNull(metadataStore.getAttachmentByKey("REC1")?.localCachePath)
+        assertNotNull(metadataStore.getAttachmentByKey("REC2")?.localCachePath)
+
+        val statsAfter = cacheManager.getCacheStats()
+        assertEquals(2, statsAfter.fileCount)
+        assertEquals(1_000L, statsAfter.totalBytes)
+    }
+
+    @Test
+    fun removeAttachmentCache_andClearAllCache_cleanDiskAndDatabaseState() = runBlocking {
+        val fileA = createCachedAttachment(key = "KEYA", itemKey = "ITEMA", sizeBytes = 300, lastOpenedAt = 100L)
+        val fileB = createCachedAttachment(key = "KEYB", itemKey = "ITEMB", sizeBytes = 400, lastOpenedAt = 200L)
+        val fileC = createCachedAttachment(key = "KEYC", itemKey = "ITEMC", sizeBytes = 500, lastOpenedAt = 300L)
+
+        val removed = cacheManager.removeAttachmentCache("KEYA")
+        assertTrue(removed)
+        assertFalse(fileA.exists())
+        assertNull(metadataStore.getAttachmentByKey("KEYA")?.localCachePath)
+        assertTrue("KEYA" in stubFileService.cancelledKeys)
+
+        val clearedCount = cacheManager.clearAllCache()
+        assertEquals(2, clearedCount)
+        assertFalse(fileB.exists())
+        assertFalse(fileC.exists())
+        assertNull(metadataStore.getAttachmentByKey("KEYB")?.localCachePath)
+        assertNull(metadataStore.getAttachmentByKey("KEYC")?.localCachePath)
+        assertTrue(metadataStore.refreshAllCount >= 1)
+
+        val finalStats = cacheManager.getCacheStats()
+        assertEquals(0, finalStats.fileCount)
+        assertEquals(0L, finalStats.totalBytes)
+    }
+
+    @Test
+    fun prefetchCollection_fetchesSubcollectionPdfsSequentiallyAndReportsProgress() = runBlocking {
+        val att1 = AttachmentEntity(key = "P1", parentItemKey = "I1", filename = "a.pdf", contentType = "application/pdf")
+        val att2 = AttachmentEntity(key = "P2", parentItemKey = "I2", filename = "b.pdf", contentType = "application/pdf")
+        metadataStore.collectionTreeMap["COL_ROOT"] = listOf("COL_ROOT", "COL_CHILD")
+        metadataStore.collectionPdfMap["COL_ROOT"] = listOf(att1)
+        metadataStore.collectionPdfMap["COL_CHILD"] = listOf(att2)
+
+        val progressLog = mutableListOf<Pair<Int, Int>>()
+        val result = cacheManager.prefetchCollection(
+            collectionKey = "COL_ROOT",
+            includeSubcollections = true
+        ) { completed, total ->
+            progressLog.add(completed to total)
+        }
+
+        assertTrue(result.isSuccess)
+        assertEquals(2, result.getOrThrow())
+        assertEquals(listOf("P1", "P2"), stubFileService.requestedKeys)
+        assertEquals(listOf(0 to 2, 1 to 2, 2 to 2), progressLog)
+    }
+
+    @Test
+    fun prefetchCollection_shortCircuitsImmediatelyWhenOneDriveNotConfigured() = runBlocking {
+        val attachments = (1..10).map { idx ->
+            AttachmentEntity(
+                key = "ATT$idx",
+                parentItemKey = "ITEM$idx",
+                filename = "paper_$idx.pdf",
+                contentType = "application/pdf"
+            )
+        }
+        metadataStore.collectionPdfMap["COL_BIG"] = attachments
+
+        val unconfiguredFileService = object : OneDriveFileService {
+            override val downloadStates: StateFlow<Map<String, DownloadState>> =
+                MutableStateFlow(emptyMap())
+            var callCount = 0
+
+            override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> {
+                callCount++
+                return Result.failure(
+                    OneDriveAuthException(
+                        message = "尚未配置 OneDrive，请前往「设置」完成配置后再下载 PDF",
+                        oauthError = "not_configured",
+                        requiresReauth = false
+                    )
+                )
+            }
+
+            override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
+                ensureCachedAttachment(attachment)
+
+            override fun cancelDownload(attachmentKey: String) = Unit
+        }
+
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = unconfiguredFileService,
+            strings = strings
+        )
+
+        val result = manager.prefetchCollection(collectionKey = "COL_BIG")
+        assertTrue(result.isFailure)
+        assertEquals(
+            "Prefetch must stop immediately on OneDriveAuthException rather than looping 10 times",
+            1,
+            unconfiguredFileService.callCount
+        )
+        val err = result.exceptionOrNull() as? OneDriveAuthException
+        assertNotNull(err)
+        assertEquals("not_configured", err!!.oauthError)
+    }
+
+    private fun createCachedAttachment(
+        key: String,
+        itemKey: String,
+        sizeBytes: Int,
+        lastOpenedAt: Long
+    ): File {
+        val dir = File(cacheDir, key).apply { mkdirs() }
+        val file = File(dir, "$key.pdf").apply {
+            writeBytes(ByteArray(sizeBytes) { 0x25 })
+        }
+        metadataStore.putAttachment(
+            AttachmentEntity(
+                key = key,
+                parentItemKey = itemKey,
+                filename = "$key.pdf",
+                contentType = "application/pdf",
+                localCachePath = file.absolutePath,
+                cachedSizeBytes = sizeBytes.toLong(),
+                lastOpenedAt = lastOpenedAt
+            )
+        )
+        return file
+    }
+
+    private class StubOneDriveFileService(
+        private val cacheDir: File
+    ) : OneDriveFileService {
+        override val downloadStates: StateFlow<Map<String, DownloadState>> =
+            MutableStateFlow(emptyMap())
+
+        val requestedKeys = mutableListOf<String>()
+        val cancelledKeys = mutableListOf<String>()
+
+        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> {
+            requestedKeys.add(attachment.key)
+            val file = File(cacheDir, "${attachment.key}/${attachment.filename}").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(128))
+            }
+            return Result.success(file)
+        }
+
+        override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
+            ensureCachedAttachment(attachment)
+
+        override fun cancelDownload(attachmentKey: String) {
+            cancelledKeys.add(attachmentKey)
+        }
+    }
+}

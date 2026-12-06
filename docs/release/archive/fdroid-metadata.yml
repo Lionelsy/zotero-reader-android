@@ -1,0 +1,106 @@
+# ============================================================================
+# 已归档（2026-12-05）：不随首发提交。
+#
+# 首发渠道只有 GitHub Releases（docs/decisions.md 的 D-03、H-08；README「已知限制与
+# 发布状态」）。本文件是 1.0.0 时期准备的 F-Droid 元数据模板，从
+# docs/release/fdroid-metadata.yml 原样移到 docs/release/archive/，正文没有随仓库现状更新：
+# 版本号仍是 1.0.0 / versionCode 1，“当前仓库没有 git remote”“no CI run record is
+# published”等说法都已过期（现状见 CHANGELOG.md 与 SECURITY.md）。
+# 将来如果启动 F-Droid 提交，必须以当时的 version.properties、公开仓库地址和运行记录
+# 重写整份元数据并替换全部 <...> 占位符；在那之前不要把它当作可提交状态。
+# ============================================================================
+
+# F-Droid metadata TEMPLATE — 不是已提交的元数据。
+#
+# 用法：维护者确认启动 F-Droid 提交后，把本文件复制为
+#   fdroiddata/metadata/io.github.lionelsy.zoteroreader.yml
+# 替换所有 <...> 占位符，再在 fdroiddata 根目录运行：
+#   fdroid readmeta
+#   fdroid lint io.github.lionelsy.zoteroreader
+#
+# 本轮未提交、未运行 lint/build。字段顺序参考 fdroidserver/metadata.py 的
+# yaml_app_field_order。占位符未替换前，本文件不是可提交状态；lint 的实际行为
+# 本轮没有运行验证。
+
+# AntiFeatures 待定，不要擅自声明：
+# OneDrive 是专有网络服务，但应用也支持通过系统文件选择器（SAF）读取本地文件夹，
+# 因此不一定构成 NonFreeNet（"depends entirely on a proprietary network service"）
+# 或 TetheredNet。提交前由维护者与 F-Droid 审核者确认；确认需要时取消注释。
+# AntiFeatures:
+#   - NonFreeNet
+
+Categories:
+  - Reading
+
+License: Apache-2.0
+
+AuthorName: <maintainer-name>
+AuthorEmail: <maintainer-email>
+# 以下 URL 必须公开可访问；当前仓库没有 git remote。
+WebSite: <https://github.com/OWNER/ZoteroOneDriveAndroid>
+SourceCode: <https://github.com/OWNER/ZoteroOneDriveAndroid>
+IssueTracker: <https://github.com/OWNER/ZoteroOneDriveAndroid/issues>
+Changelog: <https://github.com/OWNER/ZoteroOneDriveAndroid/blob/v1.0.0/CHANGELOG.md>
+
+Name: Zotero Reader
+# Name 含 Zotero 商标。F-Droid Inclusion Policy 要求不得侵犯第三方商标；
+# 提交前确认是否改为 "Zotero Reader (unofficial)" 或取得授权。
+Summary: Read-only Zotero sync with on-demand OneDrive PDFs
+
+Description: |
+  Zotero Reader is an unofficial, read-only Android client for a personal
+  Zotero library. It syncs bibliographic metadata, collections, tags, notes
+  and annotations from the Zotero Web API, and opens PDF attachments on demand
+  from Microsoft OneDrive or from a local folder granted through the system
+  file picker.
+
+  The app has no backend server of its own. It contains no ads, analytics,
+  attribution or third-party crash-reporting SDK. Credentials are stored in
+  EncryptedSharedPreferences backed by the Android Keystore; the local Room
+  database and PDF cache are not additionally encrypted.
+
+  Requirements:
+  - Android 8.0 (API 26) or newer.
+  - Your own Zotero API key with read-only access.
+  - For OneDrive PDFs, your own Microsoft Entra ID application Client ID;
+    this release does not ship a public Client ID.
+  - The UI is currently Chinese-first.
+
+  This is a technical preview. It has not been verified on a physical device
+  or emulator, and no CI run record is published.
+
+RepoType: git
+Repo: <https://github.com/OWNER/ZoteroOneDriveAndroid.git>
+
+Builds:
+  - versionName: 1.0.0
+    versionCode: 1
+    # fdroiddata 文档要求完整 40 位 commit SHA，不要用分支名或 tag 名。
+    # 该提交必须是打上 v1.0.0 tag、并实际用于构建的提交。
+    commit: <40-hex-commit-sha>
+    # 本项目没有 product flavor；F-Droid 会执行 assembleRelease。
+    gradle: yes
+    # AGP 8.7.3 需要 JDK 17 与 Gradle >= 8.9。若构建服务器默认 JDK 较旧，
+    # 需在此加 sudo/update-alternatives；构建服务器实际版本本轮未验证。
+    # sudo:
+    #   - update-alternatives --set java /usr/lib/jvm/java-17-openjdk-amd64/bin/java
+
+# AllowedAPKSigningKeys 只用于自建二进制仓库的签名校验；
+# 主 fdroiddata 不适用，故省略。
+
+MaintainerNotes: |
+  模板，未提交。提交前必须完成：
+  1. 建立公开源码仓库，填写 SourceCode / Repo / IssueTracker / WebSite。
+  2. 用完整 40 位 commit SHA 替换 <40-hex-commit-sha>；该提交必须对应 v1.0.0。
+  3. 在构建服务器（fdroid build --server）验证 Gradle/JDK；本机未运行。
+  4. 确认 AntiFeatures（OneDrive 专有服务）与名称商标措辞。
+  5. 补充 fastlane/metadata/android/ 的截图与本地化描述；当前仓库没有截图。
+  6. 注意：F-Droid 用自己的仓库密钥签名，与 GitHub Release 的正式证书不同；
+     同一 applicationId 不能互相覆盖安装，换渠道必须卸载，本地数据会丢失。
+  7. 本仓库 wrapper 的 distributionUrl 指向 mirrors.cloud.tencent.com；
+     构建服务器能否访问该镜像未验证。
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: 1.0.0
+CurrentVersionCode: 1

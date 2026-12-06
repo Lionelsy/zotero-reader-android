@@ -1,0 +1,607 @@
+package io.github.lionelsy.zoteroreader.domain
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import io.github.lionelsy.zoteroreader.data.db.AppDatabase
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import kotlinx.coroutines.flow.StateFlow
+import java.io.File
+
+/**
+ * ============================================================================
+ * Shared Domain Contracts & Stage-2 Parallel Module Conventions (4 Modules)
+ * ============================================================================
+ *
+ * Next-stage parallel modules MUST implement these exact packages, class names,
+ * and constructor / Composable signatures so that App wiring and unit tests
+ * compile seamlessly on the first build:
+ *
+ * 1. Module A — Zotero Web API v3 & Incremental Sync (`io.github.lionelsy.zoteroreader.data.zotero`):
+ *    ```kotlin
+ *    class ZoteroSyncRepository(
+ *        private val database: AppDatabase,
+ *        private val prefs: AppPreferences,
+ *        private val okHttpClient: OkHttpClient = OkHttpClient(),
+ *        private val baseUrl: String = "https://api.zotero.org/"
+ *    ) : ZoteroSyncService
+ *    ```
+ *    - Strictly read-only (HTTP GET only), `Zotero-API-Version: 3`, `Zotero-API-Key`.
+ *    - `verifyApiKey(apiKey)` inspects `/keys/current` permissions and returns a `ZoteroKeyInfo`
+ *      with `readOnlyVerified = canReadLibrary && !hasWriteAccess`, without writing anything;
+ *      `saveVerifiedApiKey(info, confirmedSwitchFromUserId)` then stores it (including
+ *      `prefs.zoteroReadOnlyVerified`) so UI warns if a write-enabled key was pasted.
+ *    - Sync writes MUST use `libraryDao.upsertItemsPreservingLocalState(...)` and
+ *      `libraryDao.upsertAttachmentsPreservingCache(...)` so local PDF caches and
+ *      `lastReadPage` / `totalPages` reading progress are preserved across syncs.
+ *    - Detect BabelDOC bilingual PDFs via [BilingualPdfDetector.isBilingualDual].
+ *
+ * 2. Module B — OneDrive OAuth PKCE, On-Demand Download, LRU Cache & External Opener
+ *    (`io.github.lionelsy.zoteroreader.data.onedrive` & `io.github.lionelsy.zoteroreader.util`):
+ *    ```kotlin
+ *    class OneDriveAuthManager(
+ *        private val prefs: AppPreferences,
+ *        private val okHttpClient: OkHttpClient = OkHttpClient(),
+ *        private val tokenEndpoint: String = "${OAuthConstants.AUTHORITY_BASE}/token",
+ *        private val graphMeEndpoint: String = "https://graph.microsoft.com/v1.0/me"
+ *    ) : OneDriveAuthService
+ *    ```
+ *    - OAuth2 Authorization Code + PKCE (S256) + CSRF `state`; redirect URI
+ *      `zoterood://oauth/callback`; read-only scopes `Files.Read User.Read offline_access`.
+ *
+ *    ```kotlin
+ *    class OneDriveFileManager(
+ *        private val context: Context,
+ *        private val database: AppDatabase,
+ *        private val prefs: AppPreferences,
+ *        private val authService: OneDriveAuthService,
+ *        private val okHttpClient: OkHttpClient = OkHttpClient(),
+ *        private val graphBaseUrl: String = "https://graph.microsoft.com/v1.0/"
+ *    ) : OneDriveFileService
+ *    ```
+ *    - Resolution order:
+ *      (1) Optional local mirror (`prefs.localStorageMirrorPath/<KEY>/<filename>`),
+ *      (2) Existing valid cached file in `files/pdf_cache/`,
+ *      (3) Microsoft Graph download from `${prefs.oneDriveBasePath}/<KEY>/<filename>`
+ *          with strict path-segment validation (anti path-traversal), atomic temp-file swap,
+ *          and LRU eviction.
+ *
+ *    ```kotlin
+ *    class PdfCacheManager(
+ *        private val context: Context,
+ *        private val database: AppDatabase,
+ *        private val prefs: AppPreferences,
+ *        private val fileService: OneDriveFileService
+ *    ) : PdfCacheService
+ *    ```
+ *
+ *    ```kotlin
+ *    // package io.github.lionelsy.zoteroreader.util
+ *    class ExternalPdfOpener() : ExternalPdfOpenerService
+ *    ```
+ *    - Uses `FileProvider` with `${context.packageName}.fileprovider` and
+ *      `FLAG_GRANT_READ_URI_PERMISSION`.
+ *
+ * 3. Module C — Embedded High-DPI Read-Only PDF Reader (`io.github.lionelsy.zoteroreader.ui.reader`):
+ *    ```kotlin
+ *    @Composable
+ *    fun EmbeddedPdfReaderScreen(
+ *        session: PdfDocumentSession,
+ *        notes: List<NoteEntity>,
+ *        annotations: List<AnnotationEntity>,
+ *        nightInvert: Boolean,
+ *        isExpandedScreen: Boolean,
+ *        callbacks: PdfReaderUiCallbacks,
+ *        modifier: Modifier = Modifier
+ *    )
+ *    ```
+ *    - Native `android.graphics.pdf.PdfRenderer` with pinch-to-zoom high-DPI re-rendering,
+ *      reading progress persistence via `callbacks.onPageChanged`, one-tap same-page
+ *      switching between original and bilingual PDFs, foldable expanded-screen split pane
+ *      (left PDF + right study notes/annotations), night invert mode, and secondary external
+ *      PDF opener entry via `callbacks.onOpenExternal`.
+ *
+ * 4. Module D — Editorial Academic UI & App Wiring (`io.github.lionelsy.zoteroreader` & `io.github.lionelsy.zoteroreader.ui`):
+ *    - `class ZoteroOdApplication : Application(), AppDependencies`
+ *    - `class MainActivity : ComponentActivity()`
+ *    - `class OAuthRedirectActivity : ComponentActivity()`
+ *      (receives `zoterood://oauth/callback`, delegates to `oneDriveAuth.handleAuthCallback(uri)`)
+ * ============================================================================
+ */
+
+object OAuthConstants {
+    const val REDIRECT_SCHEME = "zoterood"
+    const val REDIRECT_HOST = "oauth"
+    const val REDIRECT_PATH = "/callback"
+    const val REDIRECT_URI = "$REDIRECT_SCHEME://$REDIRECT_HOST$REDIRECT_PATH"
+    const val AUTHORITY_BASE = "https://login.microsoftonline.com/consumers/oauth2/v2.0"
+    // v2.0 端点上 offline_access 是拿到 refresh_token 的唯一途径；明确定义的 OIDC scope 只有
+    // openid/email/profile/offline_access。login 不是 scope（它是 prompt=login，语义是强制重新登录）。
+    // https://learn.microsoft.com/entra/identity-platform/scopes-oidc
+    // 单空格分隔、顺序固定：authorize / authorization_code 兑换 / refresh_token 三处共用同一个常量。
+    const val SCOPES = "Files.Read User.Read offline_access"
+    const val FILE_PROVIDER_SUFFIX = ".fileprovider"
+    const val PDF_CACHE_DIR_NAME = "pdf_cache"
+}
+
+/**
+ * Shared detection rule for BabelDOC bilingual dual-column PDFs.
+ */
+object BilingualPdfDetector {
+    const val BABELDOC_TAG = "BabelDOC_translated"
+    const val DUAL_FILENAME_MARKER = "_zh-CN_dual.pdf"
+
+    fun isBilingualDual(filename: String?, tags: Collection<String>): Boolean {
+        val matchesTag = tags.any { it.equals(BABELDOC_TAG, ignoreCase = true) }
+        val matchesFilename = filename?.contains(DUAL_FILENAME_MARKER, ignoreCase = true) == true
+        return matchesTag || matchesFilename
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Zotero Sync Contracts
+// -----------------------------------------------------------------------------
+
+data class ZoteroKeyInfo(
+    val userId: String,
+    val username: String,
+    val key: String,
+    val canReadLibrary: Boolean,
+    val canReadNotes: Boolean = true,
+    val hasWriteAccess: Boolean = false,
+    val readOnlyVerified: Boolean = canReadLibrary && !hasWriteAccess
+) {
+    override fun toString(): String {
+        val masked = when {
+            key.isEmpty() -> ""
+            key.length <= 4 -> "••••"
+            else -> "••••••${key.takeLast(4)}"
+        }
+        return "ZoteroKeyInfo(userId=$userId, username=$username, key=$masked, " +
+            "canReadLibrary=$canReadLibrary, canReadNotes=$canReadNotes, " +
+            "hasWriteAccess=$hasWriteAccess, readOnlyVerified=$readOnlyVerified)"
+    }
+}
+
+enum class SyncStage {
+    IDLE,
+    VALIDATING,
+    FETCHING_COLLECTIONS,
+    FETCHING_ITEMS,
+    FETCHING_DELETED,
+    REBUILDING_INDEX,
+    COMPLETED,
+    ERROR
+}
+
+data class SyncProgress(
+    val isRunning: Boolean = false,
+    val stage: SyncStage = SyncStage.IDLE,
+    val message: String = "",
+    val currentCount: Int = 0,
+    val totalCount: Int = 0,
+    val lastSyncedAt: Long = 0L,
+    val errorMessage: String? = null,
+    // ---------------------------------------------------------------------
+    // Incremental-sync observability. Every field is defaulted so existing
+    // construction sites and `copy(...)` calls remain source compatible.
+    //
+    // `message` intentionally no longer embeds "x/y": the progress banner
+    // appends `currentCount/totalCount` itself, and the old double counting
+    // made a 6,259-object library read like "6,200+ papers".
+    // ---------------------------------------------------------------------
+    /** True when this run re-fetched everything (explicit full sync or first sync). */
+    val isFullSync: Boolean = false,
+    /** Parsed top-level papers written by this run. */
+    val papersChanged: Int = 0,
+    /** Parsed child notes written by this run. */
+    val notesChanged: Int = 0,
+    /** Parsed attachments written by this run. */
+    val attachmentsChanged: Int = 0,
+    /** Parsed annotations written by this run. */
+    val annotationsChanged: Int = 0,
+    /** Remote keys applied through `/deleted` during this run. */
+    val deletedCount: Int = 0,
+    /** Records quarantined this run after repeated parse failures. */
+    val skippedParseCount: Int = 0,
+    /** 0 while not retrying; 1..n while a retry backoff is in progress. */
+    val retryAttempt: Int = 0,
+    /** Whole seconds the current retry backoff will wait. */
+    val retryDelaySeconds: Int = 0,
+    /**
+     * Whole seconds the engine is honouring a `Backoff` header returned on a successful
+     * response. Unlike [retryAttempt] this is a server-requested cooldown, not a failure retry,
+     * but it must still be visible (the next request is deliberately delayed).
+     */
+    val cooldownSeconds: Int = 0,
+    /** Library version (the next `since`) this run started from. */
+    val fromVersion: Long = 0L,
+    /** Target library version while running; final version once COMPLETED. */
+    val toVersion: Long = 0L
+)
+
+/**
+ * Outcome of [ZoteroSyncService.saveVerifiedApiKey]. Split instead of a `Result.failure` because
+ * "the user has not agreed yet" is a normal outcome, not an error: nothing failed and nothing was
+ * written.
+ */
+sealed interface ZoteroKeySaveOutcome {
+    /**
+     * The Key is stored. [switchedAccount] is true when it belongs to another Zotero account than
+     * the one configured before, in which case that account's local library (with its read marks
+     * and reading positions) and its downloaded PDFs were deleted.
+     */
+    data class Saved(val info: ZoteroKeyInfo, val switchedAccount: Boolean) : ZoteroKeySaveOutcome
+
+    /**
+     * Nothing was written. The Key belongs to another Zotero account than [currentUserId], the one
+     * configured right now, so storing it would delete that account's local data. Call again with
+     * `confirmedSwitchFromUserId = currentUserId` only after the user agreed to replace exactly
+     * that account; a consent that names any other account comes back here again.
+     */
+    data class ConfirmationRequired(
+        val currentUserId: String?,
+        val currentUsername: String?
+    ) : ZoteroKeySaveOutcome
+}
+
+interface ZoteroSyncService {
+    val syncProgress: StateFlow<SyncProgress>
+
+    /**
+     * Step 1 of a Key change: validates [apiKey] against `GET /keys/current` and reports whose Key
+     * it is and what it may read. Writes nothing — not the Key, not the account, not the library —
+     * so the caller can ask for confirmation before an account switch destroys local data.
+     */
+    suspend fun verifyApiKey(apiKey: String): Result<ZoteroKeyInfo>
+
+    /**
+     * Step 2 of a Key change: persists a report produced by [verifyApiKey] into [AppPreferences]
+     * (including `readOnlyVerified`, so the UI can warn about a write-enabled Key).
+     *
+     * When the Key belongs to another account than the configured one, the previous account's
+     * local library and sync watermark are dropped first, and the caller's PDF cache is told to
+     * clear as well. That deletion needs consent: [confirmedSwitchFromUserId] is the account the
+     * user agreed to replace, as [ZoteroKeySaveOutcome.ConfirmationRequired] named it, and null
+     * when the user has not agreed. The decision is made again here, against the account configured
+     * at save time, and only a consent naming that account is honoured; anything else returns
+     * [ZoteroKeySaveOutcome.ConfirmationRequired] and changes nothing, so a confirmation can never
+     * be reused for a different switch.
+     *
+     * A save that fails comes back as a failure whose message says whether the previous account's
+     * local data had already been cleared; the call never leaves the caller without an answer.
+     */
+    suspend fun saveVerifiedApiKey(
+        verified: ZoteroKeyInfo,
+        confirmedSwitchFromUserId: String?
+    ): Result<ZoteroKeySaveOutcome>
+
+    /**
+     * Incrementally (or fully when [forceFullSync] is true) synchronizes collections,
+     * items, notes, attachments, annotations, tags, and deletions from Zotero Web API v3.
+     *
+     * A full pull that does not complete is not resumed, and a routine sync does not finish it:
+     * the error stays on record and "Retry" replays the pull from the beginning.
+     */
+    suspend fun syncLibrary(forceFullSync: Boolean = false): Result<Unit>
+
+    /**
+     * The user gives up on a "re-fetch everything" that did not complete: its error stops being
+     * shown, and later runs are no longer reported as that pull's. Nothing is rolled back. The
+     * batches it persisted stay, and a full pull can be started again at any time.
+     *
+     * Returns true once the record is gone. Returns false when no such pull was pending, or when
+     * its error could not be cleared and is therefore still shown; the caller confirms nothing
+     * in either case.
+     */
+    suspend fun abandonPendingFullRefetch(): Boolean
+}
+
+// -----------------------------------------------------------------------------
+// OneDrive OAuth & File Download Contracts
+// -----------------------------------------------------------------------------
+
+data class OneDriveAccountInfo(
+    val isSignedIn: Boolean = false,
+    val displayName: String? = null,
+    val email: String? = null,
+    val expiresAtMillis: Long = 0L
+)
+
+/**
+ * Why an incoming `zoterood://oauth/callback` link was NOT accepted for an active sign-in.
+ * Pure classification: never carries URL fragments, `code`, or `state` values, so it is safe
+ * for breadcrumbs (`name`) and for mapping to static user-facing messages.
+ */
+enum class OAuthCallbackRejection {
+    /** Scheme/host/path do not belong to this app's registered redirect URI. */
+    NOT_OUR_CALLBACK,
+
+    /** No sign-in session was ever started (or it was already consumed/cancelled). */
+    NO_SESSION,
+
+    /** The 10-minute PKCE session TTL elapsed; stale transient state has been purged. */
+    EXPIRED,
+
+    /** Redirect shape is ours but the CSRF `state` does not match the active session. */
+    STATE_MISMATCH
+}
+
+/**
+ * Client-ID-bound OneDrive OAuth contract.
+ *
+ * Implementations bind the persisted access/refresh token, account profile and pending PKCE
+ * session to the Azure application (client) ID that issued them. When the configured Client ID
+ * changes, that material is invalidated before it can be used or refreshed, and any token
+ * exchange or refresh already in flight discards its response instead of writing it back.
+ * Re-saving the same Client ID (case-insensitive) keeps the current session.
+ */
+interface OneDriveAuthService {
+    val accountState: StateFlow<OneDriveAccountInfo>
+
+    /**
+     * Generates a PKCE S256 code verifier/challenge and CSRF state token, stores them in
+     * [AppPreferences] secure storage, saves [clientId], and builds an [Intent] pointing
+     * to Microsoft consumer OAuth2 authorize URL.
+     *
+     * If [clientId] differs (case-insensitively) from the Azure application that issued the
+     * persisted access/refresh token, account profile or pending PKCE session, that material is
+     * invalidated before the authorize URL is built. Re-saving the same Client ID keeps the
+     * current session, so re-authorizing or switching Microsoft accounts on one Azure app does
+     * not sign the user out first.
+     */
+    fun buildAuthorizeIntent(clientId: String): Result<Intent>
+
+    /**
+     * Returns true only while a PKCE OAuth authorization session is active and within its TTL.
+     */
+    fun hasActiveOAuthSession(): Boolean = false
+
+    /**
+     * Non-consuming constant-time pre-validation of an incoming OAuth redirect URI before
+     * bringing the app to the foreground or updating callback status flows. Verifies redirect
+     * scheme/host/path, enforces the PKCE session TTL (cleaning up stale expired state), and
+     * checks the CSRF `state` parameter without consuming an active session.
+     */
+    fun isValidPendingOAuthCallback(redirectUri: Uri): Boolean = false
+
+    /**
+     * Validates OAuth state from `zoterood://oauth/callback`, exchanges the authorization
+     * code + PKCE verifier for tokens, fetches `/me` profile info, and updates [accountState].
+     */
+    suspend fun handleAuthCallback(redirectUri: Uri): Result<OneDriveAccountInfo>
+
+    /**
+     * Returns a valid bearer access token, silently refreshing via refresh_token when near expiry.
+     */
+    suspend fun getValidAccessToken(): Result<String>
+
+    /**
+     * Forces a single-flight access token refresh (for example after Microsoft Graph returns HTTP 401
+     * before local expiry calculation).
+     */
+    suspend fun forceRefreshAccessToken(): Result<String> = getValidAccessToken()
+
+    /**
+     * Clears OneDrive tokens and resets [accountState].
+     *
+     * Implementations must also invalidate any token exchange or refresh already in progress, so
+     * a response that arrives after this call cannot write credentials back.
+     */
+    suspend fun signOut()
+
+    /**
+     * Adopts a OneDrive session that was restored outside this manager (an imported encrypted
+     * configuration backup) and rebinds this manager to the restored Client ID.
+     *
+     * [restore] performs the credential writes itself and its result is returned unchanged. It
+     * runs while the manager holds its refresh lock, and the rebind happens before the lock is
+     * released, so no token request can see the restored refresh token while the manager is still
+     * bound to the previous Client ID — the state its "Client ID changed" guard answers by wiping
+     * the session. Afterwards the first token request refreshes with the restored token instead of
+     * reporting `client_id_changed`.
+     *
+     * Deliberately separate from a cache-only account refresh: that only re-reads the account
+     * cache, and a settings save that changes the Client ID must keep invalidating the old session.
+     * Callers sign out first so an in-flight refresh cannot overwrite the restored token.
+     */
+    suspend fun <T> adoptRestoredSession(restore: () -> T): T
+
+    /**
+     * Pasted-callback sign-in channel: extracts the `zoterood://oauth/callback?...` link from
+     * arbitrary user-pasted text (browser address bar) and completes the sign-in through exactly
+     * the same validation, CSRF state check, TTL check, one-time consumption and token exchange
+     * as browser redirects. [raw] is never logged and never retained as an exception cause.
+     */
+    suspend fun handlePastedCallbackUrl(raw: String): Result<OneDriveAccountInfo>
+
+    /**
+     * Non-consuming classification of a rejected callback link (see [OAuthCallbackRejection]);
+     * returns null when [redirectUri] is an acceptable callback for the active session. Same
+     * order of checks and side effects as [isValidPendingOAuthCallback]: a state mismatch never
+     * consumes an active session, an expired session purges its transient PKCE state.
+     */
+    fun oauthCallbackRejection(redirectUri: Uri): OAuthCallbackRejection?
+
+    /**
+     * User-initiated cancel of a pending sign-in: clears ONLY the transient PKCE verifier,
+     * CSRF state and timestamp. Access/refresh tokens of an already signed-in account are kept
+     * (this is not a sign-out) unless their Client ID is no longer the configured one.
+     *
+     * An authorization-code exchange that already consumed the verifier and is waiting on the
+     * token endpoint is invalidated too, so it cannot complete the sign-in the user cancelled.
+     */
+    fun cancelPendingOAuthSession()
+
+    /**
+     * Same as [buildAuthorizeIntent] but forces `prompt=select_account` so re-authorizing or
+     * switching accounts never silently reuses the browser's current Microsoft session.
+     */
+    fun buildReauthorizeIntent(clientId: String): Result<Intent> = buildAuthorizeIntent(clientId)
+}
+
+sealed interface DownloadState {
+    data object Idle : DownloadState
+
+    data class Downloading(
+        val attachmentKey: String,
+        val bytesRead: Long,
+        val totalBytes: Long
+    ) : DownloadState {
+        val progress: Float?
+            get() = if (totalBytes > 0L) (bytesRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else null
+    }
+
+    data class Cached(
+        val attachmentKey: String,
+        val localFile: File,
+        val sizeBytes: Long
+    ) : DownloadState
+
+    data class Failed(
+        val attachmentKey: String,
+        val message: String,
+        val isNotFound: Boolean = false
+    ) : DownloadState
+}
+
+interface OneDriveFileService {
+    val downloadStates: StateFlow<Map<String, DownloadState>>
+
+    /**
+     * Resolves a readable local [File] for [attachment]:
+     * 1. Checks optional `prefs.localStorageMirrorPath/<KEY>/<filename>` if configured.
+     * 2. Checks existing local `files/pdf_cache/` file.
+     * 3. Downloads on demand from OneDrive (`<oneDriveBasePath>/<KEY>/<filename>`),
+     *    swaps atomically, updates DB cache metadata, and runs LRU eviction.
+     */
+    suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File>
+
+    /**
+     * Forces a fresh download of [attachment] from OneDrive, replacing any cached copy.
+     */
+    suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File>
+
+    /**
+     * Cancels an active download for [attachmentKey], if any.
+     */
+    fun cancelDownload(attachmentKey: String)
+}
+
+// -----------------------------------------------------------------------------
+// Local PDF Cache Management Contracts
+// -----------------------------------------------------------------------------
+
+data class CacheStats(
+    val totalBytes: Long = 0L,
+    val fileCount: Int = 0,
+    val limitBytes: Long = AppPreferences.DEFAULT_CACHE_LIMIT_BYTES,
+    val cacheDirectoryPath: String = ""
+)
+
+interface PdfCacheService {
+    suspend fun getCacheStats(): CacheStats
+
+    /**
+     * Evicts least-recently-opened cached PDFs until total cached bytes <= `prefs.cacheLimitBytes`.
+     * Returns the number of evicted files.
+     */
+    suspend fun evictIfNeeded(): Int
+
+    /**
+     * Removes the cached file for [attachmentKey] and clears its DB cache columns.
+     */
+    suspend fun removeAttachmentCache(attachmentKey: String): Boolean
+
+    /**
+     * Deletes all cached PDFs in `files/pdf_cache/` and resets DB cache metadata.
+     * Returns the number of deleted files.
+     */
+    suspend fun clearAllCache(): Int
+
+    /**
+     * Removes specific invalidated cache file paths (confined strictly within `files/pdf_cache/`)
+     * when remote attachment filenames/MD5s change or attachments are deleted during sync.
+     */
+    suspend fun removeStaleCachePaths(paths: Collection<String>): Int = 0
+
+    /**
+     * Prefetches all PDF attachments in [collectionKey] (and optionally its subcollections).
+     * Returns the count of successfully cached files.
+     */
+    suspend fun prefetchCollection(
+        collectionKey: String,
+        includeSubcollections: Boolean = true,
+        onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<Int>
+}
+
+// -----------------------------------------------------------------------------
+// External PDF & URL Opener Contracts
+// -----------------------------------------------------------------------------
+
+interface ExternalPdfOpenerService {
+    fun openPdf(context: Context, file: File, title: String? = null): Result<Unit>
+    fun openPdfWithChooser(context: Context, file: File, title: String? = null): Result<Unit>
+    fun openUrl(context: Context, url: String): Result<Unit>
+}
+
+// -----------------------------------------------------------------------------
+// Embedded PDF Reader & Main UI Collaboration Contracts
+// -----------------------------------------------------------------------------
+
+data class PdfDocumentSession(
+    val itemKey: String,
+    val itemTitle: String,
+    val activeAttachment: AttachmentEntity,
+    val filePath: String,
+    val alternateAttachments: List<AttachmentEntity> = emptyList(),
+    val initialPage: Int = activeAttachment.lastReadPage.coerceAtLeast(0),
+    /**
+     * True once the reader has reported a page for [activeAttachment] in this session (a settled
+     * page, or the exit / switch / reload flush). Only a session that has not landed yet opens at
+     * [initialPage]; after that, a rebuilt reader (Activity recreation) or an in-reader redownload
+     * resumes `activeAttachment.lastReadPage` instead of jumping back to the open-time page.
+     */
+    val hasLanded: Boolean = false,
+    val showSplitNotes: Boolean = false,
+    /**
+     * The user's saved two-page-spread choice for this item. The reader still only renders the
+     * spread on a wide enough window, but the choice must survive closing and reopening the
+     * reader, not just a fold/unfold recomposition.
+     */
+    val showTwoPageSpread: Boolean = false,
+    /**
+     * Bumped after an in-reader redownload so the renderer re-opens the same path instead of
+     * showing the stale document/error page (file path and attachment key do not change).
+     */
+    val reloadToken: Long = 0L
+)
+
+data class PdfReaderUiCallbacks(
+    val onClose: () -> Unit,
+    val onPageChanged: (attachmentKey: String, pageIndex: Int, totalPages: Int) -> Unit,
+    val onSwitchAttachment: (targetAttachment: AttachmentEntity, currentPageIndex: Int) -> Unit,
+    val onOpenExternal: (file: File) -> Unit,
+    val onToggleNightInvert: (enabled: Boolean) -> Unit,
+    val onToggleSplitNotes: (enabled: Boolean) -> Unit,
+    /** Persist the user's two-page-spread choice so reopening the item restores it. */
+    val onToggleTwoPageSpread: (enabled: Boolean) -> Unit = {}
+)
+
+// -----------------------------------------------------------------------------
+// Application Dependency Container Contract
+// -----------------------------------------------------------------------------
+
+interface AppDependencies {
+    val database: AppDatabase
+    val prefs: AppPreferences
+    /** User-facing text for everything built without a Composable; follows the system language. */
+    val strings: AppStrings
+    val zoteroSync: ZoteroSyncService
+    val oneDriveAuth: OneDriveAuthService
+    val oneDriveFiles: OneDriveFileService
+    val pdfCache: PdfCacheService
+    val externalOpener: ExternalPdfOpenerService
+}

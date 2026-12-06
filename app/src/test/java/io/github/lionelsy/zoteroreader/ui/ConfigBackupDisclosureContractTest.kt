@@ -1,0 +1,214 @@
+package io.github.lionelsy.zoteroreader.ui
+
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
+import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupDisclosureCopy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * The configuration backup dialogs describe the file as what it is: a credential file. The copy
+ * lives in `strings_settings.xml` (the shared warning and export inventory) and in
+ * [ConfigBackupDisclosureCopy.importEffects] (the import effects sentence), so the wording itself
+ * is asserted here through [ResourceFileAppStrings]; the rest pins that both dialogs actually show
+ * it, as a warning, and that the reassuring half-sentence it replaces is gone.
+ *
+ * Source-level checks are used for the wiring only, because the dialogs are Compose and cannot be
+ * rendered on a plain JVM.
+ */
+class ConfigBackupDisclosureContractTest {
+
+    private val strings = ResourceFileAppStrings()
+
+    private fun source(relativePath: String): String {
+        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
+        assertTrue("missing source file: ${file.absolutePath}", file.exists())
+        return file.readText().replace("\r\n", "\n")
+    }
+
+    private fun blockBetween(text: String, startMarker: String, endMarker: String): String {
+        val start = text.indexOf(startMarker)
+        assertTrue("missing source marker: $startMarker", start >= 0)
+        val end = text.indexOf(endMarker, start + startMarker.length)
+        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
+        return text.substring(start, end)
+    }
+
+    /** The facts both dialogs have to agree on. */
+    private val sharedFacts = listOf(
+        "Zotero API Key",
+        "长期刷新令牌",
+        "相当于登录状态",
+        "任何拿到这个文件又知道密码的人",
+        "以只读方式查看"
+    )
+
+    @Test
+    fun exportDisclosure_namesTheCredentialsTheFileHolds_andWhatALeakedFileAllows() {
+        val facts = strings[R.string.settings_backup_secret_facts_export]
+        assertTrue(facts.contains("备份文件里有已保存的 Zotero API Key 和 OneDrive 的长期刷新令牌"))
+        assertTrue(
+            "whoever holds the file and the passphrase can read the OneDrive",
+            facts.contains("任何拿到这个文件又知道密码的人") &&
+                facts.contains("以只读方式查看你 OneDrive 里的文件")
+        )
+        assertTrue(facts.contains("访问你的 Zotero 文库"))
+
+        val advice = strings[R.string.settings_backup_advice_export]
+        assertTrue("a strong passphrase used for nothing else", advice.contains("只用于此处的强密码"))
+        assertTrue("file and passphrase kept apart", advice.contains("不要把备份文件和密码放在一起保管"))
+
+        val details = strings[R.string.settings_backup_details_export]
+        assertTrue(
+            "the complete inventory, with the token named as long-lived",
+            details.contains("Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好")
+        )
+        assertTrue(details.contains("AES-256-GCM"))
+        assertTrue("a forgotten passphrase cannot be recovered", details.contains("忘记后无法恢复"))
+    }
+
+    @Test
+    fun exportDisclosure_matchesWhatTheExportActuallyWrites() {
+        val prefs = AppPreferences.createForTesting(strings = ResourceFileAppStrings())
+        prefs.zoteroApiKey = "zotero-key-of-the-test"
+        prefs.oneDriveClientId = "client-of-the-test"
+        prefs.oneDriveRefreshToken = "refresh-token-of-the-test"
+        prefs.oneDriveAccessToken = "access-token-of-the-test"
+
+        val exported = ConfigBackupManager.capture(prefs, nowMillis = 1L)
+
+        // The dialog says the file holds the Zotero API Key and the OneDrive refresh token: it does.
+        assertEquals("zotero-key-of-the-test", exported.zotero?.apiKey)
+        assertEquals("refresh-token-of-the-test", exported.oneDrive?.refreshToken)
+        assertEquals("client-of-the-test", exported.oneDrive?.clientId)
+    }
+
+    @Test
+    fun importDisclosure_statesTheSameFactsAndKeepsItsTruthfulEffectsText() {
+        val facts = ConfigBackupDisclosureCopy.importEffects(strings)
+        assertTrue(facts.contains(ZoteroAccountSwitchCopy.clearedLocalData(strings)))
+        assertTrue(facts.contains("覆盖当前配置"))
+        assertTrue(facts.contains("会先弹窗确认，确认后才清除"))
+        // The import names the token the same way the export does.
+        assertTrue(facts.contains("Zotero API Key、OneDrive 登录（长期刷新令牌，备份里有登录时）"))
+        assertTrue(strings[R.string.settings_backup_advice_import].contains("把它和密码分开保管"))
+    }
+
+    @Test
+    fun exportAndImportAgreeOnTheFactsAboutTheFile() {
+        val export = strings[R.string.settings_backup_secret_facts_export]
+        val import = strings[R.string.settings_backup_secret_facts_import]
+        sharedFacts.forEach { fact ->
+            assertTrue("export must state: $fact", export.contains(fact))
+            assertTrue("import must state the same: $fact", import.contains(fact))
+        }
+    }
+
+    @Test
+    fun neitherDialogClaimsMoreSafetyThanTheFileHas() {
+        val allCopy = listOf(
+            strings[R.string.settings_backup_warning_title_export],
+            strings[R.string.settings_backup_warning_title_import],
+            strings[R.string.settings_backup_secret_facts_export],
+            strings[R.string.settings_backup_advice_export],
+            strings[R.string.settings_backup_details_export],
+            strings[R.string.settings_backup_secret_facts_import],
+            strings[R.string.settings_backup_advice_import],
+            ConfigBackupDisclosureCopy.importEffects(strings)
+        )
+        allCopy.forEach { text ->
+            for (overclaim in listOf("才能恢复", "不会被删除", "本地文库与 PDF 未被修改", "无法破解", "绝对安全")) {
+                assertFalse("overclaim \"$overclaim\" in: $text", text.contains(overclaim))
+            }
+        }
+
+        // "Read-only" is a statement about the OneDrive grant only. The Zotero Key's permissions
+        // are whatever the user gave the Key, so the copy never calls that access read-only.
+        listOf(
+            strings[R.string.settings_backup_secret_facts_export],
+            strings[R.string.settings_backup_secret_facts_import]
+        )
+            .flatMap { it.split("。") }
+            .filter { it.contains("只读") }
+            .forEach { sentence ->
+                assertTrue("every read-only statement is about OneDrive: $sentence", sentence.contains("OneDrive"))
+            }
+    }
+
+    /** A `stringResource(R.string.<name>)` call, allowing the named `id =` argument too. */
+    private fun resourceCall(name: String) =
+        Regex("""stringResource\(\s*(?:id\s*=\s*)?R\.string\.$name\s*\)""")
+
+    @Test
+    fun bothDialogsOpenWithTheWarningBuiltFromTheSharedCopy() {
+        val settings = source("ui/settings/SettingsScreen.kt")
+        val dialog = blockBetween(
+            settings,
+            "mode?.takeIf { accountSwitch == null }?.let { currentMode ->",
+            "confirmButton = {"
+        )
+
+        // The warning comes first, ahead of the passphrase field, and on both paths. The export
+        // branch is found from the first warning call: the dialog title has its own `if (isExport)`
+        // block and must not be mistaken for it.
+        val firstWarning = dialog.indexOf("ConfigBackupSecretWarning(")
+        assertTrue("missing ConfigBackupSecretWarning call", firstWarning >= 0)
+        val exportBranch = dialog.substring(
+            dialog.lastIndexOf("if (isExport) {", firstWarning),
+            dialog.indexOf("} else {", firstWarning)
+        )
+        // Everything from the export warning's last line up to the confirm button is the import side.
+        val importBranch = dialog.substring(
+            dialog.indexOf("advice = stringResource(R.string.settings_backup_advice_export)")
+        )
+        assertEquals(2, Regex("""ConfigBackupSecretWarning\(""").findAll(dialog).count())
+        assertTrue(
+            "export warning title, facts and advice",
+            resourceCall("settings_backup_warning_title_export").containsMatchIn(exportBranch) &&
+                resourceCall("settings_backup_secret_facts_export").containsMatchIn(exportBranch) &&
+                resourceCall("settings_backup_advice_export").containsMatchIn(exportBranch)
+        )
+        assertTrue(
+            "import warning title, facts and advice",
+            resourceCall("settings_backup_warning_title_import").containsMatchIn(importBranch) &&
+                resourceCall("settings_backup_secret_facts_import").containsMatchIn(importBranch) &&
+                resourceCall("settings_backup_advice_import").containsMatchIn(importBranch)
+        )
+        assertTrue(dialog.indexOf("ConfigBackupSecretWarning(") < dialog.indexOf("OutlinedTextField("))
+
+        // The body text is the shared copy too…
+        assertTrue(
+            "the body text under the warning is the shared copy",
+            Regex(
+                """text = if \(isExport\) \{\s+""" +
+                    """stringResource\(\s*(?:id = )?R\.string\.settings_backup_details_export\s*\)\s+""" +
+                    """\} else \{\s+ConfigBackupDisclosureCopy\.importEffects\(strings\)\s+\},"""
+            ).containsMatchIn(dialog)
+        )
+        // …and the reassuring half-sentence it replaces is gone from the screen.
+        assertFalse(settings.contains("只有输入同一密码才能恢复"))
+        assertFalse(settings.contains("登录刷新令牌和阅读偏好"))
+    }
+
+    @Test
+    fun theWarningIsDrawnAsAWarning_notAsGreyBodyText() {
+        val warning = blockBetween(
+            source("ui/settings/ConfigBackupDisclosure.kt"),
+            "internal fun ConfigBackupSecretWarning(",
+            "\n}\n"
+        )
+        assertTrue("warning surface", warning.contains("color = extended.warningBg"))
+        assertTrue("warning border", warning.contains("border = BorderStroke(1.dp, extended.warningBorder)"))
+        assertTrue("warning icon, so the state is not carried by tint alone", warning.contains("Icons.Rounded.WarningAmber"))
+        assertTrue("title in the warning colour", warning.contains("color = extended.warningText"))
+        // The facts and advice are separate paragraphs in the theme's body style.
+        assertTrue(warning.contains("text = facts,"))
+        assertTrue(warning.contains("text = advice,"))
+    }
+}

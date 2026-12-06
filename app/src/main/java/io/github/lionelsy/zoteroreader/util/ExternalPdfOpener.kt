@@ -1,0 +1,189 @@
+package io.github.lionelsy.zoteroreader.util
+
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.onedrive.OneDrivePathEncoder
+import io.github.lionelsy.zoteroreader.domain.ExternalPdfOpenerService
+import io.github.lionelsy.zoteroreader.domain.OAuthConstants
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.File
+import java.io.FileNotFoundException
+
+/**
+ * Secondary read-only external PDF & URL opener invoked on demand from the embedded reader's
+ * overflow ("More") menu or item detail screen.
+ *
+ * Security guarantees:
+ * - Serves local PDFs exclusively via AndroidX [FileProvider] (`${packageName}.fileprovider`)
+ *   with strictly read-only permission (`Intent.FLAG_GRANT_READ_URI_PERMISSION`, never write).
+ * - Restricts [openUrl] strictly to `http://` and `https://` schemes (with bare DOI auto-resolution
+ *   to `https://doi.org/...`), rejecting `file://`, `content://`, `javascript:`, or `intent:`.
+ */
+class ExternalPdfOpener() : ExternalPdfOpenerService {
+
+    override fun openPdf(context: Context, file: File, title: String?): Result<Unit> = runCatching {
+        val intent = buildReadOnlyPdfIntent(context, file, title)
+        try {
+            context.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            throw ActivityNotFoundException(
+                context.getString(R.string.reader_external_pdf_app_missing)
+            ).apply { initCause(e) }
+        }
+    }
+
+    override fun openPdfWithChooser(context: Context, file: File, title: String?): Result<Unit> = runCatching {
+        val baseIntent = buildReadOnlyPdfIntent(context, file, title)
+        val chooserTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: runCatching { context.getString(R.string.choose_pdf_reader) }.getOrDefault("Open PDF with")
+        val chooser = Intent.createChooser(baseIntent, chooserTitle).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        try {
+            context.startActivity(chooser)
+        } catch (e: ActivityNotFoundException) {
+            throw ActivityNotFoundException(
+                context.getString(R.string.reader_external_pdf_chooser_app_missing)
+            ).apply { initCause(e) }
+        }
+    }
+
+    override fun openUrl(context: Context, url: String): Result<Unit> = runCatching {
+        val normalizedUrl = normalizeSafeExternalUrl(url)
+            ?: throw IllegalArgumentException(context.getString(R.string.reader_external_url_unsupported))
+
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalizedUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        try {
+            context.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            throw ActivityNotFoundException(
+                context.getString(R.string.reader_external_browser_missing)
+            ).apply { initCause(e) }
+        }
+    }
+
+    private fun buildReadOnlyPdfIntent(context: Context, file: File, title: String?): Intent {
+        if (!file.exists() || !file.isFile || !file.canRead()) {
+            throw FileNotFoundException(
+                context.getString(R.string.reader_external_pdf_unreadable, file.name)
+            )
+        }
+
+        val uri = resolveShareableUri(context, file)
+        return Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, MIME_PDF)
+            // Strictly read-only URI permission; never grant write access.
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = ClipData.newUri(context.contentResolver, title ?: file.name, uri)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+    }
+
+    /**
+     * Ensures [file] resides inside a FileProvider-covered path (`files/pdf_cache/`).
+     *
+     * Callers on the main thread (e.g. [io.github.lionelsy.zoteroreader.ui.MainViewModel]) SHOULD invoke this
+     * on `Dispatchers.IO` beforehand so copying an external mirror PDF into
+     * `files/pdf_cache/external_preview/` never blocks the UI thread.
+     */
+    fun prepareShareableFile(context: Context, file: File): File {
+        if (!file.exists() || !file.isFile || !file.canRead()) {
+            throw FileNotFoundException(
+                context.getString(R.string.reader_external_pdf_unreadable_prepare, file.name)
+            )
+        }
+        val authority = "${context.packageName}${OAuthConstants.FILE_PROVIDER_SUFFIX}"
+        val alreadyCovered = runCatching {
+            FileProvider.getUriForFile(context, authority, file)
+        }.isSuccess
+        if (alreadyCovered) return file
+
+        // File comes from an external local mirror outside files/pdf_cache/.
+        // Stage a read-only preview copy inside non-hidden files/pdf_cache/external_preview/
+        // so FileProvider exposes it securely AND PdfCacheEvictor counts & LRU-evicts it.
+        val cacheRoot = File((context.applicationContext ?: context).filesDir, OAuthConstants.PDF_CACHE_DIR_NAME)
+        val previewDir = File(cacheRoot, EXTERNAL_PREVIEW_SUBDIR)
+        if (!previewDir.exists()) {
+            previewDir.mkdirs()
+        }
+        val safeName = OneDrivePathEncoder.sanitizeLocalFilename(
+            filename = file.name,
+            fallbackKey = "document",
+            isPdf = true
+        )
+        val stagedFile = OneDrivePathEncoder.ensureWithinDirectory(
+            previewDir,
+            File(previewDir, safeName)
+        )
+        // Clean older staged previews so repeated external opens never accumulate unboundedly.
+        val stagedCanonical = runCatching { stagedFile.canonicalFile }.getOrNull()
+        previewDir.listFiles()?.forEach { older ->
+            val same = runCatching { older.canonicalFile == stagedCanonical }.getOrDefault(false)
+            if (!same) {
+                runCatching { older.deleteRecursively() }
+            }
+        }
+        file.copyTo(stagedFile, overwrite = true)
+        return stagedFile
+    }
+
+    private fun resolveShareableUri(context: Context, file: File): Uri {
+        val authority = "${context.packageName}${OAuthConstants.FILE_PROVIDER_SUFFIX}"
+        val shareableFile = prepareShareableFile(context, file)
+        return FileProvider.getUriForFile(context, authority, shareableFile)
+    }
+
+    companion object {
+        private const val MIME_PDF = "application/pdf"
+        internal const val EXTERNAL_PREVIEW_SUBDIR = "external_preview"
+        private val DOI_PREFIX_REGEX = Regex("""^doi:\s*(10\.\d{4,9}/\S+)$""", RegexOption.IGNORE_CASE)
+        private val BARE_DOI_REGEX = Regex("""^10\.\d{4,9}/\S+$""")
+        private val BARE_DOMAIN_REGEX = Regex(
+            """^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}(?:[/?#]\S*)?$"""
+        )
+
+        /**
+         * Normalizes user-provided URLs, bare DOIs (`10.xxxx/...`, `doi:10.xxxx/...`), or bare
+         * hostnames (`www.example.org/...`), and strictly enforces RFC-valid `http://` or `https://`
+         * URLs with a non-empty host, no embedded credentials, and no control characters.
+         */
+        internal fun normalizeSafeExternalUrl(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.any { ch -> ch.code < 0x20 || ch.code == 0x7F }) return null
+
+            val doiPrefixed = DOI_PREFIX_REGEX.matchEntire(trimmed)
+            val candidate = when {
+                doiPrefixed != null -> "https://doi.org/${doiPrefixed.groupValues[1]}"
+                BARE_DOI_REGEX.matches(trimmed) -> "https://doi.org/$trimmed"
+                trimmed.startsWith("https://", ignoreCase = true) ||
+                    trimmed.startsWith("http://", ignoreCase = true) -> trimmed
+                !trimmed.contains(':') && BARE_DOMAIN_REGEX.matches(trimmed) -> "https://$trimmed"
+                else -> return null
+            }
+
+            if (candidate.any { it.isWhitespace() }) return null
+            val parsed = candidate.toHttpUrlOrNull() ?: return null
+            if (parsed.scheme != "http" && parsed.scheme != "https") return null
+            if (parsed.host.isBlank()) return null
+            if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
+            return candidate
+        }
+    }
+}

@@ -1,0 +1,190 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      区域 viewmodel（ui/MainViewModel.kt、ui/MainScreen.kt、ui/OAuthBrowserLauncher.kt、ZoteroOdApp.kt）的用户可见文案：中文默认资源。
+      英文在 app/src/main/res/values-en/ 的同名文件里，逐条同名、同顺序、同占位符。
+      新增与修改的约定见 CONTRIBUTING.md「界面文案」。
+      每条资源的取值由 app/src/test/resources/i18n/viewmodel_expected.tsv 冻结（MigratedResourceValuesTest）。
+    -->
+
+    <!-- 导航筛选标题 NavigationFilter.displayTitle -->
+    <string name="viewmodel_navigation_all_items">全部文献</string>
+    <string name="viewmodel_navigation_unread">未读文献</string>
+    <string name="viewmodel_navigation_recently_read">最近阅读</string>
+    <string name="viewmodel_navigation_cached_offline">已缓存离线</string>
+    <string name="viewmodel_navigation_all_notes">全部笔记</string>
+
+    <!-- 排序菜单 ItemSortOrder.label -->
+    <string name="viewmodel_sort_date_added">最近添加</string>
+    <string name="viewmodel_sort_year_desc">发表年份</string>
+    <string name="viewmodel_sort_title_asc">标题 A–Z</string>
+
+    <!-- Zotero Key 验证状态 ZoteroKeyValidationUiState.Validating -->
+    <string name="viewmodel_zotero_key_validating">正在验证…</string>
+
+    <!-- 集合预取结束摘要 prefetchSummary -->
+    <plurals name="viewmodel_prefetch_summary_available">
+        <item quantity="other">离线可用 %1$s 个（缓存 %2$s + 本地文件夹 %3$s）</item>
+    </plurals>
+    <plurals name="viewmodel_prefetch_summary_evicted">
+        <item quantity="other">已按缓存上限淘汰 %1$s 个</item>
+    </plurals>
+    <plurals name="viewmodel_prefetch_summary_failed">
+        <item quantity="other">失败 %1$s 个</item>
+    </plurals>
+    <string name="viewmodel_prefetch_summary_separator">；</string>
+    <string name="viewmodel_prefetch_summary_header">「%1$s」%2$s</string>
+
+    <!-- 通用恢复提示与列表/详情加载失败 -->
+    <string name="viewmodel_coroutine_recovered">出了点问题，已恢复；若反复出现请到「设置」查看诊断信息</string>
+    <string name="viewmodel_library_load_failed">文献列表加载失败，请重新打开 App</string>
+    <string name="viewmodel_item_details_unavailable">这篇文献的详情暂时读不出来，请重新点选</string>
+
+    <!-- OneDrive 登录回调处理 -->
+    <string name="viewmodel_onedrive_finishing_sign_in">正在完成 OneDrive 登录…</string>
+    <string name="viewmodel_onedrive_stale_result_cleared">已忽略清除前发起的 OneDrive 登录结果，登录信息已再次清除</string>
+    <string name="viewmodel_microsoft_account">Microsoft 账号</string>
+    <string name="viewmodel_onedrive_connected">OneDrive 已连接：%1$s</string>
+    <string name="viewmodel_onedrive_stale_result_ignored">已忽略清除前发起的 OneDrive 登录结果</string>
+    <string name="viewmodel_onedrive_sign_in_cancelled">已取消 OneDrive 登录</string>
+    <string name="viewmodel_onedrive_paste_link_hint">请先粘贴浏览器地址栏里的链接</string>
+    <string name="viewmodel_onedrive_busy">正在处理另一个登录结果，请稍候…</string>
+    <string name="viewmodel_onedrive_not_callback_link">没有识别到登录链接：请复制以 zoterood://oauth/callback 开头的完整地址</string>
+
+    <!-- 笔记加载失败 -->
+    <string name="viewmodel_note_unavailable">这条笔记可能已删除，或暂时读不出来</string>
+
+    <!-- 本地文件夹不可用说明 showLocalFolderUnavailable -->
+    <string name="viewmodel_local_folder_permission_revoked">本地文件夹「%1$s」的读取权限已失效，请到「设置」重新选择文件夹（或登录 OneDrive）</string>
+    <string name="viewmodel_local_folder_unavailable">本地文件夹「%1$s」当前无法访问（授权仍在，但提供方不可用或文件夹已移动），请到「设置」重新选择文件夹</string>
+    <string name="viewmodel_local_folder_direct_unreadable">系统不允许读取本地文件夹「%1$s」，请到「设置」重新选择（或登录 OneDrive）</string>
+    <string name="viewmodel_local_folder_checking">正在检查本地文件夹权限，请稍后再试</string>
+    <string name="viewmodel_local_folder_temporarily_unavailable">本地文件夹暂时不可用，请到「设置」重新选择文件夹（或登录 OneDrive）</string>
+    <string name="viewmodel_action_open_settings">去设置</string>
+
+    <!-- 附件与外部打开 -->
+    <string name="viewmodel_attachment_switch_failed">切换附件失败</string>
+    <string name="viewmodel_external_pdf_prepare_failed">无法准备用外部应用打开的 PDF</string>
+    <string name="viewmodel_external_pdf_reader_not_found">未找到可用的外部 PDF 阅读器</string>
+    <string name="viewmodel_attachment_source_local_folder">本地文件夹</string>
+    <string name="viewmodel_attachment_source_local_folder_mirror">本地文件夹</string>
+    <string name="viewmodel_attachment_reloaded">已重新读取（%1$s）：%2$s</string>
+    <string name="viewmodel_attachment_reload_failed">重新读取失败（%1$s）</string>
+    <string name="viewmodel_pdf_cache_removed">已清除这个 PDF 的离线缓存</string>
+    <string name="viewmodel_pdf_cache_absent">这个 PDF 没有离线缓存</string>
+    <string name="viewmodel_external_link_failed">无法打开外部链接</string>
+
+    <!-- 离线缓存任务 -->
+    <string name="viewmodel_prefetch_already_running">已有离线缓存任务正在进行</string>
+    <string name="viewmodel_prefetch_failed">离线缓存失败</string>
+    <string name="viewmodel_prefetch_cancelled">已取消离线缓存</string>
+
+    <!-- Zotero Key 保存与同步 -->
+    <string name="viewmodel_zotero_key_change_blocked_sync">同步进行中，完成后再更换 API Key</string>
+    <string name="viewmodel_zotero_key_paste_hint">请先粘贴 Zotero API Key</string>
+    <string name="viewmodel_zotero_key_read_only_verified">只读验证通过</string>
+    <string name="viewmodel_zotero_key_saved_with_write_access">已保存（检测到写权限，建议换用只读 Key）</string>
+    <string name="viewmodel_zotero_connected">Zotero 已连接：%1$s · %2$s</string>
+    <string name="viewmodel_zotero_key_validation_failed">API Key 验证失败，请检查网络或 Key 的权限</string>
+    <string name="viewmodel_zotero_key_switch_blocked_sync">同步进行中，完成后再更换 API Key</string>
+    <string name="viewmodel_zotero_key_switching_account">正在切换账号…</string>
+    <string name="viewmodel_zotero_key_missing">请先在设置中配置 Zotero API Key</string>
+    <string name="viewmodel_zotero_sync_failed">Zotero 同步失败</string>
+    <string name="viewmodel_action_retry">重试</string>
+    <!-- %1$s: the Settings action that starts a full pull (settings_sync_full_again) -->
+    <string name="viewmodel_sync_full_refetch_abandoned">已放弃未完成的全量重拉；需要时可在设置里点「%1$s」</string>
+
+    <!-- OneDrive 与本地文件夹设置结果 -->
+    <string name="viewmodel_onedrive_path_saved">OneDrive 路径配置已保存</string>
+    <string name="viewmodel_local_folder_disabled">已取消使用本地文件夹，PDF 将从 OneDrive 下载</string>
+    <string name="viewmodel_local_folder_connected">已连接本地文件夹，打开 PDF 时优先从本地读取</string>
+    <string name="viewmodel_action_reselect_folder">重新选择</string>
+    <string name="viewmodel_local_folder_disabled_cleared">已取消使用本地文件夹，PDF 将从 OneDrive 下载</string>
+    <string name="viewmodel_onedrive_client_id_required">请先填写 Azure 应用 ID</string>
+    <string name="viewmodel_onedrive_signed_out">已退出 OneDrive 账号</string>
+
+    <!-- 导入配置的前置条件 -->
+    <string name="viewmodel_config_import_blocked_sync">同步进行中，完成后再导入配置</string>
+    <string name="viewmodel_config_import_blocked_key_validation">正在验证 Zotero Key，完成后再导入配置</string>
+    <string name="viewmodel_config_import_blocked_pending_switch">请先确认或取消更换 Zotero Key，再导入配置</string>
+    <string name="viewmodel_config_import_blocked_sign_in">OneDrive 登录进行中，请先完成或取消</string>
+
+    <!-- 缓存上限与清空缓存 -->
+    <plurals name="viewmodel_cache_limit_updated">
+        <item quantity="other">缓存上限已更新，已自动清理 %1$s 个较早 PDF</item>
+    </plurals>
+    <plurals name="viewmodel_pdf_cache_cleared">
+        <item quantity="other">已清空离线缓存（共移除 %1$s 个文件）</item>
+    </plurals>
+
+    <!-- 清除全部数据 -->
+    <string name="viewmodel_clear_aborted_writers">清除已中止：无法停止后台任务，请重试或重启 App 后再清除</string>
+    <string name="viewmodel_clear_aborted_sync">清除已中止：无法停止同步，请重试或重启 App 后再清除</string>
+    <string name="viewmodel_clear_aborted_oauth">清除已中止：登录回调仍在处理，请稍后重试</string>
+    <string name="viewmodel_clear_start_refused">清除没有开始：无法保存清除进度，请检查手机存储空间后重试</string>
+    <string name="viewmodel_clear_resumed_complete">上次未完成的清除已继续完成：登录信息、文件夹授权、本地文库与 PDF 都已删除</string>
+    <string name="viewmodel_clear_note_remains">清除进度记录没能删除：下次启动时应用会再清除一次全部数据，在此之前重新登录或同步的内容也会被删除</string>
+    <string name="viewmodel_clear_step_release_folder_grant">释放文件夹授权</string>
+    <string name="viewmodel_clear_step_sign_out_onedrive">退出 OneDrive</string>
+    <string name="viewmodel_clear_step_clear_credentials">清除登录信息</string>
+    <string name="viewmodel_clear_credentials_may_remain">凭据可能仍残留在磁盘</string>
+    <string name="viewmodel_clear_step_clear_pdf_cache">清空离线缓存</string>
+    <string name="viewmodel_clear_step_clear_library">清空本地文库</string>
+    <plurals name="viewmodel_clear_suffix_pdfs">
+        <item quantity="other">，并清理 %1$s 个离线 PDF</item>
+    </plurals>
+    <string name="viewmodel_clear_success">已清除全部登录信息、文件夹授权与本地文库数据%1$s</string>
+    <string name="viewmodel_clear_problem_credentials">登录信息清除（%1$s）</string>
+    <string name="viewmodel_clear_problem_separator">、</string>
+    <string name="viewmodel_clear_incomplete">清除未完全完成：%1$s；后台任务已停止，请重试或重启 App 后再清除</string>
+
+    <!-- 首次使用/设置引导动作 -->
+    <string name="viewmodel_action_open_settings_hint">去设置</string>
+    <string name="viewmodel_action_open_settings_onedrive">去设置</string>
+
+    <!-- 附件失败的分前缀拼接；是否给「去设置」按异常类型判断（attachmentFailureNeedsOneDriveSettings），不读消息文字 -->
+    <string name="viewmodel_attachment_load_failed">附件加载失败，请检查 OneDrive 连接与路径配置</string>
+    <string name="viewmodel_attachment_failure_with_prefix">%1$s：%2$s</string>
+    <string name="viewmodel_action_reselect_folder_attachment">重新选择</string>
+    <string name="viewmodel_action_open_settings_attachment">去设置</string>
+
+    <!-- main 输入区共享的固定提示 -->
+    <string name="viewmodel_clearing_in_progress">正在清除本地数据，请稍候…</string>
+    <string name="viewmodel_config_import_account_mismatch">这个备份属于另一个 Zotero 账号，需要先确认才会清除本地数据；请重新导入并确认</string>
+    <string name="viewmodel_detail_selection_loading">正在加载所选文献，请稍后再试</string>
+    <string name="viewmodel_annotation_attachment_unavailable">批注所属 PDF 不可用</string>
+    <string name="viewmodel_onedrive_not_signed_in">还没有完成 OneDrive 登录，请到「设置」登录 OneDrive 后再试</string>
+    <string name="viewmodel_onedrive_source_not_configured">还没有连接 PDF 来源，请到「设置」填写 OneDrive 应用 ID 并登录（文献与笔记不受影响）</string>
+
+    <!-- OAuthBrowserLauncher：浏览器显示名与选择器标题 -->
+    <string name="viewmodel_oauth_browser_vivo">vivo 浏览器</string>
+    <string name="viewmodel_oauth_browser_vivo_legacy">vivo 浏览器（旧版）</string>
+    <string name="viewmodel_oauth_chooser_title">选择浏览器打开 Microsoft 登录页</string>
+
+    <!-- ZoteroOdApp：回调被拒绝的原因说明与登录失败 -->
+    <string name="viewmodel_oauth_rejection_not_our_callback">链接不是本应用的登录结果（应以 zoterood://oauth/callback 开头）</string>
+    <string name="viewmodel_oauth_rejection_no_session">没有进行中的 OneDrive 登录，或已超过 10 分钟。请先点「登录 OneDrive」，再粘贴最新的链接</string>
+    <string name="viewmodel_oauth_rejection_expired">本次登录已超过 10 分钟，请重新点击「登录 OneDrive」后再试</string>
+    <string name="viewmodel_oauth_rejection_state_mismatch">链接与本次登录不匹配（可能复制了旧的链接）。请重新点击「登录 OneDrive」，完成后立即复制最新地址</string>
+    <string name="viewmodel_onedrive_sign_in_failed">OneDrive 登录验证失败，请重试</string>
+    <string name="viewmodel_onedrive_sign_in_failed_unexpected">OneDrive 登录验证失败，请重试</string>
+
+    <!-- MainScreen：阅读器无障碍标题、本地文件夹选择与 OneDrive PDF 切换提示 -->
+    <string name="viewmodel_reader_pane_title_note">笔记全屏阅读</string>
+    <string name="viewmodel_reader_pane_title_pdf">PDF 阅读器</string>
+    <string name="viewmodel_local_folder_not_selected">还没有选择本地文件夹；可在设置 → OneDrive 卡片展开「本地文件夹 PDF（可选）」后重新选择</string>
+    <string name="viewmodel_local_folder_unreadable">原先选择的本地文件夹当前不可读（授权可能已失效）；请在设置里重新选择，或改为登录 OneDrive</string>
+    <string name="viewmodel_local_folder_kept">已保留原先选择的本地文件夹</string>
+    <string name="viewmodel_local_folder_busy">同步或清除进行中，完成后再选择本地文件夹</string>
+    <string name="viewmodel_onedrive_busy_connect">同步或清除进行中，完成后再连接 OneDrive</string>
+    <string name="viewmodel_onedrive_client_id_missing">请先在设置中填写 Azure 应用 ID（Client ID），再点「登录 OneDrive」</string>
+    <string name="viewmodel_pane_title_settings">设置</string>
+    <string name="viewmodel_pdf_switch_unnamed_target">另一个 PDF</string>
+    <string name="viewmodel_pdf_switch_downloading_total">正在下载%1$s · %2$s / %3$s</string>
+    <string name="viewmodel_pdf_switch_downloading">正在下载%1$s · %2$s</string>
+    <string name="viewmodel_pdf_switch_reading_local">正在读取本地副本%1$s…</string>
+    <string name="viewmodel_pdf_switch_fetching_onedrive">正在从 OneDrive 获取%1$s…</string>
+    <string name="viewmodel_pdf_switch_cancel">取消切换</string>
+    <string name="viewmodel_onedrive_no_browser">没有可用的浏览器，打不开 OneDrive 登录页</string>
+    <string name="viewmodel_onedrive_launch_failed">无法启动 OneDrive 登录</string>
+</resources>

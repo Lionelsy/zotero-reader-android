@@ -1,0 +1,573 @@
+package io.github.lionelsy.zoteroreader.data.db
+
+import android.content.Context
+import androidx.room.Room
+import androidx.room.testing.MigrationTestHelper
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Migration coverage for [AppDatabase] that runs against the **real Android SQLite** engine
+ * (framework `SQLiteDatabase` via `SupportSQLiteDatabase`), not Robolectric or a desktop JDBC
+ * substitute. It exercises the exact schema versions exported to `app/schemas`
+ * (`io.github.lionelsy.zoteroreader.data.db.AppDatabase/1.json`, `2.json`, `3.json`) through
+ * [MigrationTestHelper], which is mounted as androidTest assets by `app/build.gradle.kts`
+ * (`androidTest.assets.srcDir("$projectDir/schemas")`).
+ *
+ * Both supported upgrade paths are covered:
+ *  - v1 -> v3 (fresh installs from the first release): `MIGRATION_1_2` + `MIGRATION_2_3`
+ *  - v2 -> v3 (installs that already have the v2 indices): `MIGRATION_2_3`
+ *
+ * The assertions pin the guarantees the migrations promise:
+ *  - local read state (`isRead`, `lastReadAt`) survives untouched,
+ *  - per-PDF reading position (`lastReadPage`, `totalPages`) and cache pointers
+ *    (`localCachePath`, `remoteETag`, `cachedSizeBytes`, `lastOpenedAt`) survive untouched,
+ *  - the manually maintained `item_fts` table is rebuilt/backfilled from pre-existing local data
+ *    (tags ordered by `(itemKey, tag)`, notes ordered by `(parentItemKey, rowid)`, deleted notes
+ *    and trashed/deleted items excluded, abstract capped at 8,000 chars),
+ *  - `item_fts.itemKey` is `notindexed` so key prefixes never match search queries,
+ *  - the v2/v3 indices exist after the upgrade,
+ *  - ordinary queries (including the production DAO) still read the migrated rows.
+ */
+@RunWith(AndroidJUnit4::class)
+class MigrationInstrumentedTest {
+
+    @get:Rule
+    val helper: MigrationTestHelper = MigrationTestHelper(
+        InstrumentationRegistry.getInstrumentation(),
+        AppDatabase::class.java
+    )
+
+    private val appContext: Context
+        get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test
+    fun v1ToV3_preservesReadPageCachePointers_andBackfillsFts() {
+        val dbName = DATABASE_V1_TO_V3
+
+        helper.createDatabase(dbName, 1).use { legacyDatabase ->
+            seedLegacyV1V2Database(legacyDatabase)
+        }
+
+        val migrated = helper.runMigrationsAndValidate(
+            dbName,
+            APP_DATABASE_VERSION,
+            true,
+            AppDatabase.MIGRATION_1_2,
+            AppDatabase.MIGRATION_2_3
+        )
+        try {
+            assertEquals(APP_DATABASE_VERSION, migrated.version)
+
+            assertUserOwnedStatePreserved(migrated)
+            assertFtsBackfilledFromLegacyRows(migrated)
+            assertIndicesPresent(migrated, V2_INDICES + V3_INDICES)
+            assertBasicSqlQueries(migrated)
+        } finally {
+            migrated.close()
+        }
+
+        // Open through the same Room configuration the app uses. This re-checks the schema
+        // identity hash written by the migration and runs the production DAO queries.
+        assertProductionDaoReadsMigratedRows(dbName)
+    }
+
+    @Test
+    fun v2ToV3_rebuildsFtsWithoutStaleRows_andPreservesUserState() {
+        val dbName = DATABASE_V2_TO_V3
+
+        helper.createDatabase(dbName, 2).use { legacyDatabase ->
+            seedLegacyV1V2Database(legacyDatabase)
+            // v2 already had a manually maintained item_fts table. Leave a stale row behind:
+            // MIGRATION_2_3 must DROP and refill it, so this token must not survive.
+            legacyDatabase.execSQL(
+                "INSERT INTO item_fts (" +
+                    "itemKey, title, creatorsSummary, publicationTitle, abstractNote, " +
+                    "tagsText, notesText) VALUES (?, ?, '', '', '', '', '')",
+                arrayOf<Any?>(STALE_FTS_ITEM_KEY, STALE_FTS_TOKEN)
+            )
+            assertEquals(1L, legacyDatabase.longValue("SELECT COUNT(*) FROM item_fts"))
+        }
+
+        val migrated = helper.runMigrationsAndValidate(
+            dbName,
+            APP_DATABASE_VERSION,
+            true,
+            AppDatabase.MIGRATION_2_3
+        )
+        try {
+            assertEquals(APP_DATABASE_VERSION, migrated.version)
+
+            assertUserOwnedStatePreserved(migrated)
+            // The stale v2 FTS row is gone and only active v3 items were re-indexed.
+            assertEquals(1L, migrated.longValue("SELECT COUNT(*) FROM item_fts"))
+            assertEquals(
+                0L,
+                migrated.longValue(
+                    "SELECT COUNT(*) FROM item_fts WHERE item_fts MATCH ?",
+                    STALE_FTS_TOKEN
+                )
+            )
+            assertFtsBackfilledFromLegacyRows(migrated)
+            assertIndicesPresent(migrated, V2_INDICES + V3_INDICES)
+            assertBasicSqlQueries(migrated)
+        } finally {
+            migrated.close()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Legacy (v1 / v2 share the same columns) data seeding
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * Seeds one readable/cached item with a PDF, two active notes (one blank), one deleted note,
+     * two tags inserted out of order, plus one trashed and one deleted item. The two latter items
+     * must never reach `item_fts`.
+     */
+    private fun seedLegacyV1V2Database(db: SupportSQLiteDatabase) {
+        // Deliberately uses a key starting with "Q" so a prefix query can prove `itemKey` is
+        // excluded from the FTS index after the v2 -> v3 rebuild.
+        insertItem(
+            db = db,
+            key = ITEM_KEY,
+            title = "Deep Reading",
+            creatorsSummary = "Ada Lovelace",
+            publicationTitle = "Journal of Migrations",
+            abstractNote = "abstracttoken " + "A".repeat(ABSTRACT_TRUNCATION_SENTINEL_LENGTH),
+            dateAdded = "2024-01-02T03:04:05Z",
+            isRead = true,
+            lastReadAt = LAST_READ_AT,
+            hasPdfAttachment = true,
+            hasBilingualDualPdf = true,
+            hasCachedPdf = true
+        )
+        insertItem(
+            db = db,
+            key = TRASHED_ITEM_KEY,
+            title = "Trashed paper",
+            dateAdded = "2024-01-03T00:00:00Z",
+            isTrashed = true
+        )
+        insertItem(
+            db = db,
+            key = DELETED_ITEM_KEY,
+            title = "Deleted paper",
+            dateAdded = "2024-01-04T00:00:00Z",
+            deleted = true
+        )
+
+        insertAttachment(
+            db = db,
+            key = ATTACHMENT_KEY,
+            parentItemKey = ITEM_KEY,
+            filename = "$ITEM_KEY.pdf",
+            localCachePath = CACHE_PATH,
+            remoteETag = REMOTE_ETAG,
+            cachedSizeBytes = CACHED_SIZE_BYTES,
+            lastOpenedAt = LAST_OPENED_AT,
+            lastReadPage = LAST_READ_PAGE,
+            totalPages = TOTAL_PAGES,
+            isBilingualDual = true
+        )
+
+        insertNote(db, NOTE_KEY, ITEM_KEY, "Research note", "noteonlytoken", isDeleted = false)
+        insertNote(db, BLANK_NOTE_KEY, ITEM_KEY, "", "", isDeleted = false)
+        insertNote(db, DELETED_NOTE_KEY, ITEM_KEY, "Hidden", "deletednotetoken", isDeleted = true)
+
+        // Inserted reverse-alphabetically on purpose: MIGRATION_2_3 must order by (itemKey, tag)
+        // so the backfilled tagsText matches LibraryDao.buildFtsEntries ("alpha beta").
+        insertTag(db, ITEM_KEY, "beta", isAutomatic = false)
+        insertTag(db, ITEM_KEY, "alpha", isAutomatic = false)
+        insertTag(db, TRASHED_ITEM_KEY, "trashedtag", isAutomatic = true)
+
+        db.execSQL(
+            "INSERT INTO collections (`key`, name, parentKey, version, isDeleted) " +
+                "VALUES (?, ?, NULL, 1, 0)",
+            arrayOf<Any?>(COLLECTION_KEY, "Migration Collection")
+        )
+        db.execSQL(
+            "INSERT INTO item_collections (itemKey, collectionKey) VALUES (?, ?)",
+            arrayOf<Any?>(ITEM_KEY, COLLECTION_KEY)
+        )
+    }
+
+    private fun insertItem(
+        db: SupportSQLiteDatabase,
+        key: String,
+        title: String,
+        dateAdded: String,
+        creatorsSummary: String = "",
+        publicationTitle: String = "",
+        abstractNote: String = "",
+        isRead: Boolean = false,
+        lastReadAt: Long = 0L,
+        deleted: Boolean = false,
+        isTrashed: Boolean = false,
+        hasPdfAttachment: Boolean = false,
+        hasBilingualDualPdf: Boolean = false,
+        hasCachedPdf: Boolean = false
+    ) {
+        db.execSQL(
+            """
+            INSERT INTO items (
+                `key`, itemType, title, creatorsJson, creatorsSummary, `date`, year,
+                publicationTitle, doi, url, abstractNote, extra, citationKey, volume, issue,
+                pages, publisher, dateAdded, dateModified, version, deleted, isTrashed,
+                isRead, lastReadAt, hasPdfAttachment, hasBilingualDualPdf, hasCachedPdf
+            ) VALUES (
+                ?, 'journalArticle', ?, '[]', ?, '', '', ?, '', '', ?, '', '', '', '', '', '',
+                ?, ?, 1, ?, ?, ?, ?, ?, ?, ?
+            )
+            """.trimIndent(),
+            arrayOf<Any?>(
+                key,
+                title,
+                creatorsSummary,
+                publicationTitle,
+                abstractNote,
+                dateAdded,
+                dateAdded,
+                if (deleted) 1 else 0,
+                if (isTrashed) 1 else 0,
+                if (isRead) 1 else 0,
+                lastReadAt,
+                if (hasPdfAttachment) 1 else 0,
+                if (hasBilingualDualPdf) 1 else 0,
+                if (hasCachedPdf) 1 else 0
+            )
+        )
+    }
+
+    private fun insertAttachment(
+        db: SupportSQLiteDatabase,
+        key: String,
+        parentItemKey: String,
+        filename: String,
+        localCachePath: String?,
+        remoteETag: String?,
+        cachedSizeBytes: Long,
+        lastOpenedAt: Long,
+        lastReadPage: Int,
+        totalPages: Int,
+        isBilingualDual: Boolean
+    ) {
+        db.execSQL(
+            """
+            INSERT INTO attachments (
+                `key`, parentItemKey, title, filename, contentType, linkMode, md5, mtime,
+                tagsJson, isBilingualDual, localCachePath, remoteETag, cachedSizeBytes,
+                lastOpenedAt, lastReadPage, totalPages, version, isDeleted
+            ) VALUES (
+                ?, ?, ?, ?, 'application/pdf', 'imported_file', NULL, NULL,
+                '[]', ?, ?, ?, ?, ?, ?, ?, 1, 0
+            )
+            """.trimIndent(),
+            arrayOf<Any?>(
+                key,
+                parentItemKey,
+                filename,
+                filename,
+                if (isBilingualDual) 1 else 0,
+                localCachePath,
+                remoteETag,
+                cachedSizeBytes,
+                lastOpenedAt,
+                lastReadPage,
+                totalPages
+            )
+        )
+    }
+
+    private fun insertNote(
+        db: SupportSQLiteDatabase,
+        key: String,
+        parentItemKey: String,
+        title: String,
+        plainText: String,
+        isDeleted: Boolean
+    ) {
+        db.execSQL(
+            """
+            INSERT INTO notes (
+                `key`, parentItemKey, title, htmlContent, plainText, dateAdded, dateModified,
+                version, isDeleted
+            ) VALUES (?, ?, ?, ?, ?, '2024-02-01T00:00:00Z', '2024-02-01T00:00:00Z', 1, ?)
+            """.trimIndent(),
+            arrayOf<Any?>(key, parentItemKey, title, "<p>$plainText</p>", plainText, if (isDeleted) 1 else 0)
+        )
+    }
+
+    private fun insertTag(
+        db: SupportSQLiteDatabase,
+        itemKey: String,
+        tag: String,
+        isAutomatic: Boolean
+    ) {
+        db.execSQL(
+            "INSERT INTO item_tags (itemKey, tag, isAutomatic) VALUES (?, ?, ?)",
+            arrayOf<Any?>(itemKey, tag, if (isAutomatic) 1 else 0)
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Assertions
+    // ---------------------------------------------------------------------------------------
+
+    private fun assertUserOwnedStatePreserved(db: SupportSQLiteDatabase) {
+        db.query(
+            """
+            SELECT isRead, lastReadAt, hasPdfAttachment, hasBilingualDualPdf, hasCachedPdf
+            FROM items WHERE `key` = ?
+            """.trimIndent(),
+            arrayOf<Any?>(ITEM_KEY)
+        ).use { cursor ->
+            assertTrue("Migrated item row is missing", cursor.moveToFirst())
+            assertEquals(1, cursor.getInt(cursor.getColumnIndexOrThrow("isRead")))
+            assertEquals(LAST_READ_AT, cursor.getLong(cursor.getColumnIndexOrThrow("lastReadAt")))
+            assertEquals(1, cursor.getInt(cursor.getColumnIndexOrThrow("hasPdfAttachment")))
+            assertEquals(1, cursor.getInt(cursor.getColumnIndexOrThrow("hasBilingualDualPdf")))
+            assertEquals(1, cursor.getInt(cursor.getColumnIndexOrThrow("hasCachedPdf")))
+        }
+
+        db.query(
+            """
+            SELECT lastReadPage, totalPages, localCachePath, remoteETag, cachedSizeBytes,
+                   lastOpenedAt, isBilingualDual
+            FROM attachments WHERE `key` = ?
+            """.trimIndent(),
+            arrayOf<Any?>(ATTACHMENT_KEY)
+        ).use { cursor ->
+            assertTrue("Migrated attachment row is missing", cursor.moveToFirst())
+            assertEquals(LAST_READ_PAGE, cursor.getInt(cursor.getColumnIndexOrThrow("lastReadPage")))
+            assertEquals(TOTAL_PAGES, cursor.getInt(cursor.getColumnIndexOrThrow("totalPages")))
+            assertEquals(CACHE_PATH, cursor.getString(cursor.getColumnIndexOrThrow("localCachePath")))
+            assertEquals(REMOTE_ETAG, cursor.getString(cursor.getColumnIndexOrThrow("remoteETag")))
+            assertEquals(CACHED_SIZE_BYTES, cursor.getLong(cursor.getColumnIndexOrThrow("cachedSizeBytes")))
+            assertEquals(LAST_OPENED_AT, cursor.getLong(cursor.getColumnIndexOrThrow("lastOpenedAt")))
+            assertEquals(1, cursor.getInt(cursor.getColumnIndexOrThrow("isBilingualDual")))
+        }
+
+        // Nothing was deleted or duplicated by either migration.
+        assertEquals(3L, db.longValue("SELECT COUNT(*) FROM items"))
+        assertEquals(3L, db.longValue("SELECT COUNT(*) FROM notes"))
+        assertEquals(1L, db.longValue("SELECT COUNT(*) FROM attachments"))
+        assertEquals(3L, db.longValue("SELECT COUNT(*) FROM item_tags"))
+        assertEquals(1L, db.longValue("SELECT COUNT(*) FROM collections"))
+        assertEquals(1L, db.longValue("SELECT COUNT(*) FROM item_collections"))
+        assertEquals(1L, db.longValue("SELECT isTrashed FROM items WHERE `key` = ?", TRASHED_ITEM_KEY))
+        assertEquals(1L, db.longValue("SELECT deleted FROM items WHERE `key` = ?", DELETED_ITEM_KEY))
+    }
+
+    private fun assertFtsBackfilledFromLegacyRows(db: SupportSQLiteDatabase) {
+        // Only the single active item is indexed; the trashed and deleted items are not.
+        assertEquals(1L, db.longValue("SELECT COUNT(*) FROM item_fts"))
+        assertEquals(
+            "Deep Reading",
+            db.stringValue("SELECT title FROM item_fts WHERE itemKey = ?", ITEM_KEY)
+        )
+
+        // Title, tag and note text were all copied from the pre-migration rows.
+        assertEquals(ITEM_KEY, db.stringValue("SELECT itemKey FROM item_fts WHERE item_fts MATCH 'deep*'"))
+        assertEquals(ITEM_KEY, db.stringValue("SELECT itemKey FROM item_fts WHERE item_fts MATCH 'alpha'"))
+        assertEquals(
+            ITEM_KEY,
+            db.stringValue("SELECT itemKey FROM item_fts WHERE item_fts MATCH 'noteonlytoken'")
+        )
+
+        // Deleted notes, blank notes and trashed items must not be indexed.
+        assertEquals(
+            0L,
+            db.longValue("SELECT COUNT(*) FROM item_fts WHERE item_fts MATCH 'deletednotetoken'")
+        )
+        assertEquals(
+            0L,
+            db.longValue("SELECT COUNT(*) FROM item_fts WHERE item_fts MATCH 'trashedtag'")
+        )
+
+        // Deterministic concatenation order, byte-for-byte what LibraryDao.buildFtsEntries emits.
+        assertEquals(
+            "alpha beta",
+            db.stringValue("SELECT tagsText FROM item_fts WHERE itemKey = ?", ITEM_KEY)
+        )
+        assertEquals(
+            "Research note noteonlytoken",
+            db.stringValue("SELECT notesText FROM item_fts WHERE itemKey = ?", ITEM_KEY)
+        )
+
+        // MIGRATION_2_3 caps the abstract at 8,000 characters.
+        assertEquals(
+            FTS_ABSTRACT_CAP.toLong(),
+            db.longValue("SELECT LENGTH(abstractNote) FROM item_fts WHERE itemKey = ?", ITEM_KEY)
+        )
+
+        // itemKey is declared `notindexed`: a prefix that would match the key when indexed must
+        // not return the row. The title prefix above proves MATCH itself works on this table.
+        assertEquals(
+            0L,
+            db.longValue("SELECT COUNT(*) FROM item_fts WHERE item_fts MATCH 'qkey*'")
+        )
+    }
+
+    private fun assertIndicesPresent(db: SupportSQLiteDatabase, indexNames: List<String>) {
+        indexNames.forEach { indexName ->
+            assertEquals(
+                "Migration did not create index $indexName",
+                1L,
+                db.longValue(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    indexName
+                )
+            )
+        }
+    }
+
+    private fun assertBasicSqlQueries(db: SupportSQLiteDatabase) {
+        assertEquals(
+            1L,
+            db.longValue("SELECT COUNT(*) FROM items WHERE deleted = 0 AND isTrashed = 0")
+        )
+        assertEquals(
+            "Deep Reading",
+            db.stringValue(
+                "SELECT title FROM items WHERE `key` = ? AND deleted = 0 AND isTrashed = 0",
+                ITEM_KEY
+            )
+        )
+        assertEquals(
+            ITEM_KEY,
+            db.stringValue(
+                "SELECT items.`key` FROM items " +
+                    "JOIN item_fts ON items.`key` = item_fts.itemKey " +
+                    "WHERE item_fts MATCH 'noteonlytoken'"
+            )
+        )
+        assertEquals(
+            1L,
+            db.longValue(
+                "SELECT COUNT(*) FROM attachments WHERE parentItemKey = ? AND isDeleted = 0",
+                ITEM_KEY
+            )
+        )
+    }
+
+    /**
+     * Reopens the migrated file through the production Room stack and runs real DAO queries.
+     * Room validates the identity hash again, so this also catches a schema/migration mismatch
+     * that `runMigrationsAndValidate` happened to accept.
+     */
+    private fun assertProductionDaoReadsMigratedRows(dbName: String) {
+        val roomDb = Room.databaseBuilder(
+            appContext,
+            AppDatabase::class.java,
+            dbName
+        )
+            .addMigrations(*AppDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = roomDb.libraryDao()
+
+            val details = runBlocking { dao.getItemCoreDetails(ITEM_KEY) }
+            assertNotNull("Room could not read the migrated item", details)
+            val itemDetails = checkNotNull(details)
+            assertTrue(itemDetails.item.isRead)
+            assertEquals(LAST_READ_AT, itemDetails.item.lastReadAt)
+            assertEquals(1, itemDetails.attachments.size)
+            assertEquals(
+                LAST_READ_PAGE,
+                itemDetails.attachments.single().attachment.lastReadPage
+            )
+            assertEquals(
+                TOTAL_PAGES,
+                itemDetails.attachments.single().attachment.totalPages
+            )
+            assertEquals(
+                CACHE_PATH,
+                itemDetails.attachments.single().attachment.localCachePath
+            )
+            assertEquals(REMOTE_ETAG, itemDetails.attachments.single().attachment.remoteETag)
+            assertEquals(CACHED_SIZE_BYTES, itemDetails.attachments.single().attachment.cachedSizeBytes)
+            assertEquals(2, itemDetails.tags.size)
+            assertEquals(1, itemDetails.collections.size)
+            assertEquals(COLLECTION_KEY, itemDetails.collections.single().key)
+
+            // Production search SQL runs against the backfilled FTS table.
+            val ftsHits = runBlocking { dao.searchItemsFts("noteonlytoken").first() }
+            assertEquals(1, ftsHits.size)
+            assertEquals(ITEM_KEY, ftsHits.single().key)
+
+            assertEquals(1, runBlocking { dao.countActiveItems() })
+        } finally {
+            roomDb.close()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Query helpers (real Android SQLite cursors)
+    // ---------------------------------------------------------------------------------------
+
+    private fun SupportSQLiteDatabase.longValue(sql: String, vararg args: Any?): Long =
+        query(sql, args).use { cursor ->
+            assertTrue("Query returned no rows: $sql", cursor.moveToFirst())
+            cursor.getLong(0)
+        }
+
+    private fun SupportSQLiteDatabase.stringValue(sql: String, vararg args: Any?): String? =
+        query(sql, args).use { cursor ->
+            assertTrue("Query returned no rows: $sql", cursor.moveToFirst())
+            cursor.getString(0)
+        }
+
+    private companion object {
+        const val APP_DATABASE_VERSION = 3
+
+        const val DATABASE_V1_TO_V3 = "migration-v1-to-v3-test.db"
+        const val DATABASE_V2_TO_V3 = "migration-v2-to-v3-test.db"
+
+        // "QKEY..." so `MATCH 'qkey*'` proves itemKey is not part of the FTS index.
+        const val ITEM_KEY = "QKEYITEM"
+        const val TRASHED_ITEM_KEY = "TRASHED1"
+        const val DELETED_ITEM_KEY = "DELETED1"
+        const val ATTACHMENT_KEY = "ATTACH01"
+        const val NOTE_KEY = "NOTE0001"
+        const val BLANK_NOTE_KEY = "NOTE0002"
+        const val DELETED_NOTE_KEY = "NOTE0003"
+        const val COLLECTION_KEY = "COLL0001"
+        const val STALE_FTS_ITEM_KEY = "STALEFTS"
+        const val STALE_FTS_TOKEN = "staletoken"
+
+        const val LAST_READ_AT = 1_700_000_000_000L
+        const val LAST_READ_PAGE = 42
+        const val TOTAL_PAGES = 320
+        const val CACHED_SIZE_BYTES = 123_456L
+        const val LAST_OPENED_AT = 1_700_000_100_000L
+        const val CACHE_PATH = "/data/user/0/io.github.lionelsy.zoteroreader/files/pdf-cache/QKEYITEM.pdf"
+        const val REMOTE_ETAG = "\"etag-abc123\""
+
+        const val ABSTRACT_TRUNCATION_SENTINEL_LENGTH = 8_500
+        const val FTS_ABSTRACT_CAP = 8_000
+
+        val V2_INDICES = listOf(
+            "index_items_deleted_isTrashed_dateAdded",
+            "index_items_isRead_deleted_isTrashed_dateAdded",
+            "index_item_tags_isAutomatic_itemKey",
+            "index_notes_parentItemKey_isDeleted",
+            "index_notes_isDeleted_dateModified"
+        )
+
+        val V3_INDICES = listOf(
+            "index_notes_parentItemKey_isDeleted_dateModified",
+            "index_attachments_parentItemKey_isDeleted_isBilingualDual"
+        )
+    }
+}

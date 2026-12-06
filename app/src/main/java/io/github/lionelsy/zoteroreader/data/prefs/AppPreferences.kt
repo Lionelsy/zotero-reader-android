@@ -1,0 +1,1393 @@
+package io.github.lionelsy.zoteroreader.data.prefs
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Build
+import android.security.keystore.KeyInfo
+import android.security.keystore.KeyProperties
+import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
+
+/**
+ * Observed Microsoft Graph OAuth scope posture for the active OneDrive token.
+ */
+enum class OneDriveScopeStatus(val persistedValue: String) {
+    VERIFIED_READ_ONLY("VerifiedReadOnly"),
+    WRITE_DETECTED("WriteDetected"),
+    UNVERIFIED("Unverified");
+
+    companion object {
+        fun fromPersisted(raw: String?): OneDriveScopeStatus {
+            val normalized = raw?.trim() ?: return UNVERIFIED
+            return entries.firstOrNull {
+                it.persistedValue.equals(normalized, ignoreCase = true) ||
+                    it.name.equals(normalized, ignoreCase = true)
+            } ?: UNVERIFIED
+        }
+    }
+}
+
+data class AppSettingsSnapshot(
+    val zoteroUserId: String?,
+    val zoteroUsername: String?,
+    val hasZoteroApiKey: Boolean,
+    val maskedZoteroApiKey: String,
+    val zoteroReadOnlyVerified: Boolean,
+    val oneDriveClientId: String?,
+    val oneDriveBasePath: String,
+    val localStorageMirrorPath: String,
+    val oneDriveAccountEmail: String?,
+    val oneDriveAccountDisplayName: String?,
+    val hasOneDriveToken: Boolean,
+    val cacheLimitBytes: Long,
+    val showAutoTags: Boolean,
+    val pdfNightInvert: Boolean,
+    val isSecureStorageAvailable: Boolean,
+    val isHardwareBackedKeystore: Boolean = false,
+    val secureStorageError: String?,
+    val oneDriveScopeStatus: OneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED,
+    val screenProtectionEnabled: Boolean = false,
+    val isStrongBoxBackedKeystore: Boolean = false
+) {
+    /** Alias for callers referencing [screenProtectionEnabled] as `secureScreenEnabled`. */
+    val secureScreenEnabled: Boolean
+        get() = screenProtectionEnabled
+}
+
+/**
+ * Outcome of a destructive credential wipe.
+ *
+ * A wipe only counts as [isSuccess] when the store the app reads from no longer exposes any
+ * secret AND no recoverable credential copy remains on disk. Failures are reported to the caller
+ * instead of being swallowed, so the clear-all flow can tell the user that credentials may still
+ * exist on disk.
+ */
+data class SecretWipeResult(
+    /** All secrets are gone from the store the app reads from (volatile memory or encrypted prefs). */
+    val memoryCleared: Boolean,
+    /** No recoverable credential copy remains on disk (container emptied or physically deleted). */
+    val diskCleared: Boolean,
+    /** True when the encrypted disk container was physically deleted (memory-only downgrade). */
+    val diskContainerDeleted: Boolean = false,
+    /** Sanitized failure description; null when everything succeeded. Never contains secret values. */
+    val failure: String? = null,
+    /**
+     * Sanitized description of a step that failed but was fully remediated (for example an
+     * encrypted commit that failed while the disk container was successfully destroyed). It does
+     * not indicate residual risk, but it must stay visible for diagnostics.
+     */
+    val diagnostic: String? = null
+) {
+    val isSuccess: Boolean
+        get() = memoryCleared && diskCleared && failure == null
+
+    companion object {
+        val Success: SecretWipeResult = SecretWipeResult(
+            memoryCleared = true,
+            diskCleared = true
+        )
+    }
+}
+
+/**
+ * Abstraction for secret persistence.
+ * Production uses Android Keystore-backed [EncryptedSharedPreferences];
+ * if Keystore fails on an anomalous device, fallback is STRICTLY volatile memory
+ * (NEVER plaintext disk storage).
+ */
+interface SecretStore {
+    /** Text source for user-facing failure diagnostics; handed in by the owner, never global. */
+    val strings: AppStrings
+
+    /** True when persistent AES-256 [EncryptedSharedPreferences] storage is active on disk. */
+    val isHardwareBackedPersistent: Boolean
+
+    /**
+     * True ONLY when [KeyInfo] confirms the Android Keystore master key resides inside
+     * dedicated secure hardware (TEE or StrongBox), rather than software-backed Keystore.
+     */
+    val isInsideSecureHardware: Boolean
+        get() = false
+
+    /**
+     * True ONLY when [KeyInfo] (API 31+) confirms the master key is StrongBox-backed.
+     */
+    val isStrongBoxBacked: Boolean
+        get() = false
+
+    /** Non-null sanitized error description if runtime encryption/decryption failed and fell back. */
+    val runtimeFailureError: String?
+        get() = null
+
+    fun getString(key: String): String?
+    fun putString(key: String, value: String?)
+    fun getLong(key: String, defaultValue: Long = 0L): Long
+    fun putLong(key: String, value: Long)
+    fun removeKeys(vararg keys: String)
+    fun clearAll()
+
+    /**
+     * Destroys every secret and, when the store had to degrade to memory-only, the encrypted
+     * container itself. Unlike [clearAll], failures are returned to the caller.
+     *
+     * Implementations must never throw: a failure means credentials may survive on disk, which
+     * must reach the user instead of crashing the clear-all coroutine.
+     */
+    fun wipeAllSecrets(): SecretWipeResult {
+        return try {
+            clearAll()
+            SecretWipeResult(memoryCleared = true, diskCleared = true)
+        } catch (t: Throwable) {
+            SecretWipeResult(
+                memoryCleared = false,
+                diskCleared = false,
+                failure = strings.format(R.string.settings_secret_wipe_failed, t.javaClass.simpleName)
+            )
+        }
+    }
+}
+
+/**
+ * Memory-only secret store for Keystore-unavailable fallback or JVM unit tests.
+ * Secrets kept here never touch disk and vanish when the process terminates.
+ */
+class InMemorySecretStore(
+    override val strings: AppStrings
+) : SecretStore {
+    override val isHardwareBackedPersistent: Boolean = false
+    override val isInsideSecureHardware: Boolean = false
+    override val isStrongBoxBacked: Boolean = false
+    private val values = ConcurrentHashMap<String, String>()
+    private val longs = ConcurrentHashMap<String, Long>()
+
+    override fun getString(key: String): String? = values[key]
+
+    override fun putString(key: String, value: String?) {
+        if (value == null) values.remove(key) else values[key] = value
+    }
+
+    override fun getLong(key: String, defaultValue: Long): Long = longs[key] ?: defaultValue
+
+    override fun putLong(key: String, value: Long) {
+        longs[key] = value
+    }
+
+    override fun removeKeys(vararg keys: String) {
+        keys.forEach {
+            values.remove(it)
+            longs.remove(it)
+        }
+    }
+
+    override fun clearAll() {
+        values.clear()
+        longs.clear()
+    }
+}
+
+private class EncryptedPrefsSecretStore(
+    private val encryptedPrefs: SharedPreferences,
+    override val strings: AppStrings,
+    override val isInsideSecureHardware: Boolean,
+    override val isStrongBoxBacked: Boolean = false
+) : SecretStore {
+    override val isHardwareBackedPersistent: Boolean = true
+
+    override fun getString(key: String): String? = encryptedPrefs.getString(key, null)
+
+    override fun putString(key: String, value: String?) {
+        val editor = encryptedPrefs.edit()
+        if (value == null) editor.remove(key) else editor.putString(key, value)
+        editor.apply()
+    }
+
+    override fun getLong(key: String, defaultValue: Long): Long =
+        encryptedPrefs.getLong(key, defaultValue)
+
+    override fun putLong(key: String, value: Long) {
+        encryptedPrefs.edit().putLong(key, value).apply()
+    }
+
+    override fun removeKeys(vararg keys: String) {
+        val editor = encryptedPrefs.edit()
+        keys.forEach { editor.remove(it) }
+        editor.apply()
+    }
+
+    override fun clearAll() {
+        // commit() (not apply()) makes a failed wipe observable: with apply() the encrypted
+        // credentials could stay on disk while the caller already reports them as cleared.
+        if (!encryptedPrefs.edit().clear().commit()) {
+            throw IllegalStateException("EncryptedSharedPreferences clear commit returned false")
+        }
+    }
+
+    override fun wipeAllSecrets(): SecretWipeResult {
+        return try {
+            clearAll()
+            SecretWipeResult(memoryCleared = true, diskCleared = true)
+        } catch (t: Throwable) {
+            // The caller (ResilientSecretStore) decides whether the disk container must now be
+            // destroyed; never report success when the encrypted commit failed.
+            SecretWipeResult(
+                memoryCleared = false,
+                diskCleared = false,
+                failure = strings.format(R.string.settings_secret_container_clear_failed, t.javaClass.simpleName)
+            )
+        }
+    }
+}
+
+/**
+ * Runtime-resilient wrapper around any [SecretStore].
+ *
+ * If Android Keystore / Tink throws a runtime cryptographic exception (e.g., invalidated key,
+ * corrupted ciphertext entry, or vendor Keystore glitch during `readSnapshot()`), this wrapper
+ * catches it without crashing the main thread, records a sanitized non-fatal diagnostic,
+ * permanently switches this process to volatile [InMemorySecretStore] (NEVER plaintext disk),
+ * and destroys the encrypted container on disk so stale ciphertext cannot outlive the downgrade.
+ */
+private class ResilientSecretStore(
+    private val delegate: SecretStore,
+    /**
+     * Physically deletes the encrypted SharedPreferences container (and its Keystore master key).
+     * Null only for test doubles that have no real disk container.
+     */
+    private val deleteDiskContainer: (() -> Boolean)? = null,
+    /**
+     * True when [delegate] is already the volatile fallback (Keystore init failed on this launch)
+     * but an encrypted container may still exist on disk from an earlier session.
+     */
+    private val hasDetachedDiskContainer: Boolean = false
+) : SecretStore {
+
+    private val memoryFallback = InMemorySecretStore(delegate.strings)
+
+    override val strings: AppStrings get() = delegate.strings
+
+    @Volatile
+    private var fallbackActive: Boolean = false
+
+    @Volatile
+    private var lastRuntimeError: String? = null
+
+    @Volatile
+    private var lastWipeFailure: String? = null
+
+    @Volatile
+    private var diskContainerDeleted: Boolean = false
+
+    override val isHardwareBackedPersistent: Boolean
+        get() = !fallbackActive && delegate.isHardwareBackedPersistent
+
+    override val isInsideSecureHardware: Boolean
+        get() = !fallbackActive && delegate.isInsideSecureHardware
+
+    override val isStrongBoxBacked: Boolean
+        get() = !fallbackActive && delegate.isStrongBoxBacked
+
+    override val runtimeFailureError: String?
+        get() {
+            val messages = listOfNotNull(lastRuntimeError, lastWipeFailure)
+            if (messages.isNotEmpty()) return messages.joinToString(strings[R.string.settings_secret_error_separator])
+            return delegate.runtimeFailureError
+        }
+
+    override fun getString(key: String): String? {
+        if (fallbackActive) return memoryFallback.getString(key)
+        return try {
+            delegate.getString(key)
+        } catch (t: Throwable) {
+            activateFallback(t)
+            memoryFallback.getString(key)
+        }
+    }
+
+    override fun putString(key: String, value: String?) {
+        if (fallbackActive) {
+            memoryFallback.putString(key, value)
+            return
+        }
+        try {
+            delegate.putString(key, value)
+        } catch (t: Throwable) {
+            activateFallback(t)
+            memoryFallback.putString(key, value)
+        }
+    }
+
+    override fun getLong(key: String, defaultValue: Long): Long {
+        if (fallbackActive) return memoryFallback.getLong(key, defaultValue)
+        return try {
+            delegate.getLong(key, defaultValue)
+        } catch (t: Throwable) {
+            activateFallback(t)
+            memoryFallback.getLong(key, defaultValue)
+        }
+    }
+
+    override fun putLong(key: String, value: Long) {
+        if (fallbackActive) {
+            memoryFallback.putLong(key, value)
+            return
+        }
+        try {
+            delegate.putLong(key, value)
+        } catch (t: Throwable) {
+            activateFallback(t)
+            memoryFallback.putLong(key, value)
+        }
+    }
+
+    override fun removeKeys(vararg keys: String) {
+        if (fallbackActive) {
+            memoryFallback.removeKeys(*keys)
+            return
+        }
+        try {
+            delegate.removeKeys(*keys)
+        } catch (t: Throwable) {
+            activateFallback(t)
+            memoryFallback.removeKeys(*keys)
+        }
+    }
+
+    override fun clearAll() {
+        // Never return early when fallback is active: the encrypted container may still be on
+        // disk and must be destroyed, and a failed attempt must be recorded (see wipeAllSecrets).
+        wipeAllSecrets()
+    }
+
+    override fun wipeAllSecrets(): SecretWipeResult {
+        memoryFallback.clearAll()
+        // Reflect only the latest wipe attempt in the error surface.
+        lastWipeFailure = null
+
+        var delegateCleared = true
+        var delegateError: String? = null
+        try {
+            // Always attempt the real encrypted store, even after the runtime fallback was
+            // activated. Skipping it would leave ciphertext on disk while the UI reports the
+            // credentials as cleared.
+            delegate.clearAll()
+        } catch (t: Throwable) {
+            delegateCleared = false
+            delegateError = strings.format(R.string.settings_secret_delegate_clear_failed, t.javaClass.simpleName)
+            SafeCrashRecorder.recordNonFatal("encrypted_prefs_clear_all", t)
+            if (!fallbackActive) {
+                // A store that cannot be cleared is no longer trustworthy; switch to memory and
+                // destroy the disk container below.
+                activateFallback(t)
+            }
+        }
+
+        // Deleting the container is mandatory whenever the app is (or just became) memory-only,
+        // or when the delegate is a detached in-memory store left behind by a failed init.
+        val mustDestroyContainer = fallbackActive || hasDetachedDiskContainer || !delegateCleared
+        var containerDeleted = false
+        var deletionError: String? = null
+        if (mustDestroyContainer) {
+            containerDeleted = destroyDiskContainerSafely()
+            if (!containerDeleted) {
+                deletionError = strings[R.string.settings_secret_container_destroy_failed]
+            }
+        }
+
+        val diskCleared = when {
+            containerDeleted -> true
+            mustDestroyContainer -> false
+            else -> delegateCleared
+        }
+
+        // Only an outcome that leaves recoverable credentials behind is reported as a failure.
+        // A failed encrypted commit followed by a successful container delete is fully remediated
+        // and is still logged through SafeCrashRecorder above.
+        val failure = when {
+            deletionError != null -> appendFailure(delegateError, deletionError)
+            delegateCleared -> null
+            containerDeleted -> null
+            else -> delegateError
+        }
+
+        // A failed encrypted commit followed by a successful container delete is fully remediated:
+        // it must not be reported as residual risk, but the diagnostic must stay visible.
+        val remediatedDiagnostic = if (failure == null && delegateError != null) {
+            strings.format(R.string.settings_secret_remediated_diagnostic, delegateError)
+        } else {
+            null
+        }
+
+        val result = SecretWipeResult(
+            // When fallbackActive the app only ever reads memoryFallback, which was just cleared.
+            memoryCleared = fallbackActive || delegateCleared,
+            diskCleared = diskCleared,
+            diskContainerDeleted = containerDeleted,
+            failure = failure,
+            diagnostic = remediatedDiagnostic
+        )
+        lastWipeFailure = failure ?: remediatedDiagnostic
+        return result
+    }
+
+    private fun destroyDiskContainerSafely(): Boolean {
+        if (diskContainerDeleted) return true
+        val deleter = deleteDiskContainer ?: return false
+        val deleted = try {
+            deleter()
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("encrypted_prefs_disk_wipe", t)
+            false
+        }
+        if (deleted) {
+            diskContainerDeleted = true
+            lastWipeFailure = null
+        }
+        return deleted
+    }
+
+    private fun appendFailure(existing: String?, addition: String): String =
+        if (existing.isNullOrBlank()) addition else strings.format(
+            R.string.settings_secret_failure_join,
+            existing,
+            addition
+        )
+
+    private fun activateFallback(error: Throwable) {
+        fallbackActive = true
+        val typeName = error.javaClass.simpleName.ifBlank { "SecurityException" }
+        if (lastRuntimeError == null) {
+            lastRuntimeError = strings.format(R.string.settings_secret_runtime_fallback, typeName)
+        }
+        SafeCrashRecorder.recordNonFatal("encrypted_prefs", error)
+        // Once decryption/encryption is no longer trustworthy, ciphertext must not outlive the
+        // downgrade: otherwise credentials the UI reports as cleared stay recoverable on disk.
+        if (!destroyDiskContainerSafely()) {
+            lastWipeFailure = appendFailure(
+                lastWipeFailure,
+                strings[R.string.settings_secret_container_destroy_failed_retry]
+            )
+        }
+        runCatching {
+            Log.w(TAG, "Encrypted secret store runtime failure ($typeName); switched to memory-only fallback")
+        }
+    }
+
+    companion object {
+        private const val TAG = "ResilientSecretStore"
+    }
+}
+
+/**
+ * Abstraction for non-sensitive preferences to allow clean JVM unit testing.
+ */
+interface GeneralPrefsStore {
+    fun getString(key: String): String?
+    fun putString(key: String, value: String?)
+    fun getLong(key: String, defaultValue: Long = 0L): Long
+    fun putLong(key: String, value: Long)
+    fun getBoolean(key: String, defaultValue: Boolean = false): Boolean
+    fun putBoolean(key: String, value: Boolean)
+
+    /**
+     * [putBoolean] for a value whose whole purpose is to outlive the process: on disk before it
+     * returns, not queued for later. Answers whether it was written.
+     */
+    fun putBooleanDurable(key: String, value: Boolean): Boolean {
+        putBoolean(key, value)
+        return true
+    }
+
+    fun removeKeys(vararg keys: String)
+}
+
+class InMemoryGeneralPrefsStore : GeneralPrefsStore {
+    private val strings = ConcurrentHashMap<String, String>()
+    private val longs = ConcurrentHashMap<String, Long>()
+    private val booleans = ConcurrentHashMap<String, Boolean>()
+
+    override fun getString(key: String): String? = strings[key]
+
+    override fun putString(key: String, value: String?) {
+        if (value == null) strings.remove(key) else strings[key] = value
+    }
+
+    override fun getLong(key: String, defaultValue: Long): Long = longs[key] ?: defaultValue
+
+    override fun putLong(key: String, value: Long) {
+        longs[key] = value
+    }
+
+    override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+        booleans[key] ?: defaultValue
+
+    override fun putBoolean(key: String, value: Boolean) {
+        booleans[key] = value
+    }
+
+    override fun removeKeys(vararg keys: String) {
+        keys.forEach {
+            strings.remove(it)
+            longs.remove(it)
+            booleans.remove(it)
+        }
+    }
+}
+
+private class SharedPrefsGeneralStore(
+    private val prefs: SharedPreferences
+) : GeneralPrefsStore {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
+    override fun putString(key: String, value: String?) {
+        val editor = prefs.edit()
+        if (value == null) editor.remove(key) else editor.putString(key, value)
+        editor.apply()
+    }
+
+    override fun getLong(key: String, defaultValue: Long): Long =
+        prefs.getLong(key, defaultValue)
+
+    override fun putLong(key: String, value: Long) {
+        prefs.edit().putLong(key, value).apply()
+    }
+
+    override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+        prefs.getBoolean(key, defaultValue)
+
+    override fun putBoolean(key: String, value: Boolean) {
+        prefs.edit().putBoolean(key, value).apply()
+    }
+
+    // commit(), not apply(): apply() only queues the write and flushes it when an Activity stops.
+    // A process that is killed instead (force-stop, a crash, power loss) takes the queue with it,
+    // and the one thing this value exists for is to be read by the next process.
+    override fun putBooleanDurable(key: String, value: Boolean): Boolean =
+        prefs.edit().putBoolean(key, value).commit()
+
+    override fun removeKeys(vararg keys: String) {
+        val editor = prefs.edit()
+        keys.forEach { editor.remove(it) }
+        editor.apply()
+    }
+}
+
+/**
+ * Defense-in-depth preference & credential manager.
+ *
+ * Security separation:
+ * - Sensitive secrets (`zoteroApiKey`, `oneDriveAccessToken`, `oneDriveRefreshToken`,
+ *   `oneDriveTokenExpiresAt`, `oneDrivePkceCodeVerifier`, `oneDriveOAuthState`,
+ *   `oneDriveOAuthStateCreatedAt`, account email/display name) are stored EXCLUSIVELY in
+ *   hardware-backed Android Keystore [EncryptedSharedPreferences] (AES256_SIV + AES256_GCM).
+ *   They are NEVER downgraded to plaintext SharedPreferences. If Keystore initialization or
+ *   runtime decryption fails, secrets stay in volatile memory only and
+ *   [isSecureStorageAvailable] becomes `false`; the encrypted container on disk is destroyed so
+ *   stale ciphertext cannot outlive the downgrade.
+ * - Non-sensitive preferences (`zoteroUserId`, `zoteroUsername`, `oneDriveClientId`,
+ *   `oneDriveBasePath`, `localStorageMirrorPath`, `oneDriveScopeStatus`,
+ *   `cacheLimitBytes`, `showAutoTags`, `pdfNightInvert`, `screenProtectionEnabled`) live in a
+ *   separate standard SharedPreferences file.
+ */
+class AppPreferences internal constructor(
+    secretStore: SecretStore,
+    private val generalStore: GeneralPrefsStore,
+    secureStorageError: String? = null
+) {
+
+    private val initialSecureStorageError: String? = secureStorageError
+
+    private val activeSecretStore: SecretStore = when (secretStore) {
+        is InMemorySecretStore -> secretStore
+        is ResilientSecretStore -> secretStore
+        else -> ResilientSecretStore(secretStore)
+    }
+
+    init {
+        // One-time migration: account email/display name are PII and must not stay in plaintext
+        // SharedPreferences. Runs before `_settingsFlow` is first read, so the snapshot already
+        // sees the encrypted copies.
+        migrateLegacyAccountEmail()
+        migrateLegacyAccountDisplayName()
+    }
+
+    constructor(context: Context, strings: AppStrings) : this(initStores(context.applicationContext, strings))
+
+    private constructor(initResult: StoreInitResult) : this(
+        secretStore = initResult.secretStore,
+        generalStore = initResult.generalStore,
+        secureStorageError = initResult.error
+    )
+
+    val secureStorageError: String?
+        get() = activeSecretStore.runtimeFailureError ?: initialSecureStorageError
+
+    val isSecureStorageAvailable: Boolean
+        get() = activeSecretStore.isHardwareBackedPersistent
+
+    val isHardwareBackedKeystore: Boolean
+        get() = activeSecretStore.isInsideSecureHardware
+
+    val isStrongBoxBackedKeystore: Boolean
+        get() = activeSecretStore.isStrongBoxBacked
+
+    private val _settingsFlow = MutableStateFlow(readSnapshot())
+    val settingsFlow: StateFlow<AppSettingsSnapshot> = _settingsFlow.asStateFlow()
+
+    // -------------------------------------------------------------------------
+    // Sensitive Credentials (EncryptedSharedPreferences / Memory-Only Fallback)
+    // -------------------------------------------------------------------------
+
+    var zoteroApiKey: String?
+        get() = activeSecretStore.getString(SECRET_ZOTERO_API_KEY)
+        set(value) {
+            activeSecretStore.putString(SECRET_ZOTERO_API_KEY, value?.trim()?.ifEmpty { null })
+            emitSnapshot()
+        }
+
+    var oneDriveAccessToken: String?
+        get() = activeSecretStore.getString(SECRET_ONEDRIVE_ACCESS_TOKEN)
+        set(value) {
+            activeSecretStore.putString(SECRET_ONEDRIVE_ACCESS_TOKEN, value?.ifBlank { null })
+            emitSnapshot()
+        }
+
+    var oneDriveRefreshToken: String?
+        get() = activeSecretStore.getString(SECRET_ONEDRIVE_REFRESH_TOKEN)
+        set(value) {
+            activeSecretStore.putString(SECRET_ONEDRIVE_REFRESH_TOKEN, value?.ifBlank { null })
+            emitSnapshot()
+        }
+
+    var oneDriveTokenExpiresAt: Long
+        get() = activeSecretStore.getLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, 0L)
+        set(value) {
+            activeSecretStore.putLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, value)
+            emitSnapshot()
+        }
+
+    /**
+     * Wall-clock timestamp of the last user-initiated OneDrive authorize launch.
+     *
+     * The exported redirect activity consults it before surfacing a NO_SESSION/EXPIRED message, so
+     * another app cannot pull MainActivity to the foreground with a forged custom-scheme intent
+     * outside a real sign-in attempt. It carries no secret and is cleared on completion/cancel.
+     */
+    var oneDriveSignInAttemptAt: Long
+        get() = activeSecretStore.getLong(SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT, 0L)
+        set(value) {
+            if (value <= 0L) {
+                activeSecretStore.removeKeys(SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT)
+            } else {
+                activeSecretStore.putLong(SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT, value)
+            }
+        }
+
+    var oneDrivePkceCodeVerifier: String?
+        get() = activeSecretStore.getString(SECRET_ONEDRIVE_PKCE_VERIFIER)
+        set(value) {
+            activeSecretStore.putString(SECRET_ONEDRIVE_PKCE_VERIFIER, value?.ifBlank { null })
+        }
+
+    var oneDriveOAuthState: String?
+        get() = activeSecretStore.getString(SECRET_ONEDRIVE_OAUTH_STATE)
+        set(value) {
+            activeSecretStore.putString(SECRET_ONEDRIVE_OAUTH_STATE, value?.ifBlank { null })
+        }
+
+    var oneDriveOAuthStateCreatedAt: Long
+        get() = activeSecretStore.getLong(SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT, 0L)
+        set(value) {
+            if (value <= 0L) {
+                activeSecretStore.removeKeys(SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT)
+            } else {
+                activeSecretStore.putLong(SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT, value)
+            }
+        }
+
+    // -------------------------------------------------------------------------
+    // Non-Sensitive User Preferences (Standard SharedPreferences)
+    // -------------------------------------------------------------------------
+
+    var zoteroUserId: String?
+        get() = generalStore.getString(KEY_ZOTERO_USER_ID)
+        set(value) {
+            generalStore.putString(KEY_ZOTERO_USER_ID, value?.trim()?.ifEmpty { null })
+            emitSnapshot()
+        }
+
+    var zoteroUsername: String?
+        get() = generalStore.getString(KEY_ZOTERO_USERNAME)
+        set(value) {
+            generalStore.putString(KEY_ZOTERO_USERNAME, value?.trim()?.ifEmpty { null })
+            emitSnapshot()
+        }
+
+    var zoteroReadOnlyVerified: Boolean
+        get() = generalStore.getBoolean(KEY_ZOTERO_READ_ONLY_VERIFIED, false)
+        set(value) {
+            generalStore.putBoolean(KEY_ZOTERO_READ_ONLY_VERIFIED, value)
+            emitSnapshot()
+        }
+
+    var oneDriveClientId: String?
+        get() = generalStore.getString(KEY_ONEDRIVE_CLIENT_ID)
+        set(value) {
+            generalStore.putString(KEY_ONEDRIVE_CLIENT_ID, value?.trim()?.ifEmpty { null })
+            emitSnapshot()
+        }
+
+    var oneDriveBasePath: String
+        get() = generalStore.getString(KEY_ONEDRIVE_BASE_PATH)
+            ?.trim()
+            ?.trim('/')
+            ?.ifEmpty { DEFAULT_ONEDRIVE_BASE_PATH }
+            ?: DEFAULT_ONEDRIVE_BASE_PATH
+        set(value) {
+            val normalized = value.trim().trim('/').ifEmpty { DEFAULT_ONEDRIVE_BASE_PATH }
+            generalStore.putString(KEY_ONEDRIVE_BASE_PATH, normalized)
+            emitSnapshot()
+        }
+
+    /**
+     * Optional local mirrored Zotero storage path (e.g. synced externally by FolderSync/Syncthing).
+     * Defaults to empty string (disabled).
+     */
+    var localStorageMirrorPath: String
+        get() = generalStore.getString(KEY_LOCAL_STORAGE_MIRROR_PATH)?.trim().orEmpty()
+        set(value) {
+            generalStore.putString(KEY_LOCAL_STORAGE_MIRROR_PATH, value.trim())
+            emitSnapshot()
+        }
+
+    /**
+     * Microsoft account email (PII): stored in the encrypted secret store, never in plaintext
+     * prefs. The legacy plaintext key is migrated and deleted on first construction.
+     */
+    var oneDriveAccountEmail: String?
+        get() = activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_EMAIL)
+        set(value) {
+            activeSecretStore.putString(SECRET_ONEDRIVE_ACCOUNT_EMAIL, value?.trim()?.ifEmpty { null })
+            // Scrub any value written by an older build even if the setter is never called again.
+            generalStore.removeKeys(KEY_ONEDRIVE_ACCOUNT_EMAIL)
+            emitSnapshot()
+        }
+
+    /**
+     * Microsoft account display name (PII): encrypted at rest like the email. The legacy plaintext
+     * key is migrated and deleted on first construction.
+     */
+    var oneDriveAccountDisplayName: String?
+        get() = activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
+        set(value) {
+            activeSecretStore.putString(
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                value?.trim()?.ifEmpty { null }
+            )
+            generalStore.removeKeys(KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
+            emitSnapshot()
+        }
+
+    var oneDriveScopeStatus: OneDriveScopeStatus
+        get() = OneDriveScopeStatus.fromPersisted(generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS))
+        set(value) {
+            generalStore.putString(KEY_ONEDRIVE_SCOPE_STATUS, value.persistedValue)
+            emitSnapshot()
+        }
+
+    var cacheLimitBytes: Long
+        get() = generalStore.getLong(KEY_CACHE_LIMIT_BYTES, DEFAULT_CACHE_LIMIT_BYTES)
+            .coerceAtLeast(MIN_CACHE_LIMIT_BYTES)
+        set(value) {
+            generalStore.putLong(KEY_CACHE_LIMIT_BYTES, value.coerceAtLeast(MIN_CACHE_LIMIT_BYTES))
+            emitSnapshot()
+        }
+
+    var showAutoTags: Boolean
+        get() = generalStore.getBoolean(KEY_SHOW_AUTO_TAGS, DEFAULT_SHOW_AUTO_TAGS)
+        set(value) {
+            generalStore.putBoolean(KEY_SHOW_AUTO_TAGS, value)
+            emitSnapshot()
+        }
+
+    /**
+     * Collection-tree keys the user explicitly collapsed. Persisted (general, non-sensitive
+     * prefs) so the sidebar expansion state survives process death; effective expansion is
+     * `defaults - collapsed + pinned` (see `CollectionExpansion`).
+     */
+    var collapsedCollectionKeys: Set<String>
+        get() = decodeKeySet(generalStore.getString(KEY_COLLAPSED_COLLECTION_KEYS))
+        set(value) {
+            generalStore.putString(KEY_COLLAPSED_COLLECTION_KEYS, encodeKeySet(value))
+        }
+
+    /** Collection keys explicitly pinned open by the user (survives process death). */
+    var pinnedCollectionKeys: Set<String>
+        get() = decodeKeySet(generalStore.getString(KEY_PINNED_COLLECTION_KEYS))
+        set(value) {
+            generalStore.putString(KEY_PINNED_COLLECTION_KEYS, encodeKeySet(value))
+        }
+
+    /**
+     * Consecutive parse-failure count per Zotero item key. After three consecutive runs the key
+     * is quarantined and the watermark may move past it, so one permanently malformed record can
+     * no longer pin the entire library to a full re-fetch on every incremental sync. Cleared when
+     * the record parses again or the Zotero account changes.
+     */
+    var parseFailureCounts: Map<String, Int>
+        get() = decodeFailureCounts(generalStore.getString(KEY_PARSE_FAILURE_COUNTS))
+        set(value) {
+            generalStore.putString(KEY_PARSE_FAILURE_COUNTS, encodeFailureCounts(value))
+        }
+
+    /**
+     * True while the error in `sync_state.lastError` was left by an explicit "re-fetch everything"
+     * that did not complete, so "Retry" can replay it as a full pull after the process that started
+     * it is gone. A full pull never resumes: its batches sit below the watermark and are no
+     * checkpoint, so a retry starts over from version 0, which is also what its failure message
+     * says.
+     *
+     * The sync repository writes it only together with that error and clears it whenever the error
+     * goes: the pull completing on a retry, the user dropping it, or the library being cleared. A
+     * routine sync that runs meanwhile is still incremental and leaves both in place, so its
+     * completing is not the pull's. A failed *first* sync is not recorded; it is requested
+     * incrementally and a retry of it is still a full pull on the server.
+     */
+    var lastSyncFailureWasFullRefetch: Boolean
+        get() = generalStore.getBoolean(KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH, false)
+        set(value) {
+            // Written through the durable path: the record is read after the process that wrote
+            // it is gone, which is exactly what a queued write is not guaranteed to survive.
+            generalStore.putBooleanDurable(KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH, value)
+        }
+
+    var pdfNightInvert: Boolean
+        get() = generalStore.getBoolean(KEY_PDF_NIGHT_INVERT, DEFAULT_PDF_NIGHT_INVERT)
+        set(value) {
+            generalStore.putBoolean(KEY_PDF_NIGHT_INVERT, value)
+            emitSnapshot()
+        }
+
+    /**
+     * Optional privacy toggle controlling `WindowManager.LayoutParams.FLAG_SECURE` to block
+     * screenshots, screen recording, and Recents thumbnails. Defaults to `false` so academic
+     * screenshot workflows remain unaffected unless explicitly enabled.
+     */
+    var screenProtectionEnabled: Boolean
+        get() = generalStore.getBoolean(KEY_SCREEN_PROTECTION_ENABLED, DEFAULT_SCREEN_PROTECTION_ENABLED)
+        set(value) {
+            generalStore.putBoolean(KEY_SCREEN_PROTECTION_ENABLED, value)
+            emitSnapshot()
+        }
+
+    /** Alias for [screenProtectionEnabled]. */
+    var secureScreenEnabled: Boolean
+        get() = screenProtectionEnabled
+        set(value) {
+            screenProtectionEnabled = value
+        }
+
+    // -------------------------------------------------------------------------
+    // Security & Session Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Returns a masked API key such as `"••••••abcd"` so plaintext keys are never echoed in UI.
+     */
+    fun maskedZoteroApiKey(): String {
+        val raw = zoteroApiKey.orEmpty()
+        if (raw.isEmpty()) return ""
+        if (raw.length <= 4) return "••••"
+        return "••••••${raw.takeLast(4)}"
+    }
+
+    fun clearTransientPkceState() {
+        activeSecretStore.removeKeys(
+            SECRET_ONEDRIVE_PKCE_VERIFIER,
+            SECRET_ONEDRIVE_OAUTH_STATE,
+            SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT
+        )
+    }
+
+    fun clearZoteroCredentials() {
+        activeSecretStore.removeKeys(SECRET_ZOTERO_API_KEY)
+        generalStore.removeKeys(
+            KEY_ZOTERO_USER_ID,
+            KEY_ZOTERO_USERNAME,
+            KEY_ZOTERO_READ_ONLY_VERIFIED
+        )
+        emitSnapshot()
+    }
+
+    fun clearOneDriveSession() {
+        activeSecretStore.removeKeys(
+            SECRET_ONEDRIVE_ACCESS_TOKEN,
+            SECRET_ONEDRIVE_REFRESH_TOKEN,
+            SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+            SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
+            SECRET_ONEDRIVE_PKCE_VERIFIER,
+            SECRET_ONEDRIVE_OAUTH_STATE,
+            SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+            SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+        )
+        generalStore.removeKeys(
+            // Legacy plaintext location from before the encrypted-email migration.
+            KEY_ONEDRIVE_ACCOUNT_EMAIL,
+            KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+            KEY_ONEDRIVE_SCOPE_STATUS
+        )
+        emitSnapshot()
+    }
+
+    /**
+     * Immediately wipes every sensitive credential (Zotero API Key, OneDrive OAuth tokens,
+     * PKCE/CSRF transient state, account profile PII), cloud/mirror path pointers, and associated
+     * account identifiers. Local UI preferences (cache limit, auto tags, night invert, screen
+     * protection) are preserved.
+     *
+     * Every sensitive key is deleted explicitly first, then the whole secret store is wiped. When
+     * the store has degraded to memory-only the on-disk encrypted container is destroyed as well;
+     * any failure to do so is returned in [SecretWipeResult] instead of being reported as success.
+     *
+     * The encrypted commit and the container deletion are synchronous, so callers should invoke
+     * this off the main thread.
+     */
+    fun clearAllSecrets(): SecretWipeResult {
+        activeSecretStore.removeKeys(*ALL_SECRET_KEYS)
+        val wipeResult = activeSecretStore.wipeAllSecrets()
+        generalStore.removeKeys(
+            KEY_ZOTERO_USER_ID,
+            KEY_ZOTERO_USERNAME,
+            KEY_ZOTERO_READ_ONLY_VERIFIED,
+            KEY_PARSE_FAILURE_COUNTS,
+            // Describes the sync error of the library this wipe deletes; it must not outlive it.
+            KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH,
+            KEY_ONEDRIVE_CLIENT_ID,
+            KEY_ONEDRIVE_BASE_PATH,
+            KEY_LOCAL_STORAGE_MIRROR_PATH,
+            KEY_ONEDRIVE_ACCOUNT_EMAIL,
+            KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+            KEY_ONEDRIVE_SCOPE_STATUS
+        )
+        lastSecretWipeResult = wipeResult
+        emitSnapshot()
+        return wipeResult
+    }
+
+    /** Outcome of the last [clearAllSecrets] call; null before the first wipe. */
+    @Volatile
+    var lastSecretWipeResult: SecretWipeResult? = null
+        private set
+
+    /**
+     * Non-null when the last credential wipe either could not guarantee that disk secrets were
+     * destroyed ([SecretWipeResult.failure]) or had to remediate a failed step by deleting the
+     * container ([SecretWipeResult.diagnostic]).
+     */
+    val lastSecretWipeFailure: String?
+        get() = lastSecretWipeResult?.failure ?: lastSecretWipeResult?.diagnostic
+
+    private fun emitSnapshot() {
+        _settingsFlow.value = readSnapshot()
+    }
+
+    private fun migrateLegacyAccountEmail() {
+        val legacy = generalStore.getString(KEY_ONEDRIVE_ACCOUNT_EMAIL) ?: return
+        if (activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_EMAIL).isNullOrBlank()) {
+            activeSecretStore.putString(
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                legacy.trim().ifEmpty { null }
+            )
+        }
+        generalStore.removeKeys(KEY_ONEDRIVE_ACCOUNT_EMAIL)
+    }
+
+    private fun migrateLegacyAccountDisplayName() {
+        val legacy = generalStore.getString(KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME) ?: return
+        if (activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME).isNullOrBlank()) {
+            activeSecretStore.putString(
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                legacy.trim().ifEmpty { null }
+            )
+        }
+        generalStore.removeKeys(KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
+    }
+
+    private fun decodeKeySet(raw: String?): Set<String> =
+        raw?.split('\n')
+            ?.asSequence()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            .orEmpty()
+
+    /** Null when empty so the preference key disappears instead of storing `""`. */
+    private fun encodeKeySet(keys: Set<String>): String? =
+        keys.asSequence()
+            .filter { it.isNotBlank() }
+            .sorted()
+            .joinToString("\n")
+            .ifEmpty { null }
+
+    private fun decodeFailureCounts(raw: String?): Map<String, Int> =
+        raw?.lineSequence()
+            ?.mapNotNull { line ->
+                val separator = line.lastIndexOf('=')
+                if (separator <= 0) return@mapNotNull null
+                val key = line.substring(0, separator).trim()
+                val count = line.substring(separator + 1).trim().toIntOrNull()
+                if (key.isEmpty() || count == null || count <= 0) null else key to count
+            }
+            ?.toMap()
+            .orEmpty()
+
+    private fun encodeFailureCounts(counts: Map<String, Int>): String? =
+        counts.asSequence()
+            .filter { (key, count) -> key.isNotBlank() && count > 0 }
+            .sortedBy { it.key }
+            .joinToString("\n") { (key, count) -> "$key=$count" }
+            .ifEmpty { null }
+
+    private fun readSnapshot(): AppSettingsSnapshot {
+        // Probe encrypted fields first so any runtime Keystore fallback updates status flags
+        // reflected in the very same snapshot.
+        val apiKey = zoteroApiKey
+        val maskedKey = when {
+            apiKey.isNullOrEmpty() -> ""
+            apiKey.length <= 4 -> "••••"
+            else -> "••••••${apiKey.takeLast(4)}"
+        }
+        val hasToken = !oneDriveAccessToken.isNullOrBlank() || !oneDriveRefreshToken.isNullOrBlank()
+
+        return AppSettingsSnapshot(
+            zoteroUserId = zoteroUserId,
+            zoteroUsername = zoteroUsername,
+            hasZoteroApiKey = !apiKey.isNullOrBlank(),
+            maskedZoteroApiKey = maskedKey,
+            zoteroReadOnlyVerified = zoteroReadOnlyVerified,
+            oneDriveClientId = oneDriveClientId,
+            oneDriveBasePath = oneDriveBasePath,
+            localStorageMirrorPath = localStorageMirrorPath,
+            oneDriveAccountEmail = oneDriveAccountEmail,
+            oneDriveAccountDisplayName = oneDriveAccountDisplayName,
+            hasOneDriveToken = hasToken,
+            cacheLimitBytes = cacheLimitBytes,
+            showAutoTags = showAutoTags,
+            pdfNightInvert = pdfNightInvert,
+            isSecureStorageAvailable = isSecureStorageAvailable,
+            isHardwareBackedKeystore = isHardwareBackedKeystore,
+            secureStorageError = secureStorageError,
+            oneDriveScopeStatus = oneDriveScopeStatus,
+            screenProtectionEnabled = screenProtectionEnabled,
+            isStrongBoxBackedKeystore = isStrongBoxBackedKeystore
+        )
+    }
+
+    private data class StoreInitResult(
+        val secretStore: SecretStore,
+        val generalStore: GeneralPrefsStore,
+        val error: String?
+    )
+
+    private data class KeystoreHardwareStatus(
+        val insideSecureHardware: Boolean,
+        val strongBoxBacked: Boolean
+    )
+
+    companion object {
+        private const val TAG = "AppPreferences"
+        const val SECRET_PREFS_NAME = "zotero_od_secure_secrets"
+        const val GENERAL_PREFS_NAME = "zotero_od_general_prefs"
+
+        const val DEFAULT_ONEDRIVE_BASE_PATH = "Zotero/storage"
+        const val DEFAULT_CACHE_LIMIT_BYTES = 2L * 1024L * 1024L * 1024L // 2 GB
+        const val MIN_CACHE_LIMIT_BYTES = 100L * 1024L * 1024L // 100 MB
+        const val DEFAULT_SHOW_AUTO_TAGS = false
+        const val DEFAULT_PDF_NIGHT_INVERT = false
+        const val DEFAULT_SCREEN_PROTECTION_ENABLED = false
+
+        private const val SECRET_ZOTERO_API_KEY = "zotero_api_key"
+        private const val SECRET_ONEDRIVE_ACCESS_TOKEN = "onedrive_access_token"
+        private const val SECRET_ONEDRIVE_REFRESH_TOKEN = "onedrive_refresh_token"
+        private const val SECRET_ONEDRIVE_TOKEN_EXPIRES_AT = "onedrive_token_expires_at"
+        private const val SECRET_ONEDRIVE_PKCE_VERIFIER = "onedrive_pkce_verifier"
+        private const val SECRET_ONEDRIVE_OAUTH_STATE = "onedrive_oauth_state"
+        private const val SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT = "onedrive_oauth_state_created_at"
+        private const val SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT = "onedrive_sign_in_attempt_at"
+        private const val SECRET_ONEDRIVE_ACCOUNT_EMAIL = "onedrive_account_email"
+        private const val SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME = "onedrive_account_display_name"
+
+        /**
+         * Exhaustive list of secret keys used by [clearAllSecrets]. The blanket store wipe also
+         * removes unknown keys, but every new secret must be added here so the explicit deletion
+         * step stays auditable and a regression is caught during review.
+         */
+        private val ALL_SECRET_KEYS = arrayOf(
+            SECRET_ZOTERO_API_KEY,
+            SECRET_ONEDRIVE_ACCESS_TOKEN,
+            SECRET_ONEDRIVE_REFRESH_TOKEN,
+            SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+            SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
+            SECRET_ONEDRIVE_PKCE_VERIFIER,
+            SECRET_ONEDRIVE_OAUTH_STATE,
+            SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+            SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+        )
+
+        private const val KEY_ZOTERO_USER_ID = "zotero_user_id"
+        private const val KEY_ZOTERO_USERNAME = "zotero_username"
+        private const val KEY_ZOTERO_READ_ONLY_VERIFIED = "zotero_read_only_verified"
+        private const val KEY_PARSE_FAILURE_COUNTS = "zotero_parse_failure_counts"
+        private const val KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH = "zotero_last_sync_failure_was_full_refetch"
+        private const val KEY_ONEDRIVE_CLIENT_ID = "onedrive_client_id"
+        private const val KEY_ONEDRIVE_BASE_PATH = "onedrive_base_path"
+        private const val KEY_LOCAL_STORAGE_MIRROR_PATH = "local_storage_mirror_path"
+        private const val KEY_ONEDRIVE_ACCOUNT_EMAIL = "onedrive_account_email"
+        private const val KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME = "onedrive_account_display_name"
+        private const val KEY_ONEDRIVE_SCOPE_STATUS = "onedrive_scope_status"
+        private const val KEY_CACHE_LIMIT_BYTES = "cache_limit_bytes"
+        private const val KEY_SHOW_AUTO_TAGS = "show_auto_tags"
+        private const val KEY_PDF_NIGHT_INVERT = "pdf_night_invert"
+        private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
+        private const val KEY_COLLAPSED_COLLECTION_KEYS = "collapsed_collection_keys"
+        private const val KEY_PINNED_COLLECTION_KEYS = "pinned_collection_keys"
+
+        /**
+         * Factory for JVM unit tests using isolated in-memory stores.
+         */
+        fun createForTesting(
+            secretStore: SecretStore? = null,
+            generalStore: GeneralPrefsStore = InMemoryGeneralPrefsStore(),
+            strings: AppStrings
+        ): AppPreferences = AppPreferences(
+            secretStore = secretStore ?: InMemorySecretStore(strings),
+            generalStore = generalStore,
+            secureStorageError = null
+        )
+
+        private fun initStores(appContext: Context, strings: AppStrings): StoreInitResult {
+            val generalPrefs = appContext.getSharedPreferences(GENERAL_PREFS_NAME, Context.MODE_PRIVATE)
+            val generalStore = SharedPrefsGeneralStore(generalPrefs)
+            // Shared by every path: a memory-only store must still be able to destroy a container
+            // that an earlier (or partially failed) encrypted init left behind.
+            val deleteDiskContainer: () -> Boolean = { destroyEncryptedContainer(appContext) }
+
+            return try {
+                val (encrypted, hwStatus) = createEncryptedSharedPreferences(appContext)
+                StoreInitResult(
+                    secretStore = ResilientSecretStore(
+                        delegate = EncryptedPrefsSecretStore(
+                            encryptedPrefs = encrypted,
+                            strings = strings,
+                            isInsideSecureHardware = hwStatus.insideSecureHardware,
+                            isStrongBoxBacked = hwStatus.strongBoxBacked
+                        ),
+                        deleteDiskContainer = deleteDiskContainer
+                    ),
+                    generalStore = generalStore,
+                    error = null
+                )
+            } catch (firstError: Throwable) {
+                SafeCrashRecorder.recordNonFatal("keystore_init_first", firstError)
+                runCatching {
+                    Log.w(
+                        TAG,
+                        "EncryptedSharedPreferences init failed (${firstError.javaClass.simpleName}); retrying once after clearing corrupted store"
+                    )
+                }
+                try {
+                    appContext.deleteSharedPreferences(SECRET_PREFS_NAME)
+                    val (recreated, hwStatus) = createEncryptedSharedPreferences(appContext)
+                    StoreInitResult(
+                        secretStore = ResilientSecretStore(
+                            delegate = EncryptedPrefsSecretStore(
+                                encryptedPrefs = recreated,
+                                strings = strings,
+                                isInsideSecureHardware = hwStatus.insideSecureHardware,
+                                isStrongBoxBacked = hwStatus.strongBoxBacked
+                            ),
+                            deleteDiskContainer = deleteDiskContainer
+                        ),
+                        generalStore = generalStore,
+                        error = null
+                    )
+                } catch (secondError: Throwable) {
+                    // NEVER downgrade secrets to plaintext SharedPreferences.
+                    SafeCrashRecorder.recordNonFatal("keystore_init_fallback", secondError)
+                    runCatching {
+                        Log.e(
+                            TAG,
+                            "Android Keystore unavailable (${secondError.javaClass.simpleName}); keeping secrets in volatile memory only"
+                        )
+                    }
+                    // Degraded at init: the encrypted container is no longer readable, so it must
+                    // not survive on disk. A failure here is surfaced (and retried on clear-all).
+                    val containerDeleted = runCatching { deleteDiskContainer() }.getOrDefault(false)
+                    if (!containerDeleted) {
+                        SafeCrashRecorder.recordNonFatal(
+                            "keystore_init_container_wipe",
+                            IllegalStateException("Encrypted container could not be deleted")
+                        )
+                    }
+                    val typeName = secondError.javaClass.simpleName.ifBlank { "KeystoreException" }
+                    val containerNote = if (containerDeleted) {
+                        strings[R.string.settings_secret_container_deleted_note]
+                    } else {
+                        strings[R.string.settings_secret_container_delete_failed_note]
+                    }
+                    StoreInitResult(
+                        secretStore = ResilientSecretStore(
+                            delegate = InMemorySecretStore(strings),
+                            deleteDiskContainer = deleteDiskContainer,
+                            hasDetachedDiskContainer = true
+                        ),
+                        generalStore = generalStore,
+                        error = strings.format(
+                            R.string.settings_secret_unavailable_init,
+                            typeName,
+                            containerNote
+                        )
+                    )
+                }
+            }
+        }
+
+        /**
+         * Physically removes the encrypted Secret SharedPreferences container and its Keystore
+         * master key. Without the key, any ciphertext that a stale writer re-creates is
+         * permanently undecryptable (crypto-erase), so a credential reported as cleared can never
+         * be recovered from disk later.
+         *
+         * @return true only when no container file remains and the master key was deleted.
+         */
+        private fun destroyEncryptedContainer(appContext: Context): Boolean {
+            val prefsFile = File(
+                appContext.applicationInfo.dataDir,
+                "shared_prefs/$SECRET_PREFS_NAME.xml"
+            )
+            val backupFile = File(prefsFile.path + ".bak")
+
+            try {
+                appContext.deleteSharedPreferences(SECRET_PREFS_NAME)
+            } catch (t: Throwable) {
+                SafeCrashRecorder.recordNonFatal("encrypted_prefs_container_delete", t)
+            }
+            // deleteSharedPreferences can return without removing a file recreated by a stale
+            // SharedPreferences writer; delete directly as a fallback.
+            if (prefsFile.exists()) runCatching { prefsFile.delete() }
+            if (backupFile.exists()) runCatching { backupFile.delete() }
+            val filesGone = !prefsFile.exists() && !backupFile.exists()
+            if (!filesGone) {
+                SafeCrashRecorder.recordNonFatal(
+                    "encrypted_prefs_container_delete",
+                    IllegalStateException("Encrypted preferences file still present on disk")
+                )
+            }
+
+            val keyDeleted = try {
+                val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                if (keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                    keyStore.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                }
+                !keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+            } catch (t: Throwable) {
+                SafeCrashRecorder.recordNonFatal("encrypted_prefs_master_key_delete", t)
+                false
+            }
+
+            return filesGone && keyDeleted
+        }
+
+        private fun createEncryptedSharedPreferences(
+            appContext: Context
+        ): Pair<SharedPreferences, KeystoreHardwareStatus> {
+            val masterKey = buildMasterKeyWithStrongBoxPreference(appContext)
+            val prefs = EncryptedSharedPreferences.create(
+                appContext,
+                SECRET_PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+            probeEncryptedPrefs(prefs)
+            val hardwareStatus = inspectMasterKeyHardwareStatus(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+            return prefs to hardwareStatus
+        }
+
+        private fun buildMasterKeyWithStrongBoxPreference(appContext: Context): MasterKey {
+            val supportsStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                runCatching {
+                    appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+                }.getOrDefault(false)
+
+            if (supportsStrongBox) {
+                val strongBoxKey = runCatching {
+                    MasterKey.Builder(appContext)
+                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                        .setRequestStrongBoxBacked(true)
+                        .build()
+                }.getOrNull()
+                if (strongBoxKey != null) {
+                    return strongBoxKey
+                }
+            }
+
+            return MasterKey.Builder(appContext)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+        }
+
+        /**
+         * Probes decryption health immediately after opening [EncryptedSharedPreferences] so
+         * corrupted keysets/entries trigger the self-healing recreate path during init rather
+         * than crashing later on the UI thread.
+         */
+        private fun probeEncryptedPrefs(prefs: SharedPreferences) {
+            prefs.all.size
+            prefs.getString(SECRET_ZOTERO_API_KEY, null)
+            prefs.getString(SECRET_ONEDRIVE_ACCESS_TOKEN, null)
+            prefs.getString(SECRET_ONEDRIVE_REFRESH_TOKEN, null)
+            prefs.getLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, 0L)
+        }
+
+        private fun inspectMasterKeyHardwareStatus(keyAlias: String): KeystoreHardwareStatus {
+            return runCatching {
+                val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                val secretKey = keyStore.getKey(keyAlias, null) as? SecretKey
+                    ?: return KeystoreHardwareStatus(insideSecureHardware = false, strongBoxBacked = false)
+                val factory = SecretKeyFactory.getInstance(secretKey.algorithm, "AndroidKeyStore")
+                val keyInfo = factory.getKeySpec(secretKey, KeyInfo::class.java) as? KeyInfo
+                    ?: return KeystoreHardwareStatus(insideSecureHardware = false, strongBoxBacked = false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val isStrongBox = keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX
+                    val isHardware = isStrongBox ||
+                        keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT
+                    KeystoreHardwareStatus(
+                        insideSecureHardware = isHardware,
+                        strongBoxBacked = isStrongBox
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    KeystoreHardwareStatus(
+                        insideSecureHardware = keyInfo.isInsideSecureHardware,
+                        strongBoxBacked = false
+                    )
+                }
+            }.getOrDefault(KeystoreHardwareStatus(insideSecureHardware = false, strongBoxBacked = false))
+        }
+    }
+}

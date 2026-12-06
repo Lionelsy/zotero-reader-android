@@ -1,0 +1,275 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!--
+      区域 settings（ui/settings/、data/backup/、data/prefs/）的用户可见文案：中文默认资源。
+      英文在 app/src/main/res/values-en/ 的同名文件里，逐条同名、同顺序、同占位符。
+      新增与修改的约定见 CONTRIBUTING.md「界面文案」。
+      每条资源的取值由 app/src/test/resources/i18n/settings_expected.tsv 冻结（MigratedResourceValuesTest）。
+    -->
+
+    <string name="settings_secret_wipe_failed">清除凭据失败（%1$s）</string>
+    <string name="settings_secret_container_clear_failed">加密凭据容器清空失败（%1$s）</string>
+    <string name="settings_secret_error_separator">；</string>
+    <string name="settings_secret_delegate_clear_failed">清除凭据失败（%1$s）</string>
+    <string name="settings_secret_container_destroy_failed">无法彻底销毁磁盘上的加密凭据容器</string>
+    <string name="settings_secret_remediated_diagnostic">%1$s，磁盘加密凭据容器已销毁</string>
+    <string name="settings_secret_failure_join">%1$s；%2$s</string>
+    <string name="settings_secret_runtime_fallback">Android Keystore 运行时异常（%1$s），已切换至纯内存安全模式</string>
+    <string name="settings_secret_container_destroy_failed_retry">无法彻底销毁磁盘上的加密凭据容器</string>
+    <string name="settings_secret_container_deleted_note">，磁盘加密凭据容器已销毁</string>
+    <string name="settings_secret_container_delete_failed_note">，磁盘加密凭据容器销毁失败，将在清除全部数据时重试</string>
+    <string name="settings_secret_unavailable_init">Android Keystore 不可用（%1$s），凭据仅暂存于内存%2$s</string>
+
+    <!-- 设置页页脚的「上次同步」行（UiCopy.relativeTimeLabel）。 -->
+    <string name="settings_sync_last_synced">上次同步：%1$s</string>
+
+    <!-- ConfigBackup：配置备份的解密/校验错误与导入结果（ConfigBackupManager、ConfigBackupApplyReport） -->
+    <string name="settings_backup_nothing_to_restore">备份里没有可恢复的配置</string>
+    <string name="settings_backup_import_effects">导入会用备份里的 Zotero API Key、OneDrive 登录（长期刷新令牌，备份里有登录时）和阅读偏好覆盖当前配置。\n\n备份属于另一个 Zotero 账号时，会先弹窗确认，确认后才清除上一个账号的%1$s；同一账号（或本机还没有 Key）时这些都不动，只有备份里的缓存上限更小时，超出上限的 PDF 会被自动清理。</string>
+    <string name="settings_backup_summary_restored_with_cache_limit">已恢复%1$s；本地文库、已读标记与阅读位置未被修改，已下载 PDF 保留（缓存上限已按备份恢复，超出上限的 PDF 会被自动清理）</string>
+    <string name="settings_backup_summary_restored">已恢复%1$s；本地文库、已读标记与阅读位置未被修改，已下载 PDF 保留</string>
+    <string name="settings_backup_restored_one_drive_login">OneDrive 登录</string>
+    <string name="settings_backup_restored_preferences">阅读偏好</string>
+    <string name="settings_backup_restored_separator">、</string>
+    <string name="settings_backup_file_empty">备份文件是空的</string>
+    <string name="settings_backup_file_too_large">备份文件过大，可能不是本应用的配置备份</string>
+    <string name="settings_backup_unparsable">备份内容无法解析，可能不是本应用的配置备份</string>
+    <string name="settings_backup_unparsable_invalid_payload">备份内容无法解析，可能不是本应用的配置备份</string>
+    <string name="settings_backup_schema_unsupported">备份版本不受支持（%1$s）</string>
+    <string name="settings_backup_foreign_package">这个备份来自另一个应用，不能导入</string>
+    <string name="settings_backup_zotero_key_length_invalid">Zotero Key 长度异常</string>
+    <string name="settings_backup_one_drive_token_length_invalid">OneDrive 登录令牌长度异常</string>
+    <string name="settings_backup_one_drive_client_id_missing">OneDrive 登录缺少应用 ID，无法恢复</string>
+    <string name="settings_backup_one_drive_client_id_length_invalid">OneDrive 应用 ID 长度异常</string>
+    <string name="settings_backup_base_path_invalid">OneDrive 云端路径包含非法字符或相对路径段</string>
+    <string name="settings_backup_base_path_empty">OneDrive 云端路径不能为空</string>
+    <string name="settings_backup_container_incomplete">备份文件不完整</string>
+    <string name="settings_backup_magic_mismatch">这不是 ZoteroOD 的配置备份</string>
+    <string name="settings_backup_format_version_unsupported">备份格式版本不受支持</string>
+    <string name="settings_backup_header_invalid">备份文件头无效</string>
+    <string name="settings_backup_wrong_passphrase_or_corrupt">密码不正确，或备份文件已损坏</string>
+    <string name="settings_backup_passphrase_too_short">备份密码至少需要 %1$s 位</string>
+    <string name="settings_backup_passphrase_too_long">备份密码过长</string>
+    <string name="settings_backup_key_derivation_failed">当前设备无法派生备份密钥</string>
+
+    <!-- 设置页 SettingsScreen.kt 的正文：导航、Zotero/OneDrive 卡片、本地文件夹、阅读偏好、
+         缓存与安全、隐私政策、开源许可、清空数据对话框与崩溃诊断。 -->
+
+    <string name="settings_backup_warning_title_export">备份里是长期有效的凭据</string>
+    <string name="settings_backup_warning_title_import">备份文件里是长期有效的凭据</string>
+    <string name="settings_backup_advice_export">请使用只用于此处的强密码；不要把备份文件和密码放在一起保管。</string>
+    <string name="settings_backup_advice_import">导入后这个文件里仍有凭据：请继续把它和密码分开保管。</string>
+
+    <string name="settings_cache_limit_option_unlimited">不限</string>
+
+    <string name="settings_license_subtitle_apache">本项目源代码与 Apache-2.0 运行时依赖的许可证全文</string>
+    <string name="settings_license_title_notice">NOTICE 第三方声明</string>
+    <string name="settings_license_subtitle_notice">依赖清单、许可证家族、打包排除项、商标与非隶属声明</string>
+    <string name="settings_license_subtitle_okhttp_public_suffix">OkHttp 4.12.0 内的 Public Suffix List 数据</string>
+    <string name="settings_license_subtitle_mpl_notice">MPL-2.0 §3.1 要求保留的归属声明</string>
+    <string name="settings_license_title_protobuf">BSD-3-Clause（protobuf）</string>
+    <string name="settings_license_subtitle_protobuf">Tink 1.8.0 内 relocate 的 protobuf 副本</string>
+    <string name="settings_license_title_index">许可文件索引</string>
+    <string name="settings_license_subtitle_index">每个打包文件的覆盖范围、来源与维护规则</string>
+
+    <string name="settings_onedrive_client_id_required">请先填写 Azure 应用 ID（Client ID）：Azure 门户 → 应用注册 → 你的应用 → 概述 → 复制「应用程序(客户端) ID」。</string>
+    <string name="settings_onedrive_client_id_invalid" tools:ignore="TypographyDashes">这不像 Azure 应用 ID。它应是 8-4-4-4-12 的 GUID（例如 12345678-abcd-1234-abcd-1234567890ab）；请从 Azure 门户 → 应用注册 → 概述 复制「应用程序(客户端) ID」，不要复制目录(租户) ID 或客户端密码。</string>
+    <string name="settings_onedrive_path_saved_needs_client_id">已保存 OneDrive 路径；填写 Azure 应用 ID 后才能登录</string>
+    <string name="settings_onedrive_config_saved">已保存 OneDrive 应用 ID 与路径</string>
+    <string name="settings_onedrive_callback_invalid_prefix">链接应以 %1$s 开头。请回到浏览器地址栏复制完整地址（含 code=…）后再粘贴。</string>
+    <string name="settings_onedrive_callback_missing_code">链接缺少 code=… 参数，可能只复制了一部分。请重新打开登录链接，或点「重新登录 OneDrive」。</string>
+    <string name="settings_onedrive_callback_missing_state">链接缺少 state=… 参数。请复制浏览器地址栏里的完整回调链接，不要手动拼接。</string>
+    <string name="settings_back_content_description">返回</string>
+    <string name="settings_title">设置</string>
+    <string name="settings_subtitle">非官方客户端 · 只读同步 Zotero 文库 · 按需下载 PDF</string>
+
+    <string name="settings_crash_copy_feedback">已复制脱敏崩溃诊断信息（不含 Key、令牌与设备路径）</string>
+    <string name="settings_crash_clear_feedback">已清除最近崩溃诊断记录</string>
+
+    <string name="settings_zotero_card_title">Zotero 文库</string>
+    <string name="settings_zotero_card_subtitle">只读：本 App 不会修改你的 Zotero 文库</string>
+    <string name="settings_zotero_account_fallback">已绑定 Zotero 账号</string>
+    <string name="settings_zotero_badge_read_only_verified">只读已验证</string>
+    <string name="settings_zotero_key_write_warning">这个 Key 可能带有写权限。本 App 只发送只读请求；仍建议到 zotero.org/settings/keys 新建一个只勾选 Allow library access 与 Allow notes access 的 Key。</string>
+    <string name="settings_zotero_key_label_change">更换 Zotero API Key</string>
+    <string name="settings_zotero_key_label_paste">粘贴 Zotero API Key</string>
+    <string name="settings_zotero_key_placeholder">粘贴 API Key</string>
+    <string name="settings_zotero_key_storage_note">Key 只保存在本机加密存储。验证成功后会自动清掉剪贴板里的 Key。</string>
+    <string name="settings_zotero_key_busy">同步进行中，完成后再更换 API Key</string>
+    <string name="settings_zotero_key_missing_notes_scope">此 Key 没有笔记读取权限，同步后「全部笔记」会是空的。请到 zotero.org/settings/keys 勾选 Allow notes access</string>
+    <string name="settings_zotero_key_verify_action">验证并保存</string>
+    <string name="settings_zotero_sync_now">立即同步</string>
+    <plurals name="settings_zotero_sync_count">
+        <item quantity="other">已同步 %1$s 篇文献</item>
+    </plurals>
+    <string name="settings_zotero_never_synced">还没有同步过</string>
+
+    <string name="settings_onedrive_card_title">OneDrive（PDF 云端存储）</string>
+    <string name="settings_onedrive_card_subtitle">只读：本 App 只能读取 OneDrive 里的 PDF，不能修改或删除</string>
+    <string name="settings_onedrive_account_fallback">已连接 Microsoft 账号</string>
+    <string name="settings_onedrive_badge_read_only_verified">只读授权 · 已验证</string>
+    <string name="settings_onedrive_badge_write_detected">授权包含写权限 · 建议重新登录</string>
+    <string name="settings_onedrive_badge_unverified">只读授权（无法核验范围）</string>
+    <string name="settings_onedrive_sign_out">退出登录</string>
+    <string name="settings_onedrive_client_id_label">Azure 应用 ID（Client ID）</string>
+    <string name="settings_onedrive_client_id_placeholder">例如 12345678-abcd-…</string>
+    <string name="settings_onedrive_client_id_help">在 Azure 门户 → 应用注册 → 概述 复制「应用程序(客户端) ID」。只保存在本机。</string>
+    <string name="settings_onedrive_client_id_content_description">OneDrive Azure 应用 ID（Client ID）</string>
+    <string name="settings_onedrive_client_id_not_secret">应用 ID 不是密码，泄露也不会让别人访问你的 OneDrive。</string>
+    <string name="settings_onedrive_callback_copied">已复制回调地址：%1$s</string>
+    <string name="settings_onedrive_redirect_uri_label">登录回调地址：%1$s</string>
+    <string name="settings_onedrive_copy_callback_content_description">复制回调地址</string>
+    <string name="settings_onedrive_base_path_label">OneDrive 里的 PDF 文件夹</string>
+    <string name="settings_onedrive_sign_in_again">重新登录 OneDrive</string>
+    <string name="settings_onedrive_sign_in">登录 OneDrive</string>
+    <string name="settings_onedrive_save_path">保存路径</string>
+    <string name="settings_onedrive_waiting_browser">正在等待浏览器完成 OneDrive 登录…</string>
+    <string name="settings_onedrive_browser_opened">已打开 %1$s；完成后会自动回到 App。</string>
+    <string name="settings_onedrive_return_to_app_hint">完成后会自动回到 App；超过 10 分钟需重新登录。</string>
+    <string name="settings_onedrive_switch_browser">换浏览器</string>
+    <string name="settings_onedrive_cancel_waiting">取消</string>
+    <string name="settings_onedrive_callback_content_description">OneDrive 登录回调地址</string>
+    <string name="settings_onedrive_callback_help">从浏览器地址栏复制以 %1$s 开头的完整链接（含 code=… 与 state=…）。App 会校验登录状态与有效期，失败不会覆盖现有登录。</string>
+
+    <string name="settings_local_folder_row_title">本地文件夹 PDF（可选）· %1$s</string>
+    <string name="settings_local_folder_intro">如果手机上已有 Zotero/storage 的本地副本（例如用 FolderSync、Syncthing 同步），可以用系统文件选择器授权这个文件夹。打开 PDF 时会优先从这里读取，不消耗流量。</string>
+    <string name="settings_local_folder_authorized">已授权读取文件夹：%1$s</string>
+    <string name="settings_local_folder_permission_revoked">文件夹「%1$s」的读取权限已失效，请重新选择。</string>
+    <string name="settings_local_folder_unavailable">文件夹「%1$s」当前无法访问（授权仍在，但提供方不可用或文件夹已移动），请重新选择。</string>
+    <string name="settings_local_folder_direct_accessible">本地文件夹可读取：%1$s</string>
+    <string name="settings_local_folder_direct_unreadable">系统不允许直接读取「%1$s」。请点下方「重新选择文件夹」，改用系统文件选择器授权；应用不会自动改从 OneDrive 下载。</string>
+    <string name="settings_local_folder_checking">正在检查文件夹权限…</string>
+    <string name="settings_local_folder_choose">选择文件夹</string>
+    <string name="settings_local_folder_reselect">重新选择文件夹</string>
+    <string name="settings_local_folder_clear">取消使用本地文件夹</string>
+
+    <string name="settings_cache_section_title">阅读、缓存与安全</string>
+    <string name="settings_cache_section_subtitle">缓存满了会自动清理最久未读的 PDF；Key 与登录信息加密保存在本机</string>
+
+    <string name="settings_pref_night_invert_title">内置 PDF 夜间护眼反色</string>
+    <string name="settings_pref_night_invert_subtitle">深色环境下自动柔和反色 PDF 纸面，降低夜间眩光</string>
+    <string name="settings_pref_auto_tags_title">侧边栏显示自动标签</string>
+    <string name="settings_pref_auto_tags_subtitle">自动标签是 Zotero 从文献里抓取的关键词</string>
+    <string name="settings_pref_secure_screen_title">防截屏</string>
+    <string name="settings_pref_secure_screen_subtitle">开启后禁止截屏与录屏，最近任务里不显示内容</string>
+
+    <string name="settings_cache_usage_title">离线缓存</string>
+    <string name="settings_cache_limit_unlimited">不限</string>
+    <plurals name="settings_cache_usage_value">
+        <item quantity="other">%1$s / %2$s · %3$s 个 PDF</item>
+    </plurals>
+    <string name="settings_cache_limit_title">缓存上限</string>
+
+    <string name="settings_security_strongbox_enabled">独立安全芯片加密已启用</string>
+    <string name="settings_security_hardware_enabled">手机安全芯片加密已启用</string>
+    <string name="settings_security_software_enabled">本机加密已启用</string>
+    <string name="settings_security_unavailable">安全存储不可用 · 每次打开 App 需重新登录</string>
+    <string name="settings_security_strongbox_detail">Key 与登录状态由独立安全芯片保管，不随系统云备份上传</string>
+    <string name="settings_security_hardware_detail">Key 与登录状态由手机安全芯片保管，不随系统云备份上传</string>
+    <string name="settings_security_software_detail">Key 与登录状态已加密保存在本机，不随系统云备份上传</string>
+    <string name="settings_security_initialization_failed">本机加密存储初始化失败，Key 和登录状态只保存在内存里，退出 App 即清除。可尝试重启手机。</string>
+
+    <string name="settings_posture_zotero_unconfigured">未配置</string>
+    <string name="settings_posture_zotero_read_only_verified">只读已验证</string>
+    <string name="settings_posture_zotero_write_access">含写权限（建议换用只读 Key）</string>
+    <string name="settings_posture_onedrive_disconnected">未连接</string>
+    <string name="settings_posture_onedrive_read_only_verified">只读已验证</string>
+    <string name="settings_posture_onedrive_write_detected">检测到写权限范围</string>
+    <string name="settings_posture_onedrive_unverified">已连接（范围未核验）</string>
+    <string name="settings_posture_onedrive_label">OneDrive 授权</string>
+    <string name="settings_posture_secure_screen_label">防截屏保护</string>
+    <string name="settings_posture_secure_screen_on">已开启</string>
+    <string name="settings_posture_secure_screen_off">已关闭</string>
+    <string name="settings_posture_note_isolation_label">笔记渲染隔离</string>
+    <string name="settings_posture_note_isolation_value">已禁用脚本与联网资源</string>
+    <string name="settings_posture_network_label">网络传输</string>
+    <string name="settings_posture_network_value">全部加密（HTTPS）</string>
+
+    <string name="settings_security_storage_ok">正常</string>
+    <string name="settings_security_storage_memory_only">仅内存</string>
+
+    <string name="settings_clear_cache_action">清空离线缓存</string>
+    <string name="settings_clear_all_action">清除全部数据</string>
+
+    <string name="settings_privacy_card_title">隐私政策</string>
+    <string name="settings_privacy_card_subtitle">非官方客户端 · 隐私说明离线内置，查看无需联网</string>
+    <string name="settings_privacy_body_note">完整文本随 APK 打包在 assets/privacy_policy.txt；打开时不需要联网，也不会发起任何网络请求。</string>
+
+    <string name="settings_licenses_title">开源许可与第三方声明</string>
+    <string name="settings_licenses_summary">Apache-2.0 全文、NOTICE、MPL-2.0 与 BSD-3-Clause 文本随 APK 打包在 assets/licenses/；可在应用内离线阅读，不发起网络请求。</string>
+    <string name="settings_licenses_open">查看开源许可</string>
+    <string name="settings_unofficial_title">非官方客户端</string>
+
+    <string name="settings_clear_cache_dialog_title">清空全部离线缓存？</string>
+    <plurals name="settings_clear_cache_dialog_body">
+        <item quantity="other">将删除 %1$s 个已下载的 PDF（共 %2$s）。文献信息、笔记与阅读进度会保留。</item>
+    </plurals>
+    <string name="settings_clear_cache_confirm">确认清空</string>
+    <string name="settings_clear_cache_cancel">取消</string>
+    <string name="settings_clear_all_dialog_title">清除全部数据？</string>
+    <string name="settings_clear_all_dialog_body">将从本机删除：Zotero API Key、OneDrive 登录信息与应用 ID、云端路径与本地文件夹授权、本地文库（含笔记与批注）、已下载的 PDF。清除后需要重新配置才能同步或下载 PDF；阅读偏好（缓存上限、夜间反色等）会保留。</string>
+    <string name="settings_clear_all_confirm">确认清除</string>
+    <string name="settings_clear_all_cancel">取消</string>
+
+    <string name="settings_privacy_dialog_subtitle">非官方客户端 · 离线文本（assets/privacy_policy.txt）</string>
+    <string name="settings_privacy_load_failed">内置隐私文本读取失败（%1$s）。不影响正常使用；下面是应用内摘要。</string>
+    <string name="settings_privacy_repo_note">同一份完整文本也保存在项目仓库的 PRIVACY.md，生效日期与联系渠道以其中的说明为准。</string>
+    <string name="settings_privacy_retry">重试读取</string>
+    <string name="settings_privacy_loading">正在读取内置隐私文本…</string>
+
+    <string name="settings_licenses_close_content_description">关闭开源许可</string>
+    <string name="settings_licenses_back_content_description">返回许可列表</string>
+    <string name="settings_licenses_dialog_title">开源许可</string>
+    <string name="settings_licenses_dialog_subtitle">离线内置 · 不联网 · 随 APK 分发</string>
+    <string name="settings_licenses_intro">以下文本随 APK 打包在 assets/licenses/，由应用本地读取；本页面不会打开浏览器，也不会发起任何网络请求。Apache-2.0 与 BSD-3-Clause 要求随二进制分发提供许可证与版权声明。</string>
+    <string name="settings_license_load_failed">内置许可文本读取失败（%1$s）。该文件应位于 assets/licenses/%2$s；请重试或重新安装完整 APK。</string>
+    <string name="settings_license_retry">重试读取</string>
+    <string name="settings_license_loading">正在读取内置许可文本…</string>
+
+    <string name="settings_crash_title">最近崩溃诊断信息</string>
+    <string name="settings_crash_subtitle">检测到上次异常退出的本地日志（已自动脱敏：不含 Key、令牌、邮箱与设备路径）</string>
+    <string name="settings_crash_collapse">收起详情</string>
+    <string name="settings_crash_expand">查看详情</string>
+    <string name="settings_crash_copy">复制诊断信息</string>
+    <string name="settings_crash_clear">清除</string>
+
+    <string name="settings_backup_working_checking">正在解密并检查…</string>
+    <string name="settings_backup_write_selected_failed">无法写入所选文件</string>
+    <string name="settings_backup_exported">配置已加密导出，请把文件和密码分开保存</string>
+    <string name="settings_backup_write_failed_fallback">无法写入文件</string>
+    <string name="settings_backup_export_failed">导出失败：%1$s</string>
+    <string name="settings_backup_encrypt_failed_fallback">无法生成加密备份</string>
+    <string name="settings_backup_export_encrypt_failed">导出失败：%1$s</string>
+    <string name="settings_backup_file_too_large_open">备份文件过大，可能不是本应用的配置备份</string>
+    <string name="settings_backup_read_selected_failed">无法读取所选文件</string>
+    <string name="settings_backup_file_too_large_read">备份文件过大，可能不是本应用的配置备份</string>
+    <string name="settings_backup_read_failed_fallback">无法读取文件</string>
+    <string name="settings_backup_read_failed">读取备份失败：%1$s</string>
+    <string name="settings_backup_restoring">正在恢复…</string>
+    <string name="settings_backup_import_failed">导入失败，请检查密码或文件</string>
+    <string name="settings_backup_card_title">配置备份（重装 / 换机）</string>
+    <string name="settings_backup_card_subtitle">加密保存 Key、OneDrive 登录与偏好；不含文库和 PDF</string>
+    <string name="settings_backup_card_hint">正常覆盖安装会保留应用数据。只有卸载、换签名安装或「清除全部数据」后，才需要从这里恢复。</string>
+    <string name="settings_backup_export_action">导出加密备份</string>
+    <string name="settings_backup_import_action">导入加密备份</string>
+    <string name="settings_backup_passphrase_hint">备份密码至少 %1$s 位，忘记后无法找回；本地文件夹授权需要在系统选择器里重新授权。</string>
+    <string name="settings_backup_export_dialog_title">导出加密备份</string>
+    <string name="settings_backup_import_dialog_title">导入加密备份</string>
+    <string name="settings_backup_passphrase_label">备份密码（至少 %1$s 位）</string>
+    <string name="settings_backup_passphrase_confirm_label">再输入一次</string>
+    <string name="settings_backup_encrypting">正在加密…</string>
+    <string name="settings_backup_passphrase_too_short_dialog">备份密码至少需要 %1$s 位</string>
+    <string name="settings_backup_passphrase_mismatch">两次输入的密码不一致</string>
+    <string name="settings_backup_select_file_required">请选择一个备份文件</string>
+    <string name="settings_backup_working_checking_import">正在解密并检查…</string>
+    <string name="settings_backup_import_failed_inspect">导入失败，请检查密码或文件</string>
+    <string name="settings_backup_choose_location">选择保存位置</string>
+    <string name="settings_backup_decrypt_and_import">解密并导入</string>
+    <string name="settings_backup_cancel">取消</string>
+
+    <string name="settings_account_switch_cancel">取消</string>
+
+    <string name="settings_backup_secret_facts_export">备份文件里有已保存的 Zotero API Key 和 OneDrive 的长期刷新令牌（相当于登录状态）。任何拿到这个文件又知道密码的人，都能用其中的 Key 访问你的 Zotero 文库，并以只读方式查看你 OneDrive 里的文件。</string>
+    <string name="settings_backup_details_export">备份包含 Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好，不含文库和 PDF。文件用 AES-256-GCM 加密，但能否被解开取决于密码：密码太简单可能被猜出，忘记后无法恢复。</string>
+    <string name="settings_backup_secret_facts_import">备份文件里有导出时保存的 Zotero API Key 和 OneDrive 的长期刷新令牌（相当于登录状态）。任何拿到这个文件又知道密码的人，都能用其中的 Key 访问备份对应的 Zotero 文库，并以只读方式查看对应 OneDrive 里的文件。</string>
+</resources>

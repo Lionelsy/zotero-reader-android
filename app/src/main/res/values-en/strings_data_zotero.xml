@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      English mirror of app/src/main/res/values/strings_data_zotero.xml: same names, same order, same
+      placeholders. Checked by ResourceParityTest.
+      - Apostrophes and double quotes are escaped as \' and \"; quotes are straight, not curly.
+      - The ellipsis (…), the middle dot (·) and the en dash are typographic symbols shared with the
+        Chinese default; there is no CJK punctuation or full-width form.
+      - Numbered placeholders only (%1$s, %2$s); a literal percent sign is written as %%.
+      - One <string> per line, no rich-text tags; a <plurals> carries both one and other.
+    -->
+
+    <!-- ZoteroAccountSwitch：账号标签、切换确认与结果（ZoteroAccountSwitchCopy） -->
+    <string name="data_zotero_account_switch_label_with_id">%1$s (ID %2$s)</string>
+    <string name="data_zotero_account_switch_label_unknown">Unknown account</string>
+    <string name="data_zotero_account_switch_cleared_local_data">local library, read statuses, reading positions, and downloaded PDFs</string>
+    <string name="data_zotero_account_switch_irrecoverable">Read statuses and reading positions are stored only on this device and can\'t be recovered after clearing</string>
+    <string name="data_zotero_account_switch_import_confirm_title">This backup belongs to another Zotero account</string>
+    <string name="data_zotero_account_switch_import_confirm_action">Clear and import</string>
+    <string name="data_zotero_account_switch_key_confirm_title">The new API key belongs to another Zotero account</string>
+    <string name="data_zotero_account_switch_key_confirm_action">Clear and switch</string>
+    <string name="data_zotero_account_switch_import_cancelled">Import canceled: no configuration was restored. Local data wasn\'t changed.</string>
+    <string name="data_zotero_account_switch_key_change_cancelled">Zotero API key change canceled: the previous account is still in use. Local data wasn\'t changed.</string>
+    <string name="data_zotero_account_switch_key_confirmation_outdated">The Zotero account on this device has changed, so the new API key wasn\'t saved. Verify it again before changing it.</string>
+    <string name="data_zotero_account_switch_key_save_failed_nothing_changed">The Zotero API key wasn\'t saved. The previous API key, account, and local data are unchanged. Try again.</string>
+    <string name="data_zotero_account_switch_key_save_failed_after_clear">The Zotero API key wasn\'t saved, but the previous account\'s local library has been cleared, and downloaded PDFs may have been cleared too (%1$s). Verify the key again and save it.</string>
+    <string name="data_zotero_account_switch_import_confirmation">The API key in the backup belongs to Zotero user %1$s. This device currently has user %2$s saved.\n\nContinuing the import clears the previous account\'s %3$s from this device first, then restores %4$s from the backup.\n\nItems, notes, annotations, and PDFs can be synced and downloaded again under the new account. %5$s.\n\nCanceling changes nothing.</string>
+    <string name="data_zotero_account_switch_key_confirmation">The API key belongs to Zotero user %1$s. This device currently has user %2$s saved.\n\nContinuing saves the new API key and clears the previous account\'s %3$s from this device. Then tap \"Sync now\" to sync again under the new account.\n\nItems, notes, annotations, and PDFs can be synced and downloaded again. %4$s.\n\nCanceling doesn\'t save the new API key. The previous API key stays in use, and local data is unchanged.</string>
+    <string name="data_zotero_account_switch_import_switched_account">Restored %1$s. Switched to a different Zotero account; the previous account\'s %2$s have been cleared. Tap \"Sync now\" to sync again (read statuses and reading positions can\'t be recovered).</string>
+    <string name="data_zotero_account_switch_key_saved_after_switch">Zotero connected: %1$s · %2$s. Switched to a different Zotero account; the previous account\'s %3$s have been cleared. Tap \"Sync now\" to sync again (read statuses and reading positions can\'t be recovered).</string>
+    <string name="data_zotero_sync_key_empty">Zotero API key can\'t be empty.</string>
+    <string name="data_zotero_sync_key_verifying">Verifying Zotero API key permissions…</string>
+    <string name="data_zotero_sync_key_verified_read_only">Verified read-only Zotero API key (%1$s)</string>
+    <string name="data_zotero_sync_key_has_write_access">The API key is connected but has write access. Consider replacing it with a strictly read-only key.</string>
+    <string name="data_zotero_sync_key_verification_failed">Zotero API key verification failed.</string>
+    <string name="data_zotero_sync_key_not_verified">The Zotero API key hasn\'t been verified yet. Verify it again before saving.</string>
+    <string name="data_zotero_sync_key_missing">Set up your Zotero API key in Settings first</string>
+    <string name="data_zotero_sync_fetching_account_info">Fetching Zotero account info…</string>
+    <string name="data_zotero_sync_fetching_collections">Syncing collections…</string>
+    <string name="data_zotero_sync_cleaning_deleted_items">Cleaning up deleted items…</string>
+    <plurals name="data_zotero_sync_cleaned_deleted_records">
+        <item quantity="one">Cleaned up %1$s deleted record on the server</item>
+        <item quantity="other">Cleaned up %1$s deleted records on the server</item>
+    </plurals>
+    <string name="data_zotero_sync_refetching_library">Re-fetching the entire library…</string>
+    <string name="data_zotero_sync_checking_updates">Checking for library updates…</string>
+    <plurals name="data_zotero_sync_full_refetch_total">
+        <item quantity="one">Re-fetching everything: %1$s item</item>
+        <item quantity="other">Re-fetching everything: %1$s items</item>
+    </plurals>
+    <plurals name="data_zotero_sync_first_sync_total">
+        <item quantity="one">First sync: %1$s item</item>
+        <item quantity="other">First sync: %1$s items</item>
+    </plurals>
+    <plurals name="data_zotero_sync_syncing_changes">
+        <item quantity="one">Syncing %1$s change</item>
+        <item quantity="other">Syncing %1$s changes</item>
+    </plurals>
+    <string name="data_zotero_sync_rebuilding_index">Rebuilding the local index…</string>
+    <string name="data_zotero_sync_retry_later">Try again later.</string>
+    <string name="data_zotero_sync_incomplete_progress_saved">Sync didn\'t finish. Completed %1$s/%2$s; progress is saved: %3$s</string>
+    <string name="data_zotero_sync_failed">Sync failed: %1$s</string>
+    <string name="data_zotero_sync_full_refetch_incomplete">Re-fetching everything didn\'t finish. Completed %1$s/%2$s; retry starts from the beginning: %3$s</string>
+    <string name="data_zotero_sync_full_refetch_failed">Re-fetching everything didn\'t finish. Retry starts from the beginning: %1$s</string>
+    <string name="data_zotero_sync_full_refetch_unfinished">Re-fetching everything didn\'t finish. Retry starts from the beginning</string>
+    <string name="data_zotero_sync_breakdown_wrapper">" (%1$s)"</string>
+    <plurals name="data_zotero_sync_deleted_suffix">
+        <item quantity="one">, cleaned up %1$s deleted record</item>
+        <item quantity="other">, cleaned up %1$s deleted records</item>
+    </plurals>
+    <plurals name="data_zotero_sync_skipped_suffix">
+        <item quantity="one">, skipped %1$s record that couldn\'t be parsed</item>
+        <item quantity="other">, skipped %1$s records that couldn\'t be parsed</item>
+    </plurals>
+    <string name="data_zotero_sync_library_up_to_date">The library is up to date</string>
+    <plurals name="data_zotero_sync_completed_with_skipped">
+        <item quantity="one">Sync finished: %1$s record skipped because it couldn\'t be parsed</item>
+        <item quantity="other">Sync finished: %1$s records skipped because they couldn\'t be parsed</item>
+    </plurals>
+    <plurals name="data_zotero_sync_completed_with_deleted">
+        <item quantity="one">Sync finished: %1$s deleted record cleaned up</item>
+        <item quantity="other">Sync finished: %1$s deleted records cleaned up</item>
+    </plurals>
+    <plurals name="data_zotero_sync_completed_changes">
+        <item quantity="one">Sync finished: %1$s change</item>
+        <item quantity="other">Sync finished: %1$s changes</item>
+    </plurals>
+    <plurals name="data_zotero_sync_full_refetch_completed">
+        <item quantity="one">Re-fetched the entire library: %1$s item</item>
+        <item quantity="other">Re-fetched the entire library: %1$s items</item>
+    </plurals>
+    <plurals name="data_zotero_sync_first_sync_completed">
+        <item quantity="one">First sync finished: %1$s item</item>
+        <item quantity="other">First sync finished: %1$s items</item>
+    </plurals>
+    <string name="data_zotero_sync_breakdown_papers">Papers %1$s</string>
+    <string name="data_zotero_sync_breakdown_notes">Notes %1$s</string>
+    <string name="data_zotero_sync_breakdown_attachments">Attachments %1$s</string>
+    <string name="data_zotero_sync_breakdown_annotations">Annotations %1$s</string>
+    <string name="data_zotero_sync_key_library_access_missing">This Zotero API key doesn\'t have access to your personal library. Select \"Allow library access\" on the Zotero website.</string>
+    <string name="data_zotero_sync_fetching_collections_page">Syncing collections…</string>
+    <string name="data_zotero_sync_top_items_prefetching">Loading the list of papers first, then syncing notes and attachments…</string>
+    <string name="data_zotero_sync_cooldown">Zotero server cooling down…</string>
+    <string name="data_zotero_sync_cooldown_too_long">The Zotero server\'s cooldown is taking too long. Try again later.</string>
+    <plurals name="data_zotero_sync_retry_rate_limited">
+        <item quantity="one">Zotero is receiving too many requests. Retrying automatically in %1$s second (attempt %2$s of %3$s)</item>
+        <item quantity="other">Zotero is receiving too many requests. Retrying automatically in %1$s seconds (attempt %2$s of %3$s)</item>
+    </plurals>
+    <plurals name="data_zotero_sync_retry_server_busy">
+        <item quantity="one">The Zotero server is busy. Retrying automatically in %1$s second (attempt %2$s of %3$s)</item>
+        <item quantity="other">The Zotero server is busy. Retrying automatically in %1$s seconds (attempt %2$s of %3$s)</item>
+    </plurals>
+    <plurals name="data_zotero_sync_retry_network">
+        <item quantity="one">Unstable network. Retrying automatically in %1$s second (attempt %2$s of %3$s)</item>
+        <item quantity="other">Unstable network. Retrying automatically in %1$s seconds (attempt %2$s of %3$s)</item>
+    </plurals>
+    <string name="data_zotero_sync_http_unauthorized">The Zotero API key has invalid or insufficient permissions. Check the key in Settings.</string>
+    <string name="data_zotero_sync_http_not_found">This Zotero library couldn\'t be found. Make sure the API key belongs to the right account.</string>
+    <string name="data_zotero_sync_http_rate_limited">Zotero is receiving too many requests. Try again later.</string>
+    <string name="data_zotero_sync_http_server_unavailable">The Zotero server is unavailable right now. Try again later.</string>
+    <string name="data_zotero_sync_http_request_failed">The Zotero request failed. Try again later.</string>
+    <string name="data_zotero_sync_parse_failed">Couldn\'t parse the Zotero response. Try again later.</string>
+    <string name="data_zotero_sync_account_invalid">Zotero account info is invalid. Check the API key.</string>
+    <string name="data_zotero_sync_network_unstable">Unstable network. The connection to Zotero timed out or was interrupted.</string>
+    <string name="data_zotero_sync_connection_failed">Couldn\'t connect to Zotero. Check your network connection and try again.</string>
+</resources>

@@ -1,0 +1,220 @@
+# Release build: unsigned APK, license materials, JVM test and lint reports.
+#
+# Triggered manually (workflow_dispatch) or by pushing a version tag (v<versionName>).
+#
+# SIGNING IS OUT OF SCOPE FOR CI. CI has no keystore.properties, so app/build.gradle.kts does not
+# register signingConfigs.release and Gradle emits app-release-unsigned.apk. This workflow loads no
+# keystore, references no signing secrets, and fails if a signed APK appears. The maintainer signs
+# release candidates offline with the formal keystore (docs/releasing.md section 5) and publishes
+# them by hand; CI never publishes a release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# Read-only token: CI cannot create tags, releases, or release assets.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Unsigned release build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      # app/build.gradle.kts targets compileSdk 35; pin the same platform and build tools
+      # the maintainer build documents (README/CONTRIBUTING, docker/Dockerfile).
+      - name: Install Android SDK platform 35 and build tools 35.0.0
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      # docs/releasing.md section 3.1: the tag without its leading "v" must equal versionName
+      # exactly. version.properties is the single source of truth; fail closed so a tag can
+      # never point at a differently versioned build.
+      - name: Check tag matches versionName
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          version_file="version.properties"
+          version_name="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"?([^"[:space:]#]+)"?.*/\1/p' "${version_file}" | head -n 1)"
+          if [ -z "${version_name}" ]; then
+            echo "::error::Cannot read versionName from ${version_file}."
+            exit 1
+          fi
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "${tag_version}" != "${version_name}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match versionName ${version_name} in ${version_file}."
+            exit 1
+          fi
+          echo "Tag ${GITHUB_REF_NAME} matches versionName ${version_name}."
+
+      # A checkout that loses mode bits would fail with "Permission denied" on ./gradlew;
+      # docker-build.sh applies the same guard (docker-build.sh:40-43).
+      - name: Ensure Gradle Wrapper is executable
+        run: chmod +x ./gradlew
+
+      # One Gradle invocation, matching the full gate documented in docs/releasing.md section 4.2.
+      # The Wrapper downloads Gradle 8.11.1 from the distributionUrl pinned in
+      # gradle/wrapper/gradle-wrapper.properties (a mainland-China mirror, SHA-256 verified).
+      - name: Run unit tests, release lint, and assembleRelease
+        run: ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease --no-daemon --stacktrace
+
+      # The unsigned APK is a build artifact only. apksigner verification, zipalign and the
+      # formal signature are offline release steps (docs/releasing.md section 8.2), not CI.
+      #
+      # This step also proves the licenses actually shipped inside the APK and stages the exact
+      # file set the maintainer must attach to the GitHub Release (LICENSE, NOTICE, third-party
+      # texts and SHA256SUMS.txt). CI still never signs and never creates a release.
+      - name: Verify license packaging and stage release materials
+        run: |
+          set -euo pipefail
+          apk_dir="app/build/outputs/apk/release"
+          shopt -s nullglob
+          apks=("${apk_dir}"/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one release APK in ${apk_dir}, found ${#apks[@]}."
+            ls -l "${apk_dir}" || true
+            exit 1
+          fi
+          apk="${apks[0]}"
+          case "${apk}" in
+            *-unsigned.apk) ;;
+            *)
+              echo "::error::${apk} is not an unsigned APK. CI must never sign a release; formal signing is done offline by the maintainer."
+              exit 1
+              ;;
+          esac
+          apk_name="$(basename "${apk}")"
+
+          # 1) The asset copies under app/src/main/assets/licenses/ must be byte-identical to the
+          #    repository sources. A mismatch would ship a stale LICENSE or NOTICE.
+          cmp LICENSE app/src/main/assets/licenses/LICENSE
+          cmp NOTICE app/src/main/assets/licenses/NOTICE
+          cmp third_party/licenses/MPL-2.0.txt app/src/main/assets/licenses/MPL-2.0.txt
+          cmp third_party/licenses/okhttp-publicsuffix-NOTICE.txt app/src/main/assets/licenses/okhttp-publicsuffix-NOTICE.txt
+          cmp third_party/licenses/protobuf-BSD-3-Clause.txt app/src/main/assets/licenses/protobuf-BSD-3-Clause.txt
+
+          # 2) Prove the built APK contains every required license document and that its bytes
+          #    match the repository sources, not merely that an entry with that name exists.
+          apk_entries="$(mktemp)"
+          unzip -Z1 "${apk}" > "${apk_entries}"
+          verify_apk_asset() {
+            local entry="$1" source="$2"
+            if ! grep -Fxq "${entry}" "${apk_entries}"; then
+              echo "::error::${apk_name} is missing ${entry}."
+              exit 1
+            fi
+            unzip -p "${apk}" "${entry}" | cmp - "${source}"
+          }
+          verify_apk_asset assets/licenses/LICENSE LICENSE
+          verify_apk_asset assets/licenses/NOTICE NOTICE
+          verify_apk_asset assets/licenses/MPL-2.0.txt third_party/licenses/MPL-2.0.txt
+          verify_apk_asset assets/licenses/okhttp-publicsuffix-NOTICE.txt third_party/licenses/okhttp-publicsuffix-NOTICE.txt
+          verify_apk_asset assets/licenses/protobuf-BSD-3-Clause.txt third_party/licenses/protobuf-BSD-3-Clause.txt
+          verify_apk_asset assets/licenses/INDEX.txt app/src/main/assets/licenses/INDEX.txt
+          rm -f "${apk_entries}"
+
+          # 3) Stage the manual GitHub Release asset set with final asset names, so that
+          #    `sha256sum -c SHA256SUMS.txt` works after download. The APK here is unsigned and
+          #    must never be uploaded; docs/releasing.md section 8.2 regenerates the checksum for
+          #    the offline-signed APK.
+          staging="release-materials"
+          rm -rf "${staging}"
+          mkdir -p "${staging}"
+          cp "${apk}" "${staging}/${apk_name}"
+          cp LICENSE NOTICE "${staging}/"
+          cp third_party/licenses/MPL-2.0.txt \
+             third_party/licenses/okhttp-publicsuffix-NOTICE.txt \
+             third_party/licenses/protobuf-BSD-3-Clause.txt \
+             "${staging}/"
+          (
+            cd "${staging}"
+            sha256sum "${apk_name}" LICENSE NOTICE MPL-2.0.txt \
+              okhttp-publicsuffix-NOTICE.txt protobuf-BSD-3-Clause.txt > SHA256SUMS.txt
+          )
+
+          {
+            echo "### Unsigned release build and license materials"
+            echo
+            echo "| Asset | SHA-256 |"
+            echo "|---|---|"
+            while read -r digest name; do
+              echo "| \`${name}\` | \`${digest}\` |"
+            done < "${staging}/SHA256SUMS.txt"
+            echo
+            echo "The APK is **unsigned and not installable as-is**. It must not be distributed."
+            echo "Formal signing happens offline with the maintainer-held keystore. Before creating"
+            echo "a GitHub Release, the maintainer reuses the staged LICENSE/NOTICE texts and"
+            echo "regenerates \`SHA256SUMS.txt\` for the signed APK, then attaches the signed APK,"
+            echo "\`LICENSE\`, \`NOTICE\`, the three third-party texts and \`SHA256SUMS.txt\`"
+            echo "(docs/releasing.md section 8.2). This workflow uploads run artifacts only: it"
+            echo "creates no tag and no GitHub Release (the token is read-only)."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # H-22: two checks that the `cmp` steps above cannot provide.
+      # 1) The resolved release runtime graph must stay in one-to-one correspondence with the
+      #    coordinates listed in NOTICE §3.1 and §3.2.
+      # 2) OkHttp's own Public Suffix List NOTICE embedded in the built APK must stay
+      #    byte-identical to the copy under third_party/licenses/.
+      # scripts/license-check.sh regenerates the dependency report. Locally its default Docker
+      # runner goes through docker-build.sh; here it uses --runner gradle because this job has
+      # already installed JDK 17 and the Android SDK. Evidence lands in dist/license-check/.
+      #
+      # This gate runs before the APK is uploaded (docs/decisions.md H-47): a build whose
+      # dependency list or embedded OkHttp NOTICE disagrees with the repository never becomes a
+      # downloadable artifact. The unit test and lint reports are still uploaded, see below.
+      - name: Verify NOTICE dependency list and embedded OkHttp PSL NOTICE
+        run: |
+          set -euo pipefail
+          bash scripts/license-check.sh --runner gradle
+
+      # No `if` here on purpose: the default runs this step only when every step before it
+      # succeeded, so a failed gate leaves no APK artifact behind.
+      - name: Upload unsigned release APK and license materials
+        uses: actions/upload-artifact@v7
+        with:
+          name: zoterood-release-unsigned-apk
+          path: release-materials/
+          if-no-files-found: error
+          retention-days: 14
+
+      # Reports are uploaded even when the gate fails, so a failing run stays diagnosable.
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: zoterood-unit-test-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload lint reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: zoterood-lint-reports
+          path: app/build/reports/lint-results-release.*
+          if-no-files-found: warn
+          retention-days: 14

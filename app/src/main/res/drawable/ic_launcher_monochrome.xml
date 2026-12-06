@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Themed-icon silhouette. The gap is deliberately wider than the full-colour
+         foreground so the two pages remain distinct after the system scales the icon
+         down to 24 dp; the bookmark is part of the same solid mass. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M31,37C31,34.8 32.8,33 35,33L49,33C50.1,33 51,33.9 51,35L51,71C51,72.1 50.1,73 49,73L35,73C32.8,73 31,71.2 31,69Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M77,37C77,34.8 75.2,33 73,33L59,33C57.9,33 57,33.9 57,35L57,71C57,72.1 57.9,73 59,73L73,73C75.2,73 77,71.2 77,69Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M65,30L71,30L71,44L68,40.5L65,44Z" />
+</vector>

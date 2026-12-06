@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      English mirror of app/src/main/res/values/strings_data_onedrive.xml: same names, same order, same
+      placeholders. Checked by ResourceParityTest.
+      - Apostrophes and double quotes are escaped as \' and \"; quotes are straight, not curly.
+      - The ellipsis (…), the middle dot (·) and the en dash are typographic symbols shared with the
+        Chinese default; there is no CJK punctuation or full-width form.
+      - Numbered placeholders only (%1$s, %2$s); a literal percent sign is written as %%.
+      - One <string> per line, no rich-text tags; a <plurals> carries both one and other.
+    -->
+
+    <!-- OneDriveAuthManager: callback paste, callback checks, and sign-in state -->
+    <string name="data_onedrive_auth_pasted_callback_link_missing">Couldn\'t recognize a sign-in link. Paste the full address that starts with zoterood://oauth/callback.</string>
+    <string name="data_onedrive_auth_callback_url_unrecognized">Couldn\'t recognize the sign-in callback link. Copy the full address and try again.</string>
+    <string name="data_onedrive_auth_callback_url_invalid">The sign-in callback link has an invalid address.</string>
+    <string name="data_onedrive_auth_client_id_changed_relogin">The app ID authorized for OneDrive has changed. Sign in to OneDrive again.</string>
+    <string name="data_onedrive_auth_state_mismatch_ignored">The sign-in check didn\'t match, so this callback was ignored.</string>
+    <string name="data_onedrive_auth_session_expired_restart">Your OneDrive sign-in session has expired. Start authorization again.</string>
+    <string name="data_onedrive_auth_callback_missing_code">The sign-in result has no authorization code. Copy the full link and try again.</string>
+    <string name="data_onedrive_auth_session_material_missing">Sign-in session info is missing. Tap \"Sign in to OneDrive\" again.</string>
+    <string name="data_onedrive_auth_azure_client_id_missing">The Azure app ID isn\'t set up yet. Enter it in Settings before signing in.</string>
+    <string name="data_onedrive_auth_sign_in_invalidated">Your OneDrive sign-in info is no longer valid. Sign in again.</string>
+    <string name="data_onedrive_auth_sign_in_verification_failed">OneDrive sign-in verification failed. Try again.</string>
+    <string name="data_onedrive_auth_client_id_changed_open_settings">The app ID authorized for OneDrive has changed. Go to Settings and sign in to OneDrive again.</string>
+    <string name="data_onedrive_auth_one_drive_not_configured_before_download">OneDrive isn\'t set up yet. Go to Settings → OneDrive (PDF cloud storage) to finish setup before downloading PDFs (item metadata and notes can be browsed offline in full).</string>
+    <string name="data_onedrive_auth_one_drive_not_signed_in_before_download">You\'re not signed in to OneDrive. Go to Settings and complete read-only authorization before downloading PDFs.</string>
+    <string name="data_onedrive_auth_one_drive_session_expired_open_settings">Your OneDrive sign-in has expired. Go to Settings and sign in to OneDrive again.</string>
+    <string name="data_onedrive_auth_one_drive_not_configured_requires_reauth">OneDrive isn\'t set up yet. Go to Settings → OneDrive (PDF cloud storage) to finish setup before downloading PDFs (item metadata and notes can be browsed offline in full).</string>
+    <string name="data_onedrive_auth_state_changed_relogin">The OneDrive sign-in status has changed. Sign in to OneDrive again.</string>
+    <string name="data_onedrive_auth_state_check_failed_relogin">The OneDrive sign-in status check failed. Sign in to OneDrive again.</string>
+    <string name="data_onedrive_auth_token_expired_relogin">Your OneDrive sign-in has expired. Sign in to OneDrive again.</string>
+    <string name="data_onedrive_auth_token_redirect_incomplete">OneDrive sign-in didn\'t finish. Sign in again. If it still fails, try a different network.</string>
+    <string name="data_onedrive_auth_token_invalid_client">The OneDrive app configuration is invalid. Check the Azure app ID and sign-in callback URL.</string>
+    <string name="data_onedrive_auth_token_failed_with_code">OneDrive sign-in failed. Try again later.</string>
+    <string name="data_onedrive_auth_token_failed_unknown">OneDrive sign-in failed. Try again later.</string>
+    <string name="data_onedrive_auth_token_missing_access_token">OneDrive sign-in didn\'t finish. Sign in again.</string>
+    <string name="data_onedrive_auth_token_invalid_token_type">OneDrive sign-in didn\'t finish. Sign in again.</string>
+    <string name="data_onedrive_auth_token_network_failed">Couldn\'t connect to the OneDrive authentication service. Check your network and try again.</string>
+    <string name="data_onedrive_auth_token_response_parse_failed">Couldn\'t parse the OneDrive authentication response. Try again later.</string>
+    <string name="data_onedrive_auth_scope_too_broad">OneDrive sign-in was refused: the authorization your Microsoft account granted to this app is broader than the read-only scopes this app requests. This app won\'t save or use these sign-in tokens. Go to your Microsoft account\'s \"Apps and services\" page, revoke this app\'s authorization, then sign in again.</string>
+    <string name="data_onedrive_auth_callback_access_denied">OneDrive sign-in canceled.</string>
+    <string name="data_onedrive_auth_callback_consent_required">OneDrive needs you to confirm access again. Try signing in again.</string>
+    <string name="data_onedrive_auth_callback_service_unavailable">The Microsoft authentication service is unavailable right now. Try again later.</string>
+    <string name="data_onedrive_auth_callback_invalid_client">The OneDrive app configuration is invalid. Check the Azure app ID and sign-in callback URL.</string>
+    <string name="data_onedrive_auth_callback_unknown_error">OneDrive sign-in didn\'t finish. Try again.</string>
+
+    <!-- OneDriveFileManager: safe failure messages, local mirror state, and wait notices -->
+    <string name="data_onedrive_file_local_folder_permission_revoked">Read access to the local folder \"%1$s\" is no longer valid. Go to Settings and re-select the folder.</string>
+    <string name="data_onedrive_file_local_folder_not_readable">The system doesn\'t allow reading the local folder \"%1$s\". Go to Settings and re-select the folder.</string>
+    <string name="data_onedrive_file_local_folder_attachment_missing">This PDF wasn\'t found in the local folder. Make sure the file has been synced, or re-select the folder / sign in to OneDrive in Settings.</string>
+    <string name="data_onedrive_file_local_folder_copy_mismatch">This PDF in the local folder doesn\'t match the checksum Zotero recorded; it may be an old or incomplete copy. Make sure the file has synced completely, or re-select the local folder.</string>
+    <string name="data_onedrive_file_auth_failed_sign_in_again">Your OneDrive sign-in is no longer valid. Sign in again.</string>
+    <string name="data_onedrive_file_download_failed_retry">OneDrive download failed. Try again later.</string>
+    <string name="data_onedrive_file_attachment_not_found">The attachment file wasn\'t found in OneDrive</string>
+    <string name="data_onedrive_file_download_link_expired">The download link has expired. Try again.</string>
+    <string name="data_onedrive_file_auth_failed_sign_in_again_unauthorized">Your OneDrive sign-in is no longer valid. Sign in again.</string>
+    <string name="data_onedrive_file_download_throttled">OneDrive is receiving too many requests. Try again later.</string>
+    <string name="data_onedrive_file_download_failed_retry_http">OneDrive download failed. Try again later.</string>
+    <string name="data_onedrive_file_attachment_not_found_file">The attachment file wasn\'t found in OneDrive</string>
+    <string name="data_onedrive_file_network_failed">The network connection failed or timed out. Try again later.</string>
+    <string name="data_onedrive_file_invalid_attachment_path">The attachment path parameter is invalid, so it can\'t be downloaded</string>
+    <string name="data_onedrive_file_download_failed_retry_unknown">OneDrive download failed. Try again later.</string>
+    <string name="data_onedrive_file_mirror_grant_missing">The system didn\'t grant persistent read access to the folder \"%1$s\". The previous PDF source is still in use. Re-select the folder or sign in to OneDrive instead.</string>
+    <string name="data_onedrive_file_mirror_unavailable">The folder \"%1$s\" can\'t be accessed right now (access is still granted, but its provider is unavailable or the folder has moved). The previous PDF source is still in use. Re-select the folder or sign in to OneDrive instead.</string>
+    <string name="data_onedrive_file_mirror_direct_unreadable">The system doesn\'t allow reading \"%1$s\". The previous PDF source is still in use. Re-select the folder or sign in to OneDrive instead.</string>
+    <string name="data_onedrive_file_mirror_checking">Checking folder permissions. Try again later.</string>
+    <string name="data_onedrive_file_mirror_disabled">No local folder is available. The previous PDF source is still in use.</string>
+    <string name="data_onedrive_file_mirror_permission_revoked_exception">Local folder read access is no longer valid</string>
+    <string name="data_onedrive_file_mirror_unavailable_exception">The local folder can\'t be read</string>
+    <string name="data_onedrive_file_mirror_attachment_missing_exception">This PDF wasn\'t found in the local folder</string>
+    <string name="data_onedrive_file_mirror_copy_mismatch_exception">This PDF in the local folder doesn\'t match the checksum Zotero recorded</string>
+    <string name="data_onedrive_file_mirror_no_provable_match_exception">No file in the local folder could be verified as a match</string>
+    <string name="data_onedrive_file_wait_reason_throttled">OneDrive is receiving too many requests</string>
+    <string name="data_onedrive_file_wait_reason_transient">OneDrive transfer interrupted</string>
+    <plurals name="data_onedrive_file_wait_label">
+        <item quantity="one">%1$s; retrying automatically in about %2$s second</item>
+        <item quantity="other">%1$s; retrying automatically in about %2$s seconds</item>
+    </plurals>
+    <string name="data_onedrive_file_auth_expired_open_settings">Your OneDrive sign-in has expired. Go to Settings and reauthorize.</string>
+    <string name="data_onedrive_file_resolve_throttled">OneDrive is receiving too many requests. Try again later.</string>
+    <string name="data_onedrive_file_resolve_failed">OneDrive download failed. Try again later.</string>
+    <string name="data_onedrive_file_cached_file_unreadable">The download finished, but the cached file can\'t be read. Try again.</string>
+    <string name="data_onedrive_file_internal_storage_path">Internal storage/%1$s</string>
+
+    <!-- OneDriveGraphClient: parse/download errors and attachment match failures -->
+    <string name="data_onedrive_graph_candidate_list_separator">", "</string>
+    <string name="data_onedrive_graph_metadata_parse_failed">Couldn\'t parse OneDrive metadata</string>
+    <string name="data_onedrive_graph_path_is_folder">The OneDrive path points to a folder, not a file</string>
+    <string name="data_onedrive_graph_pdf_not_found">This PDF wasn\'t found in OneDrive. Check the path and file name</string>
+    <string name="data_onedrive_graph_file_info_failed">Couldn\'t read OneDrive file info. Try again later.</string>
+    <string name="data_onedrive_graph_children_parse_failed">Couldn\'t parse the OneDrive folder listing</string>
+    <string name="data_onedrive_graph_attachment_folder_missing">The folder for this attachment wasn\'t found in OneDrive</string>
+    <string name="data_onedrive_graph_folder_contents_failed">Couldn\'t read the OneDrive folder contents. Try again later.</string>
+    <string name="data_onedrive_graph_match_missing_filename">Attachment match failed: the attachment has no file name.</string>
+    <string name="data_onedrive_graph_match_ambiguous">Attachment match failed: the folder contains several similar files, so the right one can\'t be determined.</string>
+    <string name="data_onedrive_graph_match_wrong_name_pdf">Attachment match failed: only PDFs with non-matching file names were found.</string>
+    <string name="data_onedrive_graph_match_wrong_name_file">Attachment match failed: only files with non-matching file names were found.</string>
+    <string name="data_onedrive_graph_match_candidates_prefix">"Actual candidates: "</string>
+    <string name="data_onedrive_graph_match_sentence_end">.</string>
+    <string name="data_onedrive_graph_match_no_pdf">Attachment match failed: the folder contains no PDF files.</string>
+    <string name="data_onedrive_graph_match_no_usable_file">Attachment match failed: the folder contains no usable files.</string>
+    <string name="data_onedrive_graph_match_path_is_folder">The OneDrive path points to a folder, not a file</string>
+    <string name="data_onedrive_graph_match_attachment_folder_missing">The folder for this attachment wasn\'t found in OneDrive</string>
+    <string name="data_onedrive_graph_match_invalid_path">Invalid OneDrive attachment path</string>
+</resources>

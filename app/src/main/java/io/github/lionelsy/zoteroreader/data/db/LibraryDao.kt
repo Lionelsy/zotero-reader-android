@@ -1,0 +1,1551 @@
+package io.github.lionelsy.zoteroreader.data.db
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.Query
+import androidx.room.Transaction
+import androidx.room.Upsert
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
+
+@Dao
+abstract class LibraryDao {
+
+    // -------------------------------------------------------------------------
+    // Reactive Library Queries (Flow) — Legacy Full-Entity APIs (Preserved)
+    // -------------------------------------------------------------------------
+
+    @Query(
+        """
+        SELECT * FROM items
+        WHERE deleted = 0 AND isTrashed = 0
+        ORDER BY dateAdded DESC
+        """
+    )
+    abstract fun observeAllItems(): Flow<List<ItemEntity>>
+
+    @Query(
+        """
+        SELECT DISTINCT i.* FROM items i
+        INNER JOIN item_collections ic ON i.`key` = ic.itemKey
+        WHERE ic.collectionKey = :collectionKey
+          AND i.deleted = 0 AND i.isTrashed = 0
+        ORDER BY i.dateAdded DESC
+        """
+    )
+    abstract fun observeItemsByCollection(collectionKey: String): Flow<List<ItemEntity>>
+
+    @Query(
+        """
+        SELECT DISTINCT i.* FROM items i
+        INNER JOIN item_collections ic ON i.`key` = ic.itemKey
+        WHERE ic.collectionKey IN (:collectionKeys)
+          AND i.deleted = 0 AND i.isTrashed = 0
+        ORDER BY i.dateAdded DESC
+        """
+    )
+    abstract fun observeItemsByCollectionsChunk(collectionKeys: List<String>): Flow<List<ItemEntity>>
+
+    /**
+     * Chunk-safe wrapper over [observeItemsByCollectionsChunk] that stays strictly below
+     * SQLite's 999 bind-parameter limit and deduplicates items across chunks.
+     */
+    open fun observeItemsByCollections(collectionKeys: List<String>): Flow<List<ItemEntity>> {
+        val uniqueKeys = collectionKeys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return flowOf(emptyList())
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) {
+            return observeItemsByCollectionsChunk(uniqueKeys)
+        }
+        val chunkFlows = uniqueKeys.chunked(SQLITE_BIND_CHUNK).map { chunk ->
+            observeItemsByCollectionsChunk(chunk)
+        }
+        return combine(chunkFlows) { lists ->
+            val byKey = LinkedHashMap<String, ItemEntity>()
+            for (list in lists) {
+                for (item in list) {
+                    byKey.putIfAbsent(item.key, item)
+                }
+            }
+            byKey.values.sortedByDescending { it.dateAdded }
+        }
+    }
+
+    @Query(
+        """
+        WITH RECURSIVE sub_cols(colKey) AS (
+            SELECT `key` FROM collections WHERE `key` = :rootCollectionKey AND isDeleted = 0
+            UNION
+            SELECT c.`key` FROM collections c
+            INNER JOIN sub_cols sc ON c.parentKey = sc.colKey
+            WHERE c.isDeleted = 0
+        )
+        SELECT i.* FROM items i
+        WHERE i.`key` IN (
+            SELECT ic.itemKey FROM item_collections ic
+            WHERE ic.collectionKey IN (SELECT colKey FROM sub_cols)
+        )
+          AND i.deleted = 0 AND i.isTrashed = 0
+        ORDER BY i.dateAdded DESC
+        """
+    )
+    abstract fun observeItemsByCollectionRecursive(rootCollectionKey: String): Flow<List<ItemEntity>>
+
+    @Query(
+        """
+        SELECT i.* FROM items i
+        WHERE i.`key` IN (
+            SELECT t.itemKey FROM item_tags t WHERE t.tag = :tag
+        )
+          AND i.deleted = 0 AND i.isTrashed = 0
+        ORDER BY i.dateAdded DESC
+        """
+    )
+    abstract fun observeItemsByTag(tag: String): Flow<List<ItemEntity>>
+
+    @Query(
+        """
+        SELECT * FROM items
+        WHERE isRead = 0 AND deleted = 0 AND isTrashed = 0
+        ORDER BY dateAdded DESC
+        """
+    )
+    abstract fun observeUnreadItems(): Flow<List<ItemEntity>>
+
+    @Query(
+        """
+        SELECT * FROM items
+        WHERE lastReadAt > 0 AND deleted = 0 AND isTrashed = 0
+        ORDER BY lastReadAt DESC
+        LIMIT :limit
+        """
+    )
+    abstract fun observeRecentlyReadItems(limit: Int = 50): Flow<List<ItemEntity>>
+
+    @Query(
+        """
+        SELECT i.* FROM items i
+        INNER JOIN attachments a ON i.`key` = a.parentItemKey
+        WHERE a.localCachePath IS NOT NULL
+          AND a.localCachePath != ''
+          AND a.isDeleted = 0
+          AND i.deleted = 0 AND i.isTrashed = 0
+        GROUP BY i.`key`
+        ORDER BY MAX(a.lastOpenedAt) DESC, i.dateModified DESC
+        """
+    )
+    abstract fun observeCachedItems(): Flow<List<ItemEntity>>
+
+    @Query(
+        """
+        SELECT * FROM notes
+        WHERE isDeleted = 0
+        ORDER BY dateModified DESC
+        """
+    )
+    abstract fun observeAllNotes(): Flow<List<NoteEntity>>
+
+    @Query(
+        """
+        SELECT n.*, i.title AS parentItemTitle
+        FROM notes n
+        LEFT JOIN items i ON n.parentItemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
+        WHERE n.isDeleted = 0
+        ORDER BY n.dateModified DESC
+        """
+    )
+    abstract fun observeAllNotesWithItemInfo(): Flow<List<NoteWithItemInfo>>
+
+    @Query(
+        """
+        SELECT * FROM notes
+        WHERE parentItemKey IS NULL AND isDeleted = 0
+        ORDER BY dateModified DESC
+        """
+    )
+    abstract fun observeStandaloneNotes(): Flow<List<NoteEntity>>
+
+    @Query(
+        """
+        SELECT * FROM notes
+        WHERE parentItemKey = :itemKey AND isDeleted = 0
+        ORDER BY dateModified DESC
+        """
+    )
+    abstract fun observeNotesForItem(itemKey: String): Flow<List<NoteEntity>>
+
+    @Query(
+        """
+        SELECT items.* FROM items
+        WHERE items.`key` IN (
+            SELECT itemKey FROM item_fts WHERE item_fts MATCH :ftsQuery
+        )
+          AND items.deleted = 0 AND items.isTrashed = 0
+        ORDER BY items.dateModified DESC
+        """
+    )
+    abstract fun searchItemsFts(ftsQuery: String): Flow<List<ItemEntity>>
+
+    @Query(
+        """
+        SELECT items.* FROM items
+        WHERE items.deleted = 0 AND items.isTrashed = 0 AND (
+            items.title LIKE :pattern OR
+            items.creatorsSummary LIKE :pattern OR
+            items.abstractNote LIKE :pattern OR
+            items.publicationTitle LIKE :pattern OR
+            items.citationKey LIKE :pattern OR
+            items.doi LIKE :pattern OR
+            EXISTS (
+                SELECT 1 FROM item_tags t
+                WHERE t.itemKey = items.`key` AND t.tag LIKE :pattern
+            ) OR
+            EXISTS (
+                SELECT 1 FROM notes n
+                WHERE n.parentItemKey = items.`key`
+                  AND n.isDeleted = 0
+                  AND n.plainText LIKE :pattern
+            )
+        )
+        ORDER BY items.dateModified DESC
+        """
+    )
+    abstract fun searchItemsLike(pattern: String): Flow<List<ItemEntity>>
+
+    @Transaction
+    @Query("SELECT * FROM items WHERE `key` = :itemKey AND deleted = 0 AND isTrashed = 0")
+    abstract fun observeItemWithDetails(itemKey: String): Flow<ItemWithDetails?>
+
+    @Transaction
+    @Query("SELECT * FROM items WHERE `key` = :itemKey AND deleted = 0 AND isTrashed = 0")
+    abstract suspend fun getItemWithDetails(itemKey: String): ItemWithDetails?
+
+    // -------------------------------------------------------------------------
+    // Lightweight Aggregate Counts & CursorWindow-Safe Projections
+    // -------------------------------------------------------------------------
+
+    @Query("SELECT COUNT(*) FROM items WHERE deleted = 0 AND isTrashed = 0")
+    abstract fun observeAllItemsCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM items WHERE isRead = 0 AND deleted = 0 AND isTrashed = 0")
+    abstract fun observeUnreadItemsCount(): Flow<Int>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM (
+            SELECT 1 FROM items
+            WHERE lastReadAt > 0 AND deleted = 0 AND isTrashed = 0
+            LIMIT :limit
+        )
+        """
+    )
+    abstract fun observeRecentlyReadItemsCount(limit: Int = 50): Flow<Int>
+
+    @Query(
+        """
+        SELECT COUNT(DISTINCT i.`key`) FROM items i
+        INNER JOIN attachments a ON i.`key` = a.parentItemKey
+        WHERE a.localCachePath IS NOT NULL
+          AND a.localCachePath != ''
+          AND a.isDeleted = 0
+          AND i.deleted = 0 AND i.isTrashed = 0
+        """
+    )
+    abstract fun observeCachedItemsCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM notes WHERE isDeleted = 0")
+    abstract fun observeAllNotesCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM items WHERE deleted = 0 AND isTrashed = 0")
+    abstract suspend fun countActiveItems(): Int
+
+    @Query(
+        """
+        SELECT COALESCE(parentItemKey, '') AS itemKey, COUNT(*) AS noteCount
+        FROM notes
+        WHERE isDeleted = 0 AND parentItemKey IS NOT NULL AND parentItemKey != ''
+        GROUP BY parentItemKey
+        """
+    )
+    abstract fun observeNoteCountsByItem(): Flow<List<ItemNoteCountRow>>
+
+    @Query(
+        """
+        SELECT t.itemKey AS itemKey, t.tag AS tag
+        FROM item_tags t
+        INNER JOIN items i ON t.itemKey = i.`key`
+        WHERE t.isAutomatic = 0
+          AND i.deleted = 0 AND i.isTrashed = 0
+        """
+    )
+    abstract fun observeManualItemTags(): Flow<List<ItemManualTagRow>>
+
+    /**
+     * One-row projection of every sidebar counter. Replaces five independent `COUNT` Flows so a
+     * single library invalidation triggers one query instead of five; the scalar subqueries are
+     * exactly the legacy count queries.
+     */
+    @Query(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM items WHERE deleted = 0 AND isTrashed = 0) AS allItems,
+            (SELECT COUNT(*) FROM items WHERE isRead = 0 AND deleted = 0 AND isTrashed = 0) AS unreadItems,
+            (SELECT COUNT(*) FROM (
+                SELECT 1 FROM items
+                WHERE lastReadAt > 0 AND deleted = 0 AND isTrashed = 0
+                LIMIT :limit
+            )) AS recentlyReadItems,
+            (SELECT COUNT(DISTINCT i.`key`) FROM items i
+                INNER JOIN attachments a ON i.`key` = a.parentItemKey
+                WHERE a.localCachePath IS NOT NULL
+                  AND a.localCachePath != ''
+                  AND a.isDeleted = 0
+                  AND i.deleted = 0 AND i.isTrashed = 0) AS cachedItems,
+            (SELECT COUNT(*) FROM notes WHERE isDeleted = 0) AS allNotes
+        """
+    )
+    abstract fun observeSidebarCounts(limit: Int = 50): Flow<SidebarCountsRow>
+
+    /**
+     * One row per active item with its note count and manual tags, replacing the
+     * `observeNoteCountsByItem()` + `observeManualItemTags()` pair with a single query so list
+     * metadata stays consistent within one snapshot.
+     */
+    @Query(
+        """
+        SELECT i.`key` AS itemKey,
+               (SELECT COUNT(*) FROM notes n
+                   WHERE n.parentItemKey = i.`key` AND n.isDeleted = 0) AS noteCount,
+               COALESCE((SELECT group_concat(t.tag, char(10)) FROM item_tags t
+                   WHERE t.itemKey = i.`key` AND t.isAutomatic = 0), '') AS manualTagsText
+        FROM items i
+        WHERE i.deleted = 0 AND i.isTrashed = 0
+        """
+    )
+    abstract fun observeListItemMeta(): Flow<List<ItemListMetaRow>>
+
+    @Query(
+        """
+        SELECT `key`, itemType, title, creatorsSummary, date, year, publicationTitle,
+               dateAdded, dateModified, isRead, lastReadAt,
+               hasPdfAttachment, hasBilingualDualPdf, hasCachedPdf
+        FROM items
+        WHERE deleted = 0 AND isTrashed = 0
+        ORDER BY dateAdded DESC
+        """
+    )
+    abstract fun observeAllItemListRows(): Flow<List<ItemListRow>>
+
+    @Query(
+        """
+        SELECT `key`, itemType, title, creatorsSummary, date, year, publicationTitle,
+               dateAdded, dateModified, isRead, lastReadAt,
+               hasPdfAttachment, hasBilingualDualPdf, hasCachedPdf
+        FROM items
+        WHERE isRead = 0 AND deleted = 0 AND isTrashed = 0
+        ORDER BY dateAdded DESC
+        """
+    )
+    abstract fun observeUnreadItemListRows(): Flow<List<ItemListRow>>
+
+    @Query(
+        """
+        SELECT `key`, itemType, title, creatorsSummary, date, year, publicationTitle,
+               dateAdded, dateModified, isRead, lastReadAt,
+               hasPdfAttachment, hasBilingualDualPdf, hasCachedPdf
+        FROM items
+        WHERE lastReadAt > 0 AND deleted = 0 AND isTrashed = 0
+        ORDER BY lastReadAt DESC
+        LIMIT :limit
+        """
+    )
+    abstract fun observeRecentlyReadItemListRows(limit: Int = 50): Flow<List<ItemListRow>>
+
+    @Query(
+        """
+        SELECT i.`key`, i.itemType, i.title, i.creatorsSummary, i.date, i.year, i.publicationTitle,
+               i.dateAdded, i.dateModified, i.isRead, i.lastReadAt,
+               i.hasPdfAttachment, i.hasBilingualDualPdf, i.hasCachedPdf
+        FROM items i
+        INNER JOIN attachments a ON i.`key` = a.parentItemKey
+        WHERE a.localCachePath IS NOT NULL
+          AND a.localCachePath != ''
+          AND a.isDeleted = 0
+          AND i.deleted = 0 AND i.isTrashed = 0
+        GROUP BY i.`key`
+        ORDER BY MAX(a.lastOpenedAt) DESC, i.dateModified DESC
+        """
+    )
+    abstract fun observeCachedItemListRows(): Flow<List<ItemListRow>>
+
+    @Query(
+        """
+        WITH RECURSIVE sub_cols(colKey) AS (
+            SELECT `key` FROM collections WHERE `key` = :rootCollectionKey AND isDeleted = 0
+            UNION
+            SELECT c.`key` FROM collections c
+            INNER JOIN sub_cols sc ON c.parentKey = sc.colKey
+            WHERE c.isDeleted = 0
+        )
+        SELECT i.`key`, i.itemType, i.title, i.creatorsSummary, i.date, i.year, i.publicationTitle,
+               i.dateAdded, i.dateModified, i.isRead, i.lastReadAt,
+               i.hasPdfAttachment, i.hasBilingualDualPdf, i.hasCachedPdf
+        FROM items i
+        WHERE i.`key` IN (
+            SELECT ic.itemKey FROM item_collections ic
+            WHERE ic.collectionKey IN (SELECT colKey FROM sub_cols)
+        )
+          AND i.deleted = 0 AND i.isTrashed = 0
+        ORDER BY i.dateAdded DESC
+        """
+    )
+    abstract fun observeItemListRowsByCollectionRecursive(rootCollectionKey: String): Flow<List<ItemListRow>>
+
+    @Query(
+        """
+        SELECT i.`key`, i.itemType, i.title, i.creatorsSummary, i.date, i.year, i.publicationTitle,
+               i.dateAdded, i.dateModified, i.isRead, i.lastReadAt,
+               i.hasPdfAttachment, i.hasBilingualDualPdf, i.hasCachedPdf
+        FROM items i
+        WHERE i.`key` IN (
+            SELECT t.itemKey FROM item_tags t WHERE t.tag = :tag
+        )
+          AND i.deleted = 0 AND i.isTrashed = 0
+        ORDER BY i.dateAdded DESC
+        """
+    )
+    abstract fun observeItemListRowsByTag(tag: String): Flow<List<ItemListRow>>
+
+    @Query(
+        """
+        SELECT items.`key`, items.itemType, items.title, items.creatorsSummary, items.date,
+               items.year, items.publicationTitle, items.dateAdded, items.dateModified,
+               items.isRead, items.lastReadAt, items.hasPdfAttachment,
+               items.hasBilingualDualPdf, items.hasCachedPdf
+        FROM items
+        WHERE items.`key` IN (
+            SELECT itemKey FROM item_fts WHERE item_fts MATCH :ftsQuery
+        )
+          AND items.deleted = 0 AND items.isTrashed = 0
+        ORDER BY items.dateModified DESC
+        """
+    )
+    abstract fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemListRow>>
+
+    @Query(
+        """
+        SELECT items.`key`, items.itemType, items.title, items.creatorsSummary, items.date,
+               items.year, items.publicationTitle, items.dateAdded, items.dateModified,
+               items.isRead, items.lastReadAt, items.hasPdfAttachment,
+               items.hasBilingualDualPdf, items.hasCachedPdf
+        FROM items
+        WHERE items.deleted = 0 AND items.isTrashed = 0 AND (
+            items.title LIKE :pattern OR
+            items.creatorsSummary LIKE :pattern OR
+            items.abstractNote LIKE :pattern OR
+            items.publicationTitle LIKE :pattern OR
+            items.citationKey LIKE :pattern OR
+            items.doi LIKE :pattern OR
+            EXISTS (
+                SELECT 1 FROM item_tags t
+                WHERE t.itemKey = items.`key` AND t.tag LIKE :pattern
+            ) OR
+            EXISTS (
+                SELECT 1 FROM notes n
+                WHERE n.parentItemKey = items.`key`
+                  AND n.isDeleted = 0
+                  AND n.plainText LIKE :pattern
+            )
+        )
+        ORDER BY items.dateModified DESC
+        """
+    )
+    abstract fun searchItemListRowsLike(pattern: String): Flow<List<ItemListRow>>
+
+    @Query(
+        """
+        SELECT n.`key`,
+               n.parentItemKey,
+               n.title,
+               SUBSTR(n.plainText, 1, 500) AS previewText,
+               n.dateAdded,
+               n.dateModified,
+               i.title AS parentItemTitle
+        FROM notes n
+        LEFT JOIN items i ON n.parentItemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
+        WHERE n.isDeleted = 0
+        ORDER BY n.dateModified DESC
+        """
+    )
+    abstract fun observeAllNoteSummaries(): Flow<List<NoteSummaryRow>>
+
+    /**
+     * Notes-list search over the FULL `notes.plainText` while still returning only the bounded
+     * [NoteSummaryRow.previewText] projection. Previously the ViewModel filtered the 500-character
+     * preview in Kotlin, so any keyword after character 500 was unreachable. Matching stays a LIKE
+     * (no FTS index for standalone notes) and also keeps the note title / parent item title
+     * matches the old in-memory filter provided.
+     *
+     * The SQL lives in [NOTE_SUMMARY_SEARCH_SQL] so the JVM test can execute the exact statement
+     * against a real SQLite engine instead of re-implementing the predicate.
+     */
+    @Query(NOTE_SUMMARY_SEARCH_SQL)
+    abstract fun searchNoteSummaries(pattern: String): Flow<List<NoteSummaryRow>>
+
+    @Query(
+        """
+        SELECT n.`key`,
+               n.parentItemKey,
+               n.title,
+               SUBSTR(n.plainText, 1, 500) AS previewText,
+               n.dateAdded,
+               n.dateModified,
+               i.title AS parentItemTitle
+        FROM notes n
+        LEFT JOIN items i ON n.parentItemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
+        WHERE n.parentItemKey = :itemKey AND n.isDeleted = 0
+        ORDER BY n.dateModified DESC
+        """
+    )
+    abstract fun observeNoteSummariesForItem(itemKey: String): Flow<List<NoteSummaryRow>>
+
+    @Transaction
+    @Query("SELECT * FROM items WHERE `key` = :itemKey AND deleted = 0 AND isTrashed = 0")
+    abstract fun observeItemCoreDetails(itemKey: String): Flow<ItemCoreDetails?>
+
+    @Transaction
+    @Query("SELECT * FROM items WHERE `key` = :itemKey AND deleted = 0 AND isTrashed = 0")
+    abstract suspend fun getItemCoreDetails(itemKey: String): ItemCoreDetails?
+
+    @Query(
+        """
+        SELECT `key`,
+               parentItemKey,
+               title,
+               dateAdded,
+               dateModified,
+               version,
+               isDeleted,
+               LENGTH(htmlContent) AS htmlLength,
+               LENGTH(plainText) AS plainTextLength
+        FROM notes
+        WHERE `key` = :noteKey
+        LIMIT 1
+        """
+    )
+    abstract suspend fun getNoteMetaWithLengths(noteKey: String): NoteMetaWithLengths?
+
+    @Query("SELECT * FROM notes WHERE `key` = :noteKey LIMIT 1")
+    abstract suspend fun getNoteByKeyDirect(noteKey: String): NoteEntity?
+
+    @Query("SELECT SUBSTR(htmlContent, :offset, :length) FROM notes WHERE `key` = :noteKey LIMIT 1")
+    abstract suspend fun getNoteHtmlChunk(noteKey: String, offset: Int, length: Int): String?
+
+    @Query("SELECT SUBSTR(plainText, :offset, :length) FROM notes WHERE `key` = :noteKey LIMIT 1")
+    abstract suspend fun getNotePlainTextChunk(noteKey: String, offset: Int, length: Int): String?
+
+    /**
+     * Loads a single note safely without ever exceeding Android's 2 MB SQLite CursorWindow.
+     *
+     * Small notes (`htmlLength + plainTextLength <= 350_000`) use a single fast row read;
+     * oversized notes (e.g. legacy >2 MB notes with embedded base64 images) are assembled
+     * chunk-by-chunk via SQLite `SUBSTR` within safe character caps.
+     */
+    open suspend fun loadNoteSafely(noteKey: String, strings: AppStrings): NoteEntity? {
+        val meta = getNoteMetaWithLengths(noteKey) ?: return null
+        if (meta.htmlLength + meta.plainTextLength <= SAFE_DIRECT_NOTE_CHARS) {
+            return getNoteByKeyDirect(noteKey)
+        }
+
+        val htmlCap = minOf(meta.htmlLength, MAX_SAFE_NOTE_HTML_CHARS)
+        val htmlBuilder = StringBuilder(htmlCap + 128)
+        var offset = 1
+        while (offset <= htmlCap) {
+            val len = minOf(NOTE_SUBSTR_CHUNK_CHARS, htmlCap - offset + 1)
+            val piece = getNoteHtmlChunk(noteKey, offset, len).orEmpty()
+            if (piece.isEmpty()) break
+            htmlBuilder.append(piece)
+            // SQLite SUBSTR/LENGTH count Unicode code points, while Kotlin String.length counts
+            // UTF-16 units. Advance by the requested code-point count so astral characters in a
+            // chunk cannot make the next offset skip content.
+            offset += len
+        }
+        if (meta.htmlLength > MAX_SAFE_NOTE_HTML_CHARS) {
+            htmlBuilder.append(
+                strings[R.string.reader_note_truncated_notice_html]
+            )
+        }
+
+        val plainCap = minOf(meta.plainTextLength, MAX_SAFE_NOTE_PLAIN_CHARS)
+        val plainBuilder = StringBuilder(plainCap)
+        offset = 1
+        while (offset <= plainCap) {
+            val len = minOf(NOTE_SUBSTR_CHUNK_CHARS, plainCap - offset + 1)
+            val piece = getNotePlainTextChunk(noteKey, offset, len).orEmpty()
+            if (piece.isEmpty()) break
+            plainBuilder.append(piece)
+            // Same code-point vs UTF-16 offset rule as the HTML loop above.
+            offset += len
+        }
+
+        return NoteEntity(
+            key = meta.key,
+            parentItemKey = meta.parentItemKey,
+            title = meta.title,
+            htmlContent = htmlBuilder.toString(),
+            plainText = plainBuilder.toString(),
+            dateAdded = meta.dateAdded,
+            dateModified = meta.dateModified,
+            version = meta.version,
+            isDeleted = meta.isDeleted
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Collections & Tags
+    // -------------------------------------------------------------------------
+
+    @Query(
+        """
+        SELECT * FROM collections
+        WHERE isDeleted = 0
+        ORDER BY name COLLATE NOCASE ASC
+        """
+    )
+    abstract fun observeAllCollections(): Flow<List<CollectionEntity>>
+
+    @Query(
+        """
+        SELECT * FROM collections
+        WHERE isDeleted = 0
+        ORDER BY name COLLATE NOCASE ASC
+        """
+    )
+    abstract suspend fun getAllCollections(): List<CollectionEntity>
+
+    @Query(
+        """
+        SELECT c.*, COUNT(DISTINCT i.`key`) AS directItemCount
+        FROM collections c
+        LEFT JOIN item_collections ic ON c.`key` = ic.collectionKey
+        LEFT JOIN items i ON ic.itemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
+        WHERE c.isDeleted = 0
+        GROUP BY c.`key`
+        ORDER BY c.name COLLATE NOCASE ASC
+        """
+    )
+    abstract fun observeCollectionsWithCount(): Flow<List<CollectionWithCount>>
+
+    @Query(
+        """
+        SELECT t.tag AS tag,
+               CASE WHEN MIN(t.isAutomatic) = 1 THEN 1 ELSE 0 END AS isAutomatic,
+               COUNT(DISTINCT t.itemKey) AS itemCount
+        FROM item_tags t
+        INNER JOIN items i ON t.itemKey = i.`key`
+        WHERE i.deleted = 0 AND i.isTrashed = 0
+          AND (:includeAutomatic = 1 OR t.isAutomatic = 0)
+        GROUP BY t.tag
+        ORDER BY itemCount DESC, t.tag COLLATE NOCASE ASC
+        """
+    )
+    abstract fun observeTags(includeAutomatic: Boolean): Flow<List<TagWithCount>>
+
+    suspend fun getCollectionTreeKeys(rootCollectionKey: String): List<String> {
+        val all = getAllCollections()
+        return LibraryQueryHelpers.collectSubcollectionKeys(rootCollectionKey, all)
+    }
+
+    // -------------------------------------------------------------------------
+    // Attachments, Annotations, Reading Progress & Cache Management
+    // -------------------------------------------------------------------------
+
+    @Query(
+        """
+        SELECT * FROM attachments
+        WHERE parentItemKey = :itemKey AND isDeleted = 0
+        ORDER BY isBilingualDual DESC, filename COLLATE NOCASE ASC
+        """
+    )
+    abstract fun observeAttachmentsForItem(itemKey: String): Flow<List<AttachmentEntity>>
+
+    @Query("SELECT * FROM attachments WHERE `key` = :attachmentKey LIMIT 1")
+    abstract fun observeAttachmentByKey(attachmentKey: String): Flow<AttachmentEntity?>
+
+    @Query("SELECT * FROM attachments WHERE `key` = :attachmentKey LIMIT 1")
+    abstract suspend fun getAttachmentByKey(attachmentKey: String): AttachmentEntity?
+
+    @Query("SELECT * FROM attachments WHERE `key` IN (:keys)")
+    abstract suspend fun getAttachmentsByKeys(keys: List<String>): List<AttachmentEntity>
+
+    open suspend fun getAttachmentsByKeysChunked(keys: List<String>): List<AttachmentEntity> {
+        val uniqueKeys = keys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) return getAttachmentsByKeys(uniqueKeys)
+        val result = ArrayList<AttachmentEntity>(uniqueKeys.size)
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            result.addAll(getAttachmentsByKeys(chunk))
+        }
+        return result
+    }
+
+    @Query(
+        """
+        SELECT * FROM attachments
+        WHERE parentItemKey = :itemKey AND isDeleted = 0
+        ORDER BY isBilingualDual DESC, filename COLLATE NOCASE ASC
+        """
+    )
+    abstract suspend fun getAttachmentsForItem(itemKey: String): List<AttachmentEntity>
+
+    @Query(
+        """
+        SELECT DISTINCT a.* FROM attachments a
+        INNER JOIN item_collections ic ON a.parentItemKey = ic.itemKey
+        INNER JOIN items i ON i.`key` = a.parentItemKey
+        WHERE ic.collectionKey IN (:collectionKeys)
+          AND a.isDeleted = 0
+          AND i.deleted = 0 AND i.isTrashed = 0
+          AND (a.contentType = 'application/pdf' OR LOWER(a.filename) LIKE '%.pdf')
+        ORDER BY a.isBilingualDual DESC, a.filename COLLATE NOCASE ASC
+        """
+    )
+    abstract suspend fun getPdfAttachmentsInCollectionsChunk(
+        collectionKeys: List<String>
+    ): List<AttachmentEntity>
+
+    /**
+     * Chunk-safe wrapper over [getPdfAttachmentsInCollectionsChunk] to prevent SQLite
+     * `too many SQL variables` (999-parameter cap) on deep/wide collection subtrees.
+     */
+    open suspend fun getPdfAttachmentsInCollections(
+        collectionKeys: List<String>
+    ): List<AttachmentEntity> {
+        val uniqueKeys = collectionKeys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) {
+            return getPdfAttachmentsInCollectionsChunk(uniqueKeys)
+        }
+        val byKey = LinkedHashMap<String, AttachmentEntity>()
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            getPdfAttachmentsInCollectionsChunk(chunk).forEach { att ->
+                byKey.putIfAbsent(att.key, att)
+            }
+        }
+        return byKey.values.sortedWith(
+            compareByDescending<AttachmentEntity> { it.isBilingualDual }
+                .thenBy { it.filename.lowercase() }
+        )
+    }
+
+    @Query(
+        """
+        SELECT * FROM attachments
+        WHERE localCachePath IS NOT NULL AND localCachePath != '' AND isDeleted = 0
+        ORDER BY lastOpenedAt ASC, `key` ASC
+        """
+    )
+    abstract suspend fun getCachedAttachmentsOrderByLru(): List<AttachmentEntity>
+
+    @Query(
+        """
+        SELECT * FROM attachments
+        WHERE localCachePath IS NOT NULL AND localCachePath != '' AND isDeleted = 0
+        ORDER BY lastOpenedAt DESC, `key` ASC
+        """
+    )
+    abstract fun observeCachedAttachments(): Flow<List<AttachmentEntity>>
+
+    @Query(
+        """
+        SELECT COALESCE(SUM(cachedSizeBytes), 0) FROM attachments
+        WHERE localCachePath IS NOT NULL AND localCachePath != '' AND isDeleted = 0
+        """
+    )
+    abstract suspend fun getTotalCachedBytes(): Long
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM attachments
+        WHERE localCachePath IS NOT NULL AND localCachePath != '' AND isDeleted = 0
+        """
+    )
+    abstract suspend fun getCachedFileCount(): Int
+
+    @Query(
+        """
+        UPDATE attachments
+        SET localCachePath = :localCachePath,
+            remoteETag = :remoteETag,
+            cachedSizeBytes = :cachedSizeBytes,
+            lastOpenedAt = CASE WHEN :lastOpenedAt > 0 THEN :lastOpenedAt ELSE lastOpenedAt END
+        WHERE `key` = :attachmentKey
+        """
+    )
+    abstract suspend fun updateAttachmentCache(
+        attachmentKey: String,
+        localCachePath: String?,
+        remoteETag: String?,
+        cachedSizeBytes: Long,
+        lastOpenedAt: Long = 0L
+    )
+
+    @Query(
+        """
+        UPDATE attachments
+        SET lastOpenedAt = :lastOpenedAt
+        WHERE `key` = :attachmentKey
+        """
+    )
+    abstract suspend fun updateAttachmentLastOpened(attachmentKey: String, lastOpenedAt: Long)
+
+    @Query(
+        """
+        UPDATE attachments
+        SET lastReadPage = :lastReadPage,
+            totalPages = CASE WHEN :totalPages > 0 THEN :totalPages ELSE totalPages END,
+            lastOpenedAt = CASE WHEN :lastOpenedAt > 0 THEN :lastOpenedAt ELSE lastOpenedAt END
+        WHERE `key` = :attachmentKey
+        """
+    )
+    abstract suspend fun updateReadProgress(
+        attachmentKey: String,
+        lastReadPage: Int,
+        totalPages: Int,
+        lastOpenedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
+        """
+        UPDATE attachments
+        SET localCachePath = NULL,
+            remoteETag = NULL,
+            cachedSizeBytes = 0
+        WHERE `key` = :attachmentKey
+        """
+    )
+    abstract suspend fun clearAttachmentCache(attachmentKey: String)
+
+    /**
+     * Clears the cache columns only while the row still records [expectedPath]. The offline-truth
+     * probe uses this so a concurrent download that committed a new pointer between the probe's
+     * read and its write cannot be wiped by a stale probe.
+     */
+    @Query(
+        """
+        UPDATE attachments
+        SET localCachePath = NULL,
+            remoteETag = NULL,
+            cachedSizeBytes = 0
+        WHERE `key` = :attachmentKey AND localCachePath = :expectedPath
+        """
+    )
+    abstract suspend fun clearAttachmentCacheIfPathMatches(
+        attachmentKey: String,
+        expectedPath: String
+    ): Int
+
+    @Query(
+        """
+        UPDATE attachments
+        SET localCachePath = NULL,
+            remoteETag = NULL,
+            cachedSizeBytes = 0
+        """
+    )
+    abstract suspend fun clearAllAttachmentCaches()
+
+    @Query(
+        """
+        SELECT * FROM annotations
+        WHERE parentAttachmentKey = :attachmentKey AND isDeleted = 0
+        ORDER BY sortIndex ASC
+        """
+    )
+    abstract fun observeAnnotationsForAttachment(attachmentKey: String): Flow<List<AnnotationEntity>>
+
+    @Query(
+        """
+        SELECT ann.* FROM annotations ann
+        INNER JOIN attachments att ON ann.parentAttachmentKey = att.`key`
+        WHERE att.parentItemKey = :itemKey
+          AND att.isDeleted = 0
+          AND ann.isDeleted = 0
+        ORDER BY ann.sortIndex ASC
+        """
+    )
+    abstract fun observeAnnotationsForItem(itemKey: String): Flow<List<AnnotationEntity>>
+
+    // -------------------------------------------------------------------------
+    // Local Read Status, FTS Projections & Item Attachment Flags
+    // -------------------------------------------------------------------------
+
+    @Query("SELECT * FROM items WHERE `key` IN (:keys)")
+    abstract suspend fun getItemsByKeys(keys: List<String>): List<ItemEntity>
+
+    open suspend fun getItemsByKeysChunked(keys: List<String>): List<ItemEntity> {
+        val uniqueKeys = keys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) return getItemsByKeys(uniqueKeys)
+        val result = ArrayList<ItemEntity>(uniqueKeys.size)
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            result.addAll(getItemsByKeys(chunk))
+        }
+        return result
+    }
+
+    @Query("SELECT * FROM items WHERE deleted = 0 AND isTrashed = 0")
+    abstract suspend fun getAllActiveItems(): List<ItemEntity>
+
+    /// `ORDER BY itemKey, tag` keeps the concatenated FTS `tagsText` identical between the
+    /// full rebuild and the incremental per-chunk rebuild.
+    @Query("SELECT * FROM item_tags ORDER BY itemKey, tag")
+    abstract suspend fun getAllItemTags(): List<ItemTagEntity>
+
+    @Query("SELECT * FROM notes WHERE isDeleted = 0")
+    abstract suspend fun getAllActiveNotes(): List<NoteEntity>
+
+    @Query(
+        """
+        SELECT `key`, title, creatorsSummary, publicationTitle,
+               SUBSTR(abstractNote, 1, 8000) AS abstractNote
+        FROM items
+        WHERE deleted = 0 AND isTrashed = 0
+        """
+    )
+    abstract suspend fun getAllActiveItemsForFts(): List<ItemFtsSourceRow>
+
+    @Query(
+        """
+        SELECT parentItemKey, title,
+               SUBSTR(plainText, 1, 32000) AS plainText
+        FROM notes
+        WHERE isDeleted = 0 AND parentItemKey IS NOT NULL
+        ORDER BY parentItemKey, rowid
+        """
+    )
+    abstract suspend fun getAllActiveNotesForFts(): List<NoteFtsSourceRow>
+
+    @Query(
+        """
+        UPDATE items
+        SET isRead = :isRead,
+            lastReadAt = CASE WHEN :lastReadAt > 0 THEN :lastReadAt ELSE lastReadAt END
+        WHERE `key` = :itemKey
+        """
+    )
+    abstract suspend fun markItemRead(itemKey: String, isRead: Boolean, lastReadAt: Long = 0L)
+
+    @Query(
+        """
+        UPDATE items SET
+            hasPdfAttachment = EXISTS(
+                SELECT 1 FROM attachments a
+                WHERE a.parentItemKey = items.`key`
+                  AND a.isDeleted = 0
+                  AND (a.contentType = 'application/pdf' OR LOWER(a.filename) LIKE '%.pdf')
+            ),
+            hasBilingualDualPdf = EXISTS(
+                SELECT 1 FROM attachments a
+                WHERE a.parentItemKey = items.`key`
+                  AND a.isDeleted = 0
+                  AND a.isBilingualDual = 1
+                  AND (a.contentType = 'application/pdf' OR LOWER(a.filename) LIKE '%.pdf')
+            ),
+            hasCachedPdf = EXISTS(
+                SELECT 1 FROM attachments a
+                WHERE a.parentItemKey = items.`key`
+                  AND a.isDeleted = 0
+                  AND a.localCachePath IS NOT NULL
+                  AND a.localCachePath != ''
+            )
+        WHERE `key` = :itemKey
+        """
+    )
+    abstract suspend fun refreshItemAttachmentFlags(itemKey: String)
+
+    @Query(
+        """
+        UPDATE items SET
+            hasPdfAttachment = EXISTS(
+                SELECT 1 FROM attachments a
+                WHERE a.parentItemKey = items.`key`
+                  AND a.isDeleted = 0
+                  AND (a.contentType = 'application/pdf' OR LOWER(a.filename) LIKE '%.pdf')
+            ),
+            hasBilingualDualPdf = EXISTS(
+                SELECT 1 FROM attachments a
+                WHERE a.parentItemKey = items.`key`
+                  AND a.isDeleted = 0
+                  AND a.isBilingualDual = 1
+                  AND (a.contentType = 'application/pdf' OR LOWER(a.filename) LIKE '%.pdf')
+            ),
+            hasCachedPdf = EXISTS(
+                SELECT 1 FROM attachments a
+                WHERE a.parentItemKey = items.`key`
+                  AND a.isDeleted = 0
+                  AND a.localCachePath IS NOT NULL
+                  AND a.localCachePath != ''
+            )
+        """
+    )
+    abstract suspend fun refreshAllItemAttachmentFlags()
+
+    /**
+     * Refreshes the three attachment-derived flags for exactly [itemKeys] in one transaction.
+     * Used by sync batches and cache maintenance so a large library no longer needs the full
+     * `refreshAllItemAttachmentFlags()` scan on every write. Each lookup is an index point query
+     * via `index_attachments_parentItemKey_isDeleted_isBilingualDual`.
+     */
+    @Transaction
+    open suspend fun refreshAttachmentFlagsForItems(itemKeys: List<String>) {
+        itemKeys.asSequence()
+            .filter { it.isNotBlank() }
+            .distinct()
+            .forEach { refreshItemAttachmentFlags(it) }
+    }
+
+    @Query(
+        """
+        SELECT DISTINCT parentItemKey FROM notes
+        WHERE parentItemKey IS NOT NULL AND parentItemKey != ''
+          AND `key` IN (:noteKeys)
+        """
+    )
+    abstract suspend fun getNoteParentItemKeysChunk(noteKeys: List<String>): List<String>
+
+    /**
+     * Chunk-safe wrapper over [getNoteParentItemKeysChunk] so callers can map changed notes
+     * (including deleted/trashed ones) back to the items whose FTS rows must be refreshed.
+     */
+    open suspend fun getNoteParentItemKeysChunked(noteKeys: List<String>): List<String> {
+        val uniqueKeys = noteKeys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        val parents = LinkedHashSet<String>()
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            getNoteParentItemKeysChunk(chunk).forEach { parent ->
+                if (parent.isNotBlank()) parents.add(parent)
+            }
+        }
+        return parents.toList()
+    }
+
+    // -------------------------------------------------------------------------
+    // Sync State
+    // -------------------------------------------------------------------------
+
+    @Query("SELECT * FROM sync_state WHERE id = 1 LIMIT 1")
+    abstract fun observeSyncState(): Flow<SyncStateEntity?>
+
+    @Query("SELECT * FROM sync_state WHERE id = 1 LIMIT 1")
+    abstract suspend fun getSyncState(): SyncStateEntity?
+
+    @Upsert
+    abstract suspend fun upsertSyncState(state: SyncStateEntity)
+
+    // -------------------------------------------------------------------------
+    // Batch Upsert, Delete & FTS Index Rebuild
+    // -------------------------------------------------------------------------
+
+    @Upsert
+    abstract suspend fun upsertCollections(collections: List<CollectionEntity>)
+
+    @Upsert
+    abstract suspend fun upsertItems(items: List<ItemEntity>)
+
+    @Upsert
+    abstract suspend fun upsertItemCollectionCrossRefs(refs: List<ItemCollectionCrossRef>)
+
+    @Query("DELETE FROM item_collections WHERE itemKey IN (:itemKeys)")
+    abstract suspend fun deleteCollectionsForItemsChunk(itemKeys: List<String>)
+
+    @Upsert
+    abstract suspend fun upsertItemTags(tags: List<ItemTagEntity>)
+
+    @Query("DELETE FROM item_tags WHERE itemKey IN (:itemKeys)")
+    abstract suspend fun deleteTagsForItemsChunk(itemKeys: List<String>)
+
+    @Upsert
+    abstract suspend fun upsertNotes(notes: List<NoteEntity>)
+
+    @Upsert
+    abstract suspend fun upsertAttachments(attachments: List<AttachmentEntity>)
+
+    @Upsert
+    abstract suspend fun upsertAnnotations(annotations: List<AnnotationEntity>)
+
+    @Query("UPDATE collections SET isDeleted = 1 WHERE `key` IN (:keys)")
+    abstract suspend fun markCollectionsDeletedChunk(keys: List<String>)
+
+    @Query("UPDATE items SET deleted = 1 WHERE `key` IN (:keys)")
+    abstract suspend fun markItemsDeletedChunk(keys: List<String>)
+
+    @Query("UPDATE notes SET isDeleted = 1 WHERE `key` IN (:keys)")
+    abstract suspend fun markNotesDeletedChunk(keys: List<String>)
+
+    @Query("UPDATE attachments SET isDeleted = 1 WHERE `key` IN (:keys)")
+    abstract suspend fun markAttachmentsDeletedChunk(keys: List<String>)
+
+    @Query("UPDATE annotations SET isDeleted = 1 WHERE `key` IN (:keys)")
+    abstract suspend fun markAnnotationsDeletedChunk(keys: List<String>)
+
+    @Query("DELETE FROM item_fts")
+    abstract suspend fun deleteAllFts()
+
+    /**
+     * Deletes the FTS rows of exactly [itemKeys]. FTS4 has no unique constraint on `itemKey`,
+     * so incremental maintenance always deletes before re-inserting.
+     */
+    @Query("DELETE FROM item_fts WHERE itemKey IN (:itemKeys)")
+    abstract suspend fun deleteFtsEntriesForItemsChunk(itemKeys: List<String>)
+
+    /**
+     * FTS source projection for a bounded key chunk. Mirrors [getAllActiveItemsForFts] so
+     * incremental and full rebuilds index identical content.
+     */
+    @Query(
+        """
+        SELECT `key`, title, creatorsSummary, publicationTitle,
+               SUBSTR(abstractNote, 1, 8000) AS abstractNote
+        FROM items
+        WHERE deleted = 0 AND isTrashed = 0 AND `key` IN (:itemKeys)
+        """
+    )
+    abstract suspend fun getActiveItemsForFtsByKeysChunk(itemKeys: List<String>): List<ItemFtsSourceRow>
+
+    /**
+     * FTS note projection for the parents of a bounded item-key chunk. Mirrors
+     * [getAllActiveNotesForFts] (never reads `htmlContent`).
+     */
+    @Query(
+        """
+        SELECT parentItemKey, title,
+               SUBSTR(plainText, 1, 32000) AS plainText
+        FROM notes
+        WHERE isDeleted = 0 AND parentItemKey IS NOT NULL
+          AND parentItemKey IN (:parentItemKeys)
+        ORDER BY parentItemKey, rowid
+        """
+    )
+    abstract suspend fun getActiveNotesForFtsByParentsChunk(parentItemKeys: List<String>): List<NoteFtsSourceRow>
+
+    @Query("SELECT * FROM item_tags WHERE itemKey IN (:itemKeys) ORDER BY itemKey, tag")
+    abstract suspend fun getItemTagsForItemsChunk(itemKeys: List<String>): List<ItemTagEntity>
+
+    @Insert
+    abstract suspend fun insertFtsEntries(entries: List<ItemFtsEntity>)
+
+    @Query("DELETE FROM collections")
+    abstract suspend fun deleteAllCollections()
+
+    @Query("DELETE FROM items")
+    abstract suspend fun deleteAllItems()
+
+    @Query("DELETE FROM item_collections")
+    abstract suspend fun deleteAllItemCollections()
+
+    @Query("DELETE FROM item_tags")
+    abstract suspend fun deleteAllItemTags()
+
+    @Query("DELETE FROM notes")
+    abstract suspend fun deleteAllNotes()
+
+    @Query("DELETE FROM attachments")
+    abstract suspend fun deleteAllAttachments()
+
+    @Query("DELETE FROM annotations")
+    abstract suspend fun deleteAllAnnotations()
+
+    @Query("DELETE FROM sync_state")
+    abstract suspend fun deleteSyncState()
+
+    // -------------------------------------------------------------------------
+    // Chunk-Safe Transactional Merge Helpers
+    // -------------------------------------------------------------------------
+
+    @Transaction
+    open suspend fun upsertItemsPreservingLocalState(items: List<ItemEntity>) {
+        if (items.isEmpty()) return
+        val existingMap = HashMap<String, ItemEntity>(items.size)
+        items.map { it.key }.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            getItemsByKeys(chunk).forEach { existingMap[it.key] = it }
+        }
+        val merged = items.map { incoming ->
+            val prev = existingMap[incoming.key]
+            if (prev == null) {
+                incoming
+            } else {
+                incoming.copy(
+                    isRead = prev.isRead,
+                    lastReadAt = prev.lastReadAt,
+                    hasPdfAttachment = prev.hasPdfAttachment,
+                    hasBilingualDualPdf = prev.hasBilingualDualPdf,
+                    hasCachedPdf = prev.hasCachedPdf
+                )
+            }
+        }
+        upsertItems(merged)
+    }
+
+    /**
+     * Upserts remote attachment metadata while preserving local PDF cache pointers and
+     * reading progress ([lastOpenedAt], [lastReadPage], [totalPages]) unless the remote
+     * filename or content checksum ([AttachmentEntity.md5]) changed, or the attachment
+     * was trashed/deleted remotely.
+     *
+     * @return List of invalidated local cache file paths that callers should remove from disk
+     * so replaced/renamed/deleted attachments do not leave orphaned PDFs behind.
+     */
+    @Transaction
+    open suspend fun upsertAttachmentsPreservingCache(
+        attachments: List<AttachmentEntity>
+    ): List<String> {
+        if (attachments.isEmpty()) return emptyList()
+        val existingMap = HashMap<String, AttachmentEntity>(attachments.size)
+        attachments.map { it.key }.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            getAttachmentsByKeys(chunk).forEach { existingMap[it.key] = it }
+        }
+        val invalidatedPaths = ArrayList<String>()
+        val merged = attachments.map { incoming ->
+            val prev = existingMap[incoming.key]
+            if (prev == null) {
+                incoming
+            } else {
+                val sameFilename = prev.filename == incoming.filename || incoming.filename.isBlank()
+                val sameMd5 = prev.md5.isNullOrBlank() ||
+                    incoming.md5.isNullOrBlank() ||
+                    prev.md5.equals(incoming.md5, ignoreCase = true)
+                val sameFile = !incoming.isDeleted && sameFilename && sameMd5
+                if (sameFile) {
+                    incoming.copy(
+                        localCachePath = incoming.localCachePath ?: prev.localCachePath,
+                        remoteETag = incoming.remoteETag ?: prev.remoteETag,
+                        cachedSizeBytes = if (incoming.cachedSizeBytes > 0L) incoming.cachedSizeBytes else prev.cachedSizeBytes,
+                        lastOpenedAt = maxOf(incoming.lastOpenedAt, prev.lastOpenedAt),
+                        lastReadPage = if (incoming.lastReadPage > 0) incoming.lastReadPage else prev.lastReadPage,
+                        totalPages = if (incoming.totalPages > 0) incoming.totalPages else prev.totalPages
+                    )
+                } else {
+                    prev.localCachePath?.takeIf { it.isNotBlank() }?.let { invalidatedPaths.add(it) }
+                    incoming.copy(
+                        localCachePath = null,
+                        remoteETag = null,
+                        cachedSizeBytes = 0L,
+                        lastOpenedAt = prev.lastOpenedAt,
+                        lastReadPage = if (sameFilename && !incoming.isDeleted) prev.lastReadPage else 0,
+                        totalPages = if (sameFilename && !incoming.isDeleted) prev.totalPages else 0
+                    )
+                }
+            }
+        }
+        upsertAttachments(merged)
+        return invalidatedPaths
+    }
+
+    @Transaction
+    open suspend fun replaceItemRelations(
+        itemKeys: List<String>,
+        crossRefs: List<ItemCollectionCrossRef>,
+        tags: List<ItemTagEntity>
+    ) {
+        if (itemKeys.isEmpty()) return
+        itemKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            deleteCollectionsForItemsChunk(chunk)
+            deleteTagsForItemsChunk(chunk)
+        }
+        if (crossRefs.isNotEmpty()) {
+            upsertItemCollectionCrossRefs(crossRefs)
+        }
+        if (tags.isNotEmpty()) {
+            upsertItemTags(tags)
+        }
+    }
+
+    /**
+     * Persists a single Zotero sync batch atomically in one transaction to minimize Room
+     * `InvalidationTracker` churn during large-library syncs.
+     *
+     * @return Local PDF cache paths invalidated by remote filename/MD5 changes or deletion.
+     */
+    @Transaction
+    open suspend fun persistSyncBatch(
+        items: List<ItemEntity>,
+        itemKeysForRelations: List<String>,
+        collectionRefs: List<ItemCollectionCrossRef>,
+        tags: List<ItemTagEntity>,
+        attachments: List<AttachmentEntity>,
+        notes: List<NoteEntity>,
+        annotations: List<AnnotationEntity>
+    ): List<String> {
+        if (items.isNotEmpty()) {
+            upsertItemsPreservingLocalState(items)
+            replaceItemRelations(
+                itemKeys = itemKeysForRelations,
+                crossRefs = collectionRefs,
+                tags = tags
+            )
+        }
+        val invalidatedPaths = if (attachments.isNotEmpty()) {
+            upsertAttachmentsPreservingCache(attachments)
+        } else {
+            emptyList()
+        }
+        if (notes.isNotEmpty()) {
+            upsertNotes(notes)
+        }
+        if (annotations.isNotEmpty()) {
+            upsertAnnotations(annotations)
+        }
+        return invalidatedPaths
+    }
+
+    /**
+     * Same contract as [persistSyncBatch] but also keeps derived state in step with the batch,
+     * inside one transaction:
+     * - FTS rows for the touched items (and for parents of touched notes) are rebuilt
+     *   incrementally instead of rebuilding the whole index after a sync.
+     * - Attachment-derived item flags (`hasPdfAttachment`, `hasBilingualDualPdf`, `hasCachedPdf`)
+     *   are refreshed for every item in the batch as well as the parents of touched attachments.
+     *   A batch can contain the attachment before (or without) a re-delivered parent item, and the
+     *   inserted item row starts with all flags false; refreshing only attachment parents would
+     *   leave the parent stale until the next unrelated attachment change.
+     *
+     * @return Local PDF cache paths invalidated by remote filename/MD5 changes or deletion.
+     */
+    @Transaction
+    open suspend fun persistSyncBatchAndMaintainDerivedState(
+        items: List<ItemEntity>,
+        itemKeysForRelations: List<String>,
+        collectionRefs: List<ItemCollectionCrossRef>,
+        tags: List<ItemTagEntity>,
+        attachments: List<AttachmentEntity>,
+        notes: List<NoteEntity>,
+        annotations: List<AnnotationEntity>
+    ): List<String> {
+        val invalidatedPaths = persistSyncBatch(
+            items = items,
+            itemKeysForRelations = itemKeysForRelations,
+            collectionRefs = collectionRefs,
+            tags = tags,
+            attachments = attachments,
+            notes = notes,
+            annotations = annotations
+        )
+        rebuildFtsIndexForItems(itemKeysForRelations + notes.mapNotNull { it.parentItemKey })
+        refreshAttachmentFlagsForItems(
+            (items.map { it.key } + attachments.mapNotNull { it.parentItemKey }).distinct()
+        )
+        return invalidatedPaths
+    }
+
+    @Transaction
+    open suspend fun markKeysDeleted(
+        collectionKeys: List<String> = emptyList(),
+        itemKeys: List<String> = emptyList(),
+        noteKeys: List<String> = emptyList(),
+        attachmentKeys: List<String> = emptyList(),
+        annotationKeys: List<String> = emptyList()
+    ) {
+        collectionKeys.chunked(SQLITE_BIND_CHUNK).forEach { markCollectionsDeletedChunk(it) }
+        itemKeys.chunked(SQLITE_BIND_CHUNK).forEach {
+            markItemsDeletedChunk(it)
+            deleteCollectionsForItemsChunk(it)
+            deleteTagsForItemsChunk(it)
+        }
+        noteKeys.chunked(SQLITE_BIND_CHUNK).forEach { markNotesDeletedChunk(it) }
+        attachmentKeys.chunked(SQLITE_BIND_CHUNK).forEach { markAttachmentsDeletedChunk(it) }
+        annotationKeys.chunked(SQLITE_BIND_CHUNK).forEach { markAnnotationsDeletedChunk(it) }
+    }
+
+    /**
+     * Applies a `/deleted` payload and all of its derived maintenance (attachment flags, FTS rows)
+     * inside ONE transaction, so no observer can see the tombstones while stale derived state is
+     * still visible. The pre-delete reads necessarily run inside the same transaction: they map
+     * deleted keys back to the item rows that must be re-indexed.
+     *
+     * @return Local PDF cache paths that must be removed from disk.
+     */
+    @Transaction
+    open suspend fun applyDeletedKeysAndMaintainDerivedState(
+        collectionKeys: List<String>,
+        itemKeys: List<String>
+    ): List<String> {
+        val uniqueItems = itemKeys.filter { it.isNotBlank() }.distinct()
+        val staleAttachments = if (uniqueItems.isEmpty()) {
+            emptyList()
+        } else {
+            getAttachmentsByKeysChunked(uniqueItems)
+        }
+        val invalidatedPaths = staleAttachments.mapNotNull { attachment ->
+            attachment.localCachePath?.takeIf { it.isNotBlank() }
+        }
+        val noteParentKeys = if (uniqueItems.isEmpty()) {
+            emptyList()
+        } else {
+            getNoteParentItemKeysChunked(uniqueItems)
+        }
+        markKeysDeleted(
+            collectionKeys = collectionKeys,
+            itemKeys = uniqueItems,
+            noteKeys = uniqueItems,
+            attachmentKeys = uniqueItems,
+            annotationKeys = uniqueItems
+        )
+        refreshAttachmentFlagsForItems(staleAttachments.mapNotNull { it.parentItemKey })
+        rebuildFtsIndexForItems(uniqueItems + noteParentKeys)
+        return invalidatedPaths
+    }
+
+    @Transaction
+    open suspend fun rebuildFtsIndex() {
+        val activeItems = getAllActiveItemsForFts()
+        val tagsByItem = getAllItemTags().groupBy { it.itemKey }
+        val notesByItem = getAllActiveNotesForFts()
+            .filter { !it.parentItemKey.isNullOrBlank() }
+            .groupBy { it.parentItemKey!! }
+
+        deleteAllFts()
+        if (activeItems.isEmpty()) return
+
+        buildFtsEntries(activeItems, tagsByItem, notesByItem)
+            .chunked(FTS_INSERT_BATCH)
+            .forEach { chunk -> insertFtsEntries(chunk) }
+    }
+
+    /**
+     * Incrementally refreshes the FTS rows of exactly [itemKeys] (the affected items plus the
+     * parents of any changed notes). Used after every sync batch so a large library no longer
+     * pays a full index rebuild per sync.
+     *
+     * Keys that are no longer active (deleted, trashed, or unknown) simply lose their stale FTS
+     * rows, so deletions are reflected without a follow-up call. All `IN` binds are chunked to
+     * stay below SQLite's variable limit, and the entry assembly is shared with [rebuildFtsIndex]
+     * so both paths index identical fields and truncation limits.
+     */
+    @Transaction
+    open suspend fun rebuildFtsIndexForItems(itemKeys: List<String>) {
+        val uniqueKeys = itemKeys.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+        if (uniqueKeys.isEmpty()) return
+
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            deleteFtsEntriesForItemsChunk(chunk)
+            val activeItems = getActiveItemsForFtsByKeysChunk(chunk)
+            if (activeItems.isEmpty()) return@forEach
+            val tagsByItem = getItemTagsForItemsChunk(chunk).groupBy { it.itemKey }
+            val notesByItem = getActiveNotesForFtsByParentsChunk(chunk)
+                .filter { !it.parentItemKey.isNullOrBlank() }
+                .groupBy { it.parentItemKey!! }
+            buildFtsEntries(activeItems, tagsByItem, notesByItem)
+                .chunked(FTS_INSERT_BATCH)
+                .forEach { entries -> insertFtsEntries(entries) }
+        }
+    }
+
+    private fun buildFtsEntries(
+        items: List<ItemFtsSourceRow>,
+        tagsByItem: Map<String, List<ItemTagEntity>>,
+        notesByItem: Map<String, List<NoteFtsSourceRow>>
+    ): List<ItemFtsEntity> {
+        if (items.isEmpty()) return emptyList()
+        val entries = ArrayList<ItemFtsEntity>(items.size)
+        for (item in items) {
+            entries.add(
+                ItemFtsEntity(
+                    itemKey = item.key,
+                    title = item.title,
+                    creatorsSummary = item.creatorsSummary,
+                    publicationTitle = item.publicationTitle,
+                    abstractNote = item.abstractNote,
+                    tagsText = tagsByItem[item.key].orEmpty().joinToString(" ") { it.tag },
+                    notesText = buildBoundedFtsNotesText(notesByItem[item.key].orEmpty())
+                )
+            )
+        }
+        return entries
+    }
+
+    @Transaction
+    open suspend fun clearAllLibraryData() {
+        deleteAllFts()
+        deleteAllAnnotations()
+        deleteAllAttachments()
+        deleteAllNotes()
+        deleteAllItemTags()
+        deleteAllItemCollections()
+        deleteAllItems()
+        deleteAllCollections()
+        deleteSyncState()
+    }
+
+    private fun buildBoundedFtsNotesText(notes: List<NoteFtsSourceRow>): String {
+        if (notes.isEmpty()) return ""
+        val sb = StringBuilder()
+        var codePoints = 0
+        for (note in notes) {
+            if (codePoints >= MAX_FTS_NOTES_TEXT_PER_ITEM) break
+            // Match SQLite `TRIM()` in MIGRATION_2_3: only ASCII spaces are trimmed.
+            val segment = "${note.title} ${note.plainText}".trim { it == ' ' }
+            if (segment.isEmpty()) continue
+            if (sb.isNotEmpty()) {
+                // A separator still counts toward the SQLite SUBSTR(..., 1, 32000) prefix.
+                if (codePoints >= MAX_FTS_NOTES_TEXT_PER_ITEM) break
+                sb.append(' ')
+                codePoints++
+            }
+            val remaining = MAX_FTS_NOTES_TEXT_PER_ITEM - codePoints
+            if (remaining <= 0) break
+            val segmentCodePoints = segment.codePointCount(0, segment.length)
+            if (segmentCodePoints <= remaining) {
+                sb.append(segment)
+                codePoints += segmentCodePoints
+            } else {
+                // SQLite SUBSTR counts Unicode code points, not UTF-16 units: never split a
+                // surrogate pair or the migration and incremental index would diverge.
+                sb.append(segment, 0, segment.offsetByCodePoints(0, remaining))
+                codePoints = MAX_FTS_NOTES_TEXT_PER_ITEM
+                break
+            }
+        }
+        return sb.toString()
+    }
+
+    companion object {
+        private const val SQLITE_BIND_CHUNK = 500
+        private const val FTS_INSERT_BATCH = 200
+        internal const val SAFE_DIRECT_NOTE_CHARS = 350_000
+        internal const val NOTE_SUBSTR_CHUNK_CHARS = 200_000
+        internal const val MAX_SAFE_NOTE_HTML_CHARS = 4_000_000
+        internal const val MAX_SAFE_NOTE_PLAIN_CHARS = 500_000
+        private const val MAX_FTS_NOTES_TEXT_PER_ITEM = 32_000
+
+        /**
+         * Exact statement behind [searchNoteSummaries]. Kept as a `const` (referenced by the
+         * `@Query` annotation) so [io.github.lionelsy.zoteroreader.data.db.NoteSummarySearchSqlTest] can run
+         * the same SQL on sqlite-jdbc and prove that a keyword after the 500-character preview
+         * boundary still matches while the returned preview stays bounded.
+         */
+        internal const val NOTE_SUMMARY_SEARCH_SQL = """
+            SELECT n.`key`,
+                   n.parentItemKey,
+                   n.title,
+                   SUBSTR(n.plainText, 1, 500) AS previewText,
+                   n.dateAdded,
+                   n.dateModified,
+                   i.title AS parentItemTitle
+            FROM notes n
+            LEFT JOIN items i ON n.parentItemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
+            WHERE n.isDeleted = 0 AND (
+                n.plainText LIKE :pattern OR
+                n.title LIKE :pattern OR
+                i.title LIKE :pattern
+            )
+            ORDER BY n.dateModified DESC
+        """
+    }
+}

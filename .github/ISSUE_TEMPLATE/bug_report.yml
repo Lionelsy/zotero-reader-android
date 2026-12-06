@@ -1,0 +1,109 @@
+name: 缺陷报告
+description: 报告可复现的缺陷。请勿粘贴真实 API Key、OAuth 令牌或完整文库内容。
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **提交前请先读：** 本项目尚未正式发布，也没有完成真机/模拟器验证。单元测试与 lint 的 CI（`check` 工作流）只在它跑过的提交上有通过记录，不代表你的构建已被验证。设备相关问题可能属于“未覆盖”，仍欢迎报告。
+        >
+        > **不要粘贴：** 真实 Zotero API Key、OneDrive access/refresh token、PKCE verifier、`state`、Client Secret、邮箱、完整文库数据或本地绝对路径。日志请先脱敏。
+        >
+        > **安全漏洞不要开公开 issue**：请按仓库根目录 `SECURITY.md` 的私密渠道报告。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题区域
+      description: 选择最接近的一项。
+      options:
+        - Zotero 同步
+        - OneDrive 登录 / 下载
+        - 本地文件夹读取
+        - PDF 阅读器
+        - 笔记 / 批注
+        - 界面 / 折叠屏布局
+        - 构建 / 安装
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本或构建标识
+      description: versionName / versionCode，或 APK 文件名、commit hash。
+      placeholder: "例：1.0.1 (versionCode 2)，commit 短哈希或 APK 文件名"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统
+      description: 机型、Android 版本、屏幕形态（手机 / 折叠屏 / 平板）。没有真机可写“模拟器”或“未验证”。
+      placeholder: "例：Vivo X Fold 6 / Android 15 / 折叠屏"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_source
+    attributes:
+      label: 安装来源
+      options:
+        - 本地 debug 构建（app-debug.apk）
+        - Docker 构建
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序列出可重复的操作。
+      placeholder: |
+        1. 打开设置，填入只读 Key
+        2. 点击“立即同步”
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 包括错误提示、是否可稳定复现、发生频率。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或截图
+      description: 可在“设置 → 最近崩溃诊断信息”查看并复制。请确认已移除 Key、token、邮箱、文库内容与本地路径。
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 issue，未找到相同问题。
+          required: true
+        - label: 我已移除 API Key、OAuth 令牌、Client Secret、邮箱、真实文库内容与本地绝对路径。
+          required: true
+        - label: 我理解这是技术预览，设备项可能尚未覆盖，维护者不承诺固定修复时间。
+          required: true
+        - label: 我确认这不是安全漏洞；安全问题按 SECURITY.md 私密报告，不开公开 issue。
+          required: true

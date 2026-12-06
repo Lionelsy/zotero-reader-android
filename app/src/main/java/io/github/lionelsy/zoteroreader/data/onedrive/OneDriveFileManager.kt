@@ -1,0 +1,3153 @@
+package io.github.lionelsy.zoteroreader.data.onedrive
+
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.util.Log
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.db.AppDatabase
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.LibraryDao
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.OAuthConstants
+import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
+import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import io.github.lionelsy.zoteroreader.util.SafeUserMessageException
+import io.github.lionelsy.zoteroreader.util.SecretRedactor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLException
+
+/**
+ * `stem(s)` from the contract: the name without its last suffix, or the whole name.
+ * Ranking itself lives in [AttachmentNameMatcher] so cache/SAF/Graph share one implementation.
+ */
+private fun attachmentStem(name: String): String {
+    val lastDot = name.lastIndexOf('.')
+    if (lastDot <= 0 || lastDot == name.lastIndex) return name
+    return name.substring(0, lastDot)
+}
+
+/**
+ * `<KEY>.pdf` is only a storage fallback for attachments without a filename; it is never name
+ * evidence for a named attachment (contract §6.2, "key 回退名不是名称依据").
+ */
+private fun isKeyFallbackName(candidateName: String, safeKey: String): Boolean {
+    if (safeKey.isBlank()) return false
+    return attachmentStem(candidateName).equals(safeKey, ignoreCase = true)
+}
+
+/**
+ * Sanitized download failure exception whose [message] is strictly allowlisted static text
+ * (never retaining raw pre-signed URLs, SAS tokens, or third-party exception causes).
+ *
+ * [requiresOneDriveSignIn] is the one fact the message used to be searched for: Graph refused the
+ * request although the token had just been refreshed (HTTP 401), which only a new sign-in on the
+ * Settings card fixes. It travels as a type so neither language's wording has to be matched.
+ */
+class SafeDownloadException(
+    message: String,
+    val requiresOneDriveSignIn: Boolean = false
+) : IOException(message), SafeUserMessageException
+
+/**
+ * The failure a caller receives for [t] when [t] itself must not travel: allowlisted text only
+ * ([message]), plus whether the Microsoft sign-in was the reason, copied over from the type of
+ * [t] and never read from its text.
+ */
+internal fun safeDownloadException(t: Throwable, message: String): SafeDownloadException =
+    SafeDownloadException(message, requiresOneDriveSignIn = t is GraphUnauthorizedException)
+
+/**
+ * Not-found / name-mismatch outcome whose [message] is already user-safe (contract §5.3).
+ *
+ * Extends [FileNotFoundException] so the retry classifier keeps treating it as terminal, while
+ * [SafeUserMessageException] lets [SecretRedactor.userFacing] preserve the reason-specific text
+ * (including the actual WRONG_NAME_ONLY candidate names) in snackbars.
+ */
+class SafeAttachmentNotFoundException(
+    message: String
+) : FileNotFoundException(message), SafeUserMessageException
+
+/** A Graph 429/503 answer: the wait is the server's Retry-After, not a generic transport replay. */
+internal fun isThrottleFailure(t: Throwable): Boolean =
+    t is GraphDownloadHttpException && t.httpCode in OneDriveGraphClient.THROTTLE_HTTP_CODES
+
+internal fun safeDownloadFailureMessage(t: Throwable, strings: AppStrings): String = when (t) {
+    is LocalMirrorPermissionRevokedException ->
+        strings.format(R.string.data_onedrive_file_local_folder_permission_revoked, t.displayLabel)
+    is LocalMirrorUnavailableException ->
+        strings.format(R.string.data_onedrive_file_local_folder_not_readable, t.path)
+    is LocalMirrorAttachmentMissingException ->
+        strings[R.string.data_onedrive_file_local_folder_attachment_missing]
+    is LocalMirrorCopyMismatchException ->
+        strings[R.string.data_onedrive_file_local_folder_copy_mismatch]
+    is LocalMirrorMatchException ->
+        OneDriveGraphClient.matchFailureMessage(
+            reason = t.reason,
+            isPdf = t.isPdf,
+            candidateNames = t.candidateNames,
+            strings = strings
+        )
+    is OneDriveAuthException ->
+        SecretRedactor.userFacing(t, strings[R.string.data_onedrive_file_auth_failed_sign_in_again])
+    is SafeDownloadException ->
+        SecretRedactor.userFacing(t, strings[R.string.data_onedrive_file_download_failed_retry])
+    is SafeAttachmentNotFoundException ->
+        t.message?.takeIf { it.isNotBlank() } ?: strings[R.string.data_onedrive_file_attachment_not_found]
+    is PreSignedUrlExpiredException -> strings[R.string.data_onedrive_file_download_link_expired]
+    is GraphUnauthorizedException -> strings[R.string.data_onedrive_file_auth_failed_sign_in_again_unauthorized]
+    is GraphDownloadHttpException -> if (t.httpCode in OneDriveGraphClient.THROTTLE_HTTP_CODES) {
+        strings[R.string.data_onedrive_file_download_throttled]
+    } else {
+        strings[R.string.data_onedrive_file_download_failed_retry_http]
+    }
+    is FileNotFoundException -> strings[R.string.data_onedrive_file_attachment_not_found_file]
+    is UnknownHostException,
+    is SocketTimeoutException,
+    is SSLException,
+    is ConnectException -> strings[R.string.data_onedrive_file_network_failed]
+    is IllegalArgumentException -> strings[R.string.data_onedrive_file_invalid_attachment_path]
+    else -> strings[R.string.data_onedrive_file_download_failed_retry_unknown]
+}
+
+sealed interface LocalMirrorStatus {
+    data object Disabled : LocalMirrorStatus
+
+    /** A persisted path exists but its real readability has not been probed yet (IO in flight). */
+    data object Checking : LocalMirrorStatus
+    data class SafAccessible(val displayLabel: String) : LocalMirrorStatus
+    data class SafPermissionRevoked(val displayLabel: String) : LocalMirrorStatus
+
+    /**
+     * The persisted read grant still exists, but the tree root cannot be queried: the provider
+     * was uninstalled/disabled, the volume was removed, or the folder itself is gone. Treating
+     * this as connected would persist a folder whose child queries all fail.
+     */
+    data class SafUnavailable(val displayLabel: String) : LocalMirrorStatus
+    data class DirectAccessible(val path: String) : LocalMirrorStatus
+    data class DirectUnreadable(val path: String) : LocalMirrorStatus
+
+    /** True only for statuses backed by a probed, readable folder. */
+    val isAccessible: Boolean
+        get() = this is SafAccessible || this is DirectAccessible
+}
+
+/**
+ * Outcome of a user folder selection. Only [Connected] may be persisted and shown as "已连接";
+ * every [Rejected] keeps the previous configuration and carries a recoverable explanation.
+ */
+sealed interface LocalMirrorUpdateOutcome {
+    data class Connected(val displayLabel: String) : LocalMirrorUpdateOutcome
+    data object Disabled : LocalMirrorUpdateOutcome
+    data class Rejected(val message: String, val status: LocalMirrorStatus) : LocalMirrorUpdateOutcome
+}
+
+/**
+ * Pure decision for [OneDriveFileManager.checkLocalMirrorStatus]'s result.
+ *
+ * A folder is "connected" only when the real probe (persisted SAF grant for `content://`, or a
+ * readable directory for a direct path) succeeded. A failed `takePersistableUriPermission` shows up
+ * here as [LocalMirrorStatus.SafPermissionRevoked] because the probe reads OS state, never the
+ * intent of the picker.
+ */
+internal fun decideLocalMirrorUpdate(
+    requestedPath: String,
+    resolvedStatus: LocalMirrorStatus,
+    strings: AppStrings
+): LocalMirrorUpdateOutcome {
+    val requested = requestedPath.trim()
+    if (requested.isEmpty()) return LocalMirrorUpdateOutcome.Disabled
+    return when (resolvedStatus) {
+        is LocalMirrorStatus.SafAccessible ->
+            LocalMirrorUpdateOutcome.Connected(resolvedStatus.displayLabel)
+        is LocalMirrorStatus.DirectAccessible ->
+            LocalMirrorUpdateOutcome.Connected(resolvedStatus.path)
+        is LocalMirrorStatus.SafPermissionRevoked -> LocalMirrorUpdateOutcome.Rejected(
+            message = strings.format(
+                R.string.data_onedrive_file_mirror_grant_missing,
+                resolvedStatus.displayLabel
+            ),
+            status = resolvedStatus
+        )
+        is LocalMirrorStatus.SafUnavailable -> LocalMirrorUpdateOutcome.Rejected(
+            message = strings.format(
+                R.string.data_onedrive_file_mirror_unavailable,
+                resolvedStatus.displayLabel
+            ),
+            status = resolvedStatus
+        )
+        is LocalMirrorStatus.DirectUnreadable -> LocalMirrorUpdateOutcome.Rejected(
+            message = strings.format(
+                R.string.data_onedrive_file_mirror_direct_unreadable,
+                resolvedStatus.path
+            ),
+            status = resolvedStatus
+        )
+        LocalMirrorStatus.Checking -> LocalMirrorUpdateOutcome.Rejected(
+            message = strings[R.string.data_onedrive_file_mirror_checking],
+            status = resolvedStatus
+        )
+        LocalMirrorStatus.Disabled -> LocalMirrorUpdateOutcome.Rejected(
+            message = strings[R.string.data_onedrive_file_mirror_disabled],
+            status = resolvedStatus
+        )
+    }
+}
+
+/**
+ * The local folder is configured but its permission/directory is not usable right now. Typed so
+ * callers can show a "重新选择文件夹" action instead of a generic "not configured" hint and can
+ * guarantee no Graph request is made on behalf of a revoked local source.
+ */
+class LocalMirrorPermissionRevokedException(
+    val displayLabel: String,
+    strings: AppStrings
+) : IOException(strings[R.string.data_onedrive_file_mirror_permission_revoked_exception]), SafeUserMessageException
+
+/** The configured local folder exists but this device cannot read it (unmounted/denied). */
+class LocalMirrorUnavailableException(
+    val path: String,
+    strings: AppStrings
+) : IOException(strings[R.string.data_onedrive_file_mirror_unavailable_exception]), SafeUserMessageException
+
+/** The local folder is readable but does not contain a matching file for this attachment. */
+class LocalMirrorAttachmentMissingException(
+    val path: String,
+    strings: AppStrings
+) : IOException(strings[R.string.data_onedrive_file_mirror_attachment_missing_exception]), SafeUserMessageException
+
+/**
+ * The local folder holds a copy of this attachment, but its checksum is not the one Zotero
+ * recorded for it (typically an old version or a damaged file). Such a copy is never staged into
+ * the app cache: it must neither replace a sound cached copy nor become the cached copy itself.
+ */
+class LocalMirrorCopyMismatchException(
+    strings: AppStrings
+) : IOException(strings[R.string.data_onedrive_file_mirror_copy_mismatch_exception]), SafeUserMessageException
+
+/** Prefix this file writes into `attachments.remoteETag` for a copy staged from the local folder. */
+internal const val SAF_ETAG_PREFIX = "saf:"
+
+/**
+ * True when the recorded copy of an attachment was downloaded from OneDrive rather than staged
+ * from the local folder: a non-blank `remoteETag` that is not a [SAF_ETAG_PREFIX] stamp.
+ */
+internal fun isRemoteDownloadStamp(remoteETag: String?): Boolean =
+    !remoteETag.isNullOrBlank() && !remoteETag.startsWith(SAF_ETAG_PREFIX)
+
+/** Whether a local-folder file may be staged over the app-private copy of an attachment at all. */
+internal enum class MirrorStageDecision {
+    /** Copy it into a `.part` file and let [judgeStagedMirrorCopy] decide. */
+    STAGE_AND_VERIFY,
+
+    /** Leave the cached copy alone; the caller resolves the attachment from the cache instead. */
+    KEEP_EXISTING_COPY
+}
+
+/**
+ * A copy that was downloaded from OneDrive (for example the one "重新下载" repaired) is only ever
+ * replaced by a local file that can be compared with Zotero's checksum. Without a checksum the
+ * local file can be proven neither equal nor newer, so it must stay where it is: the user's
+ * explicit choice of the OneDrive copy outlives the ordinary open that follows it.
+ *
+ * A copy that was itself staged from the local folder is not protected: the folder is that
+ * copy's source, so a changed local file is staged and verified as before.
+ */
+internal fun decideMirrorStage(
+    expectedMd5: String?,
+    existingCopyIsRemoteDownload: Boolean
+): MirrorStageDecision =
+    if (expectedMd5 == null && existingCopyIsRemoteDownload) {
+        MirrorStageDecision.KEEP_EXISTING_COPY
+    } else {
+        MirrorStageDecision.STAGE_AND_VERIFY
+    }
+
+/** What [OneDriveFileManager.stageMirrorCopy] did with a freshly copied local-folder file. */
+internal enum class MirrorStageOutcome {
+    /** The copy is sound and replaced the app-private copy. */
+    REPLACED,
+
+    /** Nothing was staged: the stream failed or was empty, or an uncached copy could not be hashed. */
+    COPY_FAILED,
+
+    /** The copy contradicts Zotero's checksum and was discarded; the existing copy is untouched. */
+    CHECKSUM_MISMATCH,
+
+    /** The existing copy was kept because the new copy could not be shown to be as good as it. */
+    KEPT_EXISTING_COPY
+}
+
+/**
+ * Judges a local-folder copy that was just staged into a `.part` file.
+ *
+ * With a Zotero checksum the checksum alone decides: a matching copy is complete whatever the
+ * provider announced, a differing one is refused even when no cached copy exists (it would only
+ * produce a file the reader cannot open), and one that could not be hashed is not trusted.
+ *
+ * Without a checksum the announced byte count is the only evidence, and it is weak: a provider may
+ * report it loosely, and a file that is truncated on disk reports its truncated length. So a
+ * mismatch only protects a cached copy that already exists; when there is nothing to protect the
+ * copy is staged exactly as before.
+ */
+internal fun judgeStagedMirrorCopy(
+    stagedBytes: Long,
+    announcedBytes: Long,
+    expectedMd5: String?,
+    stagedMd5: String?,
+    hasExistingCopy: Boolean
+): MirrorStageOutcome {
+    if (expectedMd5 != null) {
+        val actual = stagedMd5
+            ?: return if (hasExistingCopy) MirrorStageOutcome.KEPT_EXISTING_COPY else MirrorStageOutcome.COPY_FAILED
+        return if (actual.equals(expectedMd5, ignoreCase = true)) {
+            MirrorStageOutcome.REPLACED
+        } else {
+            MirrorStageOutcome.CHECKSUM_MISMATCH
+        }
+    }
+    return if (announcedBytes > 0L && stagedBytes != announcedBytes && hasExistingCopy) {
+        MirrorStageOutcome.KEPT_EXISTING_COPY
+    } else {
+        MirrorStageOutcome.REPLACED
+    }
+}
+
+/**
+ * The local (SAF) folder contains candidates, but none is provably the expected attachment.
+ * Carries the same structured reason/candidate names as the Graph selector so a local-only setup
+ * can show "只找到文件名不匹配的 PDF：<actual names>" instead of a generic "not found".
+ */
+internal class LocalMirrorMatchException(
+    val reason: AttachmentMatchFailureReason,
+    val candidateNames: List<String>,
+    val isPdf: Boolean,
+    strings: AppStrings
+) : IOException(strings[R.string.data_onedrive_file_mirror_no_provable_match_exception]), SafeUserMessageException
+
+/**
+ * Provenance of the last successful resolution for an attachment. Used by prefetch accounting so
+ * "镜像命中" is reported separately from an app-private cache hit.
+ */
+enum class AttachmentResolutionSource { MIRROR, CACHE, DOWNLOAD }
+
+/**
+ * Optional channel implemented by [OneDriveFileManager]. `PdfCacheService` implementations and test
+ * doubles may ignore it; callers must treat a missing implementation as "unknown provenance".
+ */
+interface AttachmentResolutionProvenance {
+    fun lastResolutionSource(attachmentKey: String): AttachmentResolutionSource?
+}
+
+/**
+ * Optional prefetch entry implemented by [OneDriveFileManager].
+ *
+ * A collection prefetch is not a read. Through this entry a cache hit or a fresh download leaves
+ * `lastOpenedAt` untouched, so a never-opened prefetched copy stays at `lastOpenedAt == 0` and is
+ * the first thing LRU eviction takes, ahead of every paper the user really opened.
+ * [protectedAttachmentKeys] is handed to every post-commit eviction pass the resolution triggers:
+ * the batch fills the cache, and the pass must not delete the PDF the reader is showing.
+ *
+ * Callers that only hold a plain [OneDriveFileService] (test doubles) fall back to
+ * `ensureCachedAttachment`, whose short-circuit on a OneDrive auth failure is unchanged.
+ */
+interface PrefetchFileResolver {
+    /** Local folder, then app cache, then OneDrive; never records a read. */
+    suspend fun ensureCachedForPrefetch(
+        attachment: AttachmentEntity,
+        protectedAttachmentKeys: Set<String>
+    ): Result<File>
+
+    /**
+     * Local folder, then app cache. Never contacts OneDrive and never records a read.
+     * [protectedAttachmentKeys] is handed to every post-commit eviction pass this resolution
+     * triggers, exactly as [ensureCachedForPrefetch]: a staging commit inside the loop must not
+     * delete the PDF the reader is showing.
+     */
+    suspend fun ensureLocalMirrorForPrefetch(
+        attachment: AttachmentEntity,
+        protectedAttachmentKeys: Set<String>
+    ): Result<File>
+}
+
+/**
+ * Keeps [OneDriveFileService.downloadStates] honest after a file disappears or a cache operation
+ * removes it: a `Cached` entry may only survive while its file is still a readable regular file.
+ */
+interface DownloadStateSynchronizer {
+    /** Drops `Cached` states for [attachmentKeys] whose file no longer exists/reads. */
+    fun invalidateCachedStates(attachmentKeys: Collection<String>)
+
+    /** Re-probes every `Cached` state and drops the ones whose file is gone/unreadable. */
+    fun dropUnreadableCachedStates()
+}
+
+/** Small LRU size for [Md5VerificationMemo]; a performance aid, never the source of truth. */
+internal const val DEFAULT_MD5_MEMO_ENTRIES = 8
+
+/** Minimum delay between two `Downloading` state copies for the same attachment. */
+internal const val DEFAULT_PROGRESS_STATE_INTERVAL_MS = 100L
+
+/** Minimum delay between two post-commit full LRU passes over `pdf_cache/`. */
+internal const val POST_COMMIT_EVICT_MIN_INTERVAL_MS = 2_000L
+
+/** Hard cap on deferred post-commit evictions; a scan is forced once it is reached. */
+internal const val POST_COMMIT_EVICT_MAX_DEFERRED_COMMITS = 8
+
+/** Lower/upper bound for the deferred-bytes budget of a post-commit eviction. */
+internal const val POST_COMMIT_EVICT_MIN_DEFERRED_BYTES = 4L * 1024 * 1024
+internal const val POST_COMMIT_EVICT_MAX_DEFERRED_BYTES = 64L * 1024 * 1024
+
+/**
+ * Time-window coalescing for `Downloading` state copies.
+ *
+ * Every byte-progress callback copies the whole `downloadStates` map and re-renders each observer;
+ * a fast transfer produces a burst of them even though the Graph client already coalesces to a
+ * 512 KiB / 200 ms step. Events inside [minIntervalMillis] are merged into the next published copy.
+ * Milestone events are never deferred or dropped: the first event of a transfer, a change of
+ * `totalBytes` (unknown -> known), a restart (`bytesRead` moving backwards) and the final 100%
+ * event are always published. Terminal states bypass this gate entirely.
+ */
+internal class DownloadProgressGate(
+    private val minIntervalMillis: Long = DEFAULT_PROGRESS_STATE_INTERVAL_MS,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L }
+) {
+    private var lastPublishedAtMs: Long? = null
+
+    /** Last byte offset seen, published or merged: a restart is judged against real progress. */
+    private var lastObservedBytesRead: Long = -1L
+    private var lastTotalBytes: Long = Long.MIN_VALUE
+
+    @Synchronized
+    fun shouldPublish(bytesRead: Long, totalBytes: Long): Boolean {
+        val nowMs = clock()
+        val previousAtMs = lastPublishedAtMs
+        val firstEvent = previousAtMs == null
+        val totalChanged = totalBytes != lastTotalBytes
+        val restarted = bytesRead < lastObservedBytesRead
+        val completed = totalBytes > 0L && bytesRead >= totalBytes && bytesRead != lastObservedBytesRead
+        val windowElapsed = previousAtMs == null || nowMs - previousAtMs >= minIntervalMillis
+        // Track every observed offset even when this event is merged away, so a later lower offset
+        // is still recognised as a restart.
+        lastObservedBytesRead = bytesRead
+        lastTotalBytes = totalBytes
+        if (!firstEvent && !totalChanged && !restarted && !completed && !windowElapsed) {
+            return false
+        }
+        lastPublishedAtMs = nowMs
+        return true
+    }
+
+    @Synchronized
+    fun reset() {
+        lastPublishedAtMs = null
+        lastObservedBytesRead = -1L
+        lastTotalBytes = Long.MIN_VALUE
+    }
+}
+
+/** Why a download is waiting before its next attempt, shown instead of a bare 0/-1 progress. */
+enum class DownloadWaitReason {
+    /** Graph answered 429/503; the wait honours the server's Retry-After. */
+    THROTTLED,
+
+    /** A transport failure (timeout/reset/truncated body) is being replayed. */
+    TRANSIENT;
+
+    fun label(strings: AppStrings): String = when (this) {
+        THROTTLED -> strings[R.string.data_onedrive_file_wait_reason_throttled]
+        TRANSIENT -> strings[R.string.data_onedrive_file_wait_reason_transient]
+    }
+}
+
+/** Rounds a millisecond remainder up to the whole seconds a human would count. */
+internal fun waitRemainingSeconds(remainingMillis: Long): Long =
+    ((remainingMillis.coerceAtLeast(0L) + 999L) / 1000L).coerceAtLeast(1L)
+
+/** "OneDrive 请求过于频繁，约 5 秒后自动重试" — reason plus the remaining wait. */
+internal fun formatDownloadWaitLabel(
+    reason: DownloadWaitReason,
+    remainingMillis: Long,
+    strings: AppStrings
+): String {
+    val seconds = waitRemainingSeconds(remainingMillis)
+    return strings.plural(
+        R.plurals.data_onedrive_file_wait_label,
+        seconds.toInt(),
+        reason.label(strings),
+        seconds
+    )
+}
+
+/**
+ * Observable "why is this download not moving" state, published while [OneDriveFileManager] waits
+ * out a Retry-After/backoff. Exposes the reason and the remaining wait, so the UI no longer has to
+ * render only `Downloading(0, -1)` (which means "no byte progress and no known total").
+ */
+data class DownloadWaitNotice(
+    val attachmentKey: String,
+    val reason: DownloadWaitReason,
+    val attempt: Int,
+    val totalMillis: Long,
+    val remainingMillis: Long
+) {
+    fun label(strings: AppStrings): String = formatDownloadWaitLabel(reason, remainingMillis, strings)
+}
+
+/**
+ * Optional hook implemented by [OneDriveFileManager]: deleting a cached file must drop its
+ * memoized MD5 verification, so a later re-download is never validated against a stale digest.
+ * Services that do not verify digests simply do not implement it; callers cast and skip.
+ */
+interface CachedDigestMemoInvalidator {
+    fun invalidateCachedDigest(path: String)
+    fun invalidateCachedDigestsUnder(directory: File)
+    fun invalidateAllCachedDigests()
+}
+
+/**
+ * Remembers a full-file MD5 read per unchanged file, keyed by canonical path plus the
+ * `(size, lastModified)` fingerprint it was computed for.
+ *
+ * Reader switches reopen the same PDF repeatedly; without this every open re-reads the whole file
+ * (potentially hundreds of MB) just to confirm a cache hit. A file rewritten in place gets a new
+ * mtime and is re-hashed; [hashCount] is the observable tests use to prove repeat hits do not
+ * re-read. Entries are only kept for files with a positive size and a real mtime.
+ */
+internal class Md5VerificationMemo(
+    private val maxEntries: Int = DEFAULT_MD5_MEMO_ENTRIES
+) {
+    private data class Entry(
+        val sizeBytes: Long,
+        val lastModified: Long,
+        val md5: String
+    )
+
+    /** Insertion-ordered; a hit re-inserts its key so the oldest verification is evicted first. */
+    private val entries = LinkedHashMap<String, Entry>()
+
+    /**
+     * Full-file digest verifications recorded so far, i.e. one per file actually read. Tests use
+     * this counter to prove that repeat hits on an unchanged file do not re-read it.
+     */
+    var hashCount: Int = 0
+        private set
+
+    @Synchronized
+    fun cachedMd5(canonicalPath: String, sizeBytes: Long, lastModified: Long): String? {
+        if (sizeBytes <= 0L || lastModified <= 0L) return null
+        val entry = entries.remove(canonicalPath) ?: return null
+        if (entry.sizeBytes != sizeBytes || entry.lastModified != lastModified) return null
+        entries[canonicalPath] = entry
+        return entry.md5
+    }
+
+    @Synchronized
+    fun recordVerification(
+        canonicalPath: String,
+        sizeBytes: Long,
+        lastModified: Long,
+        md5: String
+    ) {
+        hashCount++
+        if (sizeBytes <= 0L || lastModified <= 0L) return
+        entries.remove(canonicalPath)
+        entries[canonicalPath] = Entry(sizeBytes, lastModified, md5)
+        while (entries.size > maxEntries) {
+            val eldest = entries.keys.firstOrNull() ?: break
+            entries.remove(eldest)
+        }
+    }
+
+    @Synchronized
+    fun invalidate(canonicalPath: String) {
+        entries.remove(canonicalPath)
+    }
+
+    @Synchronized
+    fun invalidateUnder(directory: File) {
+        val root = runCatching { directory.canonicalPath }.getOrDefault(directory.absolutePath)
+        val prefix = root.trimEnd(File.separatorChar) + File.separator
+        for (key in entries.keys.toList()) {
+            if (key.startsWith(prefix)) entries.remove(key)
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+    }
+
+    @Synchronized
+    fun entryCount(): Int = entries.size
+}
+
+/** Upper bound for waiting on cooperative download/SAF-copy cancellation before a cache wipe. */
+const val DEFAULT_DOWNLOAD_QUIESCE_TIMEOUT_MS = 10_000L
+
+/**
+ * Quiescing contract implemented by [OneDriveFileManager] for cache wipes and "clear all".
+ *
+ * Deliberately not part of the public [OneDriveFileService] contract: callers that hold only that
+ * interface (including test fakes) simply skip the cast in [PdfCacheManager]. A download or SAF
+ * mirror copy cannot always be interrupted inside a blocking OkHttp/`InputStream.read` call, so
+ * [cancelAllDownloadsAndAwait] combines a cooperative cancel flag with a bounded wait for the
+ * coroutine to leave its file/DB write section.
+ */
+interface DownloadQuiescer {
+    /** Rejects new resolve/download work so a wipe cannot race a newly started download. */
+    fun beginClear()
+
+    /** Re-allows work after the wipe. Idempotent. */
+    fun endClear()
+
+    /** Signals every in-flight download / SAF copy to stop. */
+    fun cancelAllDownloads()
+
+    /** Cancels every in-flight download / SAF copy, then waits (bounded) for them to exit. */
+    suspend fun cancelAllDownloadsAndAwait(
+        timeoutMillis: Long = DEFAULT_DOWNLOAD_QUIESCE_TIMEOUT_MS
+    ): Boolean
+
+    /** Waits (bounded) until no operation for [attachmentKey] is running. */
+    suspend fun awaitDownloadIdle(
+        attachmentKey: String,
+        timeoutMillis: Long = DEFAULT_DOWNLOAD_QUIESCE_TIMEOUT_MS
+    ): Boolean
+
+    /** Keys with an operation still running, for the cache-wipe diagnostic log. */
+    fun activeOperationKeys(): List<String>
+}
+
+/**
+ * One in-flight [OneDriveFileManager.ensureCachedAttachment] / [redownloadAttachment] call,
+ * including its wait for the per-key mutex. A cancelled operation must not write cache metadata or
+ * leave a `.part` file behind; [done] lets the clear path wait for the coroutine to exit even when
+ * it is blocked inside an OkHttp call or a SAF stream read.
+ */
+internal class ActiveOperation(
+    val attachmentKey: String
+) {
+    val done = CompletableDeferred<Unit>()
+
+    @Volatile
+    var isCancelled: Boolean = false
+        private set
+
+    @Volatile
+    private var downloadHandle: ActiveDownloadHandle? = null
+
+    @Volatile
+    var partFile: File? = null
+
+    fun attachHandle(handle: ActiveDownloadHandle) {
+        downloadHandle = handle
+        // Cancellation may have arrived before the handle existed; propagate it now.
+        if (isCancelled) handle.cancel()
+    }
+
+    fun cancel() {
+        isCancelled = true
+        downloadHandle?.cancel()
+        partFile?.let { file ->
+            runCatching { if (file.exists()) file.delete() }
+        }
+    }
+
+    fun finish() {
+        done.complete(Unit)
+    }
+}
+
+/**
+ * Minimal persistence facade used by [OneDriveFileManager] and [PdfCacheManager].
+ * Production delegates directly to Room's [LibraryDao]; pure JVM unit tests can plug in
+ * a lightweight in-memory implementation without Robolectric.
+ */
+internal interface AttachmentCacheMetadataStore {
+    suspend fun getAttachmentByKey(attachmentKey: String): AttachmentEntity?
+    suspend fun getCachedAttachmentsOrderByLru(): List<AttachmentEntity>
+    suspend fun updateAttachmentCache(
+        attachmentKey: String,
+        localCachePath: String?,
+        remoteETag: String?,
+        cachedSizeBytes: Long,
+        lastOpenedAt: Long
+    )
+    suspend fun updateAttachmentLastOpened(attachmentKey: String, lastOpenedAt: Long)
+    suspend fun clearAttachmentCache(attachmentKey: String)
+    suspend fun clearAllAttachmentCaches()
+    suspend fun refreshItemAttachmentFlags(itemKey: String)
+    suspend fun refreshAllItemAttachmentFlags()
+    suspend fun getCollectionTreeKeys(rootCollectionKey: String): List<String>
+    suspend fun getPdfAttachmentsInCollections(collectionKeys: List<String>): List<AttachmentEntity>
+}
+
+internal class RoomAttachmentCacheMetadataStore(
+    private val dao: LibraryDao
+) : AttachmentCacheMetadataStore {
+    override suspend fun getAttachmentByKey(attachmentKey: String): AttachmentEntity? =
+        dao.getAttachmentByKey(attachmentKey)
+
+    override suspend fun getCachedAttachmentsOrderByLru(): List<AttachmentEntity> =
+        dao.getCachedAttachmentsOrderByLru()
+
+    override suspend fun updateAttachmentCache(
+        attachmentKey: String,
+        localCachePath: String?,
+        remoteETag: String?,
+        cachedSizeBytes: Long,
+        lastOpenedAt: Long
+    ) = dao.updateAttachmentCache(attachmentKey, localCachePath, remoteETag, cachedSizeBytes, lastOpenedAt)
+
+    override suspend fun updateAttachmentLastOpened(attachmentKey: String, lastOpenedAt: Long) =
+        dao.updateAttachmentLastOpened(attachmentKey, lastOpenedAt)
+
+    override suspend fun clearAttachmentCache(attachmentKey: String) =
+        dao.clearAttachmentCache(attachmentKey)
+
+    override suspend fun clearAllAttachmentCaches() = dao.clearAllAttachmentCaches()
+
+    override suspend fun refreshItemAttachmentFlags(itemKey: String) =
+        dao.refreshItemAttachmentFlags(itemKey)
+
+    override suspend fun refreshAllItemAttachmentFlags() = dao.refreshAllItemAttachmentFlags()
+
+    override suspend fun getCollectionTreeKeys(rootCollectionKey: String): List<String> =
+        dao.getCollectionTreeKeys(rootCollectionKey)
+
+    override suspend fun getPdfAttachmentsInCollections(collectionKeys: List<String>): List<AttachmentEntity> =
+        dao.getPdfAttachmentsInCollections(collectionKeys)
+}
+
+/**
+ * Decides whether a successful cache commit warrants a fresh full-directory LRU pass.
+ *
+ * Coalescing is bounded, never unbounded: the first commit in a process, a commit after
+ * [minIntervalMillis], the [maxDeferredCommits]-th deferred commit, and a commit whose deferred
+ * bytes reach a quarter of the cache limit all force a scan. Explicit evictions bypass this class
+ * entirely. Thread-safe; one instance per cache root.
+ */
+internal class PostCommitEvictionGate(
+    private val minIntervalMillis: Long = POST_COMMIT_EVICT_MIN_INTERVAL_MS,
+    private val maxDeferredCommits: Int = POST_COMMIT_EVICT_MAX_DEFERRED_COMMITS,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L }
+) {
+    private var lastScanAtMs: Long? = null
+    private var commitsSinceScan = 0
+    private var bytesSinceScan = 0L
+    private var scanInFlight = false
+
+    /** @return true when a scan is due now; also marks it in flight so peers do not duplicate it. */
+    @Synchronized
+    fun onCommit(committedBytes: Long, limitBytes: Long): Boolean {
+        if (scanInFlight) return false
+        val addedBytes = committedBytes.coerceAtLeast(0L)
+        val pendingCommits = commitsSinceScan + 1
+        val pendingBytes = bytesSinceScan + addedBytes
+        val lastScan = lastScanAtMs
+        val due = lastScan == null ||
+            pendingCommits >= maxDeferredCommits ||
+            pendingBytes >= deferredByteBudget(limitBytes) ||
+            clock() - lastScan >= minIntervalMillis
+        if (due) {
+            scanInFlight = true
+        } else {
+            commitsSinceScan = pendingCommits
+            bytesSinceScan = pendingBytes
+        }
+        return due
+    }
+
+    @Synchronized
+    fun recordScan() {
+        scanInFlight = false
+        lastScanAtMs = clock()
+        commitsSinceScan = 0
+        bytesSinceScan = 0L
+    }
+
+    /** A cancelled/failed pass must not count as a scan; force the next commit to retry. */
+    @Synchronized
+    fun recordFailedScan() {
+        scanInFlight = false
+        lastScanAtMs = null
+        commitsSinceScan = 0
+        bytesSinceScan = 0L
+    }
+
+    private fun deferredByteBudget(limitBytes: Long): Long {
+        val quarter = if (limitBytes > 0L) limitBytes / 4L else 0L
+        return quarter.coerceIn(
+            POST_COMMIT_EVICT_MIN_DEFERRED_BYTES,
+            POST_COMMIT_EVICT_MAX_DEFERRED_BYTES
+        )
+    }
+}
+
+/**
+ * Shared thread-safe LRU eviction & directory inspection engine used by both
+ * [OneDriveFileManager] (after completed downloads, coalesced by [PostCommitEvictionGate]) and
+ * [PdfCacheManager] (explicit, never coalesced).
+ */
+internal object PdfCacheEvictor {
+    private const val TAG = "PdfCacheEvictor"
+    val evictionMutex = Mutex()
+
+    data class DiskScanResult(
+        val files: List<File>,
+        val totalBytes: Long
+    )
+
+    /**
+     * What one eviction pass actually did. [evictedKeys] is the set of tracked attachments whose
+     * cache file was deleted; [clearedMissingKeys] had a DB pointer to a file that no longer
+     * exists and had its pointer reconciled. Both sets must have their in-memory
+     * [DownloadState.Cached] entries invalidated, otherwise a list/detail badge could keep claiming
+     * "已离线" for a file that is gone.
+     */
+    data class EvictionOutcome(
+        val evictedCount: Int,
+        val evictedKeys: Set<String>,
+        val clearedMissingKeys: Set<String>
+    )
+
+    fun scanCachedFiles(cacheRootDir: File): DiskScanResult {
+        if (!cacheRootDir.exists() || !cacheRootDir.isDirectory) {
+            return DiskScanResult(emptyList(), 0L)
+        }
+        val files = ArrayList<File>()
+        var totalBytes = 0L
+        collectCachedFilesRecursive(cacheRootDir, files)
+        for (file in files) {
+            totalBytes += file.length()
+        }
+        return DiskScanResult(files, totalBytes)
+    }
+
+    private fun collectCachedFilesRecursive(dir: File, out: MutableList<File>) {
+        val entries = dir.listFiles() ?: return
+        for (entry in entries) {
+            // Skip hidden metadata files/dirs (e.g. .DS_Store) and active .part downloads.
+            // Note: external preview copies live in non-hidden `external_preview/` so they ARE
+            // accounted for in cache stats and evicted first by LRU.
+            if (entry.name.startsWith(".")) continue
+            if (entry.isDirectory) {
+                collectCachedFilesRecursive(entry, out)
+            } else if (entry.isFile && !entry.name.endsWith(".part", ignoreCase = true)) {
+                out.add(entry)
+            }
+        }
+    }
+
+    suspend fun evictIfNeeded(
+        cacheRootDir: File,
+        metadataStore: AttachmentCacheMetadataStore,
+        limitBytes: Long,
+        protectedAttachmentKey: String? = null
+    ): Int = evictWithOutcome(
+        cacheRootDir = cacheRootDir,
+        metadataStore = metadataStore,
+        limitBytes = limitBytes,
+        protectedAttachmentKey = protectedAttachmentKey
+    ).evictedCount
+
+    /**
+     * Post-commit eviction: the same full LRU pass as [evictWithOutcome], but coalesced with the
+     * commits around it. A batch prefetch (or several quick downloads) would otherwise walk all of
+     * `pdf_cache/` and re-query every cached row after each single file. Returns `null` when the
+     * pass was merged into a recent one.
+     *
+     * The gate forces a pass on the first commit after process start, after
+     * [POST_COMMIT_EVICT_MIN_INTERVAL_MS], once [POST_COMMIT_EVICT_MAX_DEFERRED_COMMITS] commits
+     * were deferred, or when the deferred bytes reach a quarter of the cache limit (bounded to
+     * [POST_COMMIT_EVICT_MIN_DEFERRED_BYTES]..[POST_COMMIT_EVICT_MAX_DEFERRED_BYTES]). Explicit
+     * [evictIfNeeded]/[evictWithOutcome]/`PdfCacheManager.evictIfNeeded` calls are never skipped.
+     *
+     * [additionalProtectedAttachmentKeys] are protected besides the key that was just committed;
+     * a collection prefetch passes the PDF the reader is showing, so a batch that fills the cache
+     * cannot delete it from under the reader.
+     */
+    suspend fun evictAfterCommit(
+        cacheRootDir: File,
+        metadataStore: AttachmentCacheMetadataStore,
+        limitBytes: Long,
+        protectedAttachmentKey: String? = null,
+        committedBytes: Long = 0L,
+        additionalProtectedAttachmentKeys: Set<String> = emptySet()
+    ): EvictionOutcome? {
+        val gate = gateFor(cacheRootDir)
+        if (!gate.onCommit(committedBytes, limitBytes)) return null
+        return try {
+            evictWithOutcome(
+                cacheRootDir = cacheRootDir,
+                metadataStore = metadataStore,
+                limitBytes = limitBytes,
+                protectedAttachmentKey = protectedAttachmentKey,
+                additionalProtectedAttachmentKeys = additionalProtectedAttachmentKeys
+            )
+        } catch (t: Throwable) {
+            // Never leave the gate "in flight": the next commit must be able to retry the pass.
+            gate.recordFailedScan()
+            throw t
+        }
+    }
+
+    private val postCommitGates = ConcurrentHashMap<String, PostCommitEvictionGate>()
+
+    private fun gateFor(cacheRootDir: File): PostCommitEvictionGate {
+        val key = runCatching { cacheRootDir.canonicalPath }
+            .getOrDefault(cacheRootDir.absolutePath)
+        return postCommitGates.computeIfAbsent(key) {
+            PostCommitEvictionGate(
+                minIntervalMillis = POST_COMMIT_EVICT_MIN_INTERVAL_MS,
+                maxDeferredCommits = POST_COMMIT_EVICT_MAX_DEFERRED_COMMITS
+            )
+        }
+    }
+
+    /** Test seam: forget every coalescing window (each new temp cache root gets a fresh gate too). */
+    internal fun resetPostCommitCoalescingForTests() {
+        postCommitGates.clear()
+    }
+
+    /**
+     * One bounded LRU pass. The walk follows [AttachmentCacheMetadataStore.getCachedAttachmentsOrderByLru]:
+     * never-opened copies (`lastOpenedAt == 0`, i.e. everything a collection prefetch brought in)
+     * first, then the least recently opened ones. [protectedAttachmentKey] and
+     * [additionalProtectedAttachmentKeys] are skipped, so a pass can end above [limitBytes] rather
+     * than delete the PDF the reader is showing.
+     */
+    suspend fun evictWithOutcome(
+        cacheRootDir: File,
+        metadataStore: AttachmentCacheMetadataStore,
+        limitBytes: Long,
+        protectedAttachmentKey: String? = null,
+        additionalProtectedAttachmentKeys: Set<String> = emptySet()
+    ): EvictionOutcome {
+        val gate = gateFor(cacheRootDir)
+        var completed = false
+        try {
+            val outcome = evictionMutex.withLock {
+        if (!cacheRootDir.exists()) return@withLock EvictionOutcome(0, emptySet(), emptySet())
+
+        // Clean up any legacy hidden `.external_preview` directory from older builds.
+        val legacyHiddenPreview = File(cacheRootDir, ".external_preview")
+        if (legacyHiddenPreview.exists()) {
+            runCatching { legacyHiddenPreview.deleteRecursively() }
+        }
+
+        val lruAttachments = metadataStore.getCachedAttachmentsOrderByLru()
+        val trackedCanonicalPaths = HashSet<String>()
+        val existingEntries = ArrayList<Pair<AttachmentEntity, File>>()
+        val clearedMissingKeys = LinkedHashSet<String>()
+
+        for (att in lruAttachments) {
+            val path = att.localCachePath
+            if (path.isNullOrBlank()) continue
+            val file = File(path)
+            val isInsideCache = runCatching {
+                OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, file)
+            }.isSuccess
+
+            if (!isInsideCache) {
+                // Never delete files outside app-private pdf_cache directory.
+                continue
+            }
+
+            if (file.exists() && file.isFile) {
+                val canonical = file.canonicalFile
+                trackedCanonicalPaths.add(canonical.path)
+                existingEntries.add(att to canonical)
+            } else {
+                // Reconcile stale DB metadata pointing to a missing file.
+                metadataStore.clearAttachmentCache(att.key)
+                att.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+                clearedMissingKeys.add(att.key)
+            }
+        }
+
+        val diskScan = scanCachedFiles(cacheRootDir)
+        val orphanFiles = diskScan.files
+            .map { it.canonicalFile }
+            .filter { it.path !in trackedCanonicalPaths }
+            .sortedBy { it.lastModified() }
+
+        var totalBytes = existingEntries.sumOf { it.second.length() } +
+            orphanFiles.sumOf { it.length() }
+
+        if (totalBytes <= limitBytes) {
+            return@withLock EvictionOutcome(0, emptySet(), clearedMissingKeys)
+        }
+
+        var evictedCount = 0
+        val evictedKeys = LinkedHashSet<String>()
+
+        // Evict unreferenced orphan files first.
+        for (orphan in orphanFiles) {
+            if (totalBytes <= limitBytes) break
+            val size = orphan.length()
+            if (orphan.delete()) {
+                totalBytes = (totalBytes - size).coerceAtLeast(0L)
+                evictedCount++
+                pruneEmptyParentDir(cacheRootDir, orphan.parentFile)
+            }
+        }
+
+        // Evict tracked cached PDFs in strict lastOpenedAt ASC (LRU) order.
+        val protectedKeys = additionalProtectedAttachmentKeys + setOfNotNull(protectedAttachmentKey)
+        for ((att, file) in existingEntries) {
+            if (totalBytes <= limitBytes) break
+            if (att.key in protectedKeys) continue
+
+            val size = file.length()
+            val deleted = !file.exists() || file.delete()
+            if (deleted) {
+                totalBytes = (totalBytes - size).coerceAtLeast(0L)
+                evictedCount++
+                pruneEmptyParentDir(cacheRootDir, file.parentFile)
+                metadataStore.clearAttachmentCache(att.key)
+                att.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+                evictedKeys.add(att.key)
+            }
+        }
+
+        if (evictedCount > 0) {
+            Log.i(TAG, "LRU evicted $evictedCount cached file(s); remaining=$totalBytes bytes")
+        }
+        EvictionOutcome(evictedCount, evictedKeys, clearedMissingKeys)
+            }
+            completed = true
+            return outcome
+        } finally {
+            // A finished pass satisfies the gate; a cancelled/failed one must not look like a scan.
+            if (completed) gate.recordScan() else gate.recordFailedScan()
+        }
+    }
+
+    fun pruneEmptyParentDir(cacheRootDir: File, parentDir: File?) {
+        if (parentDir == null) return
+        val canonicalRoot = runCatching { cacheRootDir.canonicalFile }.getOrNull() ?: return
+        var current: File? = runCatching { parentDir.canonicalFile }.getOrNull()
+        while (current != null && current != canonicalRoot) {
+            val isChild = current.path.startsWith(canonicalRoot.path + File.separator)
+            if (!isChild) break
+            val children = current.listFiles()
+            if (children != null && children.isEmpty()) {
+                current.delete()
+                current = current.parentFile
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/**
+ * Dual-mode OneDrive attachment resolver & streaming downloader implementing [OneDriveFileService].
+ *
+ * Resolution order for [ensureCachedAttachment]:
+ * 1. Optional read-only local storage mirror (`prefs.localStorageMirrorPath/<KEY>/<filename>`).
+ *    A SAF copy is staged into the cache only after [judgeStagedMirrorCopy] finds it sound, and
+ *    a local file never displaces a copy that was downloaded from OneDrive unless Zotero's
+ *    checksum proves the two equal ([decideMirrorStage]).
+ * 2. Existing validated cached PDF inside `files/pdf_cache/<KEY>/<safeFilename>`.
+ * 3. Microsoft Graph API two-stage O(1) lookup (`root:/{basePath}/{KEY}/{encodedFilename}`,
+ *    with automatic 404 fallback to `:/children` filtering `.zotero-*` / `.DS_Store`),
+ *    streaming into a `.part` temp file with live [downloadStates] progress, atomic rename,
+ *    DB cache metadata update, and automatic LRU eviction.
+ *
+ * [PrefetchFileResolver] is the same order for a collection prefetch, minus the `lastOpenedAt`
+ * stamp: a prefetched copy is never-opened until the reader really opens it.
+ */
+class OneDriveFileManager internal constructor(
+    private val cacheRootDir: File,
+    private val metadataStore: AttachmentCacheMetadataStore,
+    private val prefs: AppPreferences,
+    private val authService: OneDriveAuthService,
+    okHttpClient: OkHttpClient = OkHttpClient(),
+    graphBaseUrl: String = OneDriveGraphClient.DEFAULT_GRAPH_BASE_URL,
+    private val appContext: Context? = null,
+    private val strings: AppStrings
+) : OneDriveFileService, DownloadQuiescer, AttachmentResolutionProvenance, PrefetchFileResolver, DownloadStateSynchronizer,
+    CachedDigestMemoInvalidator {
+
+    constructor(
+        context: Context,
+        database: AppDatabase,
+        prefs: AppPreferences,
+        authService: OneDriveAuthService,
+        okHttpClient: OkHttpClient = OkHttpClient(),
+        graphBaseUrl: String = OneDriveGraphClient.DEFAULT_GRAPH_BASE_URL,
+        strings: AppStrings
+    ) : this(
+        cacheRootDir = File((context.applicationContext ?: context).filesDir, OAuthConstants.PDF_CACHE_DIR_NAME),
+        metadataStore = RoomAttachmentCacheMetadataStore(database.libraryDao()),
+        prefs = prefs,
+        authService = authService,
+        okHttpClient = okHttpClient,
+        graphBaseUrl = graphBaseUrl,
+        appContext = context.applicationContext ?: context,
+        strings = strings
+    )
+
+    internal val graphClient: OneDriveGraphClient = OneDriveGraphClient(okHttpClient, graphBaseUrl, strings)
+    internal var clock: () -> Long = { System.currentTimeMillis() }
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var cacheLimitProvider: () -> Long = { prefs.cacheLimitBytes }
+
+    /** Coalescing window for `Downloading` state copies; tests may widen it. */
+    internal var progressStateIntervalMs: Long = DEFAULT_PROGRESS_STATE_INTERVAL_MS
+
+    /** Memoized full-file MD5 verifications; exposed for tests to assert repeat hits do not re-read. */
+    internal val md5Memo: Md5VerificationMemo = Md5VerificationMemo()
+
+    /** Test hook: invoked on the IO dispatcher right before a full-file digest read starts. */
+    internal var onDigestReadStarted: ((File) -> Unit)? = null
+
+    /**
+     * Upper bound for a single `Retry-After` wait on a Graph 429/503 answer. A server-requested
+     * wait longer than this is never shortened: the retry is abandoned and the throttled failure
+     * surfaces to the user, because re-sending before the server's own deadline only deepens the
+     * throttle (see [throttleWaitMillis]). Tests may lower it.
+     */
+    internal var maxThrottleWaitSeconds: Long = DEFAULT_MAX_THROTTLE_WAIT_SECONDS
+        set(value) {
+            field = value.coerceAtLeast(1L)
+        }
+
+    private val _downloadStates = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
+    override val downloadStates: StateFlow<Map<String, DownloadState>> = _downloadStates.asStateFlow()
+
+    /**
+     * Why a download is currently waiting (Retry-After/backoff) plus the remaining time. This is
+     * the additive channel behind "不要只显示 Downloading(0,-1)": the UI can render
+     * [DownloadWaitNotice.label] without parsing a `Downloading` state whose numbers mean "unknown".
+     * Entries are cleared as soon as the download publishes a terminal state or the wait ends.
+     */
+    private val _downloadWaitNotices = MutableStateFlow<Map<String, DownloadWaitNotice>>(emptyMap())
+    val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>> =
+        _downloadWaitNotices.asStateFlow()
+
+    /** Last successful resolution per attachment, for prefetch accounting only. */
+    private val resolutionSources = ConcurrentHashMap<String, AttachmentResolutionSource>()
+
+    override fun lastResolutionSource(attachmentKey: String): AttachmentResolutionSource? =
+        resolutionSources[attachmentKey]
+
+    private val activeDownloads = ConcurrentHashMap<String, ActiveDownloadHandle>()
+    private val perKeyLocks = ConcurrentHashMap<String, Mutex>()
+
+    /**
+     * Every resolve/download/SAF-copy call currently running, guarded by [operationLock] together
+     * with [clearingAll]. Registration and [beginClear] are serialized so a wipe either sees an
+     * operation and cancels it, or rejects it before it can touch `pdf_cache/`.
+     */
+    private val operationLock = Any()
+    private val activeOperations = LinkedHashSet<ActiveOperation>()
+    private var clearingAll = false
+
+    override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
+        resolveCachedAttachment(
+            attachment = attachment,
+            recordOpen = true,
+            protectedAttachmentKeys = emptySet()
+        )
+
+    override suspend fun ensureCachedForPrefetch(
+        attachment: AttachmentEntity,
+        protectedAttachmentKeys: Set<String>
+    ): Result<File> = resolveCachedAttachment(
+        attachment = attachment,
+        recordOpen = false,
+        protectedAttachmentKeys = protectedAttachmentKeys
+    )
+
+    /**
+     * The reader entry: a resolved file counts as opened, so [recordOpen] stamps `lastOpenedAt`
+     * on a mirror hit, a cache hit and a fresh commit. A prefetch passes `false`: it must not look
+     * like a read, or its never-opened files would outrank the papers the user really read in the
+     * LRU order and in the "已缓存离线" list.
+     */
+    private suspend fun resolveCachedAttachment(
+        attachment: AttachmentEntity,
+        recordOpen: Boolean,
+        protectedAttachmentKeys: Set<String>
+    ): Result<File> {
+        val safeKey = try {
+            OneDrivePathEncoder.validateAttachmentKey(attachment.key)
+        } catch (e: IllegalArgumentException) {
+            val msg = e.message ?: "Invalid attachment key"
+            updateState(attachment.key, DownloadState.Failed(attachment.key, msg, isNotFound = false))
+            return Result.failure(e)
+        }
+
+        // Rejected while a cache wipe / account switch is running: its file or DB pointer could be
+        // deleted right after this call returned it to the reader.
+        // The caller's Job is linked to the operation: a replaced/cancelled switch coroutine must
+        // cancel the blocking Call/read instead of leaving the transfer running.
+        val operation = registerOperation(safeKey, currentCoroutineContext()[Job])
+            ?: return Result.failure(DownloadCancelledException(safeKey))
+
+        try {
+            val keyMutex = perKeyLocks.computeIfAbsent(safeKey) { Mutex() }
+            return keyMutex.withLock {
+                ensureOperationActive(operation, safeKey)
+                withContext(ioDispatcher) {
+                    // Mode 1: Optional read-only local storage mirror (e.g. FolderSync / Syncthing)
+                    var localMirrorFailure: Throwable? = null
+                    val mirrorFile = try {
+                        resolveLocalMirrorFile(
+                            safeKey = safeKey,
+                            attachment = attachment,
+                            operation = operation,
+                            recordOpen = recordOpen,
+                            protectedAttachmentKeys = protectedAttachmentKeys
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (localFailure: LocalMirrorPermissionRevokedException) {
+                        // The configured local source is unusable. An app-private cached copy is
+                        // still valid local data, so try it next; Graph is never contacted.
+                        localMirrorFailure = localFailure
+                        null
+                    } catch (localFailure: LocalMirrorUnavailableException) {
+                        localMirrorFailure = localFailure
+                        null
+                    } catch (_: Throwable) {
+                        // No usable mirror file for this attachment (absent, unprovable, or a
+                        // copy that contradicts Zotero's checksum): the app cache and Graph decide.
+                        null
+                    }
+                    if (mirrorFile != null && isReadableLocalFile(mirrorFile)) {
+                        ensureOperationActive(operation, safeKey)
+                        if (recordOpen) {
+                            runCatching { metadataStore.updateAttachmentLastOpened(safeKey, clock()) }
+                        }
+                        ensureOperationActive(operation, safeKey)
+                        resolutionSources[safeKey] = AttachmentResolutionSource.MIRROR
+                        updateState(
+                            safeKey,
+                            DownloadState.Cached(safeKey, mirrorFile, mirrorFile.length())
+                        )
+                        return@withContext Result.success(mirrorFile)
+                    }
+
+                    // Mode 2: Existing local app-private cache in files/pdf_cache/
+                    val cachedFile = try {
+                        resolveExistingCachedFile(safeKey, attachment, operation)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (cachedFile != null) {
+                        ensureOperationActive(operation, safeKey)
+                        // `0L` tells the store to keep the recorded open time (a prefetch is not a read).
+                        val now = if (recordOpen) clock() else 0L
+                        val size = cachedFile.length()
+                        val dbRow = runCatching { metadataStore.getAttachmentByKey(safeKey) }.getOrNull()
+                        var pointerWritten = false
+                        if (dbRow?.localCachePath == cachedFile.absolutePath) {
+                            if (recordOpen) {
+                                runCatching { metadataStore.updateAttachmentLastOpened(safeKey, now) }
+                            }
+                        } else {
+                            runCatching {
+                                metadataStore.updateAttachmentCache(
+                                    attachmentKey = safeKey,
+                                    localCachePath = cachedFile.absolutePath,
+                                    remoteETag = dbRow?.remoteETag ?: attachment.remoteETag,
+                                    cachedSizeBytes = size,
+                                    lastOpenedAt = now
+                                )
+                                attachment.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+                            }
+                            pointerWritten = true
+                        }
+                        if (operation.isCancelled) {
+                            // A clear landed while committing: never leave a cache pointer to a
+                            // file the wipe may have just removed. A pointer that predated this
+                            // call is left for the wipe itself to clear.
+                            if (pointerWritten) {
+                                rollbackCommittedCachePointer(
+                                    safeKey = safeKey,
+                                    committedPath = cachedFile.absolutePath,
+                                    parentItemKey = attachment.parentItemKey
+                                )
+                            }
+                            throw DownloadCancelledException(safeKey)
+                        }
+                        updateState(safeKey, DownloadState.Cached(safeKey, cachedFile, size))
+                        resolutionSources[safeKey] = AttachmentResolutionSource.CACHE
+                        return@withContext Result.success(cachedFile)
+                    }
+
+                    // Mode 2 produced no usable file. If the configured local folder was the
+                    // unusable source, surface that recoverable error instead of silently
+                    // downloading from Graph (invariant: revoked local permission => 0 Graph calls).
+                    localMirrorFailure?.let { failure ->
+                        updateState(safeKey, DownloadState.Idle)
+                        return@withContext Result.failure(failure)
+                    }
+
+                    // Mode 3: On-demand download from OneDrive Graph API
+                    downloadFromOneDriveLocked(
+                        safeKey = safeKey,
+                        attachment = attachment,
+                        operation = operation,
+                        recordOpen = recordOpen,
+                        protectedAttachmentKeys = protectedAttachmentKeys
+                    )
+                }
+            }
+        } finally {
+            unregisterOperation(operation)
+        }
+    }
+
+    /**
+     * Resolves [attachment] from the configured local folder only. Never contacts Graph.
+     *
+     * Used when no OneDrive source exists (folder-only setups) and for "重新读取" on a local
+     * source. A missing/revoked folder is reported as a typed failure so the caller can route the
+     * user back to the folder picker instead of the OneDrive sign-in flow.
+     */
+    suspend fun ensureLocalMirrorAttachment(attachment: AttachmentEntity): Result<File> =
+        resolveLocalMirrorAttachment(
+            attachment = attachment,
+            recordOpen = true,
+            // The staging commit protects its own key; a reader open has no other PDF to protect.
+            protectedAttachmentKeys = emptySet()
+        )
+
+    override suspend fun ensureLocalMirrorForPrefetch(
+        attachment: AttachmentEntity,
+        protectedAttachmentKeys: Set<String>
+    ): Result<File> = resolveLocalMirrorAttachment(
+        attachment = attachment,
+        recordOpen = false,
+        protectedAttachmentKeys = protectedAttachmentKeys
+    )
+
+    /**
+     * Resolves [attachment] from the configured local folder only. Never contacts Graph.
+     *
+     * Used when no OneDrive source exists (folder-only setups) and for "重新读取" on a local
+     * source. A missing/revoked folder is reported as a typed failure so the caller can route the
+     * user back to the folder picker instead of the OneDrive sign-in flow.
+     */
+    private suspend fun resolveLocalMirrorAttachment(
+        attachment: AttachmentEntity,
+        recordOpen: Boolean,
+        protectedAttachmentKeys: Set<String>
+    ): Result<File> {
+        val safeKey = try {
+            OneDrivePathEncoder.validateAttachmentKey(attachment.key)
+        } catch (e: IllegalArgumentException) {
+            updateState(attachment.key, DownloadState.Idle)
+            return Result.failure(e)
+        }
+        // The caller's Job is linked to the operation: a replaced/cancelled switch coroutine must
+        // cancel the blocking Call/read instead of leaving the transfer running.
+        val operation = registerOperation(safeKey, currentCoroutineContext()[Job])
+            ?: return Result.failure(DownloadCancelledException(safeKey))
+        try {
+            val keyMutex = perKeyLocks.computeIfAbsent(safeKey) { Mutex() }
+            return keyMutex.withLock {
+                ensureOperationActive(operation, safeKey)
+                withContext(ioDispatcher) {
+                    var localFailure: Throwable? = null
+                    val mirrorFile = try {
+                        resolveLocalMirrorFile(
+                            safeKey = safeKey,
+                            attachment = attachment,
+                            operation = operation,
+                            recordOpen = recordOpen,
+                            protectedAttachmentKeys = protectedAttachmentKeys
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (localFailureCaught: LocalMirrorPermissionRevokedException) {
+                        localFailure = localFailureCaught
+                        null
+                    } catch (localFailureCaught: LocalMirrorUnavailableException) {
+                        localFailure = localFailureCaught
+                        null
+                    } catch (localFailureCaught: LocalMirrorMatchException) {
+                        // Local-only mode has no Graph fallback: surface the exact refusal and the
+                        // actual candidate names instead of "no file found".
+                        localFailure = localFailureCaught
+                        null
+                    } catch (localFailureCaught: LocalMirrorCopyMismatchException) {
+                        // Likewise: the file is there but contradicts Zotero's checksum. Saying
+                        // "not found" would send the user looking for a file that exists.
+                        localFailure = localFailureCaught
+                        null
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (mirrorFile != null && isReadableLocalFile(mirrorFile)) {
+                        ensureOperationActive(operation, safeKey)
+                        resolutionSources[safeKey] = AttachmentResolutionSource.MIRROR
+                        updateState(
+                            safeKey,
+                            DownloadState.Cached(safeKey, mirrorFile, mirrorFile.length())
+                        )
+                        return@withContext Result.success(mirrorFile)
+                    }
+
+                    // A previously staged app-private copy is still local data. Reuse it before
+                    // reporting a folder problem; this path never reaches Graph.
+                    val cachedFile = try {
+                        resolveExistingCachedFile(safeKey, attachment, operation)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (cachedFile != null && isReadableLocalFile(cachedFile)) {
+                        ensureOperationActive(operation, safeKey)
+                        // `0L` keeps the recorded open time when this is a prefetch, not a read.
+                        val now = if (recordOpen) clock() else 0L
+                        runCatching {
+                            metadataStore.updateAttachmentCache(
+                                attachmentKey = safeKey,
+                                localCachePath = cachedFile.absolutePath,
+                                remoteETag = attachment.remoteETag,
+                                cachedSizeBytes = cachedFile.length(),
+                                lastOpenedAt = now
+                            )
+                            attachment.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+                        }
+                        resolutionSources[safeKey] = AttachmentResolutionSource.CACHE
+                        updateState(
+                            safeKey,
+                            DownloadState.Cached(safeKey, cachedFile, cachedFile.length())
+                        )
+                        return@withContext Result.success(cachedFile)
+                    }
+
+                    updateState(safeKey, DownloadState.Idle)
+                    Result.failure(
+                        localFailure ?: LocalMirrorAttachmentMissingException(
+                            prefs.localStorageMirrorPath,
+                            strings
+                        )
+                    )
+                }
+            }
+        } finally {
+            unregisterOperation(operation)
+        }
+    }
+
+    override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> {
+        val safeKey = try {
+            OneDrivePathEncoder.validateAttachmentKey(attachment.key)
+        } catch (e: IllegalArgumentException) {
+            val msg = e.message ?: "Invalid attachment key"
+            updateState(attachment.key, DownloadState.Failed(attachment.key, msg, isNotFound = false))
+            return Result.failure(e)
+        }
+
+        // Cancel anything still running for this key before joining the per-key mutex. Registration
+        // happens afterwards so this call does not cancel itself.
+        cancelDownload(safeKey)
+        // The caller's Job is linked to the operation: a replaced/cancelled switch coroutine must
+        // cancel the blocking Call/read instead of leaving the transfer running.
+        val operation = registerOperation(safeKey, currentCoroutineContext()[Job])
+            ?: return Result.failure(DownloadCancelledException(safeKey))
+
+        try {
+            val keyMutex = perKeyLocks.computeIfAbsent(safeKey) { Mutex() }
+            return keyMutex.withLock {
+                ensureOperationActive(operation, safeKey)
+                withContext(ioDispatcher) {
+                    downloadFromOneDriveLocked(
+                        safeKey = safeKey,
+                        attachment = attachment,
+                        operation = operation,
+                        recordOpen = true,
+                        protectedAttachmentKeys = emptySet()
+                    ).onSuccess { resolutionSources[safeKey] = AttachmentResolutionSource.DOWNLOAD }
+                }
+            }
+        } finally {
+            unregisterOperation(operation)
+        }
+    }
+
+    override fun cancelDownload(attachmentKey: String) {
+        val safeKey = runCatching {
+            OneDrivePathEncoder.validateAttachmentKey(attachmentKey)
+        }.getOrDefault(attachmentKey.trim())
+
+        val handle = activeDownloads.remove(safeKey)
+        handle?.cancel()
+
+        val operations = synchronized(operationLock) {
+            activeOperations.filter { it.attachmentKey == safeKey }
+        }
+        operations.forEach { it.cancel() }
+
+        // Always reset the published state. When no operation is running this also removes a stale
+        // `Cached` entry whose file was deleted outside the app; when one was running it hides the
+        // aborted progress. `ensureCachedAttachment` republishes `Cached` after re-probing the file.
+        updateState(safeKey, DownloadState.Idle)
+        if (handle != null || operations.isNotEmpty()) {
+            Log.d(TAG, "Cancelled OneDrive download for key=$safeKey")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // DownloadStateSynchronizer (cache truthfulness)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Drops `Cached` states for files that no longer exist. [attachmentKeys] comes from a cache
+     * operation that just deleted files; a key whose file still reads (e.g. re-downloaded
+     * concurrently) keeps its state.
+     */
+    override fun invalidateCachedStates(attachmentKeys: Collection<String>) {
+        if (attachmentKeys.isEmpty()) return
+        val keys = attachmentKeys.toSet()
+        _downloadStates.update { current ->
+            val stale = current.filter { (key, state) ->
+                key in keys && state is DownloadState.Cached && !isReadableLocalFile(state.localFile)
+            }.keys
+            if (stale.isEmpty()) current else current - stale
+        }
+    }
+
+    /** Re-probes every `Cached` entry; called from an IO context by the ViewModel. */
+    override fun dropUnreadableCachedStates() {
+        val stale = _downloadStates.value.filter { (_, state) ->
+            state is DownloadState.Cached && !isReadableLocalFile(state.localFile)
+        }.keys
+        if (stale.isNotEmpty()) {
+            _downloadStates.update { current -> current - stale }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // DownloadQuiescer (clear-all / cache wipe coordination)
+    // -------------------------------------------------------------------------
+
+    override fun beginClear() {
+        synchronized(operationLock) {
+            clearingAll = true
+        }
+        // Cancel outside the registry lock: handle.cancel() takes its own lock and touches files.
+        cancelAllDownloads()
+    }
+
+    override fun endClear() {
+        synchronized(operationLock) {
+            clearingAll = false
+        }
+    }
+
+    override fun cancelAllDownloads() {
+        activeOperationsSnapshot().forEach { it.cancel() }
+        activeDownloads.values.toList().forEach { it.cancel() }
+    }
+
+    override suspend fun cancelAllDownloadsAndAwait(timeoutMillis: Long): Boolean {
+        cancelAllDownloads()
+        return awaitDownloadsIdle(timeoutMillis)
+    }
+
+    override suspend fun awaitDownloadIdle(attachmentKey: String, timeoutMillis: Long): Boolean {
+        val safeKey = runCatching {
+            OneDrivePathEncoder.validateAttachmentKey(attachmentKey)
+        }.getOrDefault(attachmentKey.trim())
+        return withTimeoutOrNull(timeoutMillis) {
+            while (true) {
+                val pending = synchronized(operationLock) {
+                    activeOperations.filter { it.attachmentKey == safeKey }
+                }
+                if (pending.isEmpty()) break
+                // done completes even when the coroutine exits through cancellation.
+                pending.forEach { it.done.await() }
+            }
+            true
+        } ?: false
+    }
+
+    /**
+     * Waits until no download or SAF copy is running. Returns `false` on timeout so the caller can
+     * still wipe, log the residual keys and rely on each operation's own cancellation checks before
+     * it writes cache metadata.
+     */
+    suspend fun awaitDownloadsIdle(timeoutMillis: Long = DEFAULT_DOWNLOAD_QUIESCE_TIMEOUT_MS): Boolean =
+        withTimeoutOrNull(timeoutMillis) {
+            while (true) {
+                val pending = activeOperationsSnapshot()
+                if (pending.isEmpty()) break
+                pending.forEach { it.done.await() }
+            }
+            true
+        } ?: false
+
+    override fun activeOperationKeys(): List<String> =
+        activeOperationsSnapshot().map { it.attachmentKey }.distinct()
+
+    /**
+     * Registers one resolve/download call. When [job] is cancelled, the operation is cancelled too:
+     * a replaced reader-switch coroutine cannot interrupt `Call.execute()` or a blocking SAF read
+     * by itself, so without this the abandoned transfer keeps holding its HTTP connection and file
+     * handle until the server finishes a payload nobody will read. [ActiveOperation.cancel] cancels
+     * the attached OkHttp [Call] and removes the `.part` file.
+     *
+     * The watcher must observe the *cancellation*, not the job's completion: a completion handler
+     * only runs after the blocked body returned, i.e. exactly too late.
+     */
+    private fun registerOperation(attachmentKey: String, job: Job?): ActiveOperation? =
+        synchronized(operationLock) {
+            if (clearingAll) {
+                null
+            } else {
+                ActiveOperation(attachmentKey).also { operation ->
+                    activeOperations.add(operation)
+                    job?.let { watchJobCancellation(it, operation) }
+                }
+            }
+        }
+
+    private fun watchJobCancellation(job: Job, operation: ActiveOperation) {
+        if (!job.isActive) {
+            operation.cancel()
+            return
+        }
+        // A coroutine child of the caller's job: cancellation resumes `await()` with a
+        // CancellationException, whose catch cancels the blocking Call. `Dispatchers.Default`
+        // keeps the watcher off the caller's (possibly blocked) dispatcher thread.
+        CoroutineScope(job + Dispatchers.Default).launch {
+            try {
+                operation.done.await()
+            } catch (ce: CancellationException) {
+                operation.cancel()
+                throw ce
+            }
+        }
+    }
+
+    private fun unregisterOperation(operation: ActiveOperation) {
+        synchronized(operationLock) { activeOperations.remove(operation) }
+        operation.finish()
+    }
+
+    private fun activeOperationsSnapshot(): List<ActiveOperation> =
+        synchronized(operationLock) { activeOperations.toList() }
+
+    private fun ensureOperationActive(operation: ActiveOperation?, safeKey: String) {
+        if (operation?.isCancelled == true) throw DownloadCancelledException(safeKey)
+    }
+
+    /**
+     * Deletes stale `.part` files inside this attachment's own cache directory only. User mirror
+     * files live outside `files/pdf_cache/` and are never touched; [livePartFiles] protects a
+     * staging file that belongs to an operation still unwinding.
+     */
+    private fun cleanupOrphanPartFiles(safeKey: String, livePartFiles: Set<File>) {
+        val keyDir = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+        }.getOrNull() ?: return
+        if (!keyDir.isDirectory) return
+        val livePaths = livePartFiles.mapTo(HashSet()) { it.absolutePath }
+        val now = clock()
+        keyDir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            if (!file.name.endsWith(".part", ignoreCase = true)) return@forEach
+            if (file.absolutePath in livePaths) return@forEach
+            // A freshly created staging file may belong to a download that started after our
+            // snapshot; only reap leftovers old enough to be from a dead process.
+            if (now - file.lastModified() < ORPHAN_PART_MIN_AGE_MS) return@forEach
+            cleanupFileQuietly(file)
+        }
+    }
+
+    /**
+     * Undo a cache-pointer write that raced a clear/cancel. Only clears the row when it still points
+     * at the file this operation committed, so a newer download's metadata is never clobbered.
+     */
+    private suspend fun rollbackCommittedCachePointer(
+        safeKey: String,
+        committedPath: String,
+        parentItemKey: String?
+    ) {
+        runCatching {
+            val row = metadataStore.getAttachmentByKey(safeKey)
+            if (row?.localCachePath == committedPath) {
+                metadataStore.clearAttachmentCache(safeKey)
+                (parentItemKey ?: row.parentItemKey)?.let { metadataStore.refreshItemAttachmentFlags(it) }
+            }
+        }
+    }
+
+    private suspend fun resolveLocalMirrorFile(
+        safeKey: String,
+        attachment: AttachmentEntity,
+        operation: ActiveOperation,
+        recordOpen: Boolean,
+        protectedAttachmentKeys: Set<String>
+    ): File? {
+        ensureOperationActive(operation, safeKey)
+        val mirrorPath = prefs.localStorageMirrorPath
+        if (mirrorPath.isBlank()) return null
+
+        // Android 10+ Scoped Storage: SAF tree URI granted via OpenDocumentTree.
+        if (mirrorPath.startsWith("content://", ignoreCase = true)) {
+            return resolveSafMirrorFile(
+                safeKey = safeKey,
+                attachment = attachment,
+                treeUriString = mirrorPath,
+                operation = operation,
+                recordOpen = recordOpen,
+                protectedAttachmentKeys = protectedAttachmentKeys
+            )
+        }
+
+        val mirrorRoot = File(mirrorPath)
+        if (!mirrorRoot.exists() || !mirrorRoot.isDirectory || !mirrorRoot.canRead()) {
+            // The configured folder is gone/unreadable. Do not silently download from Graph: the
+            // user picked a local source and must be told to re-select it (or remove it).
+            Log.w(TAG, "Configured local mirror path is inaccessible")
+            throw LocalMirrorUnavailableException(mirrorPath, strings)
+        }
+
+        val keyDir = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(mirrorRoot, safeKey))
+        }.getOrNull() ?: return null
+        if (!keyDir.exists() || !keyDir.isDirectory || !keyDir.canRead()) return null
+
+        val filename = attachment.filename.trim()
+        if (filename.isNotEmpty()) {
+            val direct = runCatching {
+                val safeName = OneDrivePathEncoder.validateRemoteFilename(filename)
+                OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(keyDir, safeName))
+            }.getOrNull()
+            if (direct != null && direct.exists() && direct.isFile && direct.canRead() && direct.length() > 0L) {
+                return direct
+            }
+
+            // Contract E1: after the exact name, only a UNIQUE NFC/case-insensitive match may be
+            // returned. Multiple candidates are ambiguous and the mirror is skipped (the app
+            // cache / Graph is consulted instead); never take "the first" or the largest mirror
+            // file. Mirror files belong to the user and are only ever read, never deleted here.
+            val uniqueNameMatches = keyDir.listFiles()
+                ?.filter { entry ->
+                    !entry.name.startsWith(".") &&
+                        entry.isFile &&
+                        entry.canRead() &&
+                        entry.length() > 0L &&
+                        AttachmentNameMatcher.rankForSelection(filename, entry.name).let { rank ->
+                            rank == NameMatchRank.R1 || rank == NameMatchRank.R2
+                        }
+                }
+                .orEmpty()
+            if (uniqueNameMatches.size > 1) {
+                Log.w(TAG, "Local mirror has multiple case/NFC-equivalent candidates; skipping mirror")
+                return null
+            }
+            uniqueNameMatches.singleOrNull()?.let { match ->
+                return runCatching {
+                    OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, match)
+                }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    /**
+     * Resolves an attachment inside a user-authorized SAF document tree (`content://...`) on
+     * Android 10+ (scoped storage compliant, strictly read-only) and stages a validated local copy
+     * under `files/pdf_cache/{KEY}/` so [android.graphics.pdf.PdfRenderer] and [FileProvider] can
+     * read it with zero network traffic while LRU cache eviction keeps disk bounded.
+     *
+     * Returns `null` when the folder holds no usable copy of the attachment, including when the
+     * local file is not allowed to displace the cached copy; the caller then resolves from the
+     * app cache and, if configured, OneDrive.
+     */
+    private suspend fun resolveSafMirrorFile(
+        safeKey: String,
+        attachment: AttachmentEntity,
+        treeUriString: String,
+        operation: ActiveOperation,
+        recordOpen: Boolean,
+        protectedAttachmentKeys: Set<String>
+    ): File? {
+        ensureOperationActive(operation, safeKey)
+        val context = appContext ?: return null
+        val resolver = context.contentResolver
+        val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull() ?: return null
+        val hasPersistedRead = runCatching {
+            resolver.persistedUriPermissions.any { it.uri == treeUri && it.isReadPermission }
+        }.getOrDefault(false)
+        if (!hasPersistedRead) {
+            Log.w(TAG, "SAF read permission for local mirror tree is missing or revoked")
+            throw LocalMirrorPermissionRevokedException(formatSafTreeLabel(treeUri, strings), strings)
+        }
+
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        if (rootDocId == null) {
+            throw LocalMirrorUnavailableException(formatSafTreeLabel(treeUri, strings), strings)
+        }
+        // The persisted grant can outlive the provider/tree. Report that as an unavailable local
+        // source instead of a generic "file not found" later in this method.
+        val rootReachable = runCatching {
+            val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            resolver.query(
+                rootUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                null,
+                null,
+                null
+            )?.use { cursor -> cursor.moveToFirst() } ?: false
+        }.getOrDefault(false)
+        if (!rootReachable) {
+            Log.w(TAG, "SAF local mirror tree root is not queryable while resolving an attachment")
+            throw LocalMirrorUnavailableException(formatSafTreeLabel(treeUri, strings), strings)
+        }
+        val keyDirDoc = querySafChildren(context, treeUri, rootDocId).firstOrNull { child ->
+            child.mimeType == DocumentsContract.Document.MIME_TYPE_DIR &&
+                child.displayName == safeKey
+        } ?: return null
+
+        // Eligibility (folders, hidden dot-files, blank names, zero-byte files) is enforced by
+        // the shared AttachmentNameMatcher, exactly as for Graph `/children`.
+        val children = querySafChildren(context, treeUri, keyDirDoc.docId)
+        if (children.isEmpty()) return null
+
+        val matchedDoc = when (val selection = selectBestSafChildOutcome(children, attachment)) {
+            is SafeChildSelection.Selected -> selection.child
+            is SafeChildSelection.NoMatch -> throw LocalMirrorMatchException(
+                reason = selection.reason,
+                candidateNames = selection.candidateNames,
+                isPdf = attachment.isPdf(),
+                strings = strings
+            )
+        }
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, matchedDoc.docId)
+
+        if (!cacheRootDir.exists()) {
+            cacheRootDir.mkdirs()
+        }
+        val attachmentDir = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+        }.getOrNull() ?: return null
+        if (!attachmentDir.exists() && !attachmentDir.mkdirs()) return null
+
+        val safeLocalFilename = OneDrivePathEncoder.sanitizeLocalFilename(
+            filename = matchedDoc.displayName.ifBlank { attachment.filename },
+            fallbackKey = safeKey,
+            isPdf = attachment.isPdf()
+        )
+        val targetFile = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(attachmentDir, safeLocalFilename))
+        }.getOrNull() ?: return null
+
+        val dbRow = runCatching { metadataStore.getAttachmentByKey(safeKey) }.getOrNull()
+        val expectedMd5 = firstValidMd5Hex(dbRow?.md5, attachment.md5)
+
+        // The app-private copy a stage would displace. Only a readable file inside this
+        // attachment's own key directory counts; anything else is not this attachment's to protect.
+        val existingCopy = dbRow?.localCachePath
+            ?.takeIf { it.isNotBlank() }
+            ?.let { path ->
+                runCatching { OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(path)) }.getOrNull()
+            }
+            ?.takeIf { isInsideAttachmentKeyDir(safeKey, it) && isReadableLocalFile(it) }
+        val existingIsRemoteDownload = existingCopy != null && isRemoteDownloadStamp(dbRow?.remoteETag)
+
+        if (decideMirrorStage(
+                expectedMd5 = expectedMd5,
+                existingCopyIsRemoteDownload = existingIsRemoteDownload
+            ) == MirrorStageDecision.KEEP_EXISTING_COPY
+        ) {
+            // Typically the copy "重新下载" just repaired. Without a Zotero checksum the local file
+            // can never be proven its equal, so it must not displace it on the next ordinary open.
+            Log.w(TAG, "Keeping the OneDrive copy for key=$safeKey; the local file cannot be verified against it")
+            runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_saf_kept_remote_copy") }
+            return null
+        }
+
+        // Reuse existing staged file if size & mtime (and MD5 if present) already match. The MD5
+        // check shares the cache-hit digest memo and is cancellable off the main thread.
+        val alreadyFresh = targetFile.exists() &&
+            targetFile.isFile &&
+            targetFile.canRead() &&
+            targetFile.length() == matchedDoc.sizeBytes &&
+            (matchedDoc.lastModified <= 0L || targetFile.lastModified() >= matchedDoc.lastModified) &&
+            (expectedMd5 == null ||
+                cachedFileMatchesExpectedMd5(targetFile, expectedMd5, operation, safeKey) == true)
+
+        if (!alreadyFresh) {
+            val partFile = runCatching {
+                OneDrivePathEncoder.ensureWithinDirectory(
+                    cacheRootDir,
+                    File(attachmentDir, "$safeLocalFilename.${UUID.randomUUID().toString().take(8)}.part")
+                )
+            }.getOrNull() ?: return null
+
+            operation.partFile = partFile
+            // The copy is judged before it replaces anything: see [stageMirrorCopy].
+            val stage = try {
+                stageMirrorCopy(
+                    openStream = {
+                        resolver.openInputStream(docUri)
+                            ?: throw IOException("SAF mirror document stream is unavailable")
+                    },
+                    partFile = partFile,
+                    targetFile = targetFile,
+                    announcedBytes = matchedDoc.sizeBytes,
+                    documentLastModified = matchedDoc.lastModified,
+                    expectedMd5 = expectedMd5,
+                    hasExistingCopy = existingCopy != null,
+                    operation = operation,
+                    safeKey = safeKey
+                )
+            } finally {
+                if (operation.partFile === partFile) operation.partFile = null
+            }
+            when (stage) {
+                MirrorStageOutcome.REPLACED -> Unit
+                MirrorStageOutcome.CHECKSUM_MISMATCH -> {
+                    Log.w(TAG, "Local mirror copy for key=$safeKey contradicts Zotero's checksum; not staging it")
+                    runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_saf_copy_checksum_mismatch") }
+                    throw LocalMirrorCopyMismatchException(strings)
+                }
+                // Nothing was staged: the stream failed, or the copy could not be verified while a
+                // sound cached copy exists (which the caller reuses next).
+                MirrorStageOutcome.COPY_FAILED,
+                MirrorStageOutcome.KEPT_EXISTING_COPY -> return null
+            }
+        }
+
+        ensureOperationActive(operation, safeKey)
+        // `0L` keeps the recorded open time when this is a prefetch, not a read.
+        val now = if (recordOpen) clock() else 0L
+        runCatching {
+            metadataStore.updateAttachmentCache(
+                attachmentKey = safeKey,
+                localCachePath = targetFile.absolutePath,
+                remoteETag = "$SAF_ETAG_PREFIX${matchedDoc.lastModified}:${matchedDoc.sizeBytes}",
+                cachedSizeBytes = targetFile.length(),
+                lastOpenedAt = now
+            )
+            attachment.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+            // Coalesced with other commits: a batch of SAF copies must not walk all of
+            // pdf_cache/ after every single file.
+            val outcome = PdfCacheEvictor.evictAfterCommit(
+                cacheRootDir = cacheRootDir,
+                metadataStore = metadataStore,
+                limitBytes = cacheLimitProvider(),
+                protectedAttachmentKey = safeKey,
+                committedBytes = targetFile.length(),
+                additionalProtectedAttachmentKeys = protectedAttachmentKeys
+            )
+            outcome?.let { invalidateCachedStates(it.evictedKeys) }
+        }
+        if (operation.isCancelled) {
+            // The clear raced this commit: remove the pointer and the staged copy, never leave a
+            // cache entry pointing at a file the wipe was supposed to delete.
+            rollbackCommittedCachePointer(safeKey, targetFile.absolutePath, attachment.parentItemKey)
+            cleanupFileQuietly(targetFile)
+            throw DownloadCancelledException(safeKey)
+        }
+        return targetFile
+    }
+
+    /**
+     * Copies one local-folder document into [partFile], judges the copy with
+     * [judgeStagedMirrorCopy], and only then moves it over [targetFile]. Nothing is replaced by a
+     * copy that was not judged sound, so a stale or truncated local file can no longer overwrite
+     * the app-private copy of the same attachment.
+     *
+     * The caller supplies the stream, so the SAF `ContentResolver` stays outside and this runs on
+     * the plain JVM (see `SafMirrorStagingTest`). Logging the outcome is the caller's job.
+     */
+    internal suspend fun stageMirrorCopy(
+        openStream: () -> InputStream,
+        partFile: File,
+        targetFile: File,
+        announcedBytes: Long,
+        documentLastModified: Long,
+        expectedMd5: String?,
+        hasExistingCopy: Boolean,
+        operation: ActiveOperation,
+        safeKey: String
+    ): MirrorStageOutcome {
+        val copied = try {
+            currentCoroutineContext().ensureActive()
+            ensureOperationActive(operation, safeKey)
+            openStream().use { input ->
+                FileOutputStream(partFile).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        // A SAF provider read can block for a long time; check between chunks
+                        // so "clear all" / "cancel" stops the copy instead of letting it write
+                        // into pdf_cache/ after the wipe.
+                        currentCoroutineContext().ensureActive()
+                        ensureOperationActive(operation, safeKey)
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        if (read > 0) output.write(buffer, 0, read)
+                    }
+                    output.flush()
+                }
+            }
+            if (partFile.length() <= 0L) {
+                cleanupFileQuietly(partFile)
+                false
+            } else {
+                true
+            }
+        } catch (ce: CancellationException) {
+            cleanupFileQuietly(partFile)
+            throw ce
+        } catch (_: Throwable) {
+            cleanupFileQuietly(partFile)
+            false
+        }
+        if (!copied) return MirrorStageOutcome.COPY_FAILED
+
+        // `null` when Zotero records no checksum, or when the copy could not be read to hash it.
+        val stagedMd5 = try {
+            if (expectedMd5 != null) computeFileMd5OffMain(partFile, operation, safeKey) else null
+        } catch (ce: CancellationException) {
+            cleanupFileQuietly(partFile)
+            throw ce
+        }
+        val outcome = judgeStagedMirrorCopy(
+            stagedBytes = partFile.length(),
+            announcedBytes = announcedBytes,
+            expectedMd5 = expectedMd5,
+            stagedMd5 = stagedMd5,
+            hasExistingCopy = hasExistingCopy
+        )
+        if (outcome != MirrorStageOutcome.REPLACED) {
+            cleanupFileQuietly(partFile)
+            return outcome
+        }
+
+        try {
+            ensureOperationActive(operation, safeKey)
+            atomicMoveFile(partFile, targetFile)
+        } catch (ce: CancellationException) {
+            cleanupFileQuietly(partFile)
+            throw ce
+        }
+        if (documentLastModified > 0L) {
+            targetFile.setLastModified(documentLastModified)
+        }
+        invalidateCachedDigest(targetFile.absolutePath)
+        return MirrorStageOutcome.REPLACED
+    }
+
+    internal data class SafChildEntry(
+        val docId: String,
+        val displayName: String,
+        val mimeType: String,
+        val sizeBytes: Long,
+        val lastModified: Long
+    )
+
+    /** SAF counterpart of [ChildSelection]: selected entry or a structured refusal. */
+    internal sealed interface SafeChildSelection {
+        data class Selected(val child: SafChildEntry) : SafeChildSelection
+        data class NoMatch(
+            val reason: AttachmentMatchFailureReason,
+            val candidateNames: List<String> = emptyList()
+        ) : SafeChildSelection
+    }
+
+    private fun querySafChildren(
+        context: Context,
+        treeUri: Uri,
+        parentDocId: String
+    ): List<SafChildEntry> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        )
+        val result = ArrayList<SafChildEntry>()
+        runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                while (cursor.moveToNext()) {
+                    val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    if (docId.isNullOrBlank() || name.isNullOrBlank()) continue
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx).orEmpty() else ""
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                    val lastMod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                    result.add(SafChildEntry(docId, name, mime, size, lastMod))
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * SAF counterpart of the Graph `/children` selector (contract §8, invariant I8).
+     *
+     * Candidates are converted to [MatchCandidate] and resolved by the very same
+     * [AttachmentNameMatcher.selectUnique] used for Graph `/children`, so the two data sources
+     * cannot drift on rank, PDF eligibility, ambiguity or tie-break rules. A `NoMatch` outcome is
+     * logged with its reason (no filenames/paths are logged as a whole) and returns null so the
+     * caller can fall through to the app cache / Graph. Stem-similar names are never returned.
+     */
+    internal fun selectBestSafChild(
+        children: List<SafChildEntry>,
+        attachment: AttachmentEntity
+    ): SafChildEntry? =
+        (selectBestSafChildOutcome(children, attachment) as? SafeChildSelection.Selected)?.child
+
+    /**
+     * Structured SAF outcome used by tests and by callers that need the refusal reason/candidate
+     * names. Selection is identical to [selectBestSafChild]; only the reporting differs.
+     */
+    internal fun selectBestSafChildOutcome(
+        children: List<SafChildEntry>,
+        attachment: AttachmentEntity
+    ): SafeChildSelection {
+        if (children.isEmpty()) {
+            return SafeChildSelection.NoMatch(AttachmentMatchFailureReason.NO_CANDIDATES)
+        }
+
+        val candidates = children.map { child ->
+            MatchCandidate(
+                id = child.docId,
+                name = child.displayName,
+                sizeBytes = child.sizeBytes,
+                isFolder = child.mimeType == DocumentsContract.Document.MIME_TYPE_DIR,
+                mimeType = child.mimeType.takeIf { it.isNotBlank() }
+            )
+        }
+        return when (val outcome = AttachmentNameMatcher.selectUnique(
+            expectedName = attachment.filename,
+            candidates = candidates,
+            requirePdf = attachment.isPdf()
+        )) {
+            is MatchOutcome.Selected -> {
+                val child = children.firstOrNull { it.docId == outcome.candidate.id }
+                if (child != null) {
+                    SafeChildSelection.Selected(child)
+                } else {
+                    SafeChildSelection.NoMatch(AttachmentMatchFailureReason.NO_CANDIDATES)
+                }
+            }
+            is MatchOutcome.NoMatch -> {
+                Log.w(TAG, "SAF mirror match refused: ${outcome.reason.name}")
+                runCatching {
+                    SafeCrashRecorder.leaveBreadcrumb("onedrive_saf_match_${outcome.reason.name}")
+                }
+                SafeChildSelection.NoMatch(outcome.reason, outcome.candidateNames)
+            }
+        }
+    }
+
+    /**
+     * Reuses an app-private `files/pdf_cache/` file only when its name is provably related to the
+     * expected attachment filename, then verifies MD5 when Zotero provides one
+     * (docs/attachment-match-contract.md §6, invariants I3/I6/I7).
+     *
+     * A wrong-name file (typically a legacy "largest PDF" fallback) is invalidated in place:
+     * only that single file, the cache columns and the parent item's flags are touched. Other
+     * candidates that do match are kept and reused, and `lastReadPage`/`totalPages` are never
+     * modified. Mirror files never reach this method. A blank `attachment.filename` has no name
+     * basis, so no cached file is auto-reused.
+     */
+    internal suspend fun resolveExistingCachedFile(
+        safeKey: String,
+        attachment: AttachmentEntity,
+        operation: ActiveOperation? = null
+    ): File? {
+        ensureOperationActive(operation, safeKey)
+        val expectedName = attachment.filename.trim()
+        if (expectedName.isEmpty()) {
+            // No name basis: a cached file may be a legacy fallback for another document.
+            return null
+        }
+        if (!cacheRootDir.exists()) return null
+
+        val expectedLocalName = OneDrivePathEncoder.sanitizeLocalFilename(
+            filename = expectedName,
+            fallbackKey = safeKey,
+            isPdf = attachment.isPdf()
+        )
+        val dbRow = runCatching { metadataStore.getAttachmentByKey(safeKey) }.getOrNull()
+        val expectedMd5 = firstValidMd5Hex(dbRow?.md5, attachment.md5)
+
+        // DB-recorded path -> attachment-supplied path -> deterministic default path.
+        val candidatePaths = ArrayList<String>(3)
+        dbRow?.localCachePath?.takeIf { it.isNotBlank() }?.let { candidatePaths.add(it) }
+        attachment.localCachePath?.takeIf { it.isNotBlank() }?.let { candidatePaths.add(it) }
+        candidatePaths.add(File(File(cacheRootDir, safeKey), expectedLocalName).absolutePath)
+
+        val visitedCanonicalPaths = HashSet<String>()
+        for (rawPath in candidatePaths) {
+            ensureOperationActive(operation, safeKey)
+            // Same canonical file is handled once; out-of-cache paths are skipped, never deleted.
+            val canonicalPath = runCatching {
+                OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(rawPath))
+            }.getOrNull()?.path ?: continue
+            if (!visitedCanonicalPaths.add(canonicalPath)) continue
+
+            // One shared name/path/key-directory verification for every cache hit (also used by
+            // the offline-badge probe), so the reader and the badge cannot disagree.
+            when (val check = inspectCachedCandidate(attachment, cacheRootDir, rawPath)) {
+                is CachedCandidateCheck.Usable -> when (
+                    cachedFileMatchesExpectedMd5(check.file, expectedMd5, operation, safeKey)
+                ) {
+                    true -> return check.file
+                    false -> {
+                        Log.w(TAG, "Cached PDF MD5 mismatch for key=$safeKey; invalidating stale copy to re-download")
+                        targetedInvalidateCachedFile(safeKey, attachment, check.file, "md5_mismatch")
+                    }
+                    null -> {
+                        // Could not read the file to hash it: skip instead of deleting unverified data.
+                        Log.w(TAG, "Could not verify cached PDF MD5 for key=$safeKey; skipping candidate")
+                    }
+                }
+                is CachedCandidateCheck.Rejected -> when (check.reason) {
+                    // Contract §6.3/§6.5: a DB path pointing at another key's identically named
+                    // file (corrupt or migrated data) is never a hit: clear this key's stale cache
+                    // columns, but never delete the other attachment's file.
+                    CachedCandidateRejection.OUTSIDE_KEY_DIR -> {
+                        Log.w(TAG, "Cached file is outside this attachment's key directory; refusing reuse")
+                        targetedInvalidateCachedFile(safeKey, attachment, File(rawPath), "key_dir_mismatch")
+                    }
+                    // Name verification comes first: an unknown MD5 must not resurrect a wrong file.
+                    CachedCandidateRejection.NOT_NAME_EVIDENCE -> {
+                        Log.w(TAG, "Cached file name does not match the expected attachment; invalidating it")
+                        targetedInvalidateCachedFile(safeKey, attachment, File(rawPath), "name_mismatch")
+                    }
+                    CachedCandidateRejection.NOT_READABLE,
+                    CachedCandidateRejection.OUTSIDE_CACHE_ROOT,
+                    CachedCandidateRejection.HIDDEN_OR_PART -> Unit
+                }
+            }
+        }
+
+        return null
+    }
+
+    /**
+     * Reader-switch fast path: reuse an app-private cache file only after the complete contract
+     * §6 checks ([resolveExistingCachedFile]: cache root, own key directory, expected name, MD5).
+     *
+     * A bare DB pointer that merely points at a readable file is never enough — legacy fallback
+     * copies, cross-key pointers and `.part` leftovers must not be opened by the reader.
+     */
+    suspend fun resolveReusableCachedFile(attachment: AttachmentEntity): File? {
+        val safeKey = runCatching {
+            OneDrivePathEncoder.validateAttachmentKey(attachment.key)
+        }.getOrNull() ?: return null
+        val file = resolveExistingCachedFile(safeKey, attachment) ?: return null
+        return file.takeIf { isReadableLocalFile(it) }
+    }
+
+    /**
+     * Contract §6.3: `files/pdf_cache/<KEY>/` is the only place a cached copy may be reused from.
+     * Paths are canonical (`ensureWithinDirectory` output), so a symlink can never masquerade as
+     * belonging to this attachment's key directory.
+     */
+    private fun isInsideAttachmentKeyDir(safeKey: String, file: File): Boolean {
+        val keyDir = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+        }.getOrNull() ?: return false
+        return file.path == keyDir.path || file.path.startsWith(keyDir.path + File.separator)
+    }
+
+    /**
+     * Deletes exactly the one wrong cached file, prunes its parent if empty, and clears only the
+     * cache columns of this attachment. Matching siblings, reader progress and user mirror files
+     * are untouched (contract §6.3). Deletion is additionally confined to this attachment's own
+     * `pdf_cache/<KEY>/` directory: a corrupt DB path pointing at another key's file (or at
+     * staging data outside the key directory) may have its stale cache columns cleared, but the
+     * file itself is never deleted. Never call [PdfCacheManager.removeAttachmentCache] here.
+     */
+    private suspend fun targetedInvalidateCachedFile(
+        safeKey: String,
+        attachment: AttachmentEntity,
+        file: File,
+        reason: String
+    ) {
+        val safeFile = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, file)
+        }.getOrNull() ?: return
+
+        val insideKeyDir = isInsideAttachmentKeyDir(safeKey, safeFile)
+
+        // The file is going away (or its row stops pointing at it): drop any memoized digest.
+        invalidateCachedDigest(safeFile.absolutePath)
+
+        if (insideKeyDir) {
+            val deleted = runCatching { safeFile.isFile && safeFile.delete() }.getOrDefault(false)
+            if (deleted) {
+                PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, safeFile.parentFile)
+            }
+        } else {
+            // Contract §6.3: never delete anything outside this attachment's key directory.
+            Log.w(TAG, "Refusing to delete a cached file outside the attachment key directory")
+        }
+
+        runCatching {
+            metadataStore.clearAttachmentCache(safeKey)
+            val parentItemKey = attachment.parentItemKey
+                ?: runCatching { metadataStore.getAttachmentByKey(safeKey)?.parentItemKey }.getOrNull()
+            parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+        }
+        runCatching {
+            SafeCrashRecorder.leaveBreadcrumb(
+                if (insideKeyDir) "onedrive_cache_invalidated_$reason" else "onedrive_cache_invalidated_${reason}_outside_key"
+            )
+        }
+    }
+
+    /**
+     * `true`/`false` for a verified (mis)match; `null` when the file could not be hashed.
+     *
+     * The digest is the only expensive part of a cache hit, so it is (a) always computed on
+     * [ioDispatcher] and never on the caller's (possibly main) thread, (b) cached per unchanged
+     * `(canonical path, size, mtime)` fingerprint by [Md5VerificationMemo], and (c) interruptible:
+     * the per-chunk loop checks coroutine/operation cancellation, so a replaced reader-switch task
+     * stops reading a large PDF instead of finishing the hash for a session nobody will open.
+     */
+    private suspend fun cachedFileMatchesExpectedMd5(
+        file: File,
+        expectedMd5: String?,
+        operation: ActiveOperation? = null,
+        safeKey: String? = null
+    ): Boolean? {
+        if (expectedMd5 == null) return true
+        val canonicalPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        val sizeBytes = file.length()
+        val lastModified = file.lastModified()
+        md5Memo.cachedMd5(canonicalPath, sizeBytes, lastModified)?.let { cached ->
+            return cached.equals(expectedMd5, ignoreCase = true)
+        }
+        val actual = computeFileMd5OffMain(file, operation, safeKey) ?: return null
+        // Only remember the digest for the fingerprint it was actually read under.
+        if (file.length() == sizeBytes && file.lastModified() == lastModified) {
+            md5Memo.recordVerification(canonicalPath, sizeBytes, lastModified, actual)
+        }
+        return actual.equals(expectedMd5, ignoreCase = true)
+    }
+
+    /** Full-file MD5 read on [ioDispatcher], cancellable between chunks; `null` on read failure. */
+    private suspend fun computeFileMd5OffMain(
+        file: File,
+        operation: ActiveOperation?,
+        safeKey: String?
+    ): String? = withContext(ioDispatcher) {
+        try {
+            onDigestReadStarted?.invoke(file)
+            val digest = MessageDigest.getInstance("MD5")
+            val buffer = ByteArray(16 * 1024)
+            FileInputStream(file).use { input ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (operation != null && safeKey != null) {
+                        ensureOperationActive(operation, safeKey)
+                    }
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    if (read > 0) digest.update(buffer, 0, read)
+                }
+            }
+            digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xFF) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * [recordOpen] is `false` for a collection prefetch, which must not look like a read.
+     * [protectedAttachmentKeys] is added to the protection of every eviction pass this download
+     * triggers, so a batch that fills the cache cannot evict the PDF the reader is showing.
+     */
+    private suspend fun downloadFromOneDriveLocked(
+        safeKey: String,
+        attachment: AttachmentEntity,
+        operation: ActiveOperation,
+        recordOpen: Boolean,
+        protectedAttachmentKeys: Set<String>
+    ): Result<File> {
+        val handle = ActiveDownloadHandle(safeKey)
+        activeDownloads[safeKey] = handle
+        operation.attachHandle(handle)
+        // Coalesces the burst of per-chunk `Downloading` copies; terminal states bypass it.
+        val progressGate = DownloadProgressGate(progressStateIntervalMs)
+        var partFile: File? = null
+        var attachmentDir: File? = null
+        var committedTarget: File? = null
+
+        return try {
+            ensureOperationActive(operation, safeKey)
+            updateState(safeKey, DownloadState.Downloading(safeKey, bytesRead = 0L, totalBytes = -1L))
+
+            var accessToken = authService.getValidAccessToken().getOrElse { err ->
+                val message = safeDownloadFailureMessage(err, strings)
+                updateState(safeKey, DownloadState.Failed(safeKey, message, isNotFound = false))
+                val safeErr = if (err is OneDriveAuthException) err else SafeDownloadException(message)
+                return Result.failure(safeErr)
+            }
+
+            var retriedAuth = false
+            var resolveResult = graphClient.resolveDriveItem(
+                accessToken = accessToken,
+                basePath = prefs.oneDriveBasePath,
+                attachment = attachment,
+                handle = handle
+            )
+
+            if (resolveResult is GraphResolveResult.Unauthorized) {
+                retriedAuth = true
+                accessToken = authService.forceRefreshAccessToken().getOrElse { err ->
+                    val msg = safeDownloadFailureMessage(err, strings)
+                    updateState(safeKey, DownloadState.Failed(safeKey, msg, isNotFound = false))
+                    val safeErr = if (err is OneDriveAuthException) err else safeDownloadException(err, msg)
+                    return Result.failure(safeErr)
+                }
+                resolveResult = graphClient.resolveDriveItem(
+                    accessToken = accessToken,
+                    basePath = prefs.oneDriveBasePath,
+                    attachment = attachment,
+                    handle = handle
+                )
+            }
+
+            // Graph throttling (HTTP 429/503) on the metadata lookup: wait once, honouring the
+            // server's Retry-After up to [maxThrottleWaitSeconds], then retry the lookup. If the
+            // server asks for more than the cap we do NOT shorten the wait - the retry is skipped
+            // and the throttled failure surfaces. A second throttle answer falls through to the
+            // Error branch below with a static "too many requests" message.
+            var throttledResolveRetries = 0
+            while (true) {
+                val throttleError = resolveResult as? GraphResolveResult.Error ?: break
+                val isThrottled = (throttleError.httpCode ?: 0) in OneDriveGraphClient.THROTTLE_HTTP_CODES
+                if (!isThrottled || throttledResolveRetries >= MAX_THROTTLED_RESOLVE_RETRIES) break
+                val waitMs = throttleWaitMillis(
+                    retryAfterSeconds = throttleError.retryAfterSeconds,
+                    maxWaitSeconds = maxThrottleWaitSeconds
+                ) ?: break
+                throttledResolveRetries++
+                runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_throttle_wait:$throttledResolveRetries") }
+                progressGate.reset()
+                updateState(safeKey, DownloadState.Downloading(safeKey, bytesRead = 0L, totalBytes = -1L))
+                awaitCancellableRetryDelay(
+                    waitMs = waitMs,
+                    safeKey = safeKey,
+                    handle = handle,
+                    operation = operation,
+                    reason = DownloadWaitReason.THROTTLED,
+                    attempt = throttledResolveRetries
+                )
+                resolveResult = graphClient.resolveDriveItem(
+                    accessToken = accessToken,
+                    basePath = prefs.oneDriveBasePath,
+                    attachment = attachment,
+                    handle = handle
+                )
+            }
+
+            val driveItem = when (resolveResult) {
+                is GraphResolveResult.Found -> resolveResult.item
+                is GraphResolveResult.NotFound -> {
+                    val safeNotFoundMsg = SecretRedactor.redactText(resolveResult.message)
+                    updateState(safeKey, DownloadState.Failed(safeKey, safeNotFoundMsg, isNotFound = true))
+                    // Keep the reason-specific text (e.g. WRONG_NAME_ONLY's actual candidates)
+                    // visible to the reader snackbar, not only in the inline detail banner.
+                    return Result.failure(SafeAttachmentNotFoundException(safeNotFoundMsg))
+                }
+                is GraphResolveResult.Unauthorized -> {
+                    val msg = strings[R.string.data_onedrive_file_auth_expired_open_settings]
+                    updateState(safeKey, DownloadState.Failed(safeKey, msg, isNotFound = false))
+                    return Result.failure(OneDriveAuthException(msg, oauthError = "session_expired", requiresReauth = true))
+                }
+                is GraphResolveResult.Error -> {
+                    val isThrottled = (resolveResult.httpCode ?: 0) in OneDriveGraphClient.THROTTLE_HTTP_CODES
+                    val safeErrMsg = if (isThrottled) {
+                        strings[R.string.data_onedrive_file_resolve_throttled]
+                    } else {
+                        SecretRedactor.redactText(resolveResult.message)
+                            .ifBlank { strings[R.string.data_onedrive_file_resolve_failed] }
+                    }
+                    updateState(safeKey, DownloadState.Failed(safeKey, safeErrMsg, isNotFound = false))
+                    return Result.failure(SafeDownloadException(safeErrMsg))
+                }
+            }
+
+            if (handle.isCancelled || operation.isCancelled) {
+                throw DownloadCancelledException(safeKey)
+            }
+
+            if (!cacheRootDir.exists()) {
+                cacheRootDir.mkdirs()
+            }
+            val resolvedAttachmentDir = OneDrivePathEncoder.ensureWithinDirectory(
+                cacheRootDir,
+                File(cacheRootDir, safeKey)
+            )
+            attachmentDir = resolvedAttachmentDir
+            if (!resolvedAttachmentDir.exists() && !resolvedAttachmentDir.mkdirs()) {
+                throw IOException("Unable to create PDF cache directory for $safeKey")
+            }
+            // Reap `.part` leftovers from an earlier process death before staging a new file. Runs
+            // on the IO dispatcher (never on the caller's main thread) and only inside this key's
+            // own app-private cache directory.
+            cleanupOrphanPartFiles(safeKey, emptySet())
+
+            val preferredName = driveItem.name.ifBlank { attachment.filename }
+            val safeLocalFilename = OneDrivePathEncoder.sanitizeLocalFilename(
+                filename = preferredName,
+                fallbackKey = safeKey,
+                isPdf = attachment.isPdf()
+            )
+            val targetFile = OneDrivePathEncoder.ensureWithinDirectory(
+                cacheRootDir,
+                File(resolvedAttachmentDir, safeLocalFilename)
+            )
+            val tempPartFile = OneDrivePathEncoder.ensureWithinDirectory(
+                cacheRootDir,
+                File(resolvedAttachmentDir, "$safeLocalFilename.${UUID.randomUUID().toString().take(8)}.part")
+            )
+            partFile = tempPartFile
+            operation.partFile = tempPartFile
+
+            val progressReporter: (Long, Long) -> Unit = { bytesRead, totalBytes ->
+                if (!handle.isCancelled && !operation.isCancelled &&
+                    progressGate.shouldPublish(bytesRead, totalBytes)
+                ) {
+                    updateState(
+                        safeKey,
+                        DownloadState.Downloading(
+                            attachmentKey = safeKey,
+                            bytesRead = bytesRead,
+                            totalBytes = totalBytes
+                        )
+                    )
+                }
+            }
+
+            // One full download attempt, including the pre-signed URL -> authenticated /content ->
+            // token-refresh fallback chain. Kept as a local suspend function so the bounded
+            // transient-retry loop below can replay the WHOLE chain from scratch; every replay
+            // deletes the partial .part file first (no Range/resume: server support is unverified).
+            suspend fun runDownloadAttempt(): Result<Long> {
+                return try {
+                    Result.success(
+                        graphClient.downloadToPartFile(
+                            item = driveItem,
+                            accessToken = accessToken,
+                            partFile = tempPartFile,
+                            handle = handle,
+                            forceContentEndpoint = false,
+                            onProgress = progressReporter
+                        )
+                    )
+                } catch (_: PreSignedUrlExpiredException) {
+                    // Pre-signed @microsoft.graph.downloadUrl returned 401/403 (e.g. expired);
+                    // fall back to authenticated /me/drive/items/{id}/content, refreshing token on 401.
+                    cleanupFileQuietly(tempPartFile)
+                    try {
+                        Result.success(
+                            graphClient.downloadToPartFile(
+                                item = driveItem,
+                                accessToken = accessToken,
+                                partFile = tempPartFile,
+                                handle = handle,
+                                forceContentEndpoint = true,
+                                onProgress = progressReporter
+                            )
+                        )
+                    } catch (unauth: GraphUnauthorizedException) {
+                        if (!retriedAuth) {
+                            retriedAuth = true
+                            cleanupFileQuietly(tempPartFile)
+                            accessToken = authService.forceRefreshAccessToken().getOrElse { err ->
+                                val msg = safeDownloadFailureMessage(err, strings)
+                                updateState(safeKey, DownloadState.Failed(safeKey, msg, isNotFound = false))
+                                val safeErr = if (err is OneDriveAuthException) err else safeDownloadException(err, msg)
+                                return Result.failure(safeErr)
+                            }
+                            Result.success(
+                                graphClient.downloadToPartFile(
+                                    item = driveItem,
+                                    accessToken = accessToken,
+                                    partFile = tempPartFile,
+                                    handle = handle,
+                                    forceContentEndpoint = true,
+                                    onProgress = progressReporter
+                                )
+                            )
+                        } else {
+                            throw unauth
+                        }
+                    }
+                } catch (unauth: GraphUnauthorizedException) {
+                    if (!retriedAuth) {
+                        retriedAuth = true
+                        cleanupFileQuietly(tempPartFile)
+                        accessToken = authService.forceRefreshAccessToken().getOrElse { err ->
+                            val msg = safeDownloadFailureMessage(err, strings)
+                            updateState(safeKey, DownloadState.Failed(safeKey, msg, isNotFound = false))
+                            val safeErr = if (err is OneDriveAuthException) err else safeDownloadException(err, msg)
+                            return Result.failure(safeErr)
+                        }
+                        Result.success(
+                            graphClient.downloadToPartFile(
+                                item = driveItem,
+                                accessToken = accessToken,
+                                partFile = tempPartFile,
+                                handle = handle,
+                                forceContentEndpoint = true,
+                                onProgress = progressReporter
+                            )
+                        )
+                    } else {
+                        throw unauth
+                    }
+                }
+            }
+
+            // Bounded whole-file retry for transient transport failures (socket timeout/reset,
+            // "unexpected end of stream") and Graph throttling (429/503, honouring Retry-After).
+            // Terminal failures - auth, other HTTP statuses, path validation, cancellation - are
+            // re-thrown untouched to the existing catch chain below.
+            var bytesDownloaded = 0L
+            var attempt = 0
+            while (true) {
+                attempt++
+                try {
+                    bytesDownloaded = runDownloadAttempt().getOrElse { return Result.failure(it) }
+                    break
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    val delayMs = transientDownloadRetryDelayMs(t, maxThrottleWaitSeconds)
+                    if (delayMs == null || attempt >= MAX_TRANSIENT_DOWNLOAD_ATTEMPTS ||
+                        handle.isCancelled || operation.isCancelled
+                    ) {
+                        throw t
+                    }
+                    cleanupFileQuietly(tempPartFile)
+                    runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_download_retry:$attempt") }
+                    progressGate.reset()
+                    updateState(safeKey, DownloadState.Downloading(safeKey, bytesRead = 0L, totalBytes = -1L))
+                    awaitCancellableRetryDelay(
+                        waitMs = delayMs,
+                        safeKey = safeKey,
+                        handle = handle,
+                        operation = operation,
+                        reason = if (isThrottleFailure(t)) {
+                            DownloadWaitReason.THROTTLED
+                        } else {
+                            DownloadWaitReason.TRANSIENT
+                        },
+                        attempt = attempt
+                    )
+                }
+            }
+
+            if (handle.isCancelled || operation.isCancelled) {
+                throw DownloadCancelledException(safeKey)
+            }
+            if (!tempPartFile.exists() || bytesDownloaded <= 0L) {
+                throw IOException("Downloaded file is empty")
+            }
+
+            val previousPath = runCatching { metadataStore.getAttachmentByKey(safeKey)?.localCachePath }
+                .getOrNull()
+                ?: attachment.localCachePath
+
+            atomicMoveFile(tempPartFile, targetFile)
+            partFile = null
+            operation.partFile = null
+            committedTarget = targetFile
+            // A freshly written file must never be validated against a memo entry for an older copy.
+            invalidateCachedDigest(targetFile.absolutePath)
+
+            // Remove the previous cached file for this key if the remote filename changed. Like
+            // the sibling sweep below, deletion is confined to this attachment's key directory
+            // so a stale/corrupt path can never remove another attachment's matched cache or
+            // user-visible data (contract §7, §6.3).
+            val targetCanonical = runCatching { targetFile.canonicalFile }.getOrNull()
+            if (!previousPath.isNullOrBlank()) {
+                val previousFile = runCatching {
+                    OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(previousPath))
+                }.getOrNull()
+                val sameTarget = previousFile != null && runCatching {
+                    previousFile.canonicalFile == targetCanonical
+                }.getOrDefault(false)
+                val insideKeyDir = previousFile != null &&
+                    (previousFile.path == resolvedAttachmentDir.path ||
+                        previousFile.path.startsWith(resolvedAttachmentDir.path + File.separator))
+                if (previousFile != null && insideKeyDir && !sameTarget && previousFile.isFile) {
+                    runCatching { previousFile.delete() }
+                }
+            }
+            resolvedAttachmentDir.listFiles()?.forEach { sibling ->
+                if (sibling.isFile && !sibling.name.endsWith(".part", ignoreCase = true)) {
+                    val isTarget = runCatching { sibling.canonicalFile == targetCanonical }.getOrDefault(false)
+                    if (!isTarget) {
+                        runCatching { sibling.delete() }
+                    }
+                }
+            }
+
+            // A cancel/clear that landed during the move/sweep must not publish a cache pointer.
+            if (handle.isCancelled || operation.isCancelled) {
+                throw DownloadCancelledException(safeKey)
+            }
+
+            val finalSize = targetFile.length()
+            // `0L` keeps the recorded open time when this is a prefetch, not a read.
+            val now = if (recordOpen) clock() else 0L
+            metadataStore.updateAttachmentCache(
+                attachmentKey = safeKey,
+                localCachePath = targetFile.absolutePath,
+                remoteETag = driveItem.eTag,
+                cachedSizeBytes = finalSize,
+                lastOpenedAt = now
+            )
+            attachment.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+
+            if (handle.isCancelled || operation.isCancelled) {
+                // The clear/cancel raced the commit above. Remove both the pointer and the file so
+                // a download that outlived the wipe cannot resurrect the cached attachment.
+                rollbackCommittedCachePointer(safeKey, targetFile.absolutePath, attachment.parentItemKey)
+                cleanupFileQuietly(targetFile)
+                committedTarget = null
+                throw DownloadCancelledException(safeKey)
+            }
+            committedTarget = null
+
+            // Trigger LRU eviction while protecting the newly cached attachment. The pass is
+            // coalesced with the commits around it (a prefetch downloads many files back to back);
+            // explicit `PdfCacheManager.evictIfNeeded` / the prefetch's final pass still always scan.
+            runCatching {
+                val outcome = PdfCacheEvictor.evictAfterCommit(
+                    cacheRootDir = cacheRootDir,
+                    metadataStore = metadataStore,
+                    limitBytes = cacheLimitProvider(),
+                    protectedAttachmentKey = safeKey,
+                    committedBytes = finalSize,
+                    additionalProtectedAttachmentKeys = protectedAttachmentKeys
+                )
+                // Evicted files must not keep a `Cached` badge. The just-downloaded key is
+                // protected and therefore never in `evictedKeys`.
+                outcome?.let { invalidateCachedStates(it.evictedKeys) }
+            }.onFailure { err ->
+                Log.w(TAG, "Post-download LRU eviction failed: ${err.javaClass.simpleName}")
+            }
+
+            if (!isReadableLocalFile(targetFile)) {
+                // The file vanished/was truncated between the atomic move and this publish (e.g. an
+                // external cleaner): never advertise it as cached.
+                updateState(safeKey, DownloadState.Idle)
+                return Result.failure(
+                    SafeDownloadException(strings[R.string.data_onedrive_file_cached_file_unreadable])
+                )
+            }
+            resolutionSources[safeKey] = AttachmentResolutionSource.DOWNLOAD
+            updateState(safeKey, DownloadState.Cached(safeKey, targetFile, targetFile.length()))
+            Result.success(targetFile)
+        } catch (cancelled: DownloadCancelledException) {
+            cleanupFileQuietly(partFile)
+            cleanupFileQuietly(committedTarget)
+            PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
+            updateState(safeKey, DownloadState.Idle)
+            Result.failure(cancelled)
+        } catch (ce: CancellationException) {
+            handle.cancel()
+            cleanupFileQuietly(partFile)
+            cleanupFileQuietly(committedTarget)
+            PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
+            updateState(safeKey, DownloadState.Idle)
+            throw ce
+        } catch (ioe: IOException) {
+            cleanupFileQuietly(partFile)
+            cleanupFileQuietly(committedTarget)
+            PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
+            if (handle.isCancelled || operation.isCancelled) {
+                updateState(safeKey, DownloadState.Idle)
+                Result.failure(DownloadCancelledException(safeKey))
+            } else {
+                SafeCrashRecorder.recordNonFatal("onedrive_download_io", ioe)
+                runCatching { Log.w(TAG, "OneDrive download I/O failed: ${ioe.javaClass.simpleName}") }
+                val msg = safeDownloadFailureMessage(ioe, strings)
+                updateState(safeKey, DownloadState.Failed(safeKey, msg, isNotFound = false))
+                val safeErr = if (ioe is OneDriveAuthException) ioe else safeDownloadException(ioe, msg)
+                Result.failure(safeErr)
+            }
+        } catch (t: Throwable) {
+            cleanupFileQuietly(partFile)
+            cleanupFileQuietly(committedTarget)
+            PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
+            SafeCrashRecorder.recordNonFatal("onedrive_download_unexpected", t)
+            runCatching { Log.w(TAG, "OneDrive download failed unexpectedly: ${t.javaClass.simpleName}") }
+            val msg = safeDownloadFailureMessage(t, strings)
+            updateState(safeKey, DownloadState.Failed(safeKey, msg, isNotFound = false))
+            Result.failure(safeDownloadException(t, msg))
+        } finally {
+            operation.partFile = null
+            clearWaitNotice(safeKey)
+            activeDownloads.remove(safeKey, handle)
+        }
+    }
+
+    /**
+     * Sleeps for [waitMs] in slices so a cancel or "clear all", which only flips
+     * [ActiveDownloadHandle.isCancelled] / [ActiveOperation.isCancelled] instead of cancelling the
+     * coroutine job, is observed promptly. A 60s Retry-After still lasts the full 60s for an active
+     * request, but a user cancel is honoured within [RETRY_DELAY_CANCEL_POLL_MS] instead of after
+     * the whole backoff.
+     *
+     * While waiting it publishes a [DownloadWaitNotice] with the reason and the remaining time, so
+     * observers are not limited to a `Downloading(0, -1)` state ("no bytes, unknown total") for up
+     * to two minutes. The notice is cleared as soon as the wait ends, by any exit path.
+     */
+    private suspend fun awaitCancellableRetryDelay(
+        waitMs: Long,
+        safeKey: String,
+        handle: ActiveDownloadHandle,
+        operation: ActiveOperation,
+        reason: DownloadWaitReason,
+        attempt: Int
+    ) {
+        val notice = DownloadWaitNotice(
+            attachmentKey = safeKey,
+            reason = reason,
+            attempt = attempt,
+            totalMillis = waitMs,
+            remainingMillis = waitMs
+        )
+        publishWaitNotice(notice)
+        var shownSeconds = waitRemainingSeconds(waitMs)
+        try {
+            var remainingMs = waitMs
+            while (remainingMs > 0L) {
+                if (handle.isCancelled || operation.isCancelled) {
+                    throw DownloadCancelledException(safeKey)
+                }
+                currentCoroutineContext().ensureActive()
+                val sliceMs = minOf(remainingMs, RETRY_DELAY_CANCEL_POLL_MS)
+                delay(sliceMs)
+                remainingMs -= sliceMs
+                // Update at whole-second granularity: the label rounds up, and a 500 ms copy rate
+                // would re-render the whole map twice a second for no visible change.
+                val seconds = waitRemainingSeconds(remainingMs)
+                if (remainingMs > 0L && seconds != shownSeconds) {
+                    publishWaitNotice(notice.copy(remainingMillis = remainingMs))
+                    shownSeconds = seconds
+                }
+            }
+            if (handle.isCancelled || operation.isCancelled) {
+                throw DownloadCancelledException(safeKey)
+            }
+        } finally {
+            clearWaitNotice(safeKey)
+        }
+    }
+
+    private fun updateState(attachmentKey: String, state: DownloadState) {
+        _downloadStates.update { current ->
+            if (state is DownloadState.Idle) {
+                current - attachmentKey
+            } else {
+                current + (attachmentKey to state)
+            }
+        }
+        // A terminal state means there is no wait to describe any more.
+        if (state !is DownloadState.Downloading) {
+            clearWaitNotice(attachmentKey)
+        }
+    }
+
+    private fun publishWaitNotice(notice: DownloadWaitNotice) {
+        _downloadWaitNotices.update { current -> current + (notice.attachmentKey to notice) }
+    }
+
+    private fun clearWaitNotice(attachmentKey: String) {
+        _downloadWaitNotices.update { current ->
+            if (attachmentKey in current) current - attachmentKey else current
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // CachedDigestMemoInvalidator (cache deletion keeps the MD5 memo honest)
+    // -------------------------------------------------------------------------
+
+    override fun invalidateCachedDigest(path: String) {
+        md5Memo.invalidate(path)
+        runCatching { md5Memo.invalidate(File(path).canonicalPath) }
+    }
+
+    override fun invalidateCachedDigestsUnder(directory: File) {
+        md5Memo.invalidateUnder(directory)
+    }
+
+    override fun invalidateAllCachedDigests() {
+        md5Memo.clear()
+    }
+
+    private fun atomicMoveFile(source: File, target: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
+        }
+    }
+
+    private fun cleanupFileQuietly(file: File?) {
+        if (file == null) return
+        runCatching {
+            if (file.exists()) file.delete()
+        }
+    }
+
+    companion object {
+        private const val TAG = "OneDriveFileManager"
+        private val MD5_HEX_REGEX = Regex("^[0-9a-fA-F]{32}$")
+
+        /** Total attempts per download (1 initial + 1 whole-file replay) for transient failures. */
+        internal const val MAX_TRANSIENT_DOWNLOAD_ATTEMPTS = 2
+        /** Extra metadata lookups after a throttled (429/503) answer. */
+        internal const val MAX_THROTTLED_RESOLVE_RETRIES = 1
+        internal const val DEFAULT_TRANSIENT_RETRY_DELAY_MS = 1_000L
+        internal const val DEFAULT_THROTTLE_WAIT_SECONDS = 5L
+
+        /**
+         * Default ceiling for one `Retry-After` wait. Above this the retry is abandoned instead of
+         * shortening the server's wait, so a request is never re-sent before its Retry-After.
+         */
+        internal const val DEFAULT_MAX_THROTTLE_WAIT_SECONDS = 120L
+
+        /** Cancellation/clear is polled at this granularity while waiting out a backoff. */
+        internal const val RETRY_DELAY_CANCEL_POLL_MS = 500L
+
+        /** Age before a cached `.part` file is treated as an orphan from a dead process. */
+        private const val ORPHAN_PART_MIN_AGE_MS = 10 * 60 * 1000L
+
+        /**
+         * Resolves the wait for one Graph 429/503 answer.
+         *
+         * Returns the server's `Retry-After` in milliseconds (default
+         * [DEFAULT_THROTTLE_WAIT_SECONDS] when the header is absent/unparseable, floored at 1s), or
+         * **null when the server asks for more than [maxWaitSeconds]**. Null means "do not retry":
+         * waiting less than the server asked would re-send too early, which only prolongs the
+         * throttle, so the caller surfaces the throttled failure instead.
+         */
+        internal fun throttleWaitMillis(
+            retryAfterSeconds: Long?,
+            maxWaitSeconds: Long
+        ): Long? {
+            val requestedSeconds = (retryAfterSeconds ?: DEFAULT_THROTTLE_WAIT_SECONDS)
+                .coerceAtLeast(1L)
+            if (requestedSeconds > maxWaitSeconds.coerceAtLeast(1L)) return null
+            return requestedSeconds * 1000L
+        }
+
+        /**
+         * Classifies a download failure into a bounded replay delay, or null when the failure is
+         * terminal and must surface to the user unchanged.
+         *
+         * - Graph throttle (429/503): the full `Retry-After` (default 5s, floored at 1s) as long as
+         *   it fits within [maxThrottleWaitSeconds]; a longer server wait is terminal, never a
+         *   shortened early re-send.
+         * - Other explicit HTTP statuses, auth/expired-URL errors, path errors and not-found: terminal.
+         * - Plain transport [IOException] (timeout, reset, truncated body): fixed 1s.
+         * - Anything else (including [DownloadCancelledException], a [CancellationException]): terminal.
+         */
+        internal fun transientDownloadRetryDelayMs(
+            t: Throwable,
+            maxThrottleWaitSeconds: Long = DEFAULT_MAX_THROTTLE_WAIT_SECONDS
+        ): Long? = when {
+            t is GraphDownloadHttpException &&
+                t.httpCode in OneDriveGraphClient.THROTTLE_HTTP_CODES ->
+                throttleWaitMillis(t.retryAfterSeconds, maxThrottleWaitSeconds)
+            t is GraphDownloadHttpException -> null
+            t is PreSignedUrlExpiredException ||
+                t is GraphUnauthorizedException ||
+                t is OneDriveAuthException ||
+                t is SafeDownloadException ||
+                t is FileNotFoundException -> null
+            t is IOException -> DEFAULT_TRANSIENT_RETRY_DELAY_MS
+            else -> null
+        }
+
+        internal fun isValidMd5Hex(value: String?): Boolean =
+            !value.isNullOrBlank() && MD5_HEX_REGEX.matches(value.trim())
+
+        /**
+         * The only definition of "this file is really offline-usable": a regular file that exists,
+         * is readable and is not zero-length. Every `DownloadState.Cached` publication and every
+         * "已离线" badge is derived from this check (on an IO dispatcher, never during composition).
+         */
+        internal fun isReadableLocalFile(file: File?): Boolean {
+            if (file == null) return false
+            return runCatching {
+                file.exists() && file.isFile && file.canRead() && file.length() > 0L
+            }.getOrDefault(false)
+        }
+
+    /**
+     * Contract §6.2 cache-name check: the cached basename must have R1/R2/R3/R4 name evidence
+     * against the sanitized expected local name. This deliberately keeps the legacy R4
+     * (stem-containment) relation: an already downloaded `Paper_v2.pdf` from an older build stays
+     * usable offline even though new automatic selection refuses similar-only names.
+     * `<KEY>.pdf` fallback names never count as evidence for a named attachment. Callers must
+     * return no cached file at all when `attachment.filename` is blank (no name basis).
+     */
+    internal fun isCacheNameCompatible(
+        expectedLocalName: String,
+        cachedName: String,
+        safeKey: String
+    ): Boolean {
+        if (isKeyFallbackName(cachedName, safeKey)) return false
+        return AttachmentNameMatcher.rankForCache(expectedLocalName, cachedName) != NameMatchRank.NONE
+    }
+
+        private fun firstValidMd5Hex(vararg candidates: String?): String? =
+            candidates.firstNotNullOfOrNull { value ->
+                value?.trim()?.takeIf { isValidMd5Hex(it) }
+            }
+
+        internal fun computeFileMd5Hex(file: File): String {
+            val digest = MessageDigest.getInstance("MD5")
+            val buffer = ByteArray(16 * 1024)
+            FileInputStream(file).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    if (read > 0) digest.update(buffer, 0, read)
+                }
+            }
+            return digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xFF) }
+        }
+
+        fun checkLocalMirrorStatus(
+            context: Context,
+            mirrorPath: String,
+            strings: AppStrings
+        ): LocalMirrorStatus {
+            val trimmed = mirrorPath.trim()
+            if (trimmed.isEmpty()) return LocalMirrorStatus.Disabled
+
+            if (trimmed.startsWith("content://", ignoreCase = true)) {
+                val uri = runCatching { Uri.parse(trimmed) }.getOrNull()
+                    ?: return LocalMirrorStatus.SafPermissionRevoked(trimmed)
+                val displayLabel = formatSafTreeLabel(uri, strings)
+                val hasPermission = runCatching {
+                    context.contentResolver.persistedUriPermissions.any {
+                        it.uri == uri && it.isReadPermission
+                    }
+                }.getOrDefault(false)
+                if (!hasPermission) {
+                    return LocalMirrorStatus.SafPermissionRevoked(displayLabel)
+                }
+                // A persisted grant is not proof the tree is still usable: the provider may have
+                // been removed/disabled, the volume unmounted, or the folder deleted. Query the
+                // tree root document (on the caller's IO dispatcher) before claiming access.
+                val reachable = runCatching {
+                    val rootDocId = DocumentsContract.getTreeDocumentId(uri)
+                    val rootUri = DocumentsContract.buildDocumentUriUsingTree(uri, rootDocId)
+                    context.contentResolver.query(
+                        rootUri,
+                        arrayOf(
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE
+                        ),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor -> cursor.moveToFirst() } ?: false
+                }.getOrDefault(false)
+                return if (reachable) {
+                    LocalMirrorStatus.SafAccessible(displayLabel)
+                } else {
+                    Log.w(TAG, "SAF local mirror grant exists but the tree root is not queryable")
+                    LocalMirrorStatus.SafUnavailable(displayLabel)
+                }
+            }
+
+            val dir = File(trimmed)
+            return if (dir.exists() && dir.isDirectory && dir.canRead()) {
+                LocalMirrorStatus.DirectAccessible(trimmed)
+            } else {
+                LocalMirrorStatus.DirectUnreadable(trimmed)
+            }
+        }
+
+        fun formatSafTreeLabel(uri: Uri, strings: AppStrings): String {
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+                ?: uri.lastPathSegment
+                ?: uri.toString()
+            return if (docId.startsWith("primary:", ignoreCase = true)) {
+                strings.format(R.string.data_onedrive_file_internal_storage_path, docId.substringAfter(':'))
+            } else {
+                docId
+            }
+        }
+    }
+}

@@ -1,0 +1,220 @@
+package io.github.lionelsy.zoteroreader.util
+
+import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthException
+import io.github.lionelsy.zoteroreader.data.onedrive.SafeDownloadException
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class SafeCrashRecorderTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @After
+    fun tearDown() {
+        SafeCrashRecorder.clearBreadcrumbsForTest()
+    }
+
+    @Test
+    fun sanitize_redactsApiKeysBearerTokensJwtsQueryParamsEmailsPathsAndBase64() {
+        val raw = """
+            Header Zotero-API-Key: ZOTERO_SUPER_SECRET_9999
+            Authorization: Bearer live_access_token_xyz123
+            JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+            URL https://public.bn.files.1drv.com/dl?code=AUTH_CODE_777&state=CSRF_STATE_888&token=TOK_111&sig=SIG_222&tempauth=SAS_333&api_key=K_444&ok=keep_me
+            JSON {"access_token":"JSON_ACC_555","refresh_token":"JSON_REF_666","code_verifier":"VERIFIER_777"}
+            TruncatedJSON {"access_token":"TRUNCATED_TOK_888
+            Email researcher.ada@university.edu
+            Img data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==
+            Path1 /data/user/0/io.github.lionelsy.zoteroreader/files/pdf_cache/KEY1/paper.pdf
+            Path2 /storage/emulated/0/Download/private_notes.pdf
+            Explicit CUSTOM_RAW_KEY_42
+        """.trimIndent()
+
+        val sanitized = SafeCrashRecorder.sanitize(raw, extraSecrets = listOf("CUSTOM_RAW_KEY_42"))
+
+        val forbiddenSecrets = listOf(
+            "ZOTERO_SUPER_SECRET_9999",
+            "live_access_token_xyz123",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "AUTH_CODE_777",
+            "CSRF_STATE_888",
+            "TOK_111",
+            "SIG_222",
+            "SAS_333",
+            "K_444",
+            "JSON_ACC_555",
+            "JSON_REF_666",
+            "VERIFIER_777",
+            "TRUNCATED_TOK_888",
+            "researcher.ada@university.edu",
+            "iVBORw0KGgoAAAANSUhEUg",
+            "/data/user/0/io.github.lionelsy.zoteroreader",
+            "/storage/emulated/0/Download",
+            "CUSTOM_RAW_KEY_42"
+        )
+        for (secret in forbiddenSecrets) {
+            assertFalse("Sanitized output must not contain secret: $secret\nOutput:\n$sanitized", sanitized.contains(secret))
+        }
+
+        assertTrue("Non-sensitive query parameter should be preserved", sanitized.contains("ok=keep_me"))
+        assertFalse("Redacted placeholder must not get double-bracketed", sanitized.contains("[REDACTED]]"))
+    }
+
+    @Test
+    fun formatCrashReport_preservesExceptionChainAndAppFrames_whileRedactingSecrets() {
+        val rootCause = IllegalArgumentException(
+            "Callback failed: zoterood://oauth/callback?code=SECRET_CODE_123&sig=SECRET_SIG_456&token=SECRET_TOK_789"
+        )
+        val topException = IllegalStateException(
+            "Request failed with Authorization: Bearer SECRET_BEARER_999",
+            rootCause
+        )
+
+        val report = SafeCrashRecorder.formatCrashReport(
+            threadName = "main",
+            throwable = topException
+        )
+
+        assertTrue(report.contains("java.lang.IllegalStateException"))
+        assertTrue(report.contains("Caused by: java.lang.IllegalArgumentException"))
+        assertTrue(report.contains("io.github.lionelsy.zoteroreader.util.SafeCrashRecorderTest"))
+        assertFalse(report.contains("SECRET_CODE_123"))
+        assertFalse(report.contains("SECRET_SIG_456"))
+        assertFalse(report.contains("SECRET_TOK_789"))
+        assertFalse(report.contains("SECRET_BEARER_999"))
+    }
+
+    @Test
+    fun recordReadAndClearLastCrash_enforces16KbUtf8CapAndClearsCleanly() {
+        val crashFile = File(tempFolder.root, SafeCrashRecorder.CRASH_FILE_NAME)
+
+        // Build a large synthetic exception with multi-byte UTF-8 characters and many stack frames.
+        val syntheticFrames = Array(200) { idx ->
+            StackTraceElement(
+                "io.github.lionelsy.zoteroreader.synthetic.VeryLongDiagnosticClassNameForTestingUtf8Truncation中文$idx",
+                "renderLargeLibraryItemRowNumber$idx",
+                "SyntheticSourceFile$idx.kt",
+                idx + 1
+            )
+        }
+        val hugeException = RuntimeException("启动异常中文描述_" + "甲乙丙丁".repeat(400)).apply {
+            stackTrace = syntheticFrames
+        }
+
+        SafeCrashRecorder.recordCrashToFile(
+            crashFile = crashFile,
+            threadName = "main",
+            throwable = hugeException
+        )
+
+        assertTrue("Crash file must be created", crashFile.exists())
+        val rawBytes = crashFile.readBytes()
+        assertTrue(
+            "Crash file must be strictly <= 16KB, got ${rawBytes.size} bytes",
+            rawBytes.size <= SafeCrashRecorder.MAX_REPORT_BYTES
+        )
+
+        val readBack = SafeCrashRecorder.readLastCrash(crashFile)
+        assertNotNull(readBack)
+        assertFalse("UTF-8 truncation must not emit replacement char", readBack!!.contains('\uFFFD'))
+        assertTrue(readBack.toByteArray(Charsets.UTF_8).size <= SafeCrashRecorder.MAX_REPORT_BYTES)
+
+        assertTrue(SafeCrashRecorder.clearLastCrash(crashFile))
+        assertFalse(crashFile.exists())
+        assertNull(SafeCrashRecorder.readLastCrash(crashFile))
+    }
+
+    @Test
+    fun uncaughtExceptionHandler_writesSanitizedCrashAndDelegatesToPreviousHandler() {
+        val crashFile = File(tempFolder.root, SafeCrashRecorder.CRASH_FILE_NAME)
+        val delegatedCount = AtomicInteger(0)
+        val previous = Thread.UncaughtExceptionHandler { _, _ -> delegatedCount.incrementAndGet() }
+
+        val handler = SafeCrashRecorder.createHandler(
+            crashFile = crashFile,
+            previousHandler = previous,
+            reentrancyGuard = AtomicBoolean(false),
+            extraSecretsProvider = { listOf("MY_ZOTERO_SECRET_8888") }
+        )
+
+        val crash = IllegalStateException(
+            "Crash with MY_ZOTERO_SECRET_8888 and https://dl.example/file?tempauth=SENSITIVE_SAS_99"
+        )
+        handler.uncaughtException(Thread.currentThread(), crash)
+
+        assertEquals(1, delegatedCount.get())
+        val stored = SafeCrashRecorder.readLastCrash(crashFile)
+        assertNotNull(stored)
+        assertTrue(stored!!.contains("java.lang.IllegalStateException"))
+        assertFalse(stored.contains("MY_ZOTERO_SECRET_8888"))
+        assertFalse(stored.contains("SENSITIVE_SAS_99"))
+    }
+
+    @Test
+    fun uncaughtExceptionHandler_reentrancyGuardPreventsRecursiveOverwrite() {
+        val crashFile = File(tempFolder.root, SafeCrashRecorder.CRASH_FILE_NAME)
+        crashFile.writeText("ORIGINAL_CRASH_REPORT")
+        val delegatedCount = AtomicInteger(0)
+        val previous = Thread.UncaughtExceptionHandler { _, _ -> delegatedCount.incrementAndGet() }
+
+        val handler = SafeCrashRecorder.createHandler(
+            crashFile = crashFile,
+            previousHandler = previous,
+            reentrancyGuard = AtomicBoolean(true)
+        )
+
+        handler.uncaughtException(Thread.currentThread(), RuntimeException("secondary crash"))
+
+        assertEquals(1, delegatedCount.get())
+        assertEquals("ORIGINAL_CRASH_REPORT", SafeCrashRecorder.readLastCrash(crashFile))
+    }
+
+    @Test
+    fun leaveBreadcrumb_keepsBoundedRingBufferOf20Entries() {
+        SafeCrashRecorder.clearBreadcrumbsForTest()
+        for (i in 0 until 25) {
+            SafeCrashRecorder.leaveBreadcrumb("stage-$i")
+        }
+
+        val report = SafeCrashRecorder.formatCrashReport("main", RuntimeException("boom"))
+        assertFalse(report.contains("stage-0\n"))
+        assertFalse(report.contains("stage-4\n"))
+        assertTrue(report.contains("stage-5"))
+        assertTrue(report.contains("stage-24"))
+    }
+
+    @Test
+    fun secretRedactor_userFacingAllowsOnlySafeExceptions() {
+        assertEquals(
+            "安全提示",
+            SecretRedactor.userFacing(OneDriveAuthException("安全提示"), "fallback")
+        )
+        assertEquals(
+            "下载失败",
+            SecretRedactor.userFacing(SafeDownloadException("下载失败"), "fallback")
+        )
+        assertEquals(
+            "fallback",
+            SecretRedactor.userFacing(RuntimeException("Authorization: Bearer TOP_SECRET_999"), "fallback")
+        )
+        assertEquals(
+            "fallback",
+            SecretRedactor.userFacing(null, "fallback")
+        )
+        assertEquals(
+            "a [REDACTED] b",
+            SecretRedactor.strip("a SECRET123 b", "SECRET123", null, "ab")
+        )
+    }
+}

@@ -1,0 +1,54 @@
+# --- Build output ---
+app/build/
+build/
+dist/
+
+# --- Gradle / Kotlin caches ---
+.gradle/
+.kotlin/
+*.hprof
+
+# --- Local machine configuration (never commit) ---
+local.properties
+google-services.json
+
+# --- Local secrets and user exports (never commit) ---
+.env
+.env.*
+!.env.example
+secrets.properties
+*.zoterood
+*.pfx
+*.der
+*.cer
+
+# --- Agent / tool runtime state ---
+.zcode/
+
+# --- Signing material (never commit) ---
+*.jks
+*.keystore
+keystore.properties
+*.p12
+*.pem
+
+# --- IDE ---
+.idea/
+*.iml
+*.ipr
+*.iws
+captures/
+
+# --- OS noise ---
+.DS_Store
+Thumbs.db
+
+# --- Kept on purpose ---
+# Room schema history is part of the source of truth for migrations.
+!app/schemas/
+# Gradle wrapper jar must stay versioned so builds are reproducible.
+!gradle/wrapper/gradle-wrapper.jar
+
+# --- Optional local overrides ---
+# Uncomment to ignore an ephemeral debug signing config if one is added later.
+# debug-signing.properties

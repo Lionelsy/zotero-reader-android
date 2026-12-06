@@ -1,0 +1,678 @@
+package io.github.lionelsy.zoteroreader.ui.pdf
+
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * JVM unit tests for the Android-free PDF reader policy extracted into `PdfReaderLogic.kt`:
+ * annotation page parsing, Original <-> Bilingual target selection / page transfer, neighbour
+ * prefetch planning, bitmap sizing / duplicate-render suppression, error actions and the
+ * adaptive top-bar layout.
+ *
+ * No device, Robolectric or PdfRenderer is involved.
+ */
+class PdfReaderLogicTest {
+
+    private val strings = ResourceFileAppStrings()
+
+    private fun pdfAttachment(
+        key: String,
+        filename: String = "$key.pdf",
+        contentType: String = "application/pdf",
+        bilingual: Boolean = false,
+        deleted: Boolean = false
+    ): AttachmentEntity = AttachmentEntity(
+        key = key,
+        filename = filename,
+        contentType = contentType,
+        isBilingualDual = bilingual,
+        isDeleted = deleted
+    )
+
+    // ------------------------------------------------------------------
+    // Original <-> Bilingual target selection
+    // ------------------------------------------------------------------
+
+    @Test
+    fun resolvePdfCandidates_filtersDeletedAndNonPdfAndKeepsOneEntryPerKey() {
+        val current = pdfAttachment("ACTIVE")
+        val bilingual = pdfAttachment("BI", filename = "paper_zh-CN_dual.pdf")
+        val deleted = pdfAttachment("DEL", deleted = true)
+        val htmlNote = AttachmentEntity(key = "NOTE", filename = "note.html", contentType = "text/html")
+
+        val candidates = resolvePdfCandidates(current, listOf(current, bilingual, deleted, htmlNote))
+
+        assertEquals(listOf("ACTIVE", "BI"), candidates.map { it.key })
+    }
+
+    @Test
+    fun resolveBilingualTargets_findsBothSidesRegardlessOfWhichOneIsActive() {
+        val original = pdfAttachment("ORIG")
+        val bilingual = pdfAttachment("BI", filename = "paper_zh-CN_dual.pdf")
+        val candidates = resolvePdfCandidates(original, listOf(original, bilingual))
+
+        val fromOriginal = resolveBilingualTargets(original, candidates)
+        assertEquals("ORIG", fromOriginal.original?.key)
+        assertEquals("BI", fromOriginal.bilingual?.key)
+        assertTrue(fromOriginal.canToggle)
+
+        val fromBilingual = resolveBilingualTargets(bilingual, candidates)
+        assertEquals("ORIG", fromBilingual.original?.key)
+        assertEquals("BI", fromBilingual.bilingual?.key)
+        assertTrue(fromBilingual.canToggle)
+    }
+
+    @Test
+    fun resolveBilingualTargets_singlePdfCannotToggle() {
+        val only = pdfAttachment("ONLY")
+
+        val targets = resolveBilingualTargets(only, resolvePdfCandidates(only, emptyList()))
+
+        assertNull("A single PDF has no pair; no side may be guessed", targets.original)
+        assertNull(targets.bilingual)
+        assertFalse(targets.canToggle)
+    }
+
+    @Test
+    fun resolveBilingualTargets_detectsFlagAndFilenameMarker() {
+        val flagged = pdfAttachment("FLAG", bilingual = true)
+        val marker = pdfAttachment("MARK", filename = "b_zh-CN_dual.pdf")
+        val plain = pdfAttachment("PLAIN")
+
+        assertTrue(isBilingualPdf(flagged))
+        assertTrue(isBilingualPdf(marker))
+        assertFalse(isBilingualPdf(plain))
+        // The legacy alias used by the viewer must stay in sync with the shared rule.
+        assertTrue(isBilingualAttachment(flagged))
+
+        val targets = resolveBilingualTargets(plain, listOf(plain, marker))
+        assertEquals("MARK", targets.bilingual?.key)
+        assertEquals("PLAIN", targets.original?.key)
+        assertTrue(targets.canToggle)
+    }
+
+    @Test
+    fun resolveBilingualTargets_currentPlusOneBilingual_isAPair() {
+        val current = pdfAttachment("CURRENT", filename = "Paper.pdf")
+        val bilingual = pdfAttachment("BI", filename = "x_zh-CN_dual.pdf")
+
+        // Exactly one ordinary (the current attachment) + one bilingual sibling.
+        val targets = resolveBilingualTargets(current, listOf(bilingual))
+
+        assertEquals("CURRENT", targets.original?.key)
+        assertEquals("BI", targets.bilingual?.key)
+        assertTrue(targets.canToggle)
+    }
+
+    @Test
+    fun resolveBilingualTargets_currentOutsideTheCandidatePairHasNoToggle() {
+        val supplement = pdfAttachment("CURRENT", filename = "Paper_补充材料.pdf")
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
+
+        // Current is a third PDF, so there are two ordinary candidates: the original cannot be
+        // proven and the capsule must stay hidden.
+        val targets = resolveBilingualTargets(supplement, listOf(original, bilingual))
+
+        assertNull(targets.original)
+        assertNull(targets.bilingual)
+        assertFalse(targets.canToggle)
+    }
+
+    @Test
+    fun resolveBilingualTargets_originalPlusBilingualPlusSupplement_hasNoPair() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
+        val supplement = pdfAttachment("SUPP", filename = "Paper_补充材料.pdf")
+        val candidates = resolvePdfCandidates(original, listOf(original, bilingual, supplement))
+
+        for (current in listOf(original, bilingual, supplement)) {
+            val targets = resolveBilingualTargets(current, candidates)
+            assertFalse(
+                "3 PDFs (original + bilingual + supplement) must not expose a guessed pair",
+                targets.canToggle
+            )
+            assertNull(targets.original)
+            assertNull(targets.bilingual)
+        }
+    }
+
+    @Test
+    fun resolveBilingualTargets_bilingualPlusTwoOrdinaryPdfs_hasNoPair() {
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
+        val scans = pdfAttachment("SCAN", filename = "Paper_scan.pdf")
+        val supplement = pdfAttachment("SUPP", filename = "Paper_补充材料.pdf")
+        val candidates = resolvePdfCandidates(bilingual, listOf(bilingual, scans, supplement))
+
+        val fromBilingual = resolveBilingualTargets(bilingual, candidates)
+        assertFalse(
+            "Two ordinary PDFs make it impossible to prove which one is the original",
+            fromBilingual.canToggle
+        )
+        assertNull(fromBilingual.original)
+
+        val fromScan = resolveBilingualTargets(scans, candidates)
+        assertFalse("A non-pair current attachment must not get a pair", fromScan.canToggle)
+    }
+
+    @Test
+    fun resolveBilingualTargets_exactlyOneEach_isTheOnlyPair() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
+        val candidates = resolvePdfCandidates(original, listOf(original, bilingual))
+
+        val targets = resolveBilingualTargets(original, candidates)
+        assertTrue(targets.canToggle)
+        assertEquals("ORIG", targets.original?.key)
+        assertEquals("BI", targets.bilingual?.key)
+    }
+
+    @Test
+    fun isProvenBilingualPairSwitch_onlyAllowsTheTwoProvenSides() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
+        val supplement = pdfAttachment("SUPP", filename = "Paper_补充材料.pdf")
+        val pair = listOf(original, bilingual)
+        val withSupplement = listOf(original, bilingual, supplement)
+
+        assertTrue(isProvenBilingualPairSwitch(original, bilingual, pair))
+        assertTrue(isProvenBilingualPairSwitch(bilingual, original, pair))
+        assertFalse(
+            "A supplement must never receive the pair page transfer",
+            isProvenBilingualPairSwitch(original, supplement, withSupplement)
+        )
+        assertFalse(
+            "With a supplement the pair is not proven at all",
+            isProvenBilingualPairSwitch(original, bilingual, withSupplement)
+        )
+        assertFalse(isProvenBilingualPairSwitch(original, original, pair))
+    }
+
+    @Test
+    fun buildPdfPickerEntries_listsEveryRealFilenameWithItsOwnState() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
+        val supplement = pdfAttachment("SUPP", filename = "Paper_补充材料.pdf")
+            .copy(lastReadPage = 4)
+        val candidates = listOf(supplement, bilingual, original)
+
+        val entries = buildPdfPickerEntries(
+            currentAttachment = bilingual,
+            candidates = candidates,
+            downloadingKeys = setOf("SUPP"),
+            failedKeys = setOf("ORIG"),
+            offlineKeys = setOf("ORIG"),
+            strings = strings
+        )
+
+        assertEquals(
+            listOf("Paper.pdf", "Paper_zh-CN_dual.pdf", "Paper_补充材料.pdf"),
+            entries.map { it.displayName }
+        )
+        val byKey = entries.associateBy { it.attachment.key }
+        assertEquals(strings[R.string.reader_pdf_picker_status_current], byKey.getValue("BI").statusLabel(strings))
+        assertEquals(strings[R.string.reader_pdf_picker_status_downloading], byKey.getValue("SUPP").statusLabel(strings))
+        assertEquals(strings[R.string.reader_pdf_picker_status_failed], byKey.getValue("ORIG").statusLabel(strings))
+        assertTrue(byKey.getValue("BI").isBilingual)
+        assertFalse(byKey.getValue("ORIG").isBilingual)
+        assertEquals(4, byKey.getValue("SUPP").lastReadPage)
+    }
+
+    @Test
+    fun buildPdfPickerEntries_neverUsesTitleAsTheFilename() {
+        val titled = pdfAttachment("KEYONLY", filename = "").copy(title = "A Nice Paper Title")
+
+        val entry = buildPdfPickerEntries(null, listOf(titled), strings = strings).single()
+
+        assertTrue(
+            "The picker must show the real filename placeholder, not the Zotero title: ${entry.displayName}",
+            entry.displayName.contains("KEYONLY") && !entry.displayName.contains("A Nice Paper Title")
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Page transfer across attachments
+    // ------------------------------------------------------------------
+
+    @Test
+    fun mapTransferredPage_keepsExactPageWhenPageCountsAreClose() {
+        assertEquals(7, mapTransferredPage(7, 40, 41))
+        assertEquals(0, mapTransferredPage(0, 40, 42))
+        assertEquals(39, mapTransferredPage(41, 42, 40))
+        assertEquals(5, mapTransferredPage(5, 1, 10))
+        assertEquals(0, mapTransferredPage(5, 10, 1))
+    }
+
+    @Test
+    fun mapTransferredPage_scalesRelativeProgressForInterleavedBilingualPdf() {
+        assertEquals(11, mapTransferredPage(5, 10, 20))
+        assertEquals(19, mapTransferredPage(9, 10, 20))
+        assertEquals(0, mapTransferredPage(0, 10, 20))
+        assertEquals(10, mapTransferredPage(5, 11, 21))
+    }
+
+    @Test
+    fun mapTransferredPage_clampsOutOfRangeSourceIndex() {
+        assertEquals(19, mapTransferredPage(999, 10, 20))
+        assertEquals(0, mapTransferredPage(-5, 10, 20))
+    }
+
+    // ------------------------------------------------------------------
+    // Annotation page parsing
+    // ------------------------------------------------------------------
+
+    @Test
+    fun resolveAnnotationPageIndex_prefersPhysicalSortIndexOverPageLabel() {
+        assertEquals(2, resolveAnnotationPageIndex("00002|000120|00045", "1248"))
+        assertEquals(0, resolveAnnotationPageIndex("00000|000000|00000", "i"))
+        assertEquals(11, resolveAnnotationPageIndex("00011", "999"))
+        assertEquals(4, resolveAnnotationPageIndex("", "5"))
+        assertNull(resolveAnnotationPageIndex("", "iv"))
+        assertNull(resolveAnnotationPageIndex("abc|1", ""))
+        assertNull(resolveAnnotationPageIndex("-3|1", ""))
+    }
+
+    @Test
+    fun parsePageIndexFromLabel_takesFirstPositiveInteger() {
+        assertEquals(11, parsePageIndexFromLabel("p. 12"))
+        assertEquals(2, parsePageIndexFromLabel("3"))
+        assertNull(parsePageIndexFromLabel("page 0"))
+        assertNull(parsePageIndexFromLabel("iv"))
+        assertNull(parsePageIndexFromLabel(""))
+    }
+
+    // ------------------------------------------------------------------
+    // Neighbour prefetch planning
+    // ------------------------------------------------------------------
+
+    @Test
+    fun planPrefetchWindow_walksForwardFirstThenBackward() {
+        assertEquals(listOf(1, 2), planPrefetchWindow(0, 10, isTwoPageSpread = false, maxPages = 2))
+        assertEquals(listOf(6, 4), planPrefetchWindow(5, 10, isTwoPageSpread = false, maxPages = 2))
+        assertEquals(listOf(8, 7), planPrefetchWindow(9, 10, isTwoPageSpread = false, maxPages = 2))
+    }
+
+    @Test
+    fun planPrefetchWindow_advancesWholeRowsInSpreadMode() {
+        // Row 2 shows pages 4-5; warm the next full row (6-7) before the previous one.
+        assertEquals(listOf(6, 7), planPrefetchWindow(4, 10, isTwoPageSpread = true, maxPages = 2))
+        assertEquals(listOf(8, 9), planPrefetchWindow(6, 10, isTwoPageSpread = true, maxPages = 2))
+        assertEquals(
+            listOf(6, 7, 2, 3),
+            planPrefetchWindow(4, 10, isTwoPageSpread = true, maxPages = 4)
+        )
+        // Odd page count: the incomplete final row contributes only its existing page.
+        assertEquals(listOf(6, 2), planPrefetchWindow(4, 7, isTwoPageSpread = true, maxPages = 2))
+    }
+
+    @Test
+    fun planPrefetchWindow_handlesEmptyPageCountAndZeroBudget() {
+        assertTrue(planPrefetchWindow(0, 0, isTwoPageSpread = false, maxPages = 3).isEmpty())
+        assertTrue(planPrefetchWindow(0, 10, isTwoPageSpread = false, maxPages = 0).isEmpty())
+        assertEquals(listOf(1), planPrefetchWindow(0, 2, isTwoPageSpread = false, maxPages = 6))
+        assertEquals(
+            listOf(4, 3, 2, 1, 0),
+            planPrefetchWindow(5, 6, isTwoPageSpread = false, maxPages = 6)
+        )
+        assertEquals(listOf(1, 2), planPrefetchWindow(-3, 5, isTwoPageSpread = false, maxPages = 2))
+    }
+
+    @Test
+    fun planPageMetricProbeOrder_startsAtReadingPositionAndCoversEveryPageOnce() {
+        assertEquals(listOf(0, 1, 2, 3, 4), planPageMetricProbeOrder(0, 5))
+        assertEquals(listOf(4, 3, 2, 1, 0), planPageMetricProbeOrder(4, 5))
+        assertEquals(listOf(2, 3, 1, 4, 0), planPageMetricProbeOrder(2, 5))
+        assertEquals(listOf(3, 4, 2, 5, 1, 6, 0, 7, 8, 9), planPageMetricProbeOrder(3, 10))
+        assertEquals(listOf(2, 1, 0), planPageMetricProbeOrder(99, 3))
+        assertEquals(listOf(0, 1, 2), planPageMetricProbeOrder(-5, 3))
+        assertTrue(planPageMetricProbeOrder(0, 0).isEmpty())
+
+        val order = planPageMetricProbeOrder(5, 12)
+        assertEquals((0 until 12).toSet(), order.toSet())
+        assertEquals(12, order.size)
+    }
+
+    @Test
+    fun planPageMetricProbeOrder_honoursBudgetAroundTheRestorePage() {
+        assertEquals(listOf(7, 8, 6, 9), planPageMetricProbeOrder(7, 20, maxPages = 4))
+        assertEquals(listOf(0, 1, 2), planPageMetricProbeOrder(0, 20, maxPages = 3))
+        assertEquals(listOf(19, 18, 17), planPageMetricProbeOrder(19, 20, maxPages = 3))
+        assertEquals(listOf(2), planPageMetricProbeOrder(2, 20, maxPages = 1))
+        assertTrue(planPageMetricProbeOrder(2, 20, maxPages = 0).isEmpty())
+
+        // Opening deep in a scan must not spend the synchronous probe on the cover pages.
+        val openProbe = planPageMetricProbeOrder(
+            anchorPageIndex = 300,
+            pageCount = 1_000,
+            maxPages = PDF_INITIAL_METRIC_PROBE_PAGES
+        )
+        assertEquals(PDF_INITIAL_METRIC_PROBE_PAGES, openProbe.size)
+        assertEquals(300, openProbe.first())
+        assertFalse(openProbe.contains(0))
+
+        // The background sweep is a bounded window around the reading position, not the document.
+        val background = planPageMetricProbeOrder(
+            anchorPageIndex = 500,
+            pageCount = 1_000,
+            maxPages = PDF_BACKGROUND_METRIC_PROBE_PAGES
+        )
+        assertEquals(PDF_BACKGROUND_METRIC_PROBE_PAGES, background.size)
+        assertEquals(500, background.first())
+        assertEquals(background.size, background.distinct().size)
+    }
+
+    @Test
+    fun planPageMetricProbeOrder_initialProbeIsTheBoundedPrefixOfTheRestorePageOrder() {
+        val full = planPageMetricProbeOrder(anchorPageIndex = 37, pageCount = 80)
+        val initial = planPageMetricProbeOrder(
+            anchorPageIndex = 37,
+            pageCount = 80,
+            maxPages = PDF_INITIAL_METRIC_PROBE_PAGES
+        )
+        val background = planPageMetricProbeOrder(
+            anchorPageIndex = 37,
+            pageCount = 80,
+            maxPages = PDF_BACKGROUND_METRIC_PROBE_PAGES
+        )
+
+        assertEquals("the open probe must stay a bounded prefix of the full order", full.take(PDF_INITIAL_METRIC_PROBE_PAGES), initial)
+        assertEquals("the background window must stay a bounded prefix too", full.take(PDF_BACKGROUND_METRIC_PROBE_PAGES), background)
+        assertEquals("the restore page itself is always first", 37, initial.first())
+        assertTrue("the open probe must be cheaper than the background sweep", initial.size < background.size)
+    }
+
+    @Test
+    fun visiblePageIndicesForPrefetch_coversBothSpreadSheets() {
+        assertEquals(listOf(4), visiblePageIndicesForPrefetch(4, 10, isTwoPageSpread = false))
+        assertEquals(listOf(4, 5), visiblePageIndicesForPrefetch(4, 10, isTwoPageSpread = true))
+        // Defensive: an odd (right-hand) anchor still resolves to its row's left page.
+        assertEquals(listOf(4, 5), visiblePageIndicesForPrefetch(5, 10, isTwoPageSpread = true))
+        assertEquals(listOf(8), visiblePageIndicesForPrefetch(8, 9, isTwoPageSpread = true))
+        assertEquals(listOf(4), visiblePageIndicesForPrefetch(99, 5, isTwoPageSpread = false))
+        assertTrue(visiblePageIndicesForPrefetch(0, 0, isTwoPageSpread = true).isEmpty())
+    }
+
+    @Test
+    fun planPrefetchPageCount_reservesAtLeastTwoVisiblePagesAndCapsTheWindow() {
+        val mib = 1024L * 1024L
+        assertEquals(1, planPrefetchPageCount(3 * mib, mib, visiblePageCount = 1))
+        assertEquals(0, planPrefetchPageCount(2 * mib, mib, visiblePageCount = 2))
+        assertEquals(2, planPrefetchPageCount(4 * mib, mib, visiblePageCount = 2))
+        assertEquals(PDF_MAX_PREFETCH_PAGES, planPrefetchPageCount(128 * mib, mib, visiblePageCount = 2))
+
+        // The largest visible page (mixed sizes / high-resolution tier) decides the budget:
+        // a 30 MiB page never leaves room in a 16 MiB cache, and a 128 MiB cache fits only the
+        // two visible pages plus two neighbours.
+        assertEquals(0, planPrefetchPageCount(16 * mib, 30 * mib, visiblePageCount = 1))
+        assertEquals(0, planPrefetchPageCount(64 * mib, 30 * mib, visiblePageCount = 2))
+        assertEquals(2, planPrefetchPageCount(128 * mib, 30 * mib, visiblePageCount = 2))
+        assertEquals(0, planPrefetchPageCount(0L, mib, visiblePageCount = 2))
+        assertEquals(0, planPrefetchPageCount(mib, 0L, visiblePageCount = 2))
+    }
+
+    @Test
+    fun planPrefetchPageCount_alwaysReservesTwoPageSlotsEvenInSinglePageMode() {
+        val mib = 1024L * 1024L
+
+        assertEquals("the reserve is a constant, not the current visible count", 2, PDF_VISIBLE_PAGE_RESERVE_MIN)
+        // Four page-sized slots fit; two must always stay free for the visible page(s) and a
+        // temporary zoom-tier copy, regardless of how many sheets are strictly visible.
+        assertEquals(2, planPrefetchPageCount(4 * mib, mib, visiblePageCount = 0))
+        assertEquals(2, planPrefetchPageCount(4 * mib, mib, visiblePageCount = 1))
+        assertEquals(2, planPrefetchPageCount(4 * mib, mib, visiblePageCount = 2))
+        // Exactly two slots fit: there is no room to warm even the nearest neighbour.
+        assertEquals(0, planPrefetchPageCount(2 * mib, mib, visiblePageCount = 0))
+        assertEquals(0, planPrefetchPageCount(2 * mib, mib, visiblePageCount = 1))
+    }
+
+    @Test
+    fun planPrefetchPagesWithinBudget_skipsMixedSizePagesThatWouldOverflow() {
+        val pageSizes = mapOf(1 to 10L, 2 to 30L, 3 to 5L)
+
+        // Page 2 alone is larger than the remaining budget, so it is skipped instead of
+        // evicting the visible pages; the smaller farther page still fits.
+        assertEquals(
+            listOf(1, 3),
+            planPrefetchPagesWithinBudget(listOf(1, 2, 3), availableBytes = 20L) {
+                pageSizes.getValue(it)
+            }
+        )
+        assertEquals(
+            listOf(1),
+            planPrefetchPagesWithinBudget(listOf(1), availableBytes = 10L) { 10L }
+        )
+        assertTrue(planPrefetchPagesWithinBudget(listOf(1), availableBytes = 0L) { 1L }.isEmpty())
+        assertTrue(planPrefetchPagesWithinBudget(emptyList(), availableBytes = 10L) { 1L }.isEmpty())
+    }
+
+    // ------------------------------------------------------------------
+    // Bitmap sizing / duplicate-render suppression
+    // ------------------------------------------------------------------
+
+    @Test
+    fun bucketPdfWidth_quantizesTo32PxStepsAndClamps() {
+        assertEquals(1056, bucketPdfWidth(1056))
+        assertEquals(2272, bucketPdfWidth(2256))
+        assertEquals(64, bucketPdfWidth(1))
+        assertEquals(3840, bucketPdfWidth(9999))
+    }
+
+    @Test
+    fun computePdfBitmapSize_scalesTierUpgradeOnNarrowViewport() {
+        assertEquals(1056 to 1493, computePdfBitmapSize(1056, 1.0f, 0.7071f))
+        assertEquals(1584 to 2240, computePdfBitmapSize(1056, 1.5f, 0.7071f))
+    }
+
+    @Test
+    fun computePdfBitmapSize_clampsLargeViewportTiersToNearlyIdenticalSizes() {
+        // 2256 px pane on the inner display; tier upgrades cannot materially improve on the
+        // 3840 px / 8 MP ceilings, which is why the renderer must reuse near-identical bitmaps.
+        val standard = computePdfBitmapSize(2272, 1.0f, 0.7071f)
+        val high = computePdfBitmapSize(2272, 2.2f, 0.7071f)
+        val ultra = computePdfBitmapSize(2272, 3.0f, 0.7071f)
+
+        assertEquals(2272 to 3213, standard)
+        assertEquals(2379 to 3363, high)
+        assertEquals(high, ultra)
+        assertTrue(isCachedBitmapSufficient(standard.first, high.first))
+        assertTrue(isCachedBitmapSufficient(high.first, standard.first))
+    }
+
+    @Test
+    fun computePdfBitmapSize_respectsDimensionAndPixelCaps() {
+        val (portraitWidth, portraitHeight) = computePdfBitmapSize(3840, 4.0f, 0.5f)
+        assertTrue(portraitWidth <= PDF_MAX_BITMAP_DIMENSION_PX)
+        assertTrue(portraitHeight <= PDF_MAX_BITMAP_DIMENSION_PX)
+        assertTrue(portraitWidth.toLong() * portraitHeight.toLong() <= PDF_MAX_BITMAP_PIXELS)
+
+        val (landscapeWidth, landscapeHeight) = computePdfBitmapSize(3840, 4.0f, 2.0f)
+        assertTrue(landscapeWidth <= PDF_MAX_BITMAP_DIMENSION_PX)
+        assertTrue(landscapeHeight <= PDF_MAX_BITMAP_DIMENSION_PX)
+        assertTrue(landscapeWidth.toLong() * landscapeHeight.toLong() <= PDF_MAX_BITMAP_PIXELS)
+    }
+
+    @Test
+    fun computePdfBitmapSize_handlesNonFiniteInputs() {
+        assertEquals(2272 to 3213, computePdfBitmapSize(2272, 1.0f, Float.NaN))
+        assertEquals(2272 to 3213, computePdfBitmapSize(2272, Float.NaN, 0.7071f))
+        assertEquals(2272 to 3213, computePdfBitmapSize(2272, 1.0f, 0f))
+    }
+
+    @Test
+    fun isCachedBitmapSufficient_rejectsRealTierUpgrades() {
+        assertTrue(isCachedBitmapSufficient(2272, 2378))
+        assertTrue(isCachedBitmapSufficient(2379, 2272))
+        assertFalse(isCachedBitmapSufficient(1056, 1584))
+        assertFalse(isCachedBitmapSufficient(0, 2272))
+        assertFalse(isCachedBitmapSufficient(2272, 0))
+    }
+
+    @Test
+    fun pdfRenderTier_forZoomMapsExactThresholds() {
+        assertEquals(PdfRenderTier.STANDARD, PdfRenderTier.forZoom(0.5f))
+        assertEquals(PdfRenderTier.STANDARD, PdfRenderTier.forZoom(1.0f))
+        assertEquals(PdfRenderTier.MEDIUM, PdfRenderTier.forZoom(1.25f))
+        assertEquals(PdfRenderTier.HIGH, PdfRenderTier.forZoom(1.85f))
+        assertEquals(PdfRenderTier.ULTRA, PdfRenderTier.forZoom(2.65f))
+    }
+
+    // ------------------------------------------------------------------
+    // Error classification / actions
+    // ------------------------------------------------------------------
+
+    @Test
+    fun classifyPdfOpenException_mapsEveryFailureKind() {
+        assertEquals(
+            PdfErrorKind.MISSING,
+            classifyPdfOpenException(PdfOpenException.FileMissingException(File("/tmp/a.pdf"), strings))
+        )
+        assertEquals(
+            PdfErrorKind.EMPTY,
+            classifyPdfOpenException(PdfOpenException.EmptyFileException(File("/tmp/a.pdf"), strings))
+        )
+        assertEquals(
+            PdfErrorKind.PASSWORD_PROTECTED,
+            classifyPdfOpenException(PdfOpenException.PasswordProtectedException(strings = strings))
+        )
+        assertEquals(
+            PdfErrorKind.CORRUPTED,
+            classifyPdfOpenException(PdfOpenException.CorruptedPdfException("bad"))
+        )
+        assertEquals(PdfErrorKind.CORRUPTED, classifyPdfOpenException(IllegalStateException("boom")))
+    }
+
+    @Test
+    fun pdfOpenExceptionsCarryTheSameUserFacingWording() {
+        val missing = PdfOpenException.FileMissingException(File("/tmp/paper.pdf"), strings)
+        assertEquals("PDF 文件不存在：paper.pdf", missing.message)
+
+        val empty = PdfOpenException.EmptyFileException(File("/tmp/paper.pdf"), strings)
+        assertEquals("PDF 文件为空，可能尚未下载完整：paper.pdf", empty.message)
+
+        val password = PdfOpenException.PasswordProtectedException(strings = strings)
+        assertEquals("此 PDF 受密码保护，内置只读阅读器暂不支持解密", password.message)
+    }
+
+    @Test
+    fun resolvePdfErrorPresentation_prefersRedownloadForIncompleteDownloads() {
+        val presentation = resolvePdfErrorPresentation(
+            kind = PdfErrorKind.EMPTY,
+            rawDetail = null,
+            canRedownload = true,
+            strings = strings
+        )
+
+        assertEquals(strings[R.string.reader_pdf_error_incomplete_title], presentation.title)
+        assertEquals(strings[R.string.reader_pdf_error_incomplete_detail], presentation.detail)
+        assertEquals(PdfErrorPrimaryAction.REDOWNLOAD, presentation.primaryAction)
+        assertTrue(presentation.showRetryOpen)
+        assertTrue(presentation.showRedownload)
+        assertTrue(presentation.showOpenExternal)
+    }
+
+    @Test
+    fun resolvePdfErrorPresentation_promotesExternalOpenForPasswordProtected() {
+        val presentation = resolvePdfErrorPresentation(
+            kind = PdfErrorKind.PASSWORD_PROTECTED,
+            rawDetail = "此 PDF 受密码保护",
+            canRedownload = true,
+            strings = strings
+        )
+
+        assertEquals(PdfErrorPrimaryAction.OPEN_EXTERNAL, presentation.primaryAction)
+        assertFalse("Re-downloading cannot remove encryption", presentation.showRetryOpen)
+        assertFalse(presentation.showRedownload)
+        assertTrue("External open is the last-resort read path", presentation.showOpenExternal)
+        assertEquals("此 PDF 受密码保护", presentation.detail)
+    }
+
+    @Test
+    fun resolvePdfErrorPresentation_keepsRetryAndExternalFallbackWithoutRedownload() {
+        val presentation = resolvePdfErrorPresentation(
+            kind = PdfErrorKind.CORRUPTED,
+            rawDetail = "   ",
+            canRedownload = false,
+            strings = strings
+        )
+
+        assertEquals(strings[R.string.reader_pdf_error_corrupted_title], presentation.title)
+        assertEquals(strings[R.string.reader_pdf_error_corrupted_detail], presentation.detail)
+        assertEquals(PdfErrorPrimaryAction.RETRY_OPEN, presentation.primaryAction)
+        assertTrue(presentation.showRetryOpen)
+        assertFalse(presentation.showRedownload)
+        assertTrue(presentation.showOpenExternal)
+    }
+
+    @Test
+    fun resolvePdfErrorPresentation_preservesRendererDetailAndMissingCopy() {
+        val missing = resolvePdfErrorPresentation(
+            kind = PdfErrorKind.MISSING,
+            rawDetail = "PDF 文件不存在：paper.pdf",
+            canRedownload = true,
+            strings = strings
+        )
+        assertEquals(strings[R.string.reader_pdf_error_missing_title], missing.title)
+        assertEquals("PDF 文件不存在：paper.pdf", missing.detail)
+        assertEquals(PdfErrorPrimaryAction.REDOWNLOAD, missing.primaryAction)
+
+        val fallback = resolvePdfErrorPresentation(
+            kind = PdfErrorKind.MISSING,
+            rawDetail = "",
+            canRedownload = false,
+            strings = strings
+        )
+        assertEquals(strings[R.string.reader_pdf_error_missing_detail], fallback.detail)
+    }
+
+    // ------------------------------------------------------------------
+    // Adaptive top bar
+    // ------------------------------------------------------------------
+
+    @Test
+    fun resolvePdfTopBarLayout_keepsControlsInlineOnWideExpandedPanes() {
+        val wide = resolvePdfTopBarLayout(paneWidthDp = 700, isExpandedScreen = true)
+        assertTrue(wide.inlineBilingualCapsule)
+        assertTrue(wide.showToggleLabels)
+        assertTrue(wide.inlineModeToggles)
+        assertTrue(wide.inlineNightInvert)
+
+        val medium = resolvePdfTopBarLayout(paneWidthDp = 560, isExpandedScreen = true)
+        assertFalse("Capsule moves to the second row", medium.inlineBilingualCapsule)
+        assertTrue(medium.showToggleLabels)
+        assertTrue(medium.inlineModeToggles)
+        assertTrue(medium.inlineNightInvert)
+
+        // 58% of an 840 dp inner display: labels no longer fit, icon toggles still do.
+        val splitPane = resolvePdfTopBarLayout(paneWidthDp = 487, isExpandedScreen = true)
+        assertFalse(splitPane.inlineBilingualCapsule)
+        assertFalse(splitPane.showToggleLabels)
+        assertTrue(splitPane.inlineModeToggles)
+        assertTrue(splitPane.inlineNightInvert)
+    }
+
+    @Test
+    fun resolvePdfTopBarLayout_shedsLowFrequencyControlsOnNarrowPanes() {
+        val narrow = resolvePdfTopBarLayout(paneWidthDp = 400, isExpandedScreen = true)
+        assertFalse(narrow.inlineBilingualCapsule)
+        assertFalse(narrow.showToggleLabels)
+        assertFalse("Spread / split toggles move into overflow", narrow.inlineModeToggles)
+        assertFalse("Night invert moves into overflow", narrow.inlineNightInvert)
+
+        val compact = resolvePdfTopBarLayout(paneWidthDp = 400, isExpandedScreen = false)
+        assertFalse(compact.inlineBilingualCapsule)
+        assertFalse(compact.inlineModeToggles)
+        assertFalse(compact.inlineNightInvert)
+
+        val compactWide = resolvePdfTopBarLayout(paneWidthDp = 700, isExpandedScreen = false)
+        assertFalse("Compact screens never inline the capsule", compactWide.inlineBilingualCapsule)
+        assertFalse(compactWide.inlineModeToggles)
+        assertTrue(compactWide.inlineNightInvert)
+    }
+}

@@ -1,0 +1,876 @@
+package io.github.lionelsy.zoteroreader.ui.pdf
+
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.BilingualPdfDetector
+import java.io.File
+import java.io.IOException
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * Pure, Android-free logic shared by the native PDF reader.
+ *
+ * Everything in this file is deliberately free of `android.*` / Compose imports so the page
+ * parsing, attachment-switch target selection, prefetch planning, bitmap-size policy and
+ * error-action policy can be unit-tested on the JVM without a device or a Robolectric sandbox.
+ *
+ * Invariants documented by the reviewer must stay true:
+ * - the native renderer remains single-threaded (this file never schedules work),
+ * - bitmap sizes stay bounded by [PDF_MAX_BITMAP_DIMENSION_PX] and [PDF_MAX_BITMAP_PIXELS],
+ * - page transfer keeps the exact page when page counts differ by <= 2 and otherwise maps
+ *   relative reading progress,
+ * - an annotation's physical `sortIndex` beats a human `pageLabel`.
+ */
+
+/**
+ * Discrete resolution tiers used to key the bitmap LruCache cleanly across zoom levels.
+ */
+enum class PdfRenderTier(val scaleMultiplier: Float) {
+    STANDARD(1.0f),
+    MEDIUM(1.5f),
+    HIGH(2.2f),
+    ULTRA(3.0f);
+
+    companion object {
+        fun forZoom(zoomScale: Float): PdfRenderTier = when {
+            zoomScale < 1.25f -> STANDARD
+            zoomScale < 1.85f -> MEDIUM
+            zoomScale < 2.65f -> HIGH
+            else -> ULTRA
+        }
+    }
+}
+
+/**
+ * Typed exceptions surfaced when a local PDF cannot be opened by `PdfRenderer`.
+ *
+ * Declared here (instead of nested inside the renderer) so error classification is testable
+ * with plain JVM unit tests; qualified references such as [PdfOpenException.EmptyFileException]
+ * are unchanged for callers.
+ */
+sealed class PdfOpenException(
+    message: String,
+    cause: Throwable? = null
+) : IOException(message, cause) {
+    class FileMissingException(file: File, strings: AppStrings) :
+        PdfOpenException(strings.format(R.string.reader_pdf_logic_error_file_missing, file.name))
+
+    class EmptyFileException(file: File, strings: AppStrings) :
+        PdfOpenException(strings.format(R.string.reader_pdf_logic_error_empty_file, file.name))
+
+    class PasswordProtectedException(cause: Throwable? = null, strings: AppStrings) :
+        PdfOpenException(strings[R.string.reader_pdf_logic_error_password_protected], cause)
+
+    class CorruptedPdfException(message: String, cause: Throwable? = null) :
+        PdfOpenException(message, cause)
+}
+
+// -----------------------------------------------------------------------------
+// Bitmap sizing policy
+// -----------------------------------------------------------------------------
+
+internal const val PDF_MIN_BITMAP_SIDE_PX = 64
+internal const val PDF_MAX_BITMAP_DIMENSION_PX = 3840
+internal const val PDF_MAX_BITMAP_PIXELS = 8_000_000L // ~32 MiB ARGB_8888 max per page
+internal const val PDF_WIDTH_BUCKET_PX = 32
+
+/**
+ * A cached bitmap is reused for a new tier when it is at least this fraction of the target
+ * width. Large pages are clamped by [PDF_MAX_BITMAP_DIMENSION_PX] / [PDF_MAX_BITMAP_PIXELS],
+ * so neighbouring tiers often differ by only a few percent (e.g. 2272 px -> 2378 px on a
+ * 2256 px-wide inner display). Re-rendering in that case allocates an almost identical page
+ * image, evicts useful neighbours and makes zoom re-renders queue behind each other.
+ */
+internal const val PDF_CACHED_BITMAP_REUSE_RATIO = 0.94f
+
+/**
+ * Buckets a viewport width to 32 px so fold/unfold and sub-pixel width changes reuse entries.
+ */
+internal fun bucketPdfWidth(widthPx: Int): Int {
+    val clamped = widthPx.coerceIn(PDF_MIN_BITMAP_SIDE_PX, PDF_MAX_BITMAP_DIMENSION_PX)
+    return (((clamped + PDF_WIDTH_BUCKET_PX / 2) / PDF_WIDTH_BUCKET_PX) * PDF_WIDTH_BUCKET_PX)
+        .coerceAtLeast(PDF_MIN_BITMAP_SIDE_PX)
+}
+
+/**
+ * Computes the exact bitmap size for a page, applying the 3840 px edge and 8 MP pixel caps.
+ *
+ * The result is deterministic and independent of the device; the renderer uses one single
+ * implementation for both cache keying and allocation so tiers that clamp to the same size can
+ * be recognised as duplicates.
+ */
+internal fun computePdfBitmapSize(
+    baseWidthPx: Int,
+    scaleMultiplier: Float,
+    aspectRatio: Float
+): Pair<Int, Int> {
+    val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0f) {
+        aspectRatio.coerceIn(0.30f, 3.20f)
+    } else {
+        PdfPageMetrics.DEFAULT_A4_ASPECT_RATIO
+    }
+    val safeScale = if (scaleMultiplier.isFinite() && scaleMultiplier > 0f) {
+        scaleMultiplier.coerceIn(0.25f, 4.0f)
+    } else {
+        1.0f
+    }
+    val safeBaseWidth = baseWidthPx.coerceIn(PDF_MIN_BITMAP_SIDE_PX, PDF_MAX_BITMAP_DIMENSION_PX)
+    var width = (safeBaseWidth * safeScale).roundToInt().coerceAtLeast(PDF_MIN_BITMAP_SIDE_PX)
+    var height = (width / safeAspect).roundToInt().coerceAtLeast(PDF_MIN_BITMAP_SIDE_PX)
+
+    if (width > PDF_MAX_BITMAP_DIMENSION_PX) {
+        val factor = PDF_MAX_BITMAP_DIMENSION_PX.toFloat() / width.toFloat()
+        width = PDF_MAX_BITMAP_DIMENSION_PX
+        height = (height * factor).roundToInt().coerceAtLeast(PDF_MIN_BITMAP_SIDE_PX)
+    }
+    if (height > PDF_MAX_BITMAP_DIMENSION_PX) {
+        val factor = PDF_MAX_BITMAP_DIMENSION_PX.toFloat() / height.toFloat()
+        height = PDF_MAX_BITMAP_DIMENSION_PX
+        width = (width * factor).roundToInt().coerceAtLeast(PDF_MIN_BITMAP_SIDE_PX)
+    }
+
+    val totalPixels = width.toLong() * height.toLong()
+    if (totalPixels > PDF_MAX_BITMAP_PIXELS) {
+        val scaleDown = sqrt(PDF_MAX_BITMAP_PIXELS.toDouble() / totalPixels.toDouble())
+        width = (width * scaleDown).roundToInt().coerceAtLeast(PDF_MIN_BITMAP_SIDE_PX)
+        height = (height * scaleDown).roundToInt().coerceAtLeast(PDF_MIN_BITMAP_SIDE_PX)
+    }
+
+    return width to height
+}
+
+/**
+ * Returns true when [cachedWidthPx] is close enough to [targetWidthPx] that a fresh render would
+ * only duplicate an almost identical bitmap. Conservative on purpose: a genuinely smaller cache
+ * entry (folded-screen tier upgrade) still triggers a re-render.
+ */
+internal fun isCachedBitmapSufficient(cachedWidthPx: Int, targetWidthPx: Int): Boolean {
+    if (cachedWidthPx <= 0 || targetWidthPx <= 0) return false
+    val requiredWidth = (targetWidthPx * PDF_CACHED_BITMAP_REUSE_RATIO).roundToInt().coerceAtLeast(1)
+    return cachedWidthPx >= requiredWidth
+}
+
+// -----------------------------------------------------------------------------
+// Original <-> Bilingual attachment switching
+// -----------------------------------------------------------------------------
+
+/**
+ * Shared detection rule used by the reader's proven-pair capsule and by the sibling menu.
+ */
+internal fun isBilingualPdf(attachment: AttachmentEntity): Boolean {
+    return attachment.isBilingualDual ||
+        BilingualPdfDetector.isBilingualDual(attachment.filename, emptyList())
+}
+
+/**
+ * Deleted and non-PDF attachments are never offered as switch targets; duplicates (the active
+ * attachment is normally also present in the sibling list) are collapsed by key.
+ */
+internal fun resolvePdfCandidates(
+    currentAttachment: AttachmentEntity,
+    siblingPdfAttachments: List<AttachmentEntity>
+): List<AttachmentEntity> {
+    return (listOf(currentAttachment) + siblingPdfAttachments)
+        .filter { !it.isDeleted && it.isPdf() }
+        .distinctBy { it.key }
+}
+
+/**
+ * The two targets behind the 原版 / 双语 capsule.
+ *
+ * Both sides are non-null only for a *proven* pair: exactly one bilingual PDF and exactly one
+ * non-bilingual PDF, with the active attachment being one of them. The reader must never fall
+ * back to "the first non-bilingual sibling": with a supplement, a scan or a third edition in the
+ * folder that guess would switch to the wrong file and silently transfer the reading page.
+ */
+internal data class PdfBilingualTargets(
+    val original: AttachmentEntity?,
+    val bilingual: AttachmentEntity?
+) {
+    val canToggle: Boolean
+        get() = original != null && bilingual != null && original.key != bilingual.key
+}
+
+/**
+ * Resolves the original and bilingual PDFs only when the item proves exactly one bilingual copy
+ * and exactly one ordinary copy. Anything else (0 bilinguals, 2+ bilinguals, 2+ ordinary PDFs)
+ * yields [PdfBilingualTargets.canToggle] = false; callers must show the full PDF list instead of
+ * pairing a guess.
+ */
+internal fun resolveBilingualTargets(
+    currentAttachment: AttachmentEntity,
+    candidates: List<AttachmentEntity>
+): PdfBilingualTargets {
+    // Defensive: callers normally pass the current attachment too. Include it once so a caller
+    // that only forwards siblings cannot accidentally pair two sibling files while the active
+    // attachment is something else.
+    val distinct = (listOf(currentAttachment) + candidates)
+        .filter { !it.isDeleted && it.isPdf() }
+        .distinctBy { it.key }
+    val bilinguals = distinct.filter { isBilingualPdf(it) }
+    val originals = distinct.filterNot { isBilingualPdf(it) }
+    if (bilinguals.size != 1 || originals.size != 1) {
+        return PdfBilingualTargets(original = null, bilingual = null)
+    }
+    val original = originals.single()
+    val bilingual = bilinguals.single()
+    val currentBelongsToPair = currentAttachment.key == original.key ||
+        currentAttachment.key == bilingual.key
+    if (!currentBelongsToPair) {
+        return PdfBilingualTargets(original = null, bilingual = null)
+    }
+    return PdfBilingualTargets(original = original, bilingual = bilingual)
+}
+
+/**
+ * True only when both [current] and [target] are the two sides of the proven pair resolved by
+ * [resolveBilingualTargets]. Page-progress transfer is allowed for that switch and nothing else;
+ * a supplement/scan/other edition must open at its own `lastReadPage`.
+ */
+internal fun isProvenBilingualPairSwitch(
+    current: AttachmentEntity,
+    target: AttachmentEntity,
+    candidates: List<AttachmentEntity>
+): Boolean {
+    if (target.key == current.key) return false
+    val pair = resolveBilingualTargets(current, candidates)
+    if (!pair.canToggle) return false
+    val original = pair.original ?: return false
+    val bilingual = pair.bilingual ?: return false
+    val pairKeys = setOf(original.key, bilingual.key)
+    return current.key in pairKeys && target.key in pairKeys
+}
+
+/**
+ * One row of the explicit PDF picker. The reader/detail entry uses this instead of silently
+ * choosing "the first odd PDF": every PDF is listed by its real filename and carries its own
+ * current/downloading/failed/offline state.
+ */
+internal data class PdfPickerEntry(
+    val attachment: AttachmentEntity,
+    /** `attachment.filename` (never `title`); a visible placeholder when the filename is blank. */
+    val displayName: String,
+    val isCurrent: Boolean,
+    val isBilingual: Boolean,
+    val isDownloading: Boolean,
+    val isFailed: Boolean,
+    val isOffline: Boolean,
+    val lastReadPage: Int
+) {
+    /** Compact status shown next to the filename; null means no extra state to report. */
+    fun statusLabel(strings: AppStrings): String? = when {
+        isCurrent -> strings[R.string.reader_pdf_picker_status_current]
+        isDownloading -> strings[R.string.reader_pdf_picker_status_downloading]
+        isFailed -> strings[R.string.reader_pdf_picker_status_failed]
+        lastReadPage > 0 -> strings.format(R.string.reader_pdf_picker_status_last_read, lastReadPage + 1)
+        isOffline -> strings[R.string.reader_pdf_picker_status_offline]
+        else -> null
+    }
+}
+
+/** Real attachment filename for pickers/menus; never substitutes the Zotero title. */
+internal fun pdfDisplayFilename(attachment: AttachmentEntity, strings: AppStrings): String =
+    attachment.filename.trim().ifBlank {
+        strings.format(R.string.reader_pdf_picker_missing_filename, attachment.key)
+    }
+
+/**
+ * Builds every PDF row in a stable, case-insensitive filename order. Sorting is independent of
+ * `activeAttachments` (which may put the bilingual copy first), so the picker cannot inherit a
+ * hidden preference. No entry is dropped and no target is guessed.
+ */
+internal fun buildPdfPickerEntries(
+    currentAttachment: AttachmentEntity?,
+    candidates: List<AttachmentEntity>,
+    downloadingKeys: Set<String> = emptySet(),
+    failedKeys: Set<String> = emptySet(),
+    offlineKeys: Set<String> = emptySet(),
+    strings: AppStrings
+): List<PdfPickerEntry> {
+    val currentKey = currentAttachment?.key
+    return candidates
+        .filter { !it.isDeleted && it.isPdf() }
+        .distinctBy { it.key }
+        .sortedWith(
+            compareBy(String.CASE_INSENSITIVE_ORDER) { attachment ->
+                attachment.filename.trim().ifBlank { attachment.key }
+            }
+        )
+        .map { attachment ->
+            PdfPickerEntry(
+                attachment = attachment,
+                displayName = pdfDisplayFilename(attachment, strings),
+                isCurrent = attachment.key == currentKey,
+                isBilingual = isBilingualPdf(attachment),
+                isDownloading = attachment.key in downloadingKeys,
+                isFailed = attachment.key in failedKeys,
+                isOffline = attachment.key in offlineKeys,
+                lastReadPage = attachment.lastReadPage.coerceAtLeast(0)
+            )
+        }
+}
+
+/**
+ * Maps reading page across Original <-> Bilingual attachment switches:
+ * - Same or near-identical page counts (<= 2 pages diff): preserve exact page number.
+ * - Significantly different page counts (e.g. 2x interleaved BabelDOC dual PDF): preserve
+ *   relative progress.
+ */
+internal fun mapTransferredPage(
+    sourcePageIndex: Int,
+    sourceTotalPages: Int,
+    targetTotalPages: Int
+): Int {
+    if (targetTotalPages <= 1) return 0
+    if (sourceTotalPages <= 1) return sourcePageIndex.coerceIn(0, targetTotalPages - 1)
+    if (abs(targetTotalPages - sourceTotalPages) <= 2) {
+        return sourcePageIndex.coerceIn(0, targetTotalPages - 1)
+    }
+    val progress = sourcePageIndex.toFloat() / (sourceTotalPages - 1).toFloat()
+    return (progress * (targetTotalPages - 1).toFloat())
+        .roundToInt()
+        .coerceIn(0, targetTotalPages - 1)
+}
+
+// -----------------------------------------------------------------------------
+// Annotation page resolution
+// -----------------------------------------------------------------------------
+
+/**
+ * Resolves the 0-based physical PDF page index for a Zotero annotation:
+ * 1. Prefer `annotationSortIndex` (`PPPPP|XXXXX|YYYYY`), whose leading integer is the exact
+ *    0-based physical page index (works reliably even for Roman numerals or journal page ranges).
+ * 2. Fall back to the first positive integer in `pageLabel` when `sortIndex` is absent/malformed.
+ */
+internal fun resolveAnnotationPageIndex(sortIndex: String, pageLabel: String): Int? {
+    val trimmedSort = sortIndex.trim()
+    if (trimmedSort.isNotEmpty()) {
+        val leadingSegment = trimmedSort.substringBefore('|').trim()
+        if (leadingSegment.isNotEmpty() && leadingSegment.all { it.isDigit() }) {
+            val zeroBased = leadingSegment.toIntOrNull()
+            if (zeroBased != null && zeroBased >= 0) {
+                return zeroBased
+            }
+        }
+    }
+    return parsePageIndexFromLabel(pageLabel)
+}
+
+internal fun parsePageIndexFromLabel(pageLabel: String): Int? {
+    val digits = Regex("""\d+""").find(pageLabel.trim())?.value ?: return null
+    val oneBased = digits.toIntOrNull() ?: return null
+    return if (oneBased > 0) oneBased - 1 else null
+}
+
+// -----------------------------------------------------------------------------
+// Annotation ownership and jump targeting
+// -----------------------------------------------------------------------------
+
+/**
+ * Where an annotation card's "定位" action must go.
+ *
+ * `Unavailable` is a terminal answer: the caller must explain that the annotation's PDF is not
+ * available instead of guessing another attachment. Only [SameAttachment] may call the local
+ * renderer's `jumpToPage`; [OtherAttachment] must open that attachment first.
+ */
+internal sealed interface AnnotationJumpTarget {
+    data class SameAttachment(val pageIndex: Int) : AnnotationJumpTarget
+    data class OtherAttachment(val attachmentKey: String, val pageIndex: Int) : AnnotationJumpTarget
+    data object Unavailable : AnnotationJumpTarget
+}
+
+/**
+ * Finds the attachment that owns [parentAttachmentKey] among the item's candidate PDFs.
+ *
+ * Deleted and non-PDF attachments are never returned; a missing parent stays missing. There is no
+ * "largest/first PDF" fallback - an annotation whose parent attachment was removed must not open
+ * an unrelated document.
+ */
+internal fun resolveAnnotationAttachment(
+    parentAttachmentKey: String?,
+    candidates: List<AttachmentEntity>
+): AttachmentEntity? {
+    val key = parentAttachmentKey?.trim().orEmpty()
+    if (key.isEmpty()) return null
+    return candidates.firstOrNull { it.key == key && !it.isDeleted && it.isPdf() }
+}
+
+/**
+ * Resolves a card tap to either a page in the active document or a different attachment that
+ * must be opened first, then the annotation's exact physical page.
+ *
+ * Page mapping is intentionally absolute (`sortIndex` page), never bilingual-ratio mapped:
+ * the annotation lives on one concrete page of its own PDF.
+ */
+internal fun resolveAnnotationJumpTarget(
+    parentAttachmentKey: String?,
+    pageIndex: Int?,
+    currentAttachmentKey: String?,
+    candidates: List<AttachmentEntity>
+): AnnotationJumpTarget {
+    val page = pageIndex?.takeIf { it >= 0 } ?: return AnnotationJumpTarget.Unavailable
+    val parentKey = parentAttachmentKey?.trim().orEmpty()
+    if (parentKey.isEmpty()) return AnnotationJumpTarget.Unavailable
+    if (parentKey == currentAttachmentKey) return AnnotationJumpTarget.SameAttachment(page)
+    val owner = resolveAnnotationAttachment(parentKey, candidates)
+        ?: return AnnotationJumpTarget.Unavailable
+    return AnnotationJumpTarget.OtherAttachment(attachmentKey = owner.key, pageIndex = page)
+}
+
+// -----------------------------------------------------------------------------
+// Page-metric probe planning
+// -----------------------------------------------------------------------------
+
+/**
+ * Pages whose size is probed synchronously before a document reports Ready. The probe starts at
+ * the restore/visible page and walks its nearest neighbours, so opening page 300 of a scan no
+ * longer pays for `openPage()` on the cover pages first.
+ */
+internal const val PDF_INITIAL_METRIC_PROBE_PAGES = 4
+
+/**
+ * Background metric probing is deliberately bounded to a window around the reading position.
+ * A full-document sweep competes with visible-page renders on the single renderer thread and is
+ * wasted for a 500-page scan the reader will never scroll through in one session. Pages inside
+ * the window get exact heights early; pages outside it are probed on demand when their own
+ * `PdfPageSheet` is composed, and [PdfPageRenderer.getPageAspectRatio] keeps a plausible
+ * placeholder height until then.
+ */
+internal const val PDF_BACKGROUND_METRIC_PROBE_PAGES = 16
+
+// -----------------------------------------------------------------------------
+// Prefetch planning
+// -----------------------------------------------------------------------------
+
+/**
+ * Plans which neighbour pages to warm, nearest first and forward before backward (the dominant
+ * reading direction). [maxPages] is derived from the bitmap cache budget so prefetching never
+ * evicts the page currently on screen.
+ *
+ * In two-page spread mode a "step" is a whole row: both pages of the next row are warmed before
+ * the previous row, so the right-hand page of a spread is never left to render on demand.
+ */
+internal fun planPrefetchWindow(
+    currentPageIndex: Int,
+    pageCount: Int,
+    isTwoPageSpread: Boolean,
+    maxPages: Int
+): List<Int> {
+    if (pageCount <= 0 || maxPages <= 0) return emptyList()
+    val anchor = currentPageIndex.coerceIn(0, pageCount - 1)
+    val result = ArrayList<Int>(maxPages)
+    if (isTwoPageSpread) {
+        val currentRow = anchor / 2
+        var rowOffset = 1
+        while (result.size < maxPages && rowOffset <= pageCount) {
+            val forwardLeft = (currentRow + rowOffset) * 2
+            val backwardLeft = (currentRow - rowOffset) * 2
+            if (forwardLeft >= pageCount && backwardLeft + 1 < 0) break
+            addPrefetchCandidate(result, forwardLeft, pageCount, maxPages)
+            addPrefetchCandidate(result, forwardLeft + 1, pageCount, maxPages)
+            addPrefetchCandidate(result, backwardLeft, pageCount, maxPages)
+            addPrefetchCandidate(result, backwardLeft + 1, pageCount, maxPages)
+            rowOffset++
+        }
+    } else {
+        var step = 1
+        while (result.size < maxPages && step <= pageCount) {
+            val forward = anchor + step
+            if (forward in 0 until pageCount) {
+                result += forward
+            }
+            if (result.size >= maxPages) break
+            val backward = anchor - step
+            if (backward in 0 until pageCount) {
+                result += backward
+            }
+            step++
+        }
+    }
+    return result
+}
+
+private fun addPrefetchCandidate(
+    out: MutableList<Int>,
+    pageIndex: Int,
+    pageCount: Int,
+    maxPages: Int
+) {
+    if (out.size >= maxPages) return
+    if (pageIndex in 0 until pageCount && pageIndex !in out) {
+        out += pageIndex
+    }
+}
+
+/**
+ * Minimum number of visible pages the prefetch budget must leave room for. Even in single-page
+ * mode the next sheet is partially visible during scrolling, and a zoom tier upgrade briefly
+ * holds the previous bitmap. Reserving one page (the old behaviour) let a two-page spread or a
+ * high-resolution tier upgrade evict a page that was still on screen.
+ */
+internal const val PDF_VISIBLE_PAGE_RESERVE_MIN = 2
+
+/** Hard cap on neighbour pages warmed per prefetch pass. */
+internal const val PDF_MAX_PREFETCH_PAGES = 6
+
+/**
+ * 0-based page indices that are on screen for the current row. A two-page spread keeps both
+ * pages of the row (defensively normalised to the row's left page); single-page mode returns
+ * the anchor only.
+ */
+internal fun visiblePageIndicesForPrefetch(
+    currentPageIndex: Int,
+    pageCount: Int,
+    isTwoPageSpread: Boolean
+): List<Int> {
+    if (pageCount <= 0) return emptyList()
+    val anchor = currentPageIndex.coerceIn(0, pageCount - 1)
+    if (!isTwoPageSpread) return listOf(anchor)
+    val rowLeft = if (anchor % 2 == 0) anchor else anchor - 1
+    return buildList(2) {
+        add(rowLeft)
+        if (rowLeft + 1 < pageCount) add(rowLeft + 1)
+    }
+}
+
+/**
+ * Number of neighbour pages that may be warmed without pushing a visible page out of the LRU.
+ *
+ * [visiblePageBytes] must be the largest estimated bitmap of the currently visible pages, not
+ * just the centre page: mixed-size PDFs (cover, fold-outs, landscape pages) otherwise
+ * under-estimate the per-page cost. At least [PDF_VISIBLE_PAGE_RESERVE_MIN] page slots are
+ * always reserved regardless of [visiblePageCount], because a spread has two sheets and a tier
+ * upgrade temporarily holds both the old and the new bitmap.
+ *
+ * Pure and integer-only so the budget can be unit-tested without Android's LruCache.
+ */
+internal fun planPrefetchPageCount(
+    cacheCapacityBytes: Long,
+    visiblePageBytes: Long,
+    visiblePageCount: Int,
+    maxPrefetchPages: Int = PDF_MAX_PREFETCH_PAGES
+): Int {
+    if (cacheCapacityBytes <= 0L || visiblePageBytes <= 0L || maxPrefetchPages <= 0) return 0
+    val pagesThatFit = (cacheCapacityBytes / visiblePageBytes)
+        .coerceAtMost(Int.MAX_VALUE.toLong())
+        .toInt()
+    val reserved = visiblePageCount.coerceAtLeast(PDF_VISIBLE_PAGE_RESERVE_MIN)
+    return (pagesThatFit - reserved).coerceIn(0, maxPrefetchPages)
+}
+
+/**
+ * Trims a nearest-first prefetch candidate list to the bytes left after reserving the visible
+ * pages. Each candidate is measured individually instead of assuming every page is the size of
+ * the centre page, so a mixed-size document (cover, fold-out, landscape scan) cannot warm one
+ * huge neighbour that evicts a visible bitmap.
+ */
+internal fun planPrefetchPagesWithinBudget(
+    candidates: List<Int>,
+    availableBytes: Long,
+    pageBytes: (pageIndex: Int) -> Long
+): List<Int> {
+    if (candidates.isEmpty() || availableBytes <= 0L) return emptyList()
+    var remaining = availableBytes
+    val result = ArrayList<Int>(candidates.size)
+    for (pageIndex in candidates) {
+        val bytes = pageBytes(pageIndex).coerceAtLeast(0L)
+        if (bytes > remaining) continue
+        remaining -= bytes
+        result += pageIndex
+    }
+    return result
+}
+
+/**
+ * Order in which page sizes should be probed: outward from the page the reader opens on,
+ * forward before backward, each page exactly once.
+ *
+ * [maxPages] bounds the work for the synchronous open probe and the bounded background window;
+ * the default keeps the historical "cover every page once" contract used by the full sweep.
+ */
+internal fun planPageMetricProbeOrder(
+    anchorPageIndex: Int,
+    pageCount: Int,
+    maxPages: Int = pageCount
+): List<Int> {
+    if (pageCount <= 0 || maxPages <= 0) return emptyList()
+    val budget = maxPages.coerceAtMost(pageCount)
+    val anchor = anchorPageIndex.coerceIn(0, pageCount - 1)
+    val order = ArrayList<Int>(budget)
+    order += anchor
+    var offset = 1
+    while (order.size < budget && offset < pageCount) {
+        val forward = anchor + offset
+        if (forward in 0 until pageCount) {
+            order += forward
+        }
+        if (order.size >= budget) break
+        val backward = anchor - offset
+        if (backward in 0 until pageCount) {
+            order += backward
+        }
+        offset++
+    }
+    return order
+}
+
+// -----------------------------------------------------------------------------
+// Error presentation
+// -----------------------------------------------------------------------------
+
+internal enum class PdfErrorKind {
+    MISSING,
+    EMPTY,
+    PASSWORD_PROTECTED,
+    CORRUPTED
+}
+
+internal enum class PdfErrorPrimaryAction {
+    REDOWNLOAD,
+    RETRY_OPEN,
+    OPEN_EXTERNAL
+}
+
+internal data class PdfErrorPresentation(
+    val title: String,
+    val detail: String,
+    val primaryAction: PdfErrorPrimaryAction,
+    val showRetryOpen: Boolean,
+    val showRedownload: Boolean,
+    val showOpenExternal: Boolean
+)
+
+/**
+ * Classifies a renderer failure into the four user-facing error states.
+ */
+internal fun classifyPdfOpenException(error: Throwable): PdfErrorKind = when (error) {
+    is PdfOpenException.PasswordProtectedException -> PdfErrorKind.PASSWORD_PROTECTED
+    is PdfOpenException.FileMissingException -> PdfErrorKind.MISSING
+    is PdfOpenException.EmptyFileException -> PdfErrorKind.EMPTY
+    else -> PdfErrorKind.CORRUPTED
+}
+
+/**
+ * Decides the copy and the button hierarchy for an error state.
+ *
+ * - Password-protected files can never be fixed by re-downloading, so "外部打开" becomes the
+ *   primary action and "重试打开" is hidden.
+ * - Missing/empty/corrupted caches are most often incomplete downloads: when the caller can
+ *   re-download, that becomes the primary action and "重试打开" stays available as a secondary
+ *   action (the file may have been replaced in place).
+ * - "外部打开" is always offered as the last-resort read path (hard invariant).
+ */
+internal fun resolvePdfErrorPresentation(
+    kind: PdfErrorKind,
+    rawDetail: String?,
+    canRedownload: Boolean,
+    strings: AppStrings
+): PdfErrorPresentation {
+    val detail = rawDetail?.takeIf { it.isNotBlank() }
+    val title: String
+    val fallbackDetail: String
+    when (kind) {
+        PdfErrorKind.MISSING -> {
+            title = strings[R.string.reader_pdf_error_missing_title]
+            fallbackDetail = strings[R.string.reader_pdf_error_missing_detail]
+        }
+
+        PdfErrorKind.EMPTY -> {
+            title = strings[R.string.reader_pdf_error_incomplete_title]
+            fallbackDetail = strings[R.string.reader_pdf_error_incomplete_detail]
+        }
+
+        PdfErrorKind.PASSWORD_PROTECTED -> {
+            title = strings[R.string.reader_pdf_error_password_title]
+            fallbackDetail = strings[R.string.reader_pdf_error_password_detail]
+        }
+
+        PdfErrorKind.CORRUPTED -> {
+            title = strings[R.string.reader_pdf_error_corrupted_title]
+            fallbackDetail = strings[R.string.reader_pdf_error_corrupted_detail]
+        }
+    }
+    val primaryAction = when {
+        kind == PdfErrorKind.PASSWORD_PROTECTED -> PdfErrorPrimaryAction.OPEN_EXTERNAL
+        canRedownload -> PdfErrorPrimaryAction.REDOWNLOAD
+        else -> PdfErrorPrimaryAction.RETRY_OPEN
+    }
+    return PdfErrorPresentation(
+        title = title,
+        detail = detail ?: fallbackDetail,
+        primaryAction = primaryAction,
+        showRetryOpen = kind != PdfErrorKind.PASSWORD_PROTECTED,
+        showRedownload = canRedownload && kind != PdfErrorKind.PASSWORD_PROTECTED,
+        showOpenExternal = true
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Landing page
+// -----------------------------------------------------------------------------
+
+/**
+ * Page a document is opened at.
+ *
+ * Only a session that has not landed yet ([resumes] = false) starts at [initialPage]: the saved
+ * page, or the annotation page the reader was opened from. Once the reader has reported a page,
+ * every later document for the same attachment lands on [latestSessionPage], the page the
+ * session holds for it, which `onPageChanged` and the reader's exit / switch / reload flushes
+ * keep current. That covers the two paths that used to fall back to [initialPage] for every new
+ * renderer:
+ * - an Activity recreation (dark mode, font size, density or language change) rebuilt the reader
+ *   with a fresh renderer, jumped back to the page the session was opened on, and wrote that page
+ *   back 450ms later, discarding everything read in the session;
+ * - an in-reader "重新下载" reopened the document at the same stale page.
+ *
+ * The viewer clamps the result to its page count.
+ */
+internal fun resolvePdfLandingPage(
+    initialPage: Int,
+    latestSessionPage: Int,
+    resumes: Boolean
+): Int = (if (resumes) latestSessionPage else initialPage).coerceAtLeast(0)
+
+// -----------------------------------------------------------------------------
+// Top bar layout
+// -----------------------------------------------------------------------------
+
+internal const val PDF_TOPBAR_INLINE_CAPSULE_MIN_DP = 600
+internal const val PDF_TOPBAR_TOGGLE_LABEL_MIN_DP = 520
+internal const val PDF_TOPBAR_INLINE_CONTROLS_MIN_DP = 440
+
+/**
+ * Space policy for the translucent reader top bar. The PDF pane shrinks to 58% when the split
+ * notes pane is open, so the bar must be able to shed low-frequency controls into the overflow
+ * menu instead of squeezing the paper title.
+ */
+internal data class PdfTopBarLayout(
+    val inlineBilingualCapsule: Boolean,
+    val showToggleLabels: Boolean,
+    val inlineModeToggles: Boolean,
+    val inlineNightInvert: Boolean
+)
+
+internal fun resolvePdfTopBarLayout(paneWidthDp: Int, isExpandedScreen: Boolean): PdfTopBarLayout {
+    val widthDp = paneWidthDp.coerceAtLeast(0)
+    return PdfTopBarLayout(
+        inlineBilingualCapsule = isExpandedScreen && widthDp >= PDF_TOPBAR_INLINE_CAPSULE_MIN_DP,
+        showToggleLabels = widthDp >= PDF_TOPBAR_TOGGLE_LABEL_MIN_DP,
+        inlineModeToggles = isExpandedScreen && widthDp >= PDF_TOPBAR_INLINE_CONTROLS_MIN_DP,
+        inlineNightInvert = widthDp >= PDF_TOPBAR_INLINE_CONTROLS_MIN_DP
+    )
+}
+
+/** Minimum width the paper title keeps, in dp at font scale 1. */
+internal const val PDF_TOPBAR_MIN_TITLE_WIDTH_DP = 96f
+
+/**
+ * Widths (dp) of the top-bar building blocks at the current font scale, locale and device font.
+ * The caller measures the label texts and passes every width in, so the title budget below never
+ * has to guess a font.
+ */
+internal data class PdfTopBarWidths(
+    /** Row padding, the back and overflow buttons, and the title's end padding. */
+    val chromeDp: Float,
+    /** The night-inversion icon button. */
+    val nightInvertDp: Float,
+    /** Original / Bilingual capsule including its trailing spacer. */
+    val bilingualCapsuleDp: Float,
+    /** Two-page spread toggle with its label, including its trailing spacer. */
+    val twoPageToggleLabeledDp: Float,
+    /** Two-page spread toggle reduced to its icon, including its trailing spacer. */
+    val twoPageToggleIconOnlyDp: Float,
+    /** Notes-and-annotations toggle with its label, including its trailing spacer. */
+    val notesToggleLabeledDp: Float,
+    /** Notes-and-annotations toggle reduced to its icon, including its trailing spacer. */
+    val notesToggleIconOnlyDp: Float
+)
+
+/** Optional top-bar controls that exist for the document and window being shown. */
+internal data class PdfTopBarControls(
+    val bilingualCapsule: Boolean = false,
+    val twoPageSpread: Boolean = false,
+    val splitNotes: Boolean = false
+)
+
+/** Width the inline controls of this layout leave to the paper title. */
+internal fun PdfTopBarLayout.titleWidthDp(
+    paneWidthDp: Int,
+    widths: PdfTopBarWidths,
+    controls: PdfTopBarControls
+): Float {
+    var used = widths.chromeDp
+    if (inlineBilingualCapsule && controls.bilingualCapsule) used += widths.bilingualCapsuleDp
+    if (inlineModeToggles) {
+        if (controls.twoPageSpread) {
+            used += if (showToggleLabels) widths.twoPageToggleLabeledDp else widths.twoPageToggleIconOnlyDp
+        }
+        if (controls.splitNotes) {
+            used += if (showToggleLabels) widths.notesToggleLabeledDp else widths.notesToggleIconOnlyDp
+        }
+    }
+    if (inlineNightInvert) used += widths.nightInvertDp
+    return paneWidthDp - used
+}
+
+/**
+ * Space policy with a paper-title budget.
+ *
+ * [resolvePdfTopBarLayout] above decides by width thresholds alone; they were tuned for Chinese
+ * labels at font scale 1, while a Row measures the inline controls before the weighted title and
+ * leaves the title only the remainder. On an 840dp pane at 200% text with a bilingual PDF the
+ * English controls take about 830dp (Roboto metrics) and the title gets about 9dp.
+ *
+ * This overload starts from that layout and, only while the title would stay under
+ * [PDF_TOPBAR_MIN_TITLE_WIDTH_DP] x [fontScale] (the title is sp-sized, so its floor grows with
+ * the text), sheds controls in order of rising cost - each one stays reachable:
+ * 1. toggle labels: the mode toggles stay inline as icons (still described for TalkBack). This is
+ *    the cheapest step - every control stays where it is and the bar keeps its single row - so it
+ *    is tried first;
+ * 2. the Original / Bilingual capsule: it moves to the second row, as on narrower panes,
+ * 3. the mode toggles: they move to the overflow menu,
+ * 4. night inversion: it moves to the overflow menu.
+ *
+ * With the real control widths and a system font scale of at most 2, steps 3 and 4 are a
+ * fallback for unusual panes (a custom font, a wider toggle) rather than part of the normal
+ * range: a pane wide enough to inline the icon toggles (440dp) has 196dp of title left once the
+ * labels and the capsule are gone, and the floor at 2x is 192dp.
+ *
+ * A layout whose title already clears the floor is returned unchanged, so every Chinese layout
+ * on an expanded screen keeps its current shape. A null [widths] (the labels could not be
+ * measured) keeps the threshold layout.
+ */
+internal fun resolvePdfTopBarLayout(
+    paneWidthDp: Int,
+    isExpandedScreen: Boolean,
+    widths: PdfTopBarWidths?,
+    controls: PdfTopBarControls,
+    fontScale: Float = 1f
+): PdfTopBarLayout {
+    var layout = resolvePdfTopBarLayout(paneWidthDp, isExpandedScreen)
+    if (widths == null) return layout
+
+    val minTitleWidthDp = PDF_TOPBAR_MIN_TITLE_WIDTH_DP * fontScale.coerceAtLeast(1f)
+    fun fits(candidate: PdfTopBarLayout): Boolean =
+        candidate.titleWidthDp(paneWidthDp, widths, controls) >= minTitleWidthDp
+
+    if (fits(layout)) return layout
+    val hasModeToggle = controls.twoPageSpread || controls.splitNotes
+
+    if (layout.inlineModeToggles && hasModeToggle && layout.showToggleLabels) {
+        layout = layout.copy(showToggleLabels = false)
+        if (fits(layout)) return layout
+    }
+    if (layout.inlineBilingualCapsule && controls.bilingualCapsule) {
+        layout = layout.copy(inlineBilingualCapsule = false)
+        if (fits(layout)) return layout
+    }
+    if (layout.inlineModeToggles && hasModeToggle) {
+        layout = layout.copy(inlineModeToggles = false)
+        if (fits(layout)) return layout
+    }
+    return if (layout.inlineNightInvert) layout.copy(inlineNightInvert = false) else layout
+}

@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      区域 data_zotero（data/zotero/）的用户可见文案：中文默认资源。
+      英文在 app/src/main/res/values-en/ 的同名文件里，逐条同名、同顺序、同占位符。
+      新增与修改的约定见 CONTRIBUTING.md「界面文案」。
+      每条资源的取值由 app/src/test/resources/i18n/data_zotero_expected.tsv 冻结（MigratedResourceValuesTest）。
+    -->
+
+    <!-- ZoteroAccountSwitch：账号标签、切换确认与结果（ZoteroAccountSwitchCopy） -->
+    <string name="data_zotero_account_switch_label_with_id">%1$s（ID %2$s）</string>
+    <string name="data_zotero_account_switch_label_unknown">未知账号</string>
+    <string name="data_zotero_account_switch_cleared_local_data">本地文库、已读标记、阅读位置和已下载 PDF</string>
+    <string name="data_zotero_account_switch_irrecoverable">已读标记与阅读位置只保存在本机，清除后无法恢复</string>
+    <string name="data_zotero_account_switch_import_confirm_title">备份属于另一个 Zotero 账号</string>
+    <string name="data_zotero_account_switch_import_confirm_action">清除并导入</string>
+    <string name="data_zotero_account_switch_key_confirm_title">新 Key 属于另一个 Zotero 账号</string>
+    <string name="data_zotero_account_switch_key_confirm_action">清除并切换</string>
+    <string name="data_zotero_account_switch_import_cancelled">已取消导入：没有恢复任何配置，本地数据未改动</string>
+    <string name="data_zotero_account_switch_key_change_cancelled">已取消更换 Zotero Key：仍使用原来的账号，本地数据未改动</string>
+    <string name="data_zotero_account_switch_key_confirmation_outdated">本机当前的 Zotero 账号已经变化，新 Key 没有保存；请重新验证后再更换</string>
+    <string name="data_zotero_account_switch_key_save_failed_nothing_changed">Zotero Key 没有保存成功，原来的 Key、账号和本地数据都没有改动，请重试</string>
+    <string name="data_zotero_account_switch_key_save_failed_after_clear">Zotero Key 没有保存成功，但上一个账号的本地文库已经清除，已下载 PDF 也可能已被清除（%1$s）；请重新验证并保存 Key</string>
+    <string name="data_zotero_account_switch_import_confirmation">备份里的 Key 属于 Zotero 用户 %1$s；本机当前保存的是用户 %2$s。\n\n继续导入会先清除上一个账号在本机的%3$s，再恢复备份里的%4$s。\n\n条目、笔记、批注和 PDF 可以按新账号重新同步、下载；%5$s。\n\n取消不会改动任何内容。</string>
+    <string name="data_zotero_account_switch_key_confirmation">这个 Key 属于 Zotero 用户 %1$s；本机当前保存的是用户 %2$s。\n\n继续会保存新 Key，并清除上一个账号在本机的%3$s；之后点「立即同步」会按新账号重新同步。\n\n条目、笔记、批注和 PDF 可以重新同步、下载；%4$s。\n\n取消则不保存新 Key，继续使用原来的 Key，本地数据不变。</string>
+    <string name="data_zotero_account_switch_import_switched_account">已恢复%1$s；已切换到另一个 Zotero 账号，上一个账号的%2$s 已清除，请点「立即同步」重新同步（已读标记与阅读位置无法恢复）</string>
+    <string name="data_zotero_account_switch_key_saved_after_switch">Zotero 已连接：%1$s · %2$s；已切换到另一个 Zotero 账号，上一个账号的%3$s 已清除，请点「立即同步」重新同步（已读标记与阅读位置无法恢复）</string>
+    <string name="data_zotero_sync_key_empty">Zotero API Key 不能为空</string>
+    <string name="data_zotero_sync_key_verifying">正在验证 Zotero API Key 权限…</string>
+    <string name="data_zotero_sync_key_verified_read_only">已验证只读 Zotero API Key（%1$s）</string>
+    <string name="data_zotero_sync_key_has_write_access">API Key 已连接，但包含写权限；建议替换为严格只读 Key</string>
+    <string name="data_zotero_sync_key_verification_failed">验证 Zotero API Key 失败</string>
+    <string name="data_zotero_sync_key_not_verified">Zotero API Key 尚未验证通过，请重新验证后再保存</string>
+    <string name="data_zotero_sync_key_missing">请先在设置中配置 Zotero API Key</string>
+    <string name="data_zotero_sync_fetching_account_info">正在获取 Zotero 账户信息…</string>
+    <string name="data_zotero_sync_fetching_collections">正在同步分组…</string>
+    <string name="data_zotero_sync_cleaning_deleted_items">正在清理已删除的条目…</string>
+    <plurals name="data_zotero_sync_cleaned_deleted_records">
+        <item quantity="other">已清理 %1$s 处远端删除记录</item>
+    </plurals>
+    <string name="data_zotero_sync_refetching_library">正在重新拉取整个文库…</string>
+    <string name="data_zotero_sync_checking_updates">正在检查文库更新…</string>
+    <plurals name="data_zotero_sync_full_refetch_total">
+        <item quantity="other">重新拉取全部，共 %1$s 项</item>
+    </plurals>
+    <plurals name="data_zotero_sync_first_sync_total">
+        <item quantity="other">首次同步，共 %1$s 项</item>
+    </plurals>
+    <plurals name="data_zotero_sync_syncing_changes">
+        <item quantity="other">正在同步 %1$s 处变更</item>
+    </plurals>
+    <string name="data_zotero_sync_rebuilding_index">正在重建本地索引…</string>
+    <string name="data_zotero_sync_retry_later">请稍后重试</string>
+    <string name="data_zotero_sync_incomplete_progress_saved">同步未完成，已完成 %1$s/%2$s，进度已保存：%3$s</string>
+    <string name="data_zotero_sync_failed">同步失败：%1$s</string>
+    <string name="data_zotero_sync_full_refetch_incomplete">重新拉取尚未完成，已完成 %1$s/%2$s，重试会从头开始：%3$s</string>
+    <string name="data_zotero_sync_full_refetch_failed">重新拉取尚未完成，重试会从头开始：%1$s</string>
+    <!-- The error of an unfinished full pull once a routine sync has succeeded meanwhile: no reason and no counts, because both belonged to the run that failed. -->
+    <string name="data_zotero_sync_full_refetch_unfinished">重新拉取尚未完成，重试会从头开始</string>
+    <string name="data_zotero_sync_breakdown_wrapper">（%1$s）</string>
+    <plurals name="data_zotero_sync_deleted_suffix">
+        <item quantity="other">，已清理 %1$s 处删除记录</item>
+    </plurals>
+    <plurals name="data_zotero_sync_skipped_suffix">
+        <item quantity="other">，已跳过 %1$s 条无法解析的记录</item>
+    </plurals>
+    <string name="data_zotero_sync_library_up_to_date">文库已是最新</string>
+    <plurals name="data_zotero_sync_completed_with_skipped">
+        <item quantity="other">同步完成：已跳过 %1$s 条无法解析的记录</item>
+    </plurals>
+    <plurals name="data_zotero_sync_completed_with_deleted">
+        <item quantity="other">同步完成：已清理 %1$s 处删除记录</item>
+    </plurals>
+    <plurals name="data_zotero_sync_completed_changes">
+        <item quantity="other">同步完成：%1$s 处变更</item>
+    </plurals>
+    <plurals name="data_zotero_sync_full_refetch_completed">
+        <item quantity="other">已重新拉取整个文库，共 %1$s 项</item>
+    </plurals>
+    <plurals name="data_zotero_sync_first_sync_completed">
+        <item quantity="other">首次同步完成，共 %1$s 项</item>
+    </plurals>
+    <string name="data_zotero_sync_breakdown_papers">论文 %1$s</string>
+    <string name="data_zotero_sync_breakdown_notes">笔记 %1$s</string>
+    <string name="data_zotero_sync_breakdown_attachments">附件 %1$s</string>
+    <string name="data_zotero_sync_breakdown_annotations">批注 %1$s</string>
+    <string name="data_zotero_sync_key_library_access_missing">该 Zotero API Key 未开启个人文库读取权限，请在 Zotero 网页端勾选「Allow library access」</string>
+    <string name="data_zotero_sync_fetching_collections_page">正在同步分组…</string>
+    <string name="data_zotero_sync_top_items_prefetching">正在先载入论文列表，随后同步笔记与附件…</string>
+    <string name="data_zotero_sync_cooldown">Zotero 服务器请求冷却中…</string>
+    <string name="data_zotero_sync_cooldown_too_long">Zotero 服务器请求冷却时间过长，请稍后重试</string>
+    <plurals name="data_zotero_sync_retry_rate_limited">
+        <item quantity="other">Zotero 请求过于频繁，%1$s 秒后自动重试（第 %2$s/%3$s 次）</item>
+    </plurals>
+    <plurals name="data_zotero_sync_retry_server_busy">
+        <item quantity="other">Zotero 服务器繁忙，%1$s 秒后自动重试（第 %2$s/%3$s 次）</item>
+    </plurals>
+    <plurals name="data_zotero_sync_retry_network">
+        <item quantity="other">网络不稳定，%1$s 秒后自动重试（第 %2$s/%3$s 次）</item>
+    </plurals>
+    <string name="data_zotero_sync_http_unauthorized">Zotero API Key 无效或权限不足，请在设置中检查 Key</string>
+    <string name="data_zotero_sync_http_not_found">找不到这个 Zotero 文库，请确认 Key 所属账号</string>
+    <string name="data_zotero_sync_http_rate_limited">Zotero 请求过于频繁，请稍后重试</string>
+    <string name="data_zotero_sync_http_server_unavailable">Zotero 服务器暂时不可用，请稍后重试</string>
+    <string name="data_zotero_sync_http_request_failed">Zotero 请求失败，请稍后重试</string>
+    <string name="data_zotero_sync_parse_failed">Zotero 响应解析失败，请稍后重试</string>
+    <string name="data_zotero_sync_account_invalid">Zotero 账户信息无效，请检查 API Key</string>
+    <string name="data_zotero_sync_network_unstable">网络不稳定，连接 Zotero 超时或中断</string>
+    <string name="data_zotero_sync_connection_failed">连接 Zotero 失败，请检查网络后重试</string>
+</resources>

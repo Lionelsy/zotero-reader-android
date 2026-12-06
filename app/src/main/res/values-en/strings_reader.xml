@@ -1,0 +1,233 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      English mirror of app/src/main/res/values/strings_reader.xml: same names, same order, same
+      placeholders. Checked by ResourceParityTest.
+      - Apostrophes and double quotes are escaped as \' and \"; quotes are straight, not curly.
+      - The ellipsis (…), the middle dot (·) and the en dash are typographic symbols shared with the
+        Chinese default; there is no CJK punctuation or full-width form.
+      - Numbered placeholders only (%1$s, %2$s); a literal percent sign is written as %%.
+      - One <string> per line, no rich-text tags; a <plurals> carries both one and other.
+    -->
+
+    <!-- LibraryDao: truncation notice appended to returned HTML when reading a note (display only, never written back) -->
+    <string name="reader_note_truncated_notice_html">\n&lt;p&gt;&lt;em&gt;(This note is too large. Its end was safely truncated to keep it stable on mobile devices)&lt;/em&gt;&lt;/p&gt;</string>
+
+    <!-- ExternalPdfOpener: failure messages when opening a PDF or URL externally -->
+    <string name="reader_external_pdf_app_missing">No external app on your phone can open PDFs.</string>
+    <string name="reader_external_pdf_chooser_app_missing">No external app on your phone can open PDFs.</string>
+    <string name="reader_external_url_unsupported">Only http://, https://, or DOI links can be opened</string>
+    <string name="reader_external_browser_missing">No browser is available to open the link.</string>
+    <string name="reader_external_pdf_unreadable">Can\'t read the PDF file: %1$s</string>
+    <string name="reader_external_pdf_unreadable_prepare">Can\'t read the PDF file: %1$s</string>
+
+    <!-- PdfReaderLogic: open-failure exception messages, attachment picker states, and error page copy -->
+    <string name="reader_pdf_logic_error_file_missing">The PDF file doesn\'t exist: %1$s</string>
+    <string name="reader_pdf_logic_error_empty_file">The PDF file is empty and may not have finished downloading: %1$s</string>
+    <string name="reader_pdf_logic_error_password_protected">This PDF is password-protected. The built-in read-only reader can\'t decrypt it yet.</string>
+    <string name="reader_pdf_picker_status_current">Current</string>
+    <string name="reader_pdf_picker_status_downloading">Downloading</string>
+    <string name="reader_pdf_picker_status_failed">Download failed</string>
+    <string name="reader_pdf_picker_status_last_read">Last read page %1$s</string>
+    <string name="reader_pdf_picker_status_offline">Available offline</string>
+    <string name="reader_pdf_picker_missing_filename">(attachment %1$s has no filename)</string>
+    <string name="reader_pdf_error_missing_title">The local PDF file doesn\'t exist</string>
+    <string name="reader_pdf_error_missing_detail">The local file may have been evicted. Download it again.</string>
+    <string name="reader_pdf_error_incomplete_title">The PDF file is incomplete</string>
+    <string name="reader_pdf_error_incomplete_detail">The download is incomplete. Download it again.</string>
+    <string name="reader_pdf_error_password_title">This PDF is password-protected</string>
+    <string name="reader_pdf_error_password_detail">The built-in reader can\'t open encrypted PDFs. Open it with an external reader.</string>
+    <string name="reader_pdf_error_corrupted_title">Can\'t open this PDF</string>
+    <string name="reader_pdf_error_corrupted_detail">The file may be corrupted. Download it again, or open it with an external reader.</string>
+
+    <!-- PdfPageRenderer: reasons a local PDF can't be opened or parsed -->
+    <string name="reader_pdf_renderer_permission_denied">Can\'t read the PDF file (permission denied).</string>
+    <string name="reader_pdf_renderer_invalid_format">The file isn\'t a valid PDF (it may be corrupted or incompletely downloaded).</string>
+    <string name="reader_pdf_renderer_permission_denied_open">Can\'t read the PDF file (permission denied).</string>
+    <string name="reader_pdf_renderer_open_local_failed">Can\'t open the local PDF file.</string>
+    <string name="reader_pdf_renderer_parse_failed">Couldn\'t parse the PDF. The file may be corrupted.</string>
+    <string name="reader_pdf_renderer_page_count_failed">Couldn\'t read the PDF page count. The file may be corrupted.</string>
+    <string name="reader_pdf_renderer_no_pages">The PDF has no pages to display.</string>
+
+    <!-- NoteWebView: plain-text fallback, full-screen note header, and fixed copy in generated HTML -->
+    <string name="reader_note_web_view_empty_note">(Empty note)</string>
+    <string name="reader_note_web_view_plain_text_fallback_notice">Rich-text rendering isn\'t available right now. Switched to plain text.</string>
+    <string name="reader_note_web_view_default_title">Academic note</string>
+    <string name="reader_note_web_view_back">Back</string>
+    <string name="reader_note_web_view_updated_at">Updated %1$s</string>
+    <string name="reader_note_web_view_oversized_plain_text_html">&lt;p&gt;%1$s&lt;/p&gt;&lt;p style=\"opacity:0.65;\"&gt;(This note is too long. Switched to safe plain text)&lt;/p&gt;</string>
+    <string name="reader_note_web_view_empty_note_html">&lt;p style=\"opacity:0.6;\"&gt;(Empty note)&lt;/p&gt;</string>
+
+    <!-- PdfViewerScreen: paging, toolbar, error recovery, bottom page bar, and split note pane -->
+    <string name="reader_pdf_viewer_open_failed">Couldn\'t open the PDF</string>
+    <string name="reader_pdf_viewer_page_content_description">Page %1$s</string>
+    <string name="reader_pdf_viewer_page_render_failed_a11y">Page %1$s failed to render. Tap to retry.</string>
+    <string name="reader_pdf_viewer_page_render_failed_label">Page %1$s failed to render · Tap to retry</string>
+    <string name="reader_pdf_viewer_page_loading">Page %1$s, loading</string>
+    <string name="reader_pdf_viewer_back">Back</string>
+    <string name="reader_pdf_viewer_default_document_title">PDF document</string>
+    <string name="reader_pdf_viewer_bilingual_copy">Bilingual copy</string>
+    <string name="reader_pdf_viewer_two_page_label">Two-page</string>
+    <string name="reader_pdf_viewer_toggle_two_page">Toggle two-page spread</string>
+    <string name="reader_pdf_viewer_notes_and_annotations_with_count">Notes &amp; annotations %1$s</string>
+    <string name="reader_pdf_viewer_notes_and_annotations">Notes &amp; annotations</string>
+    <string name="reader_pdf_viewer_toggle_split_notes">Show or hide notes split view</string>
+    <string name="reader_pdf_viewer_night_invert_off">Turn off night inversion</string>
+    <string name="reader_pdf_viewer_night_invert_on">Turn on night inversion</string>
+    <string name="reader_pdf_viewer_more_actions">More actions</string>
+    <string name="reader_pdf_viewer_two_page_spread">Two-page spread</string>
+    <string name="reader_pdf_viewer_split_notes_with_count">Notes &amp; annotations split view %1$s</string>
+    <string name="reader_pdf_viewer_split_notes">Notes &amp; annotations split view</string>
+    <string name="reader_pdf_viewer_night_invert_off_menu">Turn off night inversion</string>
+    <string name="reader_pdf_viewer_night_invert_on_menu">Turn on night inversion</string>
+    <string name="reader_pdf_viewer_open_external">Open with external reader</string>
+    <string name="reader_pdf_viewer_redownload">Re-download</string>
+    <string name="reader_pdf_viewer_reset_zoom">Reset zoom</string>
+    <string name="reader_pdf_viewer_bilingual_capsule">Bilingual</string>
+    <string name="reader_pdf_viewer_page_zero_of_zero">Page 0 of 0</string>
+    <string name="reader_pdf_viewer_page_of_pages">Page %1$s of %2$s</string>
+    <string name="reader_pdf_viewer_page_range_of_pages">Pages %1$s–%2$s of %3$s</string>
+    <string name="reader_pdf_viewer_page_of_pages_current">Page %1$s of %2$s</string>
+    <string name="reader_pdf_viewer_reset_zoom_to_100">Reset zoom to 100%%</string>
+    <string name="reader_pdf_viewer_previous_spread">Previous spread</string>
+    <string name="reader_pdf_viewer_previous_page">Previous page</string>
+    <string name="reader_pdf_viewer_next_spread">Next spread</string>
+    <string name="reader_pdf_viewer_next_page">Next page</string>
+    <string name="reader_pdf_viewer_zoom_percent_reset">%1$s%% · Reset</string>
+    <string name="reader_pdf_viewer_page_navigation">Page navigation</string>
+    <string name="reader_pdf_viewer_opening">Opening PDF…</string>
+    <string name="reader_pdf_viewer_error_redownload">Re-download</string>
+    <string name="reader_pdf_viewer_error_retry_open">Retry</string>
+    <string name="reader_pdf_viewer_error_open_external">Open externally</string>
+    <string name="reader_pdf_viewer_error_retry_open_secondary">Retry</string>
+    <string name="reader_pdf_viewer_error_redownload_secondary">Re-download</string>
+    <string name="reader_pdf_viewer_error_open_external_secondary">Open externally</string>
+    <string name="reader_pdf_viewer_split_title">Side-by-side reading</string>
+    <string name="reader_pdf_viewer_split_close">Close notes split view</string>
+    <string name="reader_pdf_viewer_notes_tab_with_count">Notes %1$s</string>
+    <string name="reader_pdf_viewer_annotations_tab_with_count">Annotations %1$s</string>
+    <string name="reader_pdf_viewer_notes_empty_title">No notes for this item yet</string>
+    <string name="reader_pdf_viewer_notes_empty_subtitle">Notes you write for this paper in Zotero will show up here after syncing.</string>
+    <string name="reader_pdf_viewer_notes_missing_title">No notes to show</string>
+    <string name="reader_pdf_viewer_notes_missing_subtitle">The note may have been deleted in Zotero. Sync and try again.</string>
+    <string name="reader_pdf_viewer_note_chip_fallback">Note %1$s</string>
+    <string name="reader_pdf_viewer_collapse_body">Collapse body</string>
+    <string name="reader_pdf_viewer_note_loading">Loading note…</string>
+    <string name="reader_pdf_viewer_note_load_failed">This note may have been deleted in Zotero or can\'t be read right now</string>
+    <string name="reader_pdf_viewer_note_retry">Retry</string>
+    <string name="reader_pdf_viewer_expand_body">Expand body</string>
+    <string name="reader_pdf_viewer_body_lazy_note">Note bodies load on demand; not all notes are read at once</string>
+    <string name="reader_pdf_viewer_annotations_empty_title">This item\'s PDF has no annotations yet</string>
+    <string name="reader_pdf_viewer_annotations_empty_subtitle">After you highlight or annotate in Zotero\'s PDF reader and sync, tap an annotation to jump to that page.</string>
+    <string name="reader_pdf_viewer_annotation_page">Page %1$s</string>
+    <string name="reader_pdf_viewer_annotation_pdf_unavailable">The PDF for this annotation is unavailable</string>
+    <string name="reader_pdf_viewer_annotation_owner">From %1$s</string>
+
+    <!-- ItemDetailPane: header, PDF attachment card, metadata, note card, annotation card, and empty states -->
+    <string name="reader_item_detail_untitled_item">Untitled item</string>
+    <string name="reader_item_detail_authors_et_al">" et al."</string>
+    <string name="reader_item_detail_collapse_authors">Collapse authors</string>
+    <plurals name="reader_item_detail_expand_authors">
+        <item quantity="one">Show %1$s author</item>
+        <item quantity="other">Show all %1$s authors</item>
+    </plurals>
+    <string name="reader_item_detail_hide_auto_tags">Hide automatic tags</string>
+    <plurals name="reader_item_detail_show_auto_tags">
+        <item quantity="one">+%1$s automatic tag</item>
+        <item quantity="other">+%1$s automatic tags</item>
+    </plurals>
+    <string name="reader_item_detail_annotations_title">Annotations</string>
+    <string name="reader_item_detail_annotations_subtitle">From Zotero\'s PDF reader</string>
+    <string name="reader_item_detail_annotation_pdf_unavailable">The PDF for this annotation is unavailable</string>
+    <string name="reader_item_detail_notes_title">Notes</string>
+    <string name="reader_item_detail_notes_subtitle">Tap a title to preview it, or tap \"Full screen\" for immersive reading</string>
+    <string name="reader_item_detail_back_to_list">Back to item list</string>
+    <string name="reader_item_detail_mark_unread">Mark as unread</string>
+    <string name="reader_item_detail_mark_read">Mark as read</string>
+    <string name="reader_item_detail_continue_reading_page">Continue reading · Page %1$s</string>
+    <string name="reader_item_detail_read_bilingual_pdf">Read bilingual PDF</string>
+    <string name="reader_item_detail_read_pdf">Read PDF</string>
+    <string name="reader_item_detail_select_pdf">Choose PDF (%1$s)</string>
+    <string name="reader_item_detail_meta_published_in">Published in</string>
+    <string name="reader_item_detail_meta_publisher">Publisher</string>
+    <string name="reader_item_detail_meta_link">URL</string>
+    <string name="reader_item_detail_meta_link_plain">URL</string>
+    <string name="reader_item_detail_open_in_browser">Open in browser</string>
+    <plurals name="reader_item_detail_pdf_multiple_subtitle">
+        <item quantity="one">%1$s PDF in total; open it in the reader</item>
+        <item quantity="other">%1$s PDFs in total; switch between them in the reader</item>
+    </plurals>
+    <string name="reader_item_detail_pdf_single_subtitle">Tap to read. It downloads the first time you open it.</string>
+    <string name="reader_item_detail_pdf_source_offline_notice">Item details and notes can be read offline. Connect OneDrive or a local folder to download PDFs.</string>
+    <string name="reader_item_detail_pdf_go_to_settings">Go to Settings</string>
+    <string name="reader_item_detail_no_pdf">This item has no PDF</string>
+    <string name="reader_item_detail_bilingual_copy">Bilingual copy</string>
+    <string name="reader_item_detail_cached_with_size">Available offline · %1$s</string>
+    <string name="reader_item_detail_cached">Available offline</string>
+    <string name="reader_item_detail_not_cached_download_on_open">Not cached, downloads on open</string>
+    <string name="reader_item_detail_pdf_source_required">Requires OneDrive or a local folder</string>
+    <string name="reader_item_detail_last_read_of_pages">Last read: page %1$s of %2$s</string>
+    <string name="reader_item_detail_last_read_page">Last read: page %1$s</string>
+    <string name="reader_item_detail_attachment_more_actions">More attachment actions</string>
+    <string name="reader_item_detail_open_external">Open with external reader</string>
+    <string name="reader_item_detail_open_with_other_app">Open with…</string>
+    <string name="reader_item_detail_reload_or_redownload">Reload / Re-download</string>
+    <string name="reader_item_detail_clear_cache">Clear offline cache</string>
+    <string name="reader_item_detail_downloading_total">Downloading %1$s / %2$s</string>
+    <string name="reader_item_detail_downloading">Downloading %1$s…</string>
+    <string name="reader_item_detail_downloading_percent">Downloading %1$s%%</string>
+    <string name="reader_item_detail_cancel_download">Cancel download</string>
+    <string name="reader_item_detail_cancel">Cancel</string>
+    <string name="reader_item_detail_pdf_not_found">This PDF wasn\'t found in OneDrive</string>
+    <string name="reader_item_detail_download_failed">Download failed</string>
+    <string name="reader_item_detail_failure_detail">Details: %1$s</string>
+    <string name="reader_item_detail_abstract">Abstract</string>
+    <string name="reader_item_detail_collapse_abstract">Collapse abstract</string>
+    <string name="reader_item_detail_expand_abstract">Expand abstract</string>
+    <string name="reader_item_detail_note_default_title">Note</string>
+    <string name="reader_item_detail_note_updated_at">Updated %1$s</string>
+    <string name="reader_item_detail_collapse_preview">Collapse</string>
+    <string name="reader_item_detail_expand_preview">Expand preview</string>
+    <string name="reader_item_detail_fullscreen_note_a11y">Read note in full screen</string>
+    <string name="reader_item_detail_fullscreen">Full screen</string>
+    <string name="reader_item_detail_note_no_preview_text">This note has no plain text to preview.</string>
+    <string name="reader_item_detail_open_full_note">Read the full note in full screen (keeps formatting, tables, and links)</string>
+    <string name="reader_item_detail_locate">Locate</string>
+    <string name="reader_item_detail_from_attachment">From %1$s</string>
+    <string name="reader_item_detail_empty_first_run_title">Finish the \"Required\" connection on the left first</string>
+    <string name="reader_item_detail_empty_title">Select an item on the left to start reading</string>
+    <string name="reader_item_detail_empty_first_run_subtitle">The guide card on the left walks you through connecting Zotero and syncing your library. After syncing, tap any item and its details will appear here.</string>
+    <string name="reader_item_detail_empty_subtitle">If there are several PDFs, switch between them in the reader. On an expanded screen, read the PDF on the left and notes on the right side by side.</string>
+    <string name="reader_item_detail_loading_title">Loading the selected item…</string>
+    <string name="reader_item_detail_loading_subtitle">Loading this item\'s details. Actions for the previous item are disabled.</string>
+    <!-- The two terminal states of a detail lookup: the selected item is no longer in the library; the lookup failed (it can be retried) -->
+    <string name="reader_item_detail_missing_title">This item is no longer in the library</string>
+    <string name="reader_item_detail_missing_subtitle">It may have been deleted or moved to the trash. Pick another item.</string>
+    <string name="reader_item_detail_failed_title">Couldn\'t load the item details</string>
+    <string name="reader_item_detail_failed_subtitle">Tap \"Retry\" to read it again. If it still fails, sync and try again.</string>
+    <string name="reader_item_detail_retry">Retry</string>
+    <string name="reader_item_detail_type_journal_article">Journal Article</string>
+    <string name="reader_item_detail_type_conference_paper">Conference Paper</string>
+    <string name="reader_item_detail_type_preprint">Preprint</string>
+    <string name="reader_item_detail_type_book">Book</string>
+    <string name="reader_item_detail_type_book_section">Book Section</string>
+    <string name="reader_item_detail_type_thesis">Thesis</string>
+    <string name="reader_item_detail_type_report">Report</string>
+    <string name="reader_item_detail_type_webpage">Web Page</string>
+    <string name="reader_item_detail_type_blog_post">Blog Post</string>
+    <string name="reader_item_detail_type_patent">Patent</string>
+    <string name="reader_item_detail_type_presentation">Presentation</string>
+    <string name="reader_item_detail_type_manuscript">Manuscript</string>
+    <string name="reader_item_detail_type_document">Document</string>
+    <string name="reader_item_detail_type_default">Item</string>
+    <string name="reader_item_detail_annotation_type_highlight">Highlight</string>
+    <string name="reader_item_detail_annotation_type_underline">Underline</string>
+    <string name="reader_item_detail_annotation_type_note">Note</string>
+    <string name="reader_item_detail_annotation_type_image">Image</string>
+    <string name="reader_item_detail_annotation_type_ink">Ink</string>
+    <string name="reader_item_detail_annotation_type_text">Text</string>
+    <string name="reader_item_detail_annotation_type_default">Annotation</string>
+    <string name="reader_item_detail_page_label">Page label %1$s</string>
+    <string name="reader_item_detail_physical_page">PDF page %1$s</string>
+    <string name="reader_item_detail_physical_page_and_label">PDF page %1$s · Page label %2$s</string>
+</resources>

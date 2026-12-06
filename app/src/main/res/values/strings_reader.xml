@@ -1,0 +1,227 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      区域 reader（ui/pdf/、ui/detail/、data/db/、util/）的用户可见文案：中文默认资源。
+      英文在 app/src/main/res/values-en/ 的同名文件里，逐条同名、同顺序、同占位符。
+      新增与修改的约定见 CONTRIBUTING.md「界面文案」。
+      每条资源的取值由 app/src/test/resources/i18n/reader_expected.tsv 冻结（MigratedResourceValuesTest）。
+    -->
+
+    <!-- LibraryDao：读笔记时拼进返回 HTML 的截断提示（只在展示层拼接，不写回数据库） -->
+    <string name="reader_note_truncated_notice_html">\n&lt;p&gt;&lt;em&gt;（笔记内容过大，已安全截断尾部以保障移动端稳定显示）&lt;/em&gt;&lt;/p&gt;</string>
+
+    <!-- ExternalPdfOpener：外部打开 PDF / URL 的失败说明 -->
+    <string name="reader_external_pdf_app_missing">手机上没有可打开 PDF 的外部应用</string>
+    <string name="reader_external_pdf_chooser_app_missing">手机上没有可打开 PDF 的外部应用</string>
+    <string name="reader_external_url_unsupported">只能打开 http://、https:// 或 DOI 链接</string>
+    <string name="reader_external_browser_missing">没有可用的浏览器来打开链接</string>
+    <string name="reader_external_pdf_unreadable">PDF 文件无法读取：%1$s</string>
+    <string name="reader_external_pdf_unreadable_prepare">PDF 文件无法读取：%1$s</string>
+
+    <!-- PdfReaderLogic：打开失败的异常消息、附件选择器状态与错误页文案 -->
+    <string name="reader_pdf_logic_error_file_missing">PDF 文件不存在：%1$s</string>
+    <string name="reader_pdf_logic_error_empty_file">PDF 文件为空，可能尚未下载完整：%1$s</string>
+    <string name="reader_pdf_logic_error_password_protected">此 PDF 受密码保护，内置只读阅读器暂不支持解密</string>
+    <string name="reader_pdf_picker_status_current">当前</string>
+    <string name="reader_pdf_picker_status_downloading">下载中</string>
+    <string name="reader_pdf_picker_status_failed">下载失败</string>
+    <string name="reader_pdf_picker_status_last_read">上次第 %1$s 页</string>
+    <string name="reader_pdf_picker_status_offline">已离线</string>
+    <string name="reader_pdf_picker_missing_filename">（附件 %1$s 缺少文件名）</string>
+    <string name="reader_pdf_error_missing_title">本地 PDF 文件不存在</string>
+    <string name="reader_pdf_error_missing_detail">本地文件可能已被清理，请重新下载。</string>
+    <string name="reader_pdf_error_incomplete_title">PDF 文件不完整</string>
+    <string name="reader_pdf_error_incomplete_detail">下载不完整，请重新下载。</string>
+    <string name="reader_pdf_error_password_title">此 PDF 受密码保护</string>
+    <string name="reader_pdf_error_password_detail">内置阅读器打不开加密 PDF，请用外部阅读器打开。</string>
+    <string name="reader_pdf_error_corrupted_title">无法打开此 PDF</string>
+    <string name="reader_pdf_error_corrupted_detail">文件可能已损坏，可重新下载，或用外部阅读器打开。</string>
+
+    <!-- PdfPageRenderer：本地 PDF 打开/解析失败的原因说明 -->
+    <string name="reader_pdf_renderer_permission_denied">无法读取 PDF 文件（权限不足）</string>
+    <string name="reader_pdf_renderer_invalid_format">文件内容不是有效的 PDF 格式（可能是损坏或不完整的下载）</string>
+    <string name="reader_pdf_renderer_permission_denied_open">无法读取 PDF 文件（权限不足）</string>
+    <string name="reader_pdf_renderer_open_local_failed">无法打开本地 PDF 文件</string>
+    <string name="reader_pdf_renderer_parse_failed">PDF 解析失败，文件可能已损坏</string>
+    <string name="reader_pdf_renderer_page_count_failed">PDF 页数读取失败，文件可能已损坏</string>
+    <string name="reader_pdf_renderer_no_pages">PDF 不包含任何可显示页面</string>
+
+    <!-- NoteWebView：纯文本兜底、全屏笔记头部与生成 HTML 中的固定文案 -->
+    <string name="reader_note_web_view_empty_note">（空笔记）</string>
+    <string name="reader_note_web_view_plain_text_fallback_notice">排版组件暂不可用，已切换为纯文本显示。</string>
+    <string name="reader_note_web_view_default_title">学术笔记</string>
+    <string name="reader_note_web_view_back">返回</string>
+    <string name="reader_note_web_view_updated_at">更新于 %1$s</string>
+    <string name="reader_note_web_view_oversized_plain_text_html">&lt;p&gt;%1$s&lt;/p&gt;&lt;p style=\"opacity:0.65;\"&gt;（笔记内容过长，已切换安全纯文本显示）&lt;/p&gt;</string>
+    <string name="reader_note_web_view_empty_note_html">&lt;p style=\"opacity:0.6;\"&gt;（空笔记）&lt;/p&gt;</string>
+
+    <!-- PdfViewerScreen：分页、工具栏、错误恢复、底部页码条与分屏笔记面板 -->
+    <string name="reader_pdf_viewer_open_failed">PDF 打开失败</string>
+    <string name="reader_pdf_viewer_page_content_description">第 %1$s 页</string>
+    <string name="reader_pdf_viewer_page_render_failed_a11y">第 %1$s 页渲染失败，点击重试</string>
+    <string name="reader_pdf_viewer_page_render_failed_label">第 %1$s 页渲染失败 · 点击重试</string>
+    <string name="reader_pdf_viewer_page_loading">第 %1$s 页，正在加载</string>
+    <string name="reader_pdf_viewer_back">返回</string>
+    <string name="reader_pdf_viewer_default_document_title">PDF 文档</string>
+    <string name="reader_pdf_viewer_bilingual_copy">双语副本</string>
+    <string name="reader_pdf_viewer_two_page_label">双页</string>
+    <string name="reader_pdf_viewer_toggle_two_page">切换双页对开模式</string>
+    <string name="reader_pdf_viewer_notes_and_annotations_with_count">笔记与批注 %1$s</string>
+    <string name="reader_pdf_viewer_notes_and_annotations">笔记与批注</string>
+    <string name="reader_pdf_viewer_toggle_split_notes">显示或隐藏笔记分屏</string>
+    <string name="reader_pdf_viewer_night_invert_off">关闭夜间护眼反色</string>
+    <string name="reader_pdf_viewer_night_invert_on">开启夜间护眼反色</string>
+    <string name="reader_pdf_viewer_more_actions">更多操作</string>
+    <string name="reader_pdf_viewer_two_page_spread">双页对开</string>
+    <string name="reader_pdf_viewer_split_notes_with_count">笔记与批注分屏 %1$s</string>
+    <string name="reader_pdf_viewer_split_notes">笔记与批注分屏</string>
+    <string name="reader_pdf_viewer_night_invert_off_menu">关闭夜间护眼反色</string>
+    <string name="reader_pdf_viewer_night_invert_on_menu">开启夜间护眼反色</string>
+    <string name="reader_pdf_viewer_open_external">用外部阅读器打开</string>
+    <string name="reader_pdf_viewer_redownload">重新下载</string>
+    <string name="reader_pdf_viewer_reset_zoom">重置缩放</string>
+    <string name="reader_pdf_viewer_bilingual_capsule">双语</string>
+    <string name="reader_pdf_viewer_page_zero_of_zero">第 0 / 0 页</string>
+    <string name="reader_pdf_viewer_page_of_pages">第 %1$s / %2$s 页</string>
+    <string name="reader_pdf_viewer_page_range_of_pages">第 %1$s-%2$s / %3$s 页</string>
+    <string name="reader_pdf_viewer_page_of_pages_current">第 %1$s / %2$s 页</string>
+    <string name="reader_pdf_viewer_reset_zoom_to_100">重置缩放到 100%%</string>
+    <string name="reader_pdf_viewer_previous_spread">上一组双页</string>
+    <string name="reader_pdf_viewer_previous_page">上一页</string>
+    <string name="reader_pdf_viewer_next_spread">下一组双页</string>
+    <string name="reader_pdf_viewer_next_page">下一页</string>
+    <string name="reader_pdf_viewer_zoom_percent_reset">%1$s%% · 重置</string>
+    <string name="reader_pdf_viewer_page_navigation">页码导航</string>
+    <string name="reader_pdf_viewer_opening">正在打开 PDF…</string>
+    <string name="reader_pdf_viewer_error_redownload">重新下载</string>
+    <string name="reader_pdf_viewer_error_retry_open">重试打开</string>
+    <string name="reader_pdf_viewer_error_open_external">外部打开</string>
+    <string name="reader_pdf_viewer_error_retry_open_secondary">重试打开</string>
+    <string name="reader_pdf_viewer_error_redownload_secondary">重新下载</string>
+    <string name="reader_pdf_viewer_error_open_external_secondary">外部打开</string>
+    <string name="reader_pdf_viewer_split_title">对照研读</string>
+    <string name="reader_pdf_viewer_split_close">关闭对照笔记</string>
+    <string name="reader_pdf_viewer_notes_tab_with_count">笔记 %1$s</string>
+    <string name="reader_pdf_viewer_annotations_tab_with_count">批注 %1$s</string>
+    <string name="reader_pdf_viewer_notes_empty_title">这篇文献还没有笔记</string>
+    <string name="reader_pdf_viewer_notes_empty_subtitle">在 Zotero 里给这篇论文写笔记并同步后，会显示在这里。</string>
+    <string name="reader_pdf_viewer_notes_missing_title">没有可显示的笔记</string>
+    <string name="reader_pdf_viewer_notes_missing_subtitle">笔记可能已在 Zotero 中删除，同步后再试。</string>
+    <string name="reader_pdf_viewer_note_chip_fallback">笔记 %1$s</string>
+    <string name="reader_pdf_viewer_collapse_body">收起正文</string>
+    <string name="reader_pdf_viewer_note_loading">正在加载笔记…</string>
+    <string name="reader_pdf_viewer_note_load_failed">这条笔记可能已在 Zotero 中删除，或暂时读不出来</string>
+    <string name="reader_pdf_viewer_note_retry">重试</string>
+    <string name="reader_pdf_viewer_expand_body">展开正文</string>
+    <string name="reader_pdf_viewer_body_lazy_note">正文按需加载，不会一次性读取全部笔记</string>
+    <string name="reader_pdf_viewer_annotations_empty_title">这篇文献的 PDF 还没有批注</string>
+    <string name="reader_pdf_viewer_annotations_empty_subtitle">在 Zotero 的 PDF 阅读器里划线或写批注并同步后，点一下就能跳到对应页。</string>
+    <string name="reader_pdf_viewer_annotation_page">第 %1$s 页</string>
+    <string name="reader_pdf_viewer_annotation_pdf_unavailable">批注所属 PDF 不可用</string>
+    <string name="reader_pdf_viewer_annotation_owner">来自 %1$s</string>
+
+    <!-- ItemDetailPane：头部、PDF 附件卡、元数据、笔记卡、批注卡与空态 -->
+    <string name="reader_item_detail_untitled_item">未命名文献</string>
+    <string name="reader_item_detail_authors_et_al">" 等"</string>
+    <string name="reader_item_detail_collapse_authors">收起作者</string>
+    <plurals name="reader_item_detail_expand_authors">
+        <item quantity="other">展开全部 %1$s 位作者</item>
+    </plurals>
+    <string name="reader_item_detail_hide_auto_tags">隐藏自动标签</string>
+    <plurals name="reader_item_detail_show_auto_tags">
+        <item quantity="other">+%1$s 自动标签</item>
+    </plurals>
+    <string name="reader_item_detail_annotations_title">批注</string>
+    <string name="reader_item_detail_annotations_subtitle">来自 Zotero 的 PDF 阅读器</string>
+    <string name="reader_item_detail_annotation_pdf_unavailable">批注所属 PDF 不可用</string>
+    <string name="reader_item_detail_notes_title">笔记</string>
+    <string name="reader_item_detail_notes_subtitle">点标题展开预览，点「全屏」沉浸阅读</string>
+    <string name="reader_item_detail_back_to_list">返回文献列表</string>
+    <string name="reader_item_detail_mark_unread">标记未读</string>
+    <string name="reader_item_detail_mark_read">标记已读</string>
+    <string name="reader_item_detail_continue_reading_page">继续读 · 第 %1$s 页</string>
+    <string name="reader_item_detail_read_bilingual_pdf">阅读双语副本 PDF</string>
+    <string name="reader_item_detail_read_pdf">阅读 PDF</string>
+    <string name="reader_item_detail_select_pdf">选择 PDF（%1$s）</string>
+    <string name="reader_item_detail_meta_published_in">发表</string>
+    <string name="reader_item_detail_meta_publisher">出版</string>
+    <string name="reader_item_detail_meta_link">链接</string>
+    <string name="reader_item_detail_meta_link_plain">链接</string>
+    <string name="reader_item_detail_open_in_browser">浏览器打开</string>
+    <plurals name="reader_item_detail_pdf_multiple_subtitle">
+        <item quantity="other">共 %1$s 个 PDF，可在阅读器里切换</item>
+    </plurals>
+    <string name="reader_item_detail_pdf_single_subtitle">点开即可阅读，首次打开时下载</string>
+    <string name="reader_item_detail_pdf_source_offline_notice">文献信息和笔记已可离线阅读。连接 OneDrive 或本地文件夹后才能下载 PDF</string>
+    <string name="reader_item_detail_pdf_go_to_settings">去设置</string>
+    <string name="reader_item_detail_no_pdf">这篇文献没有 PDF</string>
+    <string name="reader_item_detail_bilingual_copy">双语副本</string>
+    <string name="reader_item_detail_cached_with_size">已离线 · %1$s</string>
+    <string name="reader_item_detail_cached">已离线</string>
+    <string name="reader_item_detail_not_cached_download_on_open">未缓存，打开时下载</string>
+    <string name="reader_item_detail_pdf_source_required">需连接 OneDrive 或本地文件夹</string>
+    <string name="reader_item_detail_last_read_of_pages">上次读到第 %1$s / %2$s 页</string>
+    <string name="reader_item_detail_last_read_page">上次读到第 %1$s 页</string>
+    <string name="reader_item_detail_attachment_more_actions">附件更多操作</string>
+    <string name="reader_item_detail_open_external">用外部阅读器打开</string>
+    <string name="reader_item_detail_open_with_other_app">选择其他应用打开…</string>
+    <string name="reader_item_detail_reload_or_redownload">重新读取 / 重新下载</string>
+    <string name="reader_item_detail_clear_cache">清除离线缓存</string>
+    <string name="reader_item_detail_downloading_total">正在下载 %1$s / %2$s</string>
+    <string name="reader_item_detail_downloading">正在下载 %1$s…</string>
+    <string name="reader_item_detail_downloading_percent">下载中 %1$s%%</string>
+    <string name="reader_item_detail_cancel_download">取消下载</string>
+    <string name="reader_item_detail_cancel">取消</string>
+    <string name="reader_item_detail_pdf_not_found">OneDrive 里找不到这个 PDF</string>
+    <string name="reader_item_detail_download_failed">下载失败</string>
+    <string name="reader_item_detail_failure_detail">详情：%1$s</string>
+    <string name="reader_item_detail_abstract">摘要</string>
+    <string name="reader_item_detail_collapse_abstract">收起摘要</string>
+    <string name="reader_item_detail_expand_abstract">展开摘要</string>
+    <string name="reader_item_detail_note_default_title">笔记</string>
+    <string name="reader_item_detail_note_updated_at">更新于 %1$s</string>
+    <string name="reader_item_detail_collapse_preview">收起</string>
+    <string name="reader_item_detail_expand_preview">展开预览</string>
+    <string name="reader_item_detail_fullscreen_note_a11y">全屏阅读笔记</string>
+    <string name="reader_item_detail_fullscreen">全屏</string>
+    <string name="reader_item_detail_note_no_preview_text">这条笔记没有可预览的纯文本。</string>
+    <string name="reader_item_detail_open_full_note">全屏阅读完整笔记（保留排版、表格与链接）</string>
+    <string name="reader_item_detail_locate">定位</string>
+    <string name="reader_item_detail_from_attachment">来自 %1$s</string>
+    <string name="reader_item_detail_empty_first_run_title">先在左侧完成「必做」的连接</string>
+    <string name="reader_item_detail_empty_title">从左侧选择一篇文献开始研读</string>
+    <string name="reader_item_detail_empty_first_run_subtitle">左侧引导卡带你连接 Zotero 并同步文库；同步后点任意文献，详情就显示在这里</string>
+    <string name="reader_item_detail_empty_subtitle">多份 PDF 可在阅读器里切换；展开屏可左 PDF、右笔记对照阅读</string>
+    <string name="reader_item_detail_loading_title">正在加载所选文献…</string>
+    <string name="reader_item_detail_loading_subtitle">正在读取这篇文献的详情，上一篇文献的操作已停用</string>
+    <!-- 详情查询的两种终态：所选文献已不在文库中；详情读取失败（可重试） -->
+    <string name="reader_item_detail_missing_title">这篇文献已不在文库中</string>
+    <string name="reader_item_detail_missing_subtitle">它可能已被删除或移入回收站，请选择其他文献</string>
+    <string name="reader_item_detail_failed_title">文献详情读取失败</string>
+    <string name="reader_item_detail_failed_subtitle">点「重试」重新读取；仍然失败时，请重新同步后再试</string>
+    <string name="reader_item_detail_retry">重试</string>
+    <string name="reader_item_detail_type_journal_article">期刊论文</string>
+    <string name="reader_item_detail_type_conference_paper">会议论文</string>
+    <string name="reader_item_detail_type_preprint">预印本</string>
+    <string name="reader_item_detail_type_book">专著</string>
+    <string name="reader_item_detail_type_book_section">书籍章节</string>
+    <string name="reader_item_detail_type_thesis">学位论文</string>
+    <string name="reader_item_detail_type_report">技术报告</string>
+    <string name="reader_item_detail_type_webpage">网页文献</string>
+    <string name="reader_item_detail_type_blog_post">博客文章</string>
+    <string name="reader_item_detail_type_patent">专利</string>
+    <string name="reader_item_detail_type_presentation">报告演示</string>
+    <string name="reader_item_detail_type_manuscript">手稿</string>
+    <string name="reader_item_detail_type_document">文档</string>
+    <string name="reader_item_detail_type_default">学术文献</string>
+    <string name="reader_item_detail_annotation_type_highlight">高亮摘录</string>
+    <string name="reader_item_detail_annotation_type_underline">下划线</string>
+    <string name="reader_item_detail_annotation_type_note">便签</string>
+    <string name="reader_item_detail_annotation_type_image">区域截图</string>
+    <string name="reader_item_detail_annotation_type_ink">手写墨迹</string>
+    <string name="reader_item_detail_annotation_type_text">文本注释</string>
+    <string name="reader_item_detail_annotation_type_default">批注</string>
+    <string name="reader_item_detail_page_label">页标 %1$s</string>
+    <string name="reader_item_detail_physical_page">PDF 第 %1$s 页</string>
+    <string name="reader_item_detail_physical_page_and_label">PDF 第 %1$s 页 · 页标 %2$s</string>
+</resources>

@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!--
+      English mirror of app/src/main/res/values/strings.xml: same names, same order, same
+      placeholders. Checked by ResourceParityTest.
+      - Apostrophes and double quotes are escaped as \' and \"; quotes are straight, not curly.
+      - The ellipsis (…), the middle dot (·) and the en dash are typographic symbols shared with the
+        Chinese default; there is no CJK punctuation or full-width form.
+      - One <string> per line, no rich-text tags. This file predates the per-area files and still
+        uses the old %1$d placeholders in sync_notification_progress; new resources go into the
+        per-area files with %1$s placeholders.
+    -->
+    <string name="app_name">Zotero Reader</string>
+    <string name="choose_pdf_reader">Open PDF with</string>
+    <string name="sync_notification_channel_name">Library sync</string>
+    <string name="sync_notification_channel_description">Shows progress during the first sync or a manual sync</string>
+    <string name="sync_notification_title">Syncing your Zotero library</string>
+    <string name="sync_notification_preparing">Preparing to sync…</string>
+    <string name="sync_notification_progress" tools:ignore="PluralsCandidate">%1$d / %2$d processed</string>
+
+    <!-- ===== First-run three-path guide (FirstRunGuideCard) ===== -->
+    <!-- 1 required path + 2 optional PDF sources. Do not title it "3 steps": the PDF sources are
+         alternatives, not step 2 and step 3 of a fixed sequence (see FirstRunGuideCopy.INTRO). -->
+    <string name="guide_title">Start reading: 1 required, 2 optional</string>
+    <string name="guide_subtitle">Read-only: this app never modifies your Zotero library</string>
+    <string name="guide_step1_action">Paste API key</string>
+    <string name="guide_step1_help">How to get an API key ↗</string>
+
+    <!-- ===== First-run: three paths to get reading (library, local PDFs, OneDrive PDFs) ===== -->
+    <string name="first_run_path_zotero_title">Sync your library and notes first</string>
+    <string name="first_run_path_zotero_body">Use a read-only API key to sync your items, collections, and notes to your phone, and start by reading abstracts and annotations. The app won\'t modify your Zotero data. When you need PDFs later, choose a local folder or OneDrive.</string>
+    <string name="first_run_path_local_title">Use PDFs already on your phone</string>
+    <string name="first_run_path_local_body">If a copy of your Zotero attachment folder is already on your phone (for example, synced with FolderSync or Syncthing), choose that folder and items will be read from the local copy first, using no mobile data. Item details still need to be synced from Zotero first.</string>
+    <string name="first_run_path_onedrive_title">Get PDFs from OneDrive on demand</string>
+    <string name="first_run_path_onedrive_body">PDFs stay in your OneDrive and are downloaded only when you open an item. Downloaded PDFs are cached on your phone, and the least recently read ones are evicted automatically when the cache is full. The app requests read access only and won\'t change the files in the cloud. Item details still need to be synced from Zotero first.</string>
+    <string name="first_run_unofficial_notice">This app is an unofficial client maintained by an individual developer. It has no affiliation or partnership with Zotero or Microsoft. The names and logos of Zotero, OneDrive, and other products belong to their respective owners.</string>
+
+    <!-- ===== Shared actions ===== -->
+    <string name="action_not_now">Not now</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_go_to_settings">Go to Settings</string>
+    <string name="action_got_it">Got it</string>
+
+    <!-- ===== Detail pane: PDF source prompt, anchors, long note lists ===== -->
+    <string name="pdf_source_prompt_title">Connect a PDF source first</string>
+    <string name="pdf_source_prompt_text">This item\'s PDF isn\'t on your phone yet. Connect OneDrive (read-only) or choose a local folder, and the PDF downloads when you open it. Item details and notes are available right now.</string>
+    <string name="detail_jump_pdf">PDF %1$d</string>
+    <string name="detail_jump_abstract">Abstract</string>
+    <string name="detail_jump_annotations">Annotations %1$d</string>
+    <string name="detail_jump_notes">Notes %1$d</string>
+    <string name="notes_expand_all">Expand all</string>
+    <string name="notes_collapse_all">Collapse all</string>
+    <string name="notes_show_remaining" tools:ignore="PluralsCandidate">Show %1$d more</string>
+
+    <!-- ===== Settings ===== -->
+    <string name="settings_get_key_link">Get an API key: zotero.org/settings/keys ↗</string>
+    <string name="settings_sync_full_again">Re-fetch everything</string>
+    <string name="settings_sync_full_hint">Slow (a few minutes). Use only if items are missing or the data looks wrong</string>
+    <string name="settings_key_verified_next">API key verified · Next: tap \"Sync now\" to pull the library to your phone</string>
+    <string name="settings_first_sync_hint">The first sync takes a few minutes. By design, you can send the app to the background. Progress is shown in the app; whether it appears in the notification shade depends on your system notification settings</string>
+    <string name="settings_paste_callback_toggle">The browser didn\'t return to the app after sign-in?</string>
+    <string name="settings_paste_callback_field">Paste callback URL</string>
+    <string name="settings_paste_callback_action">Complete sign-in</string>
+    <string name="settings_tech_details">Technical details</string>
+    <string name="settings_storage_diagnostics">Storage diagnostics</string>
+    <string name="settings_sync_version_label">Sync version</string>
+    <!-- ===== Privacy entry and in-app policy ===== -->
+    <string name="settings_privacy_policy_body">This app has no server of its own and collects no usage statistics. Your Zotero API key and OneDrive sign-in info are stored only on this phone unless you export a configuration backup yourself; the library copy is stored only on this phone. Syncing and downloading PDFs connect directly to zotero.org and Microsoft OneDrive, and a foreground service runs while syncing.</string>
+    <string name="settings_privacy_policy_open">View full privacy notice</string>
+    <string name="privacy_policy_title">Privacy notice</string>
+    <string name="privacy_policy_close">Close</string>
+</resources>

@@ -1,0 +1,681 @@
+================================================================================
+NOTICE
+Zotero Reader 1.0.1（仓库 Lionelsy/zotero-reader-android；versionName 1.0.1 / versionCode 2）
+applicationId: io.github.lionelsy.zoteroreader
+================================================================================
+
+本文件列出 Zotero Reader 发布产物中包含的第三方组件、各组件声明的许可证
+家族、分发时必须保留的第三方声明，以及尚未完成的确认事项。
+
+状态：2026-12-06 修订，对应 `version.properties` 的 versionName 1.0.1 /
+versionCode 2；项目尚未发布（`CHANGELOG.md`）。本文件是依赖归属清单，不是
+法律意见，也不构成对任何许可证的最终合规结论。最终许可证文本、版权主体、
+NOTICE 覆盖范围与商标措辞仍需维护者确认，见 §7。
+
+本文件随 APK 打包在 `assets/licenses/NOTICE`，可在应用内“设置 → 隐私政策 →
+查看开源许可”离线阅读。
+
+本次修订（相对 2026-12-03 的草稿）
+  1. 版本更新为 1.0.1，应用名写作 `Zotero Reader`
+     （`app/src/main/res/values/strings.xml` 的 `app_name`）。
+  2. 依赖清单改以完整的 `releaseRuntimeClasspath` 报告为准，115 个坐标在 §3.1、
+     §3.2 逐行列出。上一版有 7 个坐标没有覆盖，本版补入：
+     `org.jetbrains:annotations:23.0.0`、
+     `androidx.annotation:annotation-jvm:1.8.1`、
+     `androidx.collection:collection-jvm:1.4.4`、
+     `androidx.lifecycle:lifecycle-common-jvm:2.8.7`，以及 3 个 BOM/platform
+     （`androidx.compose:compose-bom`、
+     `org.jetbrains.kotlinx:kotlinx-coroutines-bom`、
+     `org.jetbrains.kotlinx:kotlinx-serialization-bom`）。上一版只在合并说明里
+     带过的 23 个 `-android` 变体、`okio`、`kotlinx-coroutines-core`、
+     `kotlinx-serialization-core-jvm`，本版同样逐行列出。
+  3. 删除与现状相反的表述。上一版写“应用没有开源许可页面”“APK 内没有许可证
+     全文”“发布资产只有 APK 与 SHA256SUMS”“未确认前不应发布”。现状是许可证
+     全文随 APK 打包、应用内有离线入口、release 工作流每次构建后逐字节校验并
+     暂存这些文件（§5.3、§6、§7.3、§7.10）。
+  4. 根 `LICENSE` 的大小与 SHA-256 更正（§1、§6）。上一版记的 11,358 B 与
+     `cfc7749b…` 是 apache.org 原文的值，不是仓库 `LICENSE` 的值。
+  5. APK 核对对象更正（§1、§3.4）。上一版核对的 1.0.0 构建使用改名前的包名，
+     该产物已被后续构建覆盖。
+  6. §8 改写商标说明。
+  7. 2026-12-06：首行的仓库名改为 GitHub 仓库名；§1 第 5 项与 §3.4 里构建
+     修订的提交短号改为文字描述（仓库历史已压缩成一个提交）；§7.2 记下维护者
+     保留应用名、不申请书面许可的决定。
+
+--------------------------------------------------------------------------------
+§1 归属范围与证据
+--------------------------------------------------------------------------------
+
+覆盖对象
+  1. `releaseRuntimeClasspath` 依赖报告：`bash docker-build.sh :app:dependencies
+     --configuration releaseRuntimeClasspath`（容器内 Gradle 8.11.1），`BUILD
+     SUCCESSFUL`，exit=0。本次拿到的是完整报告（依赖树 661 行）；上一版拿到的
+     是截断的尾部。`->` 取箭头后的版本，`(c)` 约束行与 `(*)` 重复行不重复计数，
+     去重后共 115 个坐标：报告顶层 24 个，传递 91 个；其中 BOM/platform 3 个、
+     KMP 的 `-android` 变体 23 个、`-jvm` 模块 7 个。取图时
+     `app/build.gradle.kts` 没有未提交改动。
+  2. `app/build.gradle.kts:150-209` 的依赖声明：`implementation` 22 个
+     （`:152-186`），`platform("androidx.compose:compose-bom:2024.12.01")` 1 个
+     （`:161-162`）。`applicationId` 见 `:77`；版本号来自 `version.properties:4-5`。
+  3. POM 审计：对 §3.1、§3.2 的 115 个坐标和 §3.3 的 17 个坐标，逐一取回
+     Google Maven / Maven Central 的 POM，读取 `<licenses>`，全部 HTTP 200。
+     `com.google.guava:listenablefuture:1.0` 的 POM 没有 `<licenses>`，另取其父
+     POM `com.google.guava:guava-parent:26.0-android`（HTTP 200）。
+  4. 构件条目核对：上述 115 个坐标中有文件的 111 个构件（81 个 AAR、30 个
+     JAR）逐一下载并列出条目名（AAR 含内嵌的 `classes.jar` 与 `libs/*.jar`）。
+     其余 4 个坐标只有 POM，Maven 上的 jar/aar 返回 404。结果见 §5.1、§5.4。
+  5. APK 核对（只读，2026-12-05，`unzip -Z1` / `unzip -p`），结果见 §3.4：
+     - release：`app/build/outputs/apk/release/app-release-unsigned.apk`。
+       `output-metadata.json` 为 applicationId
+       `io.github.lionelsy.zoteroreader`、versionCode 2、versionName 1.0.1；
+       APK 内 `META-INF/version-control-info.textproto` 记录的构建修订是当时的
+       内部提交（压缩后不在仓库里）。文件名标注 unsigned，本轮没有运行 apksigner。
+     - debug：`app/build/outputs/apk/debug/app-debug.apk`（2026-12-04 20:22:50
+       的构建），同为 versionCode 2 / versionName 1.0.1，只用于对照
+       `debugImplementation` 是否进入 release。
+     - 两个 APK 都是开发期间的未签名构建，不是发布候选，§3.4 的数字只对应这两
+       个包。本文件不记录“磁盘上某个 APK 里是哪一版 `NOTICE` 或隐私文本”：
+       APK 里的这两个文件就是构建那一刻工作区里的版本，这样的记录每构建一次
+       就会失效。是否与仓库源一致，由 `release.yml` 在每次构建后校验
+       （§5.3、§7.11）。
+     - 上一版记录的 1.0.0 构建（versionCode 1，2026-12-03 构建）已被后续构建
+       覆盖，不再在磁盘上；它的 applicationId 是改名前的包名
+       （改名见 `CHANGELOG.md` 的“包名变更”）。上一版据它得到的数字已全部由
+       本次核对取代。
+  6. 全文校验（2026-12-05）：
+     - 根 `LICENSE`（11,339 B，202 行，SHA-256
+       `102d9964af005cca949a2943a725462c206824d9e0313900c7dd54ed6d166577`）
+       与 `https://www.apache.org/licenses/LICENSE-2.0.txt`（11,358 B，
+       SHA-256
+       `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30`）
+       `diff` 只有一处：第 190 行附录样板
+       `Copyright [yyyy] [name of copyright owner]` 在仓库中是
+       `Copyright 2026 lionelsy`。条款正文一致。
+     - `third_party/licenses/MPL-2.0.txt`（16,726 B，373 行，SHA-256
+       `3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04`）
+       与 `https://www.mozilla.org/media/MPL/2.0/index.txt` `cmp` exit=0。
+     - `third_party/licenses/protobuf-BSD-3-Clause.txt`（1,732 B，32 行，
+       SHA-256
+       `6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d`）
+       与 protobuf 官方 `v21.7/LICENSE` `cmp` exit=0。
+     - `third_party/licenses/okhttp-publicsuffix-NOTICE.txt`（218 B，SHA-256
+       `8a9c58fbded5ea3474315e4a9824ca8b1486098a1a03e897e0b19419d5e1876a`）
+       与 `okhttp-4.12.0.jar` 内的 `okhttp3/internal/publicsuffix/NOTICE`、
+       release APK 内的同名文件 `cmp` 均 exit=0。
+
+方法与口径
+  - 版本取依赖报告中的解析结果（`旧 -> 新` 取箭头后的版本），与 §3 各行一致。
+  - “POM 声明”列是 Maven POM `<licenses>` 的实际读取结果，不是人工推测。
+    POM 声明只描述构件自身的许可元数据，不能证明构件内是否 relocate 了第三方
+    代码；Tink 的 shaded protobuf 就是反例，因此本文件同时做了构件条目核对
+    （§5.4）与 APK 核对（§3.4）。
+  - dex 计数是字符串出现次数（`grep -a -o -F`），不是类定义数；只用于判断
+    某组件是否实际进入 APK。
+  - 文中的 `:数字` 行号以 2026-12-05 的 `app/build.gradle.kts`、
+    `version.properties`、`LICENSE`、根 `build.gradle.kts` 与 `release.yml`
+    为准；引用其他文件时用章节号或条目名。
+
+已知盲区
+  - §3.4 的 APK 核对是对某一次构建的测量，不是对“磁盘上当前的 APK”的描述。
+    本文件或隐私文本每次修订之后，此前构建的 APK 里自然还是旧文本，重新构建
+    即与仓库源一致；release 工作流在每次构建后执行 §5.3 的逐字节校验。
+  - 构件条目核对只看条目名与类的包名前缀，不是逐类二进制溯源；沿用原包名的
+    内嵌副本发现不了。依赖升级后需要重做（§9）。
+  - `org.jetbrains.kotlin:kotlin-stdlib:2.1.0` 在依赖报告顶层，但
+    `app/build.gradle.kts` 与根 `build.gradle.kts` 都没有声明它；引入它的
+    来源没有核实。
+  - 无真机/模拟器，未做运行时归属验证。
+  - 本文件不把 Gradle、AGP、KSP、Kotlin 编译器、JDK 等构建工具算作分发组件；
+    它们不进入 APK。
+
+--------------------------------------------------------------------------------
+§2 许可证家族汇总
+--------------------------------------------------------------------------------
+
+| 许可证家族 | 覆盖组件 | 是否随 APK 分发 | 全文位置（仓库 → APK 内） |
+|---|---|---|---|
+| Apache-2.0 | release 运行时 115 个坐标全部声明 Apache-2.0：114 个由自身 POM 的 `<licenses>` 声明；`com.google.guava:listenablefuture:1.0` 的 POM 无 `<licenses>`，由父 POM 声明 | 是（BOM、只有 POM 的坐标与不含 class 的根模块不产生代码） | `LICENSE` → `assets/licenses/LICENSE` |
+| MPL-2.0 | OkHttp 4.12.0 内的 Public Suffix List 数据（`okhttp3/internal/publicsuffix/`） | 是（数据文件） | `third_party/licenses/MPL-2.0.txt` → `assets/licenses/MPL-2.0.txt`；NOTICE 见 `okhttp-publicsuffix-NOTICE.txt` |
+| BSD-3-Clause | `com.google.crypto.tink:tink-android:1.8.0` 内 relocate 的 `com.google.crypto.tink.shaded.protobuf`（jar 内 360 个 class） | 是 | `third_party/licenses/protobuf-BSD-3-Clause.txt` → `assets/licenses/protobuf-BSD-3-Clause.txt` |
+| EPL-1.0 | `junit:junit:4.13.2` | 否（test-only） | 未附，见 §6 |
+| BSD（ANTLR 版） | `androidx.room:room-compiler:2.6.1` 的双声明之一 | 否（build-only / KSP） | 未附，见 §6 |
+
+结论
+  - 按 POM 声明，release 运行时没有 GPL / AGPL / LGPL 组件。
+  - 分发物内有 2 个 POM 不会体现的非 Apache-2.0 组件：OkHttp PSL 数据
+    （MPL-2.0）与 Tink 内 shaded protobuf（BSD-3-Clause）。后者不会出现在
+    POM 的 `<licenses>` 中，只靠 POM 审计会漏掉。
+  - Apache-2.0 依赖的许可证全文由根 `LICENSE` 提供（根 `LICENSE` 即
+    Apache-2.0 全文，只有附录版权行不同）；MPL-2.0 全文、PSL NOTICE 与
+    BSD-3-Clause 全文各有独立文件。这些文件都随 APK 打包并在应用内可读，
+    校验方式见 §5.3，清单见 §6。
+
+--------------------------------------------------------------------------------
+§3 依赖清单
+--------------------------------------------------------------------------------
+
+“POM 声明”列是 2026-12-05 取回的 Maven POM `<licenses>` 的归类：
+“The Apache Software License, Version 2.0”“The Apache License, Version 2.0”
+“Apache License, Version 2.0”“Apache-2.0” 四种写法都记为 Apache-2.0。
+§3.1 与 §3.2 的 115 行与依赖报告去重后的 115 个坐标一一对应。
+
+3.1 顶层节点（24 个；`releaseRuntimeClasspath` 报告第一层）
+
+| 坐标 | 版本 | POM 声明 | 备注 |
+|---|---|---|---|
+| `androidx.core:core-ktx` | 1.15.0 | Apache-2.0 |  |
+| `androidx.lifecycle:lifecycle-runtime-ktx` | 2.8.7 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.lifecycle:lifecycle-runtime-compose` | 2.8.7 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.lifecycle:lifecycle-viewmodel-compose` | 2.8.7 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.activity:activity-compose` | 1.9.3 | Apache-2.0 |  |
+| `androidx.navigation:navigation-compose` | 2.8.5 | Apache-2.0 |  |
+| `androidx.window:window` | 1.3.0 | Apache-2.0 |  |
+| `androidx.compose.ui:ui` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.ui:ui-graphics` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.ui:ui-tooling-preview` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.material3:material3` | 1.3.1 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.material:material-icons-extended` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.material3:material3-window-size-class` | 1.3.1 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.room:room-runtime` | 2.6.1 | Apache-2.0 |  |
+| `androidx.room:room-ktx` | 2.6.1 | Apache-2.0 |  |
+| `com.squareup.okhttp3:okhttp` | 4.12.0 | Apache-2.0 | 内含 Public Suffix List 数据（MPL-2.0），见 §4 |
+| `com.squareup.retrofit2:retrofit` | 2.11.0 | Apache-2.0 |  |
+| `com.squareup.retrofit2:converter-kotlinx-serialization` | 2.11.0 | Apache-2.0 |  |
+| `org.jetbrains.kotlinx:kotlinx-serialization-json` | 1.7.3 | Apache-2.0 | KMP 根模块，不含 class |
+| `org.jetbrains.kotlinx:kotlinx-coroutines-android` | 1.9.0 | Apache-2.0 |  |
+| `androidx.browser:browser` | 1.8.0 | Apache-2.0 |  |
+| `androidx.security:security-crypto` | 1.1.0-alpha06 | Apache-2.0 | alpha 版本，见 §7.6 |
+| `androidx.compose:compose-bom` | 2024.12.01 | Apache-2.0 | platform（`app/build.gradle.kts:161-162`）；只做版本对齐，不产生代码，没有 jar/aar |
+| `org.jetbrains.kotlin:kotlin-stdlib` | 2.1.0 | Apache-2.0 | 依赖报告把它列在顶层；`app/build.gradle.kts` 与根 `build.gradle.kts` 都没有声明它，引入来源未核实 |
+
+补充
+  - 前 22 行是 `app/build.gradle.kts:152-186` 的 `implementation` 声明，按声明
+    顺序排列；`compose-bom` 由 `platform(...)` 声明（`:161-162`）。
+  - `org.jetbrains.kotlin:kotlin-stdlib:2.1.0` 在报告第一层，但
+    `app/build.gradle.kts` 与根 `build.gradle.kts` 都没有声明它，引入来源
+    没有核实。
+  - `debugImplementation`（`ui-tooling`、`ui-test-manifest`）不在本表，见 §3.3。
+
+3.2 传递依赖（91 个）
+
+| 坐标 | 版本 | POM 声明 | 备注 |
+|---|---|---|---|
+| `androidx.activity:activity` | 1.9.3 | Apache-2.0 |  |
+| `androidx.activity:activity-ktx` | 1.9.3 | Apache-2.0 |  |
+| `androidx.annotation:annotation` | 1.8.1 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.annotation:annotation-experimental` | 1.4.1 | Apache-2.0 |  |
+| `androidx.annotation:annotation-jvm` | 1.8.1 | Apache-2.0 | KMP 根模块 `annotation` 的 JVM 变体 |
+| `androidx.arch.core:core-common` | 2.2.0 | Apache-2.0 |  |
+| `androidx.arch.core:core-runtime` | 2.2.0 | Apache-2.0 |  |
+| `androidx.autofill:autofill` | 1.0.0 | Apache-2.0 |  |
+| `androidx.collection:collection` | 1.4.4 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.collection:collection-jvm` | 1.4.4 | Apache-2.0 | KMP 根模块 `collection` 的 JVM 变体 |
+| `androidx.collection:collection-ktx` | 1.4.4 | Apache-2.0 |  |
+| `androidx.compose.animation:animation` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.animation:animation-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `animation` 的 Android 变体 |
+| `androidx.compose.animation:animation-core` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.animation:animation-core-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `animation-core` 的 Android 变体 |
+| `androidx.compose.foundation:foundation` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.foundation:foundation-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `foundation` 的 Android 变体 |
+| `androidx.compose.foundation:foundation-layout` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.foundation:foundation-layout-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `foundation-layout` 的 Android 变体 |
+| `androidx.compose.material3:material3-android` | 1.3.1 | Apache-2.0 | KMP 根模块 `material3` 的 Android 变体 |
+| `androidx.compose.material3:material3-window-size-class-android` | 1.3.1 | Apache-2.0 | KMP 根模块 `material3-window-size-class` 的 Android 变体 |
+| `androidx.compose.material:material-icons-core` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.material:material-icons-core-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `material-icons-core` 的 Android 变体 |
+| `androidx.compose.material:material-icons-extended-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `material-icons-extended` 的 Android 变体 |
+| `androidx.compose.material:material-ripple` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.material:material-ripple-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `material-ripple` 的 Android 变体 |
+| `androidx.compose.runtime:runtime` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.runtime:runtime-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `runtime` 的 Android 变体 |
+| `androidx.compose.runtime:runtime-saveable` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.runtime:runtime-saveable-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `runtime-saveable` 的 Android 变体 |
+| `androidx.compose.ui:ui-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `ui` 的 Android 变体 |
+| `androidx.compose.ui:ui-geometry` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.ui:ui-geometry-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `ui-geometry` 的 Android 变体 |
+| `androidx.compose.ui:ui-graphics-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `ui-graphics` 的 Android 变体 |
+| `androidx.compose.ui:ui-text` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.ui:ui-text-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `ui-text` 的 Android 变体 |
+| `androidx.compose.ui:ui-tooling-preview-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `ui-tooling-preview` 的 Android 变体 |
+| `androidx.compose.ui:ui-unit` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.ui:ui-unit-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `ui-unit` 的 Android 变体 |
+| `androidx.compose.ui:ui-util` | 1.7.6 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.compose.ui:ui-util-android` | 1.7.6 | Apache-2.0 | KMP 根模块 `ui-util` 的 Android 变体 |
+| `androidx.concurrent:concurrent-futures` | 1.1.0 | Apache-2.0 |  |
+| `androidx.core:core` | 1.15.0 | Apache-2.0 |  |
+| `androidx.customview:customview-poolingcontainer` | 1.0.0 | Apache-2.0 |  |
+| `androidx.emoji2:emoji2` | 1.3.0 | Apache-2.0 | AAR 内 `libs/repackaged.jar` 是 FlatBuffers 的重定位副本（Apache-2.0），见 §5.4 |
+| `androidx.graphics:graphics-path` | 1.0.1 | Apache-2.0 |  |
+| `androidx.interpolator:interpolator` | 1.0.0 | Apache-2.0 |  |
+| `androidx.lifecycle:lifecycle-common` | 2.8.7 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.lifecycle:lifecycle-common-java8` | 2.8.7 | Apache-2.0 | 不含 class |
+| `androidx.lifecycle:lifecycle-common-jvm` | 2.8.7 | Apache-2.0 | KMP 根模块 `lifecycle-common` 的 JVM 变体 |
+| `androidx.lifecycle:lifecycle-livedata-core` | 2.8.7 | Apache-2.0 |  |
+| `androidx.lifecycle:lifecycle-process` | 2.8.7 | Apache-2.0 |  |
+| `androidx.lifecycle:lifecycle-runtime` | 2.8.7 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.lifecycle:lifecycle-runtime-android` | 2.8.7 | Apache-2.0 | KMP 根模块 `lifecycle-runtime` 的 Android 变体 |
+| `androidx.lifecycle:lifecycle-runtime-compose-android` | 2.8.7 | Apache-2.0 | KMP 根模块 `lifecycle-runtime-compose` 的 Android 变体 |
+| `androidx.lifecycle:lifecycle-runtime-ktx-android` | 2.8.7 | Apache-2.0 | KMP 根模块 `lifecycle-runtime-ktx` 的 Android 变体 |
+| `androidx.lifecycle:lifecycle-viewmodel` | 2.8.7 | Apache-2.0 | KMP 根模块，不含 class |
+| `androidx.lifecycle:lifecycle-viewmodel-android` | 2.8.7 | Apache-2.0 | KMP 根模块 `lifecycle-viewmodel` 的 Android 变体 |
+| `androidx.lifecycle:lifecycle-viewmodel-compose-android` | 2.8.7 | Apache-2.0 | KMP 根模块 `lifecycle-viewmodel-compose` 的 Android 变体 |
+| `androidx.lifecycle:lifecycle-viewmodel-ktx` | 2.8.7 | Apache-2.0 |  |
+| `androidx.lifecycle:lifecycle-viewmodel-savedstate` | 2.8.7 | Apache-2.0 |  |
+| `androidx.navigation:navigation-common` | 2.8.5 | Apache-2.0 |  |
+| `androidx.navigation:navigation-common-ktx` | 2.8.5 | Apache-2.0 |  |
+| `androidx.navigation:navigation-runtime` | 2.8.5 | Apache-2.0 |  |
+| `androidx.navigation:navigation-runtime-ktx` | 2.8.5 | Apache-2.0 |  |
+| `androidx.profileinstaller:profileinstaller` | 1.3.1 | Apache-2.0 |  |
+| `androidx.room:room-common` | 2.6.1 | Apache-2.0 |  |
+| `androidx.savedstate:savedstate` | 1.2.1 | Apache-2.0 |  |
+| `androidx.savedstate:savedstate-ktx` | 1.2.1 | Apache-2.0 |  |
+| `androidx.sqlite:sqlite` | 2.4.0 | Apache-2.0 |  |
+| `androidx.sqlite:sqlite-framework` | 2.4.0 | Apache-2.0 |  |
+| `androidx.startup:startup-runtime` | 1.1.1 | Apache-2.0 |  |
+| `androidx.tracing:tracing` | 1.2.0 | Apache-2.0 |  |
+| `androidx.versionedparcelable:versionedparcelable` | 1.1.1 | Apache-2.0 |  |
+| `androidx.window.extensions.core:core` | 1.0.0 | Apache-2.0 |  |
+| `com.google.code.gson:gson` | 2.8.9 | Apache-2.0 |  |
+| `com.google.crypto.tink:tink-android` | 1.8.0 | Apache-2.0 | 内含 relocate 的 protobuf（BSD-3-Clause），POM 未体现，见 §4A |
+| `com.google.guava:listenablefuture` | 1.0 | POM 无 `<licenses>`；父 POM `guava-parent:26.0-android` 声明 Apache-2.0 | 见 §7.4 |
+| `com.squareup.okio:okio` | 3.6.0 | Apache-2.0 | KMP 根模块，不含 class |
+| `com.squareup.okio:okio-jvm` | 3.6.0 | Apache-2.0 | KMP 根模块 `okio` 的 JVM 变体 |
+| `org.jetbrains.kotlin:kotlin-stdlib-common` | 2.1.0 | Apache-2.0 | 只有 POM，没有 jar/aar |
+| `org.jetbrains.kotlin:kotlin-stdlib-jdk7` | 1.9.10 | Apache-2.0 | 过渡坐标，jar 内没有 `kotlin.*` 类，见下方补充 |
+| `org.jetbrains.kotlin:kotlin-stdlib-jdk8` | 1.9.10 | Apache-2.0 | 过渡坐标，jar 内没有 `kotlin.*` 类，见下方补充 |
+| `org.jetbrains.kotlinx:kotlinx-coroutines-bom` | 1.9.0 | Apache-2.0 | BOM，只做版本对齐，不产生代码，没有 jar/aar |
+| `org.jetbrains.kotlinx:kotlinx-coroutines-core` | 1.9.0 | Apache-2.0 | KMP 根模块，不含 class |
+| `org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm` | 1.9.0 | Apache-2.0 | KMP 根模块 `kotlinx-coroutines-core` 的 JVM 变体 |
+| `org.jetbrains.kotlinx:kotlinx-serialization-bom` | 1.7.3 | Apache-2.0 | BOM，只做版本对齐，不产生代码，没有 jar/aar |
+| `org.jetbrains.kotlinx:kotlinx-serialization-core` | 1.7.3 | Apache-2.0 | KMP 根模块，不含 class |
+| `org.jetbrains.kotlinx:kotlinx-serialization-core-jvm` | 1.7.3 | Apache-2.0 | KMP 根模块 `kotlinx-serialization-core` 的 JVM 变体 |
+| `org.jetbrains.kotlinx:kotlinx-serialization-json-jvm` | 1.7.3 | Apache-2.0 | KMP 根模块 `kotlinx-serialization-json` 的 JVM 变体 |
+| `org.jetbrains:annotations` | 23.0.0 | Apache-2.0 | 由 `kotlin-stdlib` 与 `kotlinx-coroutines-core-jvm` 引入，见下方补充 |
+
+补充
+  - 23 个 `-android` 变体与 7 个 `-jvm` 模块各占一行，与各自的 KMP 根坐标
+    同版本、同许可证。这 30 个根坐标的 jar/aar 里都没有 `.class`。
+  - 3 个 BOM/platform 与 `kotlin-stdlib-common` 只有 POM，没有 jar/aar，
+    不产生代码；它们同样声明 Apache-2.0。
+  - `org.jetbrains:annotations:23.0.0` 由 `kotlinx-coroutines-core-jvm:1.9.0`
+    引入（其 POM 以 compile 依赖 23.0.0；`kotlin-stdlib:2.1.0` 的 POM 依赖的
+    是 13.0）。release APK 的 dex 中有 `Lorg/jetbrains/annotations/`（§3.4）。
+  - `kotlin-stdlib-jdk7` / `jdk8`（1.9.10）是过渡坐标：jar 内只有
+    `META-INF/MANIFEST.MF` 与 `META-INF/versions/9/module-info.class`，没有
+    `kotlin.*` 类。保留它们是因为 Gradle 报告解析出这两个坐标。
+
+3.3 debug / 测试 / 构建期（不进入 release 分发包）
+
+| 坐标 | 版本 | 范围 | POM 声明 | 是否在 APK |
+|---|---|---|---|---|
+| `androidx.compose.ui:ui-tooling` | 1.7.6 | debugImplementation（`:169`） | Apache-2.0 | 仅 debug |
+| `androidx.compose.ui:ui-test-manifest` | 1.7.6 | debugImplementation（`:170`） | Apache-2.0 | 仅 debug |
+| `androidx.compose.ui:ui-tooling-data` | 1.7.6 | `ui-tooling` 传递 | Apache-2.0 | 仅 debug |
+| `androidx.compose.material:material` | 1.7.6 | `ui-tooling` 传递 | Apache-2.0 | 仅 debug |
+| `junit:junit` | 4.13.2 | testImplementation（`:189`） | EPL-1.0 | 否 |
+| `com.squareup.okhttp3:mockwebserver` | 4.12.0 | testImplementation（`:190`） | Apache-2.0 | 否 |
+| `com.squareup.okhttp3:logging-interceptor` | 4.12.0 | testImplementation（`:191`） | Apache-2.0 | 否 |
+| `org.jetbrains.kotlinx:kotlinx-coroutines-test` | 1.9.0 | testImplementation（`:192`） | Apache-2.0 | 否 |
+| `androidx.room:room-testing` | 2.6.1 | testImplementation（`:193`）、androidTestImplementation（`:208`） | Apache-2.0 | 否 |
+| `org.xerial:sqlite-jdbc` | 3.45.3.0 | testImplementation（`:197`） | Apache-2.0 | 否 |
+| `androidx.test.ext:junit` | 1.2.1 | androidTestImplementation（`:201`） | Apache-2.0 | 否 |
+| `androidx.test:runner` | 1.6.2 | androidTestImplementation（`:202`） | Apache-2.0 | 否 |
+| `androidx.test:rules` | 1.6.1 | androidTestImplementation（`:203`） | Apache-2.0 | 否 |
+| `androidx.test:core-ktx` | 1.6.1 | androidTestImplementation（`:204`） | Apache-2.0 | 否 |
+| `androidx.compose.ui:ui-test-junit4` | 1.7.6 | androidTestImplementation（`:206`；版本由 compose-bom 对齐） | Apache-2.0 | 否 |
+| `androidx.room:room-compiler` | 2.6.1 | ksp（`:175`） | Apache-2.0 + BSD（ANTLR） | 否 |
+| `com.google.devtools.ksp:symbol-processing-api` | 2.1.0-1.0.29 | 构建期（KSP 插件版本见根 `build.gradle.kts:6`） | Apache-2.0 | 否 |
+
+行内的 `:数字` 是 `app/build.gradle.kts` 的行号。本表 17 个坐标都不在
+`releaseRuntimeClasspath` 的 115 个坐标中。
+
+关于 `androidx.compose.material:material`
+  - `ui-tooling-android-1.7.6.module` 的 `releaseRuntimeElements-published`
+    变体依赖 `androidx.compose.material:material`（`requires: 1.0.0`，由 BOM
+    对齐到 1.7.6）和 `ui-tooling-data:1.7.6`；`ui-tooling` 只在
+    `debugImplementation` 中声明，所以两者只进入 debug。
+  - release APK 没有 `androidx.compose.material_material.version` 标记，dex
+    中 `Landroidx/compose/material/MaterialTheme;` 为 0；debug APK 有该标记，
+    dex 计数为 2（§3.4）。
+
+3.4 APK 实际打包核对（2026-12-05，只读；对象见 §1 第 5 项。release 一列来自
+当日构建的未签名包，内嵌修订是当时的内部提交；debug 一列对应 2026-12-04 20:22:50
+的构建）
+
+| 检查项 | release APK | debug APK |
+|---|---|---|
+| `META-INF/androidx.*.version` 数量 | 58 | 62 |
+| dex 数量 | 3 | 16 |
+| `assets/` 条目 | 9：`dexopt/baseline.prof`、`dexopt/baseline.profm`、`privacy_policy.txt`、`licenses/` 下 6 个 | 7：`privacy_policy.txt`、`licenses/` 下 6 个 |
+| `assets/licenses/` 6 个文件与仓库源文件 | 6 个逐字节一致（`cmp` exit=0） | 4 个逐字节一致；`NOTICE` 与 `INDEX.txt` 是修订前的版本（`cmp` exit=1） |
+| OkHttp PSL NOTICE（`okhttp3/internal/publicsuffix/NOTICE`） | 218 B，存在 | 218 B，存在 |
+| OkHttp PSL 数据（`okhttp3/internal/publicsuffix/publicsuffixes.gz`） | 41,394 B，与 jar 内文件 `cmp` exit=0 | 41,394 B，存在 |
+| `META-INF/AL2.0` / `META-INF/LGPL2.1` | 无（grep exit=1） | 无（grep exit=1） |
+| `Lcom/google/crypto/tink/shaded/protobuf/` | 406 | 1025 |
+| `Lorg/jetbrains/annotations/` | 32 | 63 |
+| `Lcom/google/common/util/concurrent/ListenableFuture;` | 2 | 3 |
+| `Landroidx/compose/material/MaterialTheme;` | 0 | 2 |
+| `Landroidx/compose/ui/tooling/ComposeViewAdapter;` | 0 | 2 |
+| `Landroidx/compose/ui/tooling/preview/Preview;` | 2 | 3 |
+| `Lokhttp3/mockwebserver/MockWebServer;` | 0 | 0 |
+| `Lorg/junit/` | 0 | 0 |
+| `org/xerial/sqlite` | 0 | 0 |
+| 原生库 | 4 个 ABI 的 `libandroidx.graphics.path.so` | 同左 |
+
+说明
+  - release 的 58 个版本标记全部出现在 debug 中且内容相同；debug 多出的 4 个
+    是 `androidx.compose.material:material`、`androidx.compose.ui:ui-tooling`、
+    `ui-tooling-data`、`ui-test-manifest`，都是 `debugImplementation` 链路。
+  - 名字含 notice / license / copying 的条目，除 `assets/licenses/` 下 6 个
+    外只有 `okhttp3/internal/publicsuffix/NOTICE`。
+  - release 与 debug 的 dex 中 `Lokhttp3/mockwebserver/MockWebServer;`、
+    `Lorg/junit/`、`org/xerial/sqlite` 均为 0；`mockwebserver`、JUnit、
+    `sqlite-jdbc` 不计入分发组件。
+  - release APK 含 `androidx.compose.ui:ui-tooling-preview` 的 `Preview`
+    注解类，这是 release 直接依赖，不属于 debug-only 的 `ui-tooling`。
+  - 版本标记的值为真实版本；例外是
+    `META-INF/androidx.arch.core_core-runtime.version`，其内容是 Gradle 占位符
+    `task ':arch:core:core-runtime:writeVersionFile' property 'version'`，
+    不能作为版本证据。`androidx.arch.core:core-runtime:2.2.0` 的版本取自
+    依赖报告与 POM。
+  - `assets/licenses/` 一致（表中该行）：这是对测量所用构建的结果，构建用的
+    就是当时工作区里的 6 个源文件。debug 包构建较早，包内的 `NOTICE` 与
+    `INDEX.txt` 是修订前的版本。任何 APK 里的 `NOTICE` 都是构建那一刻的版本，
+    `release.yml` 在每次构建后把它与仓库源逐字节比较（§5.3、§7.11）。
+
+--------------------------------------------------------------------------------
+§4 OkHttp Public Suffix List（MPL-2.0）
+--------------------------------------------------------------------------------
+
+`com.squareup.okhttp3:okhttp:4.12.0` 内含 Public Suffix List 的编译产物：
+
+| 路径 | 大小 |
+|---|---|
+| `okhttp3/internal/publicsuffix/publicsuffixes.gz` | 41,394 B |
+| `okhttp3/internal/publicsuffix/NOTICE` | 218 B |
+
+NOTICE 原文（逐字；jar 内文件、release APK 内的同名文件与
+`third_party/licenses/okhttp-publicsuffix-NOTICE.txt` 三者逐字节相同）：
+
+    Note that publicsuffixes.gz is compiled from The Public Suffix List:
+    https://publicsuffix.org/list/public_suffix_list.dat
+
+    It is subject to the terms of the Mozilla Public License, v. 2.0:
+    https://mozilla.org/MPL/2.0/
+
+核对（2026-12-05）
+  - `third_party/licenses/okhttp-publicsuffix-NOTICE.txt` 与 `okhttp-4.12.0.jar`
+    内的 `okhttp3/internal/publicsuffix/NOTICE`、release APK 内的同名文件
+    `cmp` 均 exit=0。
+  - release APK 内的 `okhttp3/internal/publicsuffix/publicsuffixes.gz` 与
+    jar 内文件 `cmp` exit=0。
+  - MPL-2.0 全文 `third_party/licenses/MPL-2.0.txt`：16,726 B / 373 行，
+    SHA-256
+    `3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04`，
+    与 mozilla.org 官方文本 `cmp` exit=0。
+  - MPL-2.0 全文与 PSL NOTICE 都随 APK 打包在 `assets/licenses/`
+    （`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`），应用内“开源许可”
+    页面列出这两个文档。
+
+义务
+  - MPL-2.0 是文件级弱著佐权。本项目将该数据文件原样打包、未作修改。
+  - 分发时应保留上述 NOTICE；说明 MPL-2.0 仅覆盖该数据文件，不及于本项目源
+    代码；并保证 MPL 覆盖源码的可得性（OkHttp 4.12.0 源码与 PSL 原始数据均
+    公开可获取）。
+  - 这种随附方式是否足够，见 §7.3。
+
+--------------------------------------------------------------------------------
+§4A Tink 内 shaded protobuf（BSD-3-Clause）
+--------------------------------------------------------------------------------
+
+事实
+  - `com.google.crypto.tink:tink-android:1.8.0` 的 jar 共 1,412 个 class，
+    其中 360 个位于 `com/google/crypto/tink/shaded/protobuf/`，另有
+    `META-INF/proguard/protobuf.pro`；这是 Google protobuf 的 relocate 副本。
+  - Tink 的 POM 只声明 Apache-2.0；jar 的 `META-INF/` 只有 `MANIFEST.MF`
+    与 `proguard/`，没有 LICENSE/NOTICE/COPYING。
+  - release 未启用 minify（`app/build.gradle.kts:99`）；release APK 的 3 个
+    dex 中 `Lcom/google/crypto/tink/shaded/protobuf/` 出现 406 次（§3.4），
+    这些 class 随 Tink 进入 release。
+  - Google protobuf 的许可是 BSD-3-Clause（`Copyright 2008 Google Inc.`），
+    不是 Apache-2.0。BSD-3-Clause 第 2 条要求二进制分发在文档/随附材料中
+    复现版权声明、条件与免责声明。
+
+处理
+  - `third_party/licenses/protobuf-BSD-3-Clause.txt` 是逐字全文（1,732 B，
+    32 行，SHA-256
+    `6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d`），
+    与 protobuf 官方 `v21.7/LICENSE` 逐字节相同。
+  - 该文件随 APK 打包在 `assets/licenses/protobuf-BSD-3-Clause.txt`，应用内
+    “开源许可”页面可读；`release.yml` 在每次构建后校验它与仓库副本逐字节
+    一致，并把它列为 Release 资产（§5.3）。
+  - Tink 1.8.0 的 jar 没有记录它 shade 的 protobuf 版本，无法从产物反推精确
+    版本；需维护者确认 Tink 1.8.0 的依赖锁定版本，见 §7.9。
+
+--------------------------------------------------------------------------------
+§5 打包排除项
+--------------------------------------------------------------------------------
+
+5.1 显式 packaging excludes
+
+`app/build.gradle.kts:123-127` 声明：
+
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+
+影响与实测
+  - 该规则会把依赖 jar 内的 `META-INF/AL2.0` 与 `META-INF/LGPL2.1` 从 APK
+    中剥离。这两个文件是部分构件用来标记 Apache-2.0 / LGPL-2.1 许可的
+    元数据；剥离它们不会消除许可证义务，只会让接收者更难发现。
+  - 2026-12-05 对 §3.1、§3.2 的 111 个构件做条目名核对（含 AAR 内嵌的
+    `classes.jar` 与 `libs/*.jar`），没有任何一个带这两个文件，所以这条
+    规则在当前依赖集下不剥离任何文件。
+  - release 与 debug APK 中 `unzip -Z1 ... | grep -E "META-INF/(AL2|LGPL)"`
+    均无命中（exit=1）。
+  - 风险：若将来引入真正带 LGPL-2.1 声明的依赖，该规则会静默删除其许可
+    标记，而 NOTICE 无从体现。见 §7.5。
+
+5.2 配置级排除（不是 packaging excludes）
+
+  - `debugImplementation`（`app/build.gradle.kts:169-170`）及其传递链
+    （`ui-tooling`、`ui-tooling-data`、`ui-test-manifest`、
+    `androidx.compose.material:material`）不进入 release：release APK 的
+    58 个版本标记恰为 debug APK 62 个去掉这四个，dex 中
+    `Landroidx/compose/material/MaterialTheme;` 与
+    `Landroidx/compose/ui/tooling/ComposeViewAdapter;` 均为 0（§3.4）。
+  - `testImplementation`（`:189-197`）与 `androidTestImplementation`
+    （`:200-208`）不进入应用 APK；`junit`、`mockwebserver`、`sqlite-jdbc`
+    在 release 与 debug 的 dex 中均为 0（§3.4）。
+  - `ksp("androidx.room:room-compiler:2.6.1")`（`:175`）只在构建期运行，
+    不进入 APK。
+  - release 未开启 minify（`:99` 的 `isMinifyEnabled = false`），依赖类
+    不会被裁掉。
+
+5.3 APK 内许可文本
+
+  - `app/src/main/assets/licenses/` 下 6 个文件（`INDEX.txt`、`LICENSE`、
+    `MPL-2.0.txt`、`NOTICE`、`okhttp-publicsuffix-NOTICE.txt`、
+    `protobuf-BSD-3-Clause.txt`）随 APK 打包在 `assets/licenses/`。应用内
+    “设置 → 隐私政策 → 查看开源许可”用 `context.assets.open(...)`
+    离线读取（`app/src/main/java/io/github/lionelsy/zoteroreader/ui/settings/SettingsScreen.kt`
+    的 `LICENSE_DOCUMENTS` 列表、`LaunchedEffect(showLicenses, …)` 与
+    `readPackagedAsset`），读取过程不发起网络请求。
+  - `.github/workflows/release.yml` 在每次构建后做两组校验，任一不同即
+    失败：
+      1) `app/src/main/assets/licenses/` 的 5 个副本与仓库源文件 `cmp`
+         （`release.yml:111-115`）；
+      2) 从构建出的 APK 解包 `assets/licenses/` 的 6 个条目，与仓库源
+         文件 `cmp`（`release.yml:119-135`）。
+  - `release.yml:141-180` 把未签名 APK、`LICENSE`、`NOTICE`、三份第三方
+    文本与 `SHA256SUMS.txt` 暂存并上传为 workflow artifact；
+    `docs/releasing.md` §8.2 规定手工创建 GitHub Release 时附上
+    `LICENSE`、`NOTICE`、`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`、
+    `protobuf-BSD-3-Clause.txt` 与 `SHA256SUMS.txt`。
+  - 2026-12-05 在开发期间的 release 与 debug 构建上执行过与第 2) 组相同的
+    只读比较：release 包的 6 个条目与仓库源文件一致；debug 包构建较早，包内
+    `NOTICE` 与 `INDEX.txt` 是修订前的版本（§3.4）。
+
+5.4 构件内的第三方代码与许可文件（2026-12-05 条目名核对）
+
+  - 许可文件：111 个构件里，带 LICENSE/NOTICE/COPYING 条目的只有两类。
+    `androidx.core:core`、`androidx.core:core-ktx` 与 5 个
+    `androidx.navigation:*` AAR 各带一份
+    `META-INF/androidx/<group>/<artifact>/LICENSE.txt`（7 份内容相同，
+    10,175 B，是 Apache-2.0 条款全文，不含附录）；`okhttp` 带 PSL NOTICE
+    （§4）。没有任何构件带 NOTICE 文件。AAR 自带的 `LICENSE.txt` 不在
+    APK 条目中（§3.4）。
+  - 内嵌的其他 jar：只有 `androidx.emoji2:emoji2:1.3.0` 的 AAR 带
+    `libs/repackaged.jar`，内含 49 个 `androidx/emoji2/text/flatbuffer/`
+    类，是 FlatBuffers 运行时的重定位副本。FlatBuffers 上游 `LICENSE`
+    （`github.com/google/flatbuffers`）与 apache.org 的 Apache-2.0 文本
+    逐字节相同，不新增许可证家族。
+  - relocate 到自有包名下的第三方代码：Tink 的 shaded protobuf
+    （BSD-3-Clause，§4A）。除此之外，按包名前缀统计，各构件的 class 都在
+    各自的包名空间下（`androidx.core:core` 与 `androidx.browser:browser`
+    另含 AndroidX 自带的 `android/support/` 兼容类）。
+  - 核对深度：以上只看条目名与包名前缀，不是逐类二进制溯源；沿用原包名
+    的内嵌副本发现不了。依赖升级后需要重做（§9）。
+
+--------------------------------------------------------------------------------
+§6 许可证全文附载状态
+--------------------------------------------------------------------------------
+
+| 许可证 / 声明 | 仓库位置 | APK 内路径 | 大小与 SHA-256 | 来源与核对 |
+|---|---|---|---|---|
+| Apache-2.0 | `LICENSE` | `assets/licenses/LICENSE` | 11,339 B / 202 行；`102d9964af005cca949a2943a725462c206824d9e0313900c7dd54ed6d166577` | Apache-2.0 全文；与 apache.org 文本只差附录第 190 行的版权行（`Copyright 2026 lionelsy`）。覆盖本项目与全部 Apache-2.0 依赖 |
+| MPL-2.0 | `third_party/licenses/MPL-2.0.txt` | `assets/licenses/MPL-2.0.txt` | 16,726 B / 373 行；`3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04` | 与 mozilla.org 官方文本逐字节一致 |
+| OkHttp PSL NOTICE | `third_party/licenses/okhttp-publicsuffix-NOTICE.txt` | `assets/licenses/okhttp-publicsuffix-NOTICE.txt`；另由 OkHttp 自带 `okhttp3/internal/publicsuffix/NOTICE` | 218 B；`8a9c58fbded5ea3474315e4a9824ca8b1486098a1a03e897e0b19419d5e1876a` | 与 `okhttp-4.12.0.jar` 内文件逐字节一致 |
+| BSD-3-Clause（protobuf） | `third_party/licenses/protobuf-BSD-3-Clause.txt` | `assets/licenses/protobuf-BSD-3-Clause.txt` | 1,732 B / 32 行；`6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d` | 与 protobuf 官方 `v21.7/LICENSE` 逐字节一致；Tink shade 的精确上游版本待确认（§7.9） |
+| EPL-1.0（JUnit 4.13.2） | 否 | 否 | — | 仅 `testImplementation`，不进 APK；若分发测试产物或附带依赖的测试报告，需补全文 |
+| BSD（ANTLR 版，room-compiler） | 否 | 否 | — | 仅 `ksp` 构建期，不进 APK；若分发构建期产物，需补全文 |
+
+说明
+  - 前四项在 `app/src/main/assets/licenses/` 各有随包副本，2026-12-05 与仓库
+    源文件 `cmp` 均 exit=0；`release.yml` 在每次构建后重复这组比较，并比较
+    APK 内的条目（§5.3）。
+  - 后两项不进入任何 APK，不影响当前分发；见 §7.7。
+
+--------------------------------------------------------------------------------
+§7 需维护者确认的事项
+--------------------------------------------------------------------------------
+
+7.1（H-01）最终许可证与 NOTICE 范围
+    根 `LICENSE` 是 Apache-2.0 全文，附录版权行为 `Copyright 2026 lionelsy`
+    （`LICENSE:190`；`CHANGELOG.md` 的“许可与作者信息”）。本文件依据
+    “LICENSE 暂定 Apache-2.0”的临时默认编写，不是已生效的法律结论。版权
+    主体、年份、授权范围（源码 / 图标 / 文档 / schema）仍待维护者确认。
+    在 H-01 签收前，不得对外称“已按 Apache-2.0 授权”。
+
+7.2（H-02）Zotero / Microsoft 商标措辞
+    §8 的商标说明与 `README.md`“商标与非官方声明”同旨。维护者 2026-12-06
+    决定保留应用名 `Zotero Reader`，不向商标持有方申请书面许可（`docs/decisions.md`
+    的 H-02）。这里只记录决定，§8 的措辞照旧，不构成法律意见。
+
+7.3（H-NOTICE-1）MPL-2.0 合规方式
+    现状：MPL-2.0 全文与 PSL NOTICE 已随 APK 打包（§6），应用内“开源许可”
+    页面列出这两个文档，`release.yml` 把 MPL-2.0 全文与 PSL NOTICE 列为
+    Release 资产（§5.3）。
+    仍需确认：这种随附方式是否足够；OkHttp 源码可得性如何对外说明
+    （MPL 覆盖源码的可得性要求见 §4）。
+
+7.4（H-NOTICE-2）`com.google.guava:listenablefuture:1.0` 的许可证
+    该构件 POM 没有 `<licenses>` 元素；父 POM
+    `com.google.guava:guava-parent:26.0-android` 声明 Apache-2.0；jar 内只有
+    `com/google/common/util/concurrent/ListenableFuture.class`、POM 副本与
+    MANIFEST，没有 LICENSE。本文件按 Apache-2.0 记录，但需确认“继承父 POM
+    声明”可接受。
+
+7.5（H-NOTICE-3）`/META-INF/{AL2.0,LGPL2.1}` 排除规则
+    该规则在当前依赖集下不剥离任何文件（§5.1），但语义上是“无条件删除
+    AL2.0 与 LGPL2.1 许可文本”。建议改为显式白名单（只排除确认过的重复
+    文本），或在依赖变更时强制人工复核。
+
+7.6（H-NOTICE-4）旧版传递依赖
+    `com.google.code.gson:gson:2.8.9` 与
+    `com.google.crypto.tink:tink-android:1.8.0` 由
+    `androidx.security:security-crypto:1.1.0-alpha06` 经 Tink 传递引入；这三个
+    坐标的版本都偏旧，`security-crypto` 本身是 alpha 版本。
+    许可证层面无问题（Apache-2.0），但属于分发前的安全复核项，需要维护者
+    决定是否锁定更高版本；升级 Tink 会改变 shaded protobuf 的版本，需重跑
+    本审计。
+
+7.7（H-NOTICE-5）测试与构建期组件的分发边界
+    若未来发布 sources jar、测试产物、测试报告或 `room-compiler` 相关构建
+    产物，需要补 EPL-1.0 与 ANTLR BSD 全文。当前 APK 不含这些组件（§3.4）。
+
+7.8（H-NOTICE-6）上游 NOTICE 聚合
+    构件内带 NOTICE 文件的只有 OkHttp 的 PSL 一个；另有 7 个 AndroidX AAR
+    自带 Apache-2.0 的 `LICENSE.txt`，APK 内不含它们（§3.4、§5.4）。若后续
+    依赖升级引入新的 NOTICE/COPYING，需重新生成本文件。
+
+7.9（H-NOTICE-7）Tink shaded protobuf 的上游版本
+    `tink-android:1.8.0` 的 jar 没有记录它 relocate 的 protobuf 版本。当前
+    `protobuf-BSD-3-Clause.txt` 取自 protobuf `v21.7`；仍建议维护者从 Tink
+    1.8.0 的构建元数据确认精确版本，并在升级 Tink 时重新核对 360 个 shaded
+    class 是否变化。
+
+7.10（H-NOTICE-8）许可证全文的交付方式
+    - 上一版把“发布资产只有 APK 与 SHA256SUMS、APK 内没有全文、没有应用内
+      许可页面”记为发布阻断项；这三点已不成立。
+    - 现状：许可证全文随 APK 打包并有应用内离线入口（§5.3、§6）；
+      `release.yml` 把 `LICENSE`、`NOTICE`、三份第三方文本与
+      `SHA256SUMS.txt` 暂存并上传为 workflow artifact（`release.yml:141-180`）；
+      `docs/releasing.md` §8.2 规定 Release 资产共 7 个并含这 6 个文件。
+    - 仍需确认：维护者签收文本与入口（H-01、H-NOTICE-1）；实际创建 Release
+      时按 `docs/releasing.md` §8.2 附上这些文件。
+    - 校验的执行记录：据 `docs/releasing.md` §10，`release.yml` 尚未在
+      GitHub Actions 上运行过，APK 内条目的那组校验还没有 CI 执行记录；
+      本地只在既有构建上做过同样的只读核对（§3.4、§5.3）。
+
+7.11（H-NOTICE-9）release APK 的来源与重跑
+    §3.4 的 APK 核对来自开发期间的 1.0.1 未签名构建（§1 第 5 项）：只读
+    核对，没有运行 apksigner。发布用的 APK 必须是从发布提交重新构建并签名的
+    产物（`docs/releasing.md` §8.2），§3.4 的核对应在该产物上重做；CI 的
+    `release.yml` 在 tag 推送后只校验它自己构建的未签名 APK（§5.3）。
+    本文件不记录“磁盘上某个 APK 里是哪一版 `NOTICE` 或隐私文本”：APK 里的
+    这两个文件就是构建那一刻工作区里的版本，这样的记录每构建一次就会失效，
+    而本文件本身又随 APK 打包、在应用内可见。随包副本
+    `app/src/main/assets/licenses/NOTICE` 与本文件逐字节一致（§9 的维护规则）。
+
+--------------------------------------------------------------------------------
+§8 商标与非隶属声明
+--------------------------------------------------------------------------------
+
+Zotero 是 Corporation for Digital Scholarship 的商标。本项目
+（`Zotero Reader`）是非官方客户端，与 Corporation for Digital Scholarship
+及 Zotero 项目没有关联。OneDrive、Microsoft 等名称和标志归其各自所有者。
+应用内隐私政策（`PRIVACY.md`）载有同旨的非隶属声明。
+
+应用名与上述措辞能否在公开发布中使用，见 §7.2。
+
+--------------------------------------------------------------------------------
+§9 维护规则
+--------------------------------------------------------------------------------
+
+  - 任何 `app/build.gradle.kts` 依赖变更（新增、升级、移除）都必须同步更新本
+    文件与 `third_party/licenses/README.md`。
+  - 重新生成依赖清单（构建统一通过 `bash docker-build.sh` 执行；本轮没有
+    在本地直接运行 Gradle）：
+      bash docker-build.sh :app:dependencies --configuration releaseRuntimeClasspath
+    去重后的坐标应与 §3.1、§3.2 的行一一对应。
+  - 对每个坐标取回 POM 读取 `<licenses>`，并检查构件内是否新增 `shaded` /
+    relocate 包；仅看 POM 会漏掉 Tink 这类内嵌第三方代码。
+  - 新增非 Apache-2.0 依赖时，必须把全文放入 `third_party/licenses/`，复制
+    到 `app/src/main/assets/licenses/`，在 `INDEX.txt` 登记，并在本文件 §2、
+    §6 登记；无法取得全文时在 §7 增加待确认项，不得默认合规。
+  - 修改本文件后执行 `cmp NOTICE app/src/main/assets/licenses/NOTICE`；
+    `release.yml:111-115` 的 5 组 `cmp` 与 `:119-135` 的 APK 内校验任一
+    失败都会使构建失败。
+  - 核对 release APK（只读）：
+      unzip -Z1 app/build/outputs/apk/release/app-release-unsigned.apk | grep '^assets/licenses/'
+      unzip -Z1 app/build/outputs/apk/release/app-release-unsigned.apk | grep -iE "notice|license|copying"
+      unzip -Z1 app/build/outputs/apk/release/app-release-unsigned.apk | grep -E "META-INF/(AL2|LGPL)"
+      unzip -p app/build/outputs/apk/release/app-release-unsigned.apk okhttp3/internal/publicsuffix/NOTICE
+  - 本文件不替代 `LICENSE`；二者冲突时以维护者确认的 `LICENSE` 为准。
+
+================================================================================
+文件结束
+================================================================================

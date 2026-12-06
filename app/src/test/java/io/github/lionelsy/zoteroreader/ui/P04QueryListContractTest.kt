@@ -1,0 +1,182 @@
+package io.github.lionelsy.zoteroreader.ui
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * Source-level wiring tests for the P04 query/list performance changes. The behavioural halves are
+ * covered by:
+ * - `NoteSummarySearchSqlTest` (runs the production notes-search SQL on sqlite-jdbc)
+ * - `LastReadAtWriteCoalescerTest` (pause/leave write coalescing with virtual time)
+ * - `SyncProjectionCoalescingTest` (`coalesceDuringSync` burst/dedupe semantics)
+ */
+class P04QueryListContractTest {
+
+    private fun source(relativePath: String): String {
+        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
+        assertTrue("missing source file: ${file.absolutePath}", file.exists())
+        return file.readText().replace("\r\n", "\n")
+    }
+
+    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
+        val start = source.indexOf(startMarker)
+        assertTrue("missing source marker: $startMarker", start >= 0)
+        val end = source.indexOf(endMarker, start + startMarker.length)
+        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
+        return source.substring(start, end)
+    }
+
+    private fun blockAfter(source: String, startMarker: String, maxChars: Int): String {
+        val start = source.indexOf(startMarker)
+        assertTrue("missing source marker: $startMarker", start >= 0)
+        return source.substring(start, minOf(source.length, start + maxChars))
+    }
+
+    @Test
+    fun noteSearchMatchesTheWholePlainTextButTheListStillOnlyGetsTheBoundedPreview() {
+        val dao = source("data/db/LibraryDao.kt")
+        assertTrue(
+            "the notes list must search notes.plainText in SQLite, not the 500-char preview",
+            dao.contains("abstract fun searchNoteSummaries(pattern: String): Flow<List<NoteSummaryRow>>")
+        )
+        assertTrue(
+            "the search predicate must cover the full plainText column",
+            dao.contains("n.plainText LIKE :pattern")
+        )
+        assertTrue(
+            "the projection must stay bounded to 500 characters",
+            dao.contains("SUBSTR(n.plainText, 1, 500) AS previewText")
+        )
+
+        val viewModel = source("ui/MainViewModel.kt")
+        assertTrue(
+            "a non-empty notes query must go through the full-text DAO query",
+            viewModel.contains(
+                "libraryDao.searchNoteSummaries(LibraryQueryHelpers.buildLikePattern(query))"
+            )
+        )
+        assertFalse(
+            "the old in-memory preview filter must be gone (it silently missed text past 500)",
+            viewModel.contains("entry.previewText.contains(query, ignoreCase = true)")
+        )
+    }
+
+    @Test
+    fun literatureSearchKeepsTheExistingFtsPlusLikeSemantics() {
+        val viewModel = source("ui/MainViewModel.kt")
+        val block = blockBetween(
+            viewModel,
+            "    private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {",
+            "    private fun formatAttachmentError("
+        )
+        assertTrue("title search must keep the FTS branch", block.contains("libraryDao.searchItemListRowsFts(ftsQuery)"))
+        assertTrue("search must keep the LIKE fallback branch", block.contains("libraryDao.searchItemListRowsLike(likePattern)"))
+        assertTrue("both branches must still be merged", block.contains("combine(ftsFlow, likeFlow)"))
+    }
+
+    @Test
+    fun pageChangesPersistAttachmentProgressButNotTheItemLastReadTimestamp() {
+        val viewModel = source("ui/MainViewModel.kt")
+        val block = blockBetween(
+            viewModel,
+            "    fun onPdfPageChanged(",
+            "    fun togglePdfNightInvert("
+        )
+        assertTrue(
+            "attachment lastReadPage must stay on the persisted-page path",
+            block.contains("libraryDao.updateReadProgress(")
+        )
+        assertTrue(
+            "a settled page only arms the pause timer for items.lastReadAt",
+            block.contains("lastReadAtWrites.onPageSettled(liveItemKey)")
+        )
+        assertFalse(
+            "items.lastReadAt must not be written on every persisted page",
+            block.contains("markItemRead")
+        )
+    }
+
+    @Test
+    fun openLeaveAndPauseOwnTheItemLastReadTimestamp() {
+        val viewModel = source("ui/MainViewModel.kt")
+
+        val openBlock = blockBetween(
+            viewModel,
+            "    private fun openAttachmentInReader(",
+            "    /**\n     * Gate for every PDF action"
+        )
+        assertTrue(
+            "open must still stamp items.lastReadAt (with isRead)",
+            openBlock.contains("libraryDao.markItemRead(item.key, isRead = true, lastReadAt = now)")
+        )
+        assertTrue(
+            "open must take over the pause-timer session",
+            openBlock.contains("lastReadAtWrites.onOpened(item.key)")
+        )
+
+        val closeBlock = blockBetween(
+            viewModel,
+            "    fun closePdfReader() {",
+            "    fun openAttachmentExternally("
+        )
+        assertTrue(
+            "closing the reader must flush the leave event",
+            closeBlock.contains("lastReadAtWrites.onLeft(closingItemKey)")
+        )
+
+        val clearBlock = blockAfter(viewModel, "    fun clearAllCredentials() {", maxChars = 2_000)
+        assertTrue(
+            "clear-all must cancel a pending pause write instead of racing the wipe",
+            clearBlock.contains("lastReadAtWrites.cancel()")
+        )
+    }
+
+    @Test
+    fun listAndMetadataProjectionsAreCoalescedDuringSync() {
+        val viewModel = source("ui/MainViewModel.kt")
+
+        assertTrue(
+            "the shared helper must dedupe then sample while sync runs",
+            viewModel.contains("distinctUntilChanged().sampleWhileRunning(running)")
+        )
+
+        val sidebar = blockBetween(
+            viewModel,
+            "val sidebarCounts: StateFlow<SidebarCounts>",
+            "val collectionTreeNodes:"
+        )
+        assertTrue("sidebar counters must coalesce during sync", sidebar.contains(".coalesceDuringSync(syncRunning)"))
+
+        val collections = blockBetween(
+            viewModel,
+            "val collectionTreeNodes: StateFlow<List<CollectionTreeNode>>",
+            "val visibleTags: StateFlow<List<TagWithCount>>"
+        )
+        assertTrue("collection tree source must coalesce during sync", collections.contains(".coalesceDuringSync(syncRunning)"))
+
+        val tags = blockBetween(
+            viewModel,
+            "val visibleTags: StateFlow<List<TagWithCount>>",
+            "private val itemListMeta:"
+        )
+        assertTrue("tag projection must coalesce during sync", tags.contains(".coalesceDuringSync(syncRunning)"))
+
+        val itemMeta = blockBetween(
+            viewModel,
+            "private val itemListMeta:",
+            "val noteCountsByItem:"
+        )
+        assertTrue("per-item note/tag metadata must coalesce during sync", itemMeta.contains(".coalesceDuringSync(syncRunning)"))
+
+        // The notes projection is `displayedNoteList` since the scroll reset (shell-1): the rows
+        // travel with the filter/search they were loaded for, in one value.
+        val notes = blockBetween(
+            viewModel,
+            "val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?>",
+            "private fun noteSummariesForQuery"
+        )
+        assertTrue("notes list must coalesce during sync", notes.contains(".coalesceDuringSync(syncRunning)"))
+    }
+}

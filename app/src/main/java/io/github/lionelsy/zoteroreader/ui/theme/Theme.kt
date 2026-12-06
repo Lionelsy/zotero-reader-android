@@ -1,0 +1,220 @@
+package io.github.lionelsy.zoteroreader.ui.theme
+
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.unit.dp
+import kotlin.math.pow
+
+private val EditorialLightColorScheme = lightColorScheme(
+    primary = AcademicNavyLight,
+    onPrimary = AcademicOnNavyLight,
+    primaryContainer = AcademicNavyContainerLight,
+    onPrimaryContainer = AcademicOnNavyContainerLight,
+    secondary = CachedTealLight,
+    onSecondary = CachedOnTealLight,
+    secondaryContainer = CachedTealContainerLight,
+    onSecondaryContainer = CachedOnTealContainerLight,
+    tertiary = BilingualAmberLight,
+    onTertiary = BilingualOnAmberLight,
+    tertiaryContainer = BilingualAmberContainerLight,
+    onTertiaryContainer = BilingualOnAmberContainerLight,
+    error = AcademicErrorLight,
+    onError = AcademicOnErrorLight,
+    errorContainer = AcademicErrorContainerLight,
+    onErrorContainer = AcademicOnErrorContainerLight,
+    background = PaperBackground,
+    onBackground = PaperOnBackground,
+    surface = PaperSurface,
+    onSurface = PaperOnSurface,
+    surfaceVariant = PaperSurfaceVariant,
+    onSurfaceVariant = PaperOnSurfaceVariant,
+    surfaceContainerLowest = PaperSurfaceContainerLowest,
+    surfaceContainerLow = PaperSurfaceContainerLow,
+    surfaceContainer = PaperSurfaceContainer,
+    surfaceContainerHigh = PaperSurfaceContainerHigh,
+    surfaceContainerHighest = PaperSurfaceContainerHighest,
+    outline = PaperOutline,
+    outlineVariant = PaperOutlineVariant,
+    // Snackbar / inverse surfaces: without these Material3 falls back to baseline purple tokens.
+    inverseSurface = PaperOnBackground, // 16.5:1 with inverseOnSurface
+    inverseOnSurface = PaperBackground,
+    inversePrimary = AcademicNavyDark, // 6.4:1 on inverseSurface
+)
+
+private val EditorialDarkColorScheme = darkColorScheme(
+    primary = AcademicNavyDark,
+    onPrimary = AcademicOnNavyDark,
+    primaryContainer = AcademicNavyContainerDark,
+    onPrimaryContainer = AcademicOnNavyContainerDark,
+    secondary = CachedTealDark,
+    onSecondary = CachedOnTealDark,
+    secondaryContainer = CachedTealContainerDark,
+    onSecondaryContainer = CachedOnTealContainerDark,
+    tertiary = BilingualAmberDark,
+    onTertiary = BilingualOnAmberDark,
+    tertiaryContainer = BilingualAmberContainerDark,
+    onTertiaryContainer = BilingualOnAmberContainerDark,
+    error = AcademicErrorDark,
+    onError = AcademicOnErrorDark,
+    errorContainer = AcademicErrorContainerDark,
+    onErrorContainer = AcademicOnErrorContainerDark,
+    background = GraphiteBackground,
+    onBackground = GraphiteOnBackground,
+    surface = GraphiteSurface,
+    onSurface = GraphiteOnSurface,
+    surfaceVariant = GraphiteSurfaceVariant,
+    onSurfaceVariant = GraphiteOnSurfaceVariant,
+    surfaceContainerLowest = GraphiteSurfaceContainerLowest,
+    surfaceContainerLow = GraphiteSurfaceContainerLow,
+    surfaceContainer = GraphiteSurfaceContainer,
+    surfaceContainerHigh = GraphiteSurfaceContainerHigh,
+    surfaceContainerHighest = GraphiteSurfaceContainerHighest,
+    outline = GraphiteOutline,
+    outlineVariant = GraphiteOutlineVariant,
+    // Inverse of the dark scheme is the warm-paper light surface.
+    inverseSurface = PaperSurface, // 16.5:1 with inverseOnSurface
+    inverseOnSurface = PaperOnBackground,
+    inversePrimary = AcademicNavyLight, // 8.7:1 on inverseSurface
+)
+
+private val EditorialShapes = Shapes(
+    extraSmall = RoundedCornerShape(6.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(12.dp),
+    large = RoundedCornerShape(16.dp),
+    extraLarge = RoundedCornerShape(24.dp)
+)
+
+val LocalStudyColors = staticCompositionLocalOf { LightStudyExtendedColors }
+
+/**
+ * Mirrors the [ZoteroStudyTheme] `highContrast` flag. Exposed so screens can strengthen
+ * non-color cues (selected markers, state icons) when a high-contrast variant is active.
+ */
+val LocalHighContrast = staticCompositionLocalOf { false }
+
+object ZoteroStudyTheme {
+    val extendedColors: StudyExtendedColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalStudyColors.current
+
+    val isHighContrast: Boolean
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalHighContrast.current
+}
+
+/**
+ * Editorial Academic theme — deliberately preserves our curated Warm Paper & Graphite
+ * palette rather than overriding it with volatile wallpaper dynamic colors.
+ *
+ * [highContrast] is opt-in and only strengthens outlines / secondary text / state borders;
+ * the editorial hue identity is unchanged. It is not auto-detected yet: the public system query
+ * (`AccessibilityManager.isHighContrastTextEnabled`) is API 36 while this app compiles against
+ * API 35, so a future settings toggle (or a compileSdk bump) must pass this flag explicitly.
+ */
+@Composable
+fun ZoteroStudyTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    highContrast: Boolean = false,
+    content: @Composable () -> Unit
+) {
+    val colorScheme = if (darkTheme) {
+        EditorialDarkColorScheme.forContrast(highContrast, dark = true)
+    } else {
+        EditorialLightColorScheme.forContrast(highContrast, dark = false)
+    }
+    val extended = when {
+        highContrast && darkTheme -> DarkHighContrastStudyExtendedColors
+        highContrast -> LightHighContrastStudyExtendedColors
+        darkTheme -> DarkStudyExtendedColors
+        else -> LightStudyExtendedColors
+    }
+
+    CompositionLocalProvider(
+        LocalStudyColors provides extended,
+        LocalHighContrast provides highContrast
+    ) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = ZoteroStudyTypography,
+            shapes = EditorialShapes,
+            content = content
+        )
+    }
+}
+
+private fun ColorScheme.forContrast(highContrast: Boolean, dark: Boolean): ColorScheme {
+    if (!highContrast) return this
+    val strongOutline = if (dark) GraphiteOutlineHighContrast else PaperOutlineHighContrast
+    return copy(
+        onSurfaceVariant = if (dark) {
+            GraphiteOnSurfaceVariantHighContrast
+        } else {
+            PaperOnSurfaceVariantHighContrast
+        },
+        outline = strongOutline,
+        // Material dividers also become visibly stronger instead of hairline-only.
+        outlineVariant = strongOutline
+    )
+}
+
+/**
+ * Accessibility tokens for the built-in PDF reader.
+ *
+ * The values are plain ARGB ints (no Compose types) so JVM unit tests can recompute the WCAG
+ * contrast of exactly what the UI paints instead of re-declaring the palette in a test.
+ */
+object PdfReaderAccessibility {
+    /** Android/Material minimum touch and layout target for interactive controls, in dp. */
+    const val MIN_TOUCH_TARGET_DP: Int = 48
+
+    /** WCAG 2.x AA minimum contrast for normal-size text (this includes 11sp placeholders). */
+    const val MIN_TEXT_CONTRAST_RATIO: Double = 4.5
+
+    /**
+     * 11sp page-number placeholder label on the white light page sheet.
+     * #6F6A61 measures 5.37:1; the previous #9A9388 measured only 3.04:1.
+     */
+    val pagePlaceholderLabelLightArgb: Int = 0xFF6F6A61.toInt()
+
+    /**
+     * 11sp page-number placeholder label on the #19191B night page sheet.
+     * #9EA8B8 measures 7.31:1; the previous #778191 measured only 4.46:1.
+     */
+    val pagePlaceholderLabelNightArgb: Int = 0xFF9EA8B8.toInt()
+
+    /** Actual page-sheet surfaces the placeholder label is drawn on. */
+    val pagePlaceholderSurfaceLightArgb: Int = 0xFFFFFFFF.toInt()
+    val pagePlaceholderSurfaceNightArgb: Int = 0xFF19191B.toInt()
+
+    /** WCAG 2.x relative-luminance contrast ratio of two opaque ARGB colors. */
+    fun contrastRatio(foregroundArgb: Int, backgroundArgb: Int): Double {
+        val foreground = relativeLuminance(foregroundArgb)
+        val background = relativeLuminance(backgroundArgb)
+        return (maxOf(foreground, background) + 0.05) / (minOf(foreground, background) + 0.05)
+    }
+
+    fun meetsMinimumTextContrast(foregroundArgb: Int, backgroundArgb: Int): Boolean =
+        contrastRatio(foregroundArgb, backgroundArgb) >= MIN_TEXT_CONTRAST_RATIO
+
+    private fun relativeLuminance(argb: Int): Double {
+        fun linearized(channel: Int): Double {
+            val srgb = channel / 255.0
+            return if (srgb <= 0.04045) srgb / 12.92 else ((srgb + 0.055) / 1.055).pow(2.4)
+        }
+        return 0.2126 * linearized((argb shr 16) and 0xFF) +
+            0.7152 * linearized((argb shr 8) and 0xFF) +
+            0.0722 * linearized(argb and 0xFF)
+    }
+}

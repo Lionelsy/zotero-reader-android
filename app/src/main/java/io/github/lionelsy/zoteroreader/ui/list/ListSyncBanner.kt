@@ -1,0 +1,110 @@
+package io.github.lionelsy.zoteroreader.ui.list
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
+import io.github.lionelsy.zoteroreader.ui.theme.tabular
+
+/**
+ * Everything the list-pane sync strip needs, derived from structured [SyncProgress] fields only.
+ *
+ * The wording itself is owned by the shared vocabulary ([SyncCopy] in `ui/sidebar`), so the strip
+ * and the sidebar can never disagree. [SyncProgress.message] is deliberately never read: the sync
+ * engine's own sentence embeds raw batch counts ("正在同步文献与附件 (40/83)…") and the old banner
+ * appended `currentCount/totalCount` a second time, which is why a 1,575-paper library looked like
+ * "6,200+ articles".
+ */
+internal data class ListSyncBannerState(
+    val isRunning: Boolean,
+    val text: String,
+    val fraction: Float?
+)
+
+/**
+ * Pure mapper for the strip. `hasSyncedBefore` decides the first-sync wording;
+ * [SyncProgress.isFullSync] (set by the sync engine for explicit/first full pulls) decides the
+ * "re-pulling the whole library" wording.
+ */
+internal fun resolveListSyncBanner(
+    progress: SyncProgress,
+    hasSyncedBefore: Boolean,
+    strings: AppStrings
+): ListSyncBannerState = ListSyncBannerState(
+    isRunning = progress.isRunning,
+    text = if (progress.isRunning) {
+        SyncCopy.progressLine(
+            progress = progress,
+            hasSyncedBefore = hasSyncedBefore,
+            fullSyncRequested = progress.isFullSync,
+            strings = strings
+        )
+    } else {
+        // No strip content when idle: callers must be able to trust `text.isNotEmpty()`.
+        ""
+    },
+    fraction = if (progress.isRunning) SyncCopy.progressFraction(progress) else null
+)
+
+/** 2dp determinate/indeterminate bar in the primary colour role. */
+@Composable
+private fun SyncProgressBar(
+    fraction: Float?,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    if (fraction != null) {
+        LinearProgressIndicator(
+            progress = { fraction },
+            modifier = modifier,
+            color = colors.primary,
+            trackColor = colors.primaryContainer
+        )
+    } else {
+        LinearProgressIndicator(
+            modifier = modifier,
+            color = colors.primary,
+            trackColor = colors.primaryContainer
+        )
+    }
+}
+
+/** Slim sync strip under the filter breadcrumb: bar plus a single, ellipsized status line. */
+@Composable
+internal fun ListSyncStrip(
+    state: ListSyncBannerState,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(colors.surfaceContainerLow)
+    ) {
+        SyncProgressBar(
+            fraction = state.fraction,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+        )
+        Text(
+            text = state.text,
+            style = MaterialTheme.typography.labelSmall.tabular(),
+            color = colors.primary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+        )
+    }
+}

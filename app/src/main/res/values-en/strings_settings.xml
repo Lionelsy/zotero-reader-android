@@ -1,0 +1,276 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!--
+      English mirror of app/src/main/res/values/strings_settings.xml: same names, same order, same
+      placeholders. Checked by ResourceParityTest.
+      - Apostrophes and double quotes are escaped as \' and \"; quotes are straight, not curly.
+      - The ellipsis (…), the middle dot (·) and the en dash are typographic symbols shared with the
+        Chinese default; there is no CJK punctuation or full-width form.
+      - Numbered placeholders only (%1$s, %2$s); a literal percent sign is written as %%.
+      - One <string> per line, no rich-text tags; a <plurals> carries both one and other.
+    -->
+
+    <string name="settings_secret_wipe_failed">Failed to clear credentials (%1$s)</string>
+    <string name="settings_secret_container_clear_failed">Failed to empty the encrypted credential container (%1$s)</string>
+    <string name="settings_secret_error_separator">"; "</string>
+    <string name="settings_secret_delegate_clear_failed">Failed to clear credentials (%1$s)</string>
+    <string name="settings_secret_container_destroy_failed">The on-disk encrypted credential container couldn\'t be fully destroyed</string>
+    <string name="settings_secret_remediated_diagnostic">%1$s; the on-disk encrypted credential container was destroyed</string>
+    <string name="settings_secret_failure_join">%1$s; %2$s</string>
+    <string name="settings_secret_runtime_fallback">Android Keystore runtime error (%1$s); switched to memory-only safe mode</string>
+    <string name="settings_secret_container_destroy_failed_retry">The on-disk encrypted credential container couldn\'t be fully destroyed</string>
+    <string name="settings_secret_container_deleted_note">; the on-disk encrypted credential container was destroyed</string>
+    <string name="settings_secret_container_delete_failed_note">; destroying the on-disk encrypted credential container failed and will be retried when all data is cleared</string>
+    <string name="settings_secret_unavailable_init">Android Keystore unavailable (%1$s); credentials are held in memory only%2$s</string>
+
+    <string name="settings_sync_last_synced">Last sync: %1$s</string>
+
+    <string name="settings_backup_nothing_to_restore">The backup contains no configuration to restore</string>
+    <string name="settings_backup_import_effects">Importing replaces your current configuration with the Zotero API key, OneDrive sign-in (long-lived refresh token, if the backup includes a sign-in), and reading preferences from the backup.\n\nIf the backup belongs to a different Zotero account, a dialog asks for confirmation first, and only after you confirm is the previous account\'s %1$s cleared; for the same account (or if this device has no API key yet) none of this changes. Only when the backup\'s cache limit is smaller are PDFs over the limit evicted automatically.</string>
+    <string name="settings_backup_summary_restored_with_cache_limit">Restored %1$s. The local library, read statuses, and reading positions were not changed; downloaded PDFs are kept (the cache limit was restored from the backup, and PDFs over the limit are evicted automatically)</string>
+    <string name="settings_backup_summary_restored">Restored %1$s. The local library, read statuses, and reading positions were not changed; downloaded PDFs are kept</string>
+    <string name="settings_backup_restored_one_drive_login">OneDrive sign-in</string>
+    <string name="settings_backup_restored_preferences">reading preferences</string>
+    <string name="settings_backup_restored_separator">", "</string>
+    <string name="settings_backup_file_empty">The backup file is empty</string>
+    <string name="settings_backup_file_too_large">The backup file is too large and may not be a configuration backup from this app</string>
+    <string name="settings_backup_unparsable">The backup contents couldn\'t be parsed and may not be a configuration backup from this app</string>
+    <string name="settings_backup_unparsable_invalid_payload">The backup contents couldn\'t be parsed and may not be a configuration backup from this app</string>
+    <string name="settings_backup_schema_unsupported">Unsupported backup version (%1$s)</string>
+    <string name="settings_backup_foreign_package">This backup is from another app and can\'t be imported</string>
+    <string name="settings_backup_zotero_key_length_invalid">Unexpected Zotero API key length</string>
+    <string name="settings_backup_one_drive_token_length_invalid">Unexpected OneDrive sign-in token length</string>
+    <string name="settings_backup_one_drive_client_id_missing">The OneDrive sign-in has no app ID, so it can\'t be restored</string>
+    <string name="settings_backup_one_drive_client_id_length_invalid">Unexpected OneDrive app ID length</string>
+    <string name="settings_backup_base_path_invalid">The OneDrive cloud path contains invalid characters or relative path segments</string>
+    <string name="settings_backup_base_path_empty">The OneDrive cloud path can\'t be empty</string>
+    <string name="settings_backup_container_incomplete">The backup file is incomplete</string>
+    <string name="settings_backup_magic_mismatch">This isn\'t a ZoteroOD configuration backup</string>
+    <string name="settings_backup_format_version_unsupported">Unsupported backup format version</string>
+    <string name="settings_backup_header_invalid">Invalid backup file header</string>
+    <string name="settings_backup_wrong_passphrase_or_corrupt">The password is wrong or the backup file is corrupted</string>
+    <string name="settings_backup_passphrase_too_short">The backup password must be at least %1$s characters</string>
+    <string name="settings_backup_passphrase_too_long">The backup password is too long</string>
+    <string name="settings_backup_key_derivation_failed">This device can\'t derive the backup key</string>
+
+    <string name="settings_backup_warning_title_export">The backup contains long-lived credentials</string>
+    <string name="settings_backup_warning_title_import">The backup file contains long-lived credentials</string>
+    <string name="settings_backup_advice_export">Use a strong password that you use only here; don\'t store the backup file and the password together.</string>
+    <string name="settings_backup_advice_import">This file still contains credentials after importing: keep it stored separately from the password.</string>
+
+    <string name="settings_cache_limit_option_unlimited">Unlimited</string>
+
+    <string name="settings_license_subtitle_apache">License text for this project\'s source code and its Apache-2.0 runtime dependencies</string>
+    <string name="settings_license_title_notice">NOTICE: third-party notices</string>
+    <string name="settings_license_subtitle_notice">Dependency list, license families, packaging exclusions, and trademark and non-affiliation notices</string>
+    <string name="settings_license_subtitle_okhttp_public_suffix">Public Suffix List data in OkHttp 4.12.0</string>
+    <string name="settings_license_subtitle_mpl_notice">Attribution notice required by MPL-2.0 §3.1</string>
+    <string name="settings_license_title_protobuf">BSD-3-Clause (protobuf)</string>
+    <string name="settings_license_subtitle_protobuf">Relocated protobuf copy in Tink 1.8.0</string>
+    <string name="settings_license_title_index">License file index</string>
+    <string name="settings_license_subtitle_index">Coverage, origin, and maintenance rules for each bundled file</string>
+
+    <string name="settings_onedrive_client_id_required">Enter your Azure app ID (Client ID) first: Azure portal → App registrations → your app → Overview → copy \"Application (client) ID\".</string>
+    <string name="settings_onedrive_client_id_invalid" tools:ignore="TypographyDashes">This doesn\'t look like an Azure app ID. It should be a GUID in 8-4-4-4-12 form (for example 12345678-abcd-1234-abcd-1234567890ab); copy the \"Application (client) ID\" from Azure portal → App registrations → Overview, not the \"Directory (tenant) ID\" or a client secret.</string>
+    <string name="settings_onedrive_path_saved_needs_client_id">OneDrive path saved; enter an Azure app ID before you can sign in</string>
+    <string name="settings_onedrive_config_saved">OneDrive app ID and path saved</string>
+    <string name="settings_onedrive_callback_invalid_prefix">The link should start with %1$s. Go back to the browser address bar, copy the full address (including code=…), and paste it again.</string>
+    <string name="settings_onedrive_callback_missing_code">The link is missing the code=… parameter, so it may have been copied only in part. Reopen the sign-in link, or tap \"Sign in to OneDrive again\".</string>
+    <string name="settings_onedrive_callback_missing_state">The link is missing the state=… parameter. Copy the full callback link from the browser address bar; don\'t assemble it by hand.</string>
+    <string name="settings_back_content_description">Back</string>
+    <string name="settings_title">Settings</string>
+    <string name="settings_subtitle">Unofficial client · Read-only Zotero library sync · On-demand PDF downloads</string>
+
+    <string name="settings_crash_copy_feedback">Redacted crash diagnostics copied (no API keys, tokens, or device paths)</string>
+    <string name="settings_crash_clear_feedback">Recent crash diagnostics cleared</string>
+
+    <string name="settings_zotero_card_title">Zotero library</string>
+    <string name="settings_zotero_card_subtitle">Read-only: this app never modifies your Zotero library</string>
+    <string name="settings_zotero_account_fallback">Zotero account connected</string>
+    <string name="settings_zotero_badge_read_only_verified">Read-only verified</string>
+    <string name="settings_zotero_key_write_warning">This API key may have write access. This app sends only read-only requests, but it\'s still best to create a new key at zotero.org/settings/keys with only \"Allow library access\" and \"Allow notes access\" selected.</string>
+    <string name="settings_zotero_key_label_change">Change Zotero API key</string>
+    <string name="settings_zotero_key_label_paste">Paste Zotero API key</string>
+    <string name="settings_zotero_key_placeholder">Paste API key</string>
+    <string name="settings_zotero_key_storage_note">The API key is stored only in encrypted storage on this device. It\'s cleared from the clipboard automatically after successful verification.</string>
+    <string name="settings_zotero_key_busy">A sync is in progress. Change the API key after it finishes.</string>
+    <string name="settings_zotero_key_missing_notes_scope">This API key doesn\'t have notes access, so \"All notes\" will be empty after syncing. Select \"Allow notes access\" at zotero.org/settings/keys.</string>
+    <string name="settings_zotero_key_verify_action">Verify and save</string>
+    <string name="settings_zotero_sync_now">Sync now</string>
+    <plurals name="settings_zotero_sync_count">
+        <item quantity="one">%1$s item synced</item>
+        <item quantity="other">%1$s items synced</item>
+    </plurals>
+    <string name="settings_zotero_never_synced">Never synced</string>
+
+    <string name="settings_onedrive_card_title">OneDrive (PDF cloud storage)</string>
+    <string name="settings_onedrive_card_subtitle">Read-only: this app can only read the PDFs in OneDrive; it can\'t modify or delete them</string>
+    <string name="settings_onedrive_account_fallback">Microsoft account connected</string>
+    <string name="settings_onedrive_badge_read_only_verified">Read-only authorization · Verified</string>
+    <string name="settings_onedrive_badge_write_detected">Authorization includes write access · Sign in again recommended</string>
+    <string name="settings_onedrive_badge_unverified">Read-only authorization (scope couldn\'t be verified)</string>
+    <string name="settings_onedrive_sign_out">Sign out</string>
+    <string name="settings_onedrive_client_id_label">Azure app ID (Client ID)</string>
+    <string name="settings_onedrive_client_id_placeholder">For example 12345678-abcd-…</string>
+    <string name="settings_onedrive_client_id_help">Copy the \"Application (client) ID\" from Azure portal → App registrations → Overview. It\'s stored only on this device.</string>
+    <string name="settings_onedrive_client_id_content_description">OneDrive Azure app ID (Client ID)</string>
+    <string name="settings_onedrive_client_id_not_secret">The app ID isn\'t a password. Even if it leaks, no one else can access your OneDrive.</string>
+    <string name="settings_onedrive_callback_copied">Callback URL copied: %1$s</string>
+    <string name="settings_onedrive_redirect_uri_label">Sign-in callback URL: %1$s</string>
+    <string name="settings_onedrive_copy_callback_content_description">Copy callback URL</string>
+    <string name="settings_onedrive_base_path_label">PDF folder in OneDrive</string>
+    <string name="settings_onedrive_sign_in_again">Sign in to OneDrive again</string>
+    <string name="settings_onedrive_sign_in">Sign in to OneDrive</string>
+    <string name="settings_onedrive_save_path">Save path</string>
+    <string name="settings_onedrive_waiting_browser">Waiting for the browser to finish signing in to OneDrive…</string>
+    <string name="settings_onedrive_browser_opened">Opened %1$s. The app will return automatically when you\'re done.</string>
+    <string name="settings_onedrive_return_to_app_hint">The app will return automatically when you\'re done; after 10 minutes you\'ll need to sign in again.</string>
+    <string name="settings_onedrive_switch_browser">Switch browser</string>
+    <string name="settings_onedrive_cancel_waiting">Cancel</string>
+    <string name="settings_onedrive_callback_content_description">OneDrive sign-in callback URL</string>
+    <string name="settings_onedrive_callback_help">Copy the full link starting with %1$s from the browser address bar (including code=… and state=…). The app checks the sign-in status and validity; if that fails, the current sign-in isn\'t overwritten.</string>
+
+    <string name="settings_local_folder_row_title">Local PDF folder (optional) · %1$s</string>
+    <string name="settings_local_folder_intro">If a copy of Zotero/storage is already on your phone (for example, synced with FolderSync or Syncthing), you can grant access to this folder with the system file picker. PDFs are read from it first when opened, using no mobile data.</string>
+    <string name="settings_local_folder_authorized">Read access granted to folder: %1$s</string>
+    <string name="settings_local_folder_permission_revoked">Read access to the folder \"%1$s\" is no longer valid. Re-select it.</string>
+    <string name="settings_local_folder_unavailable">The folder \"%1$s\" can\'t be accessed right now (access is still granted, but its provider is unavailable or the folder has moved). Re-select it.</string>
+    <string name="settings_local_folder_direct_accessible">Local folder can be read: %1$s</string>
+    <string name="settings_local_folder_direct_unreadable">The system doesn\'t allow reading \"%1$s\" directly. Tap \"Re-select folder\" below to grant access with the system file picker; the app won\'t switch to OneDrive on its own.</string>
+    <string name="settings_local_folder_checking">Checking folder permissions…</string>
+    <string name="settings_local_folder_choose">Choose folder</string>
+    <string name="settings_local_folder_reselect">Re-select folder</string>
+    <string name="settings_local_folder_clear">Stop using local folder</string>
+
+    <string name="settings_cache_section_title">Reading, cache, and security</string>
+    <string name="settings_cache_section_subtitle">When the cache is full, the least recently read PDFs are evicted automatically; your API key and sign-in info are stored encrypted on this device.</string>
+
+    <string name="settings_pref_night_invert_title">Night inversion in the built-in PDF reader</string>
+    <string name="settings_pref_night_invert_subtitle">Softly inverts the PDF page in dark environments to reduce glare at night</string>
+    <string name="settings_pref_auto_tags_title">Show automatic tags in the sidebar</string>
+    <string name="settings_pref_auto_tags_subtitle">Automatic tags are keywords that Zotero extracts from items</string>
+    <string name="settings_pref_secure_screen_title">Screenshot protection</string>
+    <string name="settings_pref_secure_screen_subtitle">When on, screenshots and screen recording are blocked, and content isn\'t shown in the recent apps screen</string>
+
+    <string name="settings_cache_usage_title">Offline cache</string>
+    <string name="settings_cache_limit_unlimited">Unlimited</string>
+    <plurals name="settings_cache_usage_value">
+        <item quantity="one">%1$s / %2$s · %3$s PDF</item>
+        <item quantity="other">%1$s / %2$s · %3$s PDFs</item>
+    </plurals>
+    <string name="settings_cache_limit_title">Cache limit</string>
+
+    <string name="settings_security_strongbox_enabled">Standalone secure chip encryption enabled</string>
+    <string name="settings_security_hardware_enabled">Phone secure chip encryption enabled</string>
+    <string name="settings_security_software_enabled">On-device encryption enabled</string>
+    <string name="settings_security_unavailable">Secure storage unavailable · You\'ll need to sign in again every time you open the app</string>
+    <string name="settings_security_strongbox_detail">Your API key and sign-in status are held in the standalone secure chip and aren\'t uploaded with system cloud backups</string>
+    <string name="settings_security_hardware_detail">Your API key and sign-in status are held in the phone secure chip and aren\'t uploaded with system cloud backups</string>
+    <string name="settings_security_software_detail">Your API key and sign-in status are stored encrypted on this device and aren\'t uploaded with system cloud backups</string>
+    <string name="settings_security_initialization_failed">On-device encrypted storage failed to initialize. Your API key and sign-in status are kept in memory only and cleared when you exit the app. Try restarting your phone.</string>
+
+    <string name="settings_posture_zotero_unconfigured">Not configured</string>
+    <string name="settings_posture_zotero_read_only_verified">Read-only verified</string>
+    <string name="settings_posture_zotero_write_access">Has write access (a read-only key is recommended)</string>
+    <string name="settings_posture_onedrive_disconnected">Not connected</string>
+    <string name="settings_posture_onedrive_read_only_verified">Read-only verified</string>
+    <string name="settings_posture_onedrive_write_detected">Write scope detected</string>
+    <string name="settings_posture_onedrive_unverified">Connected (scope unverified)</string>
+    <string name="settings_posture_onedrive_label">OneDrive authorization</string>
+    <string name="settings_posture_secure_screen_label">Screenshot protection</string>
+    <string name="settings_posture_secure_screen_on">On</string>
+    <string name="settings_posture_secure_screen_off">Off</string>
+    <string name="settings_posture_note_isolation_label">Note rendering sandbox</string>
+    <string name="settings_posture_note_isolation_value">Scripts and network resources disabled</string>
+    <string name="settings_posture_network_label">Network traffic</string>
+    <string name="settings_posture_network_value">All encrypted (HTTPS)</string>
+
+    <string name="settings_security_storage_ok">Normal</string>
+    <string name="settings_security_storage_memory_only">Memory only</string>
+
+    <string name="settings_clear_cache_action">Clear offline cache</string>
+    <string name="settings_clear_all_action">Clear all data</string>
+
+    <string name="settings_privacy_card_title">Privacy policy</string>
+    <string name="settings_privacy_card_subtitle">Unofficial client · The privacy notice is bundled offline; viewing it needs no connection</string>
+    <string name="settings_privacy_body_note">The full text is bundled in the APK at assets/privacy_policy.txt. Opening it needs no network connection and makes no network requests.</string>
+
+    <string name="settings_licenses_title">Open-source licenses and third-party notices</string>
+    <string name="settings_licenses_summary">The full Apache-2.0 text, NOTICE, and the MPL-2.0 and BSD-3-Clause texts are bundled in the APK under assets/licenses/. You can read them offline in the app; no network requests are made.</string>
+    <string name="settings_licenses_open">View open-source licenses</string>
+    <string name="settings_unofficial_title">Unofficial client</string>
+
+    <string name="settings_clear_cache_dialog_title">Clear the entire offline cache?</string>
+    <plurals name="settings_clear_cache_dialog_body">
+        <item quantity="one">This will delete %1$s downloaded PDF (%2$s in total). Item details, notes, and reading progress are kept.</item>
+        <item quantity="other">This will delete %1$s downloaded PDFs (%2$s in total). Item details, notes, and reading progress are kept.</item>
+    </plurals>
+    <string name="settings_clear_cache_confirm">Clear</string>
+    <string name="settings_clear_cache_cancel">Cancel</string>
+    <string name="settings_clear_all_dialog_title">Clear all data?</string>
+    <string name="settings_clear_all_dialog_body">This will remove the following from this device: your Zotero API key, OneDrive sign-in info and app ID, cloud path and local folder access, the local library (including notes and annotations), and downloaded PDFs. After clearing, you\'ll need to set things up again to sync or download PDFs; reading preferences (cache limit, night inversion, etc.) are kept.</string>
+    <string name="settings_clear_all_confirm">Clear</string>
+    <string name="settings_clear_all_cancel">Cancel</string>
+
+    <string name="settings_privacy_dialog_subtitle">Unofficial client · Offline text (assets/privacy_policy.txt)</string>
+    <string name="settings_privacy_load_failed">The bundled privacy text couldn\'t be read (%1$s). This doesn\'t affect normal use; an in-app summary follows.</string>
+    <string name="settings_privacy_repo_note">The same full text is also kept in PRIVACY.md in the project repository; refer to it for the effective date and contact channel.</string>
+    <string name="settings_privacy_retry">Retry</string>
+    <string name="settings_privacy_loading">Reading the bundled privacy text…</string>
+
+    <string name="settings_licenses_close_content_description">Close open-source licenses</string>
+    <string name="settings_licenses_back_content_description">Back to license list</string>
+    <string name="settings_licenses_dialog_title">Open-source licenses</string>
+    <string name="settings_licenses_dialog_subtitle">Bundled offline · No network · Distributed with the APK</string>
+    <string name="settings_licenses_intro">The following texts are bundled in the APK under assets/licenses/ and read locally by the app. This page doesn\'t open a browser and makes no network requests. Apache-2.0 and BSD-3-Clause require that the license and copyright notices be provided when distributing binaries.</string>
+    <string name="settings_license_load_failed">The bundled license text couldn\'t be read (%1$s). The file should be at assets/licenses/%2$s. Try again or reinstall the full APK.</string>
+    <string name="settings_license_retry">Retry</string>
+    <string name="settings_license_loading">Reading the bundled license text…</string>
+
+    <string name="settings_crash_title">Recent crash diagnostics</string>
+    <string name="settings_crash_subtitle">A local log from the last unexpected exit was found (redacted automatically: no API keys, tokens, email addresses, or device paths)</string>
+    <string name="settings_crash_collapse">Collapse details</string>
+    <string name="settings_crash_expand">View details</string>
+    <string name="settings_crash_copy">Copy diagnostics</string>
+    <string name="settings_crash_clear">Clear</string>
+
+    <string name="settings_backup_working_checking">Decrypting and checking…</string>
+    <string name="settings_backup_write_selected_failed">Couldn\'t write the selected file</string>
+    <string name="settings_backup_exported">Configuration exported with encryption. Keep the file and password in separate places.</string>
+    <string name="settings_backup_write_failed_fallback">Could not write the file</string>
+    <string name="settings_backup_export_failed">Export failed: %1$s</string>
+    <string name="settings_backup_encrypt_failed_fallback">Couldn\'t create the encrypted backup</string>
+    <string name="settings_backup_export_encrypt_failed">Export failed: %1$s</string>
+    <string name="settings_backup_file_too_large_open">The backup file is too large and may not be a configuration backup from this app</string>
+    <string name="settings_backup_read_selected_failed">Couldn\'t read the selected file</string>
+    <string name="settings_backup_file_too_large_read">The backup file is too large and may not be a configuration backup from this app</string>
+    <string name="settings_backup_read_failed_fallback">Could not read the file</string>
+    <string name="settings_backup_read_failed">Failed to read backup: %1$s</string>
+    <string name="settings_backup_restoring">Restoring…</string>
+    <string name="settings_backup_import_failed">Import failed. Check the password or the file.</string>
+    <string name="settings_backup_card_title">Configuration backup (reinstall / new device)</string>
+    <string name="settings_backup_card_subtitle">Encrypts and saves your API key, OneDrive sign-in, and preferences; excludes the library and PDFs</string>
+    <string name="settings_backup_card_hint">A normal update keeps app data. You only need to restore from here after uninstalling, installing with a different signature, or using \"Clear all data\".</string>
+    <string name="settings_backup_export_action">Export encrypted backup</string>
+    <string name="settings_backup_import_action">Import encrypted backup</string>
+    <string name="settings_backup_passphrase_hint">The backup password must be at least %1$s characters and can\'t be recovered if forgotten. Local folder access must be granted again in the system picker.</string>
+    <string name="settings_backup_export_dialog_title">Export encrypted backup</string>
+    <string name="settings_backup_import_dialog_title">Import encrypted backup</string>
+    <string name="settings_backup_passphrase_label">Backup password (at least %1$s characters)</string>
+    <string name="settings_backup_passphrase_confirm_label">Re-enter password</string>
+    <string name="settings_backup_encrypting">Encrypting…</string>
+    <string name="settings_backup_passphrase_too_short_dialog">The backup password must be at least %1$s characters</string>
+    <string name="settings_backup_passphrase_mismatch">The passwords don\'t match</string>
+    <string name="settings_backup_select_file_required">Choose a backup file</string>
+    <string name="settings_backup_working_checking_import">Decrypting and checking…</string>
+    <string name="settings_backup_import_failed_inspect">Import failed. Check the password or the file.</string>
+    <string name="settings_backup_choose_location">Choose where to save</string>
+    <string name="settings_backup_decrypt_and_import">Decrypt and import</string>
+    <string name="settings_backup_cancel">Cancel</string>
+
+    <string name="settings_account_switch_cancel">Cancel</string>
+
+    <string name="settings_backup_secret_facts_export">The backup file contains your saved Zotero API key and the OneDrive long-lived refresh token (equivalent to a sign-in). Anyone who has this file and knows the password can use the key in it to access your Zotero library and view the files in your OneDrive with read-only access.</string>
+    <string name="settings_backup_details_export">The backup contains your Zotero API key, OneDrive app ID, long-lived refresh token, and reading preferences; it doesn\'t include the library or PDFs. The file is encrypted with AES-256-GCM, but whether it can be opened depends on the password: a password that\'s too simple can be guessed, and a forgotten one can\'t be recovered.</string>
+    <string name="settings_backup_secret_facts_import">The backup file contains the Zotero API key and OneDrive long-lived refresh token saved when the backup was exported (equivalent to a sign-in). Anyone who has this file and knows the password can use the key in it to access the Zotero library the backup belongs to and view the files in the corresponding OneDrive with read-only access.</string>
+</resources>

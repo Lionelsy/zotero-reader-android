@@ -1,0 +1,199 @@
+package io.github.lionelsy.zoteroreader.data.db
+
+import android.content.Context
+import androidx.room.Database
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+@Database(
+    entities = [
+        CollectionEntity::class,
+        ItemEntity::class,
+        ItemCollectionCrossRef::class,
+        ItemTagEntity::class,
+        NoteEntity::class,
+        AttachmentEntity::class,
+        AnnotationEntity::class,
+        ItemFtsEntity::class,
+        SyncStateEntity::class
+    ],
+    version = 3,
+    exportSchema = true
+)
+abstract class AppDatabase : RoomDatabase() {
+
+    abstract fun libraryDao(): LibraryDao
+
+    /**
+     * Truncates the SQLite WAL file after clearing or switching accounts so deleted
+     * library content does not linger in `-wal` sidecar files. Must be called outside
+     * an active transaction.
+     */
+    suspend fun walCheckpointTruncate() {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                openHelper.writableDatabase
+                    .query("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .use { it.moveToFirst() }
+            }
+        }
+    }
+
+    /**
+     * Reclaims SQLite freelist pages after wiping all local library data. Must be called
+     * outside an active transaction.
+     */
+    suspend fun vacuum() {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                openHelper.writableDatabase.execSQL("VACUUM")
+            }
+        }
+    }
+
+    companion object {
+        private const val DATABASE_NAME = "zotero_od.db"
+
+        /**
+         * Strictly non-destructive schema migration v1 -> v2.
+         *
+         * Adds composite indexes for large-library list sorting, unread counts, manual tag
+         * lookup, and note/parent filtering without altering or dropping any existing table
+         * or local-only column (`isRead`, `lastReadAt`, `lastReadPage`, `localCachePath`).
+         */
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_items_deleted_isTrashed_dateAdded` " +
+                        "ON `items` (`deleted`, `isTrashed`, `dateAdded`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_items_isRead_deleted_isTrashed_dateAdded` " +
+                        "ON `items` (`isRead`, `deleted`, `isTrashed`, `dateAdded`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_item_tags_isAutomatic_itemKey` " +
+                        "ON `item_tags` (`isAutomatic`, `itemKey`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_notes_parentItemKey_isDeleted` " +
+                        "ON `notes` (`parentItemKey`, `isDeleted`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_notes_isDeleted_dateModified` " +
+                        "ON `notes` (`isDeleted`, `dateModified`)"
+                )
+            }
+        }
+
+        /**
+         * Strictly non-destructive schema migration v2 -> v3.
+         *
+         * - Adds the composite indexes that keep per-item note lists and the
+         *   `hasPdfAttachment`/`hasBilingualDualPdf`/`hasCachedPdf` flag refresh on O(log n)
+         *   lookups instead of scanning every note/attachment row.
+         * - Recreates the manually maintained `item_fts` table with `notindexed=itemKey`, then
+         *   refills it from the existing local data. Rebuilding inside the migration (rather than
+         *   lazily after startup) guarantees old papers stay searchable even though incremental
+         *   sync no longer performs a full FTS rebuild.
+         *
+         * No user-owned column (`isRead`, `lastReadAt`, `lastReadPage`, `totalPages`,
+         * `localCachePath`, `remoteETag`, ...) is altered. `item_fts` is a derived index only:
+         * dropping and refilling it loses no user state.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_notes_parentItemKey_isDeleted_dateModified` " +
+                        "ON `notes` (`parentItemKey`, `isDeleted`, `dateModified`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_attachments_parentItemKey_isDeleted_isBilingualDual` " +
+                        "ON `attachments` (`parentItemKey`, `isDeleted`, `isBilingualDual`)"
+                )
+                db.execSQL("DROP TABLE IF EXISTS `item_fts`")
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS `item_fts` USING FTS4(" +
+                        "`itemKey` TEXT NOT NULL, `title` TEXT NOT NULL, " +
+                        "`creatorsSummary` TEXT NOT NULL, `publicationTitle` TEXT NOT NULL, " +
+                        "`abstractNote` TEXT NOT NULL, `tagsText` TEXT NOT NULL, " +
+                        "`notesText` TEXT NOT NULL, notindexed=`itemKey`)"
+                )
+                db.execSQL(
+                    "INSERT INTO `item_fts` (" +
+                        "`itemKey`, `title`, `creatorsSummary`, `publicationTitle`, " +
+                        "`abstractNote`, `tagsText`, `notesText`) " +
+                        "SELECT i.`key`, i.title, i.creatorsSummary, i.publicationTitle, " +
+                        "SUBSTR(i.abstractNote, 1, 8000), " +
+                        // The derived tables force a deterministic concat order identical to the
+                        // Kotlin builder (`LibraryDao.buildFtsEntries`: tags by (itemKey, tag),
+                        // notes by (parentItemKey, rowid)). Without it SQLite may emit a different
+                        // order than an incremental rebuild, so the 32,000-char notes cap would
+                        // index a different tail after a migration vs. after a later sync.
+                        "COALESCE((SELECT group_concat(tag, ' ') FROM " +
+                        "(SELECT itemKey, tag FROM item_tags ORDER BY itemKey, tag) t " +
+                        "WHERE t.itemKey = i.`key`), ''), " +
+                        // Mirror LibraryDao.buildBoundedFtsNotesText: trim each "title plainText"
+                        // segment, skip blank notes, join with one space, then cap the TOTAL at
+                        // 32,000 (not each note at 16,000) so a later incremental rebuild does not
+                        // index a different tail.
+                        "SUBSTR(COALESCE((SELECT group_concat(TRIM(n.title || ' ' || n.plainText), ' ') FROM " +
+                        "(SELECT parentItemKey, title, plainText FROM notes " +
+                        "WHERE isDeleted = 0 AND TRIM(title || ' ' || plainText) <> '' " +
+                        "ORDER BY parentItemKey, rowid) n " +
+                        "WHERE n.parentItemKey = i.`key`), ''), 1, 32000) " +
+                        "FROM items i WHERE i.deleted = 0 AND i.isTrashed = 0"
+                )
+            }
+        }
+
+        /**
+         * Explicit non-destructive Room migrations.
+         *
+         * Destructive fallback (`fallbackToDestructiveMigration`) is intentionally disabled so
+         * future schema upgrades can never silently wipe local-only user state (`isRead`,
+         * `lastReadAt`, `lastReadPage`, `totalPages`, and cached PDF pointers). Any future
+         * version bump MUST append a tested [Migration] here.
+         */
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+
+        private val SECURE_DELETE_CALLBACK = object : Callback() {
+            override fun onOpen(db: SupportSQLiteDatabase) {
+                super.onOpen(db)
+                runCatching {
+                    db.query("PRAGMA secure_delete = ON").use { it.moveToFirst() }
+                }
+            }
+        }
+
+        @Volatile
+        private var instance: AppDatabase? = null
+
+        fun getInstance(context: Context): AppDatabase {
+            return instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    AppDatabase::class.java,
+                    DATABASE_NAME
+                )
+                    .addMigrations(*ALL_MIGRATIONS)
+                    .addCallback(SECURE_DELETE_CALLBACK)
+                    .build()
+                    .also { instance = it }
+            }
+        }
+
+        fun createInMemory(context: Context): AppDatabase {
+            return Room.inMemoryDatabaseBuilder(
+                context.applicationContext,
+                AppDatabase::class.java
+            )
+                .allowMainThreadQueries()
+                .build()
+        }
+    }
+}

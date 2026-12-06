@@ -1,0 +1,1448 @@
+package io.github.lionelsy.zoteroreader.ui
+
+import android.content.Context
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusTarget
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
+import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
+import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
+import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteReader
+import io.github.lionelsy.zoteroreader.ui.detail.ItemDetailPane
+import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
+import io.github.lionelsy.zoteroreader.ui.list.ItemListPane
+import io.github.lionelsy.zoteroreader.ui.reader.EmbeddedPdfReaderScreen
+import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
+import io.github.lionelsy.zoteroreader.ui.settings.SettingsScreen
+import io.github.lionelsy.zoteroreader.ui.sidebar.LibrarySidebar
+import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
+import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import io.github.lionelsy.zoteroreader.ui.theme.tabular
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+/**
+ * Width classes mirrored from `WindowWidthSizeClass` so the workspace policy below stays pure
+ * Kotlin (no Compose/Android types) and can be exercised by a JVM unit test.
+ */
+internal enum class WorkspaceWidthClass { Compact, Medium, Expanded }
+
+internal enum class WorkspaceMode { SinglePane, TwoPane, ThreePane }
+
+/**
+ * Resolved pane geometry for one composition.
+ *
+ * [detailWidthDp] is the width the detail column actually receives. It is the value the sidebar
+ * decision is made from: a third inline column is only allowed when the detail keeps at least
+ * [AdaptiveLayoutPolicy.MIN_THREE_PANE_DETAIL_WIDTH_DP].
+ */
+internal data class WorkspaceLayout(
+    val mode: WorkspaceMode,
+    /** Sidebar is the first inline column (three-pane workbench). */
+    val inlineSidebar: Boolean,
+    /** Sidebar, if opened, renders as a modal drawer instead of a column. */
+    val sidebarAsDrawer: Boolean,
+    val sidebarWidthDp: Int,
+    val listWidthDp: Int,
+    val detailWidthDp: Int,
+    /** The list pane may offer the inline "expand sidebar" control. */
+    val canExpandSidebarInline: Boolean
+)
+
+/**
+ * Pure adaptive layout decisions for the list/detail workspace.
+ *
+ * The production bug this encodes: `WindowWidthSizeClass` flips to Expanded at 840dp, and the old
+ * code always laid out sidebar(228) + list(316) + detail, leaving the detail only ~294dp — a
+ * sudden ~184dp drop from the 839dp two-pane split (detail 478dp). Expanded must therefore be a
+ * *candidate* for three panes, confirmed by the detail width that would remain, not assumed from
+ * the size class alone.
+ *
+ * Compact keeps the single-pane list -> detail swap and Medium keeps the 48%-clamped list split.
+ */
+internal object AdaptiveLayoutPolicy {
+    /** Material window size-class boundaries. */
+    const val MEDIUM_MIN_WIDTH_DP = 600
+    const val EXPANDED_MIN_WIDTH_DP = 840
+
+    /** Hairline divider between two adjacent panes. */
+    const val DIVIDER_WIDTH_DP = 1
+
+    /** Existing three-pane column widths, kept so wide tablets look unchanged. */
+    const val THREE_PANE_SIDEBAR_WIDTH_DP = 252
+    const val THREE_PANE_LIST_WIDTH_DP = 348
+
+    /** Two-pane list column: 48% of the window, clamped. Matches the Medium split exactly. */
+    const val TWO_PANE_LIST_MIN_WIDTH_DP = 308
+    const val TWO_PANE_LIST_MAX_WIDTH_DP = 360
+
+    /**
+     * Below this width the detail pane cannot show a comfortable reading measure (~360dp of
+     * text), so a sidebar must not consume it. This is the floor that makes 840dp fall back to
+     * the same two-pane geometry as 839dp.
+     */
+    const val MIN_THREE_PANE_DETAIL_WIDTH_DP = 400
+
+    /**
+     * Detail widths at or below this wrap the title row and the top action row instead of
+     * squeezing them (Medium splits reach ~291dp on a 600dp window). [fontScale] stretches the
+     * same budget: at 200% text the labels need roughly twice the width while icon buttons stay
+     * fixed, so a 360dp phone and a 400dp three-pane detail must wrap too.
+     */
+    const val DETAIL_ROWS_WRAP_MAX_WIDTH_DP = 359
+
+    fun twoPaneListWidth(availableWidthDp: Int): Int =
+        (availableWidthDp * 0.48f).roundToInt()
+            .coerceIn(TWO_PANE_LIST_MIN_WIDTH_DP, TWO_PANE_LIST_MAX_WIDTH_DP)
+
+    fun threePaneDetailWidth(availableWidthDp: Int): Int =
+        availableWidthDp -
+            THREE_PANE_SIDEBAR_WIDTH_DP -
+            THREE_PANE_LIST_WIDTH_DP -
+            2 * DIVIDER_WIDTH_DP
+
+    fun detailRowsMustWrap(detailWidthDp: Int, fontScale: Float = 1f): Boolean {
+        val textScale = fontScale.coerceAtLeast(1f)
+        return detailWidthDp <= DETAIL_ROWS_WRAP_MAX_WIDTH_DP * textScale
+    }
+
+    fun singlePane(availableWidthDp: Int = 0): WorkspaceLayout = WorkspaceLayout(
+        mode = WorkspaceMode.SinglePane,
+        inlineSidebar = false,
+        sidebarAsDrawer = true,
+        sidebarWidthDp = 0,
+        listWidthDp = 0,
+        detailWidthDp = availableWidthDp.coerceAtLeast(0),
+        canExpandSidebarInline = false
+    )
+
+    fun resolve(
+        availableWidthDp: Int,
+        widthClass: WorkspaceWidthClass,
+        sidebarRequested: Boolean
+    ): WorkspaceLayout {
+        val width = availableWidthDp.coerceAtLeast(0)
+        return when (widthClass) {
+            WorkspaceWidthClass.Compact -> singlePane(width)
+
+            WorkspaceWidthClass.Medium -> {
+                val listWidth = twoPaneListWidth(width)
+                WorkspaceLayout(
+                    mode = WorkspaceMode.TwoPane,
+                    inlineSidebar = false,
+                    sidebarAsDrawer = true,
+                    sidebarWidthDp = 0,
+                    listWidthDp = listWidth,
+                    detailWidthDp = width - listWidth - DIVIDER_WIDTH_DP,
+                    canExpandSidebarInline = false
+                )
+            }
+
+            WorkspaceWidthClass.Expanded -> {
+                val threePaneDetail = threePaneDetailWidth(width)
+                val threePaneFits = threePaneDetail >= MIN_THREE_PANE_DETAIL_WIDTH_DP
+                if (sidebarRequested && threePaneFits) {
+                    WorkspaceLayout(
+                        mode = WorkspaceMode.ThreePane,
+                        inlineSidebar = true,
+                        sidebarAsDrawer = false,
+                        sidebarWidthDp = THREE_PANE_SIDEBAR_WIDTH_DP,
+                        listWidthDp = THREE_PANE_LIST_WIDTH_DP,
+                        detailWidthDp = threePaneDetail,
+                        canExpandSidebarInline = true
+                    )
+                } else {
+                    // Same split as Medium, so crossing 840dp no longer moves the detail.
+                    // The sidebar stays reachable as an overlay drawer; the inline expand
+                    // control is only offered when a third column actually fits.
+                    val listWidth = twoPaneListWidth(width)
+                    WorkspaceLayout(
+                        mode = WorkspaceMode.TwoPane,
+                        inlineSidebar = false,
+                        sidebarAsDrawer = true,
+                        sidebarWidthDp = 0,
+                        listWidthDp = listWidth,
+                        detailWidthDp = width - listWidth - DIVIDER_WIDTH_DP,
+                        canExpandSidebarInline = threePaneFits
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Keeps a navigation drawer from covering almost the whole compact phone screen. Material's
+ * guidance leaves a scrim strip for "tap outside to close"; a fixed 284dp drawer on a 320dp
+ * phone left only 36dp, which is both hard to hit and visually reads as a full-screen page.
+ */
+internal fun drawerWidthDp(windowWidthDp: Int): Int =
+    minOf(284, (windowWidthDp - 56).coerceAtLeast(0))
+
+
+/** The two full-screen reader overlays hosted by [MainScreen]. */
+internal enum class ReaderOverlayKind { Note, Pdf }
+
+/** The pane that contained the control which opened a reader overlay. */
+internal enum class ReaderTriggerSurface { ListPane, DetailPane }
+
+/**
+ * The exact row/card that opened a reader, so closing the reader can return input focus to it
+ * instead of to the pane container (whose `focusTarget()` is not focusable).
+ */
+internal data class ReaderReturnTarget(val surface: ReaderTriggerSurface, val key: String)
+
+/**
+ * Focus and accessibility policy for the full-screen note/PDF readers.
+ *
+ * Both readers are composed as siblings *above* the still-composed workspace, so without an
+ * explicit boundary TalkBack keeps walking into the list/search field underneath and the search
+ * field keeps ownership of input focus (the keyboard can reopen behind the reader). The policy is
+ * pure Kotlin so a JVM test can pin the precedence and labels; the Compose wiring in [MainScreen]
+ * applies it with `clearFocus`, `clearAndSetSemantics` and `isTraversalGroup`.
+ */
+internal object ReaderOverlayFocusPolicy {
+    /**
+     * The reader that owns accessibility traversal right now. The PDF reader is drawn after the
+     * note reader, so it wins if both states are ever non-null (e.g. a PDF opened over a note).
+     */
+    fun topOverlay(noteOpen: Boolean, pdfOpen: Boolean): ReaderOverlayKind? = when {
+        pdfOpen -> ReaderOverlayKind.Pdf
+        noteOpen -> ReaderOverlayKind.Note
+        else -> null
+    }
+
+    /** True while a reader overlay must remove the workspace from the accessibility tree. */
+    fun hidesWorkspaceFromAccessibility(noteOpen: Boolean, pdfOpen: Boolean): Boolean =
+        topOverlay(noteOpen, pdfOpen) != null
+
+    /** TalkBack announcement for the traversal group that wraps the top-most reader. */
+    fun paneTitle(kind: ReaderOverlayKind, strings: AppStrings): String = when (kind) {
+        ReaderOverlayKind.Note -> strings[R.string.viewmodel_reader_pane_title_note]
+        ReaderOverlayKind.Pdf -> strings[R.string.viewmodel_reader_pane_title_pdf]
+    }
+
+    /**
+     * Maps the opening callback to the pane that owns the trigger. `true` means the row lived in
+     * the list pane (the All-Notes list opens notes directly); every other entry is a detail-pane
+     * card/action.
+     */
+    fun triggerSurface(openedFromList: Boolean): ReaderTriggerSurface =
+        if (openedFromList) ReaderTriggerSurface.ListPane else ReaderTriggerSurface.DetailPane
+}
+
+/**
+ * Scrolls [state] to the top when the pane is given another list than the one its scroll position
+ * belongs to, and never otherwise.
+ *
+ * [key] and the rows the list shows come from the same `DisplayedList` value, so they are in the
+ * same composition this effect follows. A null key is no list yet (none has been loaded), and is
+ * not a change. [LazyListState.requestScrollToItem] only records the
+ * position and invalidates the layout: the new rows are measured at the top the first time they
+ * are measured, and nothing waits. The suspending `scrollToItem` waits for the first layout of a
+ * list, and a list that has never been laid out (the notes list before the notes view was first
+ * opened) would keep the coroutine waiting until then. Rotation, a fold and a layout swap show
+ * the same list, which is not a change here and keeps the restored position.
+ */
+@Composable
+private fun ListScrollOnKeyChange(anchor: ListScrollAnchor, key: ListQueryKey?, state: LazyListState) {
+    SideEffect {
+        if (key != null && anchor.accept(key)) state.requestScrollToItem(0)
+    }
+}
+
+@Composable
+fun MainScreen(
+    viewModel: MainViewModel,
+    windowWidthSizeClass: WindowWidthSizeClass,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val strings = rememberAppStrings()
+
+    // Only root-scope state is collected here. State used by a single pane is collected inside that
+    // pane's lambda, so sync/list/detail updates recompose the smallest possible subtree instead of
+    // MainScreen plus all three pane lambdas.
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val activeFilter by viewModel.navigationFilter.collectAsStateWithLifecycle()
+    val selectedItemKey by viewModel.selectedItemKey.collectAsStateWithLifecycle()
+    val showSettings by viewModel.showSettings.collectAsStateWithLifecycle()
+    val isSidebarVisibleOnExpanded by viewModel.isSidebarVisibleOnExpanded.collectAsStateWithLifecycle()
+    val openNoteTarget by viewModel.openNoteTarget.collectAsStateWithLifecycle()
+    val openPdfState by viewModel.openPdfState.collectAsStateWithLifecycle()
+    val settingsFocus by viewModel.settingsFocus.collectAsStateWithLifecycle()
+    // Real local-folder readability, probed on IO by the ViewModel. A non-blank path alone is not
+    // a PDF source: a revoked SAF grant must not make the first-run copy or detail actions claim
+    // the folder is connected.
+    val localFolderStatus by viewModel.localFolderStatus.collectAsStateWithLifecycle()
+    val offlineAttachmentKeys by viewModel.offlineAttachmentKeys.collectAsStateWithLifecycle()
+    val offlineItemKeys by viewModel.offlineItemKeys.collectAsStateWithLifecycle()
+    val failedPdfSwitchKeys by viewModel.failedPdfSwitchKeys.collectAsStateWithLifecycle()
+    val localFolderReady = localFolderStatus.isAccessible
+
+    val itemListState = rememberLazyListState()
+    val noteListState = rememberLazyListState()
+    val detailListState = rememberLazyListState()
+    val sidebarListState = rememberLazyListState()
+    // Which list each list scroll position belongs to (see [ListScrollAnchor]). Hoisted like the
+    // states themselves, as plain remember: a compact list<->detail or fold swap re-creates the
+    // list pane's composition with the same list, and that must neither look like a filter change
+    // nor throw the restored position away.
+    val itemScrollAnchor = remember { ListScrollAnchor() }
+    val noteScrollAnchor = remember { ListScrollAnchor() }
+    val detailStateHolder = rememberSaveableStateHolder()
+    var lastDetailItemKey by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // ---------------------------------------------------------------------------------------------
+    // Full-screen note / PDF reader focus contract
+    //
+    // Both readers are siblings drawn above a workspace that stays composed. Without explicit
+    // handling the list's search field keeps input focus (keyboard reopens behind the reader) and
+    // TalkBack keeps traversing the hidden list/detail. Entering clears the underlying focus and
+    // removes the workspace from the accessibility tree; leaving returns focus to the pane that
+    // owned the trigger. The pane-level requesters are the closest addressable target from this
+    // file: the individual note card / attachment row lives inside ItemListPane/ItemDetailPane,
+    // but their pane root participates in focus traversal and is where the trigger lives.
+    // ---------------------------------------------------------------------------------------------
+    val focusManager = LocalFocusManager.current
+    val listPaneFocusRequester = remember { FocusRequester() }
+    val detailPaneFocusRequester = remember { FocusRequester() }
+    // Exact card/row that opened a reader. The pane containers stay as the fallback: their
+    // `focusTarget()` is intentionally not focusable, so returning there restores neither keyboard
+    // nor TalkBack focus. While a reader is open the triggering row carries one of these requesters.
+    val noteReturnFocusRequester = remember { FocusRequester() }
+    val pdfReturnFocusRequester = remember { FocusRequester() }
+    var noteReturnTarget by remember { mutableStateOf<ReaderReturnTarget?>(null) }
+    var pdfReturnAttachmentKey by remember { mutableStateOf<String?>(null) }
+    // Saveable: rotating while a reader is open must not forget which pane opened it; the return
+    // focus would otherwise default to the detail pane even for an All-Notes list entry.
+    var noteTriggerSurface by rememberSaveable { mutableStateOf(ReaderTriggerSurface.DetailPane) }
+    var pdfTriggerSurface by rememberSaveable { mutableStateOf(ReaderTriggerSurface.DetailPane) }
+    var noteReaderWasOpen by remember { mutableStateOf(false) }
+    var pdfReaderWasOpen by remember { mutableStateOf(false) }
+
+    val noteTarget = openNoteTarget
+    val pdfState = openPdfState
+    val topReaderOverlay = ReaderOverlayFocusPolicy.topOverlay(
+        noteOpen = noteTarget != null,
+        pdfOpen = pdfState != null
+    )
+
+    fun focusPane(surface: ReaderTriggerSurface) {
+        val requester = when (surface) {
+            ReaderTriggerSurface.ListPane -> listPaneFocusRequester
+            ReaderTriggerSurface.DetailPane -> detailPaneFocusRequester
+        }
+        // If the pane (and therefore its focusTarget) is not attached, the request is a no-op
+        // instead of crashing the reader close path (e.g. the pane went away with a layout swap).
+        runCatching { requester.requestFocus() }
+    }
+
+    LaunchedEffect(noteTarget != null) {
+        if (noteTarget != null) {
+            noteReaderWasOpen = true
+            // Dismiss the IME and drop the search field's focus before the reader is painted.
+            focusManager.clearFocus(force = true)
+            return@LaunchedEffect
+        }
+        if (!noteReaderWasOpen) return@LaunchedEffect
+        noteReaderWasOpen = false
+        // A PDF reader may still sit above the workspace; do not focus through it.
+        if (pdfState != null) return@LaunchedEffect
+        // Prefer the exact trigger card. The pane is only the fallback for a reader without a
+        // recorded row (annotation jump, rotation, deleted card); its focusTarget is not focusable,
+        // so it can only route into the pane's first child at best. The target is cleared only
+        // after the request, so the requester is still attached to the card when focus moves.
+        val returnToTriggerCard = noteReturnTarget != null
+        withFrameNanos { }
+        if (returnToTriggerCard) {
+            runCatching { noteReturnFocusRequester.requestFocus() }
+        } else {
+            focusPane(noteTriggerSurface)
+        }
+        noteReturnTarget = null
+    }
+
+    LaunchedEffect(pdfState != null) {
+        if (pdfState != null) {
+            pdfReaderWasOpen = true
+            focusManager.clearFocus(force = true)
+            return@LaunchedEffect
+        }
+        if (!pdfReaderWasOpen) return@LaunchedEffect
+        pdfReaderWasOpen = false
+        // Symmetric with the note path: a note reader may still sit above the workspace.
+        if (noteTarget != null) return@LaunchedEffect
+        val returnToTriggerRow = pdfReturnAttachmentKey != null
+        withFrameNanos { }
+        if (returnToTriggerRow) {
+            runCatching { pdfReturnFocusRequester.requestFocus() }
+        } else {
+            focusPane(pdfTriggerSurface)
+        }
+        pdfReturnAttachmentKey = null
+    }
+
+    // Settings is the third full-screen overlay. `clearAndSetSemantics` keeps TalkBack out of the
+    // workspace, but it does not move input focus: without this the search field keeps focus (and
+    // the IME) behind the settings screen. Closing returns focus to the pane the user came from.
+    var settingsWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(showSettings) {
+        if (showSettings) {
+            settingsWasOpen = true
+            focusManager.clearFocus(force = true)
+            return@LaunchedEffect
+        }
+        if (!settingsWasOpen) return@LaunchedEffect
+        settingsWasOpen = false
+        if (topReaderOverlay != null) return@LaunchedEffect
+        withFrameNanos { }
+        focusPane(
+            if (selectedItemKey != null) {
+                ReaderTriggerSurface.DetailPane
+            } else {
+                ReaderTriggerSurface.ListPane
+            }
+        )
+    }
+
+    // SAF folder picker for the first-run guide's local-PDF path. It hands the tree URI to the
+    // same ViewModel action as the Settings card (persistable read grant + confirmation), so
+    // folder authorization keeps a single owner. Registered at the root: a compact list<->detail
+    // swap while the system picker is open must not lose the pending result.
+    val localFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.updateLocalMirrorPath(treeUri.toString())
+        } else if (viewModel.settings.value.localStorageMirrorPath.isBlank()) {
+            // Nothing was granted yet: keep the "select a folder" route reachable instead of
+            // silently returning to the guide. The row is named as Settings shows it, and it is
+            // collapsed while no folder is chosen, hence "展开".
+            viewModel.emitSetupHint(
+                message = strings[R.string.viewmodel_local_folder_not_selected],
+                focus = SettingsFocus.ONEDRIVE
+            )
+        } else {
+            // Cancelling a re-selection keeps the existing configuration. Say what that
+            // configuration actually is: a revoked SAF grant must not be described as a usable
+            // local folder.
+            when (viewModel.localFolderStatus.value) {
+                is LocalMirrorStatus.SafPermissionRevoked,
+                is LocalMirrorStatus.SafUnavailable,
+                is LocalMirrorStatus.DirectUnreadable ->
+                    viewModel.emitSetupHint(
+                        message = strings[R.string.viewmodel_local_folder_unreadable],
+                        focus = SettingsFocus.ONEDRIVE
+                    )
+                else -> viewModel.emitSnackbar(strings[R.string.viewmodel_local_folder_kept])
+            }
+        }
+    }
+    // Same write gate as the Settings card: no new folder grant may start while a sync or a
+    // clear-all is running (the clear-all also releases every grant, so a late pick must not
+    // leave an OS permission behind).
+    val pickLocalFolder: () -> Unit = {
+        if (viewModel.syncProgress.value.isRunning || viewModel.isClearingAllData.value) {
+            viewModel.emitSnackbar(strings[R.string.viewmodel_local_folder_busy])
+        } else {
+            localFolderPicker.launch(null)
+        }
+    }
+
+    // Only reset the detail scroll when navigating to a DIFFERENT item. This effect lives in the
+    // always-composed root, so compact list<->detail / expanded sidebar swaps no longer re-scroll
+    // to the top (the old ItemDetailPane LaunchedEffect(item.key) restarted on every re-entry).
+    LaunchedEffect(selectedItemKey) {
+        val key = selectedItemKey ?: return@LaunchedEffect
+        if (lastDetailItemKey != null && lastDetailItemKey != key) {
+            detailListState.scrollToItem(0)
+        }
+        lastDetailItemKey = key
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.snackbarMessages.collect { message ->
+            val result = snackbarHostState.showSnackbar(
+                message = message.message,
+                actionLabel = message.actionLabel,
+                // A message that stays until dismissed needs the dismiss button to go away at all.
+                withDismissAction = message.actionLabel != null || message.persistent,
+                duration = when (snackbarTiming(message)) {
+                    SnackbarTiming.SHORT -> SnackbarDuration.Short
+                    SnackbarTiming.LONG -> SnackbarDuration.Long
+                    SnackbarTiming.UNTIL_DISMISSED -> SnackbarDuration.Indefinite
+                }
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                message.action?.invoke()
+            }
+        }
+    }
+
+    val isExpandedScreen = windowWidthSizeClass == WindowWidthSizeClass.Expanded
+    val isMediumScreen = windowWidthSizeClass == WindowWidthSizeClass.Medium
+    val isCompactScreen = windowWidthSizeClass == WindowWidthSizeClass.Compact
+
+    val extended = ZoteroStudyTheme.extendedColors
+    val colors = MaterialTheme.colorScheme
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.background)
+    ) {
+        // =====================================================================
+        // Primary Adaptive Workspace (Compact / Medium / Expanded Foldable)
+        // =====================================================================
+        val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+        // List/detail scroll states and the detail SaveableStateHolder are hoisted to the root so
+        // compact list <-> detail and expanded sidebar swaps preserve both offset and pane state.
+
+        // [closeDrawerOnSelect] is true whenever the sidebar is hosted by a ModalNavigationDrawer
+        // (Compact, Medium, and Expanded when a third inline column does not fit); false for the
+        // inline three-pane sidebar.
+        val sidebarContent: @Composable (Boolean, Boolean) -> Unit = { showCollapseBtn, closeDrawerOnSelect ->
+            val sidebarCounts by viewModel.sidebarCounts.collectAsStateWithLifecycle()
+            val collections by viewModel.collectionTreeNodes.collectAsStateWithLifecycle()
+            val visibleTags by viewModel.visibleTags.collectAsStateWithLifecycle()
+            val tagFilterQuery by viewModel.tagFilterQuery.collectAsStateWithLifecycle()
+            val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
+            val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+            val prefetchState by viewModel.prefetchState.collectAsStateWithLifecycle()
+
+            LibrarySidebar(
+                activeFilter = activeFilter,
+                counts = sidebarCounts,
+                collections = collections,
+                tags = visibleTags,
+                showAutoTags = settings.showAutoTags,
+                tagFilterQuery = tagFilterQuery,
+                hasZoteroConfigured = settings.hasZoteroApiKey,
+                syncProgress = syncProgress,
+                syncState = syncState,
+                prefetchState = prefetchState,
+                showCollapseButton = showCollapseBtn,
+                onCollapseSidebar = { viewModel.toggleExpandedSidebar() },
+                onSelectFilter = { filter ->
+                    viewModel.selectFilter(filter)
+                    if (closeDrawerOnSelect) {
+                        scope.launch { drawerState.close() }
+                    }
+                },
+                onToggleCollectionExpand = viewModel::toggleCollectionExpanded,
+                onPrefetchCollection = viewModel::prefetchCollection,
+                onCancelPrefetch = viewModel::cancelCollectionPrefetch,
+                onToggleShowAutoTags = viewModel::setShowAutoTags,
+                onTagFilterQueryChange = viewModel::updateTagFilterQuery,
+                // Retry the failed operation with its original type (full stays full).
+                onRetrySync = viewModel::retryFailedSync,
+                onOpenSettings = {
+                    if (closeDrawerOnSelect) {
+                        scope.launch { drawerState.close() }
+                    }
+                    viewModel.openSettings()
+                },
+                listState = sidebarListState,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // [workspace] decides whether the list pane shows a drawer menu button, an inline
+        // "expand sidebar" button, or neither (three-pane with the sidebar already inline).
+        val listPaneContent: @Composable (Modifier, WorkspaceLayout) -> Unit = { paneModifier, workspace ->
+            val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+            val appliedSearchQuery by viewModel.appliedSearchQuery.collectAsStateWithLifecycle()
+            val sortOrder by viewModel.sortOrder.collectAsStateWithLifecycle()
+            // Rows and the filter/search they were loaded for arrive in one value, and the scroll
+            // reset below keys on that value: never on the filter alone, which changes before its
+            // rows do.
+            val displayedList by viewModel.displayedList.collectAsStateWithLifecycle()
+            // Null until the first list has arrived: nothing to show, and nothing to key on.
+            val displayedItems = displayedList?.rows.orEmpty()
+            val displayedNoteList by viewModel.displayedNoteList.collectAsStateWithLifecycle()
+            val displayedNotes = displayedNoteList?.rows.orEmpty()
+            ListScrollOnKeyChange(anchor = itemScrollAnchor, key = displayedList?.key, state = itemListState)
+            ListScrollOnKeyChange(anchor = noteScrollAnchor, key = displayedNoteList?.key, state = noteListState)
+            val listContentLoaded by viewModel.listContentLoaded.collectAsStateWithLifecycle()
+            val manualTagsByItem by viewModel.manualTagsByItem.collectAsStateWithLifecycle()
+            val noteCountsByItem by viewModel.noteCountsByItem.collectAsStateWithLifecycle()
+            val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
+            val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+            val syncStateLoaded by viewModel.syncStateLoaded.collectAsStateWithLifecycle()
+            val fullRefetchPending by viewModel.fullRefetchPending.collectAsStateWithLifecycle()
+            val prefetchState by viewModel.prefetchState.collectAsStateWithLifecycle()
+            val oneDriveAccount by viewModel.oneDriveAccount.collectAsStateWithLifecycle()
+            val oneDriveSignInPending by viewModel.oneDriveSignInPending.collectAsStateWithLifecycle()
+            val isOneDriveReady = oneDriveAccount.isSignedIn ||
+                settings.hasOneDriveToken ||
+                localFolderReady
+            val visibleItems = remember(displayedItems, offlineItemKeys, activeFilter) {
+                // The "已缓存离线" DB query filters on the recorded pointer. If a file was deleted
+                // outside the app, the pointer may still exist until the IO probe clears it (and
+                // the probe may not have finished); never list an item whose offline truth is not
+                // established.
+                val rowsForFilter = if (activeFilter == NavigationFilter.CachedOffline) {
+                    displayedItems.filter { it.key in offlineItemKeys }
+                } else {
+                    displayedItems
+                }
+                rowsForFilter.map { row ->
+                    // The list row's cached flag is a DB OR over attachments; it may still be true
+                    // after the file was deleted. Only keep it when a real readable file backed it.
+                    if (row.hasCachedPdf && row.key !in offlineItemKeys) {
+                        row.copy(hasCachedPdf = false)
+                    } else {
+                        row
+                    }
+                }
+            }
+
+            ItemListPane(
+                activeFilter = activeFilter,
+                searchQuery = searchQuery,
+                sortOrder = sortOrder,
+                items = visibleItems,
+                notes = displayedNotes,
+                selectedItemKey = selectedItemKey,
+                manualTagsByItem = manualTagsByItem,
+                noteCountsByItem = noteCountsByItem,
+                syncProgress = syncProgress,
+                prefetchState = prefetchState,
+                hasZoteroConfigured = settings.hasZoteroApiKey,
+                isOneDriveReady = isOneDriveReady,
+                // The first-run card judges each PDF source from its own inputs; the combined
+                // isOneDriveReady flag above must never stand in for either one.
+                localFolderStatus = localFolderStatus,
+                oneDriveSignedIn = oneDriveAccount.isSignedIn,
+                oneDriveClientIdConfigured = !settings.oneDriveClientId.isNullOrBlank(),
+                oneDriveSignInPending = oneDriveSignInPending,
+                showDrawerMenuButton = workspace.sidebarAsDrawer,
+                // Only offer the inline expansion when a third column actually fits beside a
+                // readable detail; otherwise the drawer button above is the sidebar route.
+                showExpandSidebarButton = workspace.canExpandSidebarInline && !workspace.inlineSidebar,
+                showSelectionIndicator = !isCompactScreen,
+                onOpenDrawerOrSidebar = {
+                    if (workspace.canExpandSidebarInline && !workspace.inlineSidebar) {
+                        viewModel.toggleExpandedSidebar()
+                    } else {
+                        scope.launch { drawerState.open() }
+                    }
+                },
+                onSearchQueryChange = viewModel::updateSearchQuery,
+                onSortOrderChange = viewModel::updateSortOrder,
+                onSyncClick = { viewModel.syncLibrary(forceFullSync = false) },
+                // The persistent error strip retries the FAILED run's mode, not a fresh
+                // incremental pull; the top bar / empty state above stay incremental.
+                onRetrySync = viewModel::retryFailedSync,
+                // Offered only while the error on record is that of a "re-fetch everything" that
+                // did not complete. A routine sync leaves it there, so this is the way to stop
+                // the reminder short of retrying.
+                onAbandonSync = if (fullRefetchPending) viewModel::abandonFullRefetch else null,
+                onOpenSettingsForZoteroKey = { viewModel.openSettingsFor(SettingsFocus.ZOTERO_KEY) },
+                // Path 3 of the first-run guide. A ready PDF source (OneDrive token or a local
+                // folder) means the card labels the button "去设置", so it opens the OneDrive
+                // card; otherwise the missing Client ID is explained and lands on that card, and
+                // a configured Client ID starts the real authorization flow directly. A sign-in
+                // already waiting on the browser must not be replaced by a new PKCE session.
+                onOpenSettingsForOneDrive = {
+                    when {
+                        // Read the pending flag at click time (not from a collected snapshot) so
+                        // a quick second tap cannot replace the in-flight PKCE session.
+                        isOneDriveReady || viewModel.oneDriveSignInPending.value ->
+                            viewModel.openSettingsFor(SettingsFocus.ONEDRIVE)
+                        // Mirrors the Settings card's write gate: no new OAuth session while a
+                        // sync or a clear-all is running.
+                        viewModel.syncProgress.value.isRunning || viewModel.isClearingAllData.value ->
+                            viewModel.emitSnackbar(strings[R.string.viewmodel_onedrive_busy_connect])
+                        settings.oneDriveClientId.isNullOrBlank() -> {
+                            viewModel.emitSnackbar(
+                                strings[R.string.viewmodel_onedrive_client_id_missing]
+                            )
+                            viewModel.openSettingsFor(SettingsFocus.ONEDRIVE)
+                        }
+                        else -> launchOneDriveSignIn(
+                            context = context,
+                            viewModel = viewModel,
+                            clientId = settings.oneDriveClientId.orEmpty(),
+                            useChooser = false,
+                            strings = strings
+                        )
+                    }
+                },
+                // Path 2: the SAF folder picker lives in the host so the button lands on the
+                // system chooser; the ViewModel action is the same one Settings uses.
+                onSelectLocalFolder = pickLocalFolder,
+                // Closing the note reader returns input focus to the exact card that opened it.
+                returnFocusNoteKey = noteReturnTarget
+                    ?.takeIf { it.surface == ReaderTriggerSurface.ListPane }
+                    ?.key,
+                returnFocusNoteRequester = noteReturnFocusRequester,
+                onOpenExternalUrl = { url -> viewModel.openExternalUrl(context, url) },
+                onOpenSettings = viewModel::openSettings,
+                onClearFilterToAll = viewModel::resetToAllItems,
+                onItemClick = { item -> viewModel.selectItem(item.key) },
+                onNoteClick = { noteSummary ->
+                    // Remember which pane owned the trigger and which exact card, so closing the
+                    // reader can return focus to it (All-Notes rows open the reader directly from
+                    // the list).
+                    noteTriggerSurface = ReaderOverlayFocusPolicy.triggerSurface(openedFromList = true)
+                    noteReturnTarget = ReaderReturnTarget(
+                        surface = ReaderTriggerSurface.ListPane,
+                        key = noteSummary.key
+                    )
+                    viewModel.openNoteByKey(noteSummary.key, noteSummary.parentItemTitle)
+                },
+                onCancelPrefetch = viewModel::cancelCollectionPrefetch,
+                itemListState = itemListState,
+                noteListState = noteListState,
+                appliedSearchQuery = appliedSearchQuery,
+                contentLoaded = listContentLoaded,
+                syncState = syncState,
+                syncStateLoaded = syncStateLoaded,
+                modifier = paneModifier
+                    .focusRequester(listPaneFocusRequester)
+                    // Focus the pane container itself, not its first focusable child. In the
+                    // three-pane layout that child is the search BasicTextField, and requesting
+                    // it when the reader closes would pop the IME over the list the user just
+                    // returned to. focusTarget (not focusable) keeps the return target out of
+                    // the screen-reader tree; the next Tab/D-pad press still enters the list.
+                    .focusTarget()
+            )
+        }
+
+        val detailPaneContent: @Composable (Boolean, Modifier) -> Unit = { showBack, paneModifier ->
+            // One flow carries both: the aggregate of the selected item, and how its lookup ended
+            // when there is none (still loading, no such item any more, or failed). Room keeps the
+            // previous aggregate until the newly selected key's query emits, so the aggregate is
+            // gated on the selected key: the pane then renders a targeted loading state instead of
+            // the old item's core (and its read/PDF/annotation actions).
+            val detailLookup = viewModel.selectedDetailLookup.collectAsStateWithLifecycle()
+            val lookup = detailLookup.value
+            val readyLookup = lookup as? DetailLookup.Ready<ItemCoreDetails, List<NoteSummaryRow>>
+            val detailsForSelection = valueForSelectedItem(
+                selectedItemKey = selectedItemKey,
+                valueKey = readyLookup?.core?.item?.key,
+                value = readyLookup?.let { ready ->
+                    ItemDetailsState(core = ready.core, noteSummaries = ready.noteSummaries)
+                }
+            )
+            val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+            val oneDriveAccount by viewModel.oneDriveAccount.collectAsStateWithLifecycle()
+            // Mirror the list pane's first-run gate so the detail pane does not tell the user to
+            // "pick a paper on the left" while the left pane is showing the guide card.
+            val guideList by viewModel.displayedList.collectAsStateWithLifecycle()
+            val guideNoteList by viewModel.displayedNoteList.collectAsStateWithLifecycle()
+            val guideItems = guideList?.rows.orEmpty()
+            val guideNotes = guideNoteList?.rows.orEmpty()
+            val guideSearchQuery by viewModel.appliedSearchQuery.collectAsStateWithLifecycle()
+            val guideSyncState by viewModel.syncState.collectAsStateWithLifecycle()
+            val guideSyncStateLoaded by viewModel.syncStateLoaded.collectAsStateWithLifecycle()
+            val firstRunGuideVisible = UiCopy.shouldShowFirstRunGuide(
+                isLibraryEmpty = guideItems.isEmpty() && guideNotes.isEmpty(),
+                isSearching = guideSearchQuery.isNotBlank(),
+                hasZoteroConfigured = settings.hasZoteroApiKey,
+                hasEverSynced = UiCopy.hasEverSynced(
+                    syncStateLoaded = guideSyncStateLoaded,
+                    lastSyncTimestamp = guideSyncState?.lastSyncTimestamp
+                ),
+                isAllItemsView = activeFilter == NavigationFilter.AllItems
+            )
+            val isOneDriveReady = oneDriveAccount.isSignedIn ||
+                settings.hasOneDriveToken ||
+                localFolderReady
+
+            ItemDetailPane(
+                itemDetails = detailsForSelection,
+                downloadStates = downloadStates,
+                showAutoTags = settings.showAutoTags,
+                showBackButton = showBack,
+                onBack = { viewModel.selectItem(null) },
+                onToggleReadStatus = viewModel::toggleItemReadStatus,
+                onSelectCollection = { collection ->
+                    viewModel.selectCollectionByEntity(collection)
+                    if (isCompactScreen) {
+                        viewModel.selectItem(null)
+                    }
+                },
+                onSelectTag = { tag ->
+                    viewModel.selectTag(tag)
+                    if (isCompactScreen) {
+                        viewModel.selectItem(null)
+                    }
+                },
+                onOpenUrl = { url -> viewModel.openExternalUrl(context, url) },
+                onOpenAttachmentInReader = { item, attachment, allPdfs ->
+                    pdfTriggerSurface = ReaderOverlayFocusPolicy.triggerSurface(openedFromList = false)
+                    pdfReturnAttachmentKey = attachment.key
+                    viewModel.openAttachmentInReader(item, attachment, allPdfs)
+                },
+                onOpenAttachmentExternal = { attachment, useChooser ->
+                    viewModel.openAttachmentExternally(
+                        context = context,
+                        attachment = attachment,
+                        title = detailsForSelection?.core?.item?.title,
+                        useChooser = useChooser
+                    )
+                },
+                onRedownloadAttachment = viewModel::redownloadAttachment,
+                onRemoveAttachmentCache = viewModel::removeAttachmentCache,
+                onCancelDownload = viewModel::cancelAttachmentDownload,
+                onOpenNoteFullScreen = { noteKey, parentTitle ->
+                    noteTriggerSurface = ReaderOverlayFocusPolicy.triggerSurface(openedFromList = false)
+                    noteReturnTarget = ReaderReturnTarget(
+                        surface = ReaderTriggerSurface.DetailPane,
+                        key = noteKey
+                    )
+                    viewModel.openNoteByKey(noteKey, parentTitle)
+                },
+                onLoadNoteContent = viewModel::loadNoteSafely,
+                isOneDriveReady = isOneDriveReady,
+                offlineAttachmentKeys = offlineAttachmentKeys,
+                onOpenSettings = { viewModel.openSettingsFor(SettingsFocus.ONEDRIVE) },
+                detailListState = detailListState,
+                onOpenAnnotationInPdf = { annotation, pageIndex ->
+                    pdfTriggerSurface = ReaderOverlayFocusPolicy.triggerSurface(openedFromList = false)
+                    // An annotation card has no stable row of its own in the PDF list; fall back to
+                    // the detail pane when the reader closes.
+                    pdfReturnAttachmentKey = null
+                    viewModel.openAnnotationInPdf(annotation, pageIndex)
+                },
+                selectedItemKey = selectedItemKey,
+                detailLookup = lookup,
+                onRetryDetails = { viewModel.retrySelectedItemDetails() },
+                firstRunGuideVisible = firstRunGuideVisible,
+                // Focus return targets: the note card / PDF row that opened a reader. Only one row
+                // matches each key, so each requester stays bound to a single focusable node.
+                returnFocusNoteKey = noteReturnTarget
+                    ?.takeIf { it.surface == ReaderTriggerSurface.DetailPane }
+                    ?.key,
+                returnFocusNoteRequester = noteReturnFocusRequester,
+                returnFocusAttachmentKey = pdfReturnAttachmentKey,
+                returnFocusAttachmentRequester = pdfReturnFocusRequester,
+                modifier = paneModifier
+                    .focusRequester(detailPaneFocusRequester)
+                    // Same return contract as the list: focus the pane container rather than
+                    // letting focus search scroll the detail LazyColumn to a child action.
+                    .focusTarget()
+            )
+        }
+
+        val workspaceWidthClass = when (windowWidthSizeClass) {
+            WindowWidthSizeClass.Compact -> WorkspaceWidthClass.Compact
+            WindowWidthSizeClass.Medium -> WorkspaceWidthClass.Medium
+            else -> WorkspaceWidthClass.Expanded
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (topReaderOverlay != null || showSettings) {
+                        // An overlay is painted on top, but a still-composed workspace would remain
+                        // in the accessibility tree (search field, list rows, detail cards).
+                        // `clearAndSetSemantics {}` removes the whole subtree from TalkBack while
+                        // leaving composition, state and scroll position intact for the return.
+                        Modifier.clearAndSetSemantics { }
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
+            // The pane decision uses the width this workspace actually has, not the size class
+            // alone: at 840dp (first Expanded frame) a sidebar+list+detail row would leave the
+            // detail only ~294dp, so the policy falls back to the same two-pane split Medium
+            // used a dp earlier and keeps the sidebar reachable as a drawer.
+            val workspace = AdaptiveLayoutPolicy.resolve(
+                availableWidthDp = maxWidth.value.roundToInt(),
+                widthClass = workspaceWidthClass,
+                sidebarRequested = isSidebarVisibleOnExpanded
+            )
+            // A drawer left open while the window widens into the inline three-pane layout has
+            // no host any more; close it so a later narrowing does not reveal a stale drawer.
+            LaunchedEffect(workspace.mode) {
+                if (workspace.mode == WorkspaceMode.ThreePane) {
+                    drawerState.close()
+                }
+            }
+
+            when {
+                // Wide enough for sidebar + list + detail (detail >= its readable floor).
+                workspace.mode == WorkspaceMode.ThreePane -> {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .width(workspace.sidebarWidthDp.dp)
+                                .fillMaxHeight()
+                        ) {
+                            sidebarContent(true, false)
+                        }
+                        VerticalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+
+                        listPaneContent(
+                            Modifier
+                                .width(workspace.listWidthDp.dp)
+                                .fillMaxHeight(),
+                            workspace
+                        )
+
+                        VerticalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+
+                        detailStateHolder.SaveableStateProvider(
+                            "detail_${selectedItemKey ?: "empty"}"
+                        ) {
+                            detailPaneContent(
+                                false,
+                                Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                            )
+                        }
+                    }
+                }
+
+                // Medium (600dp..839dp) — and Expanded when three columns would squeeze the
+                // detail. Same list/detail split; the sidebar is a slide-over drawer.
+                isExpandedScreen || isMediumScreen -> {
+                    ModalNavigationDrawer(
+                        drawerState = drawerState,
+                        drawerContent = {
+                            ModalDrawerSheet(
+                                drawerShape = RectangleShape,
+                                drawerContainerColor = colors.surfaceContainerLow,
+                                modifier = Modifier.width(
+                                    drawerWidthDp(maxWidth.value.roundToInt()).dp
+                                )
+                            ) {
+                                sidebarContent(false, true)
+                            }
+                        }
+                    ) {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            listPaneContent(
+                                Modifier
+                                    .width(workspace.listWidthDp.dp)
+                                    .fillMaxHeight(),
+                                workspace
+                            )
+                            VerticalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+                            detailStateHolder.SaveableStateProvider(
+                                "detail_${selectedItemKey ?: "empty"}"
+                            ) {
+                                detailPaneContent(
+                                    false,
+                                    Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Compact Outer Screen (< 600dp): Slide-Over Drawer + Single Pane (List -> Detail)
+                else -> {
+                    val showCompactDetail = selectedItemKey != null && activeFilter !is NavigationFilter.AllNotes
+
+                    BackHandler(enabled = showCompactDetail && !showSettings && openNoteTarget == null && openPdfState == null) {
+                        viewModel.selectItem(null)
+                    }
+
+                    ModalNavigationDrawer(
+                        drawerState = drawerState,
+                        gesturesEnabled = !showCompactDetail && !showSettings && openNoteTarget == null && openPdfState == null,
+                        drawerContent = {
+                            ModalDrawerSheet(
+                                drawerShape = RectangleShape,
+                                drawerContainerColor = colors.surfaceContainerLow,
+                                modifier = Modifier.width(
+                                    drawerWidthDp(maxWidth.value.roundToInt()).dp
+                                )
+                            ) {
+                                sidebarContent(false, true)
+                            }
+                        }
+                    ) {
+                        Crossfade(
+                            targetState = showCompactDetail,
+                            label = "compact_pane_transition"
+                        ) { inDetail ->
+                            if (inDetail) {
+                                detailStateHolder.SaveableStateProvider(
+                                    "detail_${selectedItemKey ?: "empty"}"
+                                ) {
+                                    detailPaneContent(true, Modifier.fillMaxSize())
+                                }
+                            } else {
+                                listPaneContent(
+                                    Modifier.fillMaxSize(),
+                                    workspace
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // Full-Screen Overlay 1: Book-Grade Note Reader
+        // =====================================================================
+        if (noteTarget != null) {
+            BackHandler(enabled = openPdfState == null && !showSettings) {
+                viewModel.closeNote()
+            }
+            ReaderOverlayFocusBoundary(
+                kind = ReaderOverlayKind.Note,
+                isTopOverlay = topReaderOverlay == ReaderOverlayKind.Note,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                FullScreenNoteReader(
+                    note = noteTarget.note,
+                    parentItemTitle = noteTarget.parentItemTitle,
+                    onClose = viewModel::closeNote,
+                    onOpenExternalUrl = { url -> viewModel.openExternalUrl(context, url) },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
+        // =====================================================================
+        // Full-Screen Overlay 2: Settings & Security Screen
+        // =====================================================================
+        if (showSettings) {
+            BackHandler(enabled = openPdfState == null) {
+                viewModel.closeSettings()
+            }
+            val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
+            val syncState by viewModel.syncState.collectAsStateWithLifecycle()
+            val oneDriveAccount by viewModel.oneDriveAccount.collectAsStateWithLifecycle()
+            val cacheStats by viewModel.cacheStats.collectAsStateWithLifecycle()
+            val keyValidationState by viewModel.zoteroKeyValidation.collectAsStateWithLifecycle()
+            val oneDriveSignInPending by viewModel.oneDriveSignInPending.collectAsStateWithLifecycle()
+            val oneDriveAuthBrowserLabel by viewModel.oneDriveAuthBrowserLabel.collectAsStateWithLifecycle()
+            val isClearingAllData by viewModel.isClearingAllData.collectAsStateWithLifecycle()
+
+            // Settings is the third full-screen overlay, so it needs the same boundary as the two
+            // readers: TalkBack must not traverse the still-composed workspace behind it, and a
+            // reader painted above Settings makes the settings subtree unreachable in turn.
+            OverlayAccessibilityBoundary(
+                paneTitleText = strings[R.string.viewmodel_pane_title_settings],
+                isTopOverlay = topReaderOverlay == null,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                SettingsScreen(
+                    settings = settings,
+                    syncProgress = syncProgress,
+                    syncState = syncState,
+                    oneDriveAccount = oneDriveAccount,
+                    cacheStats = cacheStats,
+                    keyValidationState = keyValidationState,
+                    onBack = viewModel::closeSettings,
+                    onValidateAndSaveZoteroKey = viewModel::validateAndSaveZoteroApiKey,
+                    onConfirmZoteroAccountSwitch = viewModel::confirmZoteroAccountSwitch,
+                    onCancelZoteroAccountSwitch = viewModel::cancelZoteroAccountSwitch,
+                    onSyncIncremental = { viewModel.syncLibrary(forceFullSync = false) },
+                    onSyncFull = { viewModel.syncLibrary(forceFullSync = true) },
+                    onSaveOneDriveConfig = viewModel::saveOneDriveConfig,
+                    onUpdateLocalMirrorPath = viewModel::updateLocalMirrorPath,
+                    onSignInOneDrive = { clientId ->
+                        launchOneDriveSignIn(
+                            context = context,
+                            viewModel = viewModel,
+                            clientId = clientId,
+                            useChooser = false,
+                            strings = strings
+                        )
+                    },
+                    onSignOutOneDrive = viewModel::signOutOneDrive,
+                    onToggleShowAutoTags = viewModel::setShowAutoTags,
+                    onTogglePdfNightInvert = viewModel::togglePdfNightInvert,
+                    onUpdateCacheLimit = viewModel::setCacheLimitBytes,
+                    onClearAllPdfCache = viewModel::clearAllPdfCache,
+                    onClearAllCredentials = viewModel::clearAllCredentials,
+                    onExportConfigBackup = viewModel::exportConfigBackup,
+                    onInspectConfigBackup = viewModel::inspectConfigBackup,
+                    onApplyConfigBackup = viewModel::applyConfigBackup,
+                    onCopyFeedback = viewModel::emitSnackbar,
+                    onToggleSecureScreen = viewModel::setSecureScreenEnabled,
+                    onPasteOneDriveCallback = viewModel::completeOneDriveSignInFromPastedUrl,
+                    oneDriveSignInPending = oneDriveSignInPending,
+                    oneDriveAuthBrowserLabel = oneDriveAuthBrowserLabel,
+                    onCancelOneDriveSignIn = viewModel::cancelOneDriveSignIn,
+                    onSwitchOneDriveBrowser = {
+                        launchOneDriveSignIn(
+                            context = context,
+                            viewModel = viewModel,
+                            clientId = viewModel.settings.value.oneDriveClientId.orEmpty(),
+                            useChooser = true,
+                            strings = strings
+                        )
+                    },
+                    initialFocus = settingsFocus,
+                    isSyncing = syncProgress.isRunning || isClearingAllData,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
+        // =====================================================================
+        // Full-Screen Overlay 3: Embedded High-DPI PDF Reader (Module C Contract)
+        // =====================================================================
+        if (pdfState != null) {
+            BackHandler {
+                viewModel.closePdfReader()
+            }
+            ReaderOverlayFocusBoundary(
+                kind = ReaderOverlayKind.Pdf,
+                isTopOverlay = topReaderOverlay == ReaderOverlayKind.Pdf,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+
+                val callbacks = remember(pdfState.session.itemKey, pdfState.session.itemTitle) {
+                    PdfReaderUiCallbacks(
+                        onClose = viewModel::closePdfReader,
+                        onPageChanged = viewModel::onPdfPageChanged,
+                        onSwitchAttachment = viewModel::switchPdfAttachmentInReader,
+                        onOpenExternal = { file ->
+                            viewModel.openFileExternally(
+                                context = context,
+                                file = file,
+                                title = pdfState.session.itemTitle,
+                                useChooser = false
+                            )
+                        },
+                        onToggleNightInvert = viewModel::togglePdfNightInvert,
+                        onToggleSplitNotes = viewModel::togglePdfSplitNotes,
+                        // The session owns the saved choice so closing the reader and reopening
+                        // the same PDF does not reset the two-page layout.
+                        onToggleTwoPageSpread = viewModel::togglePdfTwoPageSpread
+                    )
+                }
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                    val switching = pdfState.switchingProgress
+                    EmbeddedPdfReaderScreen(
+                        session = pdfState.session,
+                        notes = pdfState.noteSummaries,
+                        annotations = pdfState.annotations,
+                        nightInvert = settings.pdfNightInvert,
+                        isExpandedScreen = isExpandedScreen,
+                        callbacks = callbacks,
+                        switchingAttachmentKey = switching?.targetAttachment?.key,
+                        failedSwitchKeys = failedPdfSwitchKeys,
+                        offlineAttachmentKeys = offlineAttachmentKeys,
+                        onOpenExternalUrl = { url -> viewModel.openExternalUrl(context, url) },
+                        onRedownload = viewModel::redownloadAttachment,
+                        onLoadNoteContent = viewModel::loadNoteSafely,
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    // Floating Streaming Download Pill when switching to an uncached PDF inside the reader.
+                    // Clear the 2nd compact capsule row (~108dp) so it never overlaps the switcher controls.
+                    // The ViewModel only publishes progress for the current switch request; the extra
+                    // key check prevents rendering an overlay for an attachment that already committed.
+                    val switchingTarget = switching?.takeIf {
+                        it.targetAttachment.key != pdfState.session.activeAttachment.key
+                    }
+                    if (switchingTarget != null) {
+                        val dlState = downloadStates[switchingTarget.targetAttachment.key]
+                        val overlayTopPadding = if (isExpandedScreen && !pdfState.session.showSplitNotes) {
+                            68.dp
+                        } else {
+                            114.dp
+                        }
+                        PdfSwitchDownloadOverlay(
+                            targetLabel = switchingTarget.targetAttachment.filename
+                                .ifBlank { switchingTarget.targetAttachment.title }
+                                .ifBlank { strings[R.string.viewmodel_pdf_switch_unnamed_target] },
+                            downloadState = dlState,
+                            fromLocalFolder = switchingTarget.fromLocalFolder,
+                            onCancel = viewModel::cancelPdfAttachmentSwitch,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .padding(top = overlayTopPadding, start = 16.dp, end = 16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // Editorial Snackbar Host
+        // =====================================================================
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 16.dp, vertical = 20.dp)
+        ) { data ->
+            Snackbar(
+                snackbarData = data,
+                shape = RoundedCornerShape(10.dp),
+                containerColor = colors.onBackground,
+                contentColor = colors.background
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReaderOverlayFocusBoundary(
+    kind: ReaderOverlayKind,
+    isTopOverlay: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val strings = rememberAppStrings()
+    val paneTitle = ReaderOverlayFocusPolicy.paneTitle(kind, strings)
+    OverlayAccessibilityBoundary(
+        paneTitleText = paneTitle,
+        isTopOverlay = isTopOverlay,
+        modifier = modifier,
+        content = content
+    )
+}
+
+/**
+ * Accessibility boundary shared by every full-screen overlay (both readers and Settings).
+ *
+ * The workspace stays composed underneath an overlay, so without this boundary TalkBack keeps
+ * walking into the list/search field behind it. [isTopOverlay] is false when another overlay is
+ * painted above this one: that subtree must leave the accessibility tree entirely.
+ */
+@Composable
+private fun OverlayAccessibilityBoundary(
+    paneTitleText: String,
+    isTopOverlay: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    Box(
+        modifier = modifier.then(
+            if (isTopOverlay) {
+                // One traversal group with an announced pane title is the explicit accessibility
+                // boundary for the overlay: TalkBack enters/leaves it as a unit instead of walking
+                // into the (semantically removed) workspace below.
+                Modifier.semantics {
+                    isTraversalGroup = true
+                    paneTitle = paneTitleText
+                }
+            } else {
+                // An overlay covered by another overlay must not stay reachable.
+                Modifier.clearAndSetSemantics { }
+            }
+        )
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun PdfSwitchDownloadOverlay(
+    targetLabel: String,
+    downloadState: DownloadState?,
+    fromLocalFolder: Boolean,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    val extended = ZoteroStudyTheme.extendedColors
+    val strings = rememberAppStrings()
+    val dl = downloadState as? DownloadState.Downloading
+
+    Surface(
+        modifier = modifier.widthIn(max = 360.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = colors.surface.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, extended.hairlineDivider),
+        shadowElevation = 3.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                val statusText = if (dl != null && dl.totalBytes > 0L) {
+                    strings.format(
+                        R.string.viewmodel_pdf_switch_downloading_total,
+                        targetLabel,
+                        formatBytes(dl.bytesRead),
+                        formatBytes(dl.totalBytes)
+                    )
+                } else if (dl != null) {
+                    strings.format(
+                        R.string.viewmodel_pdf_switch_downloading,
+                        targetLabel,
+                        formatBytes(dl.bytesRead)
+                    )
+                } else if (fromLocalFolder) {
+                    // A configured local folder is tried before Graph; do not describe that read
+                    // as a OneDrive transfer.
+                    strings.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel)
+                } else {
+                    strings.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel)
+                }
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelMedium.tabular(),
+                    color = colors.onSurface,
+                    // The overlay appears over the reader without moving focus, so the transfer
+                    // state/cancel recovery would otherwise never reach TalkBack. A polite live
+                    // region announces the start, the progress bucket changes and cancellation.
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { liveRegion = LiveRegionMode.Polite }
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        // 48dp, not 36dp: the floating overlay is the only cancel affordance while
+                        // a switch is downloading, and it must meet the touch-target minimum.
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button, onClick = onCancel),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = strings[R.string.viewmodel_pdf_switch_cancel],
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(7.dp))
+
+            val progress = dl?.progress
+            if (progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = colors.primary,
+                    trackColor = colors.primaryContainer
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = colors.primary,
+                    trackColor = colors.primaryContainer
+                )
+            }
+        }
+    }
+}
+
+private fun launchOneDriveSignIn(
+    context: Context,
+    viewModel: MainViewModel,
+    clientId: String,
+    useChooser: Boolean,
+    strings: AppStrings
+) {
+    viewModel.buildOneDriveSignInIntent(clientId)
+        .onSuccess { authIntent ->
+            when (val result = OAuthBrowserLauncher.launch(context, authIntent, useChooser)) {
+                is OAuthBrowserLauncher.LaunchResult.Launched ->
+                    viewModel.onOneDriveAuthorizeLaunched(result.label)
+                OAuthBrowserLauncher.LaunchResult.NoBrowser ->
+                    viewModel.emitSnackbar(strings[R.string.viewmodel_onedrive_no_browser])
+            }
+        }
+        .onFailure { err ->
+            viewModel.emitSnackbar(err.message ?: strings[R.string.viewmodel_onedrive_launch_failed])
+        }
+}

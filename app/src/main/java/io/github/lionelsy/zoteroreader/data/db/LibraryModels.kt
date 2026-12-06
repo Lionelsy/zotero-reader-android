@@ -1,0 +1,488 @@
+package io.github.lionelsy.zoteroreader.data.db
+
+import androidx.compose.runtime.Immutable
+import androidx.room.Embedded
+import androidx.room.Junction
+import androidx.room.Relation
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+data class TagWithCount(
+    val tag: String,
+    val isAutomatic: Boolean,
+    val itemCount: Int
+)
+
+data class CollectionWithCount(
+    @Embedded val collection: CollectionEntity,
+    val directItemCount: Int
+)
+
+data class NoteWithItemInfo(
+    @Embedded val note: NoteEntity,
+    val parentItemTitle: String?
+)
+
+/**
+ * Lightweight list projection for `items` (14 display/sort columns).
+ * Deliberately excludes large text/JSON columns (`abstractNote`, `creatorsJson`, `extra`)
+ * so large libraries (2,500+ papers) stay well within CursorWindow and heap budgets.
+ *
+ * `@Immutable`: every field is a `val` of a stable type and there are no collections, so Compose
+ * may skip unchanged list cards by `equals` instead of re-running composition.
+ */
+@Immutable
+data class ItemListRow(
+    val key: String,
+    val itemType: String,
+    val title: String,
+    val creatorsSummary: String = "",
+    val date: String = "",
+    val year: String = "",
+    val publicationTitle: String = "",
+    val dateAdded: String = "",
+    val dateModified: String = "",
+    val isRead: Boolean = false,
+    val lastReadAt: Long = 0L,
+    val hasPdfAttachment: Boolean = false,
+    val hasBilingualDualPdf: Boolean = false,
+    val hasCachedPdf: Boolean = false
+)
+
+/**
+ * CursorWindow-safe projection for note lists.
+ * Truncates `plainText` inside SQLite via `SUBSTR(...)` and never selects `htmlContent`,
+ * preventing `SQLiteBlobTooBigException` even when legacy >2 MB HTML notes exist in SQLite.
+ */
+data class NoteSummaryRow(
+    val key: String,
+    val parentItemKey: String? = null,
+    val title: String = "",
+    val previewText: String = "",
+    val dateAdded: String = "",
+    val dateModified: String = "",
+    val parentItemTitle: String? = null
+)
+
+data class ItemNoteCountRow(
+    val itemKey: String,
+    val noteCount: Int
+)
+
+data class ItemManualTagRow(
+    val itemKey: String,
+    val tag: String
+)
+
+/**
+ * Single-row projection that replaces the five separate sidebar `COUNT` flows with one SQL
+ * statement, so one `items`/`attachments`/`notes` invalidation re-runs a single query instead of
+ * five. Each scalar subquery is intentionally identical to its legacy counterpart.
+ */
+data class SidebarCountsRow(
+    val allItems: Int = 0,
+    val unreadItems: Int = 0,
+    val recentlyReadItems: Int = 0,
+    val cachedItems: Int = 0,
+    val allNotes: Int = 0
+)
+
+/**
+ * Per-item projection combining the note count and manual tags shown on list cards, replacing the
+ * `observeNoteCountsByItem()` + `observeManualItemTags()` pair with one query.
+ * `manualTagsText` is `CHAR(10)` separated because real Zotero tag names never contain a newline.
+ */
+data class ItemListMetaRow(
+    val itemKey: String,
+    val noteCount: Int = 0,
+    val manualTagsText: String = ""
+)
+
+/**
+ * Lightweight projection used by [LibraryDao.rebuildFtsIndex] so abstract lengths are
+ * capped inside SQLite and unused columns are never materialized.
+ */
+data class ItemFtsSourceRow(
+    val key: String,
+    val title: String,
+    val creatorsSummary: String,
+    val publicationTitle: String,
+    val abstractNote: String
+)
+
+/**
+ * Lightweight note projection used by [LibraryDao.rebuildFtsIndex].
+ * Never reads `htmlContent`, eliminating CursorWindow overflow & OOM during index rebuild.
+ */
+data class NoteFtsSourceRow(
+    val parentItemKey: String?,
+    val title: String,
+    val plainText: String
+)
+
+/**
+ * Metadata + character lengths of a single note row, used by [LibraryDao.loadNoteSafely]
+ * to decide whether to read directly or stream `htmlContent`/`plainText` in safe `SUBSTR` chunks.
+ */
+data class NoteMetaWithLengths(
+    val key: String,
+    val parentItemKey: String? = null,
+    val title: String = "",
+    val dateAdded: String = "",
+    val dateModified: String = "",
+    val version: Long = 0L,
+    val isDeleted: Boolean = false,
+    val htmlLength: Int = 0,
+    val plainTextLength: Int = 0
+)
+
+data class AttachmentWithAnnotations(
+    @Embedded val attachment: AttachmentEntity,
+    @Relation(
+        parentColumn = "key",
+        entityColumn = "parentAttachmentKey"
+    )
+    val annotations: List<AnnotationEntity>
+) {
+    val activeAnnotations: List<AnnotationEntity>
+        get() = annotations
+            .filter { !it.isDeleted }
+            .sortedBy { it.sortIndex }
+}
+
+/**
+ * CursorWindow-safe core details for a selected item.
+ * Mirrors [ItemWithDetails] except `notes` are omitted so opening an item that contains
+ * oversized (>2 MB) HTML notes never throws `SQLiteBlobTooBigException` in Room's relation query.
+ */
+data class ItemCoreDetails(
+    @Embedded val item: ItemEntity,
+    @Relation(
+        entity = AttachmentEntity::class,
+        parentColumn = "key",
+        entityColumn = "parentItemKey"
+    )
+    val attachments: List<AttachmentWithAnnotations>,
+    @Relation(
+        parentColumn = "key",
+        entityColumn = "itemKey"
+    )
+    val tags: List<ItemTagEntity>,
+    @Relation(
+        parentColumn = "key",
+        entityColumn = "key",
+        associateBy = Junction(
+            value = ItemCollectionCrossRef::class,
+            parentColumn = "itemKey",
+            entityColumn = "collectionKey"
+        )
+    )
+    val collections: List<CollectionEntity>
+) {
+    val activeAttachments: List<AttachmentWithAnnotations>
+        get() = attachments
+            .filter { !it.attachment.isDeleted }
+            .sortedWith(
+                compareByDescending<AttachmentWithAnnotations> { it.attachment.isBilingualDual }
+                    .thenBy { it.attachment.filename.lowercase() }
+            )
+
+    val activeCollections: List<CollectionEntity>
+        get() = collections
+            .filter { !it.isDeleted }
+            .sortedBy { it.name.lowercase() }
+
+    val allActiveAnnotations: List<AnnotationEntity>
+        get() = activeAttachments
+            .flatMap { it.activeAnnotations }
+            .sortedBy { it.sortIndex }
+}
+
+data class ItemWithDetails(
+    @Embedded val item: ItemEntity,
+    @Relation(
+        entity = AttachmentEntity::class,
+        parentColumn = "key",
+        entityColumn = "parentItemKey"
+    )
+    val attachments: List<AttachmentWithAnnotations>,
+    @Relation(
+        parentColumn = "key",
+        entityColumn = "parentItemKey"
+    )
+    val notes: List<NoteEntity>,
+    @Relation(
+        parentColumn = "key",
+        entityColumn = "itemKey"
+    )
+    val tags: List<ItemTagEntity>,
+    @Relation(
+        parentColumn = "key",
+        entityColumn = "key",
+        associateBy = Junction(
+            value = ItemCollectionCrossRef::class,
+            parentColumn = "itemKey",
+            entityColumn = "collectionKey"
+        )
+    )
+    val collections: List<CollectionEntity>
+) {
+    val activeAttachments: List<AttachmentWithAnnotations>
+        get() = attachments
+            .filter { !it.attachment.isDeleted }
+            .sortedWith(
+                compareByDescending<AttachmentWithAnnotations> { it.attachment.isBilingualDual }
+                    .thenBy { it.attachment.filename.lowercase() }
+            )
+
+    val activeNotes: List<NoteEntity>
+        get() = notes
+            .filter { !it.isDeleted }
+            .sortedByDescending { it.dateModified }
+
+    val activeCollections: List<CollectionEntity>
+        get() = collections
+            .filter { !it.isDeleted }
+            .sortedBy { it.name.lowercase() }
+
+    val allActiveAnnotations: List<AnnotationEntity>
+        get() = activeAttachments
+            .flatMap { it.activeAnnotations }
+            .sortedBy { it.sortIndex }
+}
+
+/**
+ * How long a reading session must be page-stable before the "pause" event refreshes
+ * `items.lastReadAt`. The reader already debounces page writes by ~450 ms; this is the longer
+ * idle window that separates a real pause from a page flip.
+ */
+internal const val LAST_READ_AT_PAUSE_MILLIS = 30_000L
+
+/**
+ * Coalesces `items.lastReadAt` writes for one reading session.
+ *
+ * `attachments.lastReadPage` is progress of the open document and is persisted for every
+ * (debounced) page change, but `items.lastReadAt` is list-level metadata: every write invalidates
+ * the whole library's list/metadata projections. So `items.lastReadAt` is only refreshed at the
+ * three events that can change "when did the user last read this":
+ *
+ * - open — the open path writes it together with `isRead = true`; [onOpened] only takes ownership
+ *   of the session and cancels a timer left over from a previous session.
+ * - pause — [onPageSettled] arms a [pauseMillis] timer that fires once after page changes stop; a
+ *   new page change restarts it, so continuous scrolling yields at most one write per pause.
+ * - leave — [onLeft] flushes immediately and cancels the pending pause so it cannot double-write.
+ *
+ * Pure coroutine logic (no DAO/Room dependency) so it is unit-testable with a virtual clock.
+ */
+internal class LastReadAtWriteCoalescer(
+    private val scope: CoroutineScope,
+    private val pauseMillis: Long = LAST_READ_AT_PAUSE_MILLIS,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val write: suspend (itemKey: String, timestamp: Long) -> Unit
+) {
+    private var pauseJob: Job? = null
+    private var activeItemKey: String? = null
+
+    /** Reader opened: the existing open write owns `lastReadAt`; just take over the session. */
+    fun onOpened(itemKey: String) {
+        val previous = activeItemKey
+        pauseJob?.cancel()
+        pauseJob = null
+        activeItemKey = itemKey
+        if (previous != null && previous != itemKey) {
+            // A different item superseded the old session without an explicit close: flush the
+            // old item once so opening another paper cannot lose its last-read timestamp.
+            scope.launch { write(previous, clock()) }
+        }
+    }
+
+    /** A persisted page change only arms the pause timer; it never writes `items.lastReadAt`. */
+    fun onPageSettled(itemKey: String) {
+        activeItemKey = itemKey
+        pauseJob?.cancel()
+        pauseJob = scope.launch {
+            delay(pauseMillis)
+            write(itemKey, clock())
+        }
+    }
+
+    /**
+     * Reader closed (the "leave" event). The pending pause is cancelled first so only this flush
+     * can write, and the write runs even if the pause window never elapsed.
+     */
+    fun onLeft(itemKey: String? = activeItemKey) {
+        val key = itemKey ?: return
+        cancel()
+        scope.launch { write(key, clock()) }
+    }
+
+    /** Drops the pending pause without writing (clear-all / teardown). */
+    fun cancel() {
+        pauseJob?.cancel()
+        pauseJob = null
+        activeItemKey = null
+    }
+}
+
+/**
+ * Utility helpers for multi-level collection trees and safe FTS4 / LIKE query formatting.
+ */
+object LibraryQueryHelpers {
+    const val MAX_FTS_TOKENS = 32
+    const val MAX_FTS_TOKEN_LENGTH = 64
+    const val MAX_RAW_QUERY_SCAN_CHARS = 4_096
+    const val MAX_LIKE_QUERY_LENGTH = 200
+
+    /**
+     * Matches any character outside Unicode letters/digits, matching SQLite FTS4's `simple`
+     * tokenizer boundaries while stripping `#`, `*`, `"`, `:`, `(`, `)`, `_`, `-`, `+`, etc.
+     */
+    private val FTS_UNSAFE_REGEX = Regex("""[^\p{L}\p{N}]+""")
+    private val FTS_RESERVED_OPERATORS = setOf("AND", "OR", "NOT", "NEAR")
+
+    /**
+     * Returns [rootKey] plus all descendant collection keys (cycle-safe BFS).
+     * Tolerates self-loops (`parentKey == key`), multi-node cycles (`A -> B -> A`),
+     * and deleted collections without ever infinite-looping.
+     */
+    fun collectSubcollectionKeys(
+        rootKey: String,
+        allCollections: List<CollectionEntity>
+    ): List<String> {
+        val normalizedRoot = rootKey.trim()
+        if (normalizedRoot.isEmpty()) return emptyList()
+        val childrenByParent = allCollections
+            .filter { !it.isDeleted && it.key.isNotBlank() && it.parentKey != it.key }
+            .groupBy { it.parentKey }
+        val result = LinkedHashSet<String>()
+        val queue = ArrayDeque<String>()
+        queue.add(normalizedRoot)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (result.add(current)) {
+                childrenByParent[current].orEmpty().forEach { child ->
+                    if (child.key !in result) {
+                        queue.addLast(child.key)
+                    }
+                }
+            }
+        }
+        return result.toList()
+    }
+
+    /**
+     * Returns a cycle-free copy of active [collections] by breaking self-loops,
+     * dangling parent references to missing/deleted collections, and ancestor cycles
+     * (setting the cycle-closing edge's `parentKey = null`).
+     */
+    fun breakCollectionParentCycles(
+        collections: List<CollectionEntity>
+    ): List<CollectionEntity> {
+        val activeByKey = LinkedHashMap<String, CollectionEntity>(collections.size)
+        for (col in collections) {
+            if (!col.isDeleted && col.key.isNotBlank()) {
+                activeByKey[col.key] = col
+            }
+        }
+        if (activeByKey.isEmpty()) return emptyList()
+
+        // Track sanitized parent links; 0 = unvisited, 1 = visiting (on stack), 2 = verified acyclic.
+        val parentMap = LinkedHashMap<String, String?>(activeByKey.size)
+        for ((key, col) in activeByKey) {
+            val rawParent = col.parentKey?.trim()?.ifEmpty { null }
+            parentMap[key] = if (rawParent != null && rawParent != key && rawParent in activeByKey) {
+                rawParent
+            } else {
+                null
+            }
+        }
+
+        val state = HashMap<String, Int>(activeByKey.size)
+        for (startKey in activeByKey.keys) {
+            if (state[startKey] == 2) continue
+            val path = ArrayList<String>()
+            var current: String? = startKey
+            while (current != null) {
+                when (state[current]) {
+                    2 -> break
+                    1 -> {
+                        // Cycle detected: sever the edge from the previous node in `path` to `current`.
+                        val cycleCloser = path.lastOrNull()
+                        if (cycleCloser != null) {
+                            parentMap[cycleCloser] = null
+                        }
+                        break
+                    }
+                    else -> {
+                        state[current] = 1
+                        path.add(current)
+                        current = parentMap[current]
+                    }
+                }
+            }
+            for (node in path) {
+                state[node] = 2
+            }
+        }
+
+        return activeByKey.values.map { col ->
+            val safeParent = parentMap[col.key]
+            if (safeParent == col.parentKey) col else col.copy(parentKey = safeParent)
+        }
+    }
+
+    /**
+     * Converts a user-entered search string into a safe, bounded SQLite FTS4 MATCH prefix query.
+     *
+     * Protections:
+     * - Caps raw scan length ([MAX_RAW_QUERY_SCAN_CHARS]) to prevent stalls on huge pastes.
+     * - Strips all FTS4 syntax metacharacters (`#`, `*`, `"`, `:`, `(`, `)`, `^`, `-`, `_`, etc.),
+     *   e.g. `#世界模型` -> `世界模型*`.
+     * - Lowercases reserved FTS4 boolean operator keywords (`AND`, `OR`, `NOT`, `NEAR`) so SQLite
+     *   never throws `malformed MATCH expression`.
+     * - Deduplicates tokens case-insensitively and caps at [MAX_FTS_TOKENS] tokens x
+     *   [MAX_FTS_TOKEN_LENGTH] chars to prevent `FTS expression tree is too large`.
+     *
+     * Returns an empty string if there are no searchable tokens.
+     */
+    fun buildFtsMatchQuery(rawQuery: String): String {
+        val bounded = rawQuery.trim().take(MAX_RAW_QUERY_SCAN_CHARS)
+        if (bounded.isEmpty()) return ""
+        val seenLower = LinkedHashSet<String>()
+        val tokens = ArrayList<String>(MAX_FTS_TOKENS)
+        for (part in FTS_UNSAFE_REGEX.split(bounded)) {
+            val cleaned = part.trim()
+                .take(MAX_FTS_TOKEN_LENGTH)
+                // A hard length cut can split a surrogate pair. Dropping a dangling high
+                // surrogate keeps every emitted token well-formed UTF-16 for FTS4.
+                .trimEnd { Character.isHighSurrogate(it) }
+            if (cleaned.isEmpty()) continue
+            val normalized = if (cleaned in FTS_RESERVED_OPERATORS) {
+                cleaned.lowercase()
+            } else {
+                cleaned
+            }
+            if (seenLower.add(normalized.lowercase())) {
+                tokens.add(normalized)
+                if (tokens.size >= MAX_FTS_TOKENS) break
+            }
+        }
+        if (tokens.isEmpty()) return ""
+        return tokens.joinToString(" ") { "$it*" }
+    }
+
+    /**
+     * Builds a bounded SQL LIKE pattern for CJK substring fallback searches.
+     * Caps query length at [MAX_LIKE_QUERY_LENGTH] to avoid SQLite `LIKE or GLOB pattern too complex`.
+     */
+    fun buildLikePattern(rawQuery: String): String {
+        val escaped = rawQuery.trim()
+            .replace("\u0000", "")
+            .replace("%", "")
+            .replace("_", "")
+            .take(MAX_LIKE_QUERY_LENGTH)
+        return "%$escaped%"
+    }
+}

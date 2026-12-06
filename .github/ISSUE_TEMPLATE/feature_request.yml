@@ -1,0 +1,72 @@
+name: 功能建议
+description: 在只读与最小权限边界内提出功能建议。
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **项目边界：** Zotero 侧只读（仅 `GET`），OneDrive 仅申请 `Files.Read User.Read offline_access`，不接触账号密码，没有自有后端，也不集成统计/广告/云端崩溃上报 SDK。
+        >
+        > 要求应用写入 Zotero、在 OneDrive 中重命名/删除/上传、或收集账号密码与文库内容的建议，默认不接受。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+      description: 描述使用场景和当前受阻的地方，而不是直接给实现方案。
+      placeholder: 我在……时，需要……，现在只能……
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议的方案
+      description: 说明期望的交互或行为，以及它如何保持只读与最小权限。
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 考虑过的替代方案
+      description: 包括现有的绕行方式（如果有）。
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 相关区域
+      options:
+        - Zotero 同步
+        - OneDrive / 本地文件
+        - PDF 阅读器
+        - 笔记 / 批注
+        - 界面 / 折叠屏
+        - 设置 / 隐私
+        - 构建 / 文档
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: 补充信息
+      description: 截图、参考实现或相关 issue。请勿包含真实凭据与个人文库内容。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 issue，未找到相同建议。
+          required: true
+        - label: 我确认该建议不要求应用写入或删除 Zotero / OneDrive 数据。
+          required: true
+        - label: 我确认该建议不要求收集账号密码、令牌或上传文库内容。
+          required: true

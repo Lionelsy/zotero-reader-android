@@ -1,0 +1,3378 @@
+package io.github.lionelsy.zoteroreader.ui.pdf
+
+import android.app.Activity
+import android.content.ComponentCallbacks2
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Configuration
+import android.view.Window
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.VerticalSplit
+import androidx.compose.material.icons.rounded.ViewColumn
+import androidx.compose.material.icons.rounded.ZoomOutMap
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.ui.detail.NoteWebView
+import io.github.lionelsy.zoteroreader.ui.detail.formatAnnotationTypeLabel
+import io.github.lionelsy.zoteroreader.ui.detail.parseSafeHexColor
+import io.github.lionelsy.zoteroreader.ui.detail.resolveSafeNoteHtml
+import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
+import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
+import io.github.lionelsy.zoteroreader.ui.theme.AcademicNavyDark
+import io.github.lionelsy.zoteroreader.ui.theme.AcademicNavyLight
+import io.github.lionelsy.zoteroreader.ui.theme.AcademicOnNavyDark
+import io.github.lionelsy.zoteroreader.ui.theme.AcademicOnNavyLight
+import io.github.lionelsy.zoteroreader.ui.theme.BilingualAmberDark
+import io.github.lionelsy.zoteroreader.ui.theme.BilingualAmberLight
+import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberDark
+import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberLight
+import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private const val MIN_ZOOM = 1.0f
+private const val MAX_ZOOM = 3.5f
+private const val DOUBLE_TAP_ZOOM = 2.0f
+private const val ZOOM_ACTIVE_EPSILON = 1.02f
+private const val ZOOM_RERENDER_DEBOUNCE_MS = 220L
+private const val PAGE_SAVE_DEBOUNCE_MS = 450L
+private const val PREFETCH_START_DELAY_MS = 120L
+private const val METRIC_PROBE_START_DELAY_MS = 120L
+
+// Geometry of the reader top bar, shared by the composables below and by the width budget handed
+// to resolvePdfTopBarLayout(paneWidthDp, isExpandedScreen, widths, controls, fontScale): changing
+// a padding here changes the budget with it. Internal so the budget tests use the same numbers.
+internal val PdfTopBarRowHorizontalPadding = 6.dp
+internal val PdfTopBarTitleEndPadding = 8.dp
+internal val PdfTopBarLabelFontSize = 12.sp
+internal val PdfTopBarCapsuleBorder = 0.5.dp
+internal val PdfTopBarCapsulePadding = 3.dp
+internal val PdfTopBarCapsuleSegmentHorizontalPadding = 13.dp
+internal val PdfTopBarCapsuleSpacer = 6.dp
+internal val PdfTopBarCapsuleSpinnerSize = 12.dp
+internal val PdfTopBarCapsuleSpinnerGap = 5.dp
+internal val PdfTopBarToggleHorizontalPadding = 10.dp
+internal val PdfTopBarToggleIconSize = 17.dp
+internal val PdfTopBarToggleLabelGap = 4.dp
+internal val PdfTopBarTwoPageToggleSpacer = 4.dp
+internal val PdfTopBarNotesToggleSpacer = 2.dp
+
+/**
+ * Soft OLED-friendly eye-care inversion matrix:
+ * - Pure white paper (#FFFFFF) maps to soft charcoal (#19191B) instead of harsh #000000
+ * - Pure black ink (#000000) maps to warm off-white (#E5E0D8) instead of glaring #FFFFFF
+ */
+private val SoftNightInvertColorMatrix = ColorMatrix(
+    floatArrayOf(
+        -0.80f, 0f, 0f, 0f, 229f,
+        0f, -0.78f, 0f, 0f, 224f,
+        0f, 0f, -0.74f, 0f, 216f,
+        0f, 0f, 0f, 1f, 0f
+    )
+)
+
+private val SoftNightInvertColorFilter = ColorFilter.colorMatrix(SoftNightInvertColorMatrix)
+
+private data class PageTransferState(
+    val targetAttachmentKey: String,
+    val sourcePageIndex: Int,
+    val sourceTotalPages: Int
+)
+
+private sealed interface PdfDocumentLoadState {
+    data object Loading : PdfDocumentLoadState
+    data class Ready(val renderer: PdfPageRenderer) : PdfDocumentLoadState
+    data class Error(val kind: PdfErrorKind, val detail: String) : PdfDocumentLoadState
+}
+
+/** Identity of one item's one PDF attachment for the split-notes selection memory. */
+internal data class PdfSplitNoteSelectionKey(
+    val itemKey: String,
+    val attachmentKey: String
+)
+
+/**
+ * Remembers which note summary the user selected in the PDF split-notes pane.
+ *
+ * The pane leaves composition when the fold narrows the window (the outer display has no split
+ * layout) and its `notes` list gets a new identity on every sync emission, so local Compose state
+ * used to fall back to the first note. Keying the choice by (itemKey, attachmentKey) lets a rebuilt
+ * pane restore exactly the note the user was reading, while a note deleted in Zotero falls back to
+ * the pane's normal first-note default.
+ *
+ * Pure Kotlin (no Compose/Android types) so the restore rules can be unit-tested on the JVM.
+ */
+internal data class PdfSplitNoteSelections(
+    private val selections: Map<PdfSplitNoteSelectionKey, String> = emptyMap()
+) {
+    fun select(itemKey: String, attachmentKey: String, noteKey: String): PdfSplitNoteSelections {
+        if (itemKey.isBlank() || attachmentKey.isBlank() || noteKey.isBlank()) return this
+        return copy(
+            selections = selections +
+                (PdfSplitNoteSelectionKey(itemKey, attachmentKey) to noteKey)
+        )
+    }
+
+    fun selectedNoteKey(itemKey: String, attachmentKey: String): String? =
+        selections[PdfSplitNoteSelectionKey(itemKey, attachmentKey)]
+
+    /** The remembered note only while it still exists in the pane's current summary list. */
+    fun restore(
+        itemKey: String,
+        attachmentKey: String,
+        availableNoteKeys: Collection<String>
+    ): String? = selectedNoteKey(itemKey, attachmentKey)?.takeIf { it in availableNoteKeys }
+
+    /** Flat [itemKey, attachmentKey, noteKey] triples for `rememberSaveable`. */
+    fun encode(): List<String> = selections.entries.flatMap { (key, noteKey) ->
+        listOf(key.itemKey, key.attachmentKey, noteKey)
+    }
+
+    companion object {
+        fun decode(encoded: List<String>): PdfSplitNoteSelections {
+            if (encoded.size % 3 != 0) return PdfSplitNoteSelections()
+            var restored = PdfSplitNoteSelections()
+            for (index in encoded.indices step 3) {
+                restored = restored.select(
+                    itemKey = encoded[index],
+                    attachmentKey = encoded[index + 1],
+                    noteKey = encoded[index + 2]
+                )
+            }
+            return restored
+        }
+    }
+}
+
+internal val PdfSplitNoteSelectionsSaver: Saver<PdfSplitNoteSelections, List<String>> = Saver(
+    save = { it.encode() },
+    restore = { PdfSplitNoteSelections.decode(it) }
+)
+
+/**
+ * Split-notes / two-page layout decisions for the reader.
+ *
+ * Two-page spread is a saved user preference, never a transient side effect of another toggle.
+ * It only renders when the window is wide enough for two readable pages and the split notes pane
+ * is not already consuming 42% of that width. Folding therefore suspends the mode without erasing
+ * the choice, and unfolding brings it back.
+ */
+internal object PdfSplitLayoutPolicy {
+    /** Material's expanded-window boundary; narrower windows cannot host two readable pages. */
+    const val TWO_PAGE_SPREAD_MIN_WINDOW_WIDTH_DP = 840
+
+    fun twoPageSpreadAvailable(windowWidthDp: Int): Boolean =
+        windowWidthDp >= TWO_PAGE_SPREAD_MIN_WINDOW_WIDTH_DP
+
+    fun effectiveTwoPageSpread(
+        windowWidthDp: Int,
+        userEnabled: Boolean,
+        splitNotesVisible: Boolean
+    ): Boolean = userEnabled &&
+        !splitNotesVisible &&
+        twoPageSpreadAvailable(windowWidthDp)
+
+    /** Last scrollable row index: one row per page, or one row per two-page spread. */
+    fun maxRowIndex(twoPageSpread: Boolean, totalPages: Int): Int {
+        if (totalPages <= 0) return 0
+        return if (twoPageSpread) {
+            ((totalPages + 1) / 2 - 1).coerceAtLeast(0)
+        } else {
+            (totalPages - 1).coerceAtLeast(0)
+        }
+    }
+
+    /**
+     * Row to scroll to when the *effective* spread mode flips while the reader stays on the same
+     * place (spread toggle, fold, or the split-notes pane opening/closing).
+     *
+     * The scroll row is the only mode-independent position: a page index is already expressed in
+     * the mode current when it is read, so feeding it back into the mode change converts twice
+     * (single-page row 10, page 11 -> page index 20 -> two-page row 10, pages 21-22). Convert the
+     * old row with the mode it was scrolled in, then map that page onto a row of the new mode.
+     */
+    fun rowForModeSwitch(
+        previousRowIndex: Int,
+        wasTwoPageSpread: Boolean,
+        nowTwoPageSpread: Boolean,
+        totalPages: Int
+    ): Int {
+        if (totalPages <= 0) return 0
+        val page = (if (wasTwoPageSpread) previousRowIndex * 2 else previousRowIndex)
+            .coerceIn(0, totalPages - 1)
+        return (if (nowTwoPageSpread) page / 2 else page)
+            .coerceIn(0, maxRowIndex(nowTwoPageSpread, totalPages))
+    }
+}
+
+/**
+ * Pure read-only, high-DPI, foldable-optimized native PDF viewer built on [android.graphics.pdf.PdfRenderer].
+ *
+ * Key capabilities:
+ * - Continuous vertical pagination with accurate aspect-ratio placeholders and subtle paper elevation
+ * - Pinch-to-zoom (1x..3.5x), double-tap (1x <-> 2x), pan with seamless cross-page vertical overflow,
+ *   and debounced asynchronous high-DPI re-rendering for razor-sharp math formulas & footnotes
+ * - Single-tap immersive hide/show of translucent glassmorphic top & bottom chrome; the top bar
+ *   sheds low-frequency controls into an overflow menu when the pane is narrow (split or compact)
+ * - One-tap proven original<->bilingual pair switcher with automatic page-progress continuity;
+ *   every other PDF is picked explicitly from a filename list (no first-attachment guess)
+ * - Vivo X Fold 6 expanded-screen optimizations: Two-Page Spread mode & 58%/42% PDF + Notes split pane
+ * - Soft OLED-friendly night-invert ColorMatrix toggle
+ * - Smooth page scrubber with live monospace readout and debounced reading progress persistence
+ * - Four-way open-failure diagnosis (missing / empty / password-protected / corrupted) with a
+ *   "重新下载" recovery path when the host supplies one and an "外部打开" fallback that is
+ *   always available
+ */
+@Composable
+fun PdfViewerScreen(
+    paperTitle: String,
+    siblingPdfAttachments: List<AttachmentEntity>,
+    currentAttachment: AttachmentEntity,
+    pdfFile: File,
+    // CursorWindow-safe summaries only; no note body is carried in this list.
+    notes: List<NoteSummaryRow> = emptyList(),
+    annotations: List<AnnotationEntity> = emptyList(),
+    isExpandedScreen: Boolean = false,
+    initialPage: Int = currentAttachment.lastReadPage.coerceAtLeast(0),
+    nightInvert: Boolean = false,
+    initialShowSplitNotes: Boolean = false,
+    initialTwoPageSpread: Boolean = false,
+    reloadToken: Long = 0L,
+    onSwitchAttachment: (AttachmentEntity) -> Unit,
+    onPageChanged: (pageIndex: Int, totalPages: Int) -> Unit,
+    onOpenExternal: (File) -> Unit,
+    onBack: () -> Unit,
+    onRedownload: ((AttachmentEntity) -> Unit)? = null,
+    onToggleNightInvert: ((Boolean) -> Unit)? = null,
+    onToggleSplitNotes: ((Boolean) -> Unit)? = null,
+    onToggleTwoPageSpread: ((Boolean) -> Unit)? = null,
+    onSwitchAttachmentWithPage: ((targetAttachment: AttachmentEntity, currentPageIndex: Int) -> Unit)? = null,
+    switchingAttachmentKey: String? = null,
+    /** Targets whose most recent switch failed; the optimistic pending spinner must stop. */
+    failedSwitchKeys: Set<String> = emptySet(),
+    /** Attachments backed by a real readable cache file (for the "已离线" picker label). */
+    offlineAttachmentKeys: Set<String> = emptySet(),
+    onOpenExternalUrl: (String) -> Unit = {},
+    // CursorWindow-safe body loader for the split pane. Called only when the user explicitly
+    // expands one note; the summary list itself never carries htmlContent / plainText.
+    onLoadNoteContent: suspend (noteKey: String) -> NoteEntity? = { null },
+    noteContentSlot: (@Composable (notes: List<NoteSummaryRow>, annotations: List<AnnotationEntity>) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val strings = rememberAppStrings()
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val systemDarkTheme = isSystemInDarkTheme()
+
+    // Track internal night-invert fallback if caller does not drive it externally.
+    var localNightInvert by rememberSaveable { mutableStateOf(nightInvert) }
+    LaunchedEffect(nightInvert) {
+        localNightInvert = nightInvert
+    }
+    val effectiveNightInvert = if (onToggleNightInvert != null) nightInvert else localNightInvert
+
+    // Keep system status/navigation bar icons legible against the PDF reader's nightInvert surface,
+    // and restore system theme appearance cleanly when closing the reader.
+    DisposableEffect(view, effectiveNightInvert, systemDarkTheme) {
+        val window = view.context.findActivityWindow()
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        controller?.isAppearanceLightStatusBars = !effectiveNightInvert
+        controller?.isAppearanceLightNavigationBars = !effectiveNightInvert
+        onDispose {
+            controller?.isAppearanceLightStatusBars = !systemDarkTheme
+            controller?.isAppearanceLightNavigationBars = !systemDarkTheme
+        }
+    }
+
+    // Foldable expanded-screen modes: two-page spread & left-PDF/right-notes split pane.
+    // isTwoPageSpread is the user's saved choice, not the rendered mode: a narrow window (folded
+    // outer display) or an open notes pane suspends it for the current frame without overwriting
+    // the choice, so unfolding restores the layout the user picked. The host seeds it from the
+    // document session so closing and reopening the same PDF keeps the choice too.
+    var isTwoPageSpread by rememberSaveable { mutableStateOf(initialTwoPageSpread) }
+    var showSplitNotes by rememberSaveable { mutableStateOf(initialShowSplitNotes && isExpandedScreen) }
+    LaunchedEffect(initialShowSplitNotes) {
+        if (isExpandedScreen) {
+            showSplitNotes = initialShowSplitNotes
+        }
+    }
+    LaunchedEffect(isExpandedScreen) {
+        if (!isExpandedScreen) {
+            // Split panes only exist on the inner display; keep the host session unchanged so
+            // unfolding can restore the reading layout instead of silently losing it.
+            showSplitNotes = false
+        } else if (initialShowSplitNotes) {
+            showSplitNotes = true
+        }
+    }
+
+    // The split pane leaves composition when the fold narrows the window or when the notes flow
+    // re-emits; remember the selected summary per (item, attachment) so the rebuilt pane restores
+    // it instead of silently jumping back to the first note.
+    var splitNoteSelections by rememberSaveable(stateSaver = PdfSplitNoteSelectionsSaver) {
+        mutableStateOf(PdfSplitNoteSelections())
+    }
+    val splitNoteItemKey = currentAttachment.parentItemKey
+        ?.takeIf { it.isNotBlank() }
+        ?: currentAttachment.key
+
+    // Controls visibility (single tap toggles immersive reading).
+    var controlsVisible by rememberSaveable { mutableStateOf(true) }
+
+    // Retry trigger for error recovery.
+    var retryNonce by remember { mutableIntStateOf(0) }
+
+    // Preserve reading position across Original <-> Bilingual attachment switches.
+    var pendingPageTransfer by remember { mutableStateOf<PageTransferState?>(null) }
+
+    // Optimistic switch indicator: a cached target still spends time in an MD5 check before the
+    // ViewModel publishes switchingProgress, which used to look like a dead tap on big files.
+    var pendingSwitchKey by remember { mutableStateOf<String?>(null) }
+    // Key that actually owned a published progress overlay. When that overlay disappears without
+    // a session change the switch failed or was cancelled, so the pending spinner must stop now.
+    var progressShownForKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(currentAttachment.key) {
+        pendingSwitchKey = null
+        progressShownForKey = null
+    }
+    LaunchedEffect(pendingSwitchKey, failedSwitchKeys) {
+        val requestedKey = pendingSwitchKey ?: return@LaunchedEffect
+        // A failed switch is retryable immediately: do not keep swallowing taps for 10 seconds.
+        if (requestedKey in failedSwitchKeys) {
+            pendingSwitchKey = null
+        }
+    }
+    LaunchedEffect(switchingAttachmentKey) {
+        val shownKey = switchingAttachmentKey
+        if (shownKey != null) {
+            progressShownForKey = shownKey
+        } else {
+            val previous = progressShownForKey
+            if (previous != null && pendingSwitchKey == previous) {
+                pendingSwitchKey = null
+            }
+            progressShownForKey = null
+        }
+    }
+    LaunchedEffect(pendingSwitchKey) {
+        val requestedKey = pendingSwitchKey ?: return@LaunchedEffect
+        // Expire the optimistic spinner if the switch fails without a session change.
+        delay(10_000L)
+        if (pendingSwitchKey == requestedKey) {
+            pendingSwitchKey = null
+        }
+    }
+    val effectiveSwitchingKey = switchingAttachmentKey ?: pendingSwitchKey
+
+    // Document loading state and lifecycle-safe PdfPageRenderer holder.
+    var loadState by remember { mutableStateOf<PdfDocumentLoadState>(PdfDocumentLoadState.Loading) }
+    val activeRenderer = (loadState as? PdfDocumentLoadState.Ready)?.renderer
+
+    // Latest callbacks for safe flush in DisposableEffect.
+    val latestOnPageChanged by rememberUpdatedState(onPageChanged)
+
+    // Classify sibling PDFs for the Original / Bilingual capsule switcher.
+    val pdfCandidates = remember(siblingPdfAttachments, currentAttachment) {
+        resolvePdfCandidates(currentAttachment, siblingPdfAttachments)
+    }
+    val isCurrentBilingual = remember(currentAttachment) { isBilingualPdf(currentAttachment) }
+    val bilingualTargets = remember(pdfCandidates, currentAttachment) {
+        resolveBilingualTargets(currentAttachment, pdfCandidates)
+    }
+    val originalPdf = bilingualTargets.original
+    val bilingualPdf = bilingualTargets.bilingual
+    val canToggleBilingual = bilingualTargets.canToggle
+
+    // Open & close native PdfPageRenderer safely whenever file or attachment changes.
+    LaunchedEffect(pdfFile.absolutePath, currentAttachment.key, retryNonce, reloadToken) {
+        loadState = PdfDocumentLoadState.Loading
+        val result = PdfPageRenderer.open(pdfFile, strings)
+        if (!currentCoroutineContext().isActive) {
+            // The reader switched while this file was opening: close it instead of publishing a
+            // renderer that no composition owns (the old renderer is closed by onDispose).
+            result.getOrNull()?.close()
+            return@LaunchedEffect
+        }
+        val opened = result.getOrNull()
+        if (opened == null) {
+            val err = result.exceptionOrNull()
+                ?: PdfOpenException.CorruptedPdfException(
+                    strings[R.string.reader_pdf_viewer_open_failed]
+                )
+            loadState = PdfDocumentLoadState.Error(
+                kind = classifyPdfOpenException(err),
+                detail = err.message.orEmpty()
+            )
+            return@LaunchedEffect
+        }
+        try {
+            // Probe the restore/visible page first, then its nearest neighbours. A deep restore
+            // no longer spends four openPage() calls on the cover before the first viewport gets
+            // exact heights.
+            opened.probeInitialPageMetrics(initialPage)
+        } catch (ce: CancellationException) {
+            opened.close()
+            throw ce
+        } catch (_: Throwable) {
+            // Metrics are best effort; the visible PdfPageSheet still probes its page on demand.
+        }
+        if (!currentCoroutineContext().isActive) {
+            opened.close()
+            return@LaunchedEffect
+        }
+        loadState = PdfDocumentLoadState.Ready(opened)
+    }
+
+    DisposableEffect(activeRenderer, context) {
+        val appContext = context.applicationContext
+        val memoryCallback = if (activeRenderer != null && appContext != null) {
+            object : ComponentCallbacks2 {
+                override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+                override fun onLowMemory() {
+                    activeRenderer.trimMemoryCache(0f)
+                }
+
+                @Suppress("DEPRECATION")
+                override fun onTrimMemory(level: Int) {
+                    when {
+                        level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                            activeRenderer.trimMemoryCache(0f)
+                        }
+                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                            activeRenderer.trimMemoryCache(0.25f)
+                        }
+                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+                            activeRenderer.trimMemoryCache(0.5f)
+                        }
+                    }
+                }
+            }.also { appContext.registerComponentCallbacks(it) }
+        } else {
+            null
+        }
+        onDispose {
+            if (memoryCallback != null) {
+                runCatching { appContext?.unregisterComponentCallbacks(memoryCallback) }
+            }
+            activeRenderer?.close()
+        }
+    }
+
+    // List state & zoom state.
+    val listState = rememberLazyListState()
+    var scale by remember { mutableFloatStateOf(MIN_ZOOM) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
+    var settledZoom by remember { mutableFloatStateOf(MIN_ZOOM) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var zoomAnimJob by remember { mutableStateOf<Job?>(null) }
+    var isZoomInteracting by remember { mutableStateOf(false) }
+
+    // Debounce zoom settling to trigger high-DPI bitmap re-render. Tier upgrades are held back
+    // while a pinch is still in flight so a continuous gesture never queues a render per frame.
+    LaunchedEffect(scale, isZoomInteracting) {
+        if (isZoomInteracting) return@LaunchedEffect
+        if (abs(scale - settledZoom) < 0.01f) return@LaunchedEffect
+        delay(ZOOM_RERENDER_DEBOUNCE_MS)
+        settledZoom = scale
+    }
+    val targetRenderTier = remember(settledZoom) { PdfRenderTier.forZoom(settledZoom) }
+
+    // Effective two-page spread: the saved preference applies only while the actual window is wide
+    // enough and the split notes pane is not already taking 42% of it.
+    val windowWidthDp = LocalConfiguration.current.screenWidthDp.coerceAtLeast(0)
+    val canUseTwoPageSpread = PdfSplitLayoutPolicy.twoPageSpreadAvailable(windowWidthDp)
+    val showNotesPane = isExpandedScreen && showSplitNotes
+    val effectiveTwoPageSpread = PdfSplitLayoutPolicy.effectiveTwoPageSpread(
+        windowWidthDp = windowWidthDp,
+        userEnabled = isTwoPageSpread,
+        splitNotesVisible = showNotesPane
+    )
+    val pageCount = activeRenderer?.pageCount ?: 0
+
+    // Row index under the vertical center: the page row in single-page mode, the spread row in
+    // two-page mode. The row is mode-independent; only the mapping below depends on the spread.
+    val centeredRowIndex by remember(listState) {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val visibleItems = layoutInfo.visibleItemsInfo
+            if (visibleItems.isEmpty()) {
+                listState.firstVisibleItemIndex
+            } else {
+                val viewportCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
+                visibleItems.minByOrNull { item ->
+                    val itemCenter = item.offset + item.size / 2
+                    abs(itemCenter - viewportCenter)
+                }?.index ?: listState.firstVisibleItemIndex
+            }
+        }
+    }
+
+    // Derive current 0-based page index accurately from the item covering the vertical center.
+    val currentPageIndex by remember(centeredRowIndex, pageCount, effectiveTwoPageSpread) {
+        derivedStateOf {
+            if (pageCount <= 0) return@derivedStateOf 0
+            val rawPage = if (effectiveTwoPageSpread) centeredRowIndex * 2 else centeredRowIndex
+            rawPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+        }
+    }
+
+    // Warm page sizes for the page the reader is actually on and its nearest neighbours only.
+    // Restarting the bounded window follows the visible page after a TOC/annotation/scrubber
+    // jump; the short delay coalesces a fling so the budget is not spent on pages already
+    // leaving the screen. Far-away pages are probed on demand by their own PdfPageSheet.
+    LaunchedEffect(activeRenderer, currentPageIndex) {
+        val renderer = activeRenderer ?: return@LaunchedEffect
+        delay(METRIC_PROBE_START_DELAY_MS)
+        renderer.probeNearbyPageMetrics(startPageIndex = currentPageIndex)
+    }
+
+    // Scroll to initial or transferred page whenever a new renderer becomes ready.
+    // [initialPage] arrives already resolved by the host: the open-time page for a fresh
+    // document, or the session's latest page when a rebuilt reader (Activity recreation) or a
+    // redownload reopens a document the session has already landed on.
+    LaunchedEffect(activeRenderer) {
+        val renderer = activeRenderer ?: return@LaunchedEffect
+        val total = renderer.pageCount
+        if (total <= 0) return@LaunchedEffect
+
+        // Reset zoom cleanly on document switch.
+        zoomAnimJob?.cancel()
+        scale = MIN_ZOOM
+        offsetX = 0f
+        offsetY = 0f
+        settledZoom = MIN_ZOOM
+
+        val transfer = pendingPageTransfer?.takeIf {
+            it.targetAttachmentKey == currentAttachment.key
+        }
+        val destinationPage = if (transfer != null) {
+            pendingPageTransfer = null
+            mapTransferredPage(
+                sourcePageIndex = transfer.sourcePageIndex,
+                sourceTotalPages = transfer.sourceTotalPages,
+                targetTotalPages = total
+            )
+        } else {
+            initialPage.coerceIn(0, total - 1)
+        }
+
+        val maxRow = if (effectiveTwoPageSpread) ((total + 1) / 2 - 1).coerceAtLeast(0) else (total - 1).coerceAtLeast(0)
+        val targetRow = (if (effectiveTwoPageSpread) destinationPage / 2 else destinationPage).coerceIn(0, maxRow)
+        listState.scrollToItem(targetRow)
+    }
+
+    // Preserve the page when the effective spread mode flips (toggle, fold, or the split notes
+    // pane). `currentPageIndex` is already expressed in the *new* mode by the time a mode-change
+    // effect could read it, so converting it again doubled/halved the target (single-page row 10 =
+    // page 11 became two-page row 10 = pages 21-22, and two-page row 10 folded back landed on
+    // page 11). The centered row plus the mode it was scrolled in is the mode-independent truth.
+    var previousTwoPageSpread by remember { mutableStateOf(effectiveTwoPageSpread) }
+    LaunchedEffect(effectiveTwoPageSpread, pageCount) {
+        val wasTwoPageSpread = previousTwoPageSpread
+        previousTwoPageSpread = effectiveTwoPageSpread
+        if (wasTwoPageSpread == effectiveTwoPageSpread || pageCount <= 0) return@LaunchedEffect
+        listState.scrollToItem(
+            PdfSplitLayoutPolicy.rowForModeSwitch(
+                previousRowIndex = centeredRowIndex,
+                wasTwoPageSpread = wasTwoPageSpread,
+                nowTwoPageSpread = effectiveTwoPageSpread,
+                totalPages = pageCount
+            )
+        )
+    }
+
+    // Debounced persistence of reading progress into Room via onPageChanged. The last written
+    // (page, total) pair is remembered so re-reading the same page never rewrites items/attachments
+    // (every write invalidates all list/note flows behind the reader).
+    var lastPersistedPage by remember(currentAttachment.key) { mutableIntStateOf(-1) }
+    var lastPersistedTotal by remember(currentAttachment.key) { mutableIntStateOf(-1) }
+    LaunchedEffect(currentAttachment.key, currentPageIndex, pageCount) {
+        if (pageCount <= 0) return@LaunchedEffect
+        delay(PAGE_SAVE_DEBOUNCE_MS)
+        if (currentPageIndex == lastPersistedPage && pageCount == lastPersistedTotal) return@LaunchedEffect
+        lastPersistedPage = currentPageIndex
+        lastPersistedTotal = pageCount
+        latestOnPageChanged(currentPageIndex, pageCount)
+    }
+
+    // Immediate flush on exit, attachment switch or in-reader reload so last page is never lost.
+    // The callback is frozen per attachment key: at the recomposition where the key changes, the
+    // *old* callback (which writes the old attachment key) must be used with the *old* page
+    // number. A reload (file path or reloadToken change) drops the renderer being read a moment
+    // later; flushing here puts the page into the session first, even when the debounced write
+    // above is still pending, so the reopened document resumes exactly where reading stopped.
+    val latestCurrentPage by rememberUpdatedState(currentPageIndex)
+    val latestPageCount by rememberUpdatedState(pageCount)
+    val flushCallbackForAttachment = remember(currentAttachment.key) { onPageChanged }
+    DisposableEffect(currentAttachment.key, pdfFile.absolutePath, reloadToken) {
+        onDispose {
+            if (latestPageCount > 0) {
+                flushCallbackForAttachment(latestCurrentPage, latestPageCount)
+            }
+        }
+    }
+
+    // Helper: animated zoom helper for double-tap & reset.
+    fun animateZoomTo(targetScale: Float, tapPosition: Offset? = null) {
+        zoomAnimJob?.cancel()
+        val startScale = scale
+        val startOffsetX = offsetX
+        val startOffsetY = offsetY
+        val clampedScale = targetScale.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        val (targetOffsetX, targetOffsetY) = if (clampedScale <= MIN_ZOOM || viewportSize == IntSize.Zero) {
+            0f to 0f
+        } else {
+            val maxX = (viewportSize.width * (clampedScale - 1f)) / 2f
+            val maxY = (viewportSize.height * (clampedScale - 1f)) / 2f
+            if (tapPosition != null) {
+                val dx = (viewportSize.width / 2f - tapPosition.x) * (clampedScale - 1f)
+                val dy = (viewportSize.height / 2f - tapPosition.y) * (clampedScale - 1f)
+                dx.coerceIn(-maxX, maxX) to dy.coerceIn(-maxY, maxY)
+            } else {
+                startOffsetX.coerceIn(-maxX, maxX) to startOffsetY.coerceIn(-maxY, maxY)
+            }
+        }
+
+        zoomAnimJob = coroutineScope.launch {
+            animate(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = androidx.compose.animation.core.tween(
+                    durationMillis = 220,
+                    easing = FastOutSlowInEasing
+                )
+            ) { fraction, _ ->
+                scale = startScale + (clampedScale - startScale) * fraction
+                offsetX = startOffsetX + (targetOffsetX - startOffsetX) * fraction
+                offsetY = startOffsetY + (targetOffsetY - startOffsetY) * fraction
+            }
+            // The animation reached its target; upgrade the tier now instead of waiting for the
+            // trailing debounce (a cancelled animation never reaches this line).
+            settledZoom = clampedScale
+        }
+    }
+
+    // Helper: jump immediately to a 0-based PDF page index.
+    fun jumpToPage(pageIndex: Int) {
+        if (pageCount <= 0) return
+        val clampedPage = pageIndex.coerceIn(0, pageCount - 1)
+        val maxRow = if (effectiveTwoPageSpread) ((pageCount + 1) / 2 - 1).coerceAtLeast(0) else (pageCount - 1).coerceAtLeast(0)
+        val targetRow = (if (effectiveTwoPageSpread) clampedPage / 2 else clampedPage).coerceIn(0, maxRow)
+        coroutineScope.launch {
+            listState.scrollToItem(targetRow)
+        }
+    }
+
+    // Helper: switch PDF attachments. Page continuity is only claimed for a proven
+    // original<->bilingual pair (exactly one bilingual + one ordinary PDF, current is one side);
+    // unrelated PDFs (supplements, scans, different editions) open at their own saved page
+    // instead of inheriting a meaningless page number.
+    fun handleSwitchAttachment(target: AttachmentEntity) {
+        if (target.key == currentAttachment.key) return
+        if (target.key == switchingAttachmentKey) return
+        // A failed target is retryable immediately; only an in-flight/in-progress tap is ignored.
+        if (target.key == pendingSwitchKey && target.key !in failedSwitchKeys) return
+        // Show the target capsule spinner immediately; the ViewModel may need a full-file MD5
+        // check before it can publish switchingProgress.
+        pendingSwitchKey = target.key
+        val isBilingualPair = isProvenBilingualPairSwitch(
+            current = currentAttachment,
+            target = target,
+            candidates = pdfCandidates
+        )
+        val targetPageIndex = if (isBilingualPair) {
+            if (pageCount > 0) {
+                latestOnPageChanged(currentPageIndex, pageCount)
+                pendingPageTransfer = PageTransferState(
+                    targetAttachmentKey = target.key,
+                    sourcePageIndex = currentPageIndex,
+                    sourceTotalPages = pageCount
+                )
+            }
+            currentPageIndex
+        } else {
+            pendingPageTransfer = null
+            target.lastReadPage.coerceAtLeast(0)
+        }
+        onSwitchAttachmentWithPage?.invoke(target, targetPageIndex)
+        onSwitchAttachment(target)
+    }
+
+    // Helper: open the attachment that owns a tapped annotation, then land on the annotation's
+    // exact physical page. The page transfer mapping used by the bilingual capsule must not run
+    // here: the page belongs to that specific PDF, not to a relative reading position.
+    fun openAnnotationAttachment(target: AttachmentEntity, pageIndex: Int) {
+        if (target.key == currentAttachment.key) {
+            jumpToPage(pageIndex)
+            return
+        }
+        if (target.key == switchingAttachmentKey) return
+        // A failed target is retryable immediately; only an in-flight/in-progress tap is ignored.
+        if (target.key == pendingSwitchKey && target.key !in failedSwitchKeys) return
+        pendingPageTransfer = null
+        pendingSwitchKey = target.key
+        // Flush the current page into the ViewModel session first: switching persists the source
+        // attachment's progress from the live session, and the tap may arrive inside the debounce.
+        if (pageCount > 0) {
+            latestOnPageChanged(currentPageIndex, pageCount)
+        }
+        onSwitchAttachmentWithPage?.invoke(target, pageIndex.coerceAtLeast(0))
+        onSwitchAttachment(target)
+    }
+
+    val canvasColor = if (effectiveNightInvert) Color(0xFF0E1116) else Color(0xFFEAE6DF)
+
+    // Resolve the remembered note against this frame's summary list; the pane itself only ever
+    // shows a key that still exists, so a note deleted in Zotero falls back to its first note.
+    val availableNoteKeys = remember(notes) { notes.map { it.key }.toSet() }
+    val selectedSplitNoteKey = splitNoteSelections.restore(
+        itemKey = splitNoteItemKey,
+        attachmentKey = currentAttachment.key,
+        availableNoteKeys = availableNoteKeys
+    )
+
+    // Measure actual overlay bar heights (including statusBars/navigationBars and optional
+    // compact 2nd capsule row) so the first & last PDF pages are never occluded by translucent chrome.
+    // The fallbacks below match the 48dp accessibility targets: a 48dp action row plus a 48dp
+    // scrubber is taller than the old 36dp/34dp chrome, and the measured value only arrives after
+    // the first layout.
+    val statusBarTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val defaultTopBarHeight = statusBarTopDp +
+        if (!isExpandedScreen && canToggleBilingual) 130.dp else 68.dp
+    val defaultBottomBarHeight = navBarBottomDp + 148.dp
+    var measuredTopBarHeight by remember { mutableStateOf<Dp?>(null) }
+    var measuredBottomBarHeight by remember { mutableStateOf<Dp?>(null) }
+    val effectiveTopContentPadding = (measuredTopBarHeight ?: defaultTopBarHeight) + 8.dp
+    val effectiveBottomContentPadding = (measuredBottomBarHeight ?: defaultBottomBarHeight) + 8.dp
+
+    Row(
+        modifier = modifier
+            .fillMaxSize()
+            .background(canvasColor)
+    ) {
+        // Left (or full-width) PDF reading pane.
+        Box(
+            modifier = Modifier
+                .weight(if (showNotesPane) 0.58f else 1f)
+                .fillMaxHeight()
+                .clipToBounds()
+        ) {
+            when (val state = loadState) {
+                PdfDocumentLoadState.Loading -> {
+                    PdfLoadingOverlay(
+                        filename = currentAttachment.filename.ifBlank { paperTitle },
+                        nightInvert = effectiveNightInvert
+                    )
+                }
+
+                is PdfDocumentLoadState.Error -> {
+                    PdfErrorOverlay(
+                        presentation = resolvePdfErrorPresentation(
+                            kind = state.kind,
+                            rawDetail = state.detail,
+                            canRedownload = onRedownload != null,
+                            strings = strings
+                        ),
+                        nightInvert = effectiveNightInvert,
+                        onRetryOpen = { retryNonce++ },
+                        onRedownload = { onRedownload?.invoke(currentAttachment) },
+                        onOpenExternal = { onOpenExternal(pdfFile) }
+                    )
+                }
+
+                is PdfDocumentLoadState.Ready -> {
+                    PdfDocumentCanvas(
+                        renderer = state.renderer,
+                        listState = listState,
+                        currentPageIndex = currentPageIndex,
+                        isTwoPageSpread = effectiveTwoPageSpread,
+                        nightInvert = effectiveNightInvert,
+                        scale = scale,
+                        offsetX = offsetX,
+                        offsetY = offsetY,
+                        targetRenderTier = targetRenderTier,
+                        topContentPadding = effectiveTopContentPadding,
+                        bottomContentPadding = effectiveBottomContentPadding,
+                        onViewportSizeChanged = { newSize ->
+                            viewportSize = newSize
+                            if (newSize.width > 0 && newSize.height > 0) {
+                                val maxX = (newSize.width * (scale - 1f)) / 2f
+                                val maxY = (newSize.height * (scale - 1f)) / 2f
+                                offsetX = offsetX.coerceIn(-maxX, maxX)
+                                offsetY = offsetY.coerceIn(-maxY, maxY)
+                            }
+                        },
+                        onPinchOrPan = { newScale, newOffsetX, newOffsetY ->
+                            zoomAnimJob?.cancel()
+                            scale = newScale
+                            offsetX = newOffsetX
+                            offsetY = newOffsetY
+                        },
+                        onZoomInteractionChanged = { interacting -> isZoomInteracting = interacting },
+                        onSingleTap = { controlsVisible = !controlsVisible },
+                        onDoubleTap = { tapOffset ->
+                            if (scale > 1.15f) {
+                                animateZoomTo(MIN_ZOOM)
+                            } else {
+                                animateZoomTo(DOUBLE_TAP_ZOOM, tapOffset)
+                            }
+                        }
+                    )
+                }
+            }
+
+            // Always show top bar during loading/error states so user can navigate back immediately.
+            val topBarVisible = controlsVisible || loadState !is PdfDocumentLoadState.Ready
+            // Fully-qualified top-level (non-extension) AnimatedVisibility: the only scoped overloads
+            // are RowScope/ColumnScope, and the enclosing Row's RowScope is NOT the innermost
+            // implicit receiver here (BoxScope is), which Kotlin 2.1 refuses to bind implicitly.
+            // Modifier.align(...) below is a BoxScope member and resolves normally.
+            androidx.compose.animation.AnimatedVisibility(
+                visible = topBarVisible,
+                enter = fadeIn() + slideInVertically { -it },
+                exit = fadeOut() + slideOutVertically { -it },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .onSizeChanged { size ->
+                        if (size.height > 0) {
+                            measuredTopBarHeight = with(density) { size.height.toDp() }
+                        }
+                    }
+            ) {
+                PdfTopOverlayBar(
+                    paperTitle = paperTitle,
+                    currentAttachment = currentAttachment,
+                    siblingPdfAttachments = pdfCandidates,
+                    originalPdf = originalPdf,
+                    bilingualPdf = bilingualPdf,
+                    canToggleBilingual = canToggleBilingual,
+                    isCurrentBilingual = isCurrentBilingual,
+                    switchingAttachmentKey = effectiveSwitchingKey,
+                    failedSwitchKeys = failedSwitchKeys,
+                    offlineAttachmentKeys = offlineAttachmentKeys,
+                    isExpandedScreen = isExpandedScreen,
+                    canUseTwoPageSpread = canUseTwoPageSpread,
+                    isTwoPageSpread = effectiveTwoPageSpread,
+                    showSplitNotes = showNotesPane,
+                    notesAndAnnotationsCount = notes.size + annotations.size,
+                    nightInvert = effectiveNightInvert,
+                    isZoomed = scale > ZOOM_ACTIVE_EPSILON,
+                    onBack = onBack,
+                    onSwitchAttachment = ::handleSwitchAttachment,
+                    onToggleTwoPageSpread = {
+                        if (canUseTwoPageSpread) {
+                            // Toggle the rendered state, not the saved preference: tapping the
+                            // button while the split pane temporarily hides two-page mode must
+                            // turn two-page mode on (and close the pane), not clear the choice.
+                            val next = !effectiveTwoPageSpread
+                            isTwoPageSpread = next
+                            onToggleTwoPageSpread?.invoke(next)
+                            if (next && showSplitNotes) {
+                                showSplitNotes = false
+                                onToggleSplitNotes?.invoke(false)
+                            }
+                        }
+                    },
+                    onToggleSplitNotes = {
+                        // Opening the notes pane suspends (but never forgets) two-page mode.
+                        val next = !showSplitNotes
+                        showSplitNotes = next
+                        onToggleSplitNotes?.invoke(next)
+                    },
+                    onToggleNightInvert = {
+                        val next = !effectiveNightInvert
+                        localNightInvert = next
+                        onToggleNightInvert?.invoke(next)
+                    },
+                    onResetZoom = { animateZoomTo(MIN_ZOOM) },
+                    onOpenExternal = { onOpenExternal(pdfFile) },
+                    onRedownload = onRedownload?.let { cb -> { cb(currentAttachment) } }
+                )
+            }
+
+            // Bottom page scrubber overlay (only when document is ready).
+            val bottomBarVisible = controlsVisible && loadState is PdfDocumentLoadState.Ready && pageCount > 0
+            // Fully-qualified top-level overload (see note above on the top bar).
+            androidx.compose.animation.AnimatedVisibility(
+                visible = bottomBarVisible,
+                enter = fadeIn() + slideInVertically { it },
+                exit = fadeOut() + slideOutVertically { it },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .onSizeChanged { size ->
+                        if (size.height > 0) {
+                            measuredBottomBarHeight = with(density) { size.height.toDp() }
+                        }
+                    }
+            ) {
+                PdfBottomScrubberBar(
+                    currentPageIndex = currentPageIndex,
+                    pageCount = pageCount,
+                    isTwoPageSpread = effectiveTwoPageSpread,
+                    scale = scale,
+                    nightInvert = effectiveNightInvert,
+                    onJumpToPage = ::jumpToPage,
+                    onResetZoom = { animateZoomTo(MIN_ZOOM) }
+                )
+            }
+        }
+
+        // Right 42% study notes & highlights split pane on expanded foldable displays.
+        if (showNotesPane) {
+            VerticalDivider(
+                thickness = 1.dp,
+                color = if (effectiveNightInvert) Color(0xFF28303D) else Color(0xFFD6D0C4)
+            )
+            Box(
+                modifier = Modifier
+                    .weight(0.42f)
+                    .fillMaxHeight()
+                    .background(if (effectiveNightInvert) Color(0xFF141820) else Color(0xFFFAF8F4))
+            ) {
+                if (noteContentSlot != null) {
+                    noteContentSlot(notes, annotations)
+                } else {
+                    DefaultSplitStudyNotesPane(
+                        notes = notes,
+                        annotations = annotations,
+                        attachmentKey = currentAttachment.key,
+                        selectedNoteKey = selectedSplitNoteKey,
+                        onSelectNote = { noteKey ->
+                            splitNoteSelections = splitNoteSelections.select(
+                                itemKey = splitNoteItemKey,
+                                attachmentKey = currentAttachment.key,
+                                noteKey = noteKey
+                            )
+                        },
+                        siblingPdfAttachments = pdfCandidates,
+                        nightInvert = effectiveNightInvert,
+                        onLoadNoteContent = onLoadNoteContent,
+                        onJumpToPageIndex = ::jumpToPage,
+                        onOpenAnnotationAttachment = ::openAnnotationAttachment,
+                        onOpenExternalUrl = onOpenExternalUrl,
+                        onCloseSplit = {
+                            showSplitNotes = false
+                            onToggleSplitNotes?.invoke(false)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfDocumentCanvas(
+    renderer: PdfPageRenderer,
+    listState: LazyListState,
+    currentPageIndex: Int,
+    isTwoPageSpread: Boolean,
+    nightInvert: Boolean,
+    scale: Float,
+    offsetX: Float,
+    offsetY: Float,
+    targetRenderTier: PdfRenderTier,
+    topContentPadding: Dp,
+    bottomContentPadding: Dp,
+    onViewportSizeChanged: (IntSize) -> Unit,
+    onPinchOrPan: (scale: Float, offsetX: Float, offsetY: Float) -> Unit,
+    onZoomInteractionChanged: (Boolean) -> Unit,
+    onSingleTap: () -> Unit,
+    onDoubleTap: (Offset) -> Unit
+) {
+    val latestScale by rememberUpdatedState(scale)
+    val latestOffsetX by rememberUpdatedState(offsetX)
+    val latestOffsetY by rememberUpdatedState(offsetY)
+    val latestOnPinchOrPan by rememberUpdatedState(onPinchOrPan)
+    val latestOnZoomInteractionChanged by rememberUpdatedState(onZoomInteractionChanged)
+    val latestOnSingleTap by rememberUpdatedState(onSingleTap)
+    val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
+
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    val density = LocalDensity.current
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { size ->
+                viewportSize = size
+                onViewportSizeChanged(size)
+            }
+            // Pinch-to-zoom & zoomed-pan gesture layer (Initial pass only intercepts multi-touch or active zoom pan).
+            .pointerInput(listState) {
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    var panLocked = false
+                    var accumulatedPan = Offset.Zero
+                    var multiTouchActive = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            val pressedChanges = event.changes.filter { it.pressed }
+                            if (pressedChanges.isEmpty()) break
+
+                            val currentScale = latestScale
+                            if (pressedChanges.size >= 2) {
+                                if (!multiTouchActive) {
+                                    multiTouchActive = true
+                                    latestOnZoomInteractionChanged(true)
+                                }
+                                // A second finger landing mid-drag must not inherit the one-finger
+                                // pan slop state, otherwise the finger left after a pinch makes the
+                                // zoomed page jump on its first few pixels of movement.
+                                panLocked = false
+                                accumulatedPan = Offset.Zero
+
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = true)
+
+                                if (zoomChange.isFinite() &&
+                                    panChange.x.isFinite() && panChange.y.isFinite() &&
+                                    centroid.x.isFinite() && centroid.y.isFinite() &&
+                                    (zoomChange != 1f || panChange != Offset.Zero)
+                                ) {
+                                    val nextScale = (currentScale * zoomChange).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                                    val vw = viewportSize.width.toFloat().coerceAtLeast(1f)
+                                    val vh = viewportSize.height.toFloat().coerceAtLeast(1f)
+                                    val maxX = (vw * (nextScale - 1f)) / 2f
+                                    val maxY = (vh * (nextScale - 1f)) / 2f
+
+                                    val zoomRatio = if (currentScale > 0f) nextScale / currentScale else 1f
+                                    val centroidFromCenterX = centroid.x - vw / 2f
+                                    val centroidFromCenterY = centroid.y - vh / 2f
+
+                                    val rawX = latestOffsetX * zoomRatio +
+                                        centroidFromCenterX * (1f - zoomRatio) + panChange.x
+                                    val rawY = latestOffsetY * zoomRatio +
+                                        centroidFromCenterY * (1f - zoomRatio) + panChange.y
+
+                                    val nextX = if (nextScale <= MIN_ZOOM || !rawX.isFinite()) 0f else rawX.coerceIn(-maxX, maxX)
+                                    val nextY = if (nextScale <= MIN_ZOOM || !rawY.isFinite()) 0f else rawY.coerceIn(-maxY, maxY)
+                                    latestOnPinchOrPan(nextScale, nextX, nextY)
+                                }
+                                event.changes.forEach { it.consume() }
+                            } else {
+                                if (multiTouchActive) {
+                                    multiTouchActive = false
+                                    latestOnZoomInteractionChanged(false)
+                                }
+                                if (currentScale > ZOOM_ACTIVE_EPSILON) {
+                                    val panChange = event.calculatePan()
+                                    if (!panChange.x.isFinite() || !panChange.y.isFinite()) continue
+                                    accumulatedPan += panChange
+                                    if (!panLocked && accumulatedPan.getDistance() >= touchSlop * 0.8f) {
+                                        panLocked = true
+                                    }
+                                    if (panLocked && panChange != Offset.Zero) {
+                                        val vw = viewportSize.width.toFloat().coerceAtLeast(1f)
+                                        val vh = viewportSize.height.toFloat().coerceAtLeast(1f)
+                                        val maxX = (vw * (currentScale - 1f)) / 2f
+                                        val maxY = (vh * (currentScale - 1f)) / 2f
+
+                                        val nextX = (latestOffsetX + panChange.x).coerceIn(-maxX, maxX)
+                                        val desiredY = latestOffsetY + panChange.y
+                                        val nextY = desiredY.coerceIn(-maxY, maxY)
+                                        val overflowY = desiredY - nextY
+
+                                        latestOnPinchOrPan(currentScale, nextX, nextY)
+                                        // Forward vertical pan overflow cleanly into LazyColumn scrolling.
+                                        if (abs(overflowY) > 0.25f) {
+                                            listState.dispatchRawDelta(overflowY / currentScale)
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        if (multiTouchActive) {
+                            latestOnZoomInteractionChanged(false)
+                        }
+                    }
+                }
+            }
+            // Tap / Double-tap layer (never blocks LazyColumn vertical fling or pinch).
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { latestOnSingleTap() },
+                    onDoubleTap = { tapOffset -> latestOnDoubleTap(tapOffset) }
+                )
+            }
+    ) {
+        val horizontalPadding = if (isTwoPageSpread) 14.dp else 10.dp
+        val spreadGap = 6.dp
+        val availableWidthPx = with(density) {
+            (maxWidth - horizontalPadding * 2).toPx().roundToInt().coerceAtLeast(128)
+        }
+        val singlePageWidthPx = if (isTwoPageSpread) {
+            ((availableWidthPx - with(density) { spreadGap.toPx().roundToInt() }) / 2).coerceAtLeast(128)
+        } else {
+            availableWidthPx
+        }
+
+        // Warm neighbour pages at the currently displayed tier. The window is bounded by the
+        // bitmap cache budget so prefetching cannot evict the page(s) on screen. Both sheets of
+        // a spread (and the partially visible next sheet while scrolling) count as visible, and
+        // the per-page estimate uses the largest of them so mixed page sizes do not over-fill
+        // the cache. Because the renderer reuses near-identical tier bitmaps, warming at the
+        // target tier costs the same memory as a standard-tier preview on large (clamped) pages,
+        // while avoiding the two-render-per-page behaviour when zoomed in.
+        LaunchedEffect(renderer, currentPageIndex, singlePageWidthPx, isTwoPageSpread, targetRenderTier) {
+            // Let the visible page(s) enqueue their own render first: everything runs on the same
+            // single-threaded renderer, so warming neighbours immediately would make a just-zoomed
+            // page wait behind three prefetch renders.
+            delay(PREFETCH_START_DELAY_MS)
+            val visiblePages = visiblePageIndicesForPrefetch(
+                currentPageIndex = currentPageIndex,
+                pageCount = renderer.pageCount,
+                isTwoPageSpread = isTwoPageSpread
+            )
+            val perPageBytes = visiblePages
+                .maxOfOrNull { page ->
+                    renderer.estimatedBitmapBytes(page, singlePageWidthPx, targetRenderTier)
+                }
+                ?.coerceAtLeast(1L)
+                ?: 1L
+            val prefetchPageCount = planPrefetchPageCount(
+                cacheCapacityBytes = renderer.cacheCapacityBytes,
+                visiblePageBytes = perPageBytes,
+                visiblePageCount = visiblePages.size
+            )
+            val availablePrefetchBytes =
+                (renderer.cacheCapacityBytes - perPageBytes * visiblePages.size)
+                    .coerceAtLeast(0L)
+            val prefetchIndices = planPrefetchPagesWithinBudget(
+                candidates = planPrefetchWindow(
+                    currentPageIndex = currentPageIndex,
+                    pageCount = renderer.pageCount,
+                    isTwoPageSpread = isTwoPageSpread,
+                    maxPages = prefetchPageCount
+                ),
+                availableBytes = availablePrefetchBytes
+            ) { page ->
+                renderer.estimatedBitmapBytes(page, singlePageWidthPx, targetRenderTier)
+            }
+            // Keep every visible page MRU so the insertions below evict a prefetched page first.
+            visiblePages.forEach(renderer::touchPage)
+            for (idx in prefetchIndices) {
+                renderer.prefetchPage(idx, singlePageWidthPx, targetRenderTier)
+            }
+        }
+
+        val rowCount = if (isTwoPageSpread) {
+            (renderer.pageCount + 1) / 2
+        } else {
+            renderer.pageCount
+        }
+
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(
+                start = horizontalPadding,
+                end = horizontalPadding,
+                top = topContentPadding,
+                bottom = bottomContentPadding
+            ),
+            verticalArrangement = Arrangement.spacedBy(if (isTwoPageSpread) 14.dp else 12.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offsetX
+                    translationY = offsetY
+                }
+        ) {
+            items(
+                count = rowCount,
+                key = { rowIndex ->
+                    if (isTwoPageSpread) "spread_${renderer.file.name}_$rowIndex"
+                    else "page_${renderer.file.name}_$rowIndex"
+                }
+            ) { rowIndex ->
+                if (isTwoPageSpread) {
+                    val leftPage = rowIndex * 2
+                    val rightPage = (leftPage + 1).takeIf { it < renderer.pageCount }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(spreadGap),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            PdfPageSheet(
+                                renderer = renderer,
+                                pageIndex = leftPage,
+                                baseRenderWidthPx = singlePageWidthPx,
+                                targetRenderTier = targetRenderTier,
+                                nightInvert = nightInvert
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (rightPage != null) {
+                                PdfPageSheet(
+                                    renderer = renderer,
+                                    pageIndex = rightPage,
+                                    baseRenderWidthPx = singlePageWidthPx,
+                                    targetRenderTier = targetRenderTier,
+                                    nightInvert = nightInvert
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+                } else {
+                    PdfPageSheet(
+                        renderer = renderer,
+                        pageIndex = rowIndex,
+                        baseRenderWidthPx = singlePageWidthPx,
+                        targetRenderTier = targetRenderTier,
+                        nightInvert = nightInvert
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfPageSheet(
+    renderer: PdfPageRenderer,
+    pageIndex: Int,
+    baseRenderWidthPx: Int,
+    targetRenderTier: PdfRenderTier,
+    nightInvert: Boolean
+) {
+    var aspectRatio by remember(renderer, pageIndex) {
+        mutableFloatStateOf(renderer.getPageAspectRatio(pageIndex))
+    }
+    var bitmap by remember(renderer, pageIndex) {
+        mutableStateOf(
+            renderer.getBestAvailableCachedBitmap(pageIndex, baseRenderWidthPx, targetRenderTier)
+        )
+    }
+    var renderFailed by remember(renderer, pageIndex) { mutableStateOf(false) }
+    var pageRetryNonce by remember(renderer, pageIndex) { mutableIntStateOf(0) }
+
+    // Progressive rendering: show standard resolution immediately, then upgrade to high-DPI tier.
+    LaunchedEffect(renderer, pageIndex, baseRenderWidthPx, targetRenderTier, pageRetryNonce) {
+        renderFailed = false
+        val metrics = renderer.ensurePageMetrics(pageIndex)
+        if (metrics != null) {
+            aspectRatio = metrics.aspectRatio
+        }
+
+        // Skip tier upgrades that would only duplicate an almost identical bitmap. At full
+        // foldable width the 3840 px / 8 MP clamps make HIGH/ULTRA only ~5% wider than
+        // STANDARD, so re-rendering costs a full page allocation for no visible gain and
+        // evicts useful neighbours. Zooming back out is covered too: a wider bitmap already
+        // displayed is never replaced by a smaller one.
+        val targetSize = renderer.targetRenderSize(pageIndex, baseRenderWidthPx, targetRenderTier)
+        val displayedWidth = bitmap?.takeUnless { it.isRecycled }?.width ?: 0
+        if (targetSize != null && isCachedBitmapSufficient(displayedWidth, targetSize.first)) {
+            return@LaunchedEffect
+        }
+
+        // Fast first paint using standard resolution if no bitmap is currently displayed.
+        val currentBmp = bitmap
+        if (currentBmp == null || currentBmp.isRecycled) {
+            val preview = renderer.renderPage(pageIndex, baseRenderWidthPx, PdfRenderTier.STANDARD)
+            if (preview != null && !preview.isRecycled) {
+                bitmap = preview
+            }
+        }
+
+        // Re-check with the preview: on clamped large pages it already satisfies the target.
+        val previewWidth = bitmap?.takeUnless { it.isRecycled }?.width ?: 0
+        if (targetSize != null && isCachedBitmapSufficient(previewWidth, targetSize.first)) {
+            return@LaunchedEffect
+        }
+
+        // Upgrade to target high-DPI tier (MEDIUM / HIGH / ULTRA) or current width bucket.
+        val exact = renderer.getCachedBitmap(pageIndex, baseRenderWidthPx, targetRenderTier)
+            ?: renderer.renderPage(pageIndex, baseRenderWidthPx, targetRenderTier)
+        if (exact != null && !exact.isRecycled) {
+            bitmap = exact
+            renderFailed = false
+        } else if (bitmap == null || bitmap?.isRecycled == true) {
+            renderFailed = true
+        }
+    }
+
+    val safeAspectRatio = if (aspectRatio.isFinite() && aspectRatio > 0f) {
+        aspectRatio.coerceIn(0.30f, 3.20f)
+    } else {
+        PdfPageMetrics.DEFAULT_A4_ASPECT_RATIO
+    }
+    val sheetShape = RoundedCornerShape(4.dp)
+    val sheetBg = if (nightInvert) Color(0xFF19191B) else Color.White
+    val sheetBorder = if (nightInvert) BorderStroke(0.5.dp, Color(0xFF2B313C)) else null
+
+    Surface(
+        shape = sheetShape,
+        color = sheetBg,
+        border = sheetBorder,
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(safeAspectRatio)
+            .shadow(
+                elevation = if (nightInvert) 1.dp else 4.dp,
+                shape = sheetShape,
+                ambientColor = Color.Black.copy(alpha = 0.14f),
+                spotColor = Color.Black.copy(alpha = 0.18f)
+            )
+    ) {
+        val currentBitmap = bitmap?.takeUnless { it.isRecycled }
+        if (currentBitmap != null) {
+            Image(
+                bitmap = currentBitmap.asImageBitmap(),
+                contentDescription = stringResource(
+                    R.string.reader_pdf_viewer_page_content_description,
+                    pageIndex + 1
+                ),
+                contentScale = ContentScale.FillBounds,
+                filterQuality = FilterQuality.High,
+                colorFilter = if (nightInvert) SoftNightInvertColorFilter else null,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else if (renderFailed) {
+            val renderFailedDescription = stringResource(
+                R.string.reader_pdf_viewer_page_render_failed_a11y,
+                pageIndex + 1
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable { pageRetryNonce++ }
+                    .semantics {
+                        contentDescription = renderFailedDescription
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = if (nightInvert) Color(0xFF9AA4B2) else Color(0xFF6B655B),
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = stringResource(
+                            R.string.reader_pdf_viewer_page_render_failed_label,
+                            pageIndex + 1
+                        ),
+                        fontSize = 12.sp,
+                        color = if (nightInvert) Color(0xFF9AA4B2) else Color(0xFF6B655B)
+                    )
+                }
+            }
+        } else {
+            val loadingDescription = stringResource(
+                R.string.reader_pdf_viewer_page_loading,
+                pageIndex + 1
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .semantics {
+                        contentDescription = loadingDescription
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = if (nightInvert) {
+                            Color(PdfReaderAccessibility.pagePlaceholderLabelNightArgb)
+                        } else {
+                            Color(PdfReaderAccessibility.pagePlaceholderLabelLightArgb)
+                        }
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "${pageIndex + 1}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = if (nightInvert) {
+                            Color(PdfReaderAccessibility.pagePlaceholderLabelNightArgb)
+                        } else {
+                            Color(PdfReaderAccessibility.pagePlaceholderLabelLightArgb)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfTopOverlayBar(
+    paperTitle: String,
+    currentAttachment: AttachmentEntity,
+    siblingPdfAttachments: List<AttachmentEntity>,
+    originalPdf: AttachmentEntity?,
+    bilingualPdf: AttachmentEntity?,
+    canToggleBilingual: Boolean,
+    isCurrentBilingual: Boolean,
+    switchingAttachmentKey: String?,
+    failedSwitchKeys: Set<String>,
+    offlineAttachmentKeys: Set<String>,
+    isExpandedScreen: Boolean,
+    /** Width-gated: two-page spread is unavailable when the window cannot fit two pages. */
+    canUseTwoPageSpread: Boolean,
+    isTwoPageSpread: Boolean,
+    showSplitNotes: Boolean,
+    notesAndAnnotationsCount: Int,
+    nightInvert: Boolean,
+    isZoomed: Boolean,
+    onBack: () -> Unit,
+    onSwitchAttachment: (AttachmentEntity) -> Unit,
+    onToggleTwoPageSpread: () -> Unit,
+    onToggleSplitNotes: () -> Unit,
+    onToggleNightInvert: () -> Unit,
+    onResetZoom: () -> Unit,
+    onOpenExternal: () -> Unit,
+    onRedownload: (() -> Unit)?
+) {
+    var overflowExpanded by remember { mutableStateOf(false) }
+    val strings = rememberAppStrings()
+
+    val glassSurface = if (nightInvert) {
+        Color(0xE8161B24)
+    } else {
+        Color(0xEBFAF9F6)
+    }
+    val menuContainerColor = if (nightInvert) Color(0xFF1C222D) else Color(0xFFFAF9F6)
+    val contentColor = if (nightInvert) Color(0xFFECEAE4) else Color(0xFF181A1F)
+    val mutedColor = if (nightInvert) Color(0xFF9EA6B4) else Color(0xFF5D6470)
+    val accentColor = pdfReaderAccent(nightInvert)
+    val borderColor = if (nightInvert) Color(0xFF2B3340) else Color(0xFFE6E2D8)
+    val isLoadingOriginal = originalPdf != null && switchingAttachmentKey == originalPdf.key
+    val isLoadingBilingual = bilingualPdf != null && switchingAttachmentKey == bilingualPdf.key
+    // Every PDF is listed by its real filename (never the Zotero title), with its own state.
+    // There is no "first odd attachment" row: with 3+ PDFs the user explicitly picks one.
+    val pdfPickerEntries = buildPdfPickerEntries(
+        currentAttachment = currentAttachment,
+        candidates = siblingPdfAttachments,
+        downloadingKeys = switchingAttachmentKey?.let { key -> setOf(key) } ?: emptySet(),
+        failedKeys = failedSwitchKeys,
+        offlineKeys = offlineAttachmentKeys,
+        strings = strings
+    )
+
+    Surface(
+        color = glassSurface,
+        contentColor = contentColor,
+        shadowElevation = 4.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            // In narrow split-pane mode (58% width on 840-960dp foldables) or compact screens,
+            // move the Original/Bilingual capsule to the second row and shed low-frequency
+            // controls into the overflow menu so the paper title stays legible. The same shedding
+            // order keeps the title readable when large text or long English labels take the row.
+            val density = LocalDensity.current
+            // The proven Original / Bilingual pair the capsule switches between, when there is one.
+            val bilingualPair: Pair<AttachmentEntity, AttachmentEntity>? =
+                if (canToggleBilingual && originalPdf != null && bilingualPdf != null) {
+                    originalPdf to bilingualPdf
+                } else {
+                    null
+                }
+            val hasBilingualCapsule = bilingualPair != null
+            // Resolved once: the width budget measures these exact labels and the toggles paint them.
+            val bilingualLabel = stringResource(R.string.reader_pdf_viewer_bilingual_capsule)
+            val twoPageLabel = stringResource(R.string.reader_pdf_viewer_two_page_label)
+            val notesToggleLabel = if (notesAndAnnotationsCount > 0) {
+                // The split pane has separate 笔记 / 批注 tabs, so the combined badge must not
+                // claim annotations are notes.
+                stringResource(
+                    R.string.reader_pdf_viewer_notes_and_annotations_with_count,
+                    notesAndAnnotationsCount
+                )
+            } else {
+                stringResource(R.string.reader_pdf_viewer_notes_and_annotations)
+            }
+            val topBarLayout = resolvePdfTopBarLayout(
+                paneWidthDp = maxWidth.value.roundToInt(),
+                isExpandedScreen = isExpandedScreen,
+                widths = rememberPdfTopBarWidths(bilingualLabel, twoPageLabel, notesToggleLabel),
+                controls = PdfTopBarControls(
+                    bilingualCapsule = hasBilingualCapsule,
+                    twoPageSpread = canUseTwoPageSpread,
+                    splitNotes = isExpandedScreen
+                ),
+                fontScale = density.fontScale
+            )
+            val useInlineCapsule = topBarLayout.inlineBilingualCapsule
+            val showToggleLabels = topBarLayout.showToggleLabels
+
+            Column(modifier = Modifier.statusBarsPadding()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PdfTopBarRowHorizontalPadding, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = stringResource(R.string.reader_pdf_viewer_back),
+                            tint = contentColor
+                        )
+                    }
+
+                    val defaultDocumentTitle = stringResource(
+                        R.string.reader_pdf_viewer_default_document_title
+                    )
+                    val documentKindLabel = if (isCurrentBilingual) {
+                        stringResource(R.string.reader_pdf_viewer_bilingual_copy)
+                    } else {
+                        "PDF"
+                    }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = PdfTopBarTitleEndPadding)
+                    ) {
+                        Text(
+                            text = paperTitle.ifBlank {
+                                currentAttachment.filename.ifBlank { defaultDocumentTitle }
+                            },
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = (-0.1).sp
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = contentColor
+                        )
+                        Text(
+                            text = buildString {
+                                append(documentKindLabel)
+                                if (currentAttachment.filename.isNotBlank()) {
+                                    append(" · ")
+                                    append(currentAttachment.filename)
+                                }
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = mutedColor
+                        )
+                    }
+
+                    // Show Original / Bilingual capsule inline only when the PDF pane is wide enough.
+                    if (useInlineCapsule && bilingualPair != null) {
+                        BilingualCapsuleSwitcher(
+                            isBilingualSelected = isCurrentBilingual,
+                            isLoadingOriginal = isLoadingOriginal,
+                            isLoadingBilingual = isLoadingBilingual,
+                            nightInvert = nightInvert,
+                            onSelectOriginal = { onSwitchAttachment(bilingualPair.first) },
+                            onSelectBilingual = { onSwitchAttachment(bilingualPair.second) }
+                        )
+                        Spacer(modifier = Modifier.width(PdfTopBarCapsuleSpacer))
+                    }
+
+                    // Foldable expanded-screen exclusive controls: Two-page spread & Split Notes.
+                    // Each control follows its own width gate: two-page spread needs room for two
+                    // readable pages even if the split-notes entry is unavailable for another reason.
+                    if (topBarLayout.inlineModeToggles && (canUseTwoPageSpread || isExpandedScreen)) {
+                        if (canUseTwoPageSpread) {
+                            ToolbarModeToggleButton(
+                                active = isTwoPageSpread,
+                                icon = Icons.Rounded.ViewColumn,
+                                label = if (showToggleLabels) twoPageLabel else null,
+                                contentDescription = stringResource(R.string.reader_pdf_viewer_toggle_two_page),
+                                nightInvert = nightInvert,
+                                accentColor = accentColor,
+                                onClick = onToggleTwoPageSpread
+                            )
+                            Spacer(modifier = Modifier.width(PdfTopBarTwoPageToggleSpacer))
+                        }
+                        if (isExpandedScreen) {
+                            ToolbarModeToggleButton(
+                                active = showSplitNotes,
+                                icon = Icons.Rounded.VerticalSplit,
+                                label = if (showToggleLabels) notesToggleLabel else null,
+                                contentDescription = stringResource(R.string.reader_pdf_viewer_toggle_split_notes),
+                                nightInvert = nightInvert,
+                                accentColor = accentColor,
+                                onClick = onToggleSplitNotes
+                            )
+                            Spacer(modifier = Modifier.width(PdfTopBarNotesToggleSpacer))
+                        }
+                    }
+
+                    if (topBarLayout.inlineNightInvert) {
+                        IconButton(onClick = onToggleNightInvert) {
+                            Icon(
+                                imageVector = if (nightInvert) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                contentDescription = if (nightInvert) {
+                                    stringResource(R.string.reader_pdf_viewer_night_invert_off)
+                                } else {
+                                    stringResource(R.string.reader_pdf_viewer_night_invert_on)
+                                },
+                                tint = if (nightInvert) accentColor else contentColor
+                            )
+                        }
+                    }
+
+                    Box {
+                        IconButton(onClick = { overflowExpanded = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = stringResource(R.string.reader_pdf_viewer_more_actions),
+                                tint = contentColor
+                            )
+                        }
+                        val menuItemColors = MenuDefaults.itemColors(
+                            textColor = contentColor,
+                            leadingIconColor = mutedColor,
+                            trailingIconColor = accentColor
+                        )
+                        DropdownMenu(
+                            expanded = overflowExpanded,
+                            onDismissRequest = { overflowExpanded = false },
+                            containerColor = menuContainerColor
+                        ) {
+                            // Low-frequency controls move here when the PDF pane is too narrow
+                            // (compact screens or the 58% split pane) to keep a readable title.
+                            // Each entry keeps its own width gate: two-page spread must not be
+                            // offered when the window cannot fit two readable pages.
+                            if (canUseTwoPageSpread && !topBarLayout.inlineModeToggles) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(stringResource(R.string.reader_pdf_viewer_two_page_spread))
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.ViewColumn, contentDescription = null)
+                                    },
+                                    trailingIcon = if (isTwoPageSpread) {
+                                        { Icon(Icons.Rounded.Check, contentDescription = null) }
+                                    } else {
+                                        null
+                                    },
+                                    modifier = Modifier.semantics {
+                                        selected = isTwoPageSpread
+                                    },
+                                    colors = menuItemColors,
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onToggleTwoPageSpread()
+                                    }
+                                )
+                            }
+                            if (isExpandedScreen && !topBarLayout.inlineModeToggles) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (notesAndAnnotationsCount > 0) {
+                                                stringResource(
+                                                    R.string.reader_pdf_viewer_split_notes_with_count,
+                                                    notesAndAnnotationsCount
+                                                )
+                                            } else {
+                                                stringResource(R.string.reader_pdf_viewer_split_notes)
+                                            }
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.VerticalSplit, contentDescription = null)
+                                    },
+                                    trailingIcon = if (showSplitNotes) {
+                                        { Icon(Icons.Rounded.Check, contentDescription = null) }
+                                    } else {
+                                        null
+                                    },
+                                    modifier = Modifier.semantics {
+                                        selected = showSplitNotes
+                                    },
+                                    colors = menuItemColors,
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onToggleSplitNotes()
+                                    }
+                                )
+                            }
+                            if (!topBarLayout.inlineModeToggles &&
+                                (canUseTwoPageSpread || isExpandedScreen)
+                            ) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                    color = borderColor
+                                )
+                            }
+                            if (!topBarLayout.inlineNightInvert) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (nightInvert) {
+                                                stringResource(R.string.reader_pdf_viewer_night_invert_off_menu)
+                                            } else {
+                                                stringResource(R.string.reader_pdf_viewer_night_invert_on_menu)
+                                            }
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (nightInvert) {
+                                                Icons.Rounded.LightMode
+                                            } else {
+                                                Icons.Rounded.DarkMode
+                                            },
+                                            contentDescription = null
+                                        )
+                                    },
+                                    trailingIcon = if (nightInvert) {
+                                        { Icon(Icons.Rounded.Check, contentDescription = null) }
+                                    } else {
+                                        null
+                                    },
+                                    modifier = Modifier.semantics {
+                                        selected = nightInvert
+                                    },
+                                    colors = menuItemColors,
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onToggleNightInvert()
+                                    }
+                                )
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                    color = borderColor
+                                )
+                            }
+                            // Deliberately kept for every readable PDF: the built-in renderer paints
+                            // page bitmaps, so a PDF with a real text layer may still be better
+                            // served by an external reader for selection, search and copy. Never
+                            // gate this entry on the current reader's capabilities.
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.reader_pdf_viewer_open_external)) },
+                                leadingIcon = {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null)
+                                },
+                                colors = menuItemColors,
+                                onClick = {
+                                    overflowExpanded = false
+                                    onOpenExternal()
+                                }
+                            )
+                            if (onRedownload != null) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.reader_pdf_viewer_redownload)) },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.Download, contentDescription = null)
+                                    },
+                                    colors = menuItemColors,
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onRedownload()
+                                    }
+                                )
+                            }
+                            if (isZoomed) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.reader_pdf_viewer_reset_zoom)) },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.ZoomOutMap, contentDescription = null)
+                                    },
+                                    colors = menuItemColors,
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onResetZoom()
+                                    }
+                                )
+                            }
+                            if (pdfPickerEntries.size > 1) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                    color = borderColor
+                                )
+                                pdfPickerEntries.forEach { entry ->
+                                    val entrySelected = entry.isCurrent
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    text = entry.displayName,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    fontWeight = if (entrySelected) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                                entry.statusLabel(strings)?.let { status ->
+                                                    Text(
+                                                        text = status,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (entry.isFailed) {
+                                                            MaterialTheme.colorScheme.error
+                                                        } else {
+                                                            mutedColor
+                                                        },
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = if (entry.isBilingual) {
+                                                    Icons.Rounded.Translate
+                                                } else {
+                                                    Icons.Rounded.PictureAsPdf
+                                                },
+                                                contentDescription = null
+                                            )
+                                        },
+                                        trailingIcon = when {
+                                            entry.isDownloading -> {
+                                                {
+                                                    CircularProgressIndicator(
+                                                        strokeWidth = 1.6.dp,
+                                                        color = accentColor,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
+                                            }
+                                            entrySelected -> {
+                                                { Icon(Icons.Rounded.Check, contentDescription = null) }
+                                            }
+                                            else -> null
+                                        },
+                                        // Screen readers must hear which attachment owns the
+                                        // current reading session, not just see the check mark.
+                                        modifier = Modifier.semantics {
+                                            selected = entrySelected
+                                        },
+                                        colors = menuItemColors,
+                                        onClick = {
+                                            overflowExpanded = false
+                                            onSwitchAttachment(entry.attachment)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // On compact screens or narrow split-pane widths, place the Original / Bilingual capsule
+                // cleanly below the title row so the paper title remains readable.
+                if (!useInlineCapsule && bilingualPair != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        BilingualCapsuleSwitcher(
+                            isBilingualSelected = isCurrentBilingual,
+                            isLoadingOriginal = isLoadingOriginal,
+                            isLoadingBilingual = isLoadingBilingual,
+                            nightInvert = nightInvert,
+                            onSelectOriginal = { onSwitchAttachment(bilingualPair.first) },
+                            onSelectBilingual = { onSwitchAttachment(bilingualPair.second) }
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+            }
+        }
+    }
+}
+
+/**
+ * Widths of the top-bar building blocks at the current font scale, locale and device font.
+ *
+ * Icon buttons and paddings are fixed dp; the label texts are laid out with the style the
+ * capsule and the toggles paint them in (LocalTextStyle, which MaterialTheme sets to bodyLarge,
+ * with the 12sp SemiBold overrides), so the title budget follows the real text instead of a
+ * width threshold tuned for one language and one font scale. The capsule's loading spinner is
+ * counted too: it appears inside a segment while a copy is being switched, and a capsule that
+ * grows then would take the width from the title. Returns null if a label cannot be measured; the
+ * caller then keeps the width-threshold layout.
+ */
+@Composable
+private fun rememberPdfTopBarWidths(
+    bilingualLabel: String,
+    twoPageLabel: String,
+    notesLabel: String
+): PdfTopBarWidths? {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val labelStyle = LocalTextStyle.current.copy(
+        fontSize = PdfTopBarLabelFontSize,
+        fontWeight = FontWeight.SemiBold
+    )
+    return remember(textMeasurer, density, labelStyle, bilingualLabel, twoPageLabel, notesLabel) {
+        runCatching {
+            with(density) {
+                fun labelWidthDp(text: String): Float =
+                    textMeasurer.measure(AnnotatedString(text), labelStyle).size.width.toDp().value
+
+                val segment = 2 * PdfTopBarCapsuleSegmentHorizontalPadding.value
+                val capsule = 2 * PdfTopBarCapsuleBorder.value + 2 * PdfTopBarCapsulePadding.value +
+                    segment + labelWidthDp("PDF") +
+                    segment + labelWidthDp(bilingualLabel) +
+                    PdfTopBarCapsuleSpacer.value +
+                    // One segment shows a spinner at a time: the copy being switched to.
+                    PdfTopBarCapsuleSpinnerSize.value + PdfTopBarCapsuleSpinnerGap.value
+                val toggleIconOnly = 2 * PdfTopBarToggleHorizontalPadding.value +
+                    PdfTopBarToggleIconSize.value
+                val iconButton = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()
+                PdfTopBarWidths(
+                    chromeDp = 2 * PdfTopBarRowHorizontalPadding.value + 2 * iconButton +
+                        PdfTopBarTitleEndPadding.value,
+                    nightInvertDp = iconButton,
+                    bilingualCapsuleDp = capsule,
+                    twoPageToggleLabeledDp = toggleIconOnly + PdfTopBarToggleLabelGap.value +
+                        labelWidthDp(twoPageLabel) + PdfTopBarTwoPageToggleSpacer.value,
+                    twoPageToggleIconOnlyDp = toggleIconOnly + PdfTopBarTwoPageToggleSpacer.value,
+                    notesToggleLabeledDp = toggleIconOnly + PdfTopBarToggleLabelGap.value +
+                        labelWidthDp(notesLabel) + PdfTopBarNotesToggleSpacer.value,
+                    notesToggleIconOnlyDp = toggleIconOnly + PdfTopBarNotesToggleSpacer.value
+                )
+            }
+        }.getOrNull()
+    }
+}
+
+@Composable
+private fun BilingualCapsuleSwitcher(
+    isBilingualSelected: Boolean,
+    isLoadingOriginal: Boolean,
+    isLoadingBilingual: Boolean,
+    nightInvert: Boolean,
+    onSelectOriginal: () -> Unit,
+    onSelectBilingual: () -> Unit
+) {
+    val trackColor = if (nightInvert) Color(0xFF232934) else Color(0xFFEBE5DA)
+    val inactiveTextColor = if (nightInvert) Color(0xFFA2ABB8) else Color(0xFF5D574E)
+    // Match global semantic encoding: Academic Navy for Original PDF, Bilingual Amber for BabelDOC Dual.
+    val originalActiveBg = if (nightInvert) AcademicNavyDark else AcademicNavyLight
+    val originalActiveFg = if (nightInvert) AcademicOnNavyDark else AcademicOnNavyLight
+    val bilingualActiveBg = if (nightInvert) BilingualAmberDark else BilingualAmberLight
+    val bilingualActiveFg = if (nightInvert) BilingualOnAmberDark else BilingualOnAmberLight
+
+    Surface(
+        shape = CircleShape,
+        color = trackColor,
+        border = BorderStroke(
+            PdfTopBarCapsuleBorder,
+            if (nightInvert) Color(0xFF343D4D) else Color(0xFFD9D1C3)
+        )
+    ) {
+        Row(
+            modifier = Modifier.padding(PdfTopBarCapsulePadding),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CapsuleSegment(
+                label = "PDF",
+                selected = !isBilingualSelected,
+                isLoading = isLoadingOriginal,
+                activeBg = originalActiveBg,
+                activeTextColor = originalActiveFg,
+                inactiveTextColor = inactiveTextColor,
+                onClick = onSelectOriginal
+            )
+            CapsuleSegment(
+                label = stringResource(R.string.reader_pdf_viewer_bilingual_capsule),
+                selected = isBilingualSelected,
+                isLoading = isLoadingBilingual,
+                activeBg = bilingualActiveBg,
+                activeTextColor = bilingualActiveFg,
+                inactiveTextColor = inactiveTextColor,
+                onClick = onSelectBilingual
+            )
+        }
+    }
+}
+
+@Composable
+private fun CapsuleSegment(
+    label: String,
+    selected: Boolean,
+    isLoading: Boolean,
+    activeBg: Color,
+    activeTextColor: Color,
+    inactiveTextColor: Color,
+    onClick: () -> Unit
+) {
+    val containerBg = when {
+        selected -> activeBg
+        isLoading -> activeBg.copy(alpha = 0.22f)
+        else -> Color.Transparent
+    }
+    val fgColor = when {
+        selected -> activeTextColor
+        isLoading -> activeBg
+        else -> inactiveTextColor
+    }
+    Surface(
+        shape = CircleShape,
+        color = containerBg,
+        modifier = Modifier
+            .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+            .clip(CircleShape)
+            // selectable() exposes both the tap action and the current selection to TalkBack;
+            // a plain clickable() segment announced only its label and hid which side was active.
+            .selectable(
+                selected = selected,
+                enabled = !isLoading,
+                role = Role.Tab,
+                onClick = onClick
+            )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = PdfTopBarCapsuleSegmentHorizontalPadding, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(PdfTopBarCapsuleSpinnerGap)
+        ) {
+            if (isLoading) {
+                CircularProgressIndicator(
+                    strokeWidth = 1.6.dp,
+                    color = fgColor,
+                    modifier = Modifier.size(PdfTopBarCapsuleSpinnerSize)
+                )
+            }
+            Text(
+                text = label,
+                fontSize = PdfTopBarLabelFontSize,
+                fontWeight = if (selected || isLoading) FontWeight.SemiBold else FontWeight.Medium,
+                color = fgColor
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToolbarModeToggleButton(
+    active: Boolean,
+    icon: ImageVector,
+    label: String?,
+    contentDescription: String,
+    nightInvert: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    val bg = when {
+        active && nightInvert -> accentColor.copy(alpha = 0.22f)
+        active && !nightInvert -> accentColor.copy(alpha = 0.14f)
+        else -> Color.Transparent
+    }
+    val fg = when {
+        active -> accentColor
+        nightInvert -> Color(0xFFDAD7D0)
+        else -> Color(0xFF3D3933)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = bg,
+        border = if (active) BorderStroke(0.8.dp, accentColor.copy(alpha = 0.55f)) else null,
+        modifier = Modifier
+            .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+            .clip(RoundedCornerShape(10.dp))
+            // The toggle stays a button, but now reports "selected" so the active split mode is
+            // announced instead of being conveyed only by the tinted background.
+            .selectable(selected = active, role = Role.Button, onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = PdfTopBarToggleHorizontalPadding,
+                vertical = 8.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(PdfTopBarToggleLabelGap)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = fg,
+                modifier = Modifier.size(PdfTopBarToggleIconSize)
+            )
+            if (label != null) {
+                Text(
+                    text = label,
+                    fontSize = PdfTopBarLabelFontSize,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    color = fg
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfBottomScrubberBar(
+    currentPageIndex: Int,
+    pageCount: Int,
+    isTwoPageSpread: Boolean,
+    scale: Float,
+    nightInvert: Boolean,
+    onJumpToPage: (Int) -> Unit,
+    onResetZoom: () -> Unit
+) {
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubValue by remember(pageCount) { mutableFloatStateOf(currentPageIndex.toFloat()) }
+
+    LaunchedEffect(currentPageIndex, isScrubbing) {
+        if (!isScrubbing) {
+            scrubValue = currentPageIndex.toFloat()
+        }
+    }
+
+    val displayPageIndex = if (isScrubbing) {
+        scrubValue.roundToInt().coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+    } else {
+        currentPageIndex
+    }
+
+    val pageLabel = if (pageCount <= 0) {
+        stringResource(R.string.reader_pdf_viewer_page_zero_of_zero)
+    } else if (isTwoPageSpread && displayPageIndex + 1 < pageCount) {
+        val left = (displayPageIndex / 2) * 2 + 1
+        val right = (left + 1).coerceAtMost(pageCount)
+        if (left == right) {
+            stringResource(R.string.reader_pdf_viewer_page_of_pages, left, pageCount)
+        } else {
+            stringResource(R.string.reader_pdf_viewer_page_range_of_pages, left, right, pageCount)
+        }
+    } else {
+        stringResource(
+            R.string.reader_pdf_viewer_page_of_pages_current,
+            displayPageIndex + 1,
+            pageCount
+        )
+    }
+
+    val glassBg = if (nightInvert) Color(0xE8161B24) else Color(0xEBFAF9F6)
+    // The chip is an icon-less "125% · 重置" label; without an explicit action label TalkBack
+    // reads only the percentage and never says that activating it resets the zoom.
+    val strings = rememberAppStrings()
+    val resetZoomLabel = strings.format(R.string.reader_pdf_viewer_reset_zoom_to_100)
+    val pageNavigationDescription = stringResource(R.string.reader_pdf_viewer_page_navigation)
+    val textColor = if (nightInvert) Color(0xFFECEAE4) else Color(0xFF181A1F)
+    val mutedColor = if (nightInvert) Color(0xFF9EA6B4) else Color(0xFF5D6470)
+    val accentColor = pdfReaderAccent(nightInvert)
+    val onAccentColor = pdfReaderOnAccent(nightInvert)
+    val borderColor = if (nightInvert) Color(0xFF2B3340) else Color(0xFFE6E2D8)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // Floating live page preview badge while dragging the scrubber.
+        AnimatedVisibility(
+            visible = isScrubbing,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = accentColor,
+                contentColor = onAccentColor,
+                shadowElevation = 4.dp,
+                modifier = Modifier.padding(bottom = 8.dp)
+            ) {
+                Text(
+                    text = pageLabel,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = glassBg,
+            border = BorderStroke(0.8.dp, borderColor),
+            shadowElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                val pageStep = if (isTwoPageSpread) 2 else 1
+                val canGoPrevious = displayPageIndex > 0
+                val canGoNext = pageCount > 0 && displayPageIndex + pageStep < pageCount
+                val previousPageLabel = if (isTwoPageSpread) {
+                    stringResource(R.string.reader_pdf_viewer_previous_spread)
+                } else {
+                    stringResource(R.string.reader_pdf_viewer_previous_page)
+                }
+                val nextPageLabel = if (isTwoPageSpread) {
+                    stringResource(R.string.reader_pdf_viewer_next_spread)
+                } else {
+                    stringResource(R.string.reader_pdf_viewer_next_page)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Turn-page buttons: the slider alone is not operable by switch access, and
+                    // TalkBack cannot drag it precisely. Each page step therefore gets an
+                    // explicit >=48dp control with its own spoken label and disabled state.
+                    IconButton(
+                        onClick = {
+                            onJumpToPage((displayPageIndex - pageStep).coerceAtLeast(0))
+                        },
+                        enabled = canGoPrevious,
+                        modifier = Modifier.size(PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                            contentDescription = previousPageLabel,
+                            tint = if (canGoPrevious) textColor else mutedColor.copy(alpha = 0.45f)
+                        )
+                    }
+
+                    Text(
+                        text = pageLabel,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = textColor,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    if (scale > ZOOM_ACTIVE_EPSILON) {
+                        Surface(
+                            shape = CircleShape,
+                            color = accentColor.copy(alpha = 0.16f),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = resetZoomLabel,
+                                    onClick = onResetZoom
+                                )
+                                .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = strings.format(
+                                        R.string.reader_pdf_viewer_zoom_percent_reset,
+                                        (scale * 100).roundToInt()
+                                    ),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = accentColor,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    } else {
+                        val progressPct = if (pageCount <= 1) {
+                            100
+                        } else {
+                            ((displayPageIndex.toFloat() / (pageCount - 1).toFloat()) * 100f)
+                                .roundToInt()
+                                .coerceIn(0, 100)
+                        }
+                        Text(
+                            text = "$progressPct%",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = mutedColor
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            onJumpToPage((displayPageIndex + pageStep).coerceAtMost(pageCount - 1))
+                        },
+                        enabled = canGoNext,
+                        modifier = Modifier.size(PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = nextPageLabel,
+                            tint = if (canGoNext) textColor else mutedColor.copy(alpha = 0.45f)
+                        )
+                    }
+                }
+
+                if (pageCount > 1) {
+                    Slider(
+                        value = scrubValue.coerceIn(0f, (pageCount - 1).toFloat()),
+                        onValueChange = { raw ->
+                            isScrubbing = true
+                            scrubValue = raw
+                        },
+                        onValueChangeFinished = {
+                            val targetPage = scrubValue.roundToInt().coerceIn(0, pageCount - 1)
+                            isScrubbing = false
+                            onJumpToPage(targetPage)
+                        },
+                        valueRange = 0f..(pageCount - 1).toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = accentColor,
+                            activeTrackColor = accentColor,
+                            inactiveTrackColor = if (nightInvert) Color(0xFF2D3542) else Color(0xFFDCD5C9)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+                            // Announce a page number ("第 4 / 20 页") instead of the raw slider
+                            // fraction, and expose previous/next as accessibility actions for
+                            // TalkBack users who cannot drag the thumb.
+                            .semantics {
+                                contentDescription = pageNavigationDescription
+                                stateDescription = pageLabel
+                                customActions = listOf(
+                                    CustomAccessibilityAction(previousPageLabel) {
+                                        if (displayPageIndex > 0) {
+                                            onJumpToPage((displayPageIndex - pageStep).coerceAtLeast(0))
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                    CustomAccessibilityAction(nextPageLabel) {
+                                        if (displayPageIndex + pageStep < pageCount) {
+                                            onJumpToPage(
+                                                (displayPageIndex + pageStep)
+                                                    .coerceAtMost(pageCount - 1)
+                                            )
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                )
+                            }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfLoadingOverlay(
+    filename: String,
+    nightInvert: Boolean
+) {
+    val textColor = if (nightInvert) Color(0xFFDFDCD5) else Color(0xFF2D2A26)
+    val mutedColor = if (nightInvert) Color(0xFF939CAB) else Color(0xFF5D6470)
+    val accentColor = pdfReaderAccent(nightInvert)
+
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 32.dp)
+        ) {
+            CircularProgressIndicator(
+                color = accentColor,
+                strokeWidth = 3.dp,
+                modifier = Modifier.size(34.dp)
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = stringResource(R.string.reader_pdf_viewer_opening),
+                style = MaterialTheme.typography.titleSmall,
+                color = textColor
+            )
+            if (filename.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = filename,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = mutedColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PdfErrorOverlay(
+    presentation: PdfErrorPresentation,
+    nightInvert: Boolean,
+    onRetryOpen: () -> Unit,
+    onRedownload: () -> Unit,
+    onOpenExternal: () -> Unit
+) {
+    val cardBg = if (nightInvert) Color(0xFF1A202B) else Color(0xFFFAF9F6)
+    val titleColor = if (nightInvert) Color(0xFFECEAE4) else Color(0xFF181A1F)
+    val detailColor = if (nightInvert) Color(0xFFA0A9B6) else Color(0xFF5D6470)
+    val accentColor = pdfReaderAccent(nightInvert)
+    val onAccentColor = pdfReaderOnAccent(nightInvert)
+    val borderColor = if (nightInvert) Color(0xFF2C3442) else Color(0xFFE6E2D8)
+    val hasSecondaryActions =
+        (presentation.showRetryOpen && presentation.primaryAction != PdfErrorPrimaryAction.RETRY_OPEN) ||
+            (presentation.showRedownload && presentation.primaryAction != PdfErrorPrimaryAction.REDOWNLOAD) ||
+            (presentation.showOpenExternal && presentation.primaryAction != PdfErrorPrimaryAction.OPEN_EXTERNAL)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = cardBg,
+            border = BorderStroke(1.dp, borderColor),
+            shadowElevation = 4.dp,
+            modifier = Modifier.fillMaxWidth(0.92f)
+        ) {
+            Column(
+                // 200% font text or a short split-screen window can make title + detail +
+                // recovery buttons taller than the viewport; scroll keeps every action reachable
+                // instead of clipping the card's bottom.
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 24.dp, vertical = 26.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(40.dp)
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = presentation.title,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = titleColor,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = presentation.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = detailColor,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 19.sp
+                )
+                Spacer(modifier = Modifier.height(20.dp))
+
+                // Vertical hierarchy: one primary action, the remaining recovery paths as text
+                // buttons. This keeps three actions usable at any pane width / font scale.
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    when (presentation.primaryAction) {
+                        PdfErrorPrimaryAction.REDOWNLOAD -> Button(
+                            onClick = onRedownload,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accentColor,
+                                contentColor = onAccentColor
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.reader_pdf_viewer_error_redownload))
+                        }
+
+                        PdfErrorPrimaryAction.RETRY_OPEN -> Button(
+                            onClick = onRetryOpen,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accentColor,
+                                contentColor = onAccentColor
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.reader_pdf_viewer_error_retry_open))
+                        }
+
+                        PdfErrorPrimaryAction.OPEN_EXTERNAL -> Button(
+                            onClick = onOpenExternal,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accentColor,
+                                contentColor = onAccentColor
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.reader_pdf_viewer_error_open_external))
+                        }
+                    }
+
+                    // A flow row, not a row: a Row measures the second button with only the width
+                    // the first one left, so at large text on a narrow phone "Open externally" was
+                    // squeezed until its label wrapped and "外部打开" broke mid-phrase. FlowRow
+                    // measures every action with the full card width and moves the ones that do not
+                    // fit to the next line; at Chinese 1x widths both still share one line.
+                    if (hasSecondaryActions) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            if (presentation.showRetryOpen &&
+                                presentation.primaryAction != PdfErrorPrimaryAction.RETRY_OPEN
+                            ) {
+                                TextButton(onClick = onRetryOpen) {
+                                    Text(
+                                        stringResource(R.string.reader_pdf_viewer_error_retry_open_secondary),
+                                        color = titleColor
+                                    )
+                                }
+                            }
+                            if (presentation.showRedownload &&
+                                presentation.primaryAction != PdfErrorPrimaryAction.REDOWNLOAD
+                            ) {
+                                TextButton(onClick = onRedownload) {
+                                    Text(
+                                        stringResource(R.string.reader_pdf_viewer_error_redownload_secondary),
+                                        color = accentColor
+                                    )
+                                }
+                            }
+                            if (presentation.showOpenExternal &&
+                                presentation.primaryAction != PdfErrorPrimaryAction.OPEN_EXTERNAL
+                            ) {
+                                TextButton(onClick = onOpenExternal) {
+                                    Text(
+                                        stringResource(R.string.reader_pdf_viewer_error_open_external_secondary),
+                                        color = titleColor
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Built-in safe read-only split-screen study panel displaying Zotero book-grade HTML notes
+ * via [NoteWebView] (zero JavaScript, zero external network subresources) and PDF annotations.
+ */
+@Composable
+private fun DefaultSplitStudyNotesPane(
+    notes: List<NoteSummaryRow>,
+    annotations: List<AnnotationEntity>,
+    attachmentKey: String,
+    /** Restored by the host from [PdfSplitNoteSelections]; null means use the first note. */
+    selectedNoteKey: String?,
+    onSelectNote: (String) -> Unit,
+    siblingPdfAttachments: List<AttachmentEntity>,
+    nightInvert: Boolean,
+    onLoadNoteContent: suspend (noteKey: String) -> NoteEntity?,
+    onJumpToPageIndex: (Int) -> Unit,
+    onOpenAnnotationAttachment: (AttachmentEntity, Int) -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
+    onCloseSplit: () -> Unit
+) {
+    val activeNotes = remember(notes) { notes.distinctBy { it.key } }
+    val activeAnnotations = remember(annotations) { annotations.filter { !it.isDeleted } }
+
+    val latestLoadNoteContent = rememberUpdatedState(onLoadNoteContent)
+
+    var selectedTab by rememberSaveable(activeNotes.isEmpty(), activeAnnotations.isEmpty()) {
+        mutableIntStateOf(if (activeNotes.isEmpty() && activeAnnotations.isNotEmpty()) 1 else 0)
+    }
+    // The host owns the selection so it survives this pane leaving composition (fold / width
+    // change) and notes-list re-emissions; a stale key falls back to the first available note.
+    val selectedNote = remember(activeNotes, selectedNoteKey) {
+        activeNotes.firstOrNull { it.key == selectedNoteKey } ?: activeNotes.firstOrNull()
+    }
+    // One fresh controller per attachment / selected note (and per note revision): switching the
+    // attachment, picking another note or receiving an updated note drops the old body instead of
+    // keeping a previous note's HTML alive. The controller itself reads only on explicit expand.
+    val bodyController = remember(attachmentKey, selectedNote?.key, selectedNote?.dateModified) {
+        PdfSplitNoteBodyController<NoteEntity> { key -> latestLoadNoteContent.value(key) }
+    }
+    val bodyState by bodyController.state.collectAsState()
+    val paneScope = rememberCoroutineScope()
+
+    // Selecting a different summary drops the old body but never reads the new one; only the
+    // explicit expand action below calls onLoadNoteContent.
+    LaunchedEffect(bodyController, selectedNote?.key) {
+        val key = selectedNote?.key
+        when {
+            key == null -> bodyController.reset()
+            bodyController.state.value.noteKey != key -> bodyController.select(key)
+        }
+    }
+    // Leaving the split pane (or the reader) must release the only loaded note body.
+    DisposableEffect(bodyController) {
+        onDispose { bodyController.reset() }
+    }
+
+    val titleColor = if (nightInvert) Color(0xFFECEAE4) else Color(0xFF181A1F)
+    val bodyColor = if (nightInvert) Color(0xFFD2D5DC) else Color(0xFF33302B)
+    val mutedColor = if (nightInvert) Color(0xFF949CA9) else Color(0xFF5D6470)
+    val accentColor = pdfReaderAccent(nightInvert)
+    val cardBg = if (nightInvert) Color(0xFF1C222D) else Color.White
+    val borderColor = if (nightInvert) Color(0xFF2B3340) else Color(0xFFE6E2D8)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        // Panel header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Description,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.reader_pdf_viewer_split_title),
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = titleColor,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = onCloseSplit) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.reader_pdf_viewer_split_close),
+                    tint = mutedColor,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // Segmented tabs: Notes / Highlights
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SplitPaneTabChip(
+                label = stringResource(
+                    R.string.reader_pdf_viewer_notes_tab_with_count,
+                    activeNotes.size
+                ),
+                selected = selectedTab == 0,
+                nightInvert = nightInvert,
+                accentColor = accentColor,
+                onClick = { selectedTab = 0 }
+            )
+            SplitPaneTabChip(
+                label = stringResource(
+                    R.string.reader_pdf_viewer_annotations_tab_with_count,
+                    activeAnnotations.size
+                ),
+                selected = selectedTab == 1,
+                nightInvert = nightInvert,
+                accentColor = accentColor,
+                onClick = { selectedTab = 1 }
+            )
+        }
+
+        HorizontalDivider(
+            thickness = 0.5.dp,
+            color = borderColor,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+
+        if (selectedTab == 0) {
+            if (activeNotes.isEmpty()) {
+                SplitPaneEmptyState(
+                    title = stringResource(R.string.reader_pdf_viewer_notes_empty_title),
+                    subtitle = stringResource(R.string.reader_pdf_viewer_notes_empty_subtitle),
+                    mutedColor = mutedColor
+                )
+            } else if (selectedNote == null) {
+                SplitPaneEmptyState(
+                    title = stringResource(R.string.reader_pdf_viewer_notes_missing_title),
+                    subtitle = stringResource(R.string.reader_pdf_viewer_notes_missing_subtitle),
+                    mutedColor = mutedColor
+                )
+            } else {
+                val note = selectedNote
+                // Only an explicit expand may hold a body; browsing summaries holds none.
+                val bodyForSelected = bodyState.body.takeIf { bodyState.noteKey == note.key }
+                val isLoadingSelected = bodyState.isLoading && bodyState.noteKey == note.key
+                val failedSelected = bodyState.loadFailed && bodyState.noteKey == note.key
+
+                if (activeNotes.size > 1) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(activeNotes.size, key = { idx -> activeNotes[idx].key }) { idx ->
+                            val itemNote = activeNotes[idx]
+                            val fallbackChipTitle = stringResource(
+                                R.string.reader_pdf_viewer_note_chip_fallback,
+                                idx + 1
+                            )
+                            val chipTitle = remember(
+                                itemNote.key,
+                                itemNote.title,
+                                itemNote.dateModified,
+                                fallbackChipTitle
+                            ) {
+                                itemNote.title.trim().ifBlank {
+                                    itemNote.previewText.take(240).lineSequence()
+                                        .firstOrNull { it.isNotBlank() }?.trim()?.take(18)
+                                        ?: fallbackChipTitle
+                                }
+                            }
+                            SplitPaneTabChip(
+                                label = chipTitle,
+                                selected = itemNote.key == note.key,
+                                nightInvert = nightInvert,
+                                accentColor = accentColor,
+                                onClick = {
+                                    onSelectNote(itemNote.key)
+                                    // Drop the previous body immediately; no read happens here.
+                                    bodyController.select(itemNote.key)
+                                }
+                            )
+                        }
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+                }
+
+                // Compact note meta strip (title + last modified) above the on-demand body.
+                val noteTitle = remember(note.key, note.title, note.previewText) {
+                    note.title.trim().ifBlank {
+                        note.previewText.take(240).lineSequence()
+                            .firstOrNull { it.isNotBlank() }?.trim()?.take(60) ?: ""
+                    }
+                }
+                val previewSnippet = remember(note.key, note.previewText) {
+                    note.previewText.take(480).trim()
+                        .lineSequence()
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+                }
+                if (noteTitle.isNotBlank() || note.dateModified.isNotBlank() || bodyForSelected != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        if (noteTitle.isNotBlank()) {
+                            Text(
+                                text = noteTitle,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = titleColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (note.dateModified.isNotBlank()) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = UiCopy.dateLabel(
+                                    note.dateModified,
+                                    strings = rememberAppStrings()
+                                ),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = mutedColor
+                            )
+                        }
+                        if (bodyForSelected != null) {
+                            TextButton(onClick = { bodyController.collapse() }) {
+                                Text(
+                                    text = stringResource(R.string.reader_pdf_viewer_collapse_body),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accentColor
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+                }
+
+                when {
+                    bodyForSelected != null -> {
+                        NoteWebView(
+                            htmlContent = resolveSafeNoteHtml(bodyForSelected.htmlContent, bodyForSelected.plainText),
+                            onOpenExternalUrl = onOpenExternalUrl,
+                            isCompactPreview = false,
+                            usePaperBackground = true,
+                            darkThemeOverride = nightInvert,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    }
+                    isLoadingSelected -> {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                color = accentColor,
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = stringResource(R.string.reader_pdf_viewer_note_loading),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = mutedColor
+                            )
+                        }
+                    }
+                    failedSelected -> {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = stringResource(R.string.reader_pdf_viewer_note_load_failed),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = mutedColor,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            TextButton(onClick = {
+                                paneScope.launch { bodyController.expand(note.key) }
+                            }) {
+                                Text(
+                                    stringResource(R.string.reader_pdf_viewer_note_retry),
+                                    color = accentColor
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        // Summary-only state: title/date/preview above, 0 body reads.
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (previewSnippet.isNotEmpty()) {
+                                Text(
+                                    text = previewSnippet,
+                                    style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
+                                    color = bodyColor,
+                                    maxLines = 8,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Button(
+                                onClick = { paneScope.launch { bodyController.expand(note.key) } },
+                                colors = ButtonDefaults.buttonColors(containerColor = accentColor)
+                            ) {
+                                Text(stringResource(R.string.reader_pdf_viewer_expand_body))
+                            }
+                            Text(
+                                text = stringResource(R.string.reader_pdf_viewer_body_lazy_note),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = mutedColor
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            if (activeAnnotations.isEmpty()) {
+                SplitPaneEmptyState(
+                    title = stringResource(R.string.reader_pdf_viewer_annotations_empty_title),
+                    subtitle = stringResource(R.string.reader_pdf_viewer_annotations_empty_subtitle),
+                    mutedColor = mutedColor
+                )
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(activeAnnotations, key = { it.key }) { annotation ->
+                        val highlightColor = remember(annotation.color) {
+                            parseAnnotationColor(annotation.color)
+                        }
+                        val targetPageIndex = remember(annotation.sortIndex, annotation.pageLabel) {
+                            resolveAnnotationPageIndex(annotation.sortIndex, annotation.pageLabel)
+                        }
+                        // The card jumps to its own PDF: same document -> jump, sibling PDF ->
+                        // switch first and open the annotation's exact page, missing parent ->
+                        // explain. Never hand this page number to the current renderer as a guess.
+                        val jumpTarget = remember(
+                            annotation.parentAttachmentKey,
+                            targetPageIndex,
+                            attachmentKey,
+                            siblingPdfAttachments
+                        ) {
+                            resolveAnnotationJumpTarget(
+                                parentAttachmentKey = annotation.parentAttachmentKey,
+                                pageIndex = targetPageIndex,
+                                currentAttachmentKey = attachmentKey,
+                                candidates = siblingPdfAttachments
+                            )
+                        }
+                        val ownerAttachment = remember(annotation.parentAttachmentKey, siblingPdfAttachments) {
+                            siblingPdfAttachments.firstOrNull {
+                                it.key == annotation.parentAttachmentKey && !it.isDeleted && it.isPdf()
+                            }
+                        }
+                        val ownerLabel = ownerAttachment?.filename?.takeIf { it.isNotBlank() }
+                        val showOwnerLabel = ownerLabel != null &&
+                            (jumpTarget is AnnotationJumpTarget.OtherAttachment ||
+                                siblingPdfAttachments.count { !it.isDeleted && it.isPdf() } > 1)
+                        val hasJumpableTarget = jumpTarget !is AnnotationJumpTarget.Unavailable
+                        val parentUnavailable = targetPageIndex != null &&
+                            annotation.parentAttachmentKey.isNotBlank() &&
+                            ownerAttachment == null
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = cardBg,
+                            border = BorderStroke(0.7.dp, borderColor),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = hasJumpableTarget) {
+                                    when (val jump = jumpTarget) {
+                                        is AnnotationJumpTarget.SameAttachment -> {
+                                            onJumpToPageIndex(jump.pageIndex)
+                                        }
+                                        is AnnotationJumpTarget.OtherAttachment -> {
+                                            siblingPdfAttachments
+                                                .firstOrNull { it.key == jump.attachmentKey }
+                                                ?.let { onOpenAnnotationAttachment(it, jump.pageIndex) }
+                                        }
+                                        AnnotationJumpTarget.Unavailable -> Unit
+                                    }
+                                }
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .drawWithContent {
+                                        drawContent()
+                                        val barWidthPx = 3.5.dp.toPx()
+                                        drawRect(
+                                            color = highlightColor,
+                                            topLeft = Offset.Zero,
+                                            size = Size(barWidthPx, size.height)
+                                        )
+                                    }
+                                    .padding(start = 15.5.dp, end = 12.dp, top = 12.dp, bottom = 12.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FormatQuote,
+                                            contentDescription = null,
+                                            tint = highlightColor,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = formatAnnotationTypeLabel(
+                                                annotation.type,
+                                                rememberAppStrings()
+                                            ),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = mutedColor
+                                        )
+                                    }
+                                    val pageText = when {
+                                        annotation.pageLabel.isNotBlank() -> "p. ${annotation.pageLabel}"
+                                        targetPageIndex != null -> stringResource(
+                                            R.string.reader_pdf_viewer_annotation_page,
+                                            targetPageIndex + 1
+                                        )
+                                        else -> ""
+                                    }
+                                    if (pageText.isNotEmpty()) {
+                                        Text(
+                                            text = pageText,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (hasJumpableTarget) accentColor else mutedColor
+                                        )
+                                    }
+                                }
+
+                                if (parentUnavailable) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = stringResource(R.string.reader_pdf_viewer_annotation_pdf_unavailable),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = mutedColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                } else if (showOwnerLabel && ownerLabel != null) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = stringResource(
+                                            R.string.reader_pdf_viewer_annotation_owner,
+                                            ownerLabel
+                                        ),
+                                        fontSize = 10.sp,
+                                        color = mutedColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                if (annotation.text.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    SelectionContainer {
+                                        Text(
+                                            text = annotation.text.trim(),
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                lineHeight = 19.sp
+                                            ),
+                                            color = bodyColor
+                                        )
+                                    }
+                                }
+                                if (annotation.comment.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    SelectionContainer {
+                                        Text(
+                                            text = annotation.comment.trim(),
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontWeight = FontWeight.Medium,
+                                                lineHeight = 19.sp
+                                            ),
+                                            color = titleColor
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SplitPaneTabChip(
+    label: String,
+    selected: Boolean,
+    nightInvert: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    val bg = when {
+        selected -> accentColor.copy(alpha = if (nightInvert) 0.24f else 0.14f)
+        nightInvert -> Color(0xFF1D232E)
+        else -> Color(0xFFEFEAE1)
+    }
+    val fg = when {
+        selected -> accentColor
+        nightInvert -> Color(0xFFA7B0BE)
+        else -> Color(0xFF5D574E)
+    }
+    Surface(
+        shape = CircleShape,
+        color = bg,
+        modifier = Modifier
+            .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+            .clip(CircleShape)
+            // Notes/Annotations tabs and the note chips inside the split pane must announce which
+            // tab or note is currently selected, and keep a >=48dp layout target.
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun SplitPaneEmptyState(
+    title: String,
+    subtitle: String,
+    mutedColor: Color
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(
+                imageVector = Icons.Rounded.Description,
+                contentDescription = null,
+                tint = mutedColor.copy(alpha = 0.55f),
+                modifier = Modifier.size(32.dp)
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = mutedColor,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = mutedColor.copy(alpha = 0.8f),
+                textAlign = TextAlign.Center,
+                lineHeight = 18.sp
+            )
+        }
+    }
+}
+
+/**
+ * Backwards-compatible alias for [isBilingualPdf]; both rules must stay identical.
+ */
+internal fun isBilingualAttachment(attachment: AttachmentEntity): Boolean = isBilingualPdf(attachment)
+
+private fun pdfReaderAccent(nightInvert: Boolean): Color =
+    if (nightInvert) AcademicNavyDark else AcademicNavyLight
+
+private fun pdfReaderOnAccent(nightInvert: Boolean): Color =
+    if (nightInvert) AcademicOnNavyDark else AcademicOnNavyLight
+
+private fun Context.findActivityWindow(): Window? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is Activity) return current.window
+        current = current.baseContext
+    }
+    return (current as? Activity)?.window
+}
+
+private fun parseAnnotationColor(hex: String): Color {
+    return parseSafeHexColor(hex, fallback = Color(0xFFE8B931))
+}

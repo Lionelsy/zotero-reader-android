@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Zotero Reader</string>
+    <string name="choose_pdf_reader">选择外部 PDF 阅读器</string>
+    <string name="sync_notification_channel_name">文库同步</string>
+    <string name="sync_notification_channel_description">首次同步或手动同步时显示进度</string>
+    <string name="sync_notification_title">正在同步 Zotero 文库</string>
+    <string name="sync_notification_preparing">正在准备同步…</string>
+    <string name="sync_notification_progress">已处理 %1$d / %2$d 条</string>
+
+    <!-- ===== First-run three-path guide (FirstRunGuideCard) ===== -->
+    <!-- 1 required path + 2 optional PDF sources. Do not title it "3 steps": the PDF sources are
+         alternatives, not step 2 and step 3 of a fixed sequence (see FirstRunGuideCopy.INTRO). -->
+    <string name="guide_title">开始阅读：1 条必做，2 条可选</string>
+    <string name="guide_subtitle">只读：本 App 不会修改你的 Zotero 文库</string>
+    <string name="guide_step1_action">去粘贴 Key</string>
+    <string name="guide_step1_help">如何获取 Key ↗</string>
+
+    <!-- ===== First-run: three paths to get reading (library, local PDFs, OneDrive PDFs) ===== -->
+    <string name="first_run_path_zotero_title">先同步文库与笔记</string>
+    <string name="first_run_path_zotero_body">用只读 Key 把你的文献条目、分组和笔记同步到手机，先读摘要与批注。App 不会修改你的 Zotero 资料。之后需要 PDF 时，再选本地文件夹或 OneDrive。</string>
+    <string name="first_run_path_local_title">用手机里已有的 PDF</string>
+    <string name="first_run_path_local_body">如果手机里已有 Zotero 附件文件夹的副本（例如用 FolderSync、Syncthing 同步过来），选择这个文件夹后，打开文献会优先从本机读 PDF，不耗流量。文献信息仍需先从 Zotero 同步。</string>
+    <string name="first_run_path_onedrive_title">从 OneDrive 按需取 PDF</string>
+    <string name="first_run_path_onedrive_body">PDF 留在你的 OneDrive 里，点开文献时才下载；下载过的会缓存在手机里，满了会自动清理最久未读的。App 只申请读取权限，不会改动云端文件。文献信息仍需先从 Zotero 同步。</string>
+    <string name="first_run_unofficial_notice">本 App 是非官方客户端，由个人开发者维护，与 Zotero 及 Microsoft 均无隶属或合作关系。Zotero、OneDrive 等名称与标志归各自所有者所有。</string>
+
+    <!-- ===== Shared actions ===== -->
+    <string name="action_not_now">暂不</string>
+    <string name="action_retry">重试</string>
+    <string name="action_go_to_settings">去设置</string>
+    <string name="action_got_it">知道了</string>
+
+    <!-- ===== Detail pane: PDF source prompt, anchors, long note lists ===== -->
+    <string name="pdf_source_prompt_title">需要先连接 PDF 来源</string>
+    <string name="pdf_source_prompt_text">这篇文献的 PDF 还不在手机上。连接 OneDrive（只读）或指定本地文件夹后，点开即可下载阅读。文献信息和笔记现在就能看。</string>
+    <string name="detail_jump_pdf">PDF %1$d</string>
+    <string name="detail_jump_abstract">摘要</string>
+    <string name="detail_jump_annotations">批注 %1$d</string>
+    <string name="detail_jump_notes">笔记 %1$d</string>
+    <string name="notes_expand_all">全部展开</string>
+    <string name="notes_collapse_all">全部收起</string>
+    <string name="notes_show_remaining">展开其余 %1$d 条笔记</string>
+
+    <!-- ===== Settings ===== -->
+    <string name="settings_get_key_link">获取 Key：zotero.org/settings/keys ↗</string>
+    <string name="settings_sync_full_again">重新拉取全部</string>
+    <string name="settings_sync_full_hint">慢（几分钟）。仅在文献缺失或数据不对时使用</string>
+    <string name="settings_key_verified_next">Key 已验证 · 下一步：点「立即同步」把文库拉到手机</string>
+    <string name="settings_first_sync_hint">首次同步需要几分钟，按设计可以退到后台；进度在应用内显示，通知栏是否显示取决于系统的通知设置</string>
+    <string name="settings_paste_callback_toggle">登录后没有自动跳回 App？</string>
+    <string name="settings_paste_callback_field">粘贴登录回调地址（zoterood://oauth/callback…）</string>
+    <string name="settings_paste_callback_action">完成登录</string>
+    <string name="settings_tech_details">技术细节</string>
+    <string name="settings_storage_diagnostics">存储诊断</string>
+    <string name="settings_sync_version_label">同步版本</string>
+    <!-- ===== Privacy entry and in-app policy ===== -->
+    <string name="settings_privacy_policy_body">本 App 没有自己的服务器，也不收集使用统计。Zotero Key 和 OneDrive 登录信息只保存在这台手机上，除非你主动导出配置备份；文库副本只保存在这台手机上。同步和下载 PDF 时直接连接 zotero.org 与 Microsoft OneDrive，同步期间会运行一个前台服务。</string>
+    <string name="settings_privacy_policy_open">查看完整隐私说明</string>
+    <string name="privacy_policy_title">隐私说明</string>
+    <string name="privacy_policy_close">关闭</string>
+</resources>

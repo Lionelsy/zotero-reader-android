@@ -1,0 +1,672 @@
+package io.github.lionelsy.zoteroreader.data.onedrive
+
+import android.content.Context
+import android.util.Log
+import io.github.lionelsy.zoteroreader.data.db.AppDatabase
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.CacheStats
+import io.github.lionelsy.zoteroreader.domain.OAuthConstants
+import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
+import io.github.lionelsy.zoteroreader.domain.PdfCacheService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+
+/** Upper bound for waiting on cooperative prefetch cancellation before a cache wipe. */
+const val DEFAULT_PREFETCH_QUIESCE_TIMEOUT_MS = 10_000L
+
+/**
+ * Final result of one collection prefetch. Only [available] may be reported as "已离线缓存";
+ * `successCount` during the loop is not a terminal number because the final bounded LRU pass can
+ * still evict files that were downloaded earlier in the same run.
+ *
+ * Invariant: `available + evicted + failed == total`.
+ */
+data class PrefetchReport(
+    val retainedCache: Int,
+    val mirrored: Int,
+    val evicted: Int,
+    val failed: Int,
+    val total: Int
+) {
+    /** Attachments that can actually be opened offline right now. */
+    val available: Int get() = retainedCache + mirrored
+}
+
+/**
+ * Optional extended prefetch contract implemented by [PdfCacheManager]. The base
+ * `PdfCacheService.prefetchCollection` cannot carry the retained/evicted breakdown, so hosts cast
+ * to this interface when available and fall back to the plain count otherwise.
+ *
+ * [localOnly] describes the caller's PDF sources, exactly as its reader open does: true when a
+ * local folder is the only usable source (no OneDrive account or token). Such a batch resolves
+ * each PDF from the folder and the app cache alone, so a PDF missing from the folder is one failed
+ * attachment and the batch goes on; it never reaches the OneDrive auth failure that used to stop
+ * the whole batch and point a folder-only user at the OneDrive settings. Left `false` the batch
+ * keeps that short-circuit.
+ */
+interface PrefetchReportService {
+    suspend fun prefetchCollectionWithReport(
+        collectionKey: String,
+        includeSubcollections: Boolean,
+        protectedAttachmentKey: String?,
+        localOnly: Boolean = false,
+        onProgress: (completed: Int, total: Int) -> Unit
+    ): Result<PrefetchReport>
+}
+
+/** Probe facade so offline truth can be unit-tested without touching a real filesystem. */
+fun interface LocalCacheFileProbe {
+    fun isReadableFile(path: String?): Boolean
+}
+
+/**
+ * The single definition of "this attachment is really offline": its recorded cache path must point
+ * at an existing, readable, non-empty regular file. A stale DB pointer, a `DownloadState.Cached`
+ * left over from a deleted file, or a zero-byte `.part` never counts.
+ *
+ * Callers must run this on an IO dispatcher (or feed it a fake probe); it is never called from
+ * composition.
+ */
+fun isOfflineTruth(
+    localCachePath: String?,
+    probe: LocalCacheFileProbe = RealLocalCacheFileProbe
+): Boolean = probe.isReadableFile(localCachePath)
+
+/**
+ * Why a recorded cache path is not a usable offline copy (docs/attachment-match-contract.md §1.2/§6).
+ * Only [CachedCandidateRejection.OUTSIDE_KEY_DIR] and [CachedCandidateRejection.NOT_NAME_EVIDENCE]
+ * are "this key's stale copy" and may be invalidated in place; the others are simply skipped.
+ */
+internal enum class CachedCandidateRejection {
+    NOT_READABLE,
+    OUTSIDE_CACHE_ROOT,
+    OUTSIDE_KEY_DIR,
+    HIDDEN_OR_PART,
+    NOT_NAME_EVIDENCE
+}
+
+internal sealed interface CachedCandidateCheck {
+    data class Usable(val file: File) : CachedCandidateCheck
+    data class Rejected(val reason: CachedCandidateRejection) : CachedCandidateCheck
+}
+
+/**
+ * The single name/path/key-directory verification for a recorded cache path.
+ *
+ * Both cache-hit entry points share it so they cannot drift:
+ * - [OneDriveFileManager.resolveExistingCachedFile] (reader open, prefetch and the reader-switch
+ *   fast path through `resolveReusableCachedFile`), which then verifies MD5;
+ * - [isOfflineTruth] (the "已离线" badge probe), which must NOT hash a whole file.
+ *
+ * Checks, in order: the basename is not hidden/`.part`, the probe can read a non-empty regular
+ * file, the canonical path stays inside `pdf_cache/`, it belongs to this attachment's own `<KEY>/`
+ * directory, and its basename carries R1/R2/R3/R4 name evidence for the expected filename.
+ */
+internal fun inspectCachedCandidate(
+    attachment: AttachmentEntity,
+    cacheRootDir: File,
+    rawPath: String?,
+    probe: LocalCacheFileProbe = RealLocalCacheFileProbe
+): CachedCandidateCheck {
+    val path = rawPath?.takeIf { it.isNotBlank() }
+        ?: return CachedCandidateCheck.Rejected(CachedCandidateRejection.NOT_READABLE)
+    val rawName = File(path).name
+    if (rawName.startsWith(".") || rawName.endsWith(".part", ignoreCase = true)) {
+        return CachedCandidateCheck.Rejected(CachedCandidateRejection.HIDDEN_OR_PART)
+    }
+    if (!probe.isReadableFile(path)) {
+        return CachedCandidateCheck.Rejected(CachedCandidateRejection.NOT_READABLE)
+    }
+    val file = runCatching {
+        OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(path))
+    }.getOrNull() ?: return CachedCandidateCheck.Rejected(CachedCandidateRejection.OUTSIDE_CACHE_ROOT)
+    if (file.name.startsWith(".") || file.name.endsWith(".part", ignoreCase = true)) {
+        return CachedCandidateCheck.Rejected(CachedCandidateRejection.HIDDEN_OR_PART)
+    }
+    val safeKey = runCatching {
+        OneDrivePathEncoder.validateAttachmentKey(attachment.key)
+    }.getOrNull() ?: return CachedCandidateCheck.Rejected(CachedCandidateRejection.OUTSIDE_KEY_DIR)
+    val keyDir = runCatching {
+        OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+    }.getOrNull() ?: return CachedCandidateCheck.Rejected(CachedCandidateRejection.OUTSIDE_KEY_DIR)
+    // Contract §6.3: only this attachment's own key directory may back its cache hit.
+    if (file.path != keyDir.path && !file.path.startsWith(keyDir.path + File.separator)) {
+        return CachedCandidateCheck.Rejected(CachedCandidateRejection.OUTSIDE_KEY_DIR)
+    }
+    val expectedName = attachment.filename.trim()
+    if (expectedName.isEmpty()) {
+        return CachedCandidateCheck.Rejected(CachedCandidateRejection.NOT_NAME_EVIDENCE)
+    }
+    val expectedLocalName = OneDrivePathEncoder.sanitizeLocalFilename(
+        filename = expectedName,
+        fallbackKey = safeKey,
+        isPdf = attachment.isPdf()
+    )
+    return if (OneDriveFileManager.isCacheNameCompatible(expectedLocalName, file.name, safeKey)) {
+        CachedCandidateCheck.Usable(file)
+    } else {
+        CachedCandidateCheck.Rejected(CachedCandidateRejection.NOT_NAME_EVIDENCE)
+    }
+}
+
+/**
+ * Full offline-truth check for one DB row (docs/attachment-match-contract.md §1.2, I6):
+ * the recorded path must be a readable regular file inside `cacheRootDir/<attachment.key>/`,
+ * must not be a hidden file or an active `.part`, and its basename must carry name evidence for
+ * the expected attachment. A stale pointer to a deleted file, a cross-key file, a `.part`
+ * leftover or a legacy wrong-name copy therefore never counts as "已离线".
+ *
+ * Delegates to [inspectCachedCandidate], the same entry [OneDriveFileManager.resolveExistingCachedFile]
+ * uses for cache hits, so the badge and the reader can never disagree on path/name/key rules.
+ */
+fun isOfflineTruth(
+    attachment: AttachmentEntity,
+    cacheRootDir: File?,
+    probe: LocalCacheFileProbe = RealLocalCacheFileProbe
+): Boolean {
+    val root = cacheRootDir ?: return false
+    return inspectCachedCandidate(
+        attachment = attachment,
+        cacheRootDir = root,
+        rawPath = attachment.localCachePath,
+        probe = probe
+    ) is CachedCandidateCheck.Usable
+}
+
+/**
+ * Optional cache-truth probe implemented by [PdfCacheManager]. Hosts use it when they need the
+ * cache-root/key-directory/name checks that a bare path probe cannot express.
+ */
+interface OfflineCacheProbe {
+    fun isCachedFileUsable(attachment: AttachmentEntity): Boolean
+}
+
+object RealLocalCacheFileProbe : LocalCacheFileProbe {
+    override fun isReadableFile(path: String?): Boolean {
+        if (path.isNullOrBlank()) return false
+        val file = File(path)
+        // Path-only checks shared by every caller. Cache-root/key-directory/name evidence needs
+        // the attachment row and is enforced by the `isOfflineTruth(attachment, cacheRootDir)`
+        // overload used in production.
+        if (file.name.startsWith(".") || file.name.endsWith(".part", ignoreCase = true)) {
+            return false
+        }
+        return runCatching {
+            file.exists() && file.isFile && file.canRead() && file.length() > 0L
+        }.getOrDefault(false)
+    }
+}
+
+/**
+ * Local PDF cache manager for `files/pdf_cache/` implementing [PdfCacheService].
+ *
+ * Capabilities:
+ * - Accurate disk-backed cache statistics ([getCacheStats]).
+ * - Strict LRU eviction ordered by `lastOpenedAt ASC` until total cached bytes <= cache limit.
+ *   Never-opened copies sort first (`lastOpenedAt == 0`: everything a prefetch brought in), so
+ *   they are evicted ahead of every PDF the user really opened.
+ * - Single-attachment cache removal and full cache clearing with DB flag synchronization.
+ * - Sequential collection (and optional subcollection tree) batch prefetching with progress callback.
+ */
+class PdfCacheManager internal constructor(
+    private val cacheRootDir: File,
+    private val metadataStore: AttachmentCacheMetadataStore,
+    private val prefs: AppPreferences,
+    private val fileService: OneDriveFileService,
+    private val strings: AppStrings
+) : PdfCacheService, PrefetchReportService, OfflineCacheProbe {
+
+    constructor(
+        context: Context,
+        database: AppDatabase,
+        prefs: AppPreferences,
+        fileService: OneDriveFileService,
+        strings: AppStrings
+    ) : this(
+        cacheRootDir = File((context.applicationContext ?: context).filesDir, OAuthConstants.PDF_CACHE_DIR_NAME),
+        metadataStore = RoomAttachmentCacheMetadataStore(database.libraryDao()),
+        prefs = prefs,
+        fileService = fileService,
+        strings = strings
+    )
+
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var cacheLimitProvider: () -> Long = { prefs.cacheLimitBytes }
+
+    private class ActivePrefetch(val job: Job?) {
+        val done = CompletableDeferred<Unit>()
+    }
+
+    /**
+     * In-flight [prefetchCollection] calls. Guarded by [prefetchLock]; [done] lets a cache wipe
+     * wait for the batch to leave its current `ensureCachedAttachment` before deleting files.
+     */
+    private val prefetchLock = Any()
+    private val activePrefetches = LinkedHashSet<ActivePrefetch>()
+
+    /** Cancels every in-flight prefetch batch and waits (bounded) for the coroutines to exit. */
+    suspend fun cancelAllPrefetchesAndAwait(
+        timeoutMillis: Long = DEFAULT_PREFETCH_QUIESCE_TIMEOUT_MS
+    ): Boolean {
+        cancelActivePrefetches()
+        return awaitPrefetchIdle(timeoutMillis)
+    }
+
+    /**
+     * Waits (bounded) until no prefetch batch other than the caller's own job is running. Returns
+     * `false` on timeout so a wipe can still proceed (and log) instead of hanging forever.
+     */
+    suspend fun awaitPrefetchIdle(
+        timeoutMillis: Long = DEFAULT_PREFETCH_QUIESCE_TIMEOUT_MS
+    ): Boolean = withTimeoutOrNull(timeoutMillis) {
+        val current = currentCoroutineContext()[Job]
+        while (true) {
+            val pending = synchronized(prefetchLock) {
+                activePrefetches.filter { it.job != current }
+            }
+            if (pending.isEmpty()) break
+            pending.forEach { it.done.await() }
+        }
+        true
+    } ?: false
+
+    private suspend fun cancelActivePrefetches() {
+        val current = currentCoroutineContext()[Job]
+        val snapshot = synchronized(prefetchLock) { activePrefetches.toList() }
+        snapshot.forEach { prefetch ->
+            val job = prefetch.job
+            if (job != null && job != current) job.cancel()
+        }
+    }
+
+    override suspend fun getCacheStats(): CacheStats = withContext(ioDispatcher) {
+        val scan = PdfCacheEvictor.scanCachedFiles(cacheRootDir)
+        CacheStats(
+            totalBytes = scan.totalBytes,
+            fileCount = scan.files.size,
+            limitBytes = cacheLimitProvider(),
+            cacheDirectoryPath = cacheRootDir.absolutePath
+        )
+    }
+
+    override suspend fun evictIfNeeded(): Int = withContext(ioDispatcher) {
+        val outcome = PdfCacheEvictor.evictWithOutcome(
+            cacheRootDir = cacheRootDir,
+            metadataStore = metadataStore,
+            limitBytes = cacheLimitProvider(),
+            protectedAttachmentKey = null
+        )
+        invalidateDownloadStates(outcome)
+        outcome.evictedCount
+    }
+
+    /**
+     * Removes `Cached` download states for files an eviction/removal just deleted. Without this a
+     * list/detail badge could keep showing "已离线" for a file that no longer exists.
+     */
+    private fun invalidateDownloadStates(outcome: PdfCacheEvictor.EvictionOutcome) {
+        invalidateDownloadStates(outcome.evictedKeys + outcome.clearedMissingKeys)
+    }
+
+    private fun invalidateDownloadStates(attachmentKeys: Collection<String>) {
+        if (attachmentKeys.isEmpty()) return
+        val synchronizer = fileService as? DownloadStateSynchronizer ?: return
+        synchronizer.invalidateCachedStates(attachmentKeys)
+    }
+
+    override fun isCachedFileUsable(attachment: AttachmentEntity): Boolean =
+        isOfflineTruth(attachment, cacheRootDir)
+
+    override suspend fun removeAttachmentCache(attachmentKey: String): Boolean = withContext(ioDispatcher) {
+        val safeKey = runCatching {
+            OneDrivePathEncoder.validateAttachmentKey(attachmentKey)
+        }.getOrNull() ?: return@withContext false
+
+        fileService.cancelDownload(safeKey)
+        // Wait for the cancelled download/SAF copy to leave its atomic-move / cache-metadata
+        // section before deleting the file and clearing the row. Otherwise a late commit could
+        // recreate the pointer after this removal. A timeout still deletes; the service-side
+        // cancellation checks refuse the late write.
+        (fileService as? DownloadQuiescer)?.let { quiescer ->
+            if (!quiescer.awaitDownloadIdle(safeKey)) {
+                Log.w(TAG, "Download for $safeKey did not stop before cache removal; deleting anyway")
+            }
+        }
+
+        PdfCacheEvictor.evictionMutex.withLock {
+            val existing = metadataStore.getAttachmentByKey(safeKey)
+            var removedAny = false
+
+            val recordedPath = existing?.localCachePath
+            if (!recordedPath.isNullOrBlank()) {
+                val target = runCatching {
+                    OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(recordedPath))
+                }.getOrNull()
+                if (target != null && target.exists() && target.delete()) {
+                    removedAny = true
+                    PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, target.parentFile)
+                }
+            }
+
+            val keyDir = runCatching {
+                OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+            }.getOrNull()
+            if (keyDir != null && keyDir.exists()) {
+                val deletedFiles = deleteRecursivelyCountingRegularFiles(keyDir)
+                if (deletedFiles > 0) {
+                    removedAny = true
+                }
+            }
+
+            if (!recordedPath.isNullOrBlank() || removedAny) {
+                metadataStore.clearAttachmentCache(safeKey)
+                existing?.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+                removedAny = true
+            }
+            // Deleted files must not keep a memoized MD5 verification for a later re-download.
+            (fileService as? CachedDigestMemoInvalidator)?.let { invalidator ->
+                recordedPath?.takeIf { it.isNotBlank() }?.let(invalidator::invalidateCachedDigest)
+                keyDir?.let(invalidator::invalidateCachedDigestsUnder)
+            }
+
+            (fileService as? DownloadStateSynchronizer)?.invalidateCachedStates(listOf(safeKey))
+            removedAny
+        }
+    }
+
+    override suspend fun clearAllCache(): Int = withContext(ioDispatcher) {
+        val quiescer = fileService as? DownloadQuiescer
+        // Freeze new download/SAF-copy work and make every in-flight operation cancellable BEFORE
+        // deleting files or clearing metadata. This prevents a download that returns after the wipe
+        // from re-creating pdf_cache/<KEY>/ or a DB cache pointer.
+        quiescer?.beginClear()
+        try {
+            // Prefetches stop by themselves: their next ensureCachedAttachment is rejected by the
+            // clearing service. Wait a bounded window first so the common path keeps its normal
+            // Result/finally behaviour; only cancel the coroutines when that window expires.
+            if (!awaitPrefetchIdle()) {
+                if (!cancelAllPrefetchesAndAwait()) {
+                    Log.w(TAG, "Prefetch did not stop before cache clear; deleting anyway")
+                }
+            }
+            if (quiescer != null) {
+                if (!quiescer.cancelAllDownloadsAndAwait()) {
+                    Log.w(
+                        TAG,
+                        "Downloads still active before cache clear: ${quiescer.activeOperationKeys()}"
+                    )
+                }
+            }
+
+            PdfCacheEvictor.evictionMutex.withLock {
+                var deletedCount = 0
+                // Snapshot every key that currently has a cache pointer (or a published state) so
+                // the in-memory `Cached` states are dropped even if their files were already gone.
+                val affectedKeys = LinkedHashSet<String>()
+                metadataStore.getCachedAttachmentsOrderByLru().forEach { affectedKeys.add(it.key) }
+                affectedKeys.addAll(fileService.downloadStates.value.keys)
+                if (cacheRootDir.exists() && cacheRootDir.isDirectory) {
+                    val children = cacheRootDir.listFiles().orEmpty()
+                    for (child in children) {
+                        deletedCount += deleteRecursivelyCountingRegularFiles(child)
+                    }
+                }
+                metadataStore.clearAllAttachmentCaches()
+                metadataStore.refreshAllItemAttachmentFlags()
+                (fileService as? CachedDigestMemoInvalidator)?.invalidateAllCachedDigests()
+                (fileService as? DownloadStateSynchronizer)?.invalidateCachedStates(affectedKeys)
+                Log.i(TAG, "Cleared PDF cache ($deletedCount file(s) deleted)")
+                deletedCount
+            }
+        } finally {
+            quiescer?.endClear()
+        }
+    }
+
+    override suspend fun removeStaleCachePaths(paths: Collection<String>): Int = withContext(ioDispatcher) {
+        if (paths.isEmpty() || !cacheRootDir.exists()) return@withContext 0
+        PdfCacheEvictor.evictionMutex.withLock {
+            // Map every reported path back to its attachment before deleting, so the matching
+            // `Cached` download state is dropped even when the file was already missing.
+            val keyByPath = runCatching { metadataStore.getCachedAttachmentsOrderByLru() }
+                .getOrDefault(emptyList())
+                .mapNotNull { row ->
+                    row.localCachePath?.takeIf { it.isNotBlank() }?.let { path ->
+                        runCatching { File(path).canonicalPath }.getOrNull()?.let { it to row.key }
+                    }
+                }
+                .toMap()
+            val canonicalRoot = runCatching { cacheRootDir.canonicalPath }.getOrNull()
+            val affectedKeys = LinkedHashSet<String>()
+            var deletedCount = 0
+            for (rawPath in paths) {
+                if (rawPath.isBlank()) continue
+                val target = runCatching {
+                    OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(rawPath))
+                }.getOrNull() ?: continue
+                val mappedKey = keyByPath[target.path]
+                if (mappedKey != null) {
+                    affectedKeys.add(mappedKey)
+                } else if (canonicalRoot != null &&
+                    target.parentFile?.parentFile?.path == canonicalRoot
+                ) {
+                    // The DB row may already be gone (sync deleted it first); the key directory
+                    // name still identifies which Cached state must be dropped.
+                    target.parentFile?.name?.let(affectedKeys::add)
+                }
+                if (target.exists() && target.isFile && target.delete()) {
+                    deletedCount++
+                    (fileService as? CachedDigestMemoInvalidator)
+                        ?.invalidateCachedDigest(target.absolutePath)
+                    PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, target.parentFile)
+                }
+            }
+            // A deleted file must not keep advertising 已离线 until the next global refresh.
+            invalidateDownloadStates(affectedKeys)
+            if (deletedCount > 0) {
+                Log.i(TAG, "Removed $deletedCount invalidated cached PDF file(s)")
+            }
+            deletedCount
+        }
+    }
+
+    override suspend fun prefetchCollection(
+        collectionKey: String,
+        includeSubcollections: Boolean,
+        onProgress: (completed: Int, total: Int) -> Unit
+    ): Result<Int> = prefetchCollectionWithReport(
+        collectionKey = collectionKey,
+        includeSubcollections = includeSubcollections,
+        protectedAttachmentKey = null,
+        onProgress = onProgress
+    ).map { it.available }
+
+    override suspend fun prefetchCollectionWithReport(
+        collectionKey: String,
+        includeSubcollections: Boolean,
+        protectedAttachmentKey: String?,
+        localOnly: Boolean,
+        onProgress: (completed: Int, total: Int) -> Unit
+    ): Result<PrefetchReport> = withContext(ioDispatcher) {
+        val prefetch = ActivePrefetch(currentCoroutineContext()[Job])
+        synchronized(prefetchLock) { activePrefetches.add(prefetch) }
+        try {
+            val trimmedKey = collectionKey.trim()
+            if (trimmedKey.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Collection key must not be empty"))
+            }
+
+            val collectionKeys = if (includeSubcollections) {
+                metadataStore.getCollectionTreeKeys(trimmedKey).ifEmpty { listOf(trimmedKey) }
+            } else {
+                listOf(trimmedKey)
+            }
+
+            val pdfAttachments = metadataStore.getPdfAttachmentsInCollections(collectionKeys)
+            val total = pdfAttachments.size
+            onProgress(0, total)
+
+            if (total == 0) {
+                return@withContext Result.success(
+                    PrefetchReport(retainedCache = 0, mirrored = 0, evicted = 0, failed = 0, total = 0)
+                )
+            }
+
+            val provenance = fileService as? AttachmentResolutionProvenance
+            // A real file service resolves a prefetch without recording a read; a plain
+            // `OneDriveFileService` (test double) only has `ensureCachedAttachment`.
+            val prefetchResolver = fileService as? PrefetchFileResolver
+            val readerKeys = setOfNotNull(protectedAttachmentKey)
+            val resolved = LinkedHashMap<String, Pair<File, AttachmentResolutionSource>>()
+            var completedCount = 0
+            var lastFailure: Throwable? = null
+
+            for (attachment in pdfAttachments) {
+                currentCoroutineContext().ensureActive()
+                val result = try {
+                    when {
+                        prefetchResolver == null -> fileService.ensureCachedAttachment(attachment)
+                        // Folder-only setup: same source as the reader open, and OneDrive (which is
+                        // not configured) is never asked.
+                        localOnly -> prefetchResolver.ensureLocalMirrorForPrefetch(attachment, readerKeys)
+                        else -> prefetchResolver.ensureCachedForPrefetch(attachment, readerKeys)
+                    }
+                } catch (ce: CancellationException) {
+                    // A service-level clear/cancel is reported as a cancellation value so the
+                    // caller can reset its progress state; a cancelled Job still propagates from
+                    // the surrounding withContext even if this block returns normally.
+                    return@withContext Result.failure(ce)
+                }
+                val file = result.getOrNull()
+                if (file != null) {
+                    val source = provenance?.lastResolutionSource(attachment.key)
+                        ?: AttachmentResolutionSource.CACHE
+                    resolved[attachment.key] = file to source
+                    lastFailure = null
+                } else {
+                    val failure = result.exceptionOrNull()
+                    // A clear/cancel rejects the operation with a CancellationException value; stop
+                    // the whole batch instead of walking the remaining attachments.
+                    if (failure is CancellationException) {
+                        return@withContext Result.failure(failure)
+                    }
+                    lastFailure = failure
+                }
+                completedCount++
+                onProgress(completedCount, total)
+                // Short-circuit immediately when OneDrive is unconfigured, signed out, or expired
+                // so large collections never loop through hundreds of auth failures. A revoked
+                // local folder is equally terminal (it must not be retried per attachment). In a
+                // folder-only batch no OneDrive auth failure can occur: a PDF the folder lacks is
+                // a per-attachment failure and the loop simply continues with the next one.
+                val failure = result.exceptionOrNull()
+                if (failure is OneDriveAuthException ||
+                    failure is LocalMirrorPermissionRevokedException ||
+                    failure is LocalMirrorUnavailableException
+                ) {
+                    break
+                }
+            }
+
+            // One bounded final eviction, protecting the attachment the reader currently shows.
+            // Without it the counts below could describe files the next eviction removes.
+            val eviction = PdfCacheEvictor.evictWithOutcome(
+                cacheRootDir = cacheRootDir,
+                metadataStore = metadataStore,
+                limitBytes = cacheLimitProvider(),
+                protectedAttachmentKey = protectedAttachmentKey
+            )
+            invalidateDownloadStates(eviction)
+
+            // Classify from what is *actually readable now*, not from mid-loop success calls.
+            var retainedCache = 0
+            var mirrored = 0
+            var evicted = 0
+            var failed = 0
+            for (attachment in pdfAttachments) {
+                val entry = resolved[attachment.key]
+                val file = entry?.first
+                val stillThere = isReadableLocalFile(file) &&
+                    attachment.key !in eviction.evictedKeys
+                when {
+                    stillThere && entry?.second == AttachmentResolutionSource.MIRROR -> mirrored++
+                    stillThere -> retainedCache++
+                    // Succeeded earlier in the batch but no longer on disk: this is exactly the
+                    // "download succeeded, then LRU removed it" case that must be reported.
+                    entry != null -> evicted++
+                    else -> failed++
+                }
+            }
+            val report = PrefetchReport(
+                retainedCache = retainedCache,
+                mirrored = mirrored,
+                evicted = evicted,
+                failed = failed,
+                total = total
+            )
+
+            // A batch whose usable result is empty is a failure, not "0 cached".
+            if (report.available == 0 && lastFailure != null) {
+                // The typed local-folder failures pass through unchanged: like a reader open in a
+                // folder-only setup, the host then offers the folder picker, never OneDrive.
+                val safeFailure = if (lastFailure is OneDriveAuthException ||
+                    lastFailure is SafeDownloadException ||
+                    lastFailure is LocalMirrorPermissionRevokedException ||
+                    lastFailure is LocalMirrorUnavailableException ||
+                    lastFailure is LocalMirrorAttachmentMissingException ||
+                    lastFailure is LocalMirrorCopyMismatchException
+                ) {
+                    lastFailure
+                } else {
+                    safeDownloadException(lastFailure, safeDownloadFailureMessage(lastFailure, strings))
+                }
+                Result.failure(safeFailure)
+            } else {
+                Result.success(report)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { Log.w(TAG, "Collection prefetch failed: ${t.javaClass.simpleName}") }
+            Result.failure(safeDownloadException(t, safeDownloadFailureMessage(t, strings)))
+        } finally {
+            synchronized(prefetchLock) { activePrefetches.remove(prefetch) }
+            prefetch.done.complete(Unit)
+        }
+    }
+
+    private fun isReadableLocalFile(file: File?): Boolean =
+        OneDriveFileManager.isReadableLocalFile(file)
+
+    private fun deleteRecursivelyCountingRegularFiles(target: File): Int {
+        var count = 0
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { child ->
+                count += deleteRecursivelyCountingRegularFiles(child)
+            }
+            target.delete()
+        } else if (target.isFile) {
+            val countsAsCachedFile = !target.name.startsWith(".") &&
+                !target.name.endsWith(".part", ignoreCase = true)
+            if (target.delete() && countsAsCachedFile) {
+                count++
+            }
+        }
+        return count
+    }
+
+    companion object {
+        private const val TAG = "PdfCacheManager"
+    }
+}

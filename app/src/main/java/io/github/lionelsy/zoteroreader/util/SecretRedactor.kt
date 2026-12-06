@@ -1,0 +1,138 @@
+package io.github.lionelsy.zoteroreader.util
+
+/**
+ * Marker interface for application-owned exceptions whose [Throwable.message] is guaranteed to
+ * contain only safe, user-facing static text (never raw HTTP bodies, tokens, API keys, or
+ * pre-signed download URLs).
+ */
+interface SafeUserMessageException
+
+/**
+ * Centralized secret redaction and safe error-message utility.
+ *
+ * Pure Kotlin / JDK implementation (no Room, SharedPreferences, or coroutine dependencies) so it
+ * can be called safely from exception handlers, network interceptors, and crash recorders.
+ */
+object SecretRedactor {
+
+    const val REDACTED = "[REDACTED]"
+    const val REDACTED_JWT = "[REDACTED_JWT]"
+    const val REDACTED_EMAIL = "[REDACTED_EMAIL]"
+    const val REDACTED_BASE64 = "[REDACTED_BASE64]"
+    const val REDACTED_PATH = "[REDACTED_PATH]"
+
+    private val DATA_BASE64_REGEX = Regex(
+        """(?i)data:[a-z0-9.+-]+/[a-z0-9.+-]+(?:;[a-z0-9._-]+=[a-z0-9._-]+)*;base64,[A-Za-z0-9+/=_-]{16,}"""
+    )
+
+    private val HEADER_LINE_REGEX = Regex(
+        """(?im)^([ \t]*(?:Authorization|Proxy-Authorization|Zotero-API-Key|X-API-Key|Cookie|Set-Cookie)[ \t]*:[ \t]*)(?![ \t]*\[REDACTED(?:_[A-Z0-9]+)?\]).+$"""
+    )
+
+    private val INLINE_HEADER_REGEX = Regex(
+        """(?i)\b(Authorization|Proxy-Authorization|Zotero-API-Key|X-API-Key|Cookie|Set-Cookie)\s*([:=])\s*(?!\s*\[REDACTED(?:_[A-Z0-9]+)?\])(?:(?:Bearer|Basic)\s+)?[^\s,;\r\n"']+"""
+    )
+
+    private val BEARER_OR_BASIC_REGEX = Regex(
+        """(?i)\b(Bearer|Basic)\s+(?!\s*\[REDACTED(?:_[A-Z0-9]+)?\])[A-Za-z0-9._~+/=-]{4,}"""
+    )
+
+    private val JWT_REGEX = Regex(
+        """\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"""
+    )
+
+    private val QUERY_PARAM_REGEX = Regex(
+        """(?i)([?&#](?:access_token|refresh_token|id_token|token|sig|signature|tempauth|auth|code|code_verifier|state|session_state|api_key|apikey|zotero_api_key|key|sas|se|sp|sv|sr|skt|ske|sks|skv|skoid|sktid)=)(?!\[REDACTED(?:_[A-Z0-9]+)?\])([^&#\s"')<>\]]+)"""
+    )
+
+    private val JSON_SECRET_REGEX = Regex(
+        """(?i)("(?:api_?key|zotero_?api_?key|zoteroApiKey|access_?token|accessToken|refresh_?token|refreshToken|id_?token|idToken|client_?secret|clientSecret|code_?verifier|codeVerifier|oauth_?state|oneDriveAccessToken|oneDriveRefreshToken|password|passwd|secret|tempauth|signature|authorization)"\s*:\s*)"(?!\[REDACTED(?:_[A-Z0-9]+)?\])[^"\r\n]*"?"""
+    )
+
+    private val KV_SECRET_REGEX = Regex(
+        """(?i)\b(api_?key|zotero_?api_?key|zoteroApiKey|access_?token|accessToken|refresh_?token|refreshToken|id_?token|idToken|client_?secret|clientSecret|code_?verifier|codeVerifier|oauth_?state|oneDriveAccessToken|oneDriveRefreshToken|password|passwd|secret|tempauth)\s*([=:])\s*(?!\s*\[REDACTED(?:_[A-Z0-9]+)?\])([^\s&,;)"'\]>]+)"""
+    )
+
+    private val EMAIL_REGEX = Regex(
+        """\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"""
+    )
+
+    private val ANDROID_PATH_REGEX = Regex(
+        """(?:/data/user/\d+|/data/data|/storage/emulated/\d+|/sdcard)/[^\s"'<>)\]]+"""
+    )
+
+    /**
+     * Strips explicit secret values from [raw], replacing each occurrence with [REDACTED].
+     * Secrets shorter than 4 characters are ignored to avoid corrupting normal diagnostic text.
+     */
+    fun strip(raw: String?, vararg secrets: String?): String {
+        if (raw.isNullOrEmpty()) return ""
+        return stripSecrets(raw, secrets.asList())
+    }
+
+    /**
+     * Applies both explicit secret stripping and defense-in-depth regex redaction for API keys,
+     * OAuth tokens, JWTs, sensitive query parameters, emails, base64 payloads, and local paths.
+     */
+    fun redactText(raw: String?, extraSecrets: Collection<String?> = emptyList()): String {
+        if (raw.isNullOrEmpty()) return ""
+        var sanitized = stripSecrets(raw, extraSecrets)
+        sanitized = DATA_BASE64_REGEX.replace(sanitized, "data:$REDACTED_BASE64")
+        sanitized = HEADER_LINE_REGEX.replace(sanitized) { match ->
+            "${match.groupValues[1]}$REDACTED"
+        }
+        sanitized = INLINE_HEADER_REGEX.replace(sanitized) { match ->
+            val sep = if (match.groupValues[2] == ":") ": " else "="
+            "${match.groupValues[1]}$sep$REDACTED"
+        }
+        sanitized = BEARER_OR_BASIC_REGEX.replace(sanitized) { match ->
+            "${match.groupValues[1]} $REDACTED"
+        }
+        sanitized = JWT_REGEX.replace(sanitized, REDACTED_JWT)
+        sanitized = QUERY_PARAM_REGEX.replace(sanitized) { match ->
+            "${match.groupValues[1]}$REDACTED"
+        }
+        sanitized = JSON_SECRET_REGEX.replace(sanitized) { match ->
+            "${match.groupValues[1]}\"$REDACTED\""
+        }
+        sanitized = KV_SECRET_REGEX.replace(sanitized) { match ->
+            "${match.groupValues[1]}${match.groupValues[2]}$REDACTED"
+        }
+        sanitized = EMAIL_REGEX.replace(sanitized, REDACTED_EMAIL)
+        sanitized = ANDROID_PATH_REGEX.replace(sanitized, REDACTED_PATH)
+        return sanitized
+    }
+
+    fun throwableLabel(t: Throwable?): String = t?.javaClass?.simpleName ?: "Unknown"
+
+    /**
+     * Returns a user-safe message: only exceptions explicitly marked with
+     * [SafeUserMessageException] may surface their message (still redacted as defense-in-depth);
+     * all third-party/platform exceptions map to [fallback].
+     */
+    fun userFacing(t: Throwable?, fallback: String): String {
+        if (t is SafeUserMessageException) {
+            val cleaned = redactText(t.message).trim()
+            if (cleaned.isNotEmpty()) return cleaned
+        }
+        return fallback
+    }
+
+    private fun stripSecrets(raw: String, secrets: Collection<String?>): String {
+        var result = raw
+        val normalizedSecrets = secrets
+            .asSequence()
+            .filterNotNull()
+            .map { it.trim() }
+            .filter { it.length >= 4 }
+            .distinct()
+            .sortedByDescending { it.length }
+            .toList()
+        for (secret in normalizedSecrets) {
+            if (result.contains(secret)) {
+                result = result.replace(secret, REDACTED)
+            }
+        }
+        return result
+    }
+}

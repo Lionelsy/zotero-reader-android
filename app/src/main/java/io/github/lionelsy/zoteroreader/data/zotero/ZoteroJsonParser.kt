@@ -1,0 +1,1014 @@
+package io.github.lionelsy.zoteroreader.data.zotero
+
+import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
+import io.github.lionelsy.zoteroreader.data.db.ItemCollectionCrossRef
+import io.github.lionelsy.zoteroreader.data.db.ItemEntity
+import io.github.lionelsy.zoteroreader.data.db.ItemTagEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteEntity
+import io.github.lionelsy.zoteroreader.domain.BilingualPdfDetector
+import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+
+/**
+ * Fault-tolerant, pure-Kotlin parser for Zotero Web API v3 JSON payloads.
+ *
+ * Pure JVM implementation (no `android.text.Html` dependency) so note HTML cleaning,
+ * title extraction, and entity parsing behave identically on Android and JVM unit tests.
+ */
+object ZoteroJsonParser {
+
+    internal val json: Json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+    }
+
+    private const val BILINGUAL_FILENAME_SUBSTRING = "_zh-CN_dual"
+    private const val DEFAULT_NOTE_TITLE_MAX_LEN = 120
+    internal const val INVALID_USER_ID_ERROR = "Zotero key response missing valid userID"
+    internal const val MAX_NOTE_PLAIN_TEXT_UTF8_BYTES = 200_000
+    internal const val MAX_NOTE_PLAIN_TEXT_CHARS = 200_000
+    internal const val MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS = 500_000
+    internal const val MAX_STORED_NOTE_HTML_UTF8_BYTES = 1_000_000
+    internal const val MAX_STORED_NOTE_HTML_CHARS = 1_000_000
+    private const val MIN_INLINE_BASE64_STRIP_LENGTH = 64
+    private const val MAX_DATA_URI_HEADER_CHARS = 96
+    private const val OVERSIZED_BASE64_NOTICE_HTML =
+        "<p><em>（部分超大内嵌图片已省略以保障移动端稳定显示）</em></p>\n" // deferred-ui-text: H-41 用户可见；存进 NoteEntity.htmlContent，本轮不改存储格式，英文界面暂显示中文
+    private const val OVERSIZED_NOTE_TRUNCATED_NOTICE_HTML =
+        "\n<p><em>（笔记内容过大，已安全截断尾部以保障移动端稳定显示）</em></p>" // deferred-ui-text: H-41 用户可见；存进 NoteEntity.htmlContent，本轮不改存储格式，英文界面暂显示中文
+
+    private val USER_ID_REGEX = Regex("""^\d{1,12}$""")
+    private val YEAR_REGEX = Regex("""(?<!\d)(1\d{3}|2\d{3})(?!\d)""")
+    private val CITATION_KEY_EXTRA_REGEX = Regex("""(?i)^citation\s*key\s*:\s*(.+)$""")
+    private val DOI_EXTRA_REGEX = Regex("""(?i)^doi\s*:\s*(.+)$""")
+
+    private val SCRIPT_STYLE_COMMENT_REGEX = Regex(
+        """(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<!--.*?-->"""
+    )
+    private val BR_OR_HR_REGEX = Regex("""(?i)<(?:br|hr)\s*/?>""")
+    private val BLOCK_OPEN_REGEX = Regex(
+        """(?i)<(?:p|div|h[1-6]|li|tr|blockquote|pre|section|article|header|footer|ul|ol|table)\b[^>]*>"""
+    )
+    private val BLOCK_CLOSE_REGEX = Regex(
+        """(?i)</(?:p|div|h[1-6]|li|tr|blockquote|pre|section|article|header|footer|ul|ol|table)>"""
+    )
+    private val TABLE_CELL_CLOSE_REGEX = Regex("""(?i)</(?:td|th)>""")
+    private val ANY_HTML_TAG_REGEX = Regex("""<[^>]+>""")
+    private val HTML_ENTITY_REGEX = Regex("""&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z][a-zA-Z0-9]*));""")
+    private val HORIZONTAL_WHITESPACE_REGEX = Regex("""[ \t\u00A0\u200B\uFEFF]+""")
+
+    private val NAMED_HTML_ENTITIES: Map<String, String> = mapOf(
+        "nbsp" to " ",
+        "ensp" to " ",
+        "emsp" to " ",
+        "thinsp" to " ",
+        "amp" to "&",
+        "lt" to "<",
+        "gt" to ">",
+        "quot" to "\"",
+        "apos" to "'",
+        "mdash" to "—",
+        "ndash" to "–",
+        "hellip" to "…",
+        "lsquo" to "‘",
+        "rsquo" to "’",
+        "ldquo" to "“",
+        "rdquo" to "”",
+        "bull" to "•",
+        "middot" to "·",
+        "times" to "×",
+        "divide" to "÷",
+        "plusmn" to "±",
+        "minus" to "−",
+        "copy" to "©",
+        "reg" to "®",
+        "trade" to "™",
+        "rarr" to "→",
+        "larr" to "←",
+        "harr" to "↔",
+        "le" to "≤",
+        "ge" to "≥",
+        "ne" to "≠",
+        "approx" to "≈",
+        "infin" to "∞",
+        "radic" to "√",
+        "sum" to "∑",
+        "prod" to "∏",
+        "alpha" to "α",
+        "beta" to "β",
+        "gamma" to "γ",
+        "delta" to "δ",
+        "epsilon" to "ε",
+        "theta" to "θ",
+        "lambda" to "λ",
+        "mu" to "μ",
+        "pi" to "π",
+        "sigma" to "σ",
+        "omega" to "ω"
+    )
+
+    // -------------------------------------------------------------------------
+    // /keys/current
+    // -------------------------------------------------------------------------
+
+    fun parseKeyInfo(jsonString: String, fallbackKey: String = ""): ZoteroKeyInfo {
+        val dto = json.decodeFromString(ZoteroKeyResponseDto.serializer(), jsonString)
+        val userId = dto.userID
+            ?.takeIf { it !is JsonNull }
+            ?.contentOrNull
+            ?.trim()
+            .orEmpty()
+        require(userId.matches(USER_ID_REGEX)) { INVALID_USER_ID_ERROR }
+
+        val username = dto.username?.trim()?.ifEmpty { null }
+            ?: dto.displayName?.trim()?.ifEmpty { null }
+            ?: userId
+        val key = dto.key?.trim()?.ifEmpty { null } ?: fallbackKey.trim()
+
+        val accessObj = dto.access as? JsonObject
+        val userObj = accessObj?.get("user") as? JsonObject
+        val userAccess = userObj?.let {
+            runCatching { json.decodeFromJsonElement<ZoteroPermissionSetDto>(it) }.getOrNull()
+        }
+        val canReadLibrary = userAccess?.library == true
+        val canReadNotes = userAccess?.notes ?: canReadLibrary
+        val userWrite = userAccess?.write == true
+        // Zotero PHP backend may serialize empty `groups` as `[]` instead of `{}`
+        val groupsObj = accessObj?.get("groups") as? JsonObject
+        val groupWrite = groupsObj?.values?.any { element ->
+            (element as? JsonObject)?.get("write").asTruthyFlag()
+        } == true
+        val hasWriteAccess = userWrite || groupWrite
+        val readOnlyVerified = canReadLibrary && !hasWriteAccess
+
+        return ZoteroKeyInfo(
+            userId = userId,
+            username = username,
+            key = key,
+            canReadLibrary = canReadLibrary,
+            canReadNotes = canReadNotes,
+            hasWriteAccess = hasWriteAccess,
+            readOnlyVerified = readOnlyVerified
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{uid}/collections
+    // -------------------------------------------------------------------------
+
+    fun parseCollections(jsonString: String): List<CollectionEntity> =
+        parseCollectionsPage(jsonString).collections
+
+    fun parseCollectionsPage(jsonString: String): ParsedCollectionsPage {
+        if (jsonString.isBlank()) {
+            return ParsedCollectionsPage(emptyList(), rawCount = 0, maxVersion = 0L)
+        }
+        val root = json.parseToJsonElement(jsonString)
+        val elements: List<JsonElement> = when (root) {
+            is JsonArray -> root
+            is JsonObject -> listOf(root)
+            else -> emptyList()
+        }
+
+        val collections = ArrayList<CollectionEntity>(elements.size)
+        var maxVersion = 0L
+
+        for (element in elements) {
+            val envelope = runCatching {
+                json.decodeFromJsonElement<ZoteroCollectionEnvelopeDto>(element)
+            }.getOrNull() ?: continue
+
+            val data = envelope.data
+            val key = envelope.key?.trim()?.ifEmpty { null }
+                ?: data?.key?.trim()?.ifEmpty { null }
+                ?: continue
+            val version = envelope.version ?: data?.version ?: 0L
+            if (version > maxVersion) maxVersion = version
+
+            val name = data?.name?.trim().orEmpty()
+            val rawParentKey = parseParentKey(data?.parentCollection)
+            // Guard against corrupt self-referencing collection cycles.
+            val parentKey = if (rawParentKey == key) null else rawParentKey
+            val isDeleted = data?.deleted.asTruthyFlag()
+
+            collections.add(
+                CollectionEntity(
+                    key = key,
+                    name = name,
+                    parentKey = parentKey,
+                    version = version,
+                    isDeleted = isDeleted
+                )
+            )
+        }
+
+        return ParsedCollectionsPage(
+            collections = collections,
+            rawCount = elements.size,
+            maxVersion = maxVersion
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{uid}/items?format=versions
+    // -------------------------------------------------------------------------
+
+    fun parseItemVersions(jsonString: String): Map<String, Long> {
+        if (jsonString.isBlank()) return emptyMap()
+        val root = json.parseToJsonElement(jsonString)
+        // Zotero PHP backend returns `[]` instead of `{}` when no items changed.
+        val obj = root as? JsonObject ?: return emptyMap()
+        val result = LinkedHashMap<String, Long>(obj.size)
+        for ((key, value) in obj) {
+            val trimmedKey = key.trim()
+            if (trimmedKey.isEmpty()) continue
+            val primitive = value as? JsonPrimitive
+            val version = primitive?.longOrNull
+                ?: primitive?.contentOrNull?.trim()?.toLongOrNull()
+                ?: 0L
+            result[trimmedKey] = version
+        }
+        return result
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{uid}/deleted
+    // -------------------------------------------------------------------------
+
+    fun parseDeleted(jsonString: String): ZoteroDeletedResponseDto {
+        if (jsonString.isBlank()) return ZoteroDeletedResponseDto()
+        val root = json.parseToJsonElement(jsonString)
+        val obj = root as? JsonObject ?: return ZoteroDeletedResponseDto()
+
+        return ZoteroDeletedResponseDto(
+            collections = obj.optStringList("collections"),
+            items = obj.optStringList("items"),
+            searches = obj.optStringList("searches"),
+            tags = obj.optStringList("tags")
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{uid}/items?itemKey=...
+    // -------------------------------------------------------------------------
+
+    fun parseItemsBatch(jsonString: String): ParsedItemsBatch {
+        if (jsonString.isBlank()) return ParsedItemsBatch()
+        val root = json.parseToJsonElement(jsonString)
+        val elements: List<JsonElement> = when (root) {
+            is JsonArray -> root
+            is JsonObject -> listOf(root)
+            else -> emptyList()
+        }
+
+        val items = mutableListOf<ItemEntity>()
+        val itemKeysForRelations = LinkedHashSet<String>()
+        val collectionRefs = LinkedHashSet<ItemCollectionCrossRef>()
+        val tags = mutableListOf<ItemTagEntity>()
+        val attachments = mutableListOf<AttachmentEntity>()
+        val notes = mutableListOf<NoteEntity>()
+        val annotations = mutableListOf<AnnotationEntity>()
+        val failedParseKeys = mutableListOf<String>()
+        val failedParseVersions = mutableMapOf<String, Long>()
+        var failedParseMinVersion = Long.MAX_VALUE
+        var maxVersion = 0L
+
+        fun markParseFailure(key: String, version: Long) {
+            failedParseKeys.add(key)
+            if (version > 0L) {
+                failedParseVersions[key] = version
+                failedParseMinVersion = minOf(failedParseMinVersion, version)
+            }
+        }
+
+        // Records whose envelope/key/version cannot be identified at all. They are never
+        // silently dropped: the batch reports the count so the sync engine can hold its
+        // checkpoint below this chunk and, after repeated failures, quarantine the range.
+        var unidentifiedParseFailures = 0
+
+        for (element in elements) {
+            val envelope = runCatching {
+                json.decodeFromJsonElement<ZoteroItemEnvelopeDto>(element)
+            }.getOrNull()
+            // Fall back to the raw object so a partially malformed `data` block still yields
+            // the identity needed to retry (or quarantine) the exact record.
+            val rawObject = element as? JsonObject
+            val rawData = rawObject?.get("data") as? JsonObject
+            val key = envelope?.key?.trim()?.ifEmpty { null }
+                ?: envelope?.data?.optString("key")?.ifEmpty { null }
+                ?: rawObject?.optString("key")?.ifEmpty { null }
+                ?: rawData?.optString("key")?.ifEmpty { null }
+            val version = (
+                envelope?.version
+                    ?: envelope?.data?.optLong("version")
+                    ?: rawObject?.optLong("version")
+                    ?: rawData?.optLong("version")
+                    ?: 0L
+                ).coerceAtLeast(0L)
+            if (version > maxVersion) maxVersion = version
+
+            val data = envelope?.data ?: rawData
+            if (key == null || data == null) {
+                if (key != null && version > 0L) {
+                    // The record can be named and re-fetched, but not decoded yet.
+                    markParseFailure(key, version)
+                } else {
+                    unidentifiedParseFailures++
+                }
+                continue
+            }
+
+            val itemType = data.optString("itemType")
+            if (itemType.isEmpty()) {
+                // A keyed record that cannot be classified must still hold the checkpoint.
+                markParseFailure(key, version)
+                continue
+            }
+
+            // Zotero PHP backend frequently serializes empty `meta` as `[]` instead of `{}` or `null`.
+            val meta = (envelope?.meta as? JsonObject)?.let { metaObj ->
+                runCatching { json.decodeFromJsonElement<ZoteroItemMetaDto>(metaObj) }.getOrNull()
+            }
+
+            when (itemType.lowercase()) {
+                "attachment" -> {
+                    val parsed = runCatching { parseAttachment(key, version, data) }.getOrNull()
+                    if (parsed != null) attachments.add(parsed) else markParseFailure(key, version)
+                }
+                "note" -> {
+                    val parsed = runCatching { parseNote(key, version, data) }.getOrNull()
+                    if (parsed != null) notes.add(parsed) else markParseFailure(key, version)
+                }
+                "annotation" -> {
+                    val parsed = runCatching { parseAnnotation(key, version, data) }.getOrNull()
+                    if (parsed != null) annotations.add(parsed) else markParseFailure(key, version)
+                }
+                else -> {
+                    val parsed = runCatching {
+                        parseLibraryItem(key, version, itemType, meta, data)
+                    }.getOrNull()
+                    if (parsed == null) {
+                        markParseFailure(key, version)
+                    } else {
+                        items.add(parsed.item)
+                        itemKeysForRelations.add(parsed.item.key)
+                        collectionRefs.addAll(parsed.collectionRefs)
+                        tags.addAll(parsed.tags)
+                    }
+                }
+            }
+        }
+
+        return ParsedItemsBatch(
+            items = items,
+            itemKeysForRelations = itemKeysForRelations.toList(),
+            collectionRefs = collectionRefs.toList(),
+            tags = tags,
+            attachments = attachments,
+            notes = notes,
+            annotations = annotations,
+            maxVersion = maxVersion,
+            rawCount = elements.size,
+            failedParseKeys = failedParseKeys,
+            failedParseVersions = failedParseVersions.toMap(),
+            failedParseMinVersion = if (failedParseMinVersion == Long.MAX_VALUE) 0L else failedParseMinVersion,
+            unidentifiedParseFailureCount = unidentifiedParseFailures
+        )
+    }
+
+    private fun parseLibraryItem(
+        key: String,
+        version: Long,
+        itemType: String,
+        meta: ZoteroItemMetaDto?,
+        data: JsonObject
+    ): ParsedLibraryItem {
+        val title = firstNonBlank(
+            data.optString("title"),
+            data.optString("caseName"),
+            data.optString("nameOfAct"),
+            data.optString("subject"),
+            data.optString("shortTitle")
+        ).ifEmpty { "(Untitled)" }
+
+        val creators = parseCreators(data["creators"])
+        val creatorsJson = if (creators.isEmpty()) {
+            "[]"
+        } else {
+            json.encodeToString(ListSerializer(ZoteroCreatorDto.serializer()), creators)
+        }
+        val creatorsSummary = formatCreatorsSummary(creators, meta?.creatorSummary)
+
+        val rawDate = data.optString("date").ifEmpty { meta?.parsedDate?.trim().orEmpty() }
+        val year = extractYear(
+            meta?.parsedDate,
+            data.optString("date"),
+            data.optString("issueDate"),
+            data.optString("filingDate")
+        )
+
+        val publicationTitle = firstNonBlank(
+            data.optString("publicationTitle"),
+            data.optString("proceedingsTitle"),
+            data.optString("bookTitle"),
+            data.optString("repository"),
+            data.optString("conferenceName"),
+            data.optString("websiteTitle"),
+            data.optString("blogTitle"),
+            data.optString("forumTitle"),
+            data.optString("seriesTitle"),
+            data.optString("institution"),
+            data.optString("university"),
+            data.optString("archive")
+        )
+
+        val extra = data.optRawString("extra").trim()
+        val doi = firstNonBlank(
+            data.optString("DOI"),
+            data.optString("doi"),
+            extractDoiFromExtra(extra)
+        )
+        val citationKey = extractCitationKey(data.optString("citationKey"), extra)
+        val publisher = firstNonBlank(
+            data.optString("publisher"),
+            data.optString("institution"),
+            data.optString("university")
+        )
+
+        val isTrashed = data["deleted"].asTruthyFlag()
+
+        val item = ItemEntity(
+            key = key,
+            itemType = itemType,
+            title = title,
+            creatorsJson = creatorsJson,
+            creatorsSummary = creatorsSummary,
+            date = rawDate,
+            year = year,
+            publicationTitle = publicationTitle,
+            doi = doi,
+            url = data.optString("url"),
+            abstractNote = data.optRawString("abstractNote").trim(),
+            extra = extra,
+            citationKey = citationKey,
+            volume = data.optString("volume"),
+            issue = data.optString("issue"),
+            pages = data.optString("pages"),
+            publisher = publisher,
+            dateAdded = data.optString("dateAdded"),
+            dateModified = data.optString("dateModified").ifEmpty { data.optString("dateAdded") },
+            version = version,
+            deleted = false,
+            isTrashed = isTrashed
+        )
+
+        val collectionRefs = data.optStringList("collections")
+            .map { colKey -> ItemCollectionCrossRef(itemKey = key, collectionKey = colKey) }
+
+        val parsedTags = parseItemTags(key, data["tags"])
+
+        return ParsedLibraryItem(
+            item = item,
+            collectionRefs = collectionRefs,
+            tags = parsedTags
+        )
+    }
+
+    private fun parseAttachment(
+        key: String,
+        version: Long,
+        data: JsonObject
+    ): AttachmentEntity {
+        val parentItemKey = parseParentKey(data["parentItem"])
+        val title = data.optString("title")
+        val linkMode = data.optString("linkMode")
+        val explicitFilename = data.optString("filename")
+        val filename = if (explicitFilename.isNotEmpty()) {
+            explicitFilename
+        } else if (linkMode.equals("linked_file", ignoreCase = true)) {
+            extractBasenameFromPath(data.optString("path"))
+        } else {
+            ""
+        }
+        val contentType = data.optString("contentType")
+        val md5 = data.optString("md5").ifEmpty { null }
+        val mtime = data.optLong("mtime")
+
+        val tagNames = parseTagDtos(data["tags"])
+            .map { it.tag.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val tagsJson = if (tagNames.isEmpty()) {
+            "[]"
+        } else {
+            json.encodeToString(ListSerializer(String.serializer()), tagNames)
+        }
+
+        val isBilingualDual = BilingualPdfDetector.isBilingualDual(filename, tagNames) ||
+            filename.contains(BILINGUAL_FILENAME_SUBSTRING, ignoreCase = true)
+
+        return AttachmentEntity(
+            key = key,
+            parentItemKey = parentItemKey,
+            title = title,
+            filename = filename,
+            contentType = contentType,
+            linkMode = linkMode,
+            md5 = md5,
+            mtime = mtime,
+            tagsJson = tagsJson,
+            isBilingualDual = isBilingualDual,
+            version = version,
+            isDeleted = data["deleted"].asTruthyFlag()
+        )
+    }
+
+    private fun parseNote(
+        key: String,
+        version: Long,
+        data: JsonObject
+    ): NoteEntity {
+        val parentItemKey = parseParentKey(data["parentItem"])
+        val rawHtml = data.optRawString("note")
+        val plainText = htmlToPlainText(rawHtml)
+        val title = extractNoteTitle(plainText)
+        val htmlContent = sanitizeStoredNoteHtml(rawHtml)
+        val dateAdded = data.optString("dateAdded")
+        val dateModified = data.optString("dateModified").ifEmpty { dateAdded }
+
+        return NoteEntity(
+            key = key,
+            parentItemKey = parentItemKey,
+            title = title,
+            htmlContent = htmlContent,
+            plainText = plainText,
+            dateAdded = dateAdded,
+            dateModified = dateModified,
+            version = version,
+            isDeleted = data["deleted"].asTruthyFlag()
+        )
+    }
+
+    /**
+     * Protects SQLite CursorWindow (2 MB per row on Android) against extreme multi-megabyte
+     * HTML notes (including 3-byte UTF-8 CJK notes and embedded raw base64 screenshots).
+     * Bounds stored HTML strictly by UTF-8 byte length ([MAX_STORED_NOTE_HTML_UTF8_BYTES],
+     * 1.0 MB) so `htmlContent` + `plainText` (<= 200 KB UTF-8) never exceed 1.2 MB UTF-8 per row.
+     */
+    private fun sanitizeStoredNoteHtml(rawHtml: String): String {
+        if (utf8ByteLength(rawHtml) <= MAX_STORED_NOTE_HTML_UTF8_BYTES) return rawHtml
+
+        val stripped = stripInlineBase64DataUris(rawHtml)
+        var result = if (stripped.length < rawHtml.length) {
+            OVERSIZED_BASE64_NOTICE_HTML + stripped
+        } else {
+            stripped
+        }
+        if (utf8ByteLength(result) > MAX_STORED_NOTE_HTML_UTF8_BYTES) {
+            val noticeBytes = utf8ByteLength(OVERSIZED_NOTE_TRUNCATED_NOTICE_HTML)
+            val budgetBytes = (MAX_STORED_NOTE_HTML_UTF8_BYTES - noticeBytes).coerceAtLeast(1)
+            result = truncateToUtf8Bytes(result, budgetBytes) + OVERSIZED_NOTE_TRUNCATED_NOTICE_HTML
+        }
+        return result
+    }
+
+    private fun parseAnnotation(
+        key: String,
+        version: Long,
+        data: JsonObject
+    ): AnnotationEntity? {
+        val parentAttachmentKey = parseParentKey(data["parentItem"]) ?: return null
+        val type = data.optString("annotationType").ifEmpty { "highlight" }
+        val text = data.optRawString("annotationText").trim()
+        val comment = data.optRawString("annotationComment").trim()
+        val color = data.optString("annotationColor")
+        val pageLabel = data.optString("annotationPageLabel")
+        val sortIndex = data.optString("annotationSortIndex")
+        val dateModified = data.optString("dateModified").ifEmpty { data.optString("dateAdded") }
+
+        return AnnotationEntity(
+            key = key,
+            parentAttachmentKey = parentAttachmentKey,
+            type = type,
+            text = text,
+            comment = comment,
+            color = color,
+            pageLabel = pageLabel,
+            sortIndex = sortIndex,
+            dateModified = dateModified,
+            version = version,
+            isDeleted = data["deleted"].asTruthyFlag()
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Utility Helpers (also directly unit-testable)
+    // -------------------------------------------------------------------------
+
+    fun formatCreatorsSummary(
+        creators: List<ZoteroCreatorDto>,
+        metaSummary: String? = null
+    ): String {
+        val primary = creators.filter { it.creatorType.equals("author", ignoreCase = true) }
+            .ifEmpty { creators }
+        val names = primary.mapNotNull { creator ->
+            firstNonBlank(
+                creator.lastName.orEmpty(),
+                creator.name.orEmpty(),
+                creator.firstName.orEmpty()
+            ).ifEmpty { null }
+        }
+        return when (names.size) {
+            0 -> metaSummary?.trim().orEmpty()
+            1 -> names[0]
+            2 -> "${names[0]} and ${names[1]}"
+            else -> "${names[0]} et al."
+        }
+    }
+
+    fun extractYear(vararg candidates: String?): String {
+        for (candidate in candidates) {
+            if (candidate.isNullOrBlank()) continue
+            val match = YEAR_REGEX.find(candidate)
+            if (match != null) return match.groupValues[1]
+        }
+        return ""
+    }
+
+    fun extractCitationKey(dataCitationKey: String?, extra: String?): String {
+        val direct = dataCitationKey?.trim().orEmpty()
+        if (direct.isNotEmpty()) return direct
+        if (extra.isNullOrBlank()) return ""
+        for (line in extra.lineSequence()) {
+            val match = CITATION_KEY_EXTRA_REGEX.find(line.trim())
+            if (match != null) {
+                val value = match.groupValues[1].trim()
+                if (value.isNotEmpty()) return value
+            }
+        }
+        return ""
+    }
+
+    /**
+     * Converts Zotero HTML note markup into clean, readable multi-line plain text
+     * suitable for FTS4 indexing and note previews.
+     *
+     * Strips inline `data:...;base64,...` blobs in linear O(n) time before applying
+     * HTML-tag regexes and bounds the result to [MAX_NOTE_PLAIN_TEXT_CHARS] to avoid
+     * OOM and CursorWindow overflow on multi-megabyte notes.
+     */
+    fun htmlToPlainText(html: String): String {
+        if (html.isBlank()) return ""
+
+        val withoutBase64 = stripInlineBase64DataUris(html)
+        val scanInput = if (withoutBase64.length > MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS) {
+            withoutBase64.substring(0, MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS)
+        } else {
+            withoutBase64
+        }
+
+        var text = SCRIPT_STYLE_COMMENT_REGEX.replace(scanInput, "")
+        text = BR_OR_HR_REGEX.replace(text, "\n")
+        text = TABLE_CELL_CLOSE_REGEX.replace(text, " ")
+        text = BLOCK_CLOSE_REGEX.replace(text, "\n")
+        text = BLOCK_OPEN_REGEX.replace(text, "\n")
+        text = ANY_HTML_TAG_REGEX.replace(text, "")
+        text = decodeHtmlEntities(text)
+        text = text.replace("\r\n", "\n").replace('\r', '\n')
+
+        val cleaned = text.lineSequence()
+            .map { line -> HORIZONTAL_WHITESPACE_REGEX.replace(line, " ").trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+
+        return if (utf8ByteLength(cleaned) > MAX_NOTE_PLAIN_TEXT_UTF8_BYTES) {
+            truncateToUtf8Bytes(cleaned, MAX_NOTE_PLAIN_TEXT_UTF8_BYTES)
+        } else {
+            cleaned
+        }
+    }
+
+    /**
+     * Computes exact UTF-8 encoded byte length in O(n) without allocating a ByteArray.
+     */
+    internal fun utf8ByteLength(text: String): Int {
+        var bytes = 0
+        var i = 0
+        val len = text.length
+        while (i < len) {
+            val codePoint = text.codePointAt(i)
+            bytes += when {
+                codePoint <= 0x7F -> 1
+                codePoint <= 0x7FF -> 2
+                codePoint <= 0xFFFF -> 3
+                else -> 4
+            }
+            i += Character.charCount(codePoint)
+        }
+        return bytes
+    }
+
+    /**
+     * Truncates [text] so its UTF-8 encoding is strictly `<= maxBytes` without splitting
+     * any multi-byte UTF-8 sequence or UTF-16 surrogate pair.
+     */
+    internal fun truncateToUtf8Bytes(text: String, maxBytes: Int): String {
+        if (maxBytes <= 0 || text.isEmpty()) return ""
+        var usedBytes = 0
+        var i = 0
+        val len = text.length
+        while (i < len) {
+            val codePoint = text.codePointAt(i)
+            val charCount = Character.charCount(codePoint)
+            val cpBytes = when {
+                codePoint <= 0x7F -> 1
+                codePoint <= 0x7FF -> 2
+                codePoint <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (usedBytes + cpBytes > maxBytes) {
+                return text.substring(0, i)
+            }
+            usedBytes += cpBytes
+            i += charCount
+        }
+        return text
+    }
+
+    /**
+     * Linear-time O(n) scanner that strips inline `data:<mime>;base64,<payload>` URIs
+     * (when payload length >= 64 chars) without regex backtracking on multi-megabyte inputs.
+     */
+    internal fun stripInlineBase64DataUris(input: String): String {
+        if (input.length < MIN_INLINE_BASE64_STRIP_LENGTH + 13) return input
+        val firstHit = input.indexOf("data:", ignoreCase = true)
+        if (firstHit < 0) return input
+
+        val out = StringBuilder(minOf(input.length, 65_536))
+        var cursor = 0
+        var searchFrom = firstHit
+        val len = input.length
+
+        while (searchFrom >= 0 && searchFrom < len) {
+            val headerEndLimit = minOf(len, searchFrom + MAX_DATA_URI_HEADER_CHARS)
+            val base64Marker = input.indexOf(";base64,", startIndex = searchFrom + 5, ignoreCase = true)
+            if (base64Marker < 0 || base64Marker >= headerEndLimit ||
+                hasDataUriHeaderBreak(input, searchFrom + 5, base64Marker)
+            ) {
+                searchFrom = input.indexOf("data:", startIndex = searchFrom + 5, ignoreCase = true)
+                continue
+            }
+
+            val payloadStart = base64Marker + 8
+            var payloadEnd = payloadStart
+            while (payloadEnd < len && isBase64PayloadChar(input[payloadEnd])) {
+                payloadEnd++
+            }
+            val payloadLength = payloadEnd - payloadStart
+            if (payloadLength >= MIN_INLINE_BASE64_STRIP_LENGTH) {
+                out.append(input, cursor, searchFrom)
+                cursor = payloadEnd
+                searchFrom = input.indexOf("data:", startIndex = payloadEnd, ignoreCase = true)
+            } else {
+                searchFrom = input.indexOf("data:", startIndex = payloadEnd, ignoreCase = true)
+            }
+        }
+
+        if (cursor == 0) return input
+        if (cursor < len) {
+            out.append(input, cursor, len)
+        }
+        return out.toString()
+    }
+
+    private fun hasDataUriHeaderBreak(input: String, start: Int, end: Int): Boolean {
+        for (i in start until end) {
+            val ch = input[i]
+            if (ch == '"' || ch == '\'' || ch == '>' || ch == '<' || ch.isWhitespace()) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isBase64PayloadChar(ch: Char): Boolean =
+        (ch in 'A'..'Z') ||
+            (ch in 'a'..'z') ||
+            (ch in '0'..'9') ||
+            ch == '+' ||
+            ch == '/' ||
+            ch == '=' ||
+            ch == '-' ||
+            ch == '_' ||
+            ch == '\n' ||
+            ch == '\r'
+
+    /**
+     * Extracts the first meaningful non-blank line of [plainText] as a note title.
+     */
+    fun extractNoteTitle(
+        plainText: String,
+        maxLength: Int = DEFAULT_NOTE_TITLE_MAX_LEN
+    ): String {
+        if (plainText.isBlank()) return ""
+        val lines = plainText.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        if (lines.isEmpty()) return ""
+
+        val candidate = lines.firstOrNull { line -> line.any { it.isLetterOrDigit() } }
+            ?: lines.first()
+        if (maxLength <= 1 || candidate.length <= maxLength) return candidate
+        return candidate.take(maxLength - 1).trimEnd() + "…"
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Parsing Helpers
+    // -------------------------------------------------------------------------
+
+    private fun parseCreators(element: JsonElement?): List<ZoteroCreatorDto> {
+        val array = element as? JsonArray ?: return emptyList()
+        val result = ArrayList<ZoteroCreatorDto>(array.size)
+        for (entry in array) {
+            val dto = runCatching {
+                json.decodeFromJsonElement<ZoteroCreatorDto>(entry)
+            }.getOrNull() ?: continue
+            val hasName = !dto.lastName.isNullOrBlank() ||
+                !dto.firstName.isNullOrBlank() ||
+                !dto.name.isNullOrBlank()
+            if (hasName) {
+                result.add(dto)
+            }
+        }
+        return result
+    }
+
+    private fun parseTagDtos(element: JsonElement?): List<ZoteroTagDto> {
+        val array = element as? JsonArray ?: return emptyList()
+        val result = ArrayList<ZoteroTagDto>(array.size)
+        for (entry in array) {
+            when (entry) {
+                is JsonObject -> {
+                    val dto = runCatching {
+                        json.decodeFromJsonElement<ZoteroTagDto>(entry)
+                    }.getOrNull()
+                    if (dto != null && dto.tag.isNotBlank()) {
+                        result.add(dto)
+                    }
+                }
+                is JsonPrimitive -> {
+                    if (entry !is JsonNull) {
+                        val raw = entry.contentOrNull?.trim().orEmpty()
+                        if (raw.isNotEmpty()) {
+                            result.add(ZoteroTagDto(tag = raw, type = null))
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        return result
+    }
+
+    private fun parseItemTags(itemKey: String, element: JsonElement?): List<ItemTagEntity> {
+        val dtos = parseTagDtos(element)
+        if (dtos.isEmpty()) return emptyList()
+        val merged = LinkedHashMap<String, Boolean>(dtos.size)
+        for (dto in dtos) {
+            val tagName = dto.tag.trim()
+            if (tagName.isEmpty()) continue
+            val isAutomatic = dto.type == 1
+            val existing = merged[tagName]
+            // Manual tag (isAutomatic == false) takes precedence over automatic tag if duplicated.
+            merged[tagName] = if (existing == null) isAutomatic else (existing && isAutomatic)
+        }
+        return merged.map { (tag, isAutomatic) ->
+            ItemTagEntity(itemKey = itemKey, tag = tag, isAutomatic = isAutomatic)
+        }
+    }
+
+    private fun extractDoiFromExtra(extra: String): String {
+        if (extra.isBlank()) return ""
+        for (line in extra.lineSequence()) {
+            val match = DOI_EXTRA_REGEX.find(line.trim())
+            if (match != null) {
+                val value = match.groupValues[1].trim()
+                if (value.isNotEmpty()) return value
+            }
+        }
+        return ""
+    }
+
+    private fun extractBasenameFromPath(path: String): String {
+        if (path.isBlank()) return ""
+        val withoutPrefix = path.removePrefix("attachments:")
+        return withoutPrefix.substringAfterLast('/').substringAfterLast('\\').trim()
+    }
+
+    /**
+     * Parses Zotero's polymorphic parent reference (`false`, `null`, `""`, or `"KEY12345"`).
+     */
+    private fun parseParentKey(element: JsonElement?): String? {
+        val primitive = element as? JsonPrimitive ?: return null
+        if (primitive is JsonNull || !primitive.isString) return null
+        return primitive.contentOrNull?.trim()?.ifEmpty { null }
+    }
+
+    private fun decodeHtmlEntities(input: String): String {
+        if (!input.contains('&')) return input
+        return HTML_ENTITY_REGEX.replace(input) { match ->
+            val hexGroup = match.groupValues[1]
+            val decGroup = match.groupValues[2]
+            val nameGroup = match.groupValues[3]
+            when {
+                hexGroup.isNotEmpty() -> {
+                    val codePoint = hexGroup.toIntOrNull(16)
+                    if (codePoint != null && Character.isValidCodePoint(codePoint)) {
+                        String(Character.toChars(codePoint))
+                    } else {
+                        match.value
+                    }
+                }
+                decGroup.isNotEmpty() -> {
+                    val codePoint = decGroup.toIntOrNull(10)
+                    if (codePoint != null && Character.isValidCodePoint(codePoint)) {
+                        String(Character.toChars(codePoint))
+                    } else {
+                        match.value
+                    }
+                }
+                nameGroup.isNotEmpty() -> {
+                    NAMED_HTML_ENTITIES[nameGroup]
+                        ?: NAMED_HTML_ENTITIES[nameGroup.lowercase()]
+                        ?: match.value
+                }
+                else -> match.value
+            }
+        }
+    }
+
+    private fun firstNonBlank(vararg values: String): String {
+        for (value in values) {
+            val trimmed = value.trim()
+            if (trimmed.isNotEmpty()) return trimmed
+        }
+        return ""
+    }
+
+    private fun JsonElement?.asTruthyFlag(): Boolean {
+        val primitive = this as? JsonPrimitive ?: return false
+        if (primitive is JsonNull) return false
+        primitive.booleanOrNull?.let { return it }
+        primitive.intOrNull?.let { return it != 0 }
+        val text = primitive.contentOrNull?.trim() ?: return false
+        return text.equals("true", ignoreCase = true) || text == "1"
+    }
+
+    private fun JsonObject.optString(key: String): String {
+        val primitive = this[key] as? JsonPrimitive ?: return ""
+        if (primitive is JsonNull) return ""
+        if (!primitive.isString && primitive.booleanOrNull == false) return ""
+        return primitive.contentOrNull?.trim().orEmpty()
+    }
+
+    private fun JsonObject.optRawString(key: String): String {
+        val primitive = this[key] as? JsonPrimitive ?: return ""
+        if (primitive is JsonNull) return ""
+        if (!primitive.isString && primitive.booleanOrNull == false) return ""
+        return primitive.contentOrNull.orEmpty()
+    }
+
+    private fun JsonObject.optLong(key: String): Long? {
+        val primitive = this[key] as? JsonPrimitive ?: return null
+        if (primitive is JsonNull) return null
+        return primitive.longOrNull ?: primitive.contentOrNull?.trim()?.toLongOrNull()
+    }
+
+    private fun JsonObject.optStringList(key: String): List<String> {
+        val array = this[key] as? JsonArray ?: return emptyList()
+        val result = LinkedHashSet<String>(array.size)
+        for (element in array) {
+            val primitive = element as? JsonPrimitive ?: continue
+            if (primitive is JsonNull) continue
+            val value = primitive.contentOrNull?.trim().orEmpty()
+            if (value.isNotEmpty()) result.add(value)
+        }
+        return result.toList()
+    }
+}

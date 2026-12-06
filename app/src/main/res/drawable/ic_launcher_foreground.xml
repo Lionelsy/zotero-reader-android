@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Folio Fetch: two open pages with the bookmark acting as the single warm accent.
+         Every path stays inside the 66 dp circular safe zone so launchers that crop to a
+         circle or squircle do not clip the page corners. -->
+    <path
+        android:fillColor="#FAF7F0"
+        android:pathData="M31,37C31,34.8 32.8,33 35,33L51,33C52.1,33 53,33.9 53,35L53,71C53,72.1 52.1,73 51,73L35,73C32.8,73 31,71.2 31,69Z" />
+    <path
+        android:fillColor="#ECE5D8"
+        android:pathData="M77,37C77,34.8 75.2,33 73,33L57,33C55.9,33 55,33.9 55,35L55,71C55,72.1 55.9,73 57,73L73,73C75.2,73 77,71.2 77,69Z" />
+    <!-- Open-book gutter. Two pixels of navy separate the pages; a soft beige crease
+         keeps the shape readable when the icon is rendered at 24 dp. -->
+    <path
+        android:fillColor="#C6BCA9"
+        android:pathData="M53.4,35L54.6,35L54.6,71L53.4,71Z" />
+    <!-- Editorial text rules: abstract marks, never readable glyphs. -->
+    <path
+        android:fillColor="#1E3959"
+        android:pathData="M36,42L48,42L48,44L36,44Z" />
+    <path
+        android:fillColor="#627894"
+        android:pathData="M36,49L47,49L47,51L36,51Z" />
+    <path
+        android:fillColor="#627894"
+        android:pathData="M36,56L45,56L45,58L36,58Z" />
+    <path
+        android:fillColor="#627894"
+        android:pathData="M60,49L72,49L72,51L60,51Z" />
+    <path
+        android:fillColor="#627894"
+        android:pathData="M60,56L71,56L71,58L60,58Z" />
+    <path
+        android:fillColor="#627894"
+        android:pathData="M60,63L68,63L68,65L60,65Z" />
+    <!-- Vermilion bookmark; the notch is the only "fetch" gesture needed. -->
+    <path
+        android:fillColor="#C84B31"
+        android:pathData="M65,30L71,30L71,44L68,40.5L65,44Z" />
+</vector>

@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      English mirror of app/src/main/res/values/strings_viewmodel.xml: same names, same order, same
+      placeholders. Checked by ResourceParityTest.
+      - Apostrophes and double quotes are escaped as \' and \"; quotes are straight, not curly.
+      - The ellipsis (…), the middle dot (·) and the en dash are typographic symbols shared with the
+        Chinese default; there is no CJK punctuation or full-width form.
+      - Numbered placeholders only (%1$s, %2$s); a literal percent sign is written as %%.
+      - One <string> per line, no rich-text tags; a <plurals> carries both one and other.
+    -->
+
+    <!-- Navigation filter titles (NavigationFilter.displayTitle) -->
+    <string name="viewmodel_navigation_all_items">All items</string>
+    <string name="viewmodel_navigation_unread">Unread items</string>
+    <string name="viewmodel_navigation_recently_read">Recently read</string>
+    <string name="viewmodel_navigation_cached_offline">Cached offline</string>
+    <string name="viewmodel_navigation_all_notes">All notes</string>
+
+    <!-- Sort menu (ItemSortOrder.label) -->
+    <string name="viewmodel_sort_date_added">Recently added</string>
+    <string name="viewmodel_sort_year_desc">Publication year</string>
+    <string name="viewmodel_sort_title_asc">Title A–Z</string>
+
+    <!-- Zotero key validation state (ZoteroKeyValidationUiState.Validating) -->
+    <string name="viewmodel_zotero_key_validating">Verifying…</string>
+
+    <!-- Collection prefetch result summary (prefetchSummary) -->
+    <plurals name="viewmodel_prefetch_summary_available">
+        <item quantity="one">%1$s available offline (cache %2$s + local folder %3$s)</item>
+        <item quantity="other">%1$s available offline (cache %2$s + local folder %3$s)</item>
+    </plurals>
+    <plurals name="viewmodel_prefetch_summary_evicted">
+        <item quantity="one">%1$s evicted to stay within the cache limit</item>
+        <item quantity="other">%1$s evicted to stay within the cache limit</item>
+    </plurals>
+    <plurals name="viewmodel_prefetch_summary_failed">
+        <item quantity="one">%1$s failed</item>
+        <item quantity="other">%1$s failed</item>
+    </plurals>
+    <string name="viewmodel_prefetch_summary_separator">"; "</string>
+    <string name="viewmodel_prefetch_summary_header">\"%1$s\" %2$s</string>
+
+    <!-- Generic recovery notice and list/detail load failures -->
+    <string name="viewmodel_coroutine_recovered">Something went wrong, but it\'s been recovered. If this keeps happening, check the diagnostics in Settings.</string>
+    <string name="viewmodel_library_load_failed">Couldn\'t load the item list. Reopen the app.</string>
+    <string name="viewmodel_item_details_unavailable">The details for this item can\'t be read right now. Select it again.</string>
+
+    <!-- OneDrive sign-in callback handling -->
+    <string name="viewmodel_onedrive_finishing_sign_in">Finishing OneDrive sign-in…</string>
+    <string name="viewmodel_onedrive_stale_result_cleared">A OneDrive sign-in started before the clear was ignored, and the sign-in info was cleared again.</string>
+    <string name="viewmodel_microsoft_account">Microsoft account</string>
+    <string name="viewmodel_onedrive_connected">OneDrive connected: %1$s</string>
+    <string name="viewmodel_onedrive_stale_result_ignored">A OneDrive sign-in started before the clear was ignored.</string>
+    <string name="viewmodel_onedrive_sign_in_cancelled">OneDrive sign-in canceled.</string>
+    <string name="viewmodel_onedrive_paste_link_hint">Paste the link from the browser address bar first.</string>
+    <string name="viewmodel_onedrive_busy">Another sign-in result is being processed. One moment…</string>
+    <string name="viewmodel_onedrive_not_callback_link">No sign-in link was recognized. Copy the full address that starts with zoterood://oauth/callback.</string>
+
+    <!-- Note load failure -->
+    <string name="viewmodel_note_unavailable">This note may have been deleted or can\'t be read right now.</string>
+
+    <!-- Local folder unavailable explanations (showLocalFolderUnavailable) -->
+    <string name="viewmodel_local_folder_permission_revoked">Read access to the local folder \"%1$s\" is no longer valid. Re-select the folder in Settings (or sign in to OneDrive).</string>
+    <string name="viewmodel_local_folder_unavailable">The local folder \"%1$s\" can\'t be accessed right now (access is still granted, but its provider is unavailable or the folder has moved). Re-select the folder in Settings.</string>
+    <string name="viewmodel_local_folder_direct_unreadable">The system doesn\'t allow reading the local folder \"%1$s\". Re-select it in Settings (or sign in to OneDrive).</string>
+    <string name="viewmodel_local_folder_checking">Checking local folder permissions. Try again later.</string>
+    <string name="viewmodel_local_folder_temporarily_unavailable">The local folder is temporarily unavailable. Re-select the folder in Settings (or sign in to OneDrive).</string>
+    <string name="viewmodel_action_open_settings">Go to Settings</string>
+
+    <!-- Attachments and external open -->
+    <string name="viewmodel_attachment_switch_failed">Failed to switch attachment</string>
+    <string name="viewmodel_external_pdf_prepare_failed">Couldn\'t prepare the PDF for opening in an external app.</string>
+    <string name="viewmodel_external_pdf_reader_not_found">No external PDF reader found</string>
+    <string name="viewmodel_attachment_source_local_folder">Local folder</string>
+    <string name="viewmodel_attachment_source_local_folder_mirror">Local folder</string>
+    <string name="viewmodel_attachment_reloaded">Reloaded (%1$s): %2$s</string>
+    <string name="viewmodel_attachment_reload_failed">Reload failed (%1$s)</string>
+    <string name="viewmodel_pdf_cache_removed">Cleared offline cache for this PDF</string>
+    <string name="viewmodel_pdf_cache_absent">This PDF has no offline cache.</string>
+    <string name="viewmodel_external_link_failed">Couldn\'t open the external link.</string>
+
+    <!-- Offline caching task -->
+    <string name="viewmodel_prefetch_already_running">An offline caching task is already in progress.</string>
+    <string name="viewmodel_prefetch_failed">Offline caching failed</string>
+    <string name="viewmodel_prefetch_cancelled">Offline caching canceled</string>
+
+    <!-- Zotero key save and sync -->
+    <string name="viewmodel_zotero_key_change_blocked_sync">A sync is in progress. Change the API key after it finishes.</string>
+    <string name="viewmodel_zotero_key_paste_hint">Paste your Zotero API key first.</string>
+    <string name="viewmodel_zotero_key_read_only_verified">Read-only verified</string>
+    <string name="viewmodel_zotero_key_saved_with_write_access">Saved (write access detected; a read-only key is recommended)</string>
+    <string name="viewmodel_zotero_connected">Zotero connected: %1$s · %2$s</string>
+    <string name="viewmodel_zotero_key_validation_failed">API key verification failed. Check your network connection or the key\'s permissions.</string>
+    <string name="viewmodel_zotero_key_switch_blocked_sync">A sync is in progress. Change the API key after it finishes.</string>
+    <string name="viewmodel_zotero_key_switching_account">Switching account…</string>
+    <string name="viewmodel_zotero_key_missing">Set up your Zotero API key in Settings first</string>
+    <string name="viewmodel_zotero_sync_failed">Zotero sync failed</string>
+    <string name="viewmodel_action_retry">Retry</string>
+    <string name="viewmodel_sync_full_refetch_abandoned">Discarded the unfinished re-fetch. To run it again, use \"%1$s\" in Settings.</string>
+
+    <!-- OneDrive and local folder setting results -->
+    <string name="viewmodel_onedrive_path_saved">OneDrive path saved</string>
+    <string name="viewmodel_local_folder_disabled">Stopped using the local folder. PDFs will be downloaded from OneDrive.</string>
+    <string name="viewmodel_local_folder_connected">Local folder connected. PDFs will be read from the local copy first when opened.</string>
+    <string name="viewmodel_action_reselect_folder">Re-select</string>
+    <string name="viewmodel_local_folder_disabled_cleared">Stopped using the local folder. PDFs will be downloaded from OneDrive.</string>
+    <string name="viewmodel_onedrive_client_id_required">Enter your Azure app ID first.</string>
+    <string name="viewmodel_onedrive_signed_out">Signed out of OneDrive</string>
+
+    <!-- Prerequisites for importing a configuration -->
+    <string name="viewmodel_config_import_blocked_sync">A sync is in progress. Import a configuration after it finishes.</string>
+    <string name="viewmodel_config_import_blocked_key_validation">Verifying the Zotero API key. Import a configuration after it finishes.</string>
+    <string name="viewmodel_config_import_blocked_pending_switch">Confirm or cancel the Zotero API key change before importing a configuration.</string>
+    <string name="viewmodel_config_import_blocked_sign_in">OneDrive sign-in is in progress. Finish or cancel it first.</string>
+
+    <!-- Cache limit and clearing the cache -->
+    <plurals name="viewmodel_cache_limit_updated">
+        <item quantity="one">Cache limit updated. %1$s older PDF was removed automatically.</item>
+        <item quantity="other">Cache limit updated. %1$s older PDFs were removed automatically.</item>
+    </plurals>
+    <plurals name="viewmodel_pdf_cache_cleared">
+        <item quantity="one">Offline cache cleared (%1$s file removed)</item>
+        <item quantity="other">Offline cache cleared (%1$s files removed)</item>
+    </plurals>
+
+    <!-- Clear all data -->
+    <string name="viewmodel_clear_aborted_writers">Clearing was aborted: background tasks couldn\'t be stopped. Try again, or restart the app and clear again.</string>
+    <string name="viewmodel_clear_aborted_sync">Clearing was aborted: the sync couldn\'t be stopped. Try again, or restart the app and clear again.</string>
+    <string name="viewmodel_clear_aborted_oauth">Clearing was aborted: a sign-in callback is still being processed. Try again later.</string>
+    <string name="viewmodel_clear_start_refused">Clear all did not start: the clear-all progress could not be saved. Check the device storage and try again.</string>
+    <string name="viewmodel_clear_resumed_complete">Finished the clear all that was interrupted last time: sign-in info, folder access, the local library and PDFs are all deleted.</string>
+    <string name="viewmodel_clear_note_remains">The record of this clear could not be deleted: the next time the app starts it will clear everything once more, including anything you sign in to or sync before then.</string>
+    <string name="viewmodel_clear_step_release_folder_grant">Release folder access</string>
+    <string name="viewmodel_clear_step_sign_out_onedrive">Sign out of OneDrive</string>
+    <string name="viewmodel_clear_step_clear_credentials">Clear sign-in info</string>
+    <string name="viewmodel_clear_credentials_may_remain">Credentials may still remain on disk</string>
+    <string name="viewmodel_clear_step_clear_pdf_cache">Clear offline cache</string>
+    <string name="viewmodel_clear_step_clear_library">Clear local library</string>
+    <plurals name="viewmodel_clear_suffix_pdfs">
+        <item quantity="one">, and removed %1$s offline PDF</item>
+        <item quantity="other">, and removed %1$s offline PDFs</item>
+    </plurals>
+    <string name="viewmodel_clear_success">Cleared all sign-in info, folder access, and local library data%1$s</string>
+    <string name="viewmodel_clear_problem_credentials">Clearing sign-in info (%1$s)</string>
+    <string name="viewmodel_clear_problem_separator">", "</string>
+    <string name="viewmodel_clear_incomplete">Clearing didn\'t finish completely: %1$s; background tasks have been stopped. Try again, or restart the app and clear again.</string>
+
+    <!-- First-run/setup guide actions -->
+    <string name="viewmodel_action_open_settings_hint">Go to Settings</string>
+    <string name="viewmodel_action_open_settings_onedrive">Go to Settings</string>
+
+    <!-- Attachment failure prefix composition; the "Go to Settings" action is decided by exception type (attachmentFailureNeedsOneDriveSettings), never by message text -->
+    <string name="viewmodel_attachment_load_failed">Couldn\'t load the attachment. Check the OneDrive connection and path configuration.</string>
+    <string name="viewmodel_attachment_failure_with_prefix">%1$s: %2$s</string>
+    <string name="viewmodel_action_reselect_folder_attachment">Re-select</string>
+    <string name="viewmodel_action_open_settings_attachment">Go to Settings</string>
+
+    <!-- Fixed hints shared with the main input area -->
+    <string name="viewmodel_clearing_in_progress">Clearing local data. One moment…</string>
+    <string name="viewmodel_config_import_account_mismatch">This backup belongs to a different Zotero account. Local data is only cleared after you confirm; import it again and confirm.</string>
+    <string name="viewmodel_detail_selection_loading">Loading the selected item. Try again later.</string>
+    <string name="viewmodel_annotation_attachment_unavailable">The PDF for this annotation is unavailable</string>
+    <string name="viewmodel_onedrive_not_signed_in">OneDrive sign-in isn\'t finished yet. Go to Settings, sign in to OneDrive, then try again.</string>
+    <string name="viewmodel_onedrive_source_not_configured">No PDF source is connected yet. Go to Settings, enter your OneDrive app ID, and sign in (items and notes aren\'t affected).</string>
+
+    <!-- OAuthBrowserLauncher: browser display names and chooser title -->
+    <string name="viewmodel_oauth_browser_vivo">vivo Browser</string>
+    <string name="viewmodel_oauth_browser_vivo_legacy">vivo Browser (older version)</string>
+    <string name="viewmodel_oauth_chooser_title">Choose a browser to open the Microsoft sign-in page</string>
+
+    <!-- ZoteroOdApp: callback rejection reasons and sign-in failure -->
+    <string name="viewmodel_oauth_rejection_not_our_callback">This link isn\'t a sign-in result for this app (it should start with zoterood://oauth/callback).</string>
+    <string name="viewmodel_oauth_rejection_no_session">No OneDrive sign-in is in progress, or the last one started more than 10 minutes ago. Tap \"Sign in to OneDrive\" first, then paste the latest link.</string>
+    <string name="viewmodel_oauth_rejection_expired">This sign-in started more than 10 minutes ago. Tap \"Sign in to OneDrive\" again to retry.</string>
+    <string name="viewmodel_oauth_rejection_state_mismatch">The link doesn\'t match this sign-in (you may have copied an old link). Tap \"Sign in to OneDrive\" again and copy the latest address as soon as you\'re done.</string>
+    <string name="viewmodel_onedrive_sign_in_failed">OneDrive sign-in verification failed. Try again.</string>
+    <string name="viewmodel_onedrive_sign_in_failed_unexpected">OneDrive sign-in verification failed. Try again.</string>
+
+    <!-- MainScreen: reader accessibility titles, local folder picker, and OneDrive PDF switch hints -->
+    <string name="viewmodel_reader_pane_title_note">Full-screen note reading</string>
+    <string name="viewmodel_reader_pane_title_pdf">PDF reader</string>
+    <string name="viewmodel_local_folder_not_selected">No local folder has been chosen yet. Expand \"Local PDF folder (optional)\" on the Settings → OneDrive card to choose one.</string>
+    <string name="viewmodel_local_folder_unreadable">The previously selected local folder can\'t be read right now (its access may have lapsed). Re-select it in Settings or sign in to OneDrive instead.</string>
+    <string name="viewmodel_local_folder_kept">The previously selected local folder was kept</string>
+    <string name="viewmodel_local_folder_busy">A sync or clear is in progress. Choose the local folder after it finishes.</string>
+    <string name="viewmodel_onedrive_busy_connect">A sync or clear is in progress. Connect OneDrive after it finishes.</string>
+    <string name="viewmodel_onedrive_client_id_missing">Enter your Azure app ID (Client ID) in Settings first, then tap \"Sign in to OneDrive\".</string>
+    <string name="viewmodel_pane_title_settings">Settings</string>
+    <string name="viewmodel_pdf_switch_unnamed_target">Another PDF</string>
+    <string name="viewmodel_pdf_switch_downloading_total">Downloading %1$s · %2$s / %3$s</string>
+    <string name="viewmodel_pdf_switch_downloading">Downloading %1$s · %2$s</string>
+    <string name="viewmodel_pdf_switch_reading_local">Reading local copy %1$s…</string>
+    <string name="viewmodel_pdf_switch_fetching_onedrive">Fetching %1$s from OneDrive…</string>
+    <string name="viewmodel_pdf_switch_cancel">Cancel switch</string>
+    <string name="viewmodel_onedrive_no_browser">No browser is available, so the OneDrive sign-in page can\'t be opened.</string>
+    <string name="viewmodel_onedrive_launch_failed">Couldn\'t start OneDrive sign-in.</string>
+</resources>

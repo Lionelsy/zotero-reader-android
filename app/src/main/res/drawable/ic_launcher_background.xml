@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Deep academic navy field; the diagonal keeps the flat icon from looking dead
+         at large sizes without introducing a gradient that is hard to reproduce. -->
+    <path
+        android:fillColor="#162B44"
+        android:pathData="M0,0h108v108h-108z" />
+    <path
+        android:fillColor="#1E3959"
+        android:pathData="M0,70L108,30L108,108L0,108Z" />
+    <path
+        android:fillColor="#26476E"
+        android:pathData="M0,68.5L108,28.5L108,31.5L0,71.5Z" />
+</vector>
