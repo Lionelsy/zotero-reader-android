@@ -147,6 +147,53 @@ enum class ItemSortOrder {
     }
 }
 
+/** Where a list view was picked; the rule for the search term depends on it. */
+internal enum class FilterSelectionOrigin {
+    /** A view in the sidebar: the term stays, to apply to the view selected next. */
+    SIDEBAR,
+
+    /** A collection or tag chip on the detail pane: the term goes with the jump. */
+    DETAIL_PANE_CHIP
+}
+
+/**
+ * What the list pane is showing or is about to show: the view that backs the list, the search
+ * term as typed into the box, and the item selected in the detail pane.
+ *
+ * Only the typed term is held here: the applied one is derived from it (`appliedSearchQuery`), so
+ * there is a single term to change when the list moves to another view.
+ */
+internal data class ListSelection(
+    val filter: NavigationFilter,
+    val searchQuery: String,
+    val selectedItemKey: String?
+)
+
+/**
+ * Pure, so both rules are unit-tested.
+ *
+ * A jump from the detail pane's collection or tag chips starts the tapped list with no search
+ * term. The list is searched for any non-empty applied term (`resolveListSource` returns
+ * [ListSource.SEARCH]), so a jump that kept the term showed the search results the user was
+ * leaving instead of the tapped collection or tag. Clearing the typed term is enough for both
+ * search values: the applied one follows it, and an empty term skips the debounce
+ * (`applySearchDebounce`), so a term still waiting to be applied cannot arrive after the jump.
+ *
+ * A sidebar view switch keeps the term: it is meant to apply to the view selected next. Both
+ * kinds of selection drop the selected item, which only makes sense while it is in the list beside
+ * it; a sidebar switch to the view already shown is the same list and keeps everything.
+ */
+internal fun ListSelection.afterSelectingFilter(
+    filter: NavigationFilter,
+    origin: FilterSelectionOrigin
+): ListSelection = when (origin) {
+    FilterSelectionOrigin.DETAIL_PANE_CHIP ->
+        copy(filter = filter, searchQuery = "", selectedItemKey = null)
+
+    FilterSelectionOrigin.SIDEBAR ->
+        if (this.filter == filter) this else copy(filter = filter, selectedItemKey = null)
+}
+
 /**
  * What a list was loaded for: the filter, the applied search and, for a list that follows the
  * sort order, that order. Another one of these is another list (another collection, tag or
@@ -1606,14 +1653,24 @@ class MainViewModel(
     // Navigation, Filtering & Search Actions
     // -------------------------------------------------------------------------
 
+    private fun listSelection(): ListSelection = ListSelection(
+        filter = _navigationFilter.value,
+        searchQuery = _searchQuery.value,
+        selectedItemKey = _selectedItemKey.value
+    )
+
+    private fun applyListSelection(selection: ListSelection) {
+        // The term goes first: no list may be loaded for the new view with the previous search
+        // term still applied. For a chip jump this is what makes the tapped collection or tag
+        // show its whole list instead of the search results on screen before.
+        _searchQuery.value = selection.searchQuery
+        _navigationFilter.value = selection.filter
+        _selectedItemKey.value = selection.selectedItemKey
+    }
+
     fun selectFilter(filter: NavigationFilter) {
-        if (_navigationFilter.value != filter) {
-            // The detail pane on medium/expanded layouts only makes sense while the selected
-            // item is visible in the current list; switching filters otherwise leaves a stale
-            // item on the right with no selected row.
-            _selectedItemKey.value = null
-        }
-        _navigationFilter.value = filter
+        // The sidebar keeps the search term: it applies to the view selected next.
+        applyListSelection(listSelection().afterSelectingFilter(filter, FilterSelectionOrigin.SIDEBAR))
     }
 
     fun resetToAllItems() {
@@ -1623,10 +1680,15 @@ class MainViewModel(
     }
 
     fun selectCollectionByEntity(collection: CollectionEntity) {
-        _selectedItemKey.value = null
-        _navigationFilter.value = NavigationFilter.Collection(
-            collectionKey = collection.key,
-            collectionName = collection.name
+        // A jump from the detail pane's collection chip: another list, without the old search.
+        applyListSelection(
+            listSelection().afterSelectingFilter(
+                filter = NavigationFilter.Collection(
+                    collectionKey = collection.key,
+                    collectionName = collection.name
+                ),
+                origin = FilterSelectionOrigin.DETAIL_PANE_CHIP
+            )
         )
         // Jumping to a nested collection (e.g. from a paper's collection chip) must reveal its
         // ancestor chain in the sidebar, including ancestors the user had collapsed before.
@@ -1656,8 +1718,13 @@ class MainViewModel(
     }
 
     fun selectTag(tag: String) {
-        _selectedItemKey.value = null
-        _navigationFilter.value = NavigationFilter.Tag(tag)
+        // A jump from the detail pane's tag chip: another list, without the old search.
+        applyListSelection(
+            listSelection().afterSelectingFilter(
+                filter = NavigationFilter.Tag(tag),
+                origin = FilterSelectionOrigin.DETAIL_PANE_CHIP
+            )
+        )
     }
 
     fun toggleCollectionExpanded(collectionKey: String) {

@@ -6,11 +6,13 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Source-level wiring tests for the query/list performance rules. The behavioural halves are
- * covered by:
+ * Source-level wiring tests for the query/list rules. They stay source-level because the wiring
+ * they pin needs Room, the Application or Compose to run. The behavioural halves are covered by:
  * - `NoteSummarySearchSqlTest` (runs the production notes-search SQL on sqlite-jdbc)
  * - `LastReadAtWriteCoalescerTest` (pause/leave write coalescing with virtual time)
  * - `SyncProjectionCoalescingTest` (`coalesceDuringSync` burst/dedupe semantics)
+ * - `ListSelectionNavigationTest` (a detail-pane chip jump clears the search term; a sidebar
+ *   view switch keeps it)
  */
 class QueryListWiringTest {
 
@@ -169,5 +171,76 @@ class QueryListWiringTest {
             "private fun noteSummariesForQuery"
         )
         assertTrue("notes list must coalesce during sync", notes.contains(".coalesceDuringSync(syncRunning)"))
+    }
+
+    @Test
+    fun detailPaneChipJumpsClearTheSearchWhileASidebarSwitchKeepsIt() {
+        val viewModel = source("ui/MainViewModel.kt")
+
+        // `ListSelectionNavigationTest` proves what each origin does to the term and the
+        // selection; what is pinned here is that every route uses the right origin, and that the
+        // resulting selection's term really reaches the search state.
+        val collectionJump = blockBetween(
+            viewModel,
+            "    fun selectCollectionByEntity(collection: CollectionEntity) {",
+            "    fun selectTag(tag: String) {"
+        )
+        assertTrue(
+            "the collection chip jump must use the origin that clears the search term",
+            collectionJump.contains("FilterSelectionOrigin.DETAIL_PANE_CHIP")
+        )
+        val tagJump = blockBetween(
+            viewModel,
+            "    fun selectTag(tag: String) {",
+            "    fun toggleCollectionExpanded(collectionKey: String) {"
+        )
+        assertTrue(
+            "the tag chip jump must use the origin that clears the search term",
+            tagJump.contains("FilterSelectionOrigin.DETAIL_PANE_CHIP")
+        )
+        val sidebarSwitch = blockBetween(
+            viewModel,
+            "    fun selectFilter(filter: NavigationFilter) {",
+            "    fun resetToAllItems() {"
+        )
+        assertTrue(
+            "a sidebar view switch must use the origin that keeps the search term",
+            sidebarSwitch.contains("FilterSelectionOrigin.SIDEBAR")
+        )
+        val selectionApplier = blockBetween(
+            viewModel,
+            "    private fun applyListSelection(selection: ListSelection) {",
+            "    fun selectFilter(filter: NavigationFilter) {"
+        )
+        assertTrue(
+            "the selection's term must reach the search state, or a chip jump would keep filtering",
+            selectionApplier.contains("_searchQuery.value = selection.searchQuery")
+        )
+
+        // The panes reach exactly those actions: the detail pane's chips the two jumps above, the
+        // sidebar selectFilter.
+        val mainScreen = source("ui/MainScreen.kt")
+        val detailChips = blockBetween(
+            mainScreen,
+            "                onSelectCollection = { collection ->",
+            "                onOpenUrl = { url ->"
+        )
+        assertTrue(
+            "the detail pane's collection chip must reach the jump that clears the term",
+            detailChips.contains("viewModel.selectCollectionByEntity(collection)")
+        )
+        assertTrue(
+            "the detail pane's tag chip must reach the jump that clears the term",
+            detailChips.contains("viewModel.selectTag(tag)")
+        )
+        val sidebar = blockBetween(
+            mainScreen,
+            "                onSelectFilter = { filter ->",
+            "                onToggleCollectionExpand = viewModel::toggleCollectionExpanded,"
+        )
+        assertTrue(
+            "the sidebar's view switch must reach selectFilter, which keeps the term",
+            sidebar.contains("viewModel.selectFilter(filter)")
+        )
     }
 }
