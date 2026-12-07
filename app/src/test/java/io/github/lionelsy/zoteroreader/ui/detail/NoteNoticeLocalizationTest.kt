@@ -137,4 +137,25 @@ class NoteNoticeLocalizationTest {
         assertTrue(fallback.contains(truncatedNotice(english)))
         assertFalse(fallback.contains("部分超大内嵌图片"))
     }
+
+    @Test
+    fun thePlainTextFallbackKeepsANoticeStoredPastItsBoundedPrefix() {
+        // The parser appends the truncation notice to the end of a stored note; a real oversized
+        // note can be far larger than the plain-text fallback's 200,000-character prefix.
+        val body = "<p>" + "x".repeat(200_000) + "</p>"
+
+        val markerFallback = htmlToSafePlainTextFallback(
+            body + NoteStoredNotice.TRUNCATED_END_MARKER,
+            english
+        )
+        assertTrue(markerFallback.contains(truncatedNotice(english)))
+        assertFalse(markerFallback.contains("data-zoterood-note-notice"))
+
+        val legacyFallback = htmlToSafePlainTextFallback(
+            body + "<p><em>（笔记内容过大，已安全截断尾部以保障移动端稳定显示）</em></p>",
+            english
+        )
+        assertTrue(legacyFallback.contains(truncatedNotice(english)))
+        assertFalse(legacyFallback.contains("笔记内容过大"))
+    }
 }

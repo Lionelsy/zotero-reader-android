@@ -23,7 +23,9 @@ import java.io.File
  * The copy-mismatch dialog's wiring is checked here for the same reason: recognising
  * `LocalMirrorCopyMismatchException` happens inside the ViewModel's open coroutine (it needs an
  * Application for the manager and the clear-epoch/request ownership), and the dialog itself is
- * Compose. The decisions beneath it run for real:
+ * Compose. Which entry point surfaces the mismatch is decided in those same coroutines: the
+ * primary reader open must ask for it, while external open and the in-reader switch must keep the
+ * cache-or-Graph fallback, so that split is pinned here. The decisions beneath it run for real:
  * - `LocalCopyMismatchActionTest` pins which buttons a folder-only or OneDrive setup sees;
  * - `UnverifiedLocalCopyTest` pins the "仍打开" copy's location, bytes and the absence of any
  *   cache metadata on the manager.
@@ -247,6 +249,40 @@ class AttachmentSourceWiringTest {
             "each of the three actions needs a 48dp touch target",
             3,
             dialogBlock.split("heightIn(min = 48.dp)").size - 1
+        )
+    }
+
+    @Test
+    fun onlyTheReadersPrimaryOpenAsksAboutAChecksumMismatch() {
+        // The dialog decision lives in the ViewModel's open coroutines, which need an Application
+        // and the clear-epoch/request ownership; the resolver and manager behavior below it are
+        // covered by the other tests in this class and `UnverifiedLocalCopyTest`.
+        val viewModel = source("ui/MainViewModel.kt")
+        val openBlock = blockAfter(viewModel, "private fun openAttachmentInReader(", maxChars = 8_000)
+        assertTrue(
+            "the primary reader open must request the mismatch to be surfaced",
+            openBlock.contains("resolveAttachmentFile(attachment, reportLocalCopyMismatch = true)")
+        )
+
+        val externalBlock = blockAfter(viewModel, "fun openAttachmentExternally(", maxChars = 3_000)
+        assertTrue(
+            "external open must keep the cache-or-Graph fallback instead of failing on a mismatch",
+            externalBlock.contains("val result = resolveAttachmentFile(attachment)")
+        )
+        val switchBlock = blockAfter(viewModel, "fun switchPdfAttachmentInReader(", maxChars = 9_000)
+        assertTrue(
+            "the in-reader switch must keep the cache-or-Graph fallback too",
+            switchBlock.contains("val result = resolveAttachmentFile(latestTarget)")
+        )
+
+        val manager = source("data/onedrive/OneDriveFileManager.kt")
+        assertTrue(
+            "the generic service entry must swallow the mismatch and fall back",
+            manager.contains("surfaceLocalCopyMismatch = false")
+        )
+        assertTrue(
+            "the primary open needs its own entry point that surfaces the mismatch",
+            manager.contains("suspend fun ensureCachedAttachmentForReader(")
         )
     }
 }

@@ -432,9 +432,10 @@ internal fun attachmentFailureNeedsOneDriveSettings(error: Throwable?): Boolean 
  * says. [LocalMirrorCopyMismatchException] belongs here too: the folder holds the attachment but
  * contradicts Zotero's checksum, and only the user can replace that copy.
  *
- * The reader's open entry handles that one type before this decision, to offer "仍打开" /
- * "改从 OneDrive 重新下载". Every other entry point (external open, in-reader switch, a prefetch
- * report) still shows the folder-picker snackbar.
+ * The reader's primary open handles that one type before this decision, to offer "仍打开" /
+ * "改从 OneDrive 重新下载". External open and in-reader switch never let it reach this decision:
+ * their resolver ignores an unverified mirror copy and falls back to the verified cache or
+ * Graph, so this branch is left to the folder-only path, which has no fallback.
  */
 internal fun attachmentFailureIsLocalFolderProblem(error: Throwable?): Boolean = when (error) {
     is LocalMirrorPermissionRevokedException,
@@ -2127,7 +2128,7 @@ class MainViewModel(
             attachmentKey = attachment.key
         ) {
             try {
-                val result = resolveAttachmentFile(attachment)
+                val result = resolveAttachmentFile(attachment, reportLocalCopyMismatch = true)
                 result.onSuccess { file ->
                     publishOpenedPdfSession(
                         request = request,
@@ -2371,8 +2372,16 @@ class MainViewModel(
     /**
      * Resolves the attachment from the source the user actually configured. A folder-only setup
      * (no OneDrive token/account) must never fall through to a Graph download.
+     *
+     * [reportLocalCopyMismatch] is set only by the reader's primary open, which turns a
+     * [LocalMirrorCopyMismatchException] into the "仍打开" / "改从 OneDrive 重新下载" dialog. The
+     * external-reader and in-reader-switch entry points keep their previous behavior: a copy that
+     * contradicts Zotero's checksum is ignored and the verified cache or Graph serves the file.
      */
-    private suspend fun resolveAttachmentFile(attachment: AttachmentEntity): Result<File> {
+    private suspend fun resolveAttachmentFile(
+        attachment: AttachmentEntity,
+        reportLocalCopyMismatch: Boolean = false
+    ): Result<File> {
         val localOnly = !hasOneDriveSource() && hasLocalFolderSource()
         if (localOnly) {
             val manager = deps.oneDriveFiles as? OneDriveFileManager
@@ -2381,7 +2390,12 @@ class MainViewModel(
                 )
             return manager.ensureLocalMirrorAttachment(attachment)
         }
-        return deps.oneDriveFiles.ensureCachedAttachment(attachment)
+        val manager = deps.oneDriveFiles as? OneDriveFileManager
+        return if (reportLocalCopyMismatch && manager != null) {
+            manager.ensureCachedAttachmentForReader(attachment)
+        } else {
+            deps.oneDriveFiles.ensureCachedAttachment(attachment)
+        }
     }
 
     /** Local-source failure copy: always points at the folder, never at OneDrive sign-in. */
@@ -4127,20 +4141,18 @@ class MainViewModel(
      * FTS stays one MATCH query on the full query (its tokenizer already requires every word),
      * unless the query needs more tokens than one MATCH may carry: then
      * `LibraryQueryHelpers.buildFtsMatchQuery` returns empty and the per-word LIKE intersection
-     * is the whole search, so no word is silently dropped. The LIKE side applies the same token
-     * cap and is skipped entirely beyond it, instead of running one scan per word. Both projections
+     * is the whole search, so no word is silently dropped. The word cap is checked once, before
+     * either side runs: an FTS MATCH tokenizes differently from the whitespace-separated words,
+     * so past the cap it could still return rows after the LIKE side was skipped. Both projections
      * carry `creatorsJson` so a hit on a second or third author can be labelled even though
      * `creatorsSummary` hides that name.
      */
     private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {
-        val safeQuery = query.trim().take(LibraryQueryHelpers.MAX_LIKE_QUERY_LENGTH)
-        val ftsQuery = LibraryQueryHelpers.buildFtsMatchQuery(safeQuery)
+        val safeQuery = query.trim()
         val split = LibraryQueryHelpers.splitSearchTerms(safeQuery)
-        val likeFlow: Flow<List<ItemSearchListRow>> = if (split.exceedsLimit) {
-            flowOf(emptyList())
-        } else {
-            likeRowsForTerms(split.terms)
-        }
+        if (split.exceedsLimit) return flowOf(emptyList())
+        val ftsQuery = LibraryQueryHelpers.buildFtsMatchQuery(safeQuery)
+        val likeFlow: Flow<List<ItemSearchListRow>> = likeRowsForTerms(split.terms)
         val snapshotFlow: Flow<SearchRowsSnapshot> = if (ftsQuery.isBlank()) {
             likeFlow.map { likeResults -> searchRowsSnapshot(likeResults, emptyList(), safeQuery) }
         } else {

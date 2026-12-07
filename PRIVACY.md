@@ -150,9 +150,9 @@ PDF 缓存在应用私有目录 files/pdf_cache/，按附件 Key 分目录。下
 
 从本地镜像打开外部阅读器时，如果文件不在 FileProvider 覆盖范围内，应用会把它复制到 files/pdf_cache/external_preview/；这个副本同样计入缓存统计，并参与 LRU 清理。
 
-例外的临时副本：本地文件夹由系统文件选择器授权时，如果其中的副本与 Zotero 记录的校验值（MD5）不一致，应用不会把它写进 files/pdf_cache/；如果你在提示里选择“仍打开”，应用会把这一个文件复制到应用私有缓存目录（cacheDir）下的 unverified_local_copies/，再把这份临时副本交给阅读器。它不是缓存数据：不计入缓存统计，不出现在“已缓存离线”里，不写入附件表的缓存路径和 ETag，也不参与 LRU 清理；它可能被系统清理，下次打开同一附件时会重新校验。选择“改从 OneDrive 重新下载”时，应用从 OneDrive 重新下载并写入缓存，不会读取这份临时副本。
+例外的临时副本：本地文件夹由系统文件选择器授权时，如果其中的副本与 Zotero 记录的校验值（MD5）不一致，应用不会把它保留为 files/pdf_cache/ 里的缓存副本；复制过程会先写该目录下的 .part 临时文件，校验不一致时立即删除这个 .part。如果你在提示里选择“仍打开”，应用会把这一个文件复制到应用私有缓存目录（cacheDir）下的 unverified_local_copies/，再把这份临时副本交给阅读器。它不是缓存数据：不计入缓存统计，不出现在“已缓存离线”里，不写入附件表的缓存路径和 ETag，也不参与 LRU 清理；它可能被系统清理，下次打开同一附件时会重新校验。选择“改从 OneDrive 重新下载”时，应用从 OneDrive 重新下载并写入缓存，不会读取这份临时副本。
 
-“清空离线缓存”只删除 files/pdf_cache/ 下的文件并重置附件缓存标记，保留书目、笔记、批注和阅读进度。
+“清空离线缓存”只删除 files/pdf_cache/ 下的文件、cacheDir/unverified_local_copies/ 里的“仍打开”临时副本，并重置附件缓存标记，保留书目、笔记、批注和阅读进度。
 
 ### 5.3 本地文件夹授权（SAF）
 
@@ -266,14 +266,14 @@ Zotero 笔记的 HTML 在本地 WebView 中渲染。应用禁用 JavaScript、�
 
 ### 10.1 清空离线缓存
 
-设置页的“清空离线缓存”只删除 files/pdf_cache/ 下的 PDF 和外部预览副本，并重置附件缓存标记；不会删除书目、笔记、批注、阅读进度、凭据或本地文件夹授权。
+设置页的“清空离线缓存”只删除 files/pdf_cache/ 下的 PDF 和外部预览副本、cacheDir/unverified_local_copies/ 里的“仍打开”临时副本，并重置附件缓存标记；不会删除书目、笔记、批注、阅读进度、凭据或本地文件夹授权。
 
 ### 10.2 清除全部数据
 
 设置页的“清除全部数据”会先取消正在进行的同步和预取、关闭阅读器，然后：
 
 - 尝试释放本应用持有的所有 SAF 持久 URI 权限；
-- 删除 files/pdf_cache/ 中的全部文件并重置附件缓存标记；
+- 删除 files/pdf_cache/ 中的全部文件、cacheDir/unverified_local_copies/ 里的“仍打开”临时副本，并重置附件缓存标记；
 - 删除 Room 数据库所有表中的数据（包括 FTS 索引和同步状态），并执行 WAL 截断与 VACUUM。数据库文件和表结构保留；
 - 退出 OneDrive 本地会话；
 - 清空加密存储中的 Zotero API Key、OneDrive access_token/refresh_token、PKCE 状态和 Microsoft 账号邮箱/显示名；

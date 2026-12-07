@@ -196,6 +196,26 @@ class UnverifiedLocalCopyTest {
         assertFalse("nothing may be left behind", keyDir().exists() && keyDir().listFiles().orEmpty().isNotEmpty())
     }
 
+    @Test
+    fun clearUnverifiedLocalCopiesDeletesEveryTemporaryCopyAndLeavesTheCacheAlone() = runBlocking {
+        val cached = File(File(cacheDir, KEY).apply { mkdirs() }, "Paper.pdf")
+            .apply { writeBytes(cachedBytes) }
+        manager.stageUnverifiedLocalCopy(KEY, "Paper.pdf", isPdf = true) {
+            ByteArrayInputStream(localBytes)
+        }
+        manager.stageUnverifiedLocalCopy("KEY00002", "Other.pdf", isPdf = true) {
+            ByteArrayInputStream(localBytes)
+        }
+
+        val deleted = manager.clearUnverifiedLocalCopies()
+
+        assertEquals("both temporary copies are counted", 2, deleted)
+        assertTrue("no 仍打开 copy may survive the wipe", snapshot(unverifiedDir).isEmpty())
+        assertFalse(unverifiedDir.exists())
+        assertTrue("files/pdf_cache is the cache wipe's business, not this hook's", cached.exists())
+        assertArrayEquals(cachedBytes, cached.readBytes())
+    }
+
     private companion object {
         const val KEY = "KEY00001"
     }

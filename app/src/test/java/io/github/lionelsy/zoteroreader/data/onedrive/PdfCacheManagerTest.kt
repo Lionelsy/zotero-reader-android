@@ -146,6 +146,49 @@ class PdfCacheManagerTest {
     }
 
     @Test
+    fun clearAllCache_alsoDeletesTheReadersTemporaryCopies() = runBlocking {
+        val cached = createCachedAttachment(key = "CACHE1", itemKey = "ITEMC", sizeBytes = 100, lastOpenedAt = 1L)
+        val unverifiedDir = tempFolder.newFolder("unverified_local_copies")
+        val staged = File(File(unverifiedDir, "CACHE1").apply { mkdirs() }, "Paper.pdf")
+            .apply { writeBytes(ByteArray(64)) }
+        var clearCalls = 0
+        val fileService = object : OneDriveFileService, UnverifiedLocalCopyWiper {
+            override val downloadStates: StateFlow<Map<String, DownloadState>> =
+                MutableStateFlow(emptyMap())
+
+            override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
+                Result.failure(IllegalStateException("not used"))
+
+            override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
+                ensureCachedAttachment(attachment)
+
+            override fun cancelDownload(attachmentKey: String) = Unit
+
+            override suspend fun clearUnverifiedLocalCopies(): Int {
+                clearCalls++
+                val files = unverifiedDir.walkTopDown().filter { it.isFile }.toList()
+                val deleted = files.count { it.delete() }
+                unverifiedDir.deleteRecursively()
+                return deleted
+            }
+        }
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = fileService,
+            strings = strings
+        )
+
+        val clearedCount = manager.clearAllCache()
+
+        assertEquals("the wipe must report the cache file and the temporary copy", 2, clearedCount)
+        assertEquals("the temporary-copy wipe hook must run exactly once", 1, clearCalls)
+        assertFalse(cached.exists())
+        assertFalse("a 仍打开 copy must not survive a cache wipe", staged.exists())
+    }
+
+    @Test
     fun prefetchCollection_fetchesSubcollectionPdfsSequentiallyAndReportsProgress() = runBlocking {
         val att1 = AttachmentEntity(key = "P1", parentItemKey = "I1", filename = "a.pdf", contentType = "application/pdf")
         val att2 = AttachmentEntity(key = "P2", parentItemKey = "I2", filename = "b.pdf", contentType = "application/pdf")

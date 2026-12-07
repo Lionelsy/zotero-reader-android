@@ -367,7 +367,6 @@ object LibraryQueryHelpers {
      */
     private val FTS_UNSAFE_REGEX = Regex("""[^\p{L}\p{N}]+""")
     private val FTS_RESERVED_OPERATORS = setOf("AND", "OR", "NOT", "NEAR")
-    private val QUERY_TERM_SEPARATOR_REGEX = Regex("""\s+""")
 
     /**
      * A query split into the words a multi-word LIKE search requires.
@@ -533,33 +532,46 @@ object LibraryQueryHelpers {
      * Splits a user query into the words a multi-word LIKE search requires.
      *
      * Whitespace separates words, so "世界模型 检索" and "adaptive decoding" are both two words.
-     * The words are trimmed and deduplicated case-insensitively. Every word is kept: the per-word
-     * results are intersected, so dropping a word would weaken the "every word must match" rule.
-     * The whole query is bounded to [MAX_LIKE_QUERY_LENGTH] characters, which also keeps a long
-     * paste from starting an unbounded number of SQL queries. A blank query (or one that is only
-     * whitespace) yields no words and therefore no search.
+     * The words are trimmed, deduplicated case-insensitively and each bounded to
+     * [MAX_LIKE_QUERY_LENGTH] characters. Every word is kept: the per-word results are
+     * intersected, so dropping a word would weaken the "every word must match" rule. A blank
+     * query (or one that is only whitespace) yields no words and therefore no search.
      *
      * After deduplication, a query with more than [MAX_FTS_TOKENS] words is reported through
      * [SearchTermSplit.exceedsLimit] instead of being cut to the first [MAX_FTS_TOKENS]: the item
      * and notes searches run one LIKE query per word, so a huge paste would otherwise fan out into
-     * dozens of full-table scans. The caller must then show no rows. [SearchTermSplit.terms] still
-     * holds the words within the [MAX_LIKE_QUERY_LENGTH] bound, so a search caller must check the
-     * flag before passing that list to the per-word queries.
+     * dozens of full-table scans. The count is taken over every whitespace-separated word of the
+     * whole query, not of a total-length-truncated prefix, so many long words cannot hide behind
+     * a total-length truncation. The caller must show no rows when the flag is set;
+     * [SearchTermSplit.terms] still holds the words seen up to and including the one that crossed
+     * the cap.
      */
     fun splitSearchTerms(rawQuery: String): SearchTermSplit {
-        val bounded = rawQuery.trim().take(MAX_LIKE_QUERY_LENGTH)
-        if (bounded.isEmpty()) return SearchTermSplit(emptyList(), exceedsLimit = false)
+        val trimmed = rawQuery.trim()
+        if (trimmed.isEmpty()) return SearchTermSplit(emptyList(), exceedsLimit = false)
         val seen = LinkedHashSet<String>()
         val terms = ArrayList<String>()
-        for (part in QUERY_TERM_SEPARATOR_REGEX.split(bounded)) {
-            val cleaned = part.trim()
+        var index = 0
+        while (index < trimmed.length) {
+            while (index < trimmed.length && isQueryTermSeparator(trimmed[index])) index++
+            val start = index
+            while (index < trimmed.length && !isQueryTermSeparator(trimmed[index])) index++
+            if (start == index) break
+            val cleaned = trimmed.substring(start, index).trim().take(MAX_LIKE_QUERY_LENGTH)
             if (cleaned.isEmpty()) continue
             if (seen.add(cleaned.lowercase())) {
                 terms.add(cleaned)
+                if (terms.size > MAX_FTS_TOKENS) {
+                    return SearchTermSplit(terms, exceedsLimit = true)
+                }
             }
         }
-        return SearchTermSplit(terms, exceedsLimit = terms.size > MAX_FTS_TOKENS)
+        return SearchTermSplit(terms, exceedsLimit = false)
     }
+
+    /** The same separators as a regex `\s+`, checked character by character. */
+    private fun isQueryTermSeparator(ch: Char): Boolean =
+        ch == ' ' || ch == '\t' || ch == '\n' || ch == '\u000B' || ch == '\u000C' || ch == '\r'
 
     /**
      * Keeps the rows whose [key] appears in every one of [lists], preserving the order (and the

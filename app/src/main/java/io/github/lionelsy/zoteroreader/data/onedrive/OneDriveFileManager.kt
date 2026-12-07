@@ -407,6 +407,17 @@ interface PrefetchFileResolver {
 }
 
 /**
+ * Optional wipe hook for the reader's "仍打开" copies, which deliberately live outside
+ * `files/pdf_cache/` (`cacheDir/unverified_local_copies/`). [PdfCacheManager] calls it as part of
+ * `clearAllCache`, so "清除全部数据" and every other cache wipe do not leave unverified PDF bytes
+ * behind.
+ */
+interface UnverifiedLocalCopyWiper {
+    /** Deletes every staged "仍打开" copy and returns the number of files removed. */
+    suspend fun clearUnverifiedLocalCopies(): Int
+}
+
+/**
  * Keeps [OneDriveFileService.downloadStates] honest after a file disappears or a cache operation
  * removes it: a `Cached` entry may only survive while its file is still a readable regular file.
  */
@@ -1112,7 +1123,7 @@ class OneDriveFileManager internal constructor(
      */
     unverifiedCopyDirOverride: File? = null
 ) : OneDriveFileService, DownloadQuiescer, AttachmentResolutionProvenance, PrefetchFileResolver, DownloadStateSynchronizer,
-    CachedDigestMemoInvalidator {
+    CachedDigestMemoInvalidator, UnverifiedLocalCopyWiper {
 
     constructor(
         context: Context,
@@ -1207,8 +1218,24 @@ class OneDriveFileManager internal constructor(
             attachment = attachment,
             recordOpen = true,
             protectedAttachmentKeys = emptySet(),
-            // The reader asks the user what to do with a local copy that contradicts Zotero's
-            // checksum instead of silently replacing the local source with a download.
+            // Any other entry point (external reader, in-reader switch) keeps the pre-dialog
+            // behavior: a copy that contradicts Zotero's checksum is treated as no usable mirror
+            // file, and the already-verified app cache or Graph decides.
+            surfaceLocalCopyMismatch = false
+        )
+
+    /**
+     * The reader's primary open. Identical to [ensureCachedAttachment] except that a local-folder
+     * copy whose checksum contradicts Zotero's is surfaced as [LocalMirrorCopyMismatchException],
+     * so the UI can offer "仍打开" / "改从 OneDrive 重新下载" instead of quietly downloading over
+     * the user's chosen local source. A readable app-private copy still wins, because it is
+     * already verified local data.
+     */
+    suspend fun ensureCachedAttachmentForReader(attachment: AttachmentEntity): Result<File> =
+        resolveCachedAttachment(
+            attachment = attachment,
+            recordOpen = true,
+            protectedAttachmentKeys = emptySet(),
             surfaceLocalCopyMismatch = true
         )
 
@@ -1583,6 +1610,35 @@ class OneDriveFileManager internal constructor(
         } catch (t: Throwable) {
             Result.failure(t)
         }
+    }
+
+    /**
+     * Deletes the "仍打开" copies under [unverifiedCopyDir]. Called by [PdfCacheManager] during a
+     * cache wipe, so these files do not outlive "清除全部数据" just because they are not cache
+     * state. The directory itself is removed too; the next "仍打开" recreates it.
+     */
+    override suspend fun clearUnverifiedLocalCopies(): Int = withContext(ioDispatcher) {
+        val root = unverifiedCopyDir
+        if (!root.exists() || !root.isDirectory) return@withContext 0
+        var deleted = 0
+        for (child in root.listFiles().orEmpty()) {
+            deleted += deleteUnverifiedCopyRecursively(child)
+        }
+        runCatching { root.delete() }
+        deleted
+    }
+
+    private fun deleteUnverifiedCopyRecursively(target: File): Int {
+        var count = 0
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { child ->
+                count += deleteUnverifiedCopyRecursively(child)
+            }
+            target.delete()
+        } else if (target.isFile && target.delete()) {
+            count++
+        }
+        return count
     }
 
     override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> {

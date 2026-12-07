@@ -88,6 +88,12 @@ class QueryListWiringTest {
                 combined.contains("if (split.exceedsLimit)") &&
                 combined.contains("likeRowsForTerms(split.terms)")
         )
+        val capIndex = combined.indexOf("if (split.exceedsLimit)")
+        val ftsIndex = combined.indexOf("libraryDao.searchItemListRowsFts(ftsQuery)")
+        assertTrue(
+            "the word cap must short-circuit before the FTS MATCH too, so no rows come back past it",
+            capIndex >= 0 && ftsIndex > capIndex
+        )
 
         val like = blockBetween(
             viewModel,

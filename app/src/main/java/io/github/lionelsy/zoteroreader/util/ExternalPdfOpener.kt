@@ -219,6 +219,12 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
          * everywhere — a raw space or newline would let a crafted link smuggle extra header lines
          * into the mail intent — and the whole link is capped at [MAX_MAILTO_URL_CHARS]. The scheme
          * is lowercased, so `MAILTO:` reaches mail apps that match the scheme literally.
+         *
+         * Percent-encoded bytes are judged after decoding: mail apps decode the address before
+         * composing the headers, so `%0d%0a` in the recipient part is as dangerous as a raw
+         * newline, and `%20` there decodes to a space the address grammar does not allow. The
+         * query is checked for encoded control characters too (`%0d%0aBcc:`); an encoded space in
+         * `?subject=Paper%20request` stays valid.
          */
         internal fun normalizeSafeMailtoUrl(raw: String): String? {
             val trimmed = raw.trim()
@@ -229,10 +235,49 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
                 ch.code < 0x20 || ch.code == 0x7F || ch.isWhitespace()
             }
             if (hasUnsafeChars) return null
+            if (hasPercentEncodedControlChars(rest)) return null
             val recipients = rest.substringBefore('?')
             if (recipients.isEmpty()) return null
-            if (recipients.split(',').any { !MAILTO_RECIPIENT_REGEX.matches(it) }) return null
+            val decodedRecipients = decodePercentBytes(recipients) ?: return null
+            if (decodedRecipients.any { ch ->
+                    ch.code < 0x20 || ch.code == 0x7F || ch.isWhitespace()
+                }
+            ) {
+                return null
+            }
+            if (decodedRecipients.split(',').any { !MAILTO_RECIPIENT_REGEX.matches(it) }) return null
             return MAILTO_SCHEME_PREFIX + rest
+        }
+
+        /** Percent-decodes [value], or returns null when a `%` is not followed by two hex digits. */
+        private fun decodePercentBytes(value: String): String? {
+            if (!value.contains('%')) return value
+            val decoded = StringBuilder(value.length)
+            var index = 0
+            while (index < value.length) {
+                val ch = value[index]
+                if (ch == '%') {
+                    if (index + 2 >= value.length) return null
+                    val byte = value.substring(index + 1, index + 3).toIntOrNull(16) ?: return null
+                    decoded.append(byte.toChar())
+                    index += 3
+                } else {
+                    decoded.append(ch)
+                    index++
+                }
+            }
+            return decoded.toString()
+        }
+
+        /** True when [value] carries a percent-encoded CR, LF, tab, DEL or other control byte. */
+        private fun hasPercentEncodedControlChars(value: String): Boolean {
+            var index = value.indexOf('%')
+            while (index >= 0 && index + 2 < value.length) {
+                val byte = value.substring(index + 1, index + 3).toIntOrNull(16)
+                if (byte != null && (byte < 0x20 || byte == 0x7F)) return true
+                index = value.indexOf('%', index + 3)
+            }
+            return false
         }
     }
 }

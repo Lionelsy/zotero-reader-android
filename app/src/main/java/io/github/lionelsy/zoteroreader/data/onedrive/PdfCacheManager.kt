@@ -425,6 +425,12 @@ class PdfCacheManager internal constructor(
                         deletedCount += deleteRecursivelyCountingRegularFiles(child)
                     }
                 }
+                // "仍打开" copies live outside files/pdf_cache/ on purpose, but they are still
+                // local PDF bytes; a wipe must not leave them behind. The service owns their
+                // directory and the count, so this class keeps only the ordering and the lock.
+                deletedCount += (fileService as? UnverifiedLocalCopyWiper)
+                    ?.clearUnverifiedLocalCopies()
+                    ?: 0
                 metadataStore.clearAllAttachmentCaches()
                 metadataStore.refreshAllItemAttachmentFlags()
                 (fileService as? CachedDigestMemoInvalidator)?.invalidateAllCachedDigests()

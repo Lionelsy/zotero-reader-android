@@ -55,7 +55,6 @@ class LibrarySearchTermsTest {
 
     @Test
     fun splitSearchTerms_keepsAQueryAtTheFtsTokenCap() {
-        // Short words keep all 32 inside MAX_LIKE_QUERY_LENGTH, which is applied before the count.
         val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS).map { "w$it" }
         val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
 
@@ -71,6 +70,26 @@ class LibrarySearchTermsTest {
         // The full list stays available so "too many" is not confused with "no words".
         assertEquals(words, split.terms)
         assertTrue(split.exceedsLimit)
+    }
+
+    @Test
+    fun splitSearchTerms_countsLongWordsPastTheOldTotalLengthBound() {
+        // 33 words of 20 characters are more than 200 characters together, so a total-length
+        // truncation used to hide the last word and skip the cap entirely.
+        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS + 1).map { "w${it}".padEnd(20, 'x') }
+        val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
+
+        assertEquals(words, split.terms)
+        assertTrue(split.exceedsLimit)
+    }
+
+    @Test
+    fun splitSearchTerms_keepsEveryWordBelowTheCapEvenWhenTheQueryIsLong() {
+        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS).map { "w${it}".padEnd(20, 'x') }
+        val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
+
+        assertEquals(words, split.terms)
+        assertFalse(split.exceedsLimit)
     }
 
     @Test

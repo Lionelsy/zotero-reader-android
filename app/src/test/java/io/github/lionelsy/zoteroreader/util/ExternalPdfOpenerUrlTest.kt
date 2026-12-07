@@ -89,6 +89,14 @@ class ExternalPdfOpenerUrlTest {
             "mailto:author @example.org",
             "mailto:author@example.org\nBcc:evil@example.org",
             "mailto:author@example.org?body=line1\r\nBcc:x@example.org",
+            // A mail app percent-decodes the URI before composing its headers, so an encoded
+            // newline in the address is a header injection like a raw one.
+            "mailto:a%0d%0aBcc:evil@example.org",
+            "mailto:a%0D%0ABcc:evil@example.org",
+            "mailto:author@example.org%0ASubject:hello",
+            // An encoded space in the address decodes to a space the address grammar rejects.
+            "mailto:a%20@example.org",
+            "mailto:author%20@example.org",
             "https://example.org/paper",
             "mailto:" + "a".repeat(2048) + "@example.org"
         )

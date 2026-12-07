@@ -1226,8 +1226,9 @@ private fun sanitizeTagSegment(tag: String, darkTheme: Boolean): String {
             val rawHref = match.groupValues[1].ifEmpty {
                 match.groupValues[2].ifEmpty { match.groupValues[3] }
             }
-            if (isAllowedNoteHref(rawHref)) {
-                "href=\"${escapeAttrValue(rawHref.trim())}\""
+            val safeHref = normalizedAllowedNoteHref(rawHref)
+            if (safeHref != null) {
+                "href=\"${escapeAttrValue(safeHref)}\""
             } else {
                 ""
             }
@@ -1251,17 +1252,24 @@ private fun sanitizeTagSegment(tag: String, darkTheme: Boolean): String {
         }
 }
 
-private fun isAllowedNoteHref(rawHref: String): Boolean {
+/**
+ * Returns the href to store for [rawHref], or null when the click gate would reject it.
+ *
+ * The stored value is the normalized one, not the raw attribute: whitespace is removed before
+ * validation, and writing the raw value would leave a link that passed here but that
+ * [isSafeNoteExternalNavigationUrl] rejects when tapped. A `mailto:` is returned as the opener's
+ * normalized form, so what the note displays is exactly what the mail intent receives.
+ */
+private fun normalizedAllowedNoteHref(rawHref: String): String? {
     val normalized = decodeMinimalEntities(rawHref)
         .filterNot { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
-    if (normalized.isEmpty() || normalized.length > 4096) return false
+    if (normalized.isEmpty() || normalized.length > 4096) return null
     val lower = normalized.lowercase(Locale.US)
     return when {
-        lower.startsWith("https://") || lower.startsWith("http://") -> {
-            isSafeNoteExternalNavigationUrl(normalized)
-        }
-        lower.startsWith("mailto:") -> ExternalPdfOpener.normalizeSafeMailtoUrl(normalized) != null
-        else -> false
+        lower.startsWith("https://") || lower.startsWith("http://") ->
+            normalized.takeIf { isSafeNoteExternalNavigationUrl(it) }
+        lower.startsWith("mailto:") -> ExternalPdfOpener.normalizeSafeMailtoUrl(normalized)
+        else -> null
     }
 }
 
@@ -1309,8 +1317,9 @@ private fun escapeAttrValue(value: String): String {
 }
 
 internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): String {
-    val sanitized = sanitizeNoteHtml(rawHtml.take(MAX_FALLBACK_PLAIN_CHARS), strings = strings)
-    return localizeNoteNotices(sanitized, strings, plainText = true)
+    val visibleHtml = rawHtml.take(MAX_FALLBACK_PLAIN_CHARS)
+    val sanitized = sanitizeNoteHtml(visibleHtml, strings = strings)
+    val text = localizeNoteNotices(sanitized, strings, plainText = true)
         .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
         .replace(Regex("""</(?:p|div|li|h[1-6]|blockquote|tr)>""", RegexOption.IGNORE_CASE), "\n")
         .replace(HTML_TAG_STRIP_REGEX, "")
@@ -1322,6 +1331,12 @@ internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): 
         .replace("&amp;", "&", ignoreCase = true)
         .replace(Regex("""\n{3,}"""), "\n\n")
         .trim()
+    // The parser appends the truncation notice to the very end of the stored note, which on a
+    // large note lies beyond this fallback's bounded prefix. Keep that sentence instead of
+    // dropping it with the tail; there is nothing to append when the prefix already showed it.
+    val trailingNotices = noteNoticeSentencesMissedBy(visibleHtml, rawHtml, strings)
+    if (trailingNotices.isEmpty()) return text
+    return (listOf(text).filter { it.isNotEmpty() } + trailingNotices).joinToString("\n\n")
 }
 
 // Older versions stored these Chinese sentences inside NoteEntity.htmlContent. They are matched
@@ -1331,15 +1346,35 @@ private const val LEGACY_OVERSIZED_INLINE_IMAGES_HTML =
 private const val LEGACY_NOTE_TRUNCATED_END_HTML =
     "<p><em>（笔记内容过大，已安全截断尾部以保障移动端稳定显示）</em></p>" // not-ui-text: 只用于识别旧版本存库的提示，显示文案来自字符串资源
 
+/** One notice the parser may store in `htmlContent`, with its older Chinese form and copy. */
+private class StoredNoteNotice(
+    val marker: String,
+    val legacyHtml: String,
+    val textResId: Int
+)
+
+private val STORED_NOTE_NOTICES = listOf(
+    StoredNoteNotice(
+        NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER,
+        LEGACY_OVERSIZED_INLINE_IMAGES_HTML,
+        R.string.reader_note_oversized_inline_images_notice
+    ),
+    StoredNoteNotice(
+        NoteStoredNotice.TRUNCATED_END_MARKER,
+        LEGACY_NOTE_TRUNCATED_END_HTML,
+        R.string.reader_note_oversized_truncated_notice
+    )
+)
+
 /**
  * Replaces the language-neutral markers stored in [NoteEntity.htmlContent] — and the Chinese
  * sentences older versions stored in their place — with copy in the current UI language.
  *
  * Both display paths run this after sanitization: [buildEditorialNoteHtml] asks for a paragraph,
  * [htmlToSafePlainTextFallback] asks for the bare sentence (its later tag stripping would remove
- * any markup). Author text that happens to equal a legacy sentence is localized too; that is a
- * harmless rewording, and it keeps a genuinely stored notice from ever being shown in the wrong
- * language.
+ * any markup) and appends the notices its bounded prefix leaves out. Author text that happens to
+ * equal a legacy sentence is localized too; that is a harmless rewording, and it keeps a
+ * genuinely stored notice from ever being shown in the wrong language.
  */
 internal fun localizeNoteNotices(
     html: String,
@@ -1347,23 +1382,35 @@ internal fun localizeNoteNotices(
     plainText: Boolean = false
 ): String {
     if (html.isEmpty()) return html
-    return html
-        .replace(
-            NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER,
-            noteNoticeCopy(R.string.reader_note_oversized_inline_images_notice, strings, plainText)
-        )
-        .replace(
-            LEGACY_OVERSIZED_INLINE_IMAGES_HTML,
-            noteNoticeCopy(R.string.reader_note_oversized_inline_images_notice, strings, plainText)
-        )
-        .replace(
-            NoteStoredNotice.TRUNCATED_END_MARKER,
-            noteNoticeCopy(R.string.reader_note_oversized_truncated_notice, strings, plainText)
-        )
-        .replace(
-            LEGACY_NOTE_TRUNCATED_END_HTML,
-            noteNoticeCopy(R.string.reader_note_oversized_truncated_notice, strings, plainText)
-        )
+    var localized = html
+    for (notice in STORED_NOTE_NOTICES) {
+        val copy = noteNoticeCopy(notice.textResId, strings, plainText)
+        localized = localized
+            .replace(notice.marker, copy)
+            .replace(notice.legacyHtml, copy)
+    }
+    return localized
+}
+
+/**
+ * Sentences for the notices [full] holds but [visiblePrefix] does not. Only notices stored after
+ * the plain-text fallback's character bound can be in that position, so the prefix is never
+ * shown twice.
+ */
+private fun noteNoticeSentencesMissedBy(
+    visiblePrefix: String,
+    full: String,
+    strings: AppStrings
+): List<String> {
+    if (full.length <= visiblePrefix.length) return emptyList()
+    return STORED_NOTE_NOTICES
+        .filter { notice ->
+            val stored = full.contains(notice.marker) || full.contains(notice.legacyHtml)
+            val shown = visiblePrefix.contains(notice.marker) ||
+                visiblePrefix.contains(notice.legacyHtml)
+            stored && !shown
+        }
+        .map { noteNoticeCopy(it.textResId, strings, plainText = true) }
 }
 
 private fun noteNoticeCopy(resId: Int, strings: AppStrings, plainText: Boolean): String {

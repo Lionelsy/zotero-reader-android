@@ -300,6 +300,30 @@ class UiLogicAndSecurityTest {
     }
 
     @Test
+    fun sanitizeNoteHtml_writesTheNormalizedHrefAndDropsEncodedHeaderInjections() {
+        val cleaned = sanitizeNoteHtml(
+            """
+            <p><a href="mailto:author @example.org">spaced address</a></p>
+            <p><a href="mailto:a%0d%0aBcc:evil@example.org">injected header</a></p>
+            <p><a href="mailto:author@example.org?subject=Paper%20request">encoded subject</a></p>
+            """.trimIndent(),
+            strings = strings
+        )
+        assertTrue(
+            "the stored href must be the normalized one the click gate validated",
+            cleaned.contains("href=\"mailto:author@example.org\"")
+        )
+        assertFalse(
+            "an encoded CRLF in the address must not reach the mail intent",
+            cleaned.contains("Bcc")
+        )
+        assertTrue(
+            "an encoded space in a subject is legitimate and stays",
+            cleaned.contains("href=\"mailto:author@example.org?subject=Paper%20request\"")
+        )
+    }
+
+    @Test
     fun sanitizeNoteHtml_doesNotTreatProseThatLooksLikeAttributesAsMarkup() {
         // Regression: the attribute regexes used to run on the whole document, so a note whose
         // text said "action = verify" lost that fragment as if it were an HTML attribute.
@@ -435,6 +459,8 @@ class UiLogicAndSecurityTest {
         assertTrue(isSafeNoteExternalNavigationUrl("mailto:author@example.org"))
         assertFalse(isSafeNoteExternalNavigationUrl("mailto:"))
         assertFalse(isSafeNoteExternalNavigationUrl("mailto:author@example.org\nBcc:x@example.org"))
+        assertFalse(isSafeNoteExternalNavigationUrl("mailto:a%0d%0aBcc:evil@example.org"))
+        assertFalse(isSafeNoteExternalNavigationUrl("mailto:a%20@example.org"))
         assertFalse(isSafeNoteExternalNavigationUrl("ftp://example.org/paper"))
         assertFalse(isSafeNoteExternalNavigationUrl("javascript:alert(1)"))
     }
