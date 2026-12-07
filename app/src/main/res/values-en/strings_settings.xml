@@ -26,7 +26,7 @@
     <string name="settings_sync_last_synced">Last sync: %1$s</string>
 
     <string name="settings_backup_nothing_to_restore">The backup contains no configuration to restore</string>
-    <string name="settings_backup_import_effects">Importing replaces your current configuration with the Zotero API key, OneDrive sign-in (long-lived refresh token, if the backup includes a sign-in), and reading preferences from the backup.\n\nIf the backup belongs to a different Zotero account, a dialog asks for confirmation first, and only after you confirm is the previous account\'s %1$s cleared; for the same account (or if this device has no API key yet) none of this changes. Only when the backup\'s cache limit is smaller are PDFs over the limit evicted automatically.</string>
+    <string name="settings_backup_import_effects">Importing replaces your current configuration with the Zotero API key, OneDrive sign-in (long-lived refresh token, if the backup includes a sign-in), and reading preferences from the backup.\n\nIf the backup belongs to a different Zotero account, a dialog asks for confirmation first, and only after you confirm is the previous account\'s %1$s cleared; for the same account (or if this device has no API key yet) that configuration doesn\'t change. Only when the backup\'s cache limit is smaller are PDFs over the limit evicted automatically.\n\nIf the backup carries reading progress, importing unions its collapsed and pinned groups with the local state immediately; read marks and pages are written only into items and attachments that have no local progress, and rows the library has not synced yet are filled in after a successful sync.</string>
     <string name="settings_backup_summary_restored_with_cache_limit">Restored %1$s. The local library, read statuses, and reading positions were not changed; downloaded PDFs are kept (the cache limit was restored from the backup, and PDFs over the limit are evicted automatically)</string>
     <string name="settings_backup_summary_restored">Restored %1$s. The local library, read statuses, and reading positions were not changed; downloaded PDFs are kept</string>
     <string name="settings_backup_summary_restored_with_progress">Restored %1$s. The local library and downloaded PDFs are kept</string>
@@ -42,6 +42,7 @@
     <string name="settings_backup_file_too_large">The backup file is too large and may not be a configuration backup from this app</string>
     <string name="settings_backup_unparsable">The backup contents couldn\'t be parsed and may not be a configuration backup from this app</string>
     <string name="settings_backup_unparsable_invalid_payload">The backup contents couldn\'t be parsed and may not be a configuration backup from this app</string>
+    <string name="settings_backup_progress_invalid">The reading progress in the backup is invalid and may not come from a backup exported by this app</string>
     <string name="settings_backup_schema_unsupported">Unsupported backup version (%1$s)</string>
     <string name="settings_backup_foreign_package">This backup is from another app and can\'t be imported</string>
     <string name="settings_backup_zotero_key_length_invalid">Unexpected Zotero API key length</string>
@@ -273,7 +274,7 @@
     <string name="settings_backup_import_dialog_title">Import encrypted backup</string>
     <string name="settings_backup_passphrase_label">Backup password (at least %1$s characters)</string>
     <string name="settings_backup_passphrase_confirm_label">Re-enter password</string>
-    <string name="settings_backup_export_include_progress">Include local reading progress (read marks, PDF pages, and collapsed groups)</string>
+    <string name="settings_backup_export_include_progress">Include local reading progress (read marks and last read times, PDF page positions and total pages, and collapsed or pinned groups)</string>
     <string name="settings_backup_encrypting">Encrypting…</string>
     <string name="settings_backup_passphrase_too_short_dialog">The backup password must be at least %1$s characters</string>
     <string name="settings_backup_passphrase_mismatch">The passwords don\'t match</string>
@@ -287,7 +288,7 @@
     <string name="settings_account_switch_cancel">Cancel</string>
 
     <string name="settings_backup_secret_facts_export">The backup file contains your saved Zotero API key and the OneDrive long-lived refresh token (equivalent to a sign-in). Anyone who has this file and knows the password can use the key in it to access your Zotero library and view the files in your OneDrive with read-only access.</string>
-    <string name="settings_backup_details_export">The backup contains your Zotero API key, OneDrive app ID, long-lived refresh token, and reading preferences; it doesn\'t include the library or PDFs. When \"Include local reading progress\" is checked it also carries read marks, PDF page positions, and collapsed groups; that progress stays on this device and is never uploaded. The file is encrypted with AES-256-GCM, but whether it can be opened depends on the password: a password that\'s too simple can be guessed, and a forgotten one can\'t be recovered.</string>
+    <string name="settings_backup_details_export">The backup contains your Zotero API key, OneDrive app ID, long-lived refresh token, and reading preferences; it doesn\'t include the library or PDFs. When \"Include local reading progress\" is checked, the file also carries read marks and last read times, PDF page positions and total pages, and collapsed or pinned groups; where the backup is saved is up to you in the system picker, so a copy saved to a cloud drive takes that progress off this device too. The file is encrypted with AES-256-GCM, but whether it can be opened depends on the password: a password that\'s too simple can be guessed, and a forgotten one can\'t be recovered.</string>
     <string name="settings_backup_secret_facts_import">The backup file contains the Zotero API key and OneDrive long-lived refresh token saved when the backup was exported (equivalent to a sign-in). Anyone who has this file and knows the password can use the key in it to access the Zotero library the backup belongs to and view the files in the corresponding OneDrive with read-only access.</string>
 
     <!-- Settings card "Version and updates": checked only on tap; nothing is checked, downloaded or installed on its own. -->

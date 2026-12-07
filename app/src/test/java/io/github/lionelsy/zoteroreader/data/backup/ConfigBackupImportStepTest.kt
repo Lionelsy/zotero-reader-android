@@ -668,6 +668,14 @@ class ConfigBackupImportStepTest {
         assertNotNull(confirmation)
         val listed = confirmation!!
         assertTrue(listed, listed.contains(strings[R.string.settings_backup_restored_reading_progress]))
+        assertTrue(
+            "the backup's own progress comes back, so only the previous account's is lost:\n$listed",
+            listed.contains("上一个账号的已读标记与阅读位置不会带入新账号")
+        )
+        assertFalse(
+            "the confirmation must not say the restored progress cannot be recovered:\n$listed",
+            listed.contains(ZoteroAccountSwitchCopy.irrecoverable(strings))
+        )
 
         // No owning account in the backup: the confirmation must not promise progress the account
         // rule will refuse, even though the section is present.

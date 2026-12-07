@@ -25,7 +25,7 @@
 
     <!-- ConfigBackup：配置备份的解密/校验错误与导入结果（ConfigBackupManager、ConfigBackupApplyReport） -->
     <string name="settings_backup_nothing_to_restore">备份里没有可恢复的配置</string>
-    <string name="settings_backup_import_effects">导入会用备份里的 Zotero API Key、OneDrive 登录（长期刷新令牌，备份里有登录时）和阅读偏好覆盖当前配置。\n\n备份属于另一个 Zotero 账号时，会先弹窗确认，确认后才清除上一个账号的%1$s；同一账号（或本机还没有 Key）时这些都不动，只有备份里的缓存上限更小时，超出上限的 PDF 会被自动清理。</string>
+    <string name="settings_backup_import_effects">导入会用备份里的 Zotero API Key、OneDrive 登录（长期刷新令牌，备份里有登录时）和阅读偏好覆盖当前配置。\n\n备份属于另一个 Zotero 账号时，会先弹窗确认，确认后才清除上一个账号的%1$s；同一账号（或本机还没有 Key）时这些配置都不动，只有备份里的缓存上限更小时，超出上限的 PDF 会被自动清理。\n\n备份带阅读进度时，导入后分组的折叠与固定状态立即与本机已有的取并集；已读标记和页码只补到本机还没有进度的条目和附件，文库还没同步到的行在同步成功后补回。</string>
     <string name="settings_backup_summary_restored_with_cache_limit">已恢复%1$s；本地文库、已读标记与阅读位置未被修改，已下载 PDF 保留（缓存上限已按备份恢复，超出上限的 PDF 会被自动清理）</string>
     <string name="settings_backup_summary_restored">已恢复%1$s；本地文库、已读标记与阅读位置未被修改，已下载 PDF 保留</string>
     <string name="settings_backup_summary_restored_with_progress">已恢复%1$s；本地文库与已下载 PDF 保留</string>
@@ -41,6 +41,7 @@
     <string name="settings_backup_file_too_large">备份文件过大，可能不是本应用的配置备份</string>
     <string name="settings_backup_unparsable">备份内容无法解析，可能不是本应用的配置备份</string>
     <string name="settings_backup_unparsable_invalid_payload">备份内容无法解析，可能不是本应用的配置备份</string>
+    <string name="settings_backup_progress_invalid">备份里的阅读进度无效，可能不是本应用导出的备份</string>
     <string name="settings_backup_schema_unsupported">备份版本不受支持（%1$s）</string>
     <string name="settings_backup_foreign_package">这个备份来自另一个应用，不能导入</string>
     <string name="settings_backup_zotero_key_length_invalid">Zotero Key 长度异常</string>
@@ -272,7 +273,7 @@
     <string name="settings_backup_import_dialog_title">导入加密备份</string>
     <string name="settings_backup_passphrase_label">备份密码（至少 %1$s 位）</string>
     <string name="settings_backup_passphrase_confirm_label">再输入一次</string>
-    <string name="settings_backup_export_include_progress">包含本地阅读进度（已读标记、PDF 页码与分组折叠状态）</string>
+    <string name="settings_backup_export_include_progress">包含本地阅读进度（已读标记与最后阅读时间、PDF 页码与总页数、折叠与固定的分组）</string>
     <string name="settings_backup_encrypting">正在加密…</string>
     <string name="settings_backup_passphrase_too_short_dialog">备份密码至少需要 %1$s 位</string>
     <string name="settings_backup_passphrase_mismatch">两次输入的密码不一致</string>
@@ -286,7 +287,7 @@
     <string name="settings_account_switch_cancel">取消</string>
 
     <string name="settings_backup_secret_facts_export">备份文件里有已保存的 Zotero API Key 和 OneDrive 的长期刷新令牌（相当于登录状态）。任何拿到这个文件又知道密码的人，都能用其中的 Key 访问你的 Zotero 文库，并以只读方式查看你 OneDrive 里的文件。</string>
-    <string name="settings_backup_details_export">备份包含 Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好，不含文库和 PDF。勾选「包含本地阅读进度」时还会带上已读标记、PDF 页码与分组折叠状态；这些进度只在本机，不会上传。文件用 AES-256-GCM 加密，但能否被解开取决于密码：密码太简单可能被猜出，忘记后无法恢复。</string>
+    <string name="settings_backup_details_export">备份包含 Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好，不含文库和 PDF。勾选「包含本地阅读进度」时，文件里还会写入已读标记与最后阅读时间、PDF 页码与总页数，以及折叠与固定的分组；备份文件保存到哪里由你在系统选择器里决定，存到云盘时这些进度也会离开本机。文件用 AES-256-GCM 加密，但能否被解开取决于密码：密码太简单可能被猜出，忘记后无法恢复。</string>
     <string name="settings_backup_secret_facts_import">备份文件里有导出时保存的 Zotero API Key 和 OneDrive 的长期刷新令牌（相当于登录状态）。任何拿到这个文件又知道密码的人，都能用其中的 Key 访问备份对应的 Zotero 文库，并以只读方式查看对应 OneDrive 里的文件。</string>
 
     <!-- 设置页「版本与更新」卡片：只在点按钮时检查；不自动检查，不下载，不安装。 -->

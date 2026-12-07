@@ -29,11 +29,12 @@ import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
  *
  * A backup is a credential file (`ConfigBackupManager.capture`): the Zotero API Key, the OneDrive
  * Client ID with its long-lived refresh token, account labels and a few reading preferences. Since
- * schema version 2 an export can also carry the local reading progress (read marks, PDF page
- * positions and the collapsed/pinned group keys) — keys, numbers and booleans only, never titles
- * or note text; it stays on the device and is never uploaded. The encryption only protects it as
- * well as the passphrase does, so the dialogs say plainly what is inside and what a leaked file
- * allows, instead of stopping at "encrypted".
+ * schema version 2 an export can also carry the local reading progress (read marks and last read
+ * times, PDF page positions and total pages, and the collapsed/pinned group keys) — keys, numbers
+ * and booleans only, never titles or note text. The export writes that progress into the encrypted
+ * file, and the system picker decides where the file goes: a copy saved to a cloud drive leaves
+ * the device. The encryption only protects it as well as the passphrase does, so the dialogs say
+ * plainly what is inside and what a leaked file allows, instead of stopping at "encrypted".
  *
  * Both dialogs state the same facts in the same words, so neither can drift into describing the
  * file as more or less sensitive than the other.

@@ -71,9 +71,19 @@ class ConfigBackupDisclosureContractTest {
             details.contains("Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好")
         )
         assertTrue(
-            "the optional progress is described, and only as a local one",
-            details.contains("勾选「包含本地阅读进度」时还会带上已读标记、PDF 页码与分组折叠状态") &&
-                details.contains("这些进度只在本机，不会上传")
+            "the optional progress inventory names what the file carries",
+            details.contains("勾选「包含本地阅读进度」时，文件里还会写入已读标记与最后阅读时间") &&
+                details.contains("PDF 页码与总页数") &&
+                details.contains("折叠与固定的分组")
+        )
+        assertTrue(
+            "whether the progress leaves the device is decided by where the file is saved",
+            details.contains("备份文件保存到哪里由你在系统选择器里决定") &&
+                details.contains("存到云盘时这些进度也会离开本机")
+        )
+        assertFalse(
+            "the dialog must not claim the exported progress stays on this device",
+            details.contains("这些进度只在本机")
         )
         assertTrue(details.contains("AES-256-GCM"))
         assertTrue("a forgotten passphrase cannot be recovered", details.contains("忘记后无法恢复"))
@@ -103,6 +113,11 @@ class ConfigBackupDisclosureContractTest {
         assertTrue(facts.contains("会先弹窗确认，确认后才清除"))
         // The import names the token the same way the export does.
         assertTrue(facts.contains("Zotero API Key、OneDrive 登录（长期刷新令牌，备份里有登录时）"))
+        assertTrue(
+            "the effects text says what happens to imported reading progress",
+            facts.contains("备份带阅读进度时") &&
+                facts.contains("已读标记和页码只补到本机还没有进度的条目和附件")
+        )
         assertTrue(strings[R.string.settings_backup_advice_import].contains("把它和密码分开保管"))
     }
 

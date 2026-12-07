@@ -135,8 +135,10 @@ class SettingsCopyResourcesTest {
                 "覆盖当前配置。\n\n" +
                 "备份属于另一个 Zotero 账号时，会先弹窗确认，确认后才清除上一个账号的" +
                 "${ZoteroAccountSwitchCopy.clearedLocalData(strings)}；" +
-                "同一账号（或本机还没有 Key）时这些都不动，只有备份里的缓存上限更小时，" +
-                "超出上限的 PDF 会被自动清理。",
+                "同一账号（或本机还没有 Key）时这些配置都不动，只有备份里的缓存上限更小时，" +
+                "超出上限的 PDF 会被自动清理。\n\n" +
+                "备份带阅读进度时，导入后分组的折叠与固定状态立即与本机已有的取并集；" +
+                "已读标记和页码只补到本机还没有进度的条目和附件，文库还没同步到的行在同步成功后补回。",
             ConfigBackupDisclosureCopy.importEffects(strings)
         )
     }
@@ -151,8 +153,9 @@ class SettingsCopyResourcesTest {
         )
         assertEquals(
             "备份包含 Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好，不含文库和 PDF。" +
-                "勾选「包含本地阅读进度」时还会带上已读标记、PDF 页码与分组折叠状态；" +
-                "这些进度只在本机，不会上传。" +
+                "勾选「包含本地阅读进度」时，文件里还会写入已读标记与最后阅读时间、PDF 页码与总页数，" +
+                "以及折叠与固定的分组；" +
+                "备份文件保存到哪里由你在系统选择器里决定，存到云盘时这些进度也会离开本机。" +
                 "文件用 AES-256-GCM 加密，但能否被解开取决于密码：密码太简单可能被猜出，忘记后无法恢复。",
             strings[R.string.settings_backup_details_export]
         )

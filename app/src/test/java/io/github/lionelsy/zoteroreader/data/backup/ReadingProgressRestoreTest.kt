@@ -343,14 +343,19 @@ class ReadingProgressRestoreTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun aLibraryReadFailureIsReportedAsFailed_andDoesNotThrow() = runBlocking {
+    fun aLibraryReadFailureIsReportedAsFailed_andKeepsEveryRowStaged() = runBlocking {
         store.failReadsWith = IllegalStateException("database unavailable")
 
         val report = restore.restore(sampleProgress(), backupUserId = "111")
 
         assertEquals(ReadingProgressRestoreReport.Failed, report)
         assertEquals(emptyList<String>(), store.itemWrites.map { it.k })
-        assertFalse("a failed pass must not leave a half-written staging", pendingFile.exists())
+        // The rows were staged before the library was read: a failure must not lose the only copy
+        // of the progress the next successful sync would write.
+        assertTrue("a failed pass keeps the staged rows", pendingFile.isFile)
+        val staged = stagedProgress()
+        assertEquals(listOf("ITEM_A", "ITEM_B", "ITEM_C"), staged.itemKeys)
+        assertEquals(listOf("ATT_A", "ATT_B"), staged.attachmentKeys)
     }
 
     @Test

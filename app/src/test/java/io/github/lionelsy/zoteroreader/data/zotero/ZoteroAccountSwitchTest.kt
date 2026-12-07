@@ -114,6 +114,14 @@ class ZoteroAccountSwitchTest {
         ZoteroAccountSwitchCopy.irrecoverable(strings)
     )
 
+    private fun expectedImportConfirmationWithProgress(restored: String): String = strings.format(
+        R.string.data_zotero_account_switch_import_confirmation_with_progress,
+        accountLabel("bob", "999999"),
+        accountLabel("alice", "123456"),
+        ZoteroAccountSwitchCopy.clearedLocalData(strings),
+        restored
+    )
+
     private fun assertDisclosesLoss(message: String) {
         assertTrue(
             "must name everything an account switch deletes:\n$message",
@@ -166,6 +174,26 @@ class ZoteroAccountSwitchTest {
         assertEquals(expectedImportConfirmation("Zotero Key"), message)
         assertFalse(message.contains("OneDrive 登录"))
         assertFalse(message.contains("阅读偏好"))
+    }
+
+    @Test
+    fun importConfirmation_withProgress_doesNotClaimTheBackupProgressIsLost() {
+        val message = ZoteroAccountSwitchCopy.importConfirmation(
+            switch,
+            restored = "Zotero Key、阅读进度",
+            strings = strings,
+            readingProgressCarried = true
+        )
+        assertEquals(expectedImportConfirmationWithProgress("Zotero Key、阅读进度"), message)
+        assertTrue(message.contains(ZoteroAccountSwitchCopy.clearedLocalData(strings)))
+        assertTrue(
+            "only the previous account's progress is lost:\n$message",
+            message.contains("上一个账号的已读标记与阅读位置不会带入新账号")
+        )
+        assertFalse(
+            "the backup restores its own progress, so the unrecoverable sentence must not appear:\n$message",
+            message.contains(ZoteroAccountSwitchCopy.irrecoverable(strings))
+        )
     }
 
     @Test

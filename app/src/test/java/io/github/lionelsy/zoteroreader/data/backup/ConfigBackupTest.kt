@@ -251,6 +251,12 @@ class ConfigBackupTest {
         val without = plaintextOf(ConfigBackupManager.capture(prefs, nowMillis = 1L))
         assertFalse("an export without progress has no progress key", without.contains("\"progress\""))
         assertTrue(without.contains("\"schemaVersion\":2"))
+        // Only the progress key is left out: every other null field keeps the shape a version 1
+        // export wrote, so "the same information as before" is not just the decoded payload.
+        assertTrue(without.contains("\"apiKey\":null"))
+        assertTrue(without.contains("\"userId\":null"))
+        assertTrue(without.contains("\"refreshToken\":null"))
+        assertTrue(without.contains("\"accountEmail\":null"))
 
         val progress = sampleProgress()
         assertEquals(
@@ -272,6 +278,49 @@ class ConfigBackupTest {
             strings
         )
         assertEquals(progress, decoded.progress)
+    }
+
+    @Test
+    fun progressWithNonPositiveValuesIsRejectedInsteadOfWrittenIntoTheLibrary() {
+        val badItem = ReadingProgressConfigBackup(
+            items = listOf(ReadingProgressItem(k = "ITEM_A", r = true, t = 0L))
+        )
+        val badAttachmentPage = ReadingProgressConfigBackup(
+            attachments = listOf(ReadingProgressAttachment(k = "ATT_A", p = -1, n = 10))
+        )
+        val badTotalPages = ReadingProgressConfigBackup(
+            attachments = listOf(ReadingProgressAttachment(k = "ATT_A", p = 3, n = -1))
+        )
+
+        for (progress in listOf(badItem, badAttachmentPage, badTotalPages)) {
+            val failure = assertThrows(ConfigBackupException::class.java) {
+                ConfigBackupManager.encode(
+                    samplePayload().copy(progress = progress),
+                    passphrase,
+                    strings
+                )
+            }
+            assertEquals(strings[R.string.settings_backup_progress_invalid], failure.message)
+        }
+
+        // Decoding validates as well, so a hand-built file cannot slip a value past the encoding
+        // check and write a row the import would then treat as already having local progress.
+        val json = """
+            {
+              "schemaVersion": 2,
+              "appPackage": "${ConfigBackupManager.APP_PACKAGE}",
+              "progress": { "items": [ { "k": "ITEM_A", "r": true, "t": -5 } ] }
+            }
+        """.trimIndent()
+        val encrypted = ConfigBackupCrypto.encrypt(
+            json.toByteArray(Charsets.UTF_8),
+            passphrase,
+            strings
+        )
+        val decodeFailure = assertThrows(ConfigBackupException::class.java) {
+            ConfigBackupManager.decode(encrypted, passphrase, strings)
+        }
+        assertEquals(strings[R.string.settings_backup_progress_invalid], decodeFailure.message)
     }
 
     @Test

@@ -59,8 +59,9 @@ internal class ReadingProgressGroups(
  *   (`lastReadPage == 0`), and `totalPages` only when the backup has a positive one;
  * - a row the library does not have yet is staged in [pendingFile] — an app-private JSON file that
  *   carries the account ID, written through a temporary file and a rename. It is not a database
- *   table and not in the cache directory: clearing the cache must not drop it. A corrupt or
- *   unreadable file counts as none;
+ *   table and not in the cache directory: clearing the cache must not drop it. The whole progress
+ *   is staged before any row is written, so a failure part-way still keeps the rows it did not
+ *   reach. A corrupt or unreadable file counts as none;
  * - a new import's progress replaces the staging; a backup without progress never touches it;
  * - after a successful sync the same pass runs again and deletes exactly the matched keys. Only
  *   when nothing is left does the file go away; a sync that wrote some rows never empties it.
@@ -101,11 +102,12 @@ internal class ReadingProgressRestore(
                 ReadingProgressRestoreReport.ForeignAccount
             } else {
                 applyGroups(progress, onGroupsApplied)
-                val remaining = applyRows(
-                    userId = backupUserId.orEmpty().trim(),
-                    items = progress.items,
-                    attachments = progress.attachments
-                )
+                val wanted = wantedRows(backupUserId.orEmpty().trim(), progress)
+                // Stage every row before the library is touched. A write that fails part-way then
+                // still leaves the rows it never reached in the file, and the next sync matches
+                // the already written ones against the library instead of applying them twice.
+                writePending(wanted)
+                val remaining = applyRows(wanted)
                 writePending(remaining)
                 ReadingProgressRestoreReport.Applied(
                     pendingItems = remaining.items.size,
@@ -132,7 +134,7 @@ internal class ReadingProgressRestore(
                 deletePending()
                 return
             }
-            val remaining = applyRows(pending.userId, pending.items, pending.attachments)
+            val remaining = applyRows(pending)
             if (remaining.items.isEmpty() && remaining.attachments.isEmpty()) {
                 deletePending()
             } else {
@@ -167,34 +169,32 @@ internal class ReadingProgressRestore(
         onGroupsApplied(collapsed, pinned)
     }
 
+    /** The backup's rows, filtered to the keys the staging format can carry. */
+    private fun wantedRows(userId: String, progress: ReadingProgressConfigBackup): PendingReadingProgress =
+        PendingReadingProgress(
+            userId = userId,
+            items = progress.items.filter { it.k.isNotBlank() }.distinctBy { it.k },
+            attachments = progress.attachments.filter { it.k.isNotBlank() }.distinctBy { it.k }
+        )
+
     /** Writes what the library already has and returns the rows it does not have (still staged). */
-    private suspend fun applyRows(
-        userId: String,
-        items: List<ReadingProgressItem>,
-        attachments: List<ReadingProgressAttachment>
-    ): PendingReadingProgress {
-        val wantedItems = items.filter { it.k.isNotBlank() }.distinctBy { it.k }
-        val localItems = library.itemRows(wantedItems.map { it.k })
-        val remainingItems = wantedItems.filter { item ->
+    private suspend fun applyRows(wanted: PendingReadingProgress): PendingReadingProgress {
+        val localItems = library.itemRows(wanted.items.map { it.k })
+        val remainingItems = wanted.items.filter { item ->
             val local = localItems[item.k] ?: return@filter true
             // The local progress wins; a row that already has one is matched all the same.
             if (local.lastReadAt == 0L) library.writeItem(item)
             false
         }
 
-        val wantedAttachments = attachments.filter { it.k.isNotBlank() }.distinctBy { it.k }
-        val localAttachments = library.attachmentRows(wantedAttachments.map { it.k })
-        val remainingAttachments = wantedAttachments.filter { attachment ->
+        val localAttachments = library.attachmentRows(wanted.attachments.map { it.k })
+        val remainingAttachments = wanted.attachments.filter { attachment ->
             val local = localAttachments[attachment.k] ?: return@filter true
             if (local.lastReadPage == 0) library.writeAttachment(attachment)
             false
         }
 
-        return PendingReadingProgress(
-            userId = userId,
-            items = remainingItems,
-            attachments = remainingAttachments
-        )
+        return wanted.copy(items = remainingItems, attachments = remainingAttachments)
     }
 
     private fun readPending(): PendingReadingProgress? {

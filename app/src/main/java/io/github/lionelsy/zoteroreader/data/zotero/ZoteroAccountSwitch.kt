@@ -95,16 +95,36 @@ internal object ZoteroAccountSwitchCopy {
     /**
      * [restored] is what this particular backup brings back, e.g. `Zotero Key、阅读偏好`, so the
      * dialog never promises an OneDrive login the backup does not contain.
+     *
+     * [readingProgressCarried] is true when the backup's own reading progress will be restored.
+     * Then the sentence "read marks cannot be recovered after clearing" would contradict the
+     * line above it: only the previous account's progress is lost, and the backup's belongs to
+     * the incoming account. A variant states that instead.
      */
-    fun importConfirmation(switch: ZoteroAccountSwitch, restored: String, strings: AppStrings): String =
-        strings.format(
-            R.string.data_zotero_account_switch_import_confirmation,
-            switch.incoming.display(strings),
-            switch.current.display(strings),
-            clearedLocalData(strings),
-            restored,
-            irrecoverable(strings)
-        )
+    fun importConfirmation(
+        switch: ZoteroAccountSwitch,
+        restored: String,
+        strings: AppStrings,
+        readingProgressCarried: Boolean = false
+    ): String =
+        if (readingProgressCarried) {
+            strings.format(
+                R.string.data_zotero_account_switch_import_confirmation_with_progress,
+                switch.incoming.display(strings),
+                switch.current.display(strings),
+                clearedLocalData(strings),
+                restored
+            )
+        } else {
+            strings.format(
+                R.string.data_zotero_account_switch_import_confirmation,
+                switch.incoming.display(strings),
+                switch.current.display(strings),
+                clearedLocalData(strings),
+                restored,
+                irrecoverable(strings)
+            )
+        }
 
     fun keyConfirmation(switch: ZoteroAccountSwitch, strings: AppStrings): String =
         strings.format(

@@ -11,6 +11,8 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
@@ -48,7 +50,13 @@ data class ConfigBackupPayload(
      * Local reading progress, written since schema version 2 and only when the user asked for it
      * at export. Absent from a version 1 backup and from an export that left the option unchecked.
      * The import restores it after the configuration is written ([ReadingProgressRestore]).
+     *
+     * [EncodeDefault] keeps this one key out of the file when it is null; every other null field
+     * still serializes as `null`, so an export without progress carries exactly what a version 1
+     * export did, apart from the schema version.
      */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
     val progress: ReadingProgressConfigBackup? = null
 ) {
     override fun toString(): String =
@@ -315,8 +323,6 @@ object ConfigBackupManager {
     private val json = Json {
         encodeDefaults = true
         ignoreUnknownKeys = true
-        // An export that left reading progress out has no `progress` key at all, not a null one.
-        explicitNulls = false
     }
 
     /**
@@ -501,6 +507,10 @@ object ConfigBackupManager {
         val restoresZotero = !payload.zotero?.apiKey.isNullOrBlank()
         val restoresOneDrive = !payload.oneDrive?.refreshToken.isNullOrBlank()
         val restoresPreferences = payload.preferences != null
+        // The decision is made again when the step applies the backup; here this only keeps the
+        // dialog from promising progress the payload's account rules will refuse.
+        val restoresProgress = payload.progress != null &&
+            readingProgressAppliesToAccount(payload, currentUserId)
         // Compared trimmed, like [ZoteroAccountSwitchPolicy] compares the incoming ID.
         val decidedAgainstUserId = currentUserId?.trim()?.ifEmpty { null }
         // Only a backup that brings its own Key can change the account.
@@ -530,15 +540,12 @@ object ConfigBackupManager {
                             restoredZotero = true,
                             restoredOneDrive = restoresOneDrive,
                             restoredPreferences = restoresPreferences,
-                            // The decision is made again when the step applies the backup; here
-                            // this only keeps the dialog from promising progress the payload's
-                            // account rules will refuse.
-                            restoredReadingProgress = payload.progress != null &&
-                                readingProgressAppliesToAccount(payload, currentUserId),
+                            restoredReadingProgress = restoresProgress,
                             strings = strings
                         )
                     ),
-                    strings = strings
+                    strings = strings,
+                    readingProgressCarried = restoresProgress
                 )
             }
         )
@@ -554,6 +561,16 @@ object ConfigBackupManager {
         }
         if (payload.appPackage.isNotBlank() && payload.appPackage != APP_PACKAGE) {
             throw ConfigBackupException(strings[R.string.settings_backup_foreign_package])
+        }
+        // The export writes an item only when it has a read time and an attachment only when it has
+        // a page. A non-positive value would pass the import's `== 0` guard once and then never
+        // match the export's `> 0` filter again, leaving an unreadable row in the library.
+        payload.progress?.let { progress ->
+            val invalidTimestamp = progress.items.any { it.t <= 0L }
+            val invalidPage = progress.attachments.any { it.p <= 0 || it.n < 0 }
+            if (invalidTimestamp || invalidPage) {
+                throw ConfigBackupException(strings[R.string.settings_backup_progress_invalid])
+            }
         }
         payload.zotero?.apiKey?.let {
             if (it.length > MAX_SECRET_CHARS) {
