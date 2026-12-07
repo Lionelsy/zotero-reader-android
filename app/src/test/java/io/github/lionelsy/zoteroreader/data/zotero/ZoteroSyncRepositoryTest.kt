@@ -6,6 +6,7 @@ import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentWithAnnotations
 import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
+import io.github.lionelsy.zoteroreader.data.db.CollectionItemMembership
 import io.github.lionelsy.zoteroreader.data.db.CollectionWithCount
 import io.github.lionelsy.zoteroreader.data.db.ItemCollectionCrossRef
 import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
@@ -3481,6 +3482,9 @@ class ZoteroSyncRepositoryTest {
             collections.values.filter { !it.isDeleted }
 
         override fun observeCollectionsWithCount(): Flow<List<CollectionWithCount>> = flowOf(emptyList())
+
+        override fun observeActiveCollectionItemMemberships(): Flow<List<CollectionItemMembership>> =
+            flowOf(emptyList())
 
         override fun observeTags(includeAutomatic: Boolean): Flow<List<TagWithCount>> = flowOf(emptyList())
 

@@ -1239,6 +1239,9 @@ class LibraryDatabaseAndQueryStressTest {
 
         override fun observeCollectionsWithCount(): Flow<List<CollectionWithCount>> = flowOf(emptyList())
 
+        override fun observeActiveCollectionItemMemberships(): Flow<List<CollectionItemMembership>> =
+            flowOf(emptyList())
+
         override fun observeTags(includeAutomatic: Boolean): Flow<List<TagWithCount>> = flowOf(emptyList())
 
         override fun observeAttachmentsForItem(itemKey: String): Flow<List<AttachmentEntity>> =

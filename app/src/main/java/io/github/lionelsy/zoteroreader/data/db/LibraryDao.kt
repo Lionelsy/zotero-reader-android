@@ -640,6 +640,16 @@ abstract class LibraryDao {
 
     @Query(
         """
+        SELECT DISTINCT ic.collectionKey AS collectionKey, ic.itemKey AS itemKey
+        FROM item_collections ic
+        INNER JOIN items i ON ic.itemKey = i.`key`
+        WHERE i.deleted = 0 AND i.isTrashed = 0
+        """
+    )
+    abstract fun observeActiveCollectionItemMemberships(): Flow<List<CollectionItemMembership>>
+
+    @Query(
+        """
         SELECT t.tag AS tag,
                CASE WHEN MIN(t.isAutomatic) = 1 THEN 1 ELSE 0 END AS isAutomatic,
                COUNT(DISTINCT t.itemKey) AS itemCount

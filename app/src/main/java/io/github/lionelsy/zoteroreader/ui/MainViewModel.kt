@@ -14,6 +14,7 @@ import io.github.lionelsy.zoteroreader.userMessageForOAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
+import io.github.lionelsy.zoteroreader.data.db.CollectionItemMembership
 import io.github.lionelsy.zoteroreader.data.db.CollectionWithCount
 import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
@@ -1033,9 +1034,17 @@ class MainViewModel(
                 SafeCrashRecorder.recordNonFatal("flow_collections", e)
                 emit(emptyList())
             },
+        libraryDao.observeActiveCollectionItemMemberships()
+            // Invalidated by the same item_collections/items writes as the direct counts above;
+            // coalesce so a sync batch does not rebuild the tree once per batch.
+            .coalesceDuringSync(syncRunning)
+            .catch { e ->
+                SafeCrashRecorder.recordNonFatal("flow_collection_memberships", e)
+                emit(emptyList())
+            },
         _collapsedCollectionKeys,
         _pinnedCollectionKeys
-    ) { collectionsWithCount, collapsed, pinned ->
+    ) { collectionsWithCount, memberships, collapsed, pinned ->
         val expanded = CollectionExpansion.resolveExpandedKeys(
             entries = collectionsWithCount,
             collapsed = collapsed,
@@ -1043,7 +1052,7 @@ class MainViewModel(
         )
         // Exposed for callers that only need the effective set (no extra Room subscription).
         _expandedCollectionKeys.value = expanded
-        buildVisibleCollectionTree(collectionsWithCount, expanded)
+        buildVisibleCollectionTree(collectionsWithCount, expanded, memberships)
     }
         .flowOn(Dispatchers.Default)
         .catch { e ->
@@ -3789,7 +3798,8 @@ class MainViewModel(
 
         internal fun buildVisibleCollectionTree(
             entries: List<CollectionWithCount>,
-            expandedKeys: Set<String>
+            expandedKeys: Set<String>,
+            memberships: List<CollectionItemMembership>
         ): List<CollectionTreeNode> {
             if (entries.isEmpty()) return emptyList()
 
@@ -3807,7 +3817,6 @@ class MainViewModel(
             }
 
             val activeKeys = sanitizedEntries.mapTo(HashSet()) { it.collection.key }
-            val byKey = sanitizedEntries.associateBy { it.collection.key }
             val childrenByParent = HashMap<String?, MutableList<CollectionWithCount>>()
 
             sanitizedEntries.forEach { entry ->
@@ -3818,20 +3827,26 @@ class MainViewModel(
                 list.sortBy { it.collection.name.lowercase() }
             }
 
-            // Compute cycle-safe & depth-bounded recursive item counts (sum of direct counts in subtree)
-            val recursiveCountCache = HashMap<String, Int>()
-            fun recursiveCount(key: String, visiting: MutableSet<String>, depth: Int): Int {
-                if (depth > MAX_COLLECTION_TREE_DEPTH) return 0
-                recursiveCountCache[key]?.let { return it }
-                if (!visiting.add(key)) return 0
-                val own = byKey[key]?.directItemCount ?: 0
-                val childSum = childrenByParent[key].orEmpty().sumOf {
-                    recursiveCount(it.collection.key, visiting, depth + 1)
+            val itemKeysByCollection = HashMap<String, MutableSet<String>>()
+            memberships.forEach { membership ->
+                itemKeysByCollection.getOrPut(membership.collectionKey) { HashSet() }
+                    .add(membership.itemKey)
+            }
+
+            // A paper filed in both a parent and a child collection appears in both direct counts;
+            // the badge counts the union of item keys in the subtree so it is counted once.
+            val recursiveKeysCache = HashMap<String, Set<String>>()
+            fun recursiveItemKeys(key: String, visiting: MutableSet<String>, depth: Int): Set<String> {
+                if (depth > MAX_COLLECTION_TREE_DEPTH) return emptySet()
+                recursiveKeysCache[key]?.let { return it }
+                if (!visiting.add(key)) return emptySet()
+                val keys = HashSet(itemKeysByCollection[key].orEmpty())
+                childrenByParent[key].orEmpty().forEach { child ->
+                    keys.addAll(recursiveItemKeys(child.collection.key, visiting, depth + 1))
                 }
                 visiting.remove(key)
-                val total = own + childSum
-                recursiveCountCache[key] = total
-                return total
+                recursiveKeysCache[key] = keys
+                return keys
             }
 
             val result = ArrayList<CollectionTreeNode>(sanitizedEntries.size)
@@ -3850,7 +3865,7 @@ class MainViewModel(
                         CollectionTreeNode(
                             collection = child.collection,
                             directItemCount = child.directItemCount,
-                            recursiveItemCount = recursiveCount(key, HashSet(), 0),
+                            recursiveItemCount = recursiveItemKeys(key, HashSet(), 0).size,
                             depth = depth,
                             hasChildren = hasChildren,
                             isExpanded = isExpanded

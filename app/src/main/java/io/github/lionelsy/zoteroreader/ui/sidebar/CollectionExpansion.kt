@@ -20,10 +20,12 @@ internal object CollectionExpansion {
     )
 
     /** Top-level collections that have children (nested parents are intentionally excluded). */
-    fun defaultExpandedKeys(entries: List<CollectionWithCount>): Set<String> =
-        MainViewModel.buildVisibleCollectionTree(entries, emptySet())
+    fun defaultExpandedKeys(entries: List<CollectionWithCount>): Set<String> {
+        // Only the tree shape matters here; the badge counts are not read.
+        return MainViewModel.buildVisibleCollectionTree(entries, emptySet(), emptyList())
             .filter { it.hasChildren }
             .mapTo(HashSet()) { it.collection.key }
+    }
 
     /** Keys currently expanded. Keys that no longer exist are ignored. */
     fun resolveExpandedKeys(

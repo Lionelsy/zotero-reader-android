@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.ui
 
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
+import io.github.lionelsy.zoteroreader.data.db.CollectionItemMembership
 import io.github.lionelsy.zoteroreader.data.db.CollectionWithCount
 import io.github.lionelsy.zoteroreader.ui.detail.NOTE_MONO_FONT_STACK
 import io.github.lionelsy.zoteroreader.ui.detail.NOTE_SANS_FONT_STACK
@@ -153,9 +154,21 @@ class UiLogicAndSecurityTest {
             )
         )
 
+        val cyclicMemberships = listOf(
+            CollectionItemMembership("CYC_A", "A_1"),
+            CollectionItemMembership("CYC_A", "A_2"),
+            CollectionItemMembership("CYC_A", "A_3"),
+            CollectionItemMembership("CYC_B", "B_1"),
+            CollectionItemMembership("CYC_B", "B_2"),
+            CollectionItemMembership("CYC_B", "B_3"),
+            CollectionItemMembership("CYC_B", "B_4"),
+            CollectionItemMembership("CYC_B", "B_5")
+        )
+
         val collapsedNodes = MainViewModel.buildVisibleCollectionTree(
             entries = cyclicEntries,
-            expandedKeys = emptySet()
+            expandedKeys = emptySet(),
+            memberships = cyclicMemberships
         )
         assertEquals("Cycle root must become visible at top level", 1, collapsedNodes.size)
         assertEquals(8, collapsedNodes.single().recursiveItemCount)
@@ -163,9 +176,53 @@ class UiLogicAndSecurityTest {
 
         val expandedNodes = MainViewModel.buildVisibleCollectionTree(
             entries = cyclicEntries,
-            expandedKeys = setOf("CYC_A", "CYC_B")
+            expandedKeys = setOf("CYC_A", "CYC_B"),
+            memberships = cyclicMemberships
         )
         assertEquals("Both cyclic collections must be visible when expanded", setOf("CYC_A", "CYC_B"), expandedNodes.map { it.collection.key }.toSet())
+    }
+
+    @Test
+    fun buildVisibleCollectionTree_countsPapersSharedByParentAndChildOnce() {
+        val entries = listOf(
+            CollectionWithCount(
+                collection = CollectionEntity(key = "OVL_A", name = "Alpha"),
+                directItemCount = 5
+            ),
+            CollectionWithCount(
+                collection = CollectionEntity(key = "OVL_B", name = "Beta", parentKey = "OVL_A"),
+                directItemCount = 7
+            )
+        )
+        // A holds three papers of its own and the two it shares with B; B holds those two plus
+        // five of its own. A's badge is the union (3 + 2 + 5 = 10), not the sum 5 + 7 = 12.
+        val memberships = listOf(
+            CollectionItemMembership("OVL_A", "A_1"),
+            CollectionItemMembership("OVL_A", "A_2"),
+            CollectionItemMembership("OVL_A", "A_3"),
+            CollectionItemMembership("OVL_A", "SHARED_1"),
+            CollectionItemMembership("OVL_A", "SHARED_2"),
+            CollectionItemMembership("OVL_B", "SHARED_1"),
+            CollectionItemMembership("OVL_B", "SHARED_2"),
+            CollectionItemMembership("OVL_B", "B_1"),
+            CollectionItemMembership("OVL_B", "B_2"),
+            CollectionItemMembership("OVL_B", "B_3"),
+            CollectionItemMembership("OVL_B", "B_4"),
+            CollectionItemMembership("OVL_B", "B_5")
+        )
+
+        val nodes = MainViewModel.buildVisibleCollectionTree(
+            entries = entries,
+            expandedKeys = setOf("OVL_A"),
+            memberships = memberships
+        )
+
+        val parent = nodes.single { it.collection.key == "OVL_A" }
+        val child = nodes.single { it.collection.key == "OVL_B" }
+        assertEquals(5, parent.directItemCount)
+        assertEquals(10, parent.recursiveItemCount)
+        assertEquals(7, child.directItemCount)
+        assertEquals(7, child.recursiveItemCount)
     }
 
     @Test

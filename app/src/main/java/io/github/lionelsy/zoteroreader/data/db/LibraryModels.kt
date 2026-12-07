@@ -20,6 +20,16 @@ data class CollectionWithCount(
     val directItemCount: Int
 )
 
+/**
+ * One live (collection, item) membership. A paper filed in both a parent and a child collection
+ * appears once per collection, so the sidebar tree can union the item keys of a subtree and
+ * count every paper once instead of adding up the per-collection direct counts.
+ */
+data class CollectionItemMembership(
+    val collectionKey: String,
+    val itemKey: String
+)
+
 data class NoteWithItemInfo(
     @Embedded val note: NoteEntity,
     val parentItemTitle: String?
