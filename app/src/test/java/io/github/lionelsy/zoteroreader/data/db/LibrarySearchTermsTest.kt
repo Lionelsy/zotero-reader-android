@@ -39,10 +39,10 @@ class LibrarySearchTermsTest {
     }
 
     @Test
-    fun splitSearchTerms_capsTheNumberOfQueries() {
+    fun splitSearchTerms_keepsEveryWordSoTheAndIsNotWeakened() {
         val words = (1..12).map { "word$it" }
         assertEquals(
-            words.take(LibraryQueryHelpers.MAX_LIKE_TERMS),
+            words,
             LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
         )
     }

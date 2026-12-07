@@ -889,6 +889,31 @@ abstract class LibraryDao {
     @Upsert
     abstract suspend fun upsertBilingualPair(pair: BilingualPairEntity)
 
+    /**
+     * Writes [pair] only while every side it names is still a live PDF of the pair's item.
+     *
+     * The liveness read and the upsert share one transaction, so they serialize against
+     * [clearAllLibraryData] (also a transaction). A clear-all or account switch that deletes the
+     * attachments first leaves nothing for this write to attach to; a write that lands first is
+     * deleted by that wipe afterwards. Without this check an assignment coroutine already in IO
+     * could upsert after the wipe and leave a pair pointing at deleted attachments.
+     *
+     * Returns false when nothing was written because a side is missing or no longer a live PDF.
+     */
+    @Transaction
+    open suspend fun upsertBilingualPairIfAttachmentsLive(pair: BilingualPairEntity): Boolean {
+        val livePdfKeys = getAttachmentsForItem(pair.itemKey)
+            .filter { it.isPdf() }
+            .mapTo(HashSet()) { it.key }
+        val sides = listOfNotNull(
+            pair.originalAttachmentKey?.takeIf { it.isNotBlank() },
+            pair.bilingualAttachmentKey?.takeIf { it.isNotBlank() }
+        )
+        if (sides.isEmpty() || sides.any { it !in livePdfKeys }) return false
+        upsertBilingualPair(pair)
+        return true
+    }
+
     @Query("DELETE FROM bilingual_pairs WHERE itemKey = :itemKey")
     abstract suspend fun deleteBilingualPair(itemKey: String)
 

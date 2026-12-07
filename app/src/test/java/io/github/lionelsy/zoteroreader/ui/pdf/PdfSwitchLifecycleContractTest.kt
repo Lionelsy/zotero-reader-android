@@ -163,8 +163,22 @@ class PdfSwitchLifecycleContractTest {
             viewModel.contains("current = libraryDao.getBilingualPair(item.key)")
         )
         assertTrue(
-            "the accepted assignment must be persisted",
-            viewModel.contains("libraryDao.upsertBilingualPair(it)")
+            "the accepted assignment must be persisted only while the files are still live",
+            viewModel.contains("libraryDao.upsertBilingualPairIfAttachmentsLive(pair)")
+        )
+        assertTrue(
+            "the DAO liveness check must run in the same transaction as the upsert",
+            libraryDao.contains(
+                "open suspend fun upsertBilingualPairIfAttachmentsLive(pair: BilingualPairEntity): Boolean"
+            )
+        )
+        assertTrue(
+            "the pair write must be registered with the clear-aware writer registry",
+            viewModel.contains("launchClearableWriter(name = \"bilingual-pair:\${item.key}\")")
+        )
+        assertTrue(
+            "the pair write must re-check the clear generation before it stores",
+            viewModel.contains("if (isStaleClearEpoch(startedEpoch)) return@withContext null")
         )
         assertTrue(
             "clear must remove the row so automatic detection applies again",

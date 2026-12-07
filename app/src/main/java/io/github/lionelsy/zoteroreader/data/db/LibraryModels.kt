@@ -362,13 +362,6 @@ object LibraryQueryHelpers {
     const val MAX_LIKE_QUERY_LENGTH = 200
 
     /**
-     * Upper bound on the words a LIKE search is split into. Each word is one SQL query whose
-     * results are intersected, so a paste of hundreds of words must not turn into hundreds of
-     * full scans.
-     */
-    const val MAX_LIKE_TERMS = 8
-
-    /**
      * Matches any character outside Unicode letters/digits, matching SQLite FTS4's `simple`
      * tokenizer boundaries while stripping `#`, `*`, `"`, `:`, `(`, `)`, `_`, `-`, `+`, etc.
      */
@@ -479,7 +472,10 @@ object LibraryQueryHelpers {
      * - Deduplicates tokens case-insensitively and caps at [MAX_FTS_TOKENS] tokens x
      *   [MAX_FTS_TOKEN_LENGTH] chars to prevent `FTS expression tree is too large`.
      *
-     * Returns an empty string if there are no searchable tokens.
+     * Returns an empty string if there are no searchable tokens, or if the query needs more than
+     * [MAX_FTS_TOKENS] tokens. In the latter case a truncated MATCH would keep rows that match
+     * only the first tokens, so the caller must fall back to the per-word `LIKE` intersection
+     * ([splitSearchTerms]) that still requires every word.
      */
     fun buildFtsMatchQuery(rawQuery: String): String {
         val bounded = rawQuery.trim().take(MAX_RAW_QUERY_SCAN_CHARS)
@@ -499,8 +495,8 @@ object LibraryQueryHelpers {
                 cleaned
             }
             if (seenLower.add(normalized.lowercase())) {
+                if (tokens.size >= MAX_FTS_TOKENS) return ""
                 tokens.add(normalized)
-                if (tokens.size >= MAX_FTS_TOKENS) break
             }
         }
         if (tokens.isEmpty()) return ""
@@ -524,20 +520,22 @@ object LibraryQueryHelpers {
      * Splits a user query into the words a multi-word LIKE search requires.
      *
      * Whitespace separates words, so "世界模型 检索" and "adaptive decoding" are both two words.
-     * The words are trimmed, deduplicated case-insensitively and capped at [MAX_LIKE_TERMS];
-     * a blank query (or one that is only whitespace) yields no words and therefore no search.
+     * The words are trimmed and deduplicated case-insensitively. Every word is kept: the per-word
+     * results are intersected, so dropping a word would weaken the "every word must match" rule.
+     * The whole query is bounded to [MAX_LIKE_QUERY_LENGTH] characters, which also keeps a long
+     * paste from starting an unbounded number of SQL queries. A blank query (or one that is only
+     * whitespace) yields no words and therefore no search.
      */
     fun splitSearchTerms(rawQuery: String): List<String> {
-        val bounded = rawQuery.trim().take(MAX_RAW_QUERY_SCAN_CHARS)
+        val bounded = rawQuery.trim().take(MAX_LIKE_QUERY_LENGTH)
         if (bounded.isEmpty()) return emptyList()
         val seen = LinkedHashSet<String>()
-        val terms = ArrayList<String>(MAX_LIKE_TERMS)
+        val terms = ArrayList<String>()
         for (part in QUERY_TERM_SEPARATOR_REGEX.split(bounded)) {
             val cleaned = part.trim()
             if (cleaned.isEmpty()) continue
             if (seen.add(cleaned.lowercase())) {
                 terms.add(cleaned)
-                if (terms.size >= MAX_LIKE_TERMS) break
             }
         }
         return terms

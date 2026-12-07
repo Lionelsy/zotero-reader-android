@@ -61,9 +61,9 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 全文索引是 `item_fts`（FTS4），列为 `itemKey`（`notindexed`）、`title`、`creatorsSummary`、`creatorsText`、`publicationTitle`、`abstractNote`、`tagsText`、`notesText`。`creatorsSummary` 仍是列表显示的那行摘要（三位及以上作者时只有第一作者）；`creatorsText` 由 `CreatorNames.buildFtsText` 从 `items.creatorsJson` 生成，覆盖每位作者的 `名 姓`、`姓, 名`、机构名，以及中文姓名的连写形式，重复写法只保留一次。摘要截到 8000 字符，单个条目的笔记文本合计截到 32000 字符。
 
-条目搜索同时执行 FTS4 与 `LIKE` 两条查询，按 key 合并去重：同一 key 两边都命中时保留 FTS 的行，仅 `LIKE` 命中的行补在后面，之后由列表按用户选择的排序在内存中重排。FTS 对整条查询做一次 `MATCH`，tokenizer 本身要求每个词都命中；`LIKE` 回退用 `LibraryQueryHelpers.splitSearchTerms` 按空白拆词（最多 8 个词，忽略大小写去重），每个词一次 `LIKE`，再用 `intersectByKey` 按键求交集。因此每个词都必须命中同一个条目，但可以落在不同列。`LIKE` 还匹配 `items.creatorsJson`，所以尚未写入 `creatorsText` 的第二、第三作者也能命中。笔记搜索没有 FTS：同样逐词 `LIKE` 后取交集，匹配 `notes.plainText`、笔记标题和父条目标题。
+条目搜索默认同时执行 FTS4 与 `LIKE` 两条查询，按 key 合并去重：同一 key 两边都命中时保留 FTS 的行，仅 `LIKE` 命中的行补在后面，之后由列表按用户选择的排序在内存中重排。FTS 对整条查询做一次 `MATCH`，tokenizer 本身要求每个词都命中；查询需要超过 32 个 token 时不发 `MATCH`（`buildFtsMatchQuery` 返回空串），整个搜索交给 `LIKE` 回退，避免截断的 `MATCH` 放行只命中前几个词的条目。`LIKE` 回退用 `LibraryQueryHelpers.splitSearchTerms` 按空白拆词（忽略大小写去重，整条查询按 200 字符截断），每个词一次 `LIKE`，再用 `intersectByKey` 按键求交集。因此每个词都必须命中同一个条目，但可以落在不同列。`LIKE` 还匹配 `items.creatorsJson`，所以尚未写入 `creatorsText` 的第二、第三作者也能命中。笔记搜索没有 FTS：同样逐词 `LIKE` 后取交集，匹配 `notes.plainText`、笔记标题和父条目标题。
 
-命中作者提示只对条目：搜索投影 `ItemSearchListRow` 多带一列 `creatorsJson`。`CreatorNames.matchedHiddenAuthor` 只在条目有三位及以上作者（`creatorsSummary` 只显示第一作者）时，找出查询命中、但摘要没有显示的那位作者，返回其显示名；列表随后在元数据行追加「命中：姓名」，并允许这一行显示两行。两位及以下作者时摘要已列出全部作者，不显示提示。
+命中作者提示只对条目：搜索投影 `ItemSearchListRow` 多带一列 `creatorsJson`。`CreatorNames.matchedHiddenAuthor` 只在条目有三位及以上作者（`creatorsSummary` 只显示第一作者）时，找出姓名包含全部查询词、但摘要没有显示的那位作者，返回其显示名；查询词分散在作者名和其他字段时不会给出提示。列表随后在元数据行追加「命中：姓名」，并允许这一行显示两行。两位及以下作者时摘要已列出全部作者，不显示提示。
 
 搜索范围由 `resolveListSource` 与 `isSearchScopedToView` 决定。全部文献和全部笔记不限定范围；未读、最近阅读、已缓存离线、分组和标签把全库命中与该视图自己的列表求交（`intersectSearchWithView`），只借视图列表判断成员资格，结果仍来自搜索命中并保持去重，`Preordered.NONE` 表示之后的排序选择对交集结果照常生效。视图列表按空查询加载，所以最近阅读只在它自己的范围内匹配。筛选条的「搜整个文库」调用 `searchWholeLibrary`，切到全部文献并保留搜索词，只是一次性动作，不改变之后切换视图的行为。
 
@@ -159,9 +159,9 @@ SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退�
 
 同一文献有多份 PDF 时，详情页和阅读器不会默认打开第一份。详情页在候选数 ≥2 时打开显式列表；阅读器更多菜单也逐行列出。每行使用真实的 `attachment.filename`（为空时用可识别占位），并标记当前、下载中、下载失败或上次阅读页，**不得用 Zotero 标题冒充文件名**。
 
-“原版 / 双语”快捷切换的配对来源有两条：用户手动指定优先，其后才是文件名自动判断。`resolveBilingualPair`（PDF 列表）与 `resolveBilingualTargets`（当前附件的切换）都按这个顺序取值。自动规则仍是排除文件名像补充材料的 PDF 后，恰好一份双语 PDF 加恰好一份普通 PDF；补充材料不会被选为任何一方，也不占普通 PDF 的名额；两份普通 PDF、多个双语副本或缺少一方时不出现开关，不猜配对。手动配对存在 `bilingual_pairs` 表：主键是文献键，`originalAttachmentKey` 与 `bilingualAttachmentKey` 各存一个附件键，可以只填一边。它只在两边都指向该文献下现存、未删除的 PDF 且不是同一份文件时生效，生效后优先于自动规则，文件名不再参与判断，改名不会破坏配对。只填一边、附件被删除或键不再对得上时视为无效，回到自动规则；解析过程不改写这一行，下一次设置配对时才会丢弃已不存在的附件键再写回。详情页的附件菜单负责设置与清除，详情页和阅读器的 PDF 列表用同一个 `resolveBilingualPair` 标出「原版」「双语译文」。
+“原版 / 双语”快捷切换的配对来源有两条：用户手动指定优先，其后才是文件名自动判断。`resolveBilingualPair`（PDF 列表）与 `resolveBilingualTargets`（当前附件的切换）都按这个顺序取值。自动规则仍是排除文件名像补充材料的 PDF 后，恰好一份双语 PDF 加恰好一份普通 PDF；自动判断下补充材料不会被选为任何一方，也不占普通 PDF 的名额；两份普通 PDF、多个双语副本或缺少一方时不出现开关，不猜配对。手动配对存在 `bilingual_pairs` 表：主键是文献键，`originalAttachmentKey` 与 `bilingualAttachmentKey` 各存一个附件键，可以只填一边。它只在两边都指向该文献下现存、未删除的 PDF 且不是同一份文件时生效，生效后优先于自动规则，文件名不再参与判断，改名不会破坏配对。只填一边、附件被删除或键不再对得上时视为无效，回到自动规则；解析过程不改写这一行，下一次设置配对时才会丢弃已不存在的附件键再写回。详情页的附件菜单负责设置与清除，详情页和阅读器的 PDF 列表用同一个 `resolveBilingualPair` 标出「原版」「双语译文」。
 
-无论配对来自手动还是自动，阅读器的切换都要求当前附件是配对的一方；打开第三份 PDF 时不显示这对切换，但详情页与阅读器的 PDF 列表仍会标出配对的两侧。页码迁移只对 `isProvenBilingualPairSwitch` 为真的两侧执行；切到补充材料、扫描件或其他版次时使用目标附件自己的 `lastReadPage`。
+无论配对来自手动还是自动，阅读器的切换都要求当前附件是配对的一方；打开第三份 PDF 时不显示这对切换，但详情页与阅读器的 PDF 列表仍会标出配对的两侧。页码迁移只对 `isProvenBilingualPairSwitch` 为真的两侧（即生效配对的两侧）执行；不是这两侧的文件使用目标附件自己的 `lastReadPage`——自动判断时补充材料、扫描件或其他版次都在这类文件里，而手动配对把它们设为一方后，它们就是配对的两侧，页码照常迁移。
 
 笔记详情默认只渲染前 6 条，其余通过“展开其余 N 条笔记”出现（例如 75 条笔记只渲染 6 条，展开其余 69 条），“全部展开”才把全部条目放进列表。PDF 分屏只显示笔记摘要 chip，切换 chip 不加载正文；只有点“展开正文”时，`PdfSplitNoteBodyController` 才读取并缓存一条正文。这个按需加载契约是几十条笔记的论文不卡顿的前提。
 

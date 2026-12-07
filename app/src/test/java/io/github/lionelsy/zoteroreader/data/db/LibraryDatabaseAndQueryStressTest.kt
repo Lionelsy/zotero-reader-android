@@ -70,12 +70,21 @@ class LibraryDatabaseAndQueryStressTest {
 
         val fiveThousandTokens = (1..5_000).joinToString(" ") { "token$it" }
         val longSingleToken = "x".repeat(500)
-        val fts = LibraryQueryHelpers.buildFtsMatchQuery("$longSingleToken $fiveThousandTokens")
+        // A query that needs more tokens than one MATCH may carry must not be silently truncated:
+        // an empty result sends the caller to the per-word LIKE intersection, which requires every
+        // word instead of only the first MAX_FTS_TOKENS.
+        assertEquals(
+            "",
+            LibraryQueryHelpers.buildFtsMatchQuery("$longSingleToken $fiveThousandTokens")
+        )
+
+        // A query at the cap still builds the complete MATCH.
+        val cappedTokens = (1..LibraryQueryHelpers.MAX_FTS_TOKENS).joinToString(" ") { "token$it" }
+        val fts = LibraryQueryHelpers.buildFtsMatchQuery(cappedTokens)
         val parts = fts.split(" ").filter { it.isNotEmpty() }
 
-        assertTrue("Token count must be capped at 32", parts.size <= LibraryQueryHelpers.MAX_FTS_TOKENS)
         assertEquals(LibraryQueryHelpers.MAX_FTS_TOKENS, parts.size)
-        assertEquals("x".repeat(LibraryQueryHelpers.MAX_FTS_TOKEN_LENGTH) + "*", parts.first())
+        assertEquals("token1*", parts.first())
         assertTrue(parts.all { it.endsWith("*") && it.length <= LibraryQueryHelpers.MAX_FTS_TOKEN_LENGTH + 1 })
     }
 

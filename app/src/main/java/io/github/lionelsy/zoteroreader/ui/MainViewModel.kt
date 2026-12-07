@@ -2675,11 +2675,18 @@ class MainViewModel(
     ) {
         if (rejectWhileClearing()) return
         if (attachment.isDeleted || !attachment.isPdf() || attachment.parentItemKey != item.key) return
-        viewModelScope.launch(safeCoroutineHandler) {
+        val startedEpoch = clearEpoch.get()
+        // A pairing write can repopulate the library after a wipe, so it goes through the same
+        // clear-aware registry as every other database writer (clear-all stops and joins it before
+        // deleting anything) and re-checks the generation before it stores.
+        launchClearableWriter(name = "bilingual-pair:${item.key}") {
             val outcome = withContext(Dispatchers.IO) {
                 val livePdfKeys = libraryDao.getAttachmentsForItem(item.key)
                     .filter { it.isPdf() && !it.isDeleted }
                     .mapTo(HashSet()) { it.key }
+                // The menu may have been opened before a sync removed the file or a wipe cleared
+                // the library; a pairing that no longer names a live side must not be stored.
+                if (attachment.key !in livePdfKeys) return@withContext null
                 // The stored row may name a file that was deleted/trashed since. Ignore such a
                 // side (as the reader also does) and drop it on the next write, so "both sides
                 // are set" below really means a usable pair.
@@ -2697,31 +2704,45 @@ class MainViewModel(
                     side = side,
                     current = current
                 )
-                assignment.persist?.let { libraryDao.upsertBilingualPair(it) }
+                assignment.persist?.let { pair ->
+                    if (isStaleClearEpoch(startedEpoch)) return@withContext null
+                    // The transactional liveness check also covers an account switch, which
+                    // deletes the library without a clear epoch of its own.
+                    if (!libraryDao.upsertBilingualPairIfAttachmentsLive(pair)) {
+                        return@withContext null
+                    }
+                    if (isStaleClearEpoch(startedEpoch)) return@withContext null
+                }
                 assignment.outcome
             }
-            emitSnackbar(deps.strings[bilingualPairSnackbar(outcome)])
+            if (outcome != null) {
+                emitSnackbar(deps.strings[bilingualPairSnackbar(outcome)])
+            }
         }
     }
 
     /** Removes the item's manual pair so the filename-based automatic rule applies again. */
     fun clearBilingualPair(item: ItemEntity) {
         if (rejectWhileClearing()) return
-        viewModelScope.launch(safeCoroutineHandler) {
+        val startedEpoch = clearEpoch.get()
+        launchClearableWriter(name = "bilingual-pair-clear:${item.key}") {
             val hadPair = withContext(Dispatchers.IO) {
+                if (isStaleClearEpoch(startedEpoch)) return@withContext null
                 val existed = libraryDao.getBilingualPair(item.key) != null
                 if (existed) libraryDao.deleteBilingualPair(item.key)
                 existed
             }
-            emitSnackbar(
-                deps.strings[
-                    if (hadPair) {
-                        R.string.reader_bilingual_pair_cleared_notice
-                    } else {
-                        R.string.reader_bilingual_pair_none_to_clear
-                    }
-                ]
-            )
+            if (hadPair != null) {
+                emitSnackbar(
+                    deps.strings[
+                        if (hadPair) {
+                            R.string.reader_bilingual_pair_cleared_notice
+                        } else {
+                            R.string.reader_bilingual_pair_none_to_clear
+                        }
+                    ]
+                )
+            }
         }
     }
 
@@ -3896,12 +3917,15 @@ class MainViewModel(
     }
 
     /**
-     * FTS stays one MATCH query on the full query (its tokenizer already requires every word);
-     * only the LIKE fallback is split. Both projections carry `creatorsJson` so a hit on a second
-     * or third author can be labelled even though `creatorsSummary` hides that name.
+     * FTS stays one MATCH query on the full query (its tokenizer already requires every word),
+     * unless the query needs more tokens than one MATCH may carry: then
+     * `LibraryQueryHelpers.buildFtsMatchQuery` returns empty and the per-word LIKE intersection
+     * is the whole search, so no word is silently dropped. Both projections carry `creatorsJson`
+     * so a hit on a second or third author can be labelled even though `creatorsSummary` hides
+     * that name.
      */
     private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {
-        val safeQuery = query.trim().take(200)
+        val safeQuery = query.trim().take(LibraryQueryHelpers.MAX_LIKE_QUERY_LENGTH)
         val ftsQuery = LibraryQueryHelpers.buildFtsMatchQuery(safeQuery)
         val likeFlow = likeRowsForTerms(LibraryQueryHelpers.splitSearchTerms(safeQuery))
         val snapshotFlow: Flow<SearchRowsSnapshot> = if (ftsQuery.isBlank()) {
