@@ -7,6 +7,7 @@ import io.github.lionelsy.zoteroreader.data.db.ItemCollectionCrossRef
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemTagEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteStoredNotice
 import io.github.lionelsy.zoteroreader.domain.BilingualPdfDetector
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import kotlinx.serialization.builtins.ListSerializer
@@ -47,10 +48,12 @@ object ZoteroJsonParser {
     internal const val MAX_STORED_NOTE_HTML_CHARS = 1_000_000
     private const val MIN_INLINE_BASE64_STRIP_LENGTH = 64
     private const val MAX_DATA_URI_HEADER_CHARS = 96
+    // Language-neutral markers: the reader localizes them when displaying the note, so a stored
+    // row never freezes the current UI language into its content.
     private const val OVERSIZED_BASE64_NOTICE_HTML =
-        "<p><em>（部分超大内嵌图片已省略以保障移动端稳定显示）</em></p>\n" // deferred-ui-text: 超大笔记的占位提示暂时留在代码里 | 用户可见；存进 NoteEntity.htmlContent，英文界面暂显示中文
+        NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER + "\n"
     private const val OVERSIZED_NOTE_TRUNCATED_NOTICE_HTML =
-        "\n<p><em>（笔记内容过大，已安全截断尾部以保障移动端稳定显示）</em></p>" // deferred-ui-text: 超大笔记的占位提示暂时留在代码里 | 用户可见；存进 NoteEntity.htmlContent，英文界面暂显示中文
+        "\n" + NoteStoredNotice.TRUNCATED_END_MARKER
 
     private val USER_ID_REGEX = Regex("""^\d{1,12}$""")
     private val YEAR_REGEX = Regex("""(?<!\d)(1\d{3}|2\d{3})(?!\d)""")

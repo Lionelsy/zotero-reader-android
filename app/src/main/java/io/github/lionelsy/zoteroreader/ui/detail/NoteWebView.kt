@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,15 +37,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -59,11 +64,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteStoredNotice
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
+import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import java.io.ByteArrayInputStream
 import java.util.Locale
@@ -84,8 +91,9 @@ import kotlin.math.roundToInt
  * - Multi-pass HTML sanitization strips `<script>`, `<style>`, `<iframe>`, `<object>`, `<embed>`,
  *   `<form>`, `<meta>`, `<link>`, `<base>`, `<svg>`, inline event handlers, unsafe protocols, and
  *   non-whitelisted inline CSS rules (preventing CSS clickjacking while keeping highlight colors).
- * - Only explicit user-gesture (`request.hasGesture()`) `http://` / `https://` link taps open
- *   externally; synthetic host `zoterood.local` and non-gesture navigations are always blocked.
+ * - Only explicit user-gesture (`request.hasGesture()`) `http://` / `https://` / validated
+ *   `mailto:` link taps open externally; synthetic host `zoterood.local` and non-gesture
+ *   navigations are always blocked.
  * - Accessibility/typography: the system font scale is forwarded to `WebSettings.textZoom` (so
  *   200% text reflows instead of being clipped), and `<html lang>` is derived from the note's
  *   script mix with the system locale as the fallback instead of a hard-coded `zh-CN`.
@@ -128,6 +136,11 @@ fun NoteWebView(
     }
 
     var webViewInitFailed by remember { mutableStateOf(false) }
+    // Retries are capped so a renderer that dies on every rebuild cannot loop. The generation
+    // counter is part of the AndroidView key: it makes a rebuild happen even when the failure
+    // state and the document are unchanged.
+    var retryAttemptsUsed by remember { mutableIntStateOf(0) }
+    var rebuildGeneration by remember { mutableIntStateOf(0) }
 
     // For inline compact previews inside LazyColumn, auto-size tightly to rendered content height
     // (capped at 420dp) so short notes have zero dead whitespace and never trap outer scrolling.
@@ -159,6 +172,12 @@ fun NoteWebView(
             rawHtml = htmlContent,
             isCompactPreview = isCompactPreview,
             usePaperBackground = usePaperBackground,
+            retryPlan = noteWebViewRetryPlan(retryAttemptsUsed),
+            onRetry = {
+                retryAttemptsUsed += 1
+                rebuildGeneration += 1
+                webViewInitFailed = false
+            },
             modifier = modifier
         )
         return
@@ -170,225 +189,227 @@ fun NoteWebView(
         modifier
     }
 
-    AndroidView(
-        modifier = effectiveModifier,
-        factory = { context ->
-            try {
-                // Hard guarantee: remote WebView debugging is off before the very first WebView
-                // exists (debug builds default it to enabled). Idempotent; a no-op once warmed up.
-                (context.applicationContext as? ZoteroOdApplication)?.ensureWebViewHardening()
-                runCatching { CookieManager.getInstance().setAcceptCookie(false) }
+    key(rebuildGeneration) {
+        AndroidView(
+            modifier = effectiveModifier,
+            factory = { context ->
+                try {
+                    // Hard guarantee: remote WebView debugging is off before the very first WebView
+                    // exists (debug builds default it to enabled). Idempotent; a no-op once warmed up.
+                    (context.applicationContext as? ZoteroOdApplication)?.ensureWebViewHardening()
+                    runCatching { CookieManager.getInstance().setAcceptCookie(false) }
 
-                val holder = NoteWebViewHolder()
-                val webView = if (isCompactPreview) PreviewOnlyWebView(context) else WebView(context)
-                webView.apply {
-                    tag = holder
-                    if (isCompactPreview) {
-                        // A compact preview must be a passive bitmap-like surface. Focus/click
-                        // handling is what made the first fling die: the WebView could take focus
-                        // or call requestDisallowInterceptTouchEvent before the outer LazyColumn
-                        // ever saw the gesture.
-                        isClickable = false
-                        isLongClickable = false
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                    }
-                    setBackgroundColor(AndroidColor.TRANSPARENT)
-                    overScrollMode = if (isCompactPreview) {
-                        WebView.OVER_SCROLL_NEVER
-                    } else {
-                        WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
-                    }
-                    // Compact previews are intentionally non-scrollable. Letting a 420dp WebView
-                    // consume vertical gestures inside the detail LazyColumn produced a dead zone:
-                    // a fast fling scrolled the tiny inner document to its edge and the outer list
-                    // never moved (there are no further MOVE events for the hand-off logic to see).
-                    // The card's "全屏" entry is the reading surface for long notes.
-                    isVerticalScrollBarEnabled = !isCompactPreview
-                    isHorizontalScrollBarEnabled = false
-
-                    @Suppress("DEPRECATION")
-                    settings.apply {
-                        javaScriptEnabled = false
-                        allowFileAccess = false
-                        allowContentAccess = false
-                        allowFileAccessFromFileURLs = false
-                        allowUniversalAccessFromFileURLs = false
-                        blockNetworkLoads = true
-                        blockNetworkImage = true
-                        domStorageEnabled = false
-                        databaseEnabled = false
-                        cacheMode = WebSettings.LOAD_NO_CACHE
-                        setGeolocationEnabled(false)
-                        saveFormData = false
-                        setSupportMultipleWindows(false)
-                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        // Allow comfortable pinch-to-zoom in full-screen / split note reader.
-                        setSupportZoom(!isCompactPreview)
-                        builtInZoomControls = !isCompactPreview
-                        displayZoomControls = false
-                        loadWithOverviewMode = true
-                        useWideViewPort = false
-                        defaultTextEncodingName = "UTF-8"
-                        // Chromium otherwise derives text zoom from Configuration.fontScale on its
-                        // own. Setting it explicitly makes the contract visible to tests and keeps
-                        // it correct on WebView builds that do not follow the system setting, but
-                        // it also opts this WebView out of Chromium's automatic update — the update
-                        // block below therefore re-applies the current scale on every change.
-                        textZoom = textZoomPercent
-                    }
-                    holder.lastTextZoomPercent = textZoomPercent
-
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): WebResourceResponse? {
-                            val urlString = request?.url?.toString()
-                            val isMainFrame = request?.isForMainFrame == true
-                            return if (shouldAllowNoteSubresource(urlString, isMainFrame)) {
-                                null
-                            } else {
-                                blockedWebResourceResponse()
-                            }
+                    val holder = NoteWebViewHolder()
+                    val webView = if (isCompactPreview) PreviewOnlyWebView(context) else WebView(context)
+                    webView.apply {
+                        tag = holder
+                        if (isCompactPreview) {
+                            // A compact preview must be a passive bitmap-like surface. Focus/click
+                            // handling is what made the first fling die: the WebView could take focus
+                            // or call requestDisallowInterceptTouchEvent before the outer LazyColumn
+                            // ever saw the gesture.
+                            isClickable = false
+                            isLongClickable = false
+                            isFocusable = false
+                            isFocusableInTouchMode = false
                         }
-
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): Boolean {
-                            val url = request?.url?.toString().orEmpty()
-                            // Require an explicit user gesture so <meta http-equiv="refresh"> or any
-                            // automated redirect can never silently launch the external browser.
-                            if (request?.hasGesture() == true && isSafeNoteExternalNavigationUrl(url)) {
-                                latestOpenUrl.value(url)
-                            }
-                            // Never navigate away inside the note WebView.
-                            return true
+                        setBackgroundColor(AndroidColor.TRANSPARENT)
+                        overScrollMode = if (isCompactPreview) {
+                            WebView.OVER_SCROLL_NEVER
+                        } else {
+                            WebView.OVER_SCROLL_IF_CONTENT_SCROLLS
                         }
+                        // Compact previews are intentionally non-scrollable. Letting a 420dp WebView
+                        // consume vertical gestures inside the detail LazyColumn produced a dead zone:
+                        // a fast fling scrolled the tiny inner document to its edge and the outer list
+                        // never moved (there are no further MOVE events for the hand-off logic to see).
+                        // The card's "全屏" entry is the reading surface for long notes.
+                        isVerticalScrollBarEnabled = !isCompactPreview
+                        isHorizontalScrollBarEnabled = false
 
-                        @Deprecated("Deprecated in Java")
-                        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                            return true
+                        @Suppress("DEPRECATION")
+                        settings.apply {
+                            javaScriptEnabled = false
+                            allowFileAccess = false
+                            allowContentAccess = false
+                            allowFileAccessFromFileURLs = false
+                            allowUniversalAccessFromFileURLs = false
+                            blockNetworkLoads = true
+                            blockNetworkImage = true
+                            domStorageEnabled = false
+                            databaseEnabled = false
+                            cacheMode = WebSettings.LOAD_NO_CACHE
+                            setGeolocationEnabled(false)
+                            saveFormData = false
+                            setSupportMultipleWindows(false)
+                            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            // Allow comfortable pinch-to-zoom in full-screen / split note reader.
+                            setSupportZoom(!isCompactPreview)
+                            builtInZoomControls = !isCompactPreview
+                            displayZoomControls = false
+                            loadWithOverviewMode = true
+                            useWideViewPort = false
+                            defaultTextEncodingName = "UTF-8"
+                            // Chromium otherwise derives text zoom from Configuration.fontScale on its
+                            // own. Setting it explicitly makes the contract visible to tests and keeps
+                            // it correct on WebView builds that do not follow the system setting, but
+                            // it also opts this WebView out of Chromium's automatic update — the update
+                            // block below therefore re-applies the current scale on every change.
+                            textZoom = textZoomPercent
                         }
+                        holder.lastTextZoomPercent = textZoomPercent
 
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            super.onPageFinished(view, url)
-                            if (isCompactPreview && view != null && !holder.isReleased) {
-                                holder.pendingMeasureRunnable?.let { view.removeCallbacks(it) }
-                                val measureHeight = Runnable {
-                                    if (holder.isReleased) return@Runnable
-                                    val contentH = runCatching { view.contentHeight }.getOrDefault(0)
-                                    if (contentH > 0) {
-                                        val overflow = compactPreviewOverflows(contentH)
-                                        if (holder.lastOverflow != overflow) {
-                                            holder.lastOverflow = overflow
-                                            latestOverflowCallback.value?.invoke(overflow)
-                                        }
-                                        val measuredDp = (contentH + 8).coerceIn(
-                                            MIN_COMPACT_PREVIEW_HEIGHT_DP,
-                                            MAX_COMPACT_PREVIEW_HEIGHT_DP
-                                        )
-                                        previewHeightDp = measuredDp.dp
-                                        NotePreviewHeightCache.put(holder.documentCacheKey, measuredDp)
-                                    }
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val urlString = request?.url?.toString()
+                                val isMainFrame = request?.isForMainFrame == true
+                                return if (shouldAllowNoteSubresource(urlString, isMainFrame)) {
+                                    null
+                                } else {
+                                    blockedWebResourceResponse()
                                 }
-                                holder.pendingMeasureRunnable = measureHeight
-                                measureHeight.run()
-                                view.postDelayed(measureHeight, 80L)
                             }
-                        }
 
-                        override fun onRenderProcessGone(
-                            view: WebView?,
-                            detail: RenderProcessGoneDetail?
-                        ): Boolean {
-                            // The renderer crashed or was killed for memory. Returning false (or not
-                            // overriding this callback) makes Android kill the whole app process;
-                            // degrade to the plain-text reader instead. onRelease destroys the dead
-                            // WebView once recomposition swaps in the fallback view.
-                            SafeCrashRecorder.recordNonFatal(
-                                "note_webview_render_gone",
-                                IllegalStateException(
-                                    "note renderer gone (crashed=${detail?.didCrash() == true})"
-                                )
-                            )
-                            holder.isReleased = true
-                            holder.pendingMeasureRunnable?.let { runnable ->
-                                view?.removeCallbacks(runnable)
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val url = request?.url?.toString().orEmpty()
+                                // Require an explicit user gesture so <meta http-equiv="refresh"> or any
+                                // automated redirect can never silently launch the external browser.
+                                if (request?.hasGesture() == true && isSafeNoteExternalNavigationUrl(url)) {
+                                    latestOpenUrl.value(url)
+                                }
+                                // Never navigate away inside the note WebView.
+                                return true
                             }
-                            holder.pendingMeasureRunnable = null
-                            webViewInitFailed = true
-                            return true
+
+                            @Deprecated("Deprecated in Java")
+                            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                                return true
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                if (isCompactPreview && view != null && !holder.isReleased) {
+                                    holder.pendingMeasureRunnable?.let { view.removeCallbacks(it) }
+                                    val measureHeight = Runnable {
+                                        if (holder.isReleased) return@Runnable
+                                        val contentH = runCatching { view.contentHeight }.getOrDefault(0)
+                                        if (contentH > 0) {
+                                            val overflow = compactPreviewOverflows(contentH)
+                                            if (holder.lastOverflow != overflow) {
+                                                holder.lastOverflow = overflow
+                                                latestOverflowCallback.value?.invoke(overflow)
+                                            }
+                                            val measuredDp = (contentH + 8).coerceIn(
+                                                MIN_COMPACT_PREVIEW_HEIGHT_DP,
+                                                MAX_COMPACT_PREVIEW_HEIGHT_DP
+                                            )
+                                            previewHeightDp = measuredDp.dp
+                                            NotePreviewHeightCache.put(holder.documentCacheKey, measuredDp)
+                                        }
+                                    }
+                                    holder.pendingMeasureRunnable = measureHeight
+                                    measureHeight.run()
+                                    view.postDelayed(measureHeight, 80L)
+                                }
+                            }
+
+                            override fun onRenderProcessGone(
+                                view: WebView?,
+                                detail: RenderProcessGoneDetail?
+                            ): Boolean {
+                                // The renderer crashed or was killed for memory. Returning false (or not
+                                // overriding this callback) makes Android kill the whole app process;
+                                // degrade to the plain-text reader instead. onRelease destroys the dead
+                                // WebView once recomposition swaps in the fallback view.
+                                SafeCrashRecorder.recordNonFatal(
+                                    "note_webview_render_gone",
+                                    IllegalStateException(
+                                        "note renderer gone (crashed=${detail?.didCrash() == true})"
+                                    )
+                                )
+                                holder.isReleased = true
+                                holder.pendingMeasureRunnable?.let { runnable ->
+                                    view?.removeCallbacks(runnable)
+                                }
+                                holder.pendingMeasureRunnable = null
+                                webViewInitFailed = true
+                                return true
+                            }
                         }
                     }
-                }
-            } catch (t: Throwable) {
-                SafeCrashRecorder.recordNonFatal("note_webview_init", t)
-                webViewInitFailed = true
-                View(context)
-            }
-        },
-        update = { view ->
-            val webView = view as? WebView ?: return@AndroidView
-            val holder = webView.tag as? NoteWebViewHolder ?: return@AndroidView
-            if (holder.isReleased) return@AndroidView
-
-            if (holder.lastTextZoomPercent != textZoomPercent) {
-                holder.lastTextZoomPercent = textZoomPercent
-                runCatching { webView.settings.textZoom = textZoomPercent }
-                if (isCompactPreview) {
-                    // A compact preview's measured height is the real content height at the old
-                    // zoom. Force one document reload so onPageFinished re-measures at the new
-                    // scale instead of clamping the 200% text into the 100% height.
-                    holder.lastDocumentHash = 0
-                    holder.lastDocumentLength = -1
-                }
-            }
-
-            val nextHash = styledDocument.hashCode()
-            val nextLength = styledDocument.length
-            if (holder.lastDocumentHash != nextHash || holder.lastDocumentLength != nextLength) {
-                holder.lastDocumentHash = nextHash
-                holder.lastDocumentLength = nextLength
-                holder.documentCacheKey = documentCacheKey
-                // The next onPageFinished measurement belongs to a new document; let the overflow
-                // callback fire again even when the boolean happens to match the previous note.
-                holder.lastOverflow = null
-                runCatching {
-                    webView.loadDataWithBaseURL(
-                        NOTE_BASE_URL,
-                        styledDocument,
-                        "text/html",
-                        "UTF-8",
-                        null
-                    )
-                }.onFailure { t ->
-                    SafeCrashRecorder.recordNonFatal("note_webview_load", t)
+                } catch (t: Throwable) {
+                    SafeCrashRecorder.recordNonFatal("note_webview_init", t)
                     webViewInitFailed = true
+                    View(context)
+                }
+            },
+            update = { view ->
+                val webView = view as? WebView ?: return@AndroidView
+                val holder = webView.tag as? NoteWebViewHolder ?: return@AndroidView
+                if (holder.isReleased) return@AndroidView
+
+                if (holder.lastTextZoomPercent != textZoomPercent) {
+                    holder.lastTextZoomPercent = textZoomPercent
+                    runCatching { webView.settings.textZoom = textZoomPercent }
+                    if (isCompactPreview) {
+                        // A compact preview's measured height is the real content height at the old
+                        // zoom. Force one document reload so onPageFinished re-measures at the new
+                        // scale instead of clamping the 200% text into the 100% height.
+                        holder.lastDocumentHash = 0
+                        holder.lastDocumentLength = -1
+                    }
+                }
+
+                val nextHash = styledDocument.hashCode()
+                val nextLength = styledDocument.length
+                if (holder.lastDocumentHash != nextHash || holder.lastDocumentLength != nextLength) {
+                    holder.lastDocumentHash = nextHash
+                    holder.lastDocumentLength = nextLength
+                    holder.documentCacheKey = documentCacheKey
+                    // The next onPageFinished measurement belongs to a new document; let the overflow
+                    // callback fire again even when the boolean happens to match the previous note.
+                    holder.lastOverflow = null
+                    runCatching {
+                        webView.loadDataWithBaseURL(
+                            NOTE_BASE_URL,
+                            styledDocument,
+                            "text/html",
+                            "UTF-8",
+                            null
+                        )
+                    }.onFailure { t ->
+                        SafeCrashRecorder.recordNonFatal("note_webview_load", t)
+                        webViewInitFailed = true
+                    }
+                }
+            },
+            onRelease = { view ->
+                val webView = view as? WebView ?: return@AndroidView
+                val holder = webView.tag as? NoteWebViewHolder
+                if (holder != null) {
+                    holder.isReleased = true
+                    holder.pendingMeasureRunnable?.let { webView.removeCallbacks(it) }
+                    holder.pendingMeasureRunnable = null
+                }
+                runCatching {
+                    webView.setOnTouchListener(null)
+                    webView.webViewClient = WebViewClient()
+                    webView.stopLoading()
+                    webView.loadUrl("about:blank")
+                    webView.clearHistory()
+                    webView.clearCache(false)
+                    webView.removeAllViews()
+                    webView.destroy()
                 }
             }
-        },
-        onRelease = { view ->
-            val webView = view as? WebView ?: return@AndroidView
-            val holder = webView.tag as? NoteWebViewHolder
-            if (holder != null) {
-                holder.isReleased = true
-                holder.pendingMeasureRunnable?.let { webView.removeCallbacks(it) }
-                holder.pendingMeasureRunnable = null
-            }
-            runCatching {
-                webView.setOnTouchListener(null)
-                webView.webViewClient = WebViewClient()
-                webView.stopLoading()
-                webView.loadUrl("about:blank")
-                webView.clearHistory()
-                webView.clearCache(false)
-                webView.removeAllViews()
-                webView.destroy()
-            }
-        }
-    )
+        )
+    }
 }
 
 private class NoteWebViewHolder(
@@ -476,11 +497,37 @@ private const val MAX_COMPACT_PREVIEW_HEIGHT_DP = 420
 internal fun compactPreviewOverflows(contentHeight: Int): Boolean =
     contentHeight > 0 && contentHeight + 8 > MAX_COMPACT_PREVIEW_HEIGHT_DP
 
+/** Two rebuilds are enough for a transient WebView failure; more would just loop the crash. */
+internal const val MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS = 2
+
+/**
+ * Whether the plain-text fallback still offers a retry, and which 1-based attempt a tap spends.
+ * Once [MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS] rebuilds failed, the button is gone.
+ */
+internal data class NoteWebViewRetryPlan(
+    val canRetry: Boolean,
+    val attemptNumber: Int
+)
+
+internal fun noteWebViewRetryPlan(attemptsUsed: Int): NoteWebViewRetryPlan {
+    val used = attemptsUsed.coerceAtLeast(0)
+    return if (used < MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS) {
+        NoteWebViewRetryPlan(canRetry = true, attemptNumber = used + 1)
+    } else {
+        NoteWebViewRetryPlan(
+            canRetry = false,
+            attemptNumber = MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS
+        )
+    }
+}
+
 @Composable
 private fun NotePlainTextFallbackView(
     rawHtml: String,
     isCompactPreview: Boolean,
     usePaperBackground: Boolean,
+    retryPlan: NoteWebViewRetryPlan,
+    onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = MaterialTheme.colorScheme
@@ -529,6 +576,27 @@ private fun NotePlainTextFallbackView(
                     text = stringResource(R.string.reader_note_web_view_plain_text_fallback_notice),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.onSurfaceVariant
+                )
+            }
+        }
+        if (retryPlan.canRetry) {
+            // Retrying rebuilds the WebView with its rich layout. The 48dp minimum keeps the
+            // action reachable at 200% font scale, where Material's default 40dp button is short.
+            OutlinedButton(
+                onClick = onRetry,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.reader_note_web_view_retry_rich_text),
+                    style = MaterialTheme.typography.labelLarge
                 )
             }
         }
@@ -720,14 +788,19 @@ internal fun shouldAllowNoteSubresource(urlString: String?, isForMainFrame: Bool
 }
 
 /**
- * Validates that a user-tapped link inside a note is a real external `http://` or `https://` URL
- * (never the synthetic `zoterood.local` host, never embedded credentials, never control characters).
+ * Validates that a user-tapped link inside a note is a real external `http://` / `https://` URL
+ * or a safe `mailto:` link (never the synthetic `zoterood.local` host, never embedded credentials,
+ * never control characters). Any other scheme is still rejected, so the click gate and the
+ * opener's validation agree.
  */
 internal fun isSafeNoteExternalNavigationUrl(rawUrl: String?): Boolean {
     val url = rawUrl?.trim().orEmpty()
     if (url.isEmpty() || url.length > 4096) return false
     if (url.any { it.code < 0x20 || it.code == 0x7F }) return false
     val lower = url.lowercase(Locale.US)
+    if (lower.startsWith("mailto:")) {
+        return ExternalPdfOpener.normalizeSafeMailtoUrl(url) != null
+    }
     val rest = when {
         lower.startsWith("https://") -> url.substring(8)
         lower.startsWith("http://") -> url.substring(7)
@@ -1187,7 +1260,7 @@ private fun isAllowedNoteHref(rawHref: String): Boolean {
         lower.startsWith("https://") || lower.startsWith("http://") -> {
             isSafeNoteExternalNavigationUrl(normalized)
         }
-        lower.startsWith("mailto:") -> normalized.length > 7
+        lower.startsWith("mailto:") -> ExternalPdfOpener.normalizeSafeMailtoUrl(normalized) != null
         else -> false
     }
 }
@@ -1237,7 +1310,7 @@ private fun escapeAttrValue(value: String): String {
 
 internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): String {
     val sanitized = sanitizeNoteHtml(rawHtml.take(MAX_FALLBACK_PLAIN_CHARS), strings = strings)
-    return sanitized
+    return localizeNoteNotices(sanitized, strings, plainText = true)
         .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
         .replace(Regex("""</(?:p|div|li|h[1-6]|blockquote|tr)>""", RegexOption.IGNORE_CASE), "\n")
         .replace(HTML_TAG_STRIP_REGEX, "")
@@ -1249,6 +1322,53 @@ internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): 
         .replace("&amp;", "&", ignoreCase = true)
         .replace(Regex("""\n{3,}"""), "\n\n")
         .trim()
+}
+
+// Older versions stored these Chinese sentences inside NoteEntity.htmlContent. They are matched
+// only to replace them with the current UI language on display; no new row ever contains them.
+private const val LEGACY_OVERSIZED_INLINE_IMAGES_HTML =
+    "<p><em>（部分超大内嵌图片已省略以保障移动端稳定显示）</em></p>" // not-ui-text: 只用于识别旧版本存库的提示，显示文案来自字符串资源
+private const val LEGACY_NOTE_TRUNCATED_END_HTML =
+    "<p><em>（笔记内容过大，已安全截断尾部以保障移动端稳定显示）</em></p>" // not-ui-text: 只用于识别旧版本存库的提示，显示文案来自字符串资源
+
+/**
+ * Replaces the language-neutral markers stored in [NoteEntity.htmlContent] — and the Chinese
+ * sentences older versions stored in their place — with copy in the current UI language.
+ *
+ * Both display paths run this after sanitization: [buildEditorialNoteHtml] asks for a paragraph,
+ * [htmlToSafePlainTextFallback] asks for the bare sentence (its later tag stripping would remove
+ * any markup). Author text that happens to equal a legacy sentence is localized too; that is a
+ * harmless rewording, and it keeps a genuinely stored notice from ever being shown in the wrong
+ * language.
+ */
+internal fun localizeNoteNotices(
+    html: String,
+    strings: AppStrings,
+    plainText: Boolean = false
+): String {
+    if (html.isEmpty()) return html
+    return html
+        .replace(
+            NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER,
+            noteNoticeCopy(R.string.reader_note_oversized_inline_images_notice, strings, plainText)
+        )
+        .replace(
+            LEGACY_OVERSIZED_INLINE_IMAGES_HTML,
+            noteNoticeCopy(R.string.reader_note_oversized_inline_images_notice, strings, plainText)
+        )
+        .replace(
+            NoteStoredNotice.TRUNCATED_END_MARKER,
+            noteNoticeCopy(R.string.reader_note_oversized_truncated_notice, strings, plainText)
+        )
+        .replace(
+            LEGACY_NOTE_TRUNCATED_END_HTML,
+            noteNoticeCopy(R.string.reader_note_oversized_truncated_notice, strings, plainText)
+        )
+}
+
+private fun noteNoticeCopy(resId: Int, strings: AppStrings, plainText: Boolean): String {
+    val text = strings[resId]
+    return if (plainText) text else "<p><em>${escapeHtml(text)}</em></p>"
 }
 
 internal fun escapeHtml(plain: String): String {
@@ -1276,7 +1396,7 @@ internal fun buildEditorialNoteHtml(
     strings: AppStrings
 ): String {
     val sanitizedContent = sanitizeNoteHtml(rawHtml, darkTheme = isDarkTheme, strings = strings)
-    val sanitized = sanitizedContent.ifBlank {
+    val sanitized = localizeNoteNotices(sanitizedContent, strings).ifBlank {
         strings[R.string.reader_note_web_view_empty_note_html]
     }
     // Resolve from the sanitized author content, never from the Chinese "（空笔记）" placeholder:

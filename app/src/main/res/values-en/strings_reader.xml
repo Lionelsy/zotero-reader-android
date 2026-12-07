@@ -16,7 +16,7 @@
     <!-- ExternalPdfOpener: failure messages when opening a PDF or URL externally -->
     <string name="reader_external_pdf_app_missing">No external app on your phone can open PDFs.</string>
     <string name="reader_external_pdf_chooser_app_missing">No external app on your phone can open PDFs.</string>
-    <string name="reader_external_url_unsupported">Only http://, https://, or DOI links can be opened</string>
+    <string name="reader_external_url_unsupported">Only http://, https://, DOI, or mailto: links can be opened</string>
     <string name="reader_external_browser_missing">No browser is available to open the link.</string>
     <string name="reader_external_pdf_unreadable">Can\'t read the PDF file: %1$s</string>
     <string name="reader_external_pdf_unreadable_prepare">Can\'t read the PDF file: %1$s</string>
@@ -241,4 +241,14 @@
     <string name="reader_item_detail_page_label">Page label %1$s</string>
     <string name="reader_item_detail_physical_page">PDF page %1$s</string>
     <string name="reader_item_detail_physical_page_and_label">PDF page %1$s · Page label %2$s</string>
+
+    <!-- Oversized notes: localized copy for the stored markers (ZoteroJsonParser stores a language-neutral marker; NoteWebView displays the text) -->
+    <string name="reader_note_oversized_inline_images_notice">(Some oversized inline images were omitted to keep this note stable on mobile devices)</string>
+    <string name="reader_note_oversized_truncated_notice">(This note is too large, so its end was safely truncated to keep it stable on mobile devices)</string>
+
+    <!-- NoteWebView: retry entry after the rich-text renderer falls back to plain text -->
+    <string name="reader_note_web_view_retry_rich_text">Retry rich-text rendering</string>
+
+    <!-- ExternalPdfOpener: no email app is available for a mailto link -->
+    <string name="reader_external_email_app_missing">No email app is available to open this link.</string>
 </resources>

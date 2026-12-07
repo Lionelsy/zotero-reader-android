@@ -1,5 +1,6 @@
 package io.github.lionelsy.zoteroreader.data.zotero
 
+import io.github.lionelsy.zoteroreader.data.db.NoteStoredNotice
 import kotlinx.serialization.builtins.serializer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -638,7 +639,7 @@ class ZoteroJsonParserTest {
         )
         assertTrue(note.htmlContent.toByteArray(Charsets.UTF_8).size <= ZoteroJsonParser.MAX_STORED_NOTE_HTML_UTF8_BYTES)
         assertTrue(note.plainText.toByteArray(Charsets.UTF_8).size <= ZoteroJsonParser.MAX_NOTE_PLAIN_TEXT_UTF8_BYTES)
-        assertTrue(note.htmlContent.contains("部分超大内嵌图片已省略"))
+        assertTrue(note.htmlContent.contains(NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER))
         assertTrue("Expected linear-time parsing (<5000ms), took ${elapsedMs}ms", elapsedMs < 5_000L)
     }
 
@@ -672,7 +673,7 @@ class ZoteroJsonParserTest {
         assertTrue("Combined UTF-8 row payload must stay <= 1.2MB, got ${htmlUtf8 + plainUtf8}", htmlUtf8 + plainUtf8 <= 1_200_000)
         assertFalse("UTF-8 truncation must not produce replacement chars", note.htmlContent.contains('\uFFFD'))
         assertFalse("UTF-8 truncation must not produce replacement chars", note.plainText.contains('\uFFFD'))
-        assertTrue(note.htmlContent.contains("笔记内容过大，已安全截断尾部"))
+        assertTrue(note.htmlContent.contains(NoteStoredNotice.TRUNCATED_END_MARKER))
 
         val keyInfo = ZoteroJsonParser.parseKeyInfo(
             """{"key":"PLAIN_SECRET_ZOTERO_KEY_9876","userID":12345,"username":"alice","access":{"user":{"library":true,"write":false}}}"""

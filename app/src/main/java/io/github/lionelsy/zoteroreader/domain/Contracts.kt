@@ -545,6 +545,13 @@ interface ExternalPdfOpenerService {
     fun openPdf(context: Context, file: File, title: String? = null): Result<Unit>
     fun openPdfWithChooser(context: Context, file: File, title: String? = null): Result<Unit>
     fun openUrl(context: Context, url: String): Result<Unit>
+
+    /**
+     * Opens a validated `mailto:` link with the system mail intent, so the user picks the email
+     * app. Fails when the address is not a safe `mailto:` link or when no app can handle it; the
+     * failure message is user-facing. The caller is responsible for the user-gesture gate.
+     */
+    fun openEmail(context: Context, mailtoUrl: String): Result<Unit>
 }
 
 // -----------------------------------------------------------------------------

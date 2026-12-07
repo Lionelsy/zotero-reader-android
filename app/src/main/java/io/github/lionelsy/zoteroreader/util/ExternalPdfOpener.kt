@@ -24,6 +24,7 @@ import java.io.FileNotFoundException
  *   with strictly read-only permission (`Intent.FLAG_GRANT_READ_URI_PERMISSION`, never write).
  * - Restricts [openUrl] strictly to `http://` and `https://` schemes (with bare DOI auto-resolution
  *   to `https://doi.org/...`), rejecting `file://`, `content://`, `javascript:`, or `intent:`.
+ * - [openEmail] accepts only a validated `mailto:` link and never a web or local file URI.
  */
 class ExternalPdfOpener() : ExternalPdfOpenerService {
 
@@ -72,6 +73,26 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
         } catch (e: ActivityNotFoundException) {
             throw ActivityNotFoundException(
                 context.getString(R.string.reader_external_browser_missing)
+            ).apply { initCause(e) }
+        }
+    }
+
+    override fun openEmail(context: Context, mailtoUrl: String): Result<Unit> = runCatching {
+        val normalized = normalizeSafeMailtoUrl(mailtoUrl)
+            ?: throw IllegalArgumentException(context.getString(R.string.reader_external_url_unsupported))
+
+        // ACTION_SENDTO with a mailto: URI is the mail-only contract: a browser or a file manager
+        // does not advertise it, and the system chooser lets the user pick between mail apps.
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse(normalized)).apply {
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        try {
+            context.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            throw ActivityNotFoundException(
+                context.getString(R.string.reader_external_email_app_missing)
             ).apply { initCause(e) }
         }
     }
@@ -152,6 +173,9 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
     companion object {
         private const val MIME_PDF = "application/pdf"
         internal const val EXTERNAL_PREVIEW_SUBDIR = "external_preview"
+        private const val MAX_MAILTO_URL_CHARS = 2_048
+        private const val MAILTO_SCHEME_PREFIX = "mailto:"
+        private val MAILTO_RECIPIENT_REGEX = Regex("""^[^@\s,]+@[^@\s,]+$""")
         private val DOI_PREFIX_REGEX = Regex("""^doi:\s*(10\.\d{4,9}/\S+)$""", RegexOption.IGNORE_CASE)
         private val BARE_DOI_REGEX = Regex("""^10\.\d{4,9}/\S+$""")
         private val BARE_DOMAIN_REGEX = Regex(
@@ -184,6 +208,31 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
             if (parsed.host.isBlank()) return null
             if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
             return candidate
+        }
+
+        /**
+         * Normalizes a `mailto:` link, or returns null when it is not one or its address part is
+         * unusable.
+         *
+         * The recipient part (before an optional `?subject=…` query) must contain at least one
+         * comma-separated `local@domain` address. Whitespace and control characters are rejected
+         * everywhere — a raw space or newline would let a crafted link smuggle extra header lines
+         * into the mail intent — and the whole link is capped at [MAX_MAILTO_URL_CHARS]. The scheme
+         * is lowercased, so `MAILTO:` reaches mail apps that match the scheme literally.
+         */
+        internal fun normalizeSafeMailtoUrl(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.length > MAX_MAILTO_URL_CHARS) return null
+            if (!trimmed.startsWith(MAILTO_SCHEME_PREFIX, ignoreCase = true)) return null
+            val rest = trimmed.substring(MAILTO_SCHEME_PREFIX.length)
+            val hasUnsafeChars = trimmed.any { ch ->
+                ch.code < 0x20 || ch.code == 0x7F || ch.isWhitespace()
+            }
+            if (hasUnsafeChars) return null
+            val recipients = rest.substringBefore('?')
+            if (recipients.isEmpty()) return null
+            if (recipients.split(',').any { !MAILTO_RECIPIENT_REGEX.matches(it) }) return null
+            return MAILTO_SCHEME_PREFIX + rest
         }
     }
 }

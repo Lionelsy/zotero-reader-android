@@ -793,6 +793,36 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
     )
 }
 
+/**
+ * Where [MainViewModel.openExternalUrl] sends one address, decided before any Intent is built.
+ *
+ * A note's `mailto:` link must keep its scheme: prefixing it with `https://` produced
+ * `https://mailto:…`, which no app can open. It is only accepted after the mail-specific
+ * validation in [ExternalPdfOpener.openEmail]. Everything without an `http(s)` scheme is accepted
+ * only as a bare DOI, a `doi:` value or a bare domain, which the opener resolves to `https://`;
+ * every other scheme is rejected without being rewritten.
+ */
+internal sealed interface ExternalUrlOpenPlan {
+    data class Web(val url: String) : ExternalUrlOpenPlan
+    data class Email(val mailtoUrl: String) : ExternalUrlOpenPlan
+    data object Unsupported : ExternalUrlOpenPlan
+}
+
+internal fun resolveExternalUrlOpenPlan(raw: String): ExternalUrlOpenPlan {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ExternalUrlOpenPlan.Unsupported
+    val mailto = ExternalPdfOpener.normalizeSafeMailtoUrl(trimmed)
+    if (mailto != null) return ExternalUrlOpenPlan.Email(mailto)
+    if (trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        return ExternalUrlOpenPlan.Web(trimmed)
+    }
+    val normalized = ExternalPdfOpener.normalizeSafeExternalUrl(trimmed)
+        ?: return ExternalUrlOpenPlan.Unsupported
+    return ExternalUrlOpenPlan.Web(normalized)
+}
+
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class MainViewModel(
     private val deps: AppDependencies,
@@ -2806,19 +2836,23 @@ class MainViewModel(
     }
 
     fun openExternalUrl(context: Context, url: String) {
-        val normalized = url.trim()
-        if (normalized.isEmpty()) return
-        val fullUrl = when {
-            normalized.startsWith("http://", ignoreCase = true) ||
-                normalized.startsWith("https://", ignoreCase = true) -> normalized
-            else -> "https://$normalized"
+        if (url.isBlank()) return
+        when (val plan = resolveExternalUrlOpenPlan(url)) {
+            is ExternalUrlOpenPlan.Web ->
+                deps.externalOpener.openUrl(context, plan.url).onFailure(::showExternalOpenFailure)
+            is ExternalUrlOpenPlan.Email ->
+                deps.externalOpener.openEmail(context, plan.mailtoUrl)
+                    .onFailure(::showExternalOpenFailure)
+            ExternalUrlOpenPlan.Unsupported ->
+                emitSnackbar(deps.strings[R.string.reader_external_url_unsupported])
         }
-        deps.externalOpener.openUrl(context, fullUrl).onFailure { error ->
-            emitSnackbar(
-                error.message?.takeIf { it.isNotBlank() }
-                    ?: deps.strings[R.string.viewmodel_external_link_failed]
-            )
-        }
+    }
+
+    private fun showExternalOpenFailure(error: Throwable) {
+        emitSnackbar(
+            error.message?.takeIf { it.isNotBlank() }
+                ?: deps.strings[R.string.viewmodel_external_link_failed]
+        )
     }
 
     fun prefetchCollection(collectionKey: String, collectionName: String) {

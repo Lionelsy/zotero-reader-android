@@ -13,6 +13,7 @@ import io.github.lionelsy.zoteroreader.ui.detail.escapeHtml
 import io.github.lionelsy.zoteroreader.ui.detail.filterSafeInlineStyle
 import io.github.lionelsy.zoteroreader.ui.detail.formatAnnotationPageHint
 import io.github.lionelsy.zoteroreader.ui.detail.formatAnnotationTypeLabel
+import io.github.lionelsy.zoteroreader.ui.detail.isSafeNoteExternalNavigationUrl
 import io.github.lionelsy.zoteroreader.ui.detail.sanitizeNoteHtml
 import io.github.lionelsy.zoteroreader.ui.detail.shouldAllowNoteSubresource
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationPageIndex
@@ -399,5 +400,42 @@ class UiLogicAndSecurityTest {
             "2025-12-02",
             UiCopy.dateLabel("2025-12-02T01:00:00Z", shanghai, now, strings)
         )
+    }
+
+    @Test
+    fun externalUrlPlanKeepsMailtoAndRejectsEveryOtherNonHttpScheme() {
+        assertEquals(
+            ExternalUrlOpenPlan.Email("mailto:author@example.org"),
+            resolveExternalUrlOpenPlan("  mailto:author@example.org  ")
+        )
+        assertEquals(ExternalUrlOpenPlan.Unsupported, resolveExternalUrlOpenPlan("mailto:"))
+        assertEquals(
+            ExternalUrlOpenPlan.Unsupported,
+            resolveExternalUrlOpenPlan("mailto:author@example.org\nBcc:x@example.org")
+        )
+        assertEquals(
+            ExternalUrlOpenPlan.Web("https://example.org/paper"),
+            resolveExternalUrlOpenPlan("https://example.org/paper")
+        )
+        assertEquals(
+            ExternalUrlOpenPlan.Web("https://doi.org/10.1000/x"),
+            resolveExternalUrlOpenPlan("10.1000/x")
+        )
+        assertEquals(
+            ExternalUrlOpenPlan.Web("https://doi.org/10.1000/x"),
+            resolveExternalUrlOpenPlan("doi:10.1000/x")
+        )
+        assertEquals(ExternalUrlOpenPlan.Unsupported, resolveExternalUrlOpenPlan("ftp://example.org/paper"))
+        assertEquals(ExternalUrlOpenPlan.Unsupported, resolveExternalUrlOpenPlan("javascript:alert(1)"))
+        assertEquals(ExternalUrlOpenPlan.Unsupported, resolveExternalUrlOpenPlan("   "))
+    }
+
+    @Test
+    fun noteClickGateAcceptsMailtoButNoOtherNonHttpScheme() {
+        assertTrue(isSafeNoteExternalNavigationUrl("mailto:author@example.org"))
+        assertFalse(isSafeNoteExternalNavigationUrl("mailto:"))
+        assertFalse(isSafeNoteExternalNavigationUrl("mailto:author@example.org\nBcc:x@example.org"))
+        assertFalse(isSafeNoteExternalNavigationUrl("ftp://example.org/paper"))
+        assertFalse(isSafeNoteExternalNavigationUrl("javascript:alert(1)"))
     }
 }

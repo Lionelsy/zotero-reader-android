@@ -56,4 +56,44 @@ class ExternalPdfOpenerUrlTest {
             ExternalPdfOpener.normalizeSafeExternalUrl("https://ex.com/a?b=c#d")
         )
     }
+
+    @Test
+    fun normalizeSafeMailtoUrl_acceptsRealRecipientsAndHeaders() {
+        assertEquals(
+            "mailto:author@example.org",
+            ExternalPdfOpener.normalizeSafeMailtoUrl("mailto:author@example.org")
+        )
+        assertEquals(
+            "mailto:author@example.org",
+            ExternalPdfOpener.normalizeSafeMailtoUrl("  MAILTO:author@example.org  ")
+        )
+        assertEquals(
+            "mailto:a@example.org,b@example.org?subject=Paper%20request",
+            ExternalPdfOpener.normalizeSafeMailtoUrl(
+                "mailto:a@example.org,b@example.org?subject=Paper%20request"
+            )
+        )
+    }
+
+    @Test
+    fun normalizeSafeMailtoUrl_rejectsEmptyMalformedOversizedOrSmuggledLinks() {
+        val rejected = listOf(
+            "",
+            "   ",
+            "mailto:",
+            "mailto:?subject=No%20recipient",
+            "author@example.org",
+            "mailto:author",
+            "mailto:@example.org",
+            "mailto:author@",
+            "mailto:author @example.org",
+            "mailto:author@example.org\nBcc:evil@example.org",
+            "mailto:author@example.org?body=line1\r\nBcc:x@example.org",
+            "https://example.org/paper",
+            "mailto:" + "a".repeat(2048) + "@example.org"
+        )
+        for (input in rejected) {
+            assertNull("Expected rejection for: $input", ExternalPdfOpener.normalizeSafeMailtoUrl(input))
+        }
+    }
 }

@@ -13,7 +13,7 @@
     <!-- ExternalPdfOpener：外部打开 PDF / URL 的失败说明 -->
     <string name="reader_external_pdf_app_missing">手机上没有可打开 PDF 的外部应用</string>
     <string name="reader_external_pdf_chooser_app_missing">手机上没有可打开 PDF 的外部应用</string>
-    <string name="reader_external_url_unsupported">只能打开 http://、https:// 或 DOI 链接</string>
+    <string name="reader_external_url_unsupported">只能打开 http://、https://、DOI 或 mailto: 链接</string>
     <string name="reader_external_browser_missing">没有可用的浏览器来打开链接</string>
     <string name="reader_external_pdf_unreadable">PDF 文件无法读取：%1$s</string>
     <string name="reader_external_pdf_unreadable_prepare">PDF 文件无法读取：%1$s</string>
@@ -235,4 +235,14 @@
     <string name="reader_item_detail_page_label">页标 %1$s</string>
     <string name="reader_item_detail_physical_page">PDF 第 %1$s 页</string>
     <string name="reader_item_detail_physical_page_and_label">PDF 第 %1$s 页 · 页标 %2$s</string>
+
+    <!-- 超大笔记：存库标记的本地化文案（ZoteroJsonParser 只存语言中立标记，NoteWebView 显示） -->
+    <string name="reader_note_oversized_inline_images_notice">（部分超大内嵌图片已省略以保障移动端稳定显示）</string>
+    <string name="reader_note_oversized_truncated_notice">（笔记内容过大，已安全截断尾部以保障移动端稳定显示）</string>
+
+    <!-- NoteWebView：排版崩溃降级为纯文本后的重试入口 -->
+    <string name="reader_note_web_view_retry_rich_text">重试加载排版</string>
+
+    <!-- ExternalPdfOpener：mailto 链接没有可用的邮件应用 -->
+    <string name="reader_external_email_app_missing">没有可用的邮件应用来打开这个链接</string>
 </resources>
