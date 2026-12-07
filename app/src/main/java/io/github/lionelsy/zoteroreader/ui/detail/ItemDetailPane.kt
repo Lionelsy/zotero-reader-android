@@ -158,6 +158,9 @@ fun ItemDetailPane(
     onRedownloadAttachment: (AttachmentEntity) -> Unit,
     onRemoveAttachmentCache: (AttachmentEntity) -> Unit,
     onCancelDownload: (attachmentKey: String) -> Unit,
+    onOpenNoteFullScreen: (noteKey: String, parentTitle: String?) -> Unit,
+    onLoadNoteContent: suspend (noteKey: String) -> NoteEntity?,
+    modifier: Modifier = Modifier,
     /**
      * The stored manual original <-> translation pair of [selectedItemKey]. Null/one-sided rows
      * mean automatic detection applies.
@@ -165,9 +168,6 @@ fun ItemDetailPane(
     bilingualPair: BilingualPairEntity? = null,
     onAssignBilingualPairSide: ((AttachmentEntity, BilingualPairSide) -> Unit)? = null,
     onClearBilingualPair: (() -> Unit)? = null,
-    onOpenNoteFullScreen: (noteKey: String, parentTitle: String?) -> Unit,
-    onLoadNoteContent: suspend (noteKey: String) -> NoteEntity?,
-    modifier: Modifier = Modifier,
     isOneDriveReady: Boolean = true,
     /**
      * Attachment keys verified on IO to point at an existing, readable, non-empty file. This is
