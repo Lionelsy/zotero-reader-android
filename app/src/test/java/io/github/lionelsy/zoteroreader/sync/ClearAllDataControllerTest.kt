@@ -336,12 +336,40 @@ class ClearAllDataControllerTest {
         assertFalse(marker.isSet)
     }
 
+    @Test
+    fun theMarkerWritesThroughCommit_andAnApplyCallNeverCountsAsWritten() {
+        val prefs = RecordingPrefs()
+        val marker = SharedPrefsClearAllPendingMarker(prefs)
+
+        assertTrue(marker.mark())
+        assertEquals("mark() must reach the disk before start() returns", 1, prefs.commitCount)
+        assertEquals("apply() only queues the write and must not be used", 0, prefs.applyCount)
+        assertTrue("the note reads back from the same store", marker.isSet)
+
+        assertTrue(marker.clear())
+        assertEquals(2, prefs.commitCount)
+        assertEquals(0, prefs.applyCount)
+        assertFalse(marker.isSet)
+
+        prefs.commitAnswer = false
+        assertFalse("a refused commit must answer false", marker.mark())
+        assertFalse("a refused commit must leave the note unwritten", marker.isSet)
+        assertEquals(3, prefs.commitCount)
+        assertEquals(0, prefs.applyCount)
+    }
+
     /** The smallest in-memory SharedPreferences: a map, and a `commit()` the test can make fail. */
     private class RecordingPrefs : SharedPreferences {
         private val values = HashMap<String, Any?>()
 
         /** What a `commit()` answers; false models a disk that cannot be written. */
         var commitAnswer = true
+
+        /** Calls to `commit()`, the only write that is on disk when `mark()` returns. */
+        var commitCount = 0
+
+        /** `apply()` calls: the real one defers the write, so it is never a written note here. */
+        var applyCount = 0
 
         override fun getAll(): MutableMap<String, *> = HashMap(values)
 
@@ -416,6 +444,7 @@ class ClearAllDataControllerTest {
             }
 
             override fun commit(): Boolean {
+                commitCount++
                 if (!commitAnswer) return false
                 this@RecordingPrefs.values.keys.removeAll(removals)
                 this@RecordingPrefs.values.putAll(puts)
@@ -423,7 +452,9 @@ class ClearAllDataControllerTest {
             }
 
             override fun apply() {
-                commit()
+                // The real apply() writes in the background, so the note is not readable when
+                // mark()/clear() return. This fake must not report such a write as on disk.
+                applyCount++
             }
         }
     }

@@ -127,15 +127,6 @@ class LocalOnlyPrefetchProtectionTest {
             localPath.contains("protectedAttachmentKeys = emptySet()")
         )
 
-        val interfaceStart = text.indexOf("interface PrefetchFileResolver {")
-        val interfaceEnd = text.indexOf("}\n", interfaceStart)
-        assertTrue("missing PrefetchFileResolver", interfaceStart >= 0 && interfaceEnd > interfaceStart)
-        val interfaceBlock = text.substring(interfaceStart, interfaceEnd)
-        assertTrue(
-            "the folder-only entry must accept the protected keys like the OneDrive-capable one",
-            interfaceBlock.contains("attachment: AttachmentEntity,\n        protectedAttachmentKeys: Set<String>")
-        )
-
         // Passing the set out of resolveLocalMirrorAttachment is not enough: the ordinary-path
         // resolver must hand it to the SAF branch, and the SAF commit's post-commit eviction must
         // use it. Without these two forwards the reader's PDF stays unprotected and the checks

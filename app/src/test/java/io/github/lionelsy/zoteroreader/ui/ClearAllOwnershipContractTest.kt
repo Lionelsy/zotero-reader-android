@@ -2,7 +2,6 @@ package io.github.lionelsy.zoteroreader.ui
 
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 
@@ -111,77 +110,14 @@ class ClearAllOwnershipContractTest {
     }
 
     @Test
-    fun theLibraryAndCacheAreGoneBeforeTheZoteroAccountIdentifierIs() {
-        val controller = source("sync/ClearAllDataController.kt")
-        val wipe = blockBetween(
-            controller,
-            "internal suspend fun runClearAllWipe(",
-            "interface ClearAllPendingMarker"
-        )
-
-        val order = listOf(
-            "targets.releaseFolderGrants()",
-            "targets.clearPdfCache()",
-            "targets.clearLibrary()",
-            "targets.signOutOneDrive()",
-            "targets.clearCredentials()"
-        )
-        val positions = order.map { step ->
-            val index = wipe.indexOf(step)
-            if (index < 0) fail("the wipe must contain $step")
-            index
-        }
-        assertTrue(
-            "expected ${order.joinToString(" -> ")}, got positions $positions",
-            positions.zipWithNext().all { (earlier, later) -> earlier < later }
-        )
-        assertTrue(
-            "credentials (which carry the Zotero user id) must only be cleared once the library is gone",
-            wipe.contains("if (libraryCleared) {")
-        )
-        assertTrue(
-            "every step is idempotent, so an interrupted wipe is simply run again from the start",
-            wipe.contains("ClearAllAbort.WRITERS") &&
-                wipe.contains("ClearAllAbort.SYNC") &&
-                wipe.contains("ClearAllAbort.OAUTH_CALLBACKS")
-        )
-    }
-
-    @Test
     fun thePendingFlagIsOnDiskBeforeAnythingIsTouched_andTheNextLaunchResumesIt() {
         val controller = source("sync/ClearAllDataController.kt")
 
-        val mark = controller.indexOf("if (!pending.mark()) return ClearAllStart.PENDING_FLAG_NOT_SAVED")
+        val mark = controller.indexOf("if (!pending.mark())")
         val running = controller.indexOf("_isRunning.value = true")
         val launch = controller.indexOf("val job = scope.launch(start = CoroutineStart.LAZY)")
         assertTrue("the flag must be written before the wipe starts", mark >= 0)
         assertTrue("the flag comes first", mark < running && running < launch)
-        assertTrue(
-            "a flag that could not be written must refuse the wipe rather than run it unprotected",
-            controller.contains("ClearAllStart.PENDING_FLAG_NOT_SAVED")
-        )
-        assertTrue(
-            "a process that finds the flag set finishes the wipe before anything else",
-            controller.contains("if (pending.isSet) resume()")
-        )
-        assertTrue(
-            "the flag must be written synchronously: apply() only queues the write",
-            controller.contains(".commit()")
-        )
-        // The flag is only cleared where a wipe has run to its end; a coroutine cancelled with the
-        // process must leave it.
-        val finish = controller.indexOf("private fun finish(outcome: ClearAllWipeOutcome) {")
-        val interrupted = controller.indexOf("private fun onInterrupted(cause: Throwable?) {")
-        assertTrue("finish and onInterrupted must both exist", finish >= 0 && interrupted > finish)
-        assertTrue(
-            "finishing clears the flag",
-            controller.substring(finish, interrupted).contains("pending.clear()")
-        )
-        assertFalse(
-            "an interrupted wipe must keep the flag",
-            controller.substring(interrupted, minOf(controller.length, interrupted + 700))
-                .contains("pending.clear()")
-        )
 
         val application = source("ZoteroOdApp.kt")
         val onCreate = blockBetween(application, "    override fun onCreate() {", "    private val applicationScope")

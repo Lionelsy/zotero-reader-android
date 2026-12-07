@@ -13,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -220,6 +221,81 @@ class PdfCacheManagerTest {
         assertEquals("not_configured", err!!.oauthError)
     }
 
+    @Test
+    fun prefetchBatchKeepsTheSafeDownloadFailureThatRequiresASignIn() = runBlocking {
+        val failure = SafeDownloadException(
+            "OneDrive needs a new sign-in",
+            requiresOneDriveSignIn = true
+        )
+        metadataStore.collectionPdfMap["COL_FAIL"] = listOf(
+            AttachmentEntity(
+                key = "ATT_FAIL",
+                parentItemKey = "ITEM_FAIL",
+                filename = "paper.pdf",
+                contentType = "application/pdf"
+            )
+        )
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = FailingPrefetchFileService(failure),
+            strings = strings
+        )
+
+        val result = manager.prefetchCollectionWithReport(
+            collectionKey = "COL_FAIL",
+            includeSubcollections = false,
+            protectedAttachmentKey = null,
+            onProgress = { _, _ -> }
+        )
+
+        val error = result.exceptionOrNull()
+        assertSame(
+            "an already sanitized, typed download failure must travel unchanged",
+            failure,
+            error
+        )
+        assertTrue(
+            "the batch must keep the sign-in fact the failure carries",
+            (error as SafeDownloadException).requiresOneDriveSignIn
+        )
+    }
+
+    @Test
+    fun prefetchBatchTurnsAPlainGraph401IntoASafeFailureThatRequiresASignIn() = runBlocking {
+        metadataStore.collectionPdfMap["COL_FAIL"] = listOf(
+            AttachmentEntity(
+                key = "ATT_FAIL",
+                parentItemKey = "ITEM_FAIL",
+                filename = "paper.pdf",
+                contentType = "application/pdf"
+            )
+        )
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = FailingPrefetchFileService(GraphUnauthorizedException()),
+            strings = strings
+        )
+
+        val result = manager.prefetchCollectionWithReport(
+            collectionKey = "COL_FAIL",
+            includeSubcollections = false,
+            protectedAttachmentKey = null,
+            onProgress = { _, _ -> }
+        )
+
+        val error = result.exceptionOrNull()
+        assertTrue("the batch must fail with the sanitized type, got $error", error is SafeDownloadException)
+        assertFalse("the raw Graph exception must not travel", error is GraphUnauthorizedException)
+        assertTrue(
+            "the factory must copy the sign-in fact over from the Graph type",
+            (error as SafeDownloadException).requiresOneDriveSignIn
+        )
+    }
+
     private fun createCachedAttachment(
         key: String,
         itemKey: String,
@@ -242,6 +318,21 @@ class PdfCacheManagerTest {
             )
         )
         return file
+    }
+
+    private class FailingPrefetchFileService(
+        private val failure: Throwable
+    ) : OneDriveFileService {
+        override val downloadStates: StateFlow<Map<String, DownloadState>> =
+            MutableStateFlow(emptyMap())
+
+        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
+            Result.failure(failure)
+
+        override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
+            Result.failure(failure)
+
+        override fun cancelDownload(attachmentKey: String) = Unit
     }
 
     private class StubOneDriveFileService(

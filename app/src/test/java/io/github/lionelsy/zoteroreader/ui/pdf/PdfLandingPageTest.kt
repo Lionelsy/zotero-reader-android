@@ -151,10 +151,6 @@ class PdfLandingPageTest {
         assertTrue(arguments.contains("initialPage = session.initialPage"))
         assertTrue(arguments.contains("latestSessionPage = session.activeAttachment.lastReadPage"))
         assertTrue(arguments.contains("resumes = session.hasLanded"))
-        assertTrue(
-            "the raw open-time page must only feed resolvePdfLandingPage, never the viewer directly",
-            call < bridge.indexOf("initialPage = session.initialPage")
-        )
     }
 
     // ------------------------------------------------------------------

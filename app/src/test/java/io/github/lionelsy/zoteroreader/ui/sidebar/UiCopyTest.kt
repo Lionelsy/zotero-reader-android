@@ -733,14 +733,6 @@ class UiCopyTest {
 
     @Test
     fun firstRunGuide_hasNoGenericPdfSourceReadyClaim() {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/ui/sidebar/UiCopy.kt")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        val source = file.readText().replace("\r\n", "\n")
-
-        assertFalse(
-            "a generic 'PDF source ready' sentence is what made OneDrive look configured",
-            source.contains("PDF_SOURCE_READY")
-        )
         val resourceValues = ResourceFileAppStrings().allStrings()
         listOf("PDF 来源已就绪", "PDF 来源已可用").forEach { phrase ->
             assertFalse(

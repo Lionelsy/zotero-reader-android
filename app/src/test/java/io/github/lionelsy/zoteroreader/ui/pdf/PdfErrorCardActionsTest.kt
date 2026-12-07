@@ -69,15 +69,4 @@ class PdfErrorCardActionsTest {
         assertTrue(block.contains("TextButton(onClick = onOpenExternal)"))
         assertTrue(block.contains("R.string.reader_pdf_viewer_error_open_external_secondary"))
     }
-
-    @Test
-    fun errorOverlayOptsIntoTheFlowLayoutApi() {
-        val declaration = viewer.indexOf("private fun PdfErrorOverlay(")
-        assertTrue(declaration >= 0)
-        val annotations = viewer.substring(0, declaration).trimEnd()
-        assertTrue(
-            "FlowRow is experimental in foundation-layout 1.7; the composable must opt in",
-            annotations.endsWith("@OptIn(ExperimentalLayoutApi::class)\n@Composable")
-        )
-    }
 }

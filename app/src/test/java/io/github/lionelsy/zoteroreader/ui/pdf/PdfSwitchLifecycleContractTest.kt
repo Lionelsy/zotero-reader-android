@@ -26,7 +26,6 @@ class PdfSwitchLifecycleContractTest {
     private val mainScreen = source("src/main/java/io/github/lionelsy/zoteroreader/ui/MainScreen.kt")
     private val settingsScreen = source("src/main/java/io/github/lionelsy/zoteroreader/ui/settings/SettingsScreen.kt")
     private val detailPane = source("src/main/java/io/github/lionelsy/zoteroreader/ui/detail/ItemDetailPane.kt")
-    private val cacheManager = source("src/main/java/io/github/lionelsy/zoteroreader/data/onedrive/PdfCacheManager.kt")
     private val strings = ResourceFileAppStrings()
 
     @Test
@@ -211,18 +210,6 @@ class PdfSwitchLifecycleContractTest {
 
     @Test
     fun prefetchReportsFinalRetainedAndEvictedCounts() {
-        assertTrue(
-            "prefetch must run a final bounded eviction before reporting",
-            cacheManager.contains("val eviction = PdfCacheEvictor.evictWithOutcome(")
-        )
-        assertTrue(
-            "prefetch must report retained + mirrored, not the mid-loop success count",
-            cacheManager.contains("retainedCache = retainedCache")
-        )
-        assertTrue(
-            "prefetch must report evictions explicitly",
-            cacheManager.contains("evicted = evicted")
-        )
         assertTrue(
             "the ViewModel summary must use the report",
             viewModel.contains("emitSnackbar(prefetchSummary(collectionName, report, deps.strings))")

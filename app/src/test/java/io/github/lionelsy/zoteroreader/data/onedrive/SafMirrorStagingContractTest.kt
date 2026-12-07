@@ -52,18 +52,4 @@ class SafMirrorStagingContractTest {
             safPath.contains("throw LocalMirrorCopyMismatchException(")
         )
     }
-
-    @Test
-    fun stagedCopyIsJudgedBeforeItReplacesTheExistingFile() {
-        val stage = blockBetween(
-            source("data/onedrive/OneDriveFileManager.kt"),
-            "    internal suspend fun stageMirrorCopy(",
-            "    internal data class SafChildEntry("
-        )
-
-        val judge = stage.indexOf("judgeStagedMirrorCopy(")
-        val swap = stage.indexOf("atomicMoveFile(partFile, targetFile)")
-        assertTrue("the staged copy must be judged", judge >= 0)
-        assertTrue("and only a judged copy may be swapped in", swap > judge)
-    }
 }

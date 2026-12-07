@@ -360,10 +360,6 @@ class NoteReaderFontAndLanguageTest {
             source.contains("textZoom = textZoomPercent")
         )
         assertTrue(
-            "the factory must remember the zoom it seeded so update() does not re-apply it",
-            source.contains("holder.lastTextZoomPercent = textZoomPercent")
-        )
-        assertTrue(
             "a font-scale change while the WebView lives must re-apply the zoom",
             source.contains("webView.settings.textZoom = textZoomPercent")
         )

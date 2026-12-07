@@ -89,12 +89,5 @@ class AttachmentFailureActionContractTest {
             occurrences(manager, "Result.failure(SafeDownloadException(msg))")
         )
         assertTrue(manager.contains("internal fun safeDownloadException(t: Throwable, message: String): SafeDownloadException"))
-
-        val cacheManager = source("data/onedrive/PdfCacheManager.kt")
-        assertEquals(
-            "the prefetch batch must not build a text-only failure any more",
-            0,
-            occurrences(cacheManager, "SafeDownloadException(safeDownloadFailureMessage(")
-        )
     }
 }

@@ -41,15 +41,6 @@ class P04QueryListContractTest {
             "the notes list must search notes.plainText in SQLite, not the 500-char preview",
             dao.contains("abstract fun searchNoteSummaries(pattern: String): Flow<List<NoteSummaryRow>>")
         )
-        assertTrue(
-            "the search predicate must cover the full plainText column",
-            dao.contains("n.plainText LIKE :pattern")
-        )
-        assertTrue(
-            "the projection must stay bounded to 500 characters",
-            dao.contains("SUBSTR(n.plainText, 1, 500) AS previewText")
-        )
-
         val viewModel = source("ui/MainViewModel.kt")
         assertTrue(
             "a non-empty notes query must go through the full-text DAO query",

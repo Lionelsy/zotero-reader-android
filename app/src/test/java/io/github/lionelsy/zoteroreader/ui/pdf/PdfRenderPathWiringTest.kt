@@ -6,8 +6,12 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Source-level wiring tests for the PDF-rendering performance rules. The pure planning logic
- * is covered behaviourally by:
+ * Source-level wiring tests for the PDF open, metric-probe, prefetch and render-cache path: the
+ * viewer probes the restore page before publishing Ready, the background probe follows the
+ * current page, prefetch is cache-budgeted and touches the visible pages first, and the renderer
+ * never caches a cancelled render.
+ *
+ * The pure planning logic is covered behaviourally by:
  * - `PdfReaderLogicTest.planPageMetricProbeOrder_*` (restore page first, bounded probes)
  * - `PdfReaderLogicTest.visiblePageIndicesForPrefetch_*`
  * - `PdfReaderLogicTest.planPrefetchPageCount_*` / `planPrefetchPagesWithinBudget_*`
@@ -15,7 +19,7 @@ import java.io.File
  * These tests only pin that the viewer/open path actually consumes that logic, so a later
  * refactor cannot silently restore the old cover-page scan or a one-visible-page prefetch budget.
  */
-class P04PdfRenderContractTest {
+class PdfRenderPathWiringTest {
 
     private fun source(relativePath: String): String {
         val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")

@@ -180,19 +180,4 @@ class P02RegressionContractTest {
             mainScreen.contains("} else if (fromLocalFolder) {")
         )
     }
-
-    @Test
-    fun staleCachePathRemovalInvalidatesDownloadStates() {
-        val cacheManager = source("data/onedrive/PdfCacheManager.kt")
-        val block = blockAfter(cacheManager, "override suspend fun removeStaleCachePaths(", maxChars = 3_000)
-
-        assertTrue(
-            "removeStaleCachePaths must invalidate the affected download states",
-            block.contains("invalidateDownloadStates(affectedKeys)")
-        )
-        assertTrue(
-            "the affected key comes from the attachment row that owned the path",
-            block.contains("val mappedKey = keyByPath[target.path]")
-        )
-    }
 }

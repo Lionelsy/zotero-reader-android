@@ -1682,71 +1682,22 @@ class OneDriveGraphClientTest {
         .build()
 
     @Test
-    fun onedriveCallSitesAreAllGet_andBothGraphClientsCarryTheGuard() {
-        fun source(relativePath: String): String {
-            val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-            assertTrue("missing source file: ${file.absolutePath}", file.exists())
-            return file.readText().replace("\r\n", "\n")
-        }
+    fun graphHttpClient_installsTheReadOnlyGuardOnBothLayers() {
+        // The application layer refuses a non-GET as the request was built; the network layer
+        // refuses it again after every application interceptor and on each redirect hop. Both are
+        // required, so dropping either one makes this assertion fail.
+        val graphHttpClient = fileManager.graphClient.graphHttpClient
 
-        fun blockBetween(text: String, startMarker: String, endMarker: String): String {
-            val start = text.indexOf(startMarker)
-            assertTrue("missing source marker: $startMarker", start >= 0)
-            val end = text.indexOf(endMarker, start + startMarker.length)
-            assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-            return text.substring(start, end)
-        }
-
-        val graphClient = source("data/onedrive/OneDriveGraphClient.kt")
-        val authManager = source("data/onedrive/OneDriveAuthManager.kt")
-
-        // The Graph client has three call sites (direct lookup, /children, download), all GET.
-        assertEquals(3, Regex("""\.get\(\)""").findAll(graphClient).count())
-        for (verb in listOf("post", "put", "patch", "head")) {
-            assertFalse(
-                "OneDriveGraphClient must not build a $verb request",
-                Regex("""\.$verb\(""").containsMatchIn(graphClient)
-            )
-        }
-        // The only `.delete()` is the cancelled download's temporary file, not an HTTP method.
         assertEquals(
-            "only the download handle may call delete(), and only on its file",
-            listOf("file.delete()"),
-            Regex("""\b[A-Za-z_]+\.delete\(\)""").findAll(graphClient).map { it.value }.toList()
+            "exactly one application-layer read-only guard",
+            1,
+            graphHttpClient.interceptors.count { it is GraphReadOnlyInterceptor }
         )
-
-        // In the auth manager the single POST is the /token request; the Graph /me call is a GET.
-        val tokenRequest = blockBetween(
-            authManager,
-            "private fun executeTokenRequest(",
-            "private fun fetchUserProfile("
+        assertEquals(
+            "exactly one network-layer read-only guard",
+            1,
+            graphHttpClient.networkInterceptors.count { it is GraphReadOnlyInterceptor }
         )
-        val profileRequest = blockBetween(
-            authManager,
-            "private fun fetchUserProfile(",
-            "private sealed interface PkceConsumptionResult"
-        )
-        assertEquals(1, Regex("""\.post\(""").findAll(authManager).count())
-        assertTrue(".post( belongs to the /token request only", tokenRequest.contains(".post(formBody)"))
-        assertEquals(1, Regex("""\.get\(\)""").findAll(authManager).count())
-        assertTrue("the /me request is a GET", profileRequest.contains(".get()"))
-
-        // Both Graph clients are wired with the guard on the application and the network layer…
-        listOf(
-            "internal val graphHttpClient: OkHttpClient = okHttpClient.newBuilder()" to graphClient,
-            "internal val graphMeHttpClient: OkHttpClient = okHttpClient.newBuilder()" to authManager
-        ).forEach { (marker, text) ->
-            val builder = blockBetween(text, marker, ".build()")
-            assertTrue("$marker: application-layer guard", builder.contains(".addInterceptor(GraphReadOnlyInterceptor())"))
-            assertTrue("$marker: network-layer guard", builder.contains(".addNetworkInterceptor(GraphReadOnlyInterceptor())"))
-        }
-        // …while the token client keeps the POST it exists for.
-        val tokenClient = blockBetween(
-            authManager,
-            "internal val tokenHttpClient: OkHttpClient = okHttpClient.newBuilder()",
-            ".build()"
-        )
-        assertFalse(tokenClient.contains("GraphReadOnlyInterceptor"))
     }
 
     /**

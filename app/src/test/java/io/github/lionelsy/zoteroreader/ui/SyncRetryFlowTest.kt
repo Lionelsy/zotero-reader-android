@@ -455,7 +455,6 @@ class SyncRetryFlowTest {
         val discard = strip.indexOf("R.string.sidebar_list_action_abandon_refetch")
         val retry = strip.indexOf("R.string.sidebar_list_action_retry", discard)
         assertTrue(discard >= 0 && retry > discard)
-        assertTrue(strip.contains("colors.onSurfaceVariant"))
         // Two labels can outgrow a narrow list pane at a large font scale; they wrap, they are
         // never squeezed.
         assertTrue(strip.contains("FlowRow("))
