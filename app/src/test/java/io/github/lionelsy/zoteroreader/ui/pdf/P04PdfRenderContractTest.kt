@@ -6,7 +6,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Source-level wiring tests for the P04 PDF-rendering performance work. The pure planning logic
+ * Source-level wiring tests for the PDF-rendering performance rules. The pure planning logic
  * is covered behaviourally by:
  * - `PdfReaderLogicTest.planPageMetricProbeOrder_*` (restore page first, bounded probes)
  * - `PdfReaderLogicTest.visiblePageIndicesForPrefetch_*`

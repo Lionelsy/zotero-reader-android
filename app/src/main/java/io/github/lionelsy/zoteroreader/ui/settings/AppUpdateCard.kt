@@ -64,8 +64,9 @@ internal object UpdateCheckCopy {
 }
 
 /**
- * Body of the "Version and updates" card (H-48): the result of the last manual check, a button
- * that runs another one, and a button that opens the releases page in the browser. The download
+ * Body of the "Version and updates" card: the result of the last manual check, a button
+ * that runs another one, and a button that opens the releases page in the browser. Only the button
+ * starts a check; nothing here checks, downloads or installs on its own. The download
  * and the install are the browser's and the system installer's; this card only reads.
  *
  * The two buttons sit in a `FlowRow`, so a narrow window or a large font stacks them instead of

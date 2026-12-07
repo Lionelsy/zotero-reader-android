@@ -6,7 +6,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Source-level wiring tests for the P04 query/list performance changes. The behavioural halves are
+ * Source-level wiring tests for the query/list performance rules. The behavioural halves are
  * covered by:
  * - `NoteSummarySearchSqlTest` (runs the production notes-search SQL on sqlite-jdbc)
  * - `LastReadAtWriteCoalescerTest` (pause/leave write coalescing with virtual time)

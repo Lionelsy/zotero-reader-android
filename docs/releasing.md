@@ -1,385 +1,124 @@
-# ZoteroOneDriveAndroid 版本、签名与发布流程
+# Zotero Reader 版本、签名与发布流程
 
-> **文档状态**：2026-12-05 按仓库当前状态逐项核对并更新（现状见 §1.1，没做的事见 §10）。规则用于本地准备与演练，**不是发布授权**，也不构成法律意见。
-> **适用版本**：`versionCode = 2`、`versionName = "1.0.1"`，**未发布**（没有 tag、没有 GitHub Release、没有商店提交）。唯一来源是根目录 `version.properties`，由 `app/build.gradle.kts` 读取；`1.0.0`（versionCode 1）从未发布、已作废，不得再使用。
-> **边界**：本文只描述流程。push、创建 tag、发布 GitHub Release、提交 F-Droid/Play、分发任何签名包都是发布动作，全部等待维护者逐项授权（D-08）；设备项在拿到真机证据前一律标“未验证”。
-> **依据**：`docs/decisions.md` 的 D-03/D-06/D-08/D-10/D-13 与 H-04/H-06/H-08/H-11/H-14（按编号引用；该文件仍在修改，不写行号）；`app/build.gradle.kts`、`version.properties`、`keystore.properties.example`、`docker-build.sh`、`docker/Dockerfile`、`.github/workflows/check.yml`、`.github/workflows/release.yml`、`.gitignore`、`app/src/main/AndroidManifest.xml`；GitHub 上的工作流运行记录（核对命令见 §1.1）。
-> **规则状态**：以下 tag/versionCode 规则仍是临时默认，正式生效需维护者确认 H-14。
-
----
+本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 2` / `versionName 1.0.1` 尚未发布，仓库没有 tag 和 GitHub Release，所有设备项都没有真机证据，按“未验证”处理。
 
 ## 1. 事实基线
-
 ### 1.1 当前状态
+下表是动手前要确认的现状；与仓库不符时，以重新核对的结果为准，先更新本表。
 
-下表是 2026-12-05 逐项核对的结果，每行都附了核对方法；照着执行时若与现状不符，以重新核对的结果为准并回头更新本表。
+| 项目 | 现状 |
+|---|---|
+| 应用与包名 | 应用名 `Zotero Reader`，`applicationId` / namespace 为 `io.github.lionelsy.zoteroreader` |
+| SDK | `compileSdk 35`、`minSdk 26`、`targetSdk 35` |
+| 版本 | 唯一来源是根目录 `version.properties`，当前 `versionCode 2`、`versionName 1.0.1`，未发布 |
+| 签名 | 仓库没有 keystore 或 `keystore.properties`；只有该文件存在且四个键齐全时才启用 release 签名，否则产出未签名 APK |
+| 构建入口 | 发布候选只走 `docker-build.sh`，容器内执行 `./gradlew`（Gradle 8.11.1，Wrapper 校验和固定） |
+| 工具链 | 镜像与 CI 都是 JDK 17、platform 35，只安装 Build Tools 35.0.0；AGP 8.7 的默认 Build Tools 是 34.0.0，项目又没有声明 `buildToolsVersion`，所以首次构建会另外下载 34.0.0（实际使用哪一版未复核） |
+| CI | `check.yml` 在每次 push/PR 跑测试与 `lintRelease`；`release.yml` 在 `v*` tag 或手动触发时跑同一套门禁，token 只读，不签名、不发布，且还没有运行记录 |
+| 备份 | `allowBackup=false`、`fullBackupContent=false`，系统备份与换机迁移全部排除 |
 
-| 项目 | 当前值 | 证据 |
-|---|---|---|
-| 包名 / namespace | `io.github.lionelsy.zoteroreader`。2026-12-04 由改名前的包名变更而来（D-16）；改名前的构建是另一个应用（§7） | `app/build.gradle.kts:73,77`；`docs/decisions.md` 的 D-16；`git log --oneline -4` |
-| SDK | `compileSdk=35`、`minSdk=26`、`targetSdk=35` | `app/build.gradle.kts:74,78-79` |
-| 版本字段 | `versionCode=2`、`versionName="1.0.1"`，唯一来源是根目录 `version.properties`；**未发布** | `version.properties:4-5`；`app/build.gradle.kts:17-33` 读取并校验，文件缺失或值非法时配置阶段以 `GradleException` 失败 |
-| 签名配置 | 可选 `signingConfigs.release`：根目录 `keystore.properties` 存在且 `storeFile`/`storePassword`/`keyAlias`/`keyPassword` 四个键齐全时启用；文件不存在时 release 仍产出**未签名** APK。仓库当前没有这个文件，所以 CI 与本地 Docker 构建都产出未签名包。仓库外的 keystore 在构建容器里不可见（§5.3 第 6 条） | `app/build.gradle.kts:35-70,86-102`；`keystore.properties.example`；`.gitignore:31` |
-| 本地构建入口 | 发布候选的本地入口仅 `docker-build.sh`：镜像内通过 **`./gradlew`** 执行，不是镜像自带的 `gradle` | `docker-build.sh:21-25,64-65`；`docker/Dockerfile:53-56` 明确写“builds do NOT use this binary” |
-| CI 入口 | `check.yml`（每次 push/PR：测试 + lintRelease）；`release.yml`（`v*` tag 或手动：测试 + lint + assembleRelease） | `.github/workflows/check.yml:7-10,61-62`；`.github/workflows/release.yml:12-15,79-80` |
-| Wrapper | Gradle 8.11.1，发行包 SHA-256 固定 | `gradle/wrapper/gradle-wrapper.properties:9-10` |
-| 镜像工具链 | JDK 17（temurin）、API 35、镜像内安装 Build Tools 35.0.0。AGP 8.7.3 没有声明 `buildToolsVersion`，所以构建实际使用哪一版 Build Tools 由 AGP 的默认值决定，不一定是镜像里的 35.0.0；本次没有复核实际版本 | `docker/Dockerfile:1,8,103-106`；`build.gradle.kts:2`；`grep -rn "buildToolsVersion" --include="*.kts" .` 无命中（退出码 1） |
-| CI 运行记录 | 仓库历史在 2026-12-06 做公开准备时压缩成了一个提交。压缩之前 `check` 工作流 9 次运行全部通过，那些提交与运行记录不在仓库里，不作为可复核的记录；压缩后的提交以 `gh run list` 的结果为准。`release` 工作流**没有运行记录** | `gh run list --repo Lionelsy/zotero-reader-android --limit 20`；`gh run view <run-id> --repo Lionelsy/zotero-reader-android --json jobs` |
-| 单元测试 | 此前记录的 `OneDriveGraphClientTest` 契约冲突已解决：现用例 `primaryPath404_fallsBackToChildren_filtersZoteroHiddenFiles_andRejectsRenamedPdf` 断言“改名 PDF 不得被自动选中”，上面三次 CI 运行都包含它。测试数量不写进本文，以 CI 或本地门禁的报告为准 | `app/src/test/java/io/github/lionelsy/zoteroreader/data/onedrive/OneDriveGraphClientTest.kt`；`.github/workflows/check.yml:62` |
-| 本地产物 | `app/build/` 与 `dist/` 都是本机构建缓存，里面有什么以 `ls` 为准，不构成候选。截至 2026-12-05，`dist/` 里没有暂存的 APK 与 NOTICE（旧的已移走）。候选 APK 的大小与 SHA-256 在冻结时现场记录（§4.3），不在本文保存 | `ls dist/ app/build/outputs/apk/*/`；`.gitignore:2-4` |
-| Git | 远端 `origin` 指向 GitHub 上的仓库 `Lionelsy/zotero-reader-android`（可见性以 GitHub 设置为准），`main` 与 `origin/main` 一致；没有 tag，没有 GitHub Release。工作区有未提交修改时，当时的 HEAD 不能作为候选，冻结前必须重新核对 | `git remote -v`；`gh repo view Lionelsy/zotero-reader-android --json visibility`（2026-12-06 压缩时为 `PRIVATE`）；`git ls-remote --tags origin`（空）；`gh release list --repo Lionelsy/zotero-reader-android`（空）；`git status --porcelain` |
-| 备份 | `allowBackup=false`、`fullBackupContent=false`、`dataExtractionRules` 指向排除规则 | `app/src/main/AndroidManifest.xml` 的 `<application>` 三个属性；`app/src/main/res/xml/data_extraction_rules.xml:6-19` |
-| 配置备份 | 设置页「配置备份（重装 / 换机）」可以导出与导入：Zotero Key 与账号信息、OneDrive 的 Client ID / 云端路径 / 刷新令牌 / 账号显示信息、四项阅读偏好。**不在备份里**：文库、笔记、批注、阅读进度、已下载 PDF、本地文件夹（SAF）授权。改名前的包导出的备份不能导入 | `app/src/main/java/io/github/lionelsy/zoteroreader/data/backup/ConfigBackup.kt:40,176,193,373-374`；`app/src/test/java/io/github/lionelsy/zoteroreader/data/backup/ConfigBackupTest.kt:85`（`apply_rejectsABackupFromAnotherPackage`）；设置页 `ConfigBackupCard` |
-| 构建产物排除 | `app/build/`、`build/`、`dist/`、`*.jks`、`*.keystore`、`keystore.properties`、`*.p12`、`*.pem` 均已忽略 | `.gitignore:2-4,29-33` |
-
-> 关于此前记录的“门控失败”：那是 2026-12-03 的旧状态，当时的测试期望 `/children` 在文件名不匹配时按“最大文件”兜底，与 `docs/attachment-match-contract.md:79` 的 I2 规则（不得以“最大文件”等与名称无关的理由兜底）冲突。该冲突已通过改写测试解决（用例名见上表），CI 在上面三个提交上都通过。本文不再保留旧的大小、哈希与“不得冻结”的叙述；候选能不能冻结，只看冻结当时的工作区与门禁结果。
-
-`applicationId` 已于 2026-12-04 变更为 `io.github.lionelsy.zoteroreader`（D-16）；应用名仍是 `Zotero Reader`（`app/src/main/res/values/strings.xml`）。再改 `applicationId` 等于再换一次应用身份，会同时破坏原位升级与 `zoterood://oauth/callback` 回调归属（`docs/decisions.md` 的 H-05）。
-
-### 1.2 临时默认（未经维护者正式确认）
-
-| 事项 | 临时默认 | 正式决定 |
-|---|---|---|
-| 许可证 | LICENSE 暂按 Apache-2.0 处理 | H-01 |
-| 应用名 / 包名 | 保留 `Zotero Reader` 与 `io.github.lionelsy.zoteroreader` | H-02 / H-05 |
-| 首发渠道 | 只准备 GitHub Releases **草稿**；不推送、不发布 | H-08 |
-| 隐私政策 | 暂不部署公网 URL，应用内展示本地文本 | H-03 |
-| OneDrive Client ID | 继续使用用户自填 Azure Client ID；公共 Client ID 延期 | H-07 |
-| release 签名 | 默认不签名（无 `keystore.properties`）；维护者提供正式 keystore 后经 `keystore.properties` 启用 | H-04 |
-| 设备验证 | 无真机/模拟器，设备项标记未覆盖 | 设备 Gate |
-| 商店 / tag | 不提交 F-Droid/Play，不创建远端 tag | H-08 |
-
-任何一项被维护者改变，都要回到本文对应章节重写规则，而不是在发布现场临时决定。
-
----
+### 1.2 临时默认
+许可证按 Apache-2.0 处理，NOTICE 随包与随 Release 提供；应用名和包名保留现状；首发只准备 GitHub Releases 草稿，不提交 F-Droid/Play；隐私政策暂不部署公网 URL，应用内展示随包文本；OneDrive 继续用用户自填 Azure Client ID；release 签名等维护者提供正式 keystore；设备项在拿到真机与真实账号证据前一律标“未验证”。任何一项被改变，都要先改对应章节，不在发布现场临时决定。
 
 ## 2. 版本号规则
-
 ### 2.1 唯一来源
-
-根目录 `version.properties` 是版本号唯一来源：
-
-```properties
-versionCode=2
-versionName=1.0.1
-```
-
-`app/build.gradle.kts` 在配置阶段读取它并赋给 `defaultConfig.versionCode` / `versionName`（`app/build.gradle.kts:17-33`）；文件缺失、`versionCode` 不是正整数或 `versionName` 为空时，配置阶段直接失败（`GradleException`）。不要在 `app/build.gradle.kts`、`AndroidManifest.xml`、`strings.xml`、README 或 CI 里另写一份字面量；需要展示版本时读 `BuildConfig.VERSION_NAME` / `VERSION_CODE`。
-
-写入规则：
-
-- 每行一个 `key=value`，`#` 开头为注释；
-- `versionCode` 写十进制整数；`versionName` 直接写值，**不要加引号**——Java `Properties` 会把引号当成值的一部分；
-- 等号两侧不要留空格（值尾空格会被保留）。
-
-> **CI 已同步**：`.github/workflows/release.yml:54-69` 的 tag 校验从 `version.properties` 读取
-> `versionName`，与本节规则一致；读不到值时失败关闭。`release.yml` 还没有运行记录（§1.1），
-> 这段校验尚未在 GitHub Actions 上实际执行过。
+根目录 `version.properties` 是版本号唯一来源，文件里是 `versionCode=2`、`versionName=1.0.1`。`app/build.gradle.kts` 在配置阶段读取并校验它：文件缺失、`versionCode` 不是正整数或 `versionName` 为空都会以 `GradleException` 失败。不要在 `app/build.gradle.kts`、`AndroidManifest.xml`、`strings.xml`、README 或 CI 里另写一份字面量；界面展示读 `BuildConfig.VERSION_NAME` / `VERSION_CODE`。每行一个 `key=value`，`#` 开头为注释；`versionName` 不加引号（Java `Properties` 会把引号当成值的一部分）；等号两侧不留空格，值尾空格会被保留。
 
 ### 2.2 `versionName`
-
-采用 `MAJOR.MINOR.PATCH`，纯 ASCII，无空格、无中文：
-
-- `MAJOR`：不兼容变更，例如数据库 schema 破坏性迁移、`applicationId` 变更、权限/隐私模型变更。
-- `MINOR`：向后兼容的功能新增。
-- `PATCH`：向后兼容的修复。
-- 预发布：可加 `-alpha.N`、`-beta.N`、`-rc.N`（如 `1.0.0-rc.1`），只用于 GitHub pre-release；正式稳定版**不得**带后缀。
-- 当前为 `1.0.1`，未发布。相对从未发布的 `1.0.0` 快照，它不只是 PATCH：有功能新增（设置页「配置备份」的导出与导入、换 Zotero 账号前先确认等，见 `README.md`「1.0.1 本轮变更」与 `CHANGELOG.md` 的 `[Unreleased]`），并且 `applicationId` 已变更（D-16）。因为 `1.0.0` 从未发布，版本号要不要按上面的 MAJOR/MINOR 语义调整，由维护者在 H-14 里决定；本文没有改版本号。
-
-`versionName` 只影响展示与 tag，不参与 Android 的升级判定；升级判定看 `applicationId`、签名证书和 `versionCode`。
+采用 `MAJOR.MINOR.PATCH`，纯 ASCII，无空格、无中文。`MAJOR` 用于不兼容变更（数据库破坏性迁移、`applicationId` 变更、权限或隐私模型变更），`MINOR` 用于向后兼容的功能新增，`PATCH` 用于向后兼容的修复。预发布可加 `-alpha.N`、`-beta.N`、`-rc.N`，只用于 GitHub pre-release；正式稳定版不得带后缀。`versionName` 只影响展示与 tag，不参与升级判定；升级看 `applicationId`、签名证书和 `versionCode`。当前 `1.0.1` 尚未发布；它相对从未发布的 `1.0.0` 含功能新增和 `applicationId` 变更，是否符合 PATCH 语义由维护者决定（见 §11），本文不改版本号。
 
 ### 2.3 `versionCode`
+`versionCode` 是正整数，从 1 开始，只增不减：永不复用、永不回退、永不为两个不同内容的 APK 使用同一个值。当前 `1.0.0` = 1 已作废（从未离开本机），不得再分配；`1.0.1` = 2。此后每产生一个离开本机的构建（含 draft 附件、pre-release、正式 release、发给测试者的包），至少 +1。本地演练（未上传、未分发）不占号，但文件名必须含 `-rehearsal` 或 `-local`，且不得外发。版本号采用线性递增（当前映射为 1.0.0 → 1、1.0.1 → 2、1.1.0 → 3、2.0.0 → 4），不用 `major*10000+...` 之类的推导公式。CI 不会自动递增；递增必须和代码变更在同一个提交里完成。
 
-`versionCode` 是正整数，从 1 开始，只增不减：
-
-1. `1.0.0` = `1`：从未离开本机（无 tag、无 Release、无分发），已作废；不要再把 `1` 分配给新包。当前 `1.0.1` = `2`，已写入 `version.properties`。
-2. 此后每产生一个**离开本机**的构建（含 GitHub draft 附件、pre-release、正式 release），`versionCode` 至少 +1。
-3. 永不复用、永不回退、永不为两个不同内容的 APK 使用同一个 `versionCode`。
-4. 本地演练构建（未上传、未分发）不占用版本号，产物文件名加 `-local` 或 `-rehearsal`，且不得外发。
-5. 首发版本采用**线性递增**，不采用 `major*10000+...` 之类的推导公式；版本映射以 §2.5 表格为准。若维护者日后改成推导公式，属于 H-14 的策略变更，必须重列表格并保证大于所有已发布值。
-
-映射（线性，当前生效值加粗）：
-
-| versionName | versionCode |
-|---|---|
-| 1.0.0 | 1（作废，未使用） |
-| **1.0.1** | **2（当前）** |
-| 1.1.0 | 3 |
-| 2.0.0 | 4 |
-
-CI **不会**自动递增 `versionCode`。递增是手工提交，必须和代码变更在同一个提交里完成。
-
-### 2.4 递增流程
-
-同一提交内完成，缺一不可：
-
-1. 只改根目录 `version.properties` 的 `versionName` 与 `versionCode`（`app/build.gradle.kts` 不再持有字面量）；
-2. 在 §2.5 表格追加一行（日期、提交 SHA、tag、渠道、状态）；
-3. 同步更新根目录 `CHANGELOG.md`（继续使用 Keep a Changelog 的 `[Unreleased]` / 版本小节）；
-4. 通过 P07 验收、跑完 §4.2 门禁后再打 tag（§3）；
-5. 重新构建、签名、记录 APK SHA-256（§5.5）。
-
-已发布版本不得回改字段；发现错误只能发新版本。若需纠正已公开版本，递增 `versionCode` 并记录原版本状态（`docs/decisions.md` §4.4「关键路径与返修」）。
+### 2.4 递增与纠正
+同一提交内：改 `version.properties`、在 §2.5 表追加一行、更新 `CHANGELOG.md`、跑完 §4.2 门禁、构建未签名包并用正式 keystore 离线签名、记录 APK SHA-256（§5.5）后再打 tag（§3）。已发布的版本不能回改或回滚：发现错误只能递增 PATCH 与 `versionCode`、打新 tag、用同一正式 keystore 重签并发纠正版；不得移动或删除已推送 tag，不得静默替换 Release 资产，也不得建议用户强制降级或清数据。纠正版发布前要在旧 Release 加警告，发布后更新 §2.5 并通知用户。
 
 ### 2.5 版本记录
+| versionName | versionCode | 提交 SHA | tag | 渠道 | 状态 |
+|---|---|---|---|---|---|
+| 1.0.0 | 1 | — | — | 未使用 | 作废（从未发布，不得再分配） |
+| 1.0.1 | 2 | 待记录 | 未创建 | GitHub Releases | 未发布（当前候选） |
 
-| versionName | versionCode | 日期 | 提交 SHA | tag | 渠道 | 状态 |
-|---|---|---|---|---|---|---|
-| 1.0.0 | 1 | — | — | — | 未使用 | 作废（从未发布；`versionCode 1` 不得再分配） |
-| 1.0.1 | 2 | 未定 | 未冻结 | 无 | GitHub Releases（草稿，计划） | 未发布（当前候选） |
-
-> 本表是发布记录的唯一清单。没有表行、没有 tag、没有签名指纹的版本，不得对外称为“已发布”。
-> 打 tag 前必须把工作区改动提交并让 `git status --porcelain` 为空，否则 tag 指向的提交与构建内容不一致。
-
----
+本表是发布记录的唯一清单；没有表行、没有 tag、没有签名指纹的版本，不得对外称为“已发布”。打 tag 前工作区必须干净（`git status --porcelain` 为空），否则 tag 指向的提交与构建内容不一致。提交 SHA 列在打 tag 前填 RC_SHA；APK SHA-256 与证书指纹记入 §5.5。发布日期以 GitHub Release 或 tag 的时间为准，不另设列。
 
 ## 3. Tag 命名与创建
-
 ### 3.1 命名
+格式是 `v` + `versionName`，例如 `v1.0.1`、`v1.1.0`；预发布是 `v1.0.0-rc.1`。不用缺 `v` 的 `1.0.0`、不用 `release-1.0.0`、不用日期 tag。tag 去掉前缀后必须与 `version.properties` 的 `versionName` 逐字符相等：推 `v*` tag 会触发 `release.yml`，它的第一个失败关闭校验就是这项全等，读不到 `versionName` 或对不上都失败关闭。手动触发 `workflow_dispatch` 没有 tag，这项校验会被跳过，因此不能替代 tag 校验。
 
-- 格式：`v` + `versionName`，例如 `v1.0.0`、`v1.0.1`、`v1.1.0`、`v2.0.0`。
-- 预发布：`v1.0.0-rc.1`、`v1.0.0-beta.2`。
-- 不用 `1.0.0`（缺 `v`）、不用 `release-1.0.0`、不用日期 tag。
-- tag 名去掉前缀 `v` 后必须与 `version.properties` 的 `versionName` **逐字符相等**。
-
-这条不是建议而是 CI 硬校验：推 `v*` tag 会触发 `release.yml`，它的第一步失败关闭条件就是 tag 去 `v` 后与 `versionName` 全等（`.github/workflows/release.yml:51-69`）。`v1.0.0-rc.1` 对应 `versionName=1.0.0-rc.1`，不能对应 `1.0.0`。
-
-> **已同步**：`release.yml:54-69` 现在从 `version.properties` 读取 `versionName`（见 §2.1），不再依赖 `app/build.gradle.kts`；`release.yml` 还没有运行记录，这段校验尚未在 GitHub Actions 上实际执行过。
-
-### 3.2 创建规则
-
-- 使用 annotated tag，消息包含 versionCode：
-
-  ```bash
-  git tag -a v1.0.1 -m "1.0.1 (versionCode 2)" <RC_COMMIT_SHA>
-  ```
-
-- tag 必须指向**实际产出签名 APK 的那个提交**，并在 §2.5 记录该 SHA；不要在 tag 之后又改代码再复用旧 tag。
-- tag 一经发布不可移动、不可删除、不可覆盖。构建错误时递增 PATCH 与 `versionCode`，打新 tag。
-- **未经维护者授权不创建任何 tag**，包括本地 tag（`docs/decisions.md` §5.2：正式仓库不创建 tag，本地 tag 仅限临时演练副本，且不得推送）。若需演练 `git tag` 语法，只能在临时 clone/worktree 中做，演练后删除整个副本，不得在发布仓库留下 tag。
-- 未经授权禁止 `git push --tags`、`git push origin <tag>`。
+### 3.2 创建
+用 annotated tag，消息包含 `versionCode`：`git tag -a v1.0.1 -m "1.0.1 (versionCode 2)" <RC_SHA>`。tag 必须指向实际产出签名 APK 的那个提交，并在 §2.5 记录该 SHA；不要在 tag 之后改代码再复用旧 tag。tag 一经推送不可移动、删除或覆盖；构建错误时递增 PATCH 与 `versionCode`，打新 tag。未经维护者授权不创建任何 tag；本地 tag 也只允许在临时 worktree 里演练，演练后删除整个副本。
 
 ### 3.3 验证与 CI 联动
+验证命令：`git tag --list`、`git show --stat v1.0.1`、`git rev-list -n 1 v1.0.1`（应与 §2.5 记录的 RC SHA 相同）。推送 tag 后 `release.yml` 会重新跑 `:app:testDebugUnitTest`、`:app:lintRelease`、`:app:assembleRelease`；它的 token 是 `contents: read`，不能创建 tag、Release 或上传资产；产物必须是 `*-unsigned.apk`，出现已签名 APK 直接失败。所以推 tag 不等于发布，它只是重跑门禁；正式发布仍走 §8 的人工步骤。以上命令尚未执行过（仓库没有 tag）。
 
-授权后（且仅在授权后）执行：
-
-```bash
-git tag --list
-git show --stat v1.0.1
-git rev-list -n 1 v1.0.1     # 应与 §2.5 记录的 RC SHA 相同
-```
-
-推送 tag 后会发生什么，必须提前知道：
-
-1. `release.yml` 在 `v*` tag 上自动运行，重新执行 `:app:testDebugUnitTest :app:lintRelease :app:assembleRelease`（`release.yml:12-15,79-80`）。
-2. 工作流 token 是 `contents: read`（`release.yml:18-19`），**不能创建 tag、Release 或上传 release 资产**。
-3. 工作流强制要求产出物是 `*-unsigned.apk`，出现已签名 APK 会直接失败（`release.yml:100-106`）。
-4. 因此：**推 tag 不等于发布**，它只是重跑一遍可复现门禁（构建、许可打包校验、许可门禁，`release.yml:79-189`），通过后留下未签名产物与许可材料（`:191-199`），以及无论成败都留下的测试/lint 报告（`:201-220`）。正式发布仍走 §8 的人工步骤。
-
-手动 `workflow_dispatch` 触发时没有 tag，`if: startsWith(github.ref, 'refs/tags/')` 为假（`release.yml:55`），tag/versionName 一致性检查会被跳过——所以手动触发**不能**替代 tag 校验。
-
-以上三条验证命令尚未执行过（仓库没有 tag）。
-
----
-
-## 4. Docker 未签名 Release 构建
-
-### 4.1 唯一本地入口
-
-发布候选只用 `docker-build.sh`，不要在宿主机装 Gradle/Android SDK 另起一套。脚本固定 `linux/amd64` 镜像、Gradle 缓存卷与 Debug 签名卷（`docker-build.sh:5-11,48-65`）。
-
-构建实际执行的是**容器内的 `./gradlew`**，不是镜像里的 `gradle` 二进制：
-
-- `docker-build.sh:21-25` 的注释与 `:64-65` 的 `./gradlew "${GRADLE_TASKS[@]}" --no-daemon --stacktrace`；
-- `docker/Dockerfile:52-56` 写明镜像里的 Gradle 安装“builds do NOT use this binary”，只用于在镜像内重新生成 Wrapper。
-
-脚本会在运行前检查 Wrapper 三件套是否存在、必要时补 `+x`（`docker-build.sh:26-46`），然后用传入任务**替换**默认任务（`:12-19`），不是追加。
-
-宿主机直接跑 `./gradlew` 只适合快速迭代，不作为发布依据（`CONTRIBUTING.md`）。
+## 4. 构建、依赖巡检与可复现性
+### 4.1 本地唯一入口
+发布候选只用 `docker-build.sh`，不要在宿主机另装 Gradle/Android SDK 起一套。脚本固定 `linux/amd64` 镜像，挂载项目目录、Gradle 缓存卷和 Debug 签名卷；实际执行的是容器内的 `./gradlew`（Gradle 8.11.1，Wrapper 的 `distributionSha256Sum` 固定），不是镜像里的 `gradle` 二进制。脚本会检查 Wrapper 三件套并在需要时补 `+x`；传入任务会替换默认任务，不是追加。宿主机直接跑 `./gradlew` 只适合快速迭代，不作为发布依据。Build Tools 按 §1.1 处理：要固定就二选一——在构建脚本声明 `buildToolsVersion = "35.0.0"`，或在镜像和 CI 补装 34.0.0；不要把镜像里已有的 35.0.0 当成实际使用的版本。
 
 ### 4.2 Release 构建（默认未签名）
-
-单任务：
-
 ```bash
 bash docker-build.sh :app:assembleRelease
-```
-
-P02 底座完整门（`docs/decisions.md` 的「P02 底座」一节）：
-
-```bash
 bash docker-build.sh :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-产物名取决于根目录是否存在 `keystore.properties`：
+第二条是完整门。没有 `keystore.properties` 时产物是 `app/build/outputs/apk/release/app-release-unsigned.apk`，未签名，不能安装、不能分发，只能作为签名演练的输入；有该文件且四键齐全时产物是 `app-release.apk`，但用 Docker 时这条路径走不通（§5.3 第 6 条）。构建后现场核对 `output-metadata.json` 的 `versionCode`、`versionName`、`applicationId` 与 `version.properties`、`app/build.gradle.kts` 一致；未签名包可以用 `unzip -l <apk> | grep -E 'META-INF/.*(RSA|DSA|EC|SF)$'` 无输出、`tail -c 4096 <apk> | strings | grep -c 'APK Sig Block 42'` 为 0 来确认。
 
-| 条件 | 产物 | 可分发 |
-|---|---|---|
-| 无 `keystore.properties`（CI、默认） | `app/build/outputs/apk/release/app-release-unsigned.apk` | 否 |
-| `keystore.properties` 存在且四个键齐全 | `app/build/outputs/apk/release/app-release.apk`（已签名） | 仅在 P07 验收 + 维护者授权后；并且只在 keystore 对构建进程可见时才成立——用 Docker 时目前不成立（§5.3 第 6 条） |
-
-- 产物是不是未签名、版本对不对，构建后现场核对，不要沿用本文或别处的旧记录：
-  - `unzip -l <apk> | grep -E "META-INF/.*\.(RSA|DSA|EC|SF)$"` 无输出（退出码 1），且 `tail -c 4096 <apk> | strings | grep -c "APK Sig Block 42"` 无匹配（退出码 1），说明既没有 v1 签名文件，也没有 v2/v3 签名块；
-  - `app/build/outputs/apk/release/output-metadata.json` 里的 `versionCode`/`versionName`/`applicationId` 与 `version.properties:4-5`、`app/build.gradle.kts:77` 一致。
-
-  这两条核对方法在 2026-12-05 对当时本地的未签名包跑通过（两条 grep 均退出 1），只说明那一个文件未签名，不代表之后构建出的包。
-- 无签名配置时 release 产物**未签名**，不能安装、不能分发，只能作为 §5.2 签名演练的输入。
-- 有签名配置时，`keystore.properties` 的任一键缺失或 `storeFile` 指向不存在的文件都会让**配置阶段**失败（此时任何 Gradle 任务都跑不了）；不会回退到未签名、debug 或演练证书（§5.3）。
-- 冻结候选前要求工作区干净、基于已提交 SHA：`git status --porcelain` 为空，并记录 `git rev-parse HEAD`。工作区不干净时构建出的包不能作为任何发布候选。
-- 产物留在 `app/build/` 或 `dist/`（均已 gitignore）。不要提交 APK/AAB，不要把 `app/build` 纳入提交。
-- 构建失败时不得靠改版本号、删测试或放宽 lint 来“变绿”；失败原样记录并交维护者。
+冻结候选前必须：工作区干净（`git status --porcelain` 为空），没有构建产物或 APK 入库，仓库里没有 keystore 或口令文件，全树没有硬编码凭据，测试没有被 `@Ignore` 或删除，暂存集里没有二进制。记录里写实际构建的提交（`git rev-parse HEAD`）和产物 SHA-256。候选之后如果只提交了文档，HEAD 与 APK 自报的 revision（`META-INF/version-control-info.textproto`）会不同，但 `app/` 树不变；记录要写明 APK 来自哪一个提交。构建失败时不得靠改版本号、删测试或放宽 lint 来“变绿”，失败原样记录并交维护者。
 
 ### 4.3 产物归档
-
-未签名构建的本地暂存（**只用于签名演练，不得上传 Release**）：
-
-```bash
-mkdir -p dist/release-materials
-cp app/build/outputs/apk/release/app-release-unsigned.apk dist/release-materials/
-cp LICENSE NOTICE dist/release-materials/
-cp third_party/licenses/MPL-2.0.txt \
-   third_party/licenses/okhttp-publicsuffix-NOTICE.txt \
-   third_party/licenses/protobuf-BSD-3-Clause.txt \
-   dist/release-materials/
-(
-  cd dist/release-materials
-  shasum -a 256 app-release-unsigned.apk LICENSE NOTICE MPL-2.0.txt \
-    okhttp-publicsuffix-NOTICE.txt protobuf-BSD-3-Clause.txt > SHA256SUMS.txt
-)
-```
-
-若本次启用了签名配置，源文件是 `app-release.apk`，归档时必须改名带版本号（§8.2），不要与未签名包混淆。`SHA256SUMS.txt` 必须按**最终资产名**在该暂存目录内生成：`gh release create` 按 basename 上传，直接用仓库内 `third_party/licenses/...` 相对路径生成会让下载后的 `shasum -c` 找不到文件。
-
-APK 内的 `assets/licenses/` 由构建打包，release 工作流会在上传前解包校验；本地归档时仍以仓库根 `LICENSE`/`NOTICE` 与 `third_party/licenses/` 为准，不要复制 `app/build/` 里的中间产物。
-
-`dist/` 为本地目录（`.gitignore:4`），不进入版本库。截至 2026-12-05，里面没有暂存的 APK 与 NOTICE（旧的已移走），需要暂存时从上面的步骤重新执行。
-
-**暂存清单规则**：往 `dist/` 里暂存任何产物时，在同目录维护 `MANIFEST.md`，逐个登记文件名、大小（字节）、SHA-256、`versionName`/`versionCode`、`applicationId`、来源提交与生成命令；从 `app/build/` 复制来的文件要注明是否与源文件逐字节一致（用 `cmp` 核对）。清单只放在 `dist/` 里，具体的哈希与大小**不写进版本文档**，本文只保留这条规则。`dist/` 里的旧产物移走时，清单与 `SHA256SUMS` 同步作废，不要留下指向已不存在文件的条目。
+`dist/` 是本地目录（已 gitignore），不进入版本库。往 `dist/` 暂存任何产物时，在同目录维护 `MANIFEST.md`，逐个登记文件名、大小、SHA-256、`versionName`/`versionCode`、`applicationId`、来源提交与生成命令；从 `app/build/` 复制来的文件要注明是否与源文件逐字节一致（`cmp`）。未签名构建的暂存只用于签名演练，文件名带 `-unsigned` 或 `-rehearsal`，不得上传 Release。正式资产的目录与校验和按 §8.2 生成：`SHA256SUMS.txt` 必须按最终资产名在暂存目录内生成，`gh release create` 按 basename 上传，直接用仓库内相对路径生成会让下载后的 `shasum -c` 找不到文件。旧产物移走时清单与 `SHA256SUMS` 同步作废。
 
 ### 4.4 CI 的 release 工作流
+`release.yml` 在 `v*` tag 或手动触发时运行，环境是 `ubuntu-latest`、JDK 17、API 35 + Build Tools 35.0.0，构建命令与 §4.2 完整门一致。tag 触发时它先校验 tag 与 `versionName` 一致（手动触发会跳过，见 §3.1），再确认 `app/build/outputs/apk/release` 里恰好一个 APK 且以 `-unsigned.apk` 结尾，然后用 `cmp` 确认 `app/src/main/assets/licenses/` 的五个副本与仓库源文件逐字节一致，并从 APK 解包 `assets/licenses/` 的六个条目逐一比较；任一缺失或不同都失败。随后把未签名 APK、`LICENSE`、`NOTICE`、三份第三方文本和 `SHA256SUMS.txt` 暂存到 `release-materials/`，校验和覆盖暂存目录内除 `SHA256SUMS.txt` 自身外的全部资产文件，并运行 `scripts/license-check.sh --runner gradle`：把 `releaseRuntimeClasspath` 的坐标集合与 `NOTICE` §3.1/§3.2 双向比对，并把 APK 内 OkHttp 的 PSL NOTICE 与仓库副本逐字节比较。这道门禁排在 APK 上传之前，失败时没有 APK 产物可下载；测试与 lint 报告带 `always()`，成败都会上传。上传的是 workflow artifact `zoterood-release-unsigned-apk`（保留 14 天），不是 Release 资产。CI 不加载 keystore、不签名、不发布，`permissions: contents: read` 保证它不能创建 tag 或 Release。
 
-`release.yml` 是“未签名构建 + 许可材料 + 报告”，不是发布流水线：
+### 4.5 依赖巡检
+用完整的 `releaseRuntimeClasspath` 报告：`->` 取箭头后的版本，忽略 `(c)` 约束行，折叠 `(*)` 重复，KMP 根坐标与 `-android`/`-jvm` 变体都保留，按精确版本查 OSV `querybatch`，并带一个已知脆弱版本作正控制。最近一次完整清单是 115 个坐标，POM 许可均属 Apache-2.0 家族，OSV 查询 0 命中；0 命中只说明 OSV 索引没有匹配，不等于没有漏洞。debug/test/ksp/构建插件不在 release 运行时范围；NVD、Android Security Bulletin 和厂商公告没有覆盖；OSV 对 AndroidX 与 Google Maven 的覆盖也不完整。
 
-- 环境：`ubuntu-latest`、JDK 17、API 35 + Build Tools 35.0.0（`release.yml:28,37-49`）。注意：两边都安装了 35.0.0，但 AGP 8.7.3 没有声明 `buildToolsVersion`，实际使用的版本由 AGP 的默认值决定（见 §1.1），所以“与本地镜像同版本”只对已安装的 35.0.0 成立。
-- 构建命令与 §4.2 完整门完全一致（`release.yml:79-80`）。
-- 许可校验：`release.yml:88-135` 先用 `cmp` 确认 `app/src/main/assets/licenses/` 的五个副本与仓库源文件逐字一致，再从构建出的 APK 解包 `assets/licenses/LICENSE`、`NOTICE`、`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`、`protobuf-BSD-3-Clause.txt` 与 `INDEX.txt`，逐一 `cmp`。任一缺失或内容不同都会失败关闭，APK 不会上传。
-- 产出校验与暂存：目录内必须恰好一个 APK，且文件名必须以 `-unsigned.apk` 结尾，否则失败（`release.yml:91-107`）；随后在 `release-materials/` 暂存 APK、`LICENSE`、`NOTICE`、三份第三方文本与 `SHA256SUMS.txt`，并把 `SHA256SUMS.txt` 的每一行写进 Step Summary（`release.yml:137-172`）。`SHA256SUMS.txt` 覆盖暂存目录内的全部文件。
-- 许可门禁（H-22、H-47）：`release.yml:174-189` 运行 `scripts/license-check.sh --runner gradle`，把解析出的 release 运行时依赖清单与 `NOTICE` §3.1/§3.2 的坐标做集合比对，并把 APK 内 OkHttp 自带的 PSL NOTICE 与 `third_party/licenses/` 的副本逐字节比较。它排在产物上传之前：检查失败时整次运行失败，而且没有 APK 产物可下载（2026-12-06 之前是先上传、后检查）。步骤顺序由 `ReleaseWorkflowOrderContractTest` 读流程文件钉住，随每次 `check.yml` 运行；工作流本身仍没有运行记录。
-- 上传的是 **workflow run artifact** `zoterood-release-unsigned-apk`（`release.yml:191-199`，保留 14 天），不是 Release 资产。它只在上面的每一步都成功之后才上传；单元测试报告与 lint 报告（`release.yml:201-220`）带 `if: always()`，门禁失败时也上传。它包含未签名 APK 与许可材料；**未签名 APK 不得上传到 Release**，许可证文本可以从该 artifact 直接取用。
-- **CI 不签名、不发布**：CI 没有 `keystore.properties`（已 gitignore），`app/build.gradle.kts` 因而不注册 `signingConfigs.release`，产物保持 `-unsigned.apk`，与 `release.yml:91-107` 的校验一致。`release.yml:1-9` 的头部注释描述的是 CI 的签名边界，仍成立：不加载 keystore、不引用签名 secret、出现已签名 APK 会失败。
-- **没有 GitHub Release 写入权限**：`permissions: contents: read`（`release.yml:18-19`）保证 CI 不能创建 tag 或 release；Release 资产由维护者按 §8.2 手工创建。
+`scripts/license-check.sh` 把依赖清单与 `NOTICE` 的坐标做双向集合比对，并把 APK 内的 OkHttp PSL NOTICE 与副本逐字节比较；`release.yml` 在每次 release 构建后执行它。依赖一旦变化，要重新列坐标、重抓 POM 许可证、重跑 OSV，并重新核对 APK 的 `META-INF` 版本标记与 dex。从候选冻结到 Release 发布之间不接受非安全依赖升级；安全升级需维护者批准，重跑完整门禁和相关设备用例，并在 `CHANGELOG.md` 记录。发布后一周内只接受阻断级或高优先级修复，不做常规升级。
 
-推论：GitHub Release 上要挂的 APK 必须是维护者离线用正式 keystore 签好的那一个（§5.3、§8.2）；CI 的 `zoterood-release-unsigned-apk` artifact 只能用于比对构建结果、取许可证文本与取 SHA-256，**不得**把其中的未签名 APK 上传到 Release。
+### 4.6 可复现性
+同一条构建链路下两次 `assembleRelease` 得到的 APK 不是字节级可复现：`baseline.prof` 与 `classes2.dex`、`classes3.dex` 三个条目不同，按字节比较的大比例差异主要是首个差异之后的偏移错位，条目级只有这三个不同。两次构建的容器、SDK 与依赖缓存状态是否完全一致没有独立验证，“同一环境”只指同一工作流构建链路；结论只能表述为“该链路下两次构建字节不同”。发布校验不能靠重新构建比对 SHA-256，应以签名证书指纹、对外公布的 APK SHA-256 和下载后复核为准；若要把可复现当门禁，先做清空 Gradle 缓存、禁用 build cache 的 clean build A/B，再决定是否写进流程。
 
----
-
-## 5. 签名边界：演练证书 vs 正式 keystore
-
+## 5. 签名边界：演练证书与正式 keystore
 ### 5.1 现状
-
-仓库内**没有 keystore、没有口令文件**，但已有**可选的** `signingConfigs.release`：只有根目录 `keystore.properties` 存在且四个键齐全时，`app/build.gradle.kts` 才注册签名配置并把 release 构建类型指向它；文件不存在时 `assembleRelease` 仍产出未签名包。正式 keystore 与演练证书都由维护者保管在**仓库外**（§5.2、§5.3）；2026-12-05 核对时根目录没有 `keystore.properties`。任何“已签名”的说法都必须附 `apksigner verify --print-certs` 输出，否则不成立。
+仓库内没有 keystore、没有口令文件，但有可选的 `signingConfigs.release`：根目录 `keystore.properties` 存在且 `storeFile`、`storePassword`、`keyAlias`、`keyPassword` 四个键齐全时启用；缺键或 `storeFile` 指向的文件不存在都会让配置阶段失败，不会回退到未签名、debug 或演练证书。文件不存在时 `assembleRelease` 仍产出未签名包。正式 keystore 与演练证书都由维护者保管在仓库外。任何“已签名”的说法都必须附 `apksigner verify --print-certs` 输出，否则不成立。
 
 ### 5.2 演练证书（仅内部验证签名路径）
+用途是验证“签名 → 校验 → 同签名覆盖安装”的机械流程，不是发布证书。演练前确认根目录没有 `keystore.properties`，否则 Gradle 会直接尝试产出已签名包，手工签名就没有输入了。演练证书不在仓库内，由维护者提供；不得为了省事把它拷进仓库，`.gitignore` 忽略 `*.jks`/`*.keystore` 只是兜底。`apksigner` 随构建镜像提供，按 `ANDROID_HOME=/opt/android-sdk` 与 `build-tools;35.0.0` 推断路径是 `/opt/android-sdk/build-tools/35.0.0/apksigner`（没有进容器用 `ls` 确认过）。
 
-用途：验证“签名 → 校验 → 同签名覆盖安装”的机械流程。**不是发布证书**（D-06，`docs/decisions.md`）。
+`docker-build.sh` 只挂载项目目录，签名时必须另外把证书目录只读挂进容器；按“对齐 → 签名 → 校验”执行，工具都在同一镜像的 `/opt/android-sdk/build-tools/35.0.0/` 下：
 
-演练前确认根目录**没有** `keystore.properties`，否则 Gradle 会直接尝试产出已签名包（`app-release.apk`），本节的手工签名步骤就没有输入了。
+```bash
+docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -w /workspace zoterood-android-builder:latest /opt/android-sdk/build-tools/35.0.0/zipalign -P 16 -f -v 4 app/build/outputs/apk/release/app-release-unsigned.apk dist/zotero-reader-1.0.1-rehearsal-aligned.apk
+docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -v "<证书目录>:/keystore:ro" --env-file "<口令文件>" -w /workspace zoterood-android-builder:latest /opt/android-sdk/build-tools/35.0.0/apksigner sign --ks /keystore/<证书文件> --ks-key-alias <alias> --ks-pass env:REHEARSAL_STORE_PASS --key-pass env:REHEARSAL_KEY_PASS --out dist/zotero-reader-1.0.1-rehearsal.apk dist/zotero-reader-1.0.1-rehearsal-aligned.apk
+docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -w /workspace zoterood-android-builder:latest /opt/android-sdk/build-tools/35.0.0/apksigner verify --verbose --print-certs dist/zotero-reader-1.0.1-rehearsal.apk
+```
 
-- **存放**：演练证书**不在仓库内**，由维护者保管；需要时由维护者提供。新建或重建演练证书也由维护者在仓库外完成，本文不提供在仓库目录内生成它的步骤。`*.jks`、`*.keystore` 被 `.gitignore:29-30` 忽略只是兜底，不是把它们放进仓库的许可。
-- **签名工具**：`apksigner` 随构建镜像提供。容器内路径按 `ANDROID_HOME=/opt/android-sdk`（`docker/Dockerfile:8`）与 `build-tools;35.0.0`（`docker/Dockerfile:103-106`）推断为 `/opt/android-sdk/build-tools/35.0.0/apksigner`，**没有进容器用 `ls` 确认过**。前提是镜像已由 `docker-build.sh:48-53` 构建过。
-- **容器看不到仓库外的文件**：`docker-build.sh` 只挂载项目目录（`docker-build.sh:56-65`），所以用演练证书签名时，必须由维护者在运行时把证书所在目录只读挂载进容器。下面是命令模板，`<...>` 都是占位符，**这组命令没有执行过**：
+口令只经环境变量或交互输入，不写进仓库、脚本、日志、issue 或 release notes。
 
-  ```bash
-  # <演练证书目录>、<演练证书文件名>、<alias>、<口令文件> 由维护者提供，不写进仓库。
-  # <口令文件> 放在仓库外，每行一个 NAME=VALUE，含 REHEARSAL_STORE_PASS 与 REHEARSAL_KEY_PASS。
-  docker run --rm -it \
-    -v "$PWD:/workspace" \
-    -v "<演练证书目录>:/keystore:ro" \
-    --env-file "<口令文件>" \
-    -w /workspace \
-    zoterood-android-builder:latest \
-    /opt/android-sdk/build-tools/35.0.0/apksigner sign \
-      --ks "/keystore/<演练证书文件名>" \
-      --ks-key-alias <alias> \
-      --ks-pass env:REHEARSAL_STORE_PASS \
-      --key-pass env:REHEARSAL_KEY_PASS \
-      --out dist/ZoteroOneDriveAndroid-1.0.1-rehearsal.apk \
-      app/build/outputs/apk/release/app-release-unsigned.apk
+演练签名链路已经走通：未签名 release APK 经 `zipalign` 与演练证书 `apksigner sign` 后，`apksigner verify` 退出码为 0，v2/v3 为 true、v1 为 false、`debuggable` 为 false；这只证明机械路径可用，演练包不可分发，也不能证明正式证书、可安装/升级或 16 KB 页面设备兼容。文件名必须含 `rehearsal`，不得改名冒充正式包，不得上传 Release、不得分发、不得作为真实用户升级链的基线、不得把指纹写进正式记录。
 
-  docker run --rm -v "$PWD:/workspace" -w /workspace \
-    zoterood-android-builder:latest \
-    /opt/android-sdk/build-tools/35.0.0/apksigner verify --verbose --print-certs \
-    dist/ZoteroOneDriveAndroid-1.0.1-rehearsal.apk
-  ```
+### 5.3 正式 keystore
+**边界**：正式 keystore 与口令放在仓库外，由主、备两名保管人分开持有，两人不得为同一人；至少两份离线备份，其中一份异地，每季度在干净机器上做一次恢复验证。签名是维护者的离线步骤，不要把密钥放进 CI secrets；正式证书一旦用于公开发布就不能更换（Android 以证书识别应用身份），丢失即无法再发布同包名更新。接入方式已实现：把 keystore 放在仓库外，`storeFile` 写绝对路径或相对项目根的路径；`cp keystore.properties.example keystore.properties` 填入真实值，该文件已 gitignore，不得提交、上传 CI 或贴进 issue 与日志。四个键缺任一都会在配置阶段失败，错误信息只含键名与路径，不回显口令。交接时还要书面确认证书有效期与是否启用 v3 签名 / Play App Signing：启用 Play App Signing 后 Google 持有分发密钥，本地 keystore 只是上传密钥，商店包与本地签名包的证书指纹不同，§5.5 与 §8.2 要注明核对的是哪一个；v3 关系到后续能否轮换签名密钥，证书到期前就要安排迁移，因为换证书等于换应用身份、无法原位升级。
 
-- 口令只经环境变量或交互输入传入。不写进仓库、脚本、README、CI 日志、issue 或 release notes。
-- 文件名必须含 `rehearsal`，不得改名冒充正式包。
-- 硬性边界：
-  - 不得上传为 GitHub Release 资产；
-  - 不得分发给任何用户；
-  - 不得作为真实用户升级链的基线；
-  - 不得把演练证书指纹写进“正式指纹”记录；
-  - 演练证书丢失只影响下一次演练，重建即可；但重建后旧演练包无法覆盖安装，这是预期行为。
-
-### 5.3 正式 keystore（H-04，由维护者提供）
-
-维护者必须提供并书面确认：keystore 文件、alias、store 口令、key 口令、有效期、保管人、离线备份位置；以及是否启用 v3/Play App Signing（`docs/decisions.md` 的 H-04）。
-
-接入方式（已实现，见 `app/build.gradle.kts:35-70,86-95` 与 `keystore.properties.example`）：
-
-1. 把 keystore 放在**仓库外**；`storeFile` 写绝对路径，或相对项目根（`ZoteroOneDriveAndroid/`）的路径。
-2. `cp keystore.properties.example keystore.properties`，填入真实值。`keystore.properties` 已 gitignore（`.gitignore:31`），不得提交、不得上传 CI、不得贴进 issue 或日志。
-3. 四个键：`storeFile`、`storePassword`、`keyAlias`、`keyPassword`。缺任一键时配置阶段失败，不静默产出未签名包；`storeFile` 指向的文件不存在也失败。错误信息只含键名与路径，不回显口令。
-4. 构建：`bash docker-build.sh :app:assembleRelease`。有签名配置时产物是 `app-release.apk`；没有该文件时是 `app-release-unsigned.apk`。注意：用 Docker 时这条路现在走不通，见第 6 条。
-5. 验证并记录：`apksigner verify --verbose --print-certs <apk>`，指纹与 DN 记入 `docs/release/signature-record.md` 和 §5.5。
-6. **Docker 限制（未解决）：通过仓库规定的构建入口，现在做不出本地签名的 release 包。**
-   - `app/build.gradle.kts` 只认根目录的 `keystore.properties`：文件存在时读取四个键（`app/build.gradle.kts:40-57`），并要求 `storeFile` 指向的文件真实存在，否则在配置阶段抛 `GradleException`（`:65-69`）。没有环境变量之类的其他入口，文件存在时也不会回退成未签名。
-   - `docker-build.sh` 只把项目目录挂进容器（`docker-build.sh:56-65`，`-v "${SCRIPT_DIR}:/workspace"`），Gradle 在容器里运行，看不到仓库外的任何文件。
-   - 正式 keystore 与演练证书按规则都放在仓库外（上面第 1 条、§5.2）。所以只要根目录留着一份指向仓库外 keystore 的 `keystore.properties`，`bash docker-build.sh …` 的**任何**任务（包括单元测试和 lint）都会在配置阶段以 `storeFile does not exist` 失败；删掉该文件才恢复未签名构建。
-   - 结论：**目前只能得到未签名 APK。** 要打通，需要维护者做下面之一，三者都不在本文的修改范围内：
-     1. 给 `docker-build.sh` 增加一个可选的只读挂载，把仓库外的 keystore 目录带进容器，`keystore.properties` 的 `storeFile` 写容器内路径；
-     2. 用 Docker 构建未签名 APK，再由维护者在能访问 keystore 的环境里用 `apksigner sign` 手工签名（同样要把 keystore 挂进容器，或改在有 Android SDK 的机器上做）；
-     3. 在装有 JDK 17 + Android SDK 的宿主机直接执行 `./gradlew :app:assembleRelease`——这违反“构建统一走 Docker”，不建议。
-   - 不要为了绕开它把 keystore 拷进仓库目录，哪怕是已 gitignore 的 `dist/`：那违反上面第 1 条。
-
-边界：
-
-- keystore 与口令放在仓库外；仓库只提交读取逻辑（`app/build.gradle.kts`）与占位模板（`keystore.properties.example`），不提交密钥材料。
-- 文件缺失时回退为**未签名**（保证 CI 与无密钥环境仍能 `assembleRelease`），但绝不回退到 debug 或演练证书；文件存在但不完整时失败关闭。
-- 日志不打印口令；`storeFile`、alias 之外的值不打印。
-- **CI 不得签名**：CI 没有 `keystore.properties`，`release.yml:91-107` 也会在出现已签名 APK 时失败。正式签名是维护者的离线步骤，不要为了“自动化”把密钥放进 Actions secrets。
-- 正式证书一旦用于公开发布，不能更换（Android 以证书识别应用身份）。丢失即无法再发布同包名更新；备份至少两份、异地/离线保存。
+1. 构建：`bash docker-build.sh :app:assembleRelease`。有签名配置时产物是 `app-release.apk`，没有该文件时是 `app-release-unsigned.apk`；但通过 Docker 时签名配置走不通，现在只能得到未签名包（见第 6 条）。
+2. 验证并记录：`apksigner verify --verbose --print-certs <apk>`，指纹与 DN 记入证书记录（§5.5）。
+3. 确认 `debuggable=false`、包名与版本正确，并解包确认没有 keystore、mapping 或 androidTest APK（§8.2）。
+4. CI 不签名；`release.yml` 出现已签名 APK 会失败。
+5. 正式包只能由维护者离线签名，签名环境要有 Android SDK 的 `apksigner`/`zipalign`。
+6. **Docker 限制（未解决）：通过仓库规定的构建入口，现在做不出本地签名的 release 包。** `app/build.gradle.kts` 只认根目录的 `keystore.properties`，文件存在时要求 `storeFile` 真实存在，否则配置阶段就失败；`docker-build.sh` 只挂载项目目录，容器看不到仓库外的 keystore。所以根目录留着一份指向仓库外 keystore 的 `keystore.properties` 时，`bash docker-build.sh …` 的任何任务（包括单元测试和 lint）都会以 `storeFile does not exist` 失败；删掉该文件才恢复未签名构建。要打通只有三条路：给 `docker-build.sh` 增加可选的只读挂载把证书目录带进容器并让 `storeFile` 写容器内路径；用 Docker 构建未签名 APK 后在能访问 keystore 的环境里手工 `apksigner sign`；或在装有 JDK 17 + Android SDK 的宿主机直接跑 `./gradlew`（违反“构建统一走 Docker”，不建议）。不要为了绕开它把 keystore 拷进仓库目录，哪怕是已 gitignore 的 `dist/`。
 
 ### 5.4 可分发判定
+未签名包不能安装也不能分发；Debug 证书只用于 debug 包，不能分发；演练证书可以安装，但只能用于本机升级演练；只有正式 keystore 签名、通过 §8.2 的签名与打包检查及 §9 的设备验收、并经维护者授权的包才能分发给用户和上传 GitHub Release。
 
-| 签名身份 | 可安装 | 可分发给用户 / 上传 GitHub Release |
-|---|---|---|
-| 未签名 | 否 | 否 |
-| Debug 证书 | 是（仅 debug 包） | 否 |
-| 演练证书 | 是 | **否**（仅本机升级演练） |
-| 正式 keystore + P07 验收 + 维护者授权 | 是 | 是 |
-
-### 5.5 证书与产物记录（P07 填写）
-
-每个正式候选记录：证书 SHA-256 指纹、DN、有效期、alias、`versionName`/`versionCode`、APK SHA-256、构建提交 SHA、构建命令、构建人/日期。演练证书另表记录，标注 `REHEARSAL`。
-
----
+### 5.5 证书与产物记录
+每个正式候选记录：证书 SHA-256 指纹、DN、有效期、alias、`versionName`/`versionCode`、APK SHA-256、构建提交 SHA、构建命令、构建人。演练证书另表记录并标注 `REHEARSAL`，不得混入正式指纹。
 
 ## 6. 同签名原位升级
-
 ### 6.1 条件
-
-`adb install -r`（或系统更新）能保留数据，必须同时满足：
-
-1. `applicationId` 相同；
-2. 签名证书相同（同一 keystore + 同一 alias）；
-3. 新包 `versionCode` ≥ 已安装值；
-4. 不是 `debuggable` 与正式包混装。
-
-缺任一条，Android 会拒绝安装或要求卸载。
+`adb install -r`（或系统更新）能保留数据，必须同时满足：`applicationId` 相同；签名证书相同（同一 keystore + 同一 alias）；新包 `versionCode` 不小于已安装值；不是 `debuggable` 与正式包混装。缺任一条，Android 会拒绝安装或要求卸载。
 
 ### 6.2 升级矩阵
-
 | 已安装 → 新包 | 结果 | 本地数据 |
 |---|---|---|
 | Debug → 正式签名 | `INSTALL_FAILED_UPDATE_INCOMPATIBLE`（证书不同） | 必须卸载，全部丢失 |
@@ -387,63 +126,25 @@ APK 内的 `assets/licenses/` 由构建打包，release 工作流会在上传前
 | 正式 v1 → 正式 v2（同证书，versionCode 递增） | `adb install -r` 成功 | 保留 |
 | 正式 v2 → 正式 v1（versionCode 回退） | `INSTALL_FAILED_VERSION_DOWNGRADE` | 不允许；不要用 `-d` 绕过 |
 
-debug 包用的是 Docker 卷 `zoterood-android-debug-home` 里的 debug 密钥（`docker-build.sh:7-11,61`）。此前有记录把该证书解析为 `CN=Android Debug`、SHA-256 `06:F9:…:A5`（`docs/decisions.md` §1.1「升级」行与 §2.4），本文没有重新解析。它与之后的任何正式 keystore 都不是同一把钥匙，因此 **debug 用户不存在原地升级到正式版的路径**（改名后的同包名 debug 用户见 §7）。
+debug 包用的是 Docker 卷 `zoterood-android-debug-home` 里的 debug 密钥，与任何演练或正式证书都不同，因此 debug 用户不存在原地升级到正式版的路径（改名前的旧用户见 §7）。
 
-### 6.3 演练步骤（需真机，尚未执行）
+### 6.3 演练步骤（尚未执行）
+首次发布没有上一版，演练需要两个同包名、同签名、`versionCode` 严格递增的包。两条路：在临时 worktree 里用同一 Docker debug 卷构建两个 debug 包（能 `run-as` 自动比对，但不证明 release 签名），或用同一演练证书签两个 release 包（`debuggable=false`，没有 root adb 只能人工核对）。同版本覆盖不算升级；`install -r -d` 也绕不过证书不同。发布仓库的 `version.properties` 不得为演练改动，用临时 worktree，结束后删除。在 worktree 的 `version.properties` 里先把 `versionCode` 保持当前值构建基线包，再改成当前值 + 1（现在是 2 → 3）构建候选包，两次都执行 `bash docker-build.sh :app:assembleRelease`；走 debug 路线时对应 `:app:assembleDebug`。真机步骤是 `adb install` 基线包、写入种子数据、`adb install -r` 候选包，再用 `adb shell dumpsys package io.github.lionelsy.zoteroreader | grep -E "versionCode|versionName"` 核对版本。
 
-演练需要两个**同证书、versionCode 递增**的包。不要改发布仓库的 `version.properties`（当前 `versionCode=2`）；在临时 worktree 里操作：
-
-```bash
-git worktree add /tmp/zoterood-upgrade HEAD
-# 基线包：worktree 保持 versionCode=2、versionName=1.0.1 不变
-bash /tmp/zoterood-upgrade/docker-build.sh :app:assembleRelease
-cp /tmp/zoterood-upgrade/app/build/outputs/apk/release/app-release-unsigned.apk \
-   dist/ZoteroOneDriveAndroid-1.0.1-vc2-unsigned.apk
-# 升级包：在 worktree 的 version.properties 里把 versionCode 改为 3（versionName 可保持 1.0.1）
-bash /tmp/zoterood-upgrade/docker-build.sh :app:assembleRelease
-cp /tmp/zoterood-upgrade/app/build/outputs/apk/release/app-release-unsigned.apk \
-   dist/ZoteroOneDriveAndroid-1.0.1-vc3-unsigned.apk
-# 用同一把演练证书分别签出 1.0.1-vc2-rehearsal.apk 与 1.0.1-vc3-rehearsal.apk，见 §5.2
-```
-
-真机步骤：
-
-```bash
-adb install dist/ZoteroOneDriveAndroid-1.0.1-vc2-rehearsal.apk        # 基线
-# 在设备上写入可识别的数据：同步文库、打开一篇 PDF、记录阅读位置
-adb install -r dist/ZoteroOneDriveAndroid-1.0.1-vc3-rehearsal.apk     # 同证书、versionCode 更大
-adb shell dumpsys package io.github.lionelsy.zoteroreader | grep -E "versionCode|versionName"
-```
-
-通过标准：安装成功、版本号为新值、文库/笔记/凭据/PDF 缓存/阅读进度仍在。任一丢失即视为升级演练失败，回 P07 排查。演练结束删除 worktree（`git worktree remove /tmp/zoterood-upgrade`），发布仓库不得留下任何 tag，也不得留下对 `version.properties` 的演练改动。
+种子至少要有 1 篇带 PDF 的文献、已读标记、非零阅读页码和已缓存 PDF。升级后逐字节比较 `isRead`、`lastReadAt`、`lastReadPage`、`totalPages`、`localCachePath` 与 `pdf_cache` 文件，并在飞行模式下打开 PDF；凭据只确认仍为掩码或仍登录。任一状态变化即失败；无 root 读不到数据库时只能记“未覆盖”，不能记通过。通过标准是安装成功、版本号为新值、种子数据全部保留。
 
 ### 6.4 Docker Debug 签名卷
-
-`zoterood-android-debug-home` 保存现有 debug 签名私钥（`docker-build.sh:7-11`，挂载于 `:61`）。删除该卷会让之后所有 debug 包换证书，连 debug 增量更新也必须先卸载。该卷的保留/交接见 H-11（`docs/decisions.md`）；任何“清理 Docker”操作都不得删除它。脚本末尾的清理注释也单独警告了这一点（`docker-build.sh:70-75`）。
-
----
+`zoterood-android-debug-home` 保存现有 debug 签名私钥。删除该卷会让之后所有 debug 包换证书，连 debug 增量更新也必须先卸载；任何“清理 Docker”操作都不得删除它，交接时明确保管人。
 
 ## 7. 旧 Debug 用户：卸载风险
-
 ### 7.1 风险事实
+存在两类旧用户，不能混为一谈。**改名前安装的包**：`applicationId` 与现在的 `io.github.lionelsy.zoteroreader` 不同，是两个应用；桌面名都叫 `Zotero Reader`，装上正式版会同时出现两个图标。新包不会覆盖它，它导出的配置备份带着旧包名，新应用拒绝导入（提示“这个备份来自另一个应用，不能导入”）。这批用户只能卸载旧应用，重新填写 Zotero API Key、Azure Client ID，重新登录 OneDrive、重新授权本地文件夹并全量同步。**改名后的同包名 debug 包**：`applicationId` 相同但证书不同，覆盖安装会失败，路径是先导出配置备份、卸载、安装正式版后导入。
 
-- 能构建出的 debug APK（`app/build/outputs/apk/debug/app-debug.apk`）使用 Debug 证书，不是可发布制品；它的大小与哈希每次构建都会变，不在本文记录。
-- 存在**两类**旧用户，处境不同，不能混为一谈：
-  - **改名前安装的包**：`applicationId` 是改名前的包名，与现在的 `io.github.lionelsy.zoteroreader` 是两个不同的应用（D-16，`docs/decisions.md`）。两个应用的桌面名都叫 `Zotero Reader`，装上正式版后桌面会同时出现两个。新包不会覆盖它；它导出的配置备份带着旧的包名，新应用会拒绝导入，提示“这个备份来自另一个应用，不能导入”（`ConfigBackup.kt:373-374`；用例 `apply_rejectsABackupFromAnotherPackage`，`ConfigBackupTest.kt:85`）。**这批用户只能重新配置**：卸载旧应用，在新应用里重新填写 Zotero API Key、Azure Client ID，重新登录 OneDrive、重新授权本地文件夹并同步。
-  - **改名后的同包名 debug 包**：与正式包 `applicationId` 相同但证书不同，覆盖安装会失败，路径是**先导出再卸载**：卸载前在设置页「配置备份（重装 / 换机）」导出加密备份，安装正式版后导入，可恢复 Zotero Key、OneDrive 登录与阅读偏好。
-- 两个应用同时存在时都会响应 `zoterood://oauth/callback`（改名前后清单里的回调地址相同），浏览器可能要求选择应用；改名前的用户应卸载旧应用。
-- 配置备份**能**恢复的只有凭据与偏好：Zotero Key 与账号信息、OneDrive 的 Client ID / 云端路径 / 刷新令牌 / 账号显示信息，以及缓存上限、自动标签、夜间反色、防截屏四项偏好（`ConfigBackup.kt:182-208`）。
-- 卸载会删除下面这些，其中只有标注“可重建”的能找回（`allowBackup=false` 且系统备份与设备迁移全部排除：`app/src/main/AndroidManifest.xml` 的 `<application>`、`app/src/main/res/xml/data_extraction_rules.xml:6-19`）：
-  - Room 文库、笔记、批注——可重新同步；
-  - `files/pdf_cache/` 下的 PDF——可重新下载；
-  - SAF 本地文件夹授权——需重新授权；
-  - `isRead` / `lastReadPage` 等阅读进度——**无法恢复**，配置备份里没有。
-- 配置备份的加解密与导入逻辑有 JVM 测试（`ConfigBackupTest.kt`），但**没有在真机上验证过**“导出 → 卸载 → 重装 → 导入”的完整往返（`docs/release/device-ui-checklist.md` 的 UI-40、`docs/device-matrix.md` 的 REG-11 都是 `notCovered`）。
+配置备份是 PBKDF2-HMAC-SHA256 加 AES-256-GCM 的加密容器，口令至少 8 位，默认文件名是 `zoterood-backup-<yyyyMMdd-HHmm>.zoterood`，MIME 为 `application/octet-stream`。备份里只有 Zotero Key 与账号、OneDrive Client ID / 云端路径 / 刷新令牌 / 账号显示信息，以及缓存上限、自动标签、夜间反色、防截屏四项阅读偏好；不含文库、笔记、批注、阅读进度、PDF 或本地文件夹授权。恢复的是刷新令牌而不是访问令牌，导入后第一次调用 Graph 会重新取 token；换机或重装后本地文件夹授权要重新选择。导入另一个 Zotero 账号的备份必须先确认，确认后会清除本地文库、已读标记、阅读位置和已下载 PDF；文库与阅读进度不能从服务器恢复，PDF 需重新下载。
+
+两个应用同时存在时都会响应 `zoterood://oauth/callback`，浏览器可能要求选择应用；改名前的用户应卸载旧应用。卸载会删除 Room 文库、笔记与批注、`files/pdf_cache/` 下的 PDF、SAF 授权和 `isRead`/`lastReadPage` 等阅读进度；前几项可重新同步、重新下载、重新授权，**阅读进度无法恢复**。配置备份的导出、卸载、重装、导入往返尚未在真机上验证。
 
 ### 7.2 发布说明必须包含的告知
-
-正式发布的 release notes 必须有一段等价表述（可直接复制）：
-
 > **从旧 Debug 版升级须知**：旧 Debug 版使用调试证书，无法覆盖安装正式版，需要卸载后重装。卸载前请先分清你装的是哪一种：
 >
 > - **升级后桌面出现两个“Zotero Reader”**：说明你装的是改名前的版本。它是另一个应用，新版本不会覆盖它；它导出的配置备份**不能**导入新版本。请卸载旧应用、安装新版本，然后重新填写 Zotero API Key、Azure Client ID，重新登录 OneDrive、重新授权本地文件夹并全量同步。
@@ -452,155 +153,128 @@ adb shell dumpsys package io.github.lionelsy.zoteroreader | grep -E "versionCode
 > 两种情况下的卸载都会删除本地文库、笔记与批注、已下载 PDF、本地文件夹授权和阅读进度。文库与 PDF 可以重新同步、重新下载，本地文件夹可以重新授权；**阅读进度（已读标记、上次阅读页码）无法恢复**。
 
 ### 7.3 支持口径
+不要建议用户“直接覆盖安装”，也不要建议 `adb install -r -d`；证书不同，强制降级参数无效。不要引导用户清除应用数据来“修复”升级失败，那同样会丢数据。不要让改名前的用户尝试“先导出再导入”，他们的备份导不进新应用，直接按“重新配置”引导。不要建议两个应用长期并存。不得把 debug APK 作为 Release 资产。若要让 debug 与正式包共存，需要改 `applicationId`（如加 `.debug` 后缀），这会牵动 OAuth 回调归属与升级策略，必须单独立项。
 
-- 不要建议用户“直接覆盖安装”，也不要建议 `adb install -r -d`；证书不同，强制降级参数无效。
-- 不要引导用户清除应用数据来“修复”升级失败；那同样会丢数据。
-- 不要让改名前的用户去尝试“先导出再导入”——他们的备份导不进新应用，直接按“重新配置”引导。
-- 不要建议两个应用长期并存：它们会同时响应 `zoterood://oauth/callback`。
-- 不得把 debug APK 作为 GitHub Release 资产发布。
-- 若未来要让 debug 与正式包共存，需要改 `applicationId`（如加 `.debug` 后缀），这会牵动 OAuth scheme 归属与升级策略（H-05），必须单独立项，不能顺手改。
-
----
-
-## 8. GitHub Releases 草稿步骤（仅授权后执行）
-
-### 8.1 前置条件（缺一不可）
-
-- P07 候选已验收，正式签名 APK 已通过 `apksigner` / `aapt` / `apkanalyzer` / `zipalign` 检查；
-- 维护者已按 H-08 明确授权 push、tag、创建 release（`docs/decisions.md` 的 H-08）；
-- `origin` 已配置（指向 GitHub 上的仓库，可见性见 §1.1）；仓库是否公开、何时公开由维护者按 H-08 决定；
-- §2.5 版本记录已填写，release notes 已按 §7.2 写好；
-- LICENSE、NOTICE、`third_party/licenses/` 全文与隐私文本已按 H-01/H-02/H-03 处理；`release.yml` 的 APK 内许可校验通过；
-- 工作区干净、tag 与 `versionName` 一致、`release.yml` 在同一 tag 上通过（§3.3）。
+## 8. GitHub Releases 与商店渠道
+### 8.1 前置条件
+缺一不可：§9 清单已按发布类型完成并有证据（或维护者书面豁免）；正式签名 APK 已通过 `apksigner`、`aapt`、`apkanalyzer`、`zipalign` 检查；维护者明确授权 push、tag 和创建 Release；`origin` 已配置；§2.5 记录已填、release notes 已按 §7.2 写好；LICENSE、NOTICE、`third_party/licenses/` 全文与隐私文本已签收，`release.yml` 的 APK 内许可校验通过；工作区干净、tag 与 `versionName` 一致、`release.yml` 在同一 tag 上通过（§3.3）。
 
 ### 8.2 步骤
+1. 冻结候选并记录 SHA（`git status --porcelain` 为空，`git rev-parse HEAD` 记为 RC_SHA，与 §2.5 一致）；把正式签名的 APK（Gradle 产物或 §5.3 的手工签名输出）复制为 `dist/zotero-reader-1.0.1.apk`（资产名统一为 `zotero-reader-<versionName>.apk`），校验签名包、确认许可证已打进 APK：
 
-1. 冻结候选并记录 SHA：
+```bash
+apksigner verify --verbose --print-certs dist/zotero-reader-1.0.1.apk
+aapt dump badging dist/zotero-reader-1.0.1.apk
+apkanalyzer manifest debuggable dist/zotero-reader-1.0.1.apk
+zipalign -c -P 16 -v 4 dist/zotero-reader-1.0.1.apk
+unzip -Z1 dist/zotero-reader-1.0.1.apk | grep '^assets/licenses/'
+```
 
-   ```bash
-   git status --porcelain          # 必须为空
-   git rev-parse HEAD              # 记为 RC_SHA，与 §2.5 一致
-   ```
+期望：`apksigner` 显示正式证书 DN 与指纹以及 `Verifies`；`aapt` 显示 `package: name='io.github.lionelsy.zoteroreader' versionCode='2' versionName='1.0.1'`；`apkanalyzer` 输出 `false`；`zipalign` 退出码 0；`unzip` 列出 `assets/licenses/` 的六个文件：`LICENSE`、`NOTICE`、`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`、`protobuf-BSD-3-Clause.txt`、`INDEX.txt`。`apksigner` 可能把 v1 记为 `false` 而 v2/v3 为 `true`；`minSdk 26` 的实际安装路径是 v2/v3，v1 为 false 不代表不能安装。`zipalign -c -P 16` 只证明 zip 内未压缩条目的 16 KB 对齐，不等于 16 KB 页面设备兼容；还要看 ELF `PT_LOAD` 的 `p_align`、`extractNativeLibs=false`，并在 16 KB 设备上实际安装运行。
 
-2. 校验正式签名包、确认许可证已打进 APK，并按最终资产名生成校验和：
+2. 解包核对，避免把不该有的东西发出去：权限集合与 `app/src/main/AndroidManifest.xml` 一致（`INTERNET`、前台服务、通知权限，没有存储、相机、位置等）；ABI 为 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`，每个 ABI 只有 `libandroidx.graphics.path.so`；`debuggable=false`；zipalign 通过；没有 keystore、mapping 或 androidTest APK。`kotlin-tooling-metadata.json`、`META-INF/version-control-info.textproto`（记录源码 revision，`local_root_path` 是占位符）、`DebugProbesKt.bin`、`assets/dexopt/baseline.prof`、`META-INF/*.version` 都是正常构建或库元数据，不是泄漏或 debug 标志。
 
-   ```bash
-   apksigner verify --verbose --print-certs dist/ZoteroOneDriveAndroid-1.0.1.apk
-   aapt dump badging dist/ZoteroOneDriveAndroid-1.0.1.apk
-   apkanalyzer manifest debuggable dist/ZoteroOneDriveAndroid-1.0.1.apk
-   zipalign -c -P 16 -v 4 dist/ZoteroOneDriveAndroid-1.0.1.apk
+3. 按最终资产名暂存：把 APK、`LICENSE`、`NOTICE`、`third_party/licenses/` 下的三份文本复制到 `dist/release-materials/`，在该目录内用 `shasum -a 256` 生成 `SHA256SUMS.txt`（文件名不带目录前缀，否则下载后 `shasum -c` 找不到文件）。
 
-   # APK 内必须出现 6 个许可文件；内容由 release.yml 的 cmp 校验保证
-   unzip -Z1 dist/ZoteroOneDriveAndroid-1.0.1.apk | grep '^assets/licenses/'
+4. 打 annotated tag 并推送（只在授权后）：`git tag -a v1.0.1 -m "1.0.1 (versionCode 2)" "$RC_SHA"`，然后 `git push origin main` 与 `git push origin v1.0.1`。推 tag 会触发 `release.yml`（§3.3），等它通过；它产出的未签名 APK 不是 release 资产，但其中的许可证文本可以直接取用。
 
-   # 先按最终资产名暂存，再在暂存目录内生成校验和，避免 gh release 按 basename
-   # 上传后 shasum -c 找不到路径。
-   mkdir -p dist/release-materials
-   cp dist/ZoteroOneDriveAndroid-1.0.1.apk dist/release-materials/
-   cp LICENSE NOTICE dist/release-materials/
-   cp third_party/licenses/MPL-2.0.txt \
-      third_party/licenses/okhttp-publicsuffix-NOTICE.txt \
-      third_party/licenses/protobuf-BSD-3-Clause.txt \
-      dist/release-materials/
-   (
-     cd dist/release-materials
-     shasum -a 256 ZoteroOneDriveAndroid-1.0.1.apk LICENSE NOTICE MPL-2.0.txt \
-       okhttp-publicsuffix-NOTICE.txt protobuf-BSD-3-Clause.txt > SHA256SUMS.txt
-   )
-   ```
+5. 创建 draft（release notes 先存为 `dist/release-notes-1.0.1.md`）：
 
-   期望：`apksigner` 显示正式证书 DN 与指纹；`aapt` 显示 `package: name='io.github.lionelsy.zoteroreader' versionCode='2' versionName='1.0.1'`；`apkanalyzer manifest debuggable` 输出 `false`；`zipalign -c` 退出码 0；`unzip -Z1` 列出 `assets/licenses/LICENSE`、`NOTICE`、`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`、`protobuf-BSD-3-Clause.txt`、`INDEX.txt`。这几项工具的输出格式没有在本机核对过（宿主没有 Android SDK 工具），以工具实际输出为准。
+```bash
+cd dist/release-materials
+gh release create v1.0.1 --draft --title "Zotero Reader 1.0.1" --notes-file ../release-notes-1.0.1.md \
+  zotero-reader-1.0.1.apk LICENSE NOTICE MPL-2.0.txt \
+  okhttp-publicsuffix-NOTICE.txt protobuf-BSD-3-Clause.txt SHA256SUMS.txt
+```
 
-3. 打 annotated tag 并推送（只在授权后）：
+要附的文件固定为 7 个：正式签名 APK、`LICENSE`、`NOTICE`、`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`、`protobuf-BSD-3-Clause.txt`、`SHA256SUMS.txt`。不要附未签名包、演练包、debug 包或 CI artifact。`PRIVACY.md` 默认不在这 7 个之内；只有把它作为资产上传，Release 里才会有它的下载链接（仓库内 tag 链接要求仓库公开），这两种链接都不等于已部署的独立隐私政策页面，Play 是否接受需与审核确认。若决定附加，本处、`NOTICE` 的资产数与 `release.yml` 的步骤摘要要一起改。预发布加 `--prerelease`，且 tag 与 `versionName` 必须带同样的后缀；应用内「检查更新」只读 `GET /repos/<owner>/<repo>/releases/latest`，草稿和 pre-release 不会被它看到。
 
-   ```bash
-   git tag -a v1.0.1 -m "1.0.1 (versionCode 2)" "$RC_SHA"
-   git push origin main          # 分支名按实际发布分支替换
-   git push origin v1.0.1
-   ```
-
-   推 tag 会触发 `release.yml`（§3.3）。等它通过再继续；它产出的 unsigned APK **不是** release 资产，但其中的 `LICENSE`、`NOTICE` 与三份第三方文本可以直接取用。
-
-4. 创建 draft（先不公开）：
-
-   ```bash
-   gh release create v1.0.1 \
-     --draft \
-     --title "ZoteroOneDriveAndroid 1.0.1" \
-     --notes-file dist/release-notes-1.0.1.md \
-     dist/release-materials/ZoteroOneDriveAndroid-1.0.1.apk \
-     dist/release-materials/LICENSE \
-     dist/release-materials/NOTICE \
-     dist/release-materials/MPL-2.0.txt \
-     dist/release-materials/okhttp-publicsuffix-NOTICE.txt \
-     dist/release-materials/protobuf-BSD-3-Clause.txt \
-     dist/release-materials/SHA256SUMS.txt
-   ```
-
-   若要发布预发布版，加 `--prerelease`，且 tag/`versionName` 必须带同样的 `-rc.N`/`-beta.N` 后缀。
-   应用内「检查更新」只读 `GET /repos/<owner>/<repo>/releases/latest`（`docs/decisions.md` H-48）：草稿和 pre-release 不会被它看到。正式版不要加 `--prerelease`；tag 必须是 `v` + `versionName`，否则检查那一端识别不了这个版本。
-
-5. 审核 draft：`gh release view v1.0.1`，逐项确认：
-   - 资产正好 7 个：正式签名 APK、`LICENSE`、`NOTICE`、`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`、`protobuf-BSD-3-Clause.txt`、`SHA256SUMS.txt`；没有 unsigned/rehearsal/debug 包；
-     `PRIVACY.md` 不在这 7 个之内。注意 `docs/release/channel-preflight.md` §2.4 的清单与它的草稿正文把 `PRIVACY.md` 算作第 8 个资产，并把它的 Release 下载链接当作首选隐私链接；是否附上由维护者决定（`docs/decisions.md` 的 H-17），决定附上时这里、`NOTICE` §7.10 的“7 个”与 `release.yml` 的步骤摘要要一并改；
-   - `versionName`/`versionCode`/tag 三者一致；
-   - release notes 含 §7.2 面向两类旧用户的告知、许可证/隐私说明、已知限制；
-   - 证书指纹与 P07 记录一致；
-   - 下载全部资产到空目录后 `shasum -a 256 -c SHA256SUMS.txt` 通过（`SHA256SUMS.txt` 内的文件名不带 `dist/release-materials/` 前缀）。
-
-6. 发布（需维护者逐项授权后才可执行）：
-
-   ```bash
-   gh release edit v1.0.1 --draft=false
-   ```
-
-7. 发布后复核：从 release 页面重新下载 APK，核对 SHA-256、`apksigner` 指纹、包名与版本；记录 release URL 与时间；本地归档原件。
+6. 审核 draft：`gh release view v1.0.1`，确认资产正好 7 个且没有多余的包、`versionName`/`versionCode`/tag 三者一致、release notes 含 §7.2 的两类旧用户告知与许可证/隐私/已知限制、证书指纹与记录一致；再把全部资产下载到空目录，`shasum -a 256 -c SHA256SUMS.txt` 通过。然后发布（维护者逐项授权后）：`gh release edit v1.0.1 --draft=false`；发布后从页面重新下载 APK，核对 SHA-256、`apksigner` 指纹、包名与版本，并本地归档原件。
 
 ### 8.3 禁止
+不得用 `gh release create` 上传未签名包、演练签名包、debug 包或 CI artifact；不得先发布后补检查；不得把 draft 当“已发布”对外宣传；不得在没有 tag 的情况下创建 Release，也不得移动或删除已发布 tag、静默替换已上传资产。未经维护者授权，不得执行上述任一 push/tag/release 命令。
 
-- 不得用 `gh release create` 上传未签名包、演练签名包、debug 包或 CI artifact；
-- 不得先发布后补检查；
-- 不得把 draft 当“已发布”对外宣传；
-- 不得在没有 tag 的情况下创建 release，也不得移动已发布 tag；
-- 未经维护者授权不得执行上述任一 push/tag/release 命令（D-08，`docs/decisions.md`）。
+### 8.4 F-Droid 与 Google Play
+F-Droid 用仓库自己的密钥签名，和 GitHub 正式证书不同；同一个 `applicationId` 换到 F-Droid 或反向必须卸载重装，应用内配置备份只恢复凭据与偏好。metadata 需要公开的 `SourceCode`、`Repo`、`IssueTracker`、完整 40 位 commit SHA（不能用分支或 tag 名），以及与审核者确认的 `AntiFeatures`；`fdroid build` 默认用构建服务器的 Gradle，不会自动使用仓库 wrapper，镜像可达性与工具链版本要实际验证。字节级可复现尚未成立，不能把 GitHub APK 的哈希当作 F-Droid APK 的哈希。
 
----
+Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用的登录凭据；没有公共 OneDrive Client ID 时，审核员无法按普通用户路径完成 PDF 流程。新个人开发者账号还需要先做封闭测试；`targetSdk` 也要满足提交时的 Play 要求（当前是 35，提交前核对）。
 
-## 9. 发布前检查清单（P07/P08 摘要）
+## 9. 发布前检查清单
 
-- [ ] `version.properties` 的 `versionCode` 大于所有已发布值、`versionName` 与 tag 一致（构建后 `aapt dump badging` 核对）；
-- [ ] APK 由正式证书签名，`debuggable=false`，包名 `io.github.lionelsy.zoteroreader`；
-- [ ] `apksigner` / `aapt` / `apkanalyzer` / `zipalign` 四项检查通过（含 16 KB 对齐，用实际 release 包）；
-- [ ] APK 内 `assets/licenses/` 含 `LICENSE`、`NOTICE`、`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`、`protobuf-BSD-3-Clause.txt`、`INDEX.txt`，且与仓库源文件逐字一致（`release.yml` 构建后自动校验）；
-- [ ] 同一 tag 上 `release.yml` 通过（tag 校验 + 测试 + lint + unsigned 构建 + 许可打包校验 + 许可门禁）；
-- [ ] 同签名原位升级在真机通过，数据保留；
-- [ ] §7.2 的两类旧 Debug 用户告知（改名前的只能重新配置；改名后的同包名 debug 用户先导出再卸载）已写入 release notes；
-- [ ] LICENSE / 隐私文本 / 名称与商标授权 / 发布授权（H-01、H-02、H-03、H-08）已签收；（H-02：仓库主人 2026-12-06 决定不改名、不申请书面许可，见 `docs/decisions.md`。）
-- [ ] Release 资产含签名 APK、`LICENSE`、`NOTICE`、三份第三方许可证文本与 `SHA256SUMS.txt`；下载后 `shasum -a 256 -c SHA256SUMS.txt` 通过；
-- [ ] §2.5 版本记录、证书指纹、APK SHA-256 已归档。
+在真机上安装候选包，按顺序执行；每条写一句话加预期结果。首发与大版本要求每条都有当轮 pass 证据，或由维护者书面豁免并记录理由；PATCH 至少跑受影响用例，加安装、升级、打开 PDF、返回栈冒烟。这些项需要真实的 Zotero 只读 Key、Azure Client ID 与 Microsoft/OneDrive 测试账号；在拿到真机与真实账号证据之前只能写“未验证”。
 
----
+- [ ] 干净安装并冷启动：出现「开始阅读：1 条必做，2 条可选」引导卡，三条路径可见，无崩溃。
+- [ ] 路径 A（只读 Zotero Key）：同步后文库、笔记与已读状态正确；这是必做底座，不是三选一。
+- [ ] 路径 B（本地 SAF）与路径 C（OneDrive）分别用干净安装打开一篇 PDF；同一安装先 B 后 C 时，先取消本地文件夹并清空 PDF 缓存，或换从未打开过的 PDF。
+- [ ] 同步与打开 PDF：详情页逐行列出真实文件名与状态，打开、翻页、返回栈正确；飞行模式下已缓存 PDF 仍能打开。
+- [ ] 笔记折叠与展开：用一篇至少 75 条笔记的文献，默认显示 6 条并出现「展开其余 N 条笔记」（N = 总数 − 6），「全部展开」后 6 + N 条都在；PDF 分屏切换 chip 不加载正文。
+- [ ] 200% 字体：首屏、设置、详情、PDF 控件与对话框无裁切、无重叠，关键按钮仍可到达。
+- [ ] TalkBack：控件有名称、焦点顺序为视觉顺序、无焦点陷阱；PDF 正文不可读是已知限制，不作为通过项。
+- [ ] 输入法、返回键、手势与三键导航、横屏与旋转：键盘不遮住输入框和按钮，返回先收键盘再退页，选中项与滚动位置保持。
+- [ ] 折叠屏与平板分栏：839/840dp 详情不跳变；1001dp 收起侧栏时详情约 640dp 且不能内联展开；1002dp 才允许三栏（侧栏 252、列表 348、详情至少 400dp）。
+- [ ] 英文界面（含 252dp 侧栏）、RTL、深色主题与动态颜色：布局与文案正确，英文界面没有中文残留（超大笔记的两条提示仍是中文，属已知例外）。
+- [ ] 低内存与进程死亡、清缓存：trim 后界面可恢复；`am kill` 后冷启动回到列表，不显示旧账号数据或崩溃页；清缓存后「已缓存离线」筛选与「已离线」徽标消失。
+- [ ] 配置备份导出导入往返：错误口令、篡改、跨应用、超大文件都有明确提示；导入只恢复凭据与偏好，文库需重新同步，阅读进度不恢复。
+- [ ] 换 Zotero 账号：导入另一账号的备份先弹确认；确认后本地文库、已读标记、阅读位置与已下载 PDF 被清除。
+- [ ] 卸载重装：系统备份不恢复任何数据；重装后按引导重新配置，或用配置备份恢复凭据。
+- [ ] 升级覆盖：同包名、同证书、versionCode 递增的包 `install -r` 成功，§6.3 的种子数据逐字节保留。
+- [ ] 16 KB 页设备与 API 26–36：在 16 KB 设备上实际安装运行；API 26 最低版本能安装并启动，API 36 能完成同步与打开 PDF。
+- [ ] 检查更新：只有点按钮才请求 GitHub；没有正式 Release 时显示“还没有正式发布”，有新版时打开浏览器而不是应用内下载。
 
-## 10. 未执行 / 未覆盖（2026-12-05 核对）
+每条通过必须同时留下：设备（厂商、型号、Android 版本与 API、build fingerprint、ABI、`wm size`、`wm density`、`font_scale`、系统语言、导航模式、TalkBack 开关与版本、内外屏尺寸、可用 RAM）、包（变体、`versionName`、`versionCode`、`applicationId`、APK SHA-256）、过程（截图或录屏、TalkBack 逐项朗读文本与焦点顺序、`logcat` 与 crash buffer、输入法/inset/状态保持/PID、内存统计）和备注（时间戳、执行者、设备 serial、实际步骤、与剧本的偏差、判定理由）。性能项另记 `am start -W` 的 TotalTime/WaitTime、`reportFullyDrawn` 日志与 `dumpsys gfxinfo` 的 jank 统计。缺任一项不能判通过；无 root 读不到数据库时写“未覆盖”，不能写通过。证据按候选归档到 `dist/release-evidence-<versionName>/`（本地、不入库，文件名对应清单项），并在建单后于发布 Issue 的对应条目下贴链接；由未执行该项的复核人确认。
 
-- **没有运行 Gradle 或 Docker**：更新本文时没有运行任何构建、测试或 lint。`check` 工作流的通过结论来自 GitHub 上的运行记录（§1.1），不是本文作者跑出来的；本地 Docker 完整门最近一次的运行记录见 `docs/quality-backlog.md` 的「门禁记录」（2026-12-04，退出码 0，由那一轮修复流程运行）。
-- **`release` 工作流从未运行**：没有 tag，也没有手动触发过。它第一次真实运行的结果未知；`.github/workflows/release.yml` 存在不等于跑过，其中的 tag 校验与许可校验都还没有在 GitHub Actions 上执行过。2026-12-06 把许可门禁挪到了产物上传之前（H-47）；调整后的顺序只由读流程文件的单元测试核对，同样没有经过一次真实运行。
-- **本地签名的 release 做不出来**（§5.3 第 6 条）。正式 keystore 与演练证书都不在仓库内，本文更新时没有接触它们，也没有执行 `keytool`、`apksigner`、`zipalign`、`aapt`、`apkanalyzer`；容器内 `apksigner` 的实际路径未确认，§5.2 的命令模板未执行。
-- **没有 tag、没有 Release**：`git tag --list`、`git ls-remote --tags origin`、`gh release list` 均为空；没有使用 `gh release create`。
-- **没有真机/模拟器**：install、uninstall、`install -r`、数据保留检查、配置备份的导出/导入往返均未执行，全部标“未验证”（`docs/release/upgrade-plan.md`、`docs/release/device-ui-checklist.md`）。
-- 许可打包只做过本地只读核对：`app/src/main/assets/licenses/` 的五个副本与仓库源文件逐字节一致（`cmp`），当时的本地未签名包里有六个 `assets/licenses/` 条目（`unzip -Z1`）；`release.yml` 里的同款校验仍未在 CI 上执行。
+配置备份类证据单独留：备份文件 SHA-256 与大小、`strings`/`grep` 是否命中 Key、token 或 secret 明文、错误口令/篡改/跨应用/超大文件的提示原文、导入后字段“已恢复/未恢复”清单（不写完整值）、SAF 文件 URI 脱敏。演练包 `debuggable=false`，不能用 `run-as`；涉及数据库核对的条目只能用 debug 包执行。
+
+## 10. 未执行 / 未覆盖
+
+- 重写本文时没有运行 Gradle、Docker、测试、lint、`apksigner`、`zipalign`、`aapt`、`apkanalyzer` 或 `adb`；文中工具的输出格式未在本机核对，以工具实际输出为准。
+- `release.yml` 没有运行记录：tag 校验、许可打包校验、许可门禁与产物上传都没有在 GitHub Actions 上实际执行过。`check.yml` 有通过记录，但那不代表 `release.yml`。
+- 没有 tag、没有 GitHub Release；仓库当前是私有的。没有用 `gh release create`，也没有用正式 keystore 签过任何包。
+- Docker 下的正式签名路径未打通（§5.3 第 6 条）。演练签名链路只在旧的未签名 release 包上走过一遍；§5.2 的容器命令是模板，未按原样执行过；没有在正式证书、可安装/升级或 16 KB 页设备上验证。
+- 没有真机或模拟器：§9 全部未验证，包括安装、卸载、`install -r`、配置备份往返、TalkBack、200% 字体、输入法、折叠屏、低内存、API 26–36 与 16 KB 运行时。
+- 可复现性只有一次实测（两次构建字节不同），没有重跑，也没有做清空 Gradle 缓存、禁用 build cache 的 A/B；依赖巡检的 0 命中来自 OSV `querybatch` 的一次记录，复核者没有重跑依赖报告与 POM 抓取，NVD、Android Security Bulletin 与厂商公告未覆盖。
+- F-Droid 与 Google Play 未启动：`fdroid lint`、`fdroid build`、`checkupdates` 没有运行，Play 开发者账号与后台不存在。
 
 ## 11. 待维护者确认
 
-| 事项 | 内容 | 临时默认 | 影响 |
-|---|---|---|---|
-| H-01 | LICENSE 是否确为 Apache-2.0；NOTICE 完整性 | 暂按 Apache-2.0 | 决定 release 的许可声明，未确认前不得对外称已授权 |
-| H-NOTICE-8 | APK 内许可全文、应用内“开源许可”入口与 Release 资产清单 | 已实施：`assets/licenses/` 六个文件随包、设置页有「查看开源许可」入口；根 `NOTICE` 已于 2026-12-05 修订，其 §6、§7.10 与现状一致，不再有“没有开源许可页面 / APK 内没有许可全文”的说法；根 `NOTICE` 与 `app/src/main/assets/licenses/NOTICE` 逐字节一致（2026-12-05 `cmp` exit=0） | 决定 MPL-2.0/BSD-3-Clause 的对外合规说明；维护者需签收文本与入口（H-01、H-NOTICE-1） |
-| H-02/H-05 | 名称/商标；`applicationId` 与 OAuth 回调是否再变更 | 保留 `Zotero Reader`、`io.github.lionelsy.zoteroreader`（2026-12-04 已变更一次，D-16） | 再变更会破坏与现有包的升级关系，需重跑发布流程 |
-| H-03 | 隐私政策公网 URL | 暂不部署，应用内展示本地文本 | 商店渠道与正式公开分发的前置条件 |
-| H-04 | 正式 keystore 文件、alias、口令、有效期、保管人、离线备份、是否 v3 | 无正式 keystore；读取机制与占位模板已就绪（§5.3），缺文件时构建未签名包；Docker 下签名路径未打通（§5.3 第 6 条） | 没有它无法产出可分发正式包，也无法做正式同签名升级 |
-| H-06 | 旧 debug 用户迁移：改名前的用户只能重新配置，是否接受；改名后的同包名 debug 用户走“导出 → 卸载 → 导入” | 配置备份已实现；release notes 按 §7.2 区分两类用户告知 | 决定发布说明与支持口径 |
-| H-07 | OneDrive 公共 Client ID | 继续用户自填 Azure Client ID | 影响首次使用门槛与审核材料 |
-| H-08 | 是否 push/tag/发布，GitHub 仓库何时公开，release notes 责任人 | 只备草稿，不推送不发布；仓库的可见性由仓库主人在 GitHub 上设置 | 决定 §8 能否执行 |
-| H-11 | `zoterood-android-debug-home` 卷的保留/交接 | 保持现状，禁止删除 | 删除会改变所有后续 debug 包签名身份 |
-| H-14 | 本文件的 tag/versionCode/CHANGELOG/支持版本规则是否正式采纳 | 按本文规则执行 | 当前规则只是临时默认 |
+以下事项以 GitHub Issues 为唯一跟踪入口，当前尚未建单，标题先列在这里；本文不展开。
+
+| 待确认事项 | 待确认事项（续） |
+|---|---|
+| 补齐正式发布签名并打通 Docker 构建入口 | 完成一次签名校验与备份恢复演练 |
+| 确定首发版本号与 tag 规则 | 首次发布需要维护者授权并让 release 工作流真实跑通 |
+| 公开仓库前清理旧 Actions 记录并开启私密漏洞报告 | 完成许可证与 NOTICE 的最终签收 |
+| 为隐私政策确定公开地址、联系方式与最终文本 | 发布前重新核对隐私文本与实际行为 |
+| 确认旧 Debug 用户的迁移口径并写入发布说明 | 按当前版本重写发布说明里的过期状态与已知限制 |
+| 逐条复核发布前界面与无障碍审查发现 | 在实际 release 候选包上重做签名与打包检查 |
+| 在真机上完成同签名升级与配置备份往返 | 在 API 26–36 与 16 KB 页设备上执行兼容性矩阵 |
+| 在设备上运行仪器测试 | 确认移除网络状态权限后同步、登录与附件下载没有回归 |
+| 确定设备、账号、夹具与证据的验收规则 | 在真机上完成 TalkBack、200% 字体与输入法验收 |
+| 在真机上验证导航、横屏、旋转与折叠屏/平板分栏 | 在真机上验证低内存与进程死亡后的恢复 |
+| 在真机上验证英文界面、折叠侧栏、RTL、深色主题与动态颜色 | 在真机上验证选中项切换时的旧详情隔离 |
+| 在真机上验证加密、损坏和超大 PDF 的打开路径 | 用真实账号验收 Zotero、SAF 与 OneDrive 三条入门路径 |
+| 用真实账号验收 OneDrive 授权范围与异常路径 | 在真机上执行剩余手工回归并复核近期行为修复 |
+| 测量大文库与长笔记的内存和启动性能 | 真机验证清除全部数据的中断与降级路径 |
+| 决定 PDF 阅读器的无障碍支持范围 | 导入或换账号的凭据写入不是原子操作 |
+| 验证 Keystore 初始化对首帧的影响与故障降级后果 | 批次响应缺少 key 时水位仍会越过 |
+| 解析失败的记录在前两轮同步里完全无提示 | 回收站里的父文献，其子笔记仍出现在笔记列表 |
+| 取消分组预取或附件下载会互相取消并丢进度 | 进程死亡后残留的 .part 文件不清理也不计入缓存 |
+| 从本地文件夹读取 PDF 时缺少进度、取消与目录结构校验 | 双语切换在原版未打开时从第 1 页开始并覆盖进度 |
+| 全屏笔记没有加载状态，快速点击可能打开错的那条 | 列表、排序与抽屉缺少 TalkBack 选中语义 |
+| 进程回收后筛选和排序丢失，滚动位置却恢复 | 验证 Key 或导入备份失败后没有保留用户输入 |
+| 横屏挖孔、窄详情批注按钮与三栏分组名被挤压 | 同步与下载的状态提示不完整 |
+| 多 PDF 选择器里同名或长前缀的文件名无法区分 | 附件匹配失败时保留 SAF 原因并本地化非法文件名 |
+| 笔记里的 mailto 链接可点击但没有反应 | 保存 OneDrive 路径会连续弹出两条成功提示 |
+| 英文界面下两条超大笔记提示仍是中文 | 决定是否提供公共 OneDrive Client ID |
+| 启动 Google Play 渠道前补齐账号、Data safety 与审核访问 | 决定是否启动 F-Droid 提交 |
+| 评估升级 compileSdk/targetSdk 36 与 Compose BOM | 收敛 Kotlin、Gradle 与 Build Tools 的版本组合 |
+| 建立依赖巡检节奏、范围与数据源 | 处理已知依赖债并决定依赖报告留存 |
+| 决定字节级可复现是否作为发布门禁并统一记录公开方式 | 决定 APK 体积与内存策略 |
+| 决定 Debug 与正式包是否共存并明确签名卷交接 | 指定维护角色、问题分流与响应目标 |
+| 做一次版本撤回与纠正版演练 | 决定是否采用行为准则 |
+| 决定英文法律文本与应用语言入口 | 决定是否在同步前申请通知权限 |
+| 决定是否在侧栏和设置页也提供放弃重拉 | 决定双页模式跨折叠的行为是否与分屏笔记一致 |
+| 决定是否把手工设备回归并入冒烟脚本 | 补齐附件匹配失败后的手动指定并确认边界规则 |
+| 明确“清除全部数据”的范围与未覆盖位置 | 决定退出登录是否调用 Microsoft 撤销端点 |
+| 清理不再产生的“写权限”界面分支 | 补齐 README 的 OneDrive 故障排查与构建披露 |
+| 修复只读源码的契约测试与 root 下永远跳过的测试 | |

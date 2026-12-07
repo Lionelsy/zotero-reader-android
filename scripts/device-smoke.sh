@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # =============================================================================
-# device-smoke.sh — P07 设备矩阵冒烟剧本（手动检查提示器）
+# device-smoke.sh — 设备矩阵冒烟剧本（手动检查提示器）
 #
 # 作用
 #   - 用 adb 安装 app-debug.apk 或 dist/app-release-rehearsal.apk；
 #   - 收集设备/包信息，写入证据目录；
-#   - 按 docs/device-matrix.md 的 case 逐个打印步骤与预期，等待执行者判定
+#   - 按本脚本 `--help` 列出的 case 逐个打印步骤与预期，等待执行者判定
 #     pass / fail / notCovered，并可在现场截图或抓 crash buffer。
+#   - 发布前的设备验收清单与证据要求见 docs/releasing.md 的“发布前检查清单”一节。
 #
 # 重要的诚实性约束
 #   - 本脚本不运行 Gradle、Docker 或任何构建命令；APK 必须由工作流预先产出。
@@ -30,7 +31,7 @@
 #   scripts/device-smoke.sh --run API26-01 API34-01 --variant debug
 #   scripts/device-smoke.sh --run --variant rehearsal --uninstall-first
 #   scripts/device-smoke.sh --run P16K-01 --variant debug \
-#       --evidence-dir docs/device-evidence/2026-12-03-p07
+#       --evidence-dir .zcode/device-evidence/p16k-01
 # =============================================================================
 
 set -euo pipefail
@@ -99,7 +100,7 @@ device-smoke.sh — 安装 APK 并逐条提示设备手动检查
   --serial SERIAL             指定 adb 设备；也可以设 ANDROID_SERIAL。
   --apk-debug PATH            覆盖 debug APK 路径。
   --apk-release PATH          覆盖 rehearsal APK 路径。
-  --evidence-dir PATH         覆盖证据目录（默认 docs/device-evidence/<UTC>-<variant>）。
+  --evidence-dir PATH         覆盖证据目录（默认 .zcode/device-evidence/<UTC>-<variant>）。
   --no-install                不安装，直接使用设备上已安装的包。
   --uninstall-first           安装前卸载同包名应用；会删除本地文库/凭据/PDF/进度。
   --plan / --dry-run          同 --plan。
@@ -1045,7 +1046,7 @@ fi
 
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$VARIANT"
 if [[ -z "$EVIDENCE_DIR" ]]; then
-  EVIDENCE_DIR="$ROOT_DIR/docs/device-evidence/$RUN_ID"
+  EVIDENCE_DIR="$ROOT_DIR/.zcode/device-evidence/$RUN_ID"
 elif [[ "$EVIDENCE_DIR" != /* ]]; then
   EVIDENCE_DIR="$ROOT_DIR/$EVIDENCE_DIR"
 fi

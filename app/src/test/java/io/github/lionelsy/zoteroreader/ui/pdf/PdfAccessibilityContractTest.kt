@@ -275,8 +275,8 @@ class PdfAccessibilityContractTest {
 
     @Test
     fun everyInteractiveTargetInTheWorkspaceClears48Dp() {
-        // The P05 pass raised controls the earlier tests happened not to cover. Pin the whole
-        // surface so a future row/chip cannot silently fall back below the touch-target minimum.
+        // Every interactive target must clear 48 dp, including the controls the earlier tests did
+        // not cover; pin the whole surface so a future row/chip cannot fall below the minimum.
         val files = listOf(
             "ui/MainScreen.kt",
             "ui/list/ItemListPane.kt",

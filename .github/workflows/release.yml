@@ -171,7 +171,7 @@ jobs:
             echo "creates no tag and no GitHub Release (the token is read-only)."
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      # H-22: two checks that the `cmp` steps above cannot provide.
+      # Two checks that the `cmp` steps above cannot provide.
       # 1) The resolved release runtime graph must stay in one-to-one correspondence with the
       #    coordinates listed in NOTICE §3.1 and §3.2.
       # 2) OkHttp's own Public Suffix List NOTICE embedded in the built APK must stay
@@ -180,7 +180,7 @@ jobs:
       # runner goes through docker-build.sh; here it uses --runner gradle because this job has
       # already installed JDK 17 and the Android SDK. Evidence lands in dist/license-check/.
       #
-      # This gate runs before the APK is uploaded (docs/decisions.md H-47): a build whose
+      # This gate runs before the APK is uploaded: a build whose
       # dependency list or embedded OkHttp NOTICE disagrees with the repository never becomes a
       # downloadable artifact. The unit test and lint reports are still uploaded, see below.
       - name: Verify NOTICE dependency list and embedded OkHttp PSL NOTICE

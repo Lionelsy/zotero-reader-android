@@ -84,7 +84,9 @@ fun isOfflineTruth(
 ): Boolean = probe.isReadableFile(localCachePath)
 
 /**
- * Why a recorded cache path is not a usable offline copy (docs/attachment-match-contract.md §1.2/§6).
+ * Why a recorded cache path is not a usable offline copy: per the "附件匹配" section of
+ * `docs/architecture.md`, only a readable non-empty regular file inside this attachment's own
+ * key directory and carrying R1-R4 name evidence counts.
  * Only [CachedCandidateRejection.OUTSIDE_KEY_DIR] and [CachedCandidateRejection.NOT_NAME_EVIDENCE]
  * are "this key's stale copy" and may be invalidated in place; the others are simply skipped.
  */
@@ -161,8 +163,9 @@ internal fun inspectCachedCandidate(
 }
 
 /**
- * Full offline-truth check for one DB row (docs/attachment-match-contract.md §1.2, I6):
- * the recorded path must be a readable regular file inside `cacheRootDir/<attachment.key>/`,
+ * Full offline-truth check for one DB row, following the "附件匹配" section of
+ * `docs/architecture.md`: the recorded path must be a readable regular file inside
+ * `cacheRootDir/<attachment.key>/`,
  * must not be a hidden file or an active `.part`, and its basename must carry name evidence for
  * the expected attachment. A stale pointer to a deleted file, a cross-key file, a `.part`
  * leftover or a legacy wrong-name copy therefore never counts as "已离线".

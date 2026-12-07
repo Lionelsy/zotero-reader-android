@@ -1,4 +1,4 @@
-# ProGuard rules for ZoteroOneDriveAndroid
+# ProGuard rules for Zotero Reader
 
 # Keep kotlinx.serialization generated serializers
 -keepattributes *Annotation*, InnerClasses

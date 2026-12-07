@@ -2195,8 +2195,10 @@ class OneDriveFileManager internal constructor(
 
     /**
      * Reuses an app-private `files/pdf_cache/` file only when its name is provably related to the
-     * expected attachment filename, then verifies MD5 when Zotero provides one
-     * (docs/attachment-match-contract.md §6, invariants I3/I6/I7).
+     * expected attachment filename, then verifies MD5 when Zotero provides one. The rules are in
+     * the "附件匹配" section of `docs/architecture.md`: a cached file is reused only from this
+     * attachment's own key directory and only on R1-R4 name evidence, and a wrong-name file is
+     * invalidated in place.
      *
      * A wrong-name file (typically a legacy "largest PDF" fallback) is invalidated in place:
      * only that single file, the cache columns and the parent item's flags are touched. Other

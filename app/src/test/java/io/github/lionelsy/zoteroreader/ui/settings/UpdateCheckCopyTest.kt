@@ -15,7 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Wording of the "Version and updates" card (H-48), pinned at the resource layer in both
+ * Wording of the "Version and updates" card, pinned at the resource layer in both
  * languages, and the two small decisions made around it: which page the second button opens, and
  * how a check result becomes what the card shows.
  */

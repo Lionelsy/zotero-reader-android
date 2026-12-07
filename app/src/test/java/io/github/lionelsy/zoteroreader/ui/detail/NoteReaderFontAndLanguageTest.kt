@@ -12,11 +12,11 @@ import java.util.Locale
 /**
  * JVM regression tests for the full-screen note reader's font-scale and `<html lang>` handling.
  *
- * The production bug this pins (docs/reviews/codex-ui-performance-2026-12-03.md, item "全屏阅读需
- * 验证焦点、字号和读音"): the note HTML hard-coded `lang="zh-CN"` and authored text in CSS px with
- * no explicit hand-off of the system font scale, so a 200% font setting and a multilingual library
- * were both untested. The helpers under test are pure Kotlin; the actual WebView rendering at
- * font_scale=2.0 still needs a device and is reported as not run in the change summary.
+ * The production bug this pins: the note HTML hard-coded `lang="zh-CN"` and authored text in CSS
+ * px with no explicit hand-off of the system font scale, so a 200% font setting and a
+ * multilingual library were both untested. The helpers under test are pure Kotlin; the actual
+ * WebView rendering at font_scale=2.0 still needs a device and is reported as not run in the
+ * change summary.
  */
 class NoteReaderFontAndLanguageTest {
 

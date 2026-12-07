@@ -10,7 +10,9 @@ import java.io.FileNotFoundException
 import java.text.Normalizer
 
 /**
- * Table-driven tests for the strict selection policy in `docs/attachment-match-contract.md` §4.
+ * Table-driven tests for the strict selection policy in the "附件匹配" section of
+ * `docs/architecture.md`: automatic selection acts only on R1-R3 and refuses the merely similar
+ * R4.
  *
  * The point of this class is the negative space: every name that is merely *similar* by stem
  * containment (`Paper_v2.pdf`, `Paper_补充材料.pdf`) must produce `WRONG_NAME_ONLY` with the real

@@ -10,7 +10,8 @@ import retrofit2.http.GET
 import retrofit2.http.Path
 
 /**
- * Strictly read-only GitHub REST contract for the manual update check (H-48).
+ * Strictly read-only GitHub REST contract for the manual update check: only an explicit tap
+ * starts a check, and the response is used only to report whether a newer release exists.
  *
  * SECURITY INVARIANT:
  * - The only endpoint is `GET /repos/{owner}/{repo}/releases/latest`; no other verb is declared.

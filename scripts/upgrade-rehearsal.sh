@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# upgrade-rehearsal.sh — 同签名原位升级演练（P07）
+# upgrade-rehearsal.sh — 同签名原位升级演练
 #
 # 目的
 #   1. 在同一台设备上用同一 applicationId + 同一签名证书安装“上一版”基线包；
@@ -36,7 +36,7 @@
 #   scripts/upgrade-rehearsal.sh --run --baseline ... --candidate ... --serial emulator-5554 \
 #       --allow-adb-root --evidence-dir dist/upgrade-evidence/2026-12-03-root
 #
-# 完整步骤、失败判据与包准备方法见 docs/release/upgrade-plan.md。
+# 完整步骤、失败判据与包准备方法见 docs/releasing.md §6.3。
 # =============================================================================
 
 set -euo pipefail
@@ -1811,7 +1811,7 @@ if ! select_device; then
 fi
 
 if [[ -z "$BASELINE_APK" || -z "$CANDIDATE_APK" ]]; then
-  echo "--run 需要 --baseline 与 --candidate（见 docs/release/upgrade-plan.md）。" >&2
+  echo "--run 需要 --baseline 与 --candidate（见 docs/releasing.md §6.3）。" >&2
   exit 2
 fi
 if [[ ! -f "$BASELINE_APK" ]]; then

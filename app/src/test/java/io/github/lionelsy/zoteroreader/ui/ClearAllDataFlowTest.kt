@@ -42,7 +42,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Independent clear-all race tests for the P04 fixes.
+ * Independent clear-all race tests: writers must be stopped before the wipe, and a late result
+ * must not write back.
  *
  * [MainViewModel] cannot be instantiated on the plain JVM: its constructor requires a concrete
  * `ZoteroOdApplication`, a Room [io.github.lionelsy.zoteroreader.data.db.AppDatabase] and the whole dependency

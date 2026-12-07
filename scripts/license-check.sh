@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# license-check.sh — H-22 checks for the release workflow.
+# license-check.sh — NOTICE dependency and embedded-license checks for the release workflow.
 #
 # 1) Generate the Gradle `releaseRuntimeClasspath` dependency report and compare
 #    its deduplicated coordinate set with the rows of NOTICE §3.1 and §3.2.

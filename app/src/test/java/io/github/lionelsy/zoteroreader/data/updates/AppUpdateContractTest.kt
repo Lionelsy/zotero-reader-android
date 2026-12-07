@@ -7,7 +7,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * H-48: the update check stays a check.
+ * The update check stays a check.
  *
  * `AppUpdateCheckerTest` and `GitHubClientGuardTest` run the checker. These assertions read the
  * sources instead, for what a unit test of the checker cannot see: that nothing but the Settings
@@ -16,7 +16,7 @@ import java.io.File
  * is not even created before the first tap, and that the privacy policy and its packaged copy
  * both describe the endpoint.
  *
- * The documents register the decision (`docs/decisions.md`, H-48). This is the code that keeps it.
+ * `docs/decisions.md` records the manual, read-only update check; this is the code that keeps it.
  */
 class AppUpdateContractTest {
 
@@ -132,7 +132,7 @@ class AppUpdateContractTest {
                 "PackageInstaller", "ACTION_INSTALL_PACKAGE", "canRequestPackageInstalls",
                 "vnd.android.package-archive", "REQUEST_INSTALL_PACKAGES", "QUERY_ALL_PACKAGES", "DownloadManager"
             ).forEach { forbidden ->
-                assertFalse("$path must not contain $forbidden: H-48 is a check, the browser downloads and the system installs", forbidden in text)
+                assertFalse("$path must not contain $forbidden: the update check is read-only, the browser downloads and the system installs", forbidden in text)
             }
         }
         // The update client attaches no credential of any kind; it only ever removes them.

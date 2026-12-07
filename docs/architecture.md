@@ -1,453 +1,219 @@
-# ZoteroOneDriveAndroid 架构与数据流
+# Zotero Reader 架构与数据流
 
-本文说明当前源码的单模块架构，以及两条主数据流。现状句与行号最近一次对照仓库核对于 2026-12-05（当时的提交加工作区改动；此后又随 2026-12-06 的改动搬过行号。同日仓库历史压缩成一个提交，更早的提交 SHA 不再能在仓库里解析）：
+本文给要读代码、准备提 PR 的贡献者看。Zotero Reader 是一个只读的 Zotero Android 客户端：它从 Zotero Web API 拉取书目、笔记和批注，从本地文件夹或 OneDrive 取 PDF，应用自己的数据只写在本机。文中提到实现时以文件路径、类名和函数名为准，不引用行号；代码变化后，行号会失真，符号名不会。
 
-1. **Zotero Web API → Room → Compose UI**（书目、笔记、批注的只读同步与展示）
-2. **Microsoft Graph → `files/pdf_cache/` → `PdfRenderer`**（PDF 按需获取与渲染）
+## 1. 总览：模块与数据流
 
-> **文档范围与证据纪律**：本文只基于源码阅读和只读命令撰写。撰写与 2026-12-05 核对时都**没有运行 Gradle、Docker、adb，也没有连接真机或模拟器**。文中行号对应该次核对时的工作区，代码变动后可能偏移，引用时以函数 / 类名为准。构建与测试的运行记录见 §8.2，验证入口见 §8。
+整个应用只有一个 Gradle 模块 `:app`。单模块不等于单层：`domain/` 放服务契约、跨层模型和 `AppDependencies`（由 `ZoteroOdApplication` 手工装配，没有 Hilt/Koin），`data/*` 放 Zotero/OneDrive/Room/偏好/备份/更新实现，`sync/` 放应用级同步与擦除控制器，`ui/` 是 Compose 和 `MainViewModel`，`util/` 放崩溃记录、脱敏和外部打开。
 
----
-
-## 1. 事实基线
-
-| 项目 | 当前值 | 证据 |
-| :--- | :--- | :--- |
-| Gradle 模块 | 只有一个应用模块 `:app`，没有 `:core`、`:data`、`:feature` 等子模块 | `settings.gradle.kts:23-24` |
-| 应用身份 | `applicationId = io.github.lionelsy.zoteroreader`，桌面名 `Zotero Reader` | `app/build.gradle.kts:73`（`namespace`）、`:77`（`applicationId`）、`app/src/main/res/values/strings.xml:3` |
-| SDK / 版本 | `compileSdk 35`、`minSdk 26`、`targetSdk 35`；`versionCode 2`、`versionName 1.0.1`（唯一来源是根目录 `version.properties`，构建脚本在配置阶段读取） | `app/build.gradle.kts:17-33,74-81`、`version.properties:4-5` |
-| UI | Jetpack Compose，单 `MainActivity`；窗口宽度驱动 1/2/3 栏布局 | `app/src/main/java/io/github/lionelsy/zoteroreader/MainActivity.kt:27-89`、`ui/MainScreen.kt:136-245`（`AdaptiveLayoutPolicy`）与 `:927`（调用点） |
-| 持久化 | Room 2.6.1，数据库 `zotero_od.db`，schema 版本 3，显式迁移 | `data/db/AppDatabase.kt:12-26,59,68-162` |
-| 网络 | OkHttp 4.12 + Retrofit 2.11；无自建后端 | `app/build.gradle.kts:177-182`；`PRIVACY.md` 第 1 节「摘要」 |
-| 依赖装配 | 无 Hilt/Koin；`ZoteroOdApplication` 手工实现 `AppDependencies`，服务为进程级单例 | `domain/Contracts.kt:633`（`AppDependencies`）、`ZoteroOdApp.kt:79,227-289` |
-| 数据库加密 | 未使用 SQLCipher；依赖应用沙盒与系统文件级加密 | `PRIVACY.md` §5.1；`AppDatabase.kt:164-171` |
-
-**单模块不等于单层。** 代码用包边界维持分层：`domain` 定义服务契约与跨层模型，`data/*` 实现网络、数据库和缓存，`ui/*` 只消费 `StateFlow`，`util/*` 提供崩溃记录、脱敏和外部打开。`ZoteroOdApplication` 是唯一的装配点，因此测试可以在不启动 Android 的情况下替换 `AppDependencies` 的假实现。
-
-> 注意：`domain/Contracts.kt:85-102` 仍保留阶段 2 的接口约定注释（`io.github.lionelsy.zoteroreader.ui.reader`、`EmbeddedPdfReaderScreen`）。当前实际实现位于 `ui/pdf/PdfViewerScreen.kt`；读代码时以实际类为准，这段注释是历史约定。
-
----
-
-## 2. 总览
+两条主数据流：
 
 ```text
-┌────────────────────────────── Android 进程 ──────────────────────────────┐
-│                                                                          │
-│  Zotero Web API v3                 Microsoft Graph v1.0                  │
-│  api.zotero.org (GET only)         graph.microsoft.com (GET)             │
-│        │                                  │                              │
-│        ▼                                  ▼                              │
-│  data/zotero                        data/onedrive                        │
-│  ZoteroApi (Retrofit)               OneDriveAuthManager (PKCE)           │
-│  ZoteroSyncRepository               OneDriveGraphClient                  │
-│  ZoteroJsonParser                   OneDriveFileManager ──► pdf_cache/   │
-│        │                                  │                    │         │
-│        ▼                                  ▼                    ▼         │
-│  data/db (Room v3)  ◄──────────  attachment cache metadata   ui/pdf      │
-│  items/notes/.../sync_state       (localCachePath, ETag,      PdfPage     │
-│        │                           lastOpenedAt)              Renderer    │
-│        │ Flow<...>                                                │      │
-│        ▼                                                          ▼      │
-│  ui/MainViewModel  ──StateFlow──►  ui/MainScreen / list / detail / reader│
-│                                                                          │
-│  data/prefs: EncryptedSharedPreferences (secrets) + SharedPreferences    │
-└──────────────────────────────────────────────────────────────────────────┘
+Zotero API ──GET──► ZoteroSyncRepository ──► Room ──Flow──► MainViewModel ──► Compose
+普通本地文件夹（只读）────────────────────────────────► PdfPageRenderer ──► 阅读器
+SAF 镜像 / Microsoft Graph ──► files/pdf_cache/<附件Key>/ ──► PdfPageRenderer ──► 阅读器
 ```
 
-两条流只在两个点相交：
+两条流只在附件行相交：同步保留 `localCachePath`、`remoteETag`、`cachedSizeBytes`、`lastReadPage` 等本地列；但远端文件名/MD5 变化或附件被删除时，批次事务会清空缓存指针，并把旧路径交给 `onInvalidateCachedFiles` 让缓存失效/删除。打开 PDF 成功后回写缓存元数据和阅读进度。另有第三条很小的只读流：设置页的“检查更新”只匿名读取 GitHub 的 `releases/latest`，结果留在内存，不写库、不写偏好，也不在应用内下载或安装。
 
-- 同步写入 `attachments` 行时保留 `localCachePath`、`remoteETag`、`cachedSizeBytes`、`lastReadPage` 等本地列；远端文件名/MD5 变化时返回需要删除的缓存路径。
-- 打开 PDF 成功后，`OneDriveFileManager` 回写缓存元数据，`MainViewModel` 更新 `isRead`、`lastReadAt`、附件 `lastOpenedAt` 与阅读进度。
+`MainActivity` 只有一个，界面是 Compose；布局由 `AdaptiveLayoutPolicy.resolve` 分档：`<600dp` 单栏，`600–839dp` 两栏加抽屉；`840dp` 只是“三栏候选”——840–1001dp 实际仍为两栏加抽屉，只有侧栏处于展开状态且详情宽度仍 ≥400dp（约 1002dp）时才排三栏；侧栏收起时，即使更宽也可能是两栏。列表查询结果整体进入内存，没有 Paging 库；大库靠投影、索引和 FTS 控制开销。
 
-另有第三条很小的只读流（H-48）：设置页「版本与更新」卡片的「检查更新」→ `data/updates/AppUpdateChecker.kt:78-111` → `api.github.com` 的一次匿名 `GET`。它的结果只进入 `MainViewModel.updateCheck`（`ui/MainViewModel.kt:2509-2510`，内存里的状态，不写库、不写偏好），卡片上的「打开发布页」把下载和安装交给浏览器与系统安装器。没有任何启动、定时或后台路径会触发它。
+## 2. 同步：Zotero API → 本地数据库 → 界面
 
----
+### 2.1 只读边界
 
-## 3. 流程 A：Zotero API → Room → UI
+`ZoteroApi` 只声明 GET：`getCurrentKey`、`getCollections`、`getItemVersions`、`getItemsByKeys`、`getTopItems`、`getDeleted`。`ZoteroApiClientFactory` 在 Retrofit 客户端上装两道防线：
 
-### 3.1 只读 API 边界
+- `ZoteroReadOnlyHeaderInterceptor` 拒绝任何非 GET，并为每个请求加 `Zotero-API-Version: 3`。
+- `ZoteroHostPinInterceptor` 在网络层再次拒绝非 GET，校验 host/port，配置为 HTTPS 时拒绝明文。
 
-`ZoteroApi` 只声明 6 个 `GET` 调用、5 个端点（`data/zotero/ZoteroApi.kt:25-77`）：
+客户端同时关闭普通重定向与 SSL 重定向；Key 不进入日志，工厂会尝试对已安装的日志拦截器调用 `redactHeader`。这条边界保证应用对 Zotero 永远只读。
 
-| 调用 | 端点 | 用途 |
-| :--- | :--- | :--- |
-| `getCurrentKey` | `GET /keys/current` | 校验 Key、读取用户 ID 与权限 |
-| `getCollections` | `GET /users/{uid}/collections` | 分组，`limit=100` 自动翻页 |
-| `getItemVersions` | `GET /users/{uid}/items?format=versions` | 变更 key + 版本 |
-| `getItemsByKeys` | `GET /users/{uid}/items?itemKey=...` | 每批 50 个 key 的详情 |
-| `getTopItems` | `GET /users/{uid}/items/top` | 大库全量同步时的「论文优先」预取，best-effort，不推进水位 |
-| `getDeleted` | `GET /users/{uid}/deleted` | 远端删除墓碑 |
+### 2.2 一次同步的顺序
 
-`ZoteroApiClientFactory` 在 Retrofit 客户端上追加两道拦截器（`ZoteroApi.kt:98-140,150-161`）：
+入口是 `ZoteroSyncService.syncLibrary(forceFullSync)`，实现为 `ZoteroSyncRepository.syncLibraryWithResult`，由 `syncMutex` 单飞。`SyncController.start` 把任务放进应用级作用域，并启动 `SyncForegroundService` 保持进程；前台服务只负责存活和通知，不访问网络或数据库。
 
-- `ZoteroReadOnlyHeaderInterceptor`：拒绝任何非 `GET` 请求，并附加 `Zotero-API-Version: 3`。
-- `ZoteroHostPinInterceptor`：校验 host/port，禁止明文 HTTP，再次拒绝非 `GET`。
-- 客户端同时关闭普通重定向与 SSL 重定向（`ZoteroApi.kt:151-152`），并在 `ZoteroOdApplication` 中构建独立的 Zotero OkHttp 客户端（`ZoteroOdApp.kt:201-207`）。
+一次同步按固定顺序执行：
 
-Key 本身不进入日志；`ZoteroApiClientFactory` 会尝试对已安装的日志拦截器调用 `redactHeader`（`ZoteroApi.kt:176-187`）。
+1. 读取 `sync_state` 的 `libraryVersion`；`forceFullSync` 或水位为 0 视为全量。先拉 collections，然后在任何条目批次之前拉 `/deleted`——它的 `Last-Modified-Version` 是后续所有检查点的上限，先处理删除再处理条目，避免水位越过尚未应用的墓碑。
+2. 拉取 `items?format=versions`，按版本升序排序。全量且变更 key 数达到阈值时，先 best-effort 拉 `/items/top` 预取顶层条目；这趟不推进水位。
+3. 每 50 个 key 一批拉详情；每批解析后在一个 Room 事务里写入条目、关系、标签、笔记、批注，并只重建本批触达的 FTS 行和附件派生标记；事务成功后推进水位并报告进度。
+4. 显式全量在末尾重建全部附件标记和 FTS；只有整次运行成功才写 `lastSyncTimestamp` 并清空 `lastError`。
 
-### 3.2 同步状态机
+检查点取“已持久化的最低版本前缀”：`max(floor, min(nextUnpersistedVersion - 1, min(LMV(/deleted), LMV(/items))))`。`advanceWatermarks` 再做一次单调合并，水位绝不后退。解析失败的记录会把检查点压在其版本之下，下一轮重试；同一 key 连续失败达到阈值后被隔离，避免一条坏数据永久钉住整个文库。全量重建时，低于水位地板的坏记录无法靠增量重试补回，会计入 `skippedParseCount`，不会假装成功。
 
-入口是 `ZoteroSyncService.syncLibrary(forceFullSync)`（`ZoteroSyncService` 契约在 `domain/Contracts.kt:249` 起）。同步任务由 `sync/SyncController.start` 放进应用级作用域，运行期间启动前台服务（见 §5）。实现为 `ZoteroSyncRepository`：
+**一个容易误判的行为**：给已有 Zotero Key 补开笔记读取权限后，增量同步不会重新请求未变化的旧笔记，因为 `since` 水位只看变更。设置页的“重新拉取全部”必须先点一次，否则“全部笔记”仍会是空的；这不是同步失败。
 
-```text
-syncLibrary
-  └─ syncLibraryWithResult          (syncMutex 单飞, IO dispatcher)
-       └─ performSyncLocked
-            1. 读取 sync_state 水位；forceFullSync 或水位为 0 ⇒ 全量
-            2. GET /collections      (since = 0 或 lastCollectionVersion)
-            3. GET /deleted          (先于 item 批次，取 Last-Modified-Version 作为上限)
-            4. GET /items?format=versions
-            4b. 全量且变更数达到阈值时，先 best-effort GET /items/top 预取顶层条目（不推进水位）
-            5. 按版本升序排序，每 50 个 key 一批 GET 详情
-            6. 每批：解析 → 一个 Room 事务写入 → 推进水位 → 报告进度
-            7. forceFullSync：重建附件标记与 FTS
-            8. 全部成功：写 lastSyncTimestamp
-            9. 失败：把原因写回 sync_state.lastError；全量重拉（或它未完成期间的任何一次失败）还在同一行错误里写下「重试会从头开始」，并在错误写成功后记下这次是全量重拉
-```
+### 2.3 失败、重试与全量重拉
 
-对应代码：
+- `executeWithRetry` 处理 429/500/502/503/504 与网络 I/O；`Retry-After`/`Backoff` 优先于本地指数退避。默认最多 6 次重试、单次逻辑请求 180 秒预算；服务端提示超过 60 秒时直接失败，不会把等待缩短后再提前请求。成功响应上的 `Backoff` 也会被遵守，过长同样失败。请求之间保持最小间隔，并严格串行。
+- 失败不会回滚已提交的批次。增量同步的进度是检查点，重启后从已保存水位继续。
+- “重新拉取全部”的批次不推进水位，进度不是检查点；它失败后重试从版本 0 开始。失败提示会明说这一点。仓库还把“这次失败属于全量重拉”写到偏好里，错误文字写成功后才写这条记录，所以进程重启后错误条上的“重试”仍会重放全量。
+- 一次未完成的全量重拉不会自己消失：之后的普通同步成功后，错误文字会换成不带原因和计数的“重新拉取尚未完成”，用户必须在列表错误条上点“放弃重拉”才能清除提醒；已写入的内容不回退。这条记录也会在全量重拉重试成功、换 Zotero 账号、导入另一账号的配置备份清库和“清除全部数据”时清除；普通同步成功则保留。
 
-| 阶段 | 位置 |
-| :--- | :--- |
-| 单飞锁与入口 | `data/zotero/ZoteroSyncRepository.kt:144,316-317` |
-| 水位读取与全量判定 | `ZoteroSyncRepository.kt:355-364` |
-| 分组拉取 | `ZoteroSyncRepository.kt:417-425`；实现 `:1104` |
-| 删除流优先 | `ZoteroSyncRepository.kt:434-447`；实现 `:1291` |
-| 变更版本列表 | `ZoteroSyncRepository.kt:490-495`；实现 `:1176` |
-| 论文优先预取 | `ZoteroSyncRepository.kt:520-535`；实现 `:1236` |
-| 50-key 批次循环 | `ZoteroSyncRepository.kt:538-655`；实现 `:1206` |
-| 批次事务写入 | `ZoteroSyncRepository.kt:632-642` |
-| 水位推进 | `ZoteroSyncRepository.kt:644`、`:987` |
-| 全量重建派生索引 | `ZoteroSyncRepository.kt:662-663` |
+### 2.4 换账号与界面读路径
 
-为什么 `/deleted` 必须先跑：它的 `Last-Modified-Version` 是后续所有检查点的上限；如果先拉 item 批次再处理删除，水位可能越过尚未应用的墓碑，留下永久孤立的行（代码注释见 `ZoteroSyncRepository.kt:432-435`）。
+Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不落盘；`saveVerifiedApiKey` 在保存前再次比较当前 Zotero 用户 ID。Key 属于另一个账号时先返回 `ConfirmationRequired`，用户确认后才清空上一个账号的本地文库（连同只存在于本机的已读标记和阅读位置），并通过 `onAccountSwitched` 清空 PDF 缓存。已读状态和阅读位置无法从服务器恢复，所以这一步必须显式确认。
 
-全量重拉的进度不是检查点：处理低于原水位的批次时检查点仍等于原水位（`ZoteroSyncRepository.kt:355-364,625-655`），所以失败后重试从版本 0 重来。失败原因照常进入 `sync_state.lastError`；全量重拉还把整句失败提示写进同一行（`:761-784`），并在错误写成功后把 `AppPreferences.lastSyncFailureWasFullRefetch` 置真（`:782-784`），让进程重启后「重试」仍知道上一次是全量。全量重拉重试成功、用户点「放弃重拉」（`ZoteroSyncService.abandonPendingFullRefetch`）、换 Key 清库（`:1078`）、备份导入跨账号清库（`ui/MainViewModel.kt:3176-3185`）与「清除全部数据」（`data/prefs/AppPreferences.kt:968-980`）时，这条记录随错误/文库一起清除。
+`MainViewModel` 不直接调用网络，只组合 Room `Flow`、偏好和服务状态。列表使用 `ItemListRow` 投影，不加载摘要/笔记全文；搜索同时执行 FTS4 与 `LIKE` 两条查询，再按键合并去重（FTS 结果优先），任一查询失败都降级为空结果而不是崩溃。Room 流用 `stateIn(..., WhileSubscribed(5_000))` 共享，列表不在屏上时停止收集。
 
-未完成的全量重拉一直挂到重试成功或用户放弃为止。期间的一次普通同步仍是增量：照常从水位读取并推进水位，但不清错误，也不清这条记录；期间任何一次同步失败，都按「重新拉取尚未完成，重试会从头开始」报告，带上这一次失败的原因，不带计数（普通同步的计数说明不了那次重拉），失败提示里的「重试」也就与错误条上的「重试」一致，都是续跑全量。普通同步成功之后，错误文字换成不带原因和计数的一句「重新拉取尚未完成，重试会从头开始」（`data_zotero_sync_full_refetch_unfinished`）：旧句子里的原因属于失败的那一次，而这一次已经成功。
+### 2.5 并发、生命周期与清除
 
-### 3.3 批次事务与水位
+同步任务挂在应用级作用域，由 `syncMutex` 单飞；项目没有 WorkManager、AlarmManager 或开机自启，进程被杀后不会自动续跑，下次由用户触发的同步从已保存水位继续。下载侧每个附件一把 `Mutex`，清除开始时 `beginClear`/`DownloadQuiescer` 拒绝新操作并取消在途下载与 SAF 复制；UI 侧 `clearEpoch` 让晚到的协程结果作废，防止清除后旧结果把数据或阅读器状态写回来。
 
-每个批次调用 `LibraryDao.persistSyncBatchAndMaintainDerivedState`（`data/db/LibraryDao.kt:1316-1358`），在一个 Room 事务里：
+## 3. PDF：本地文件夹或 OneDrive → 缓存 → 渲染
 
-1. `upsertItemsPreservingLocalState` 写入条目并保留本地阅读状态（`LibraryDao.kt:1167-1188`）。
-2. 替换该条目的 collection 关联与标签（`LibraryDao.kt:1246`）。
-3. `upsertAttachmentsPreservingCache` 写入附件并保留缓存指针；返回因远端文件名/MD5 变化而失效的本地路径（`LibraryDao.kt:1200-1243`）。
-4. 写入 notes、annotations。
-5. 只对本次触达的 item（以及被触达 note 的父 item）重建 FTS 行。
-6. 只刷新相关 item 的 `hasPdfAttachment` / `hasBilingualDualPdf` / `hasCachedPdf` 派生标记。
+### 3.1 解析顺序
 
-水位推进策略（`ZoteroSyncRepository.kt:522-531,595-597`）：
+`OneDriveFileManager.resolveCachedAttachment` 固定按三步解析，前一步命中就不发网络请求：`resolveLocalMirrorFile`（只读本地副本，普通路径或 SAF tree URI）→ `resolveExistingCachedFile`（`files/pdf_cache/<附件Key>/` 中通过名称与 MD5 核对的副本）→ `downloadFromOneDriveLocked`（Graph 按需下载）。
 
-```text
-checkpoint = max(floor,
-                 min(nextUnpersistedVersion - 1,
-                     min(LMV(/deleted), LMV(/items))))
-```
+普通目录镜像按 `<mirrorRoot>/<附件Key>/<filename>` 找精确名；找不到时只接受唯一的 NFC/大小写等价候选（R1/R2），多候选视为歧义并跳过镜像。它原地只读打开，不复制进 `pdf_cache`，所以不计入缓存统计，也不被 LRU 删除；预取和普通打开都不会在用户目录里创建、改名或删除文件。SAF 镜像则复制进 `pdf_cache`、写缓存元数据、计入缓存统计并参与 LRU，因此界面文案必须区分两种镜像，不能笼统说“本地文件夹不占空间”。
 
-即水位只会落在"已持久化的最低版本前缀"之内，不会跳过任何未写入的变更。`advanceWatermarks` 再做一次单调合并，绝不后退（`ZoteroSyncRepository.kt:923-942`）。
+SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退共用 `AttachmentNameMatcher` 选唯一候选，选中后复制到应用私有的 `pdf_cache/<附件Key>/` 再交给渲染器；复制先写 `.part`。有 Zotero MD5 时由 MD5 决定是否替换；没有 MD5 且现有副本来自 OneDrive（`remoteETag` 非空且非 `saf:`）时直接保留现有副本、不暂存，以保护用户“重新下载”修好的文件；没有现有副本时，提供方声明的大小不符也仍会接受。所有写操作都只发生在 `pdf_cache`。
 
-**解析失败的处理**：坏记录会把检查点压在其版本之下，下一轮重试；同一 key 连续失败达到阈值后被隔离（quarantined），避免一条坏数据永久钉住整个文库（`ZoteroSyncRepository.kt:507-597`）。全量重建时，低于水位地板的坏记录无法通过增量重试补回，会计入 `skippedParseCount` 而不是假装成功（`:572-577`）。
+本地来源不可用时，镜像根目录不存在、不是目录或不可读、权限被撤销，都会返回带类型的可恢复错误，不会改走 OneDrive；只配置本地文件夹时，附件缺失或为空也一样。权限失效时先只用已复制到 `pdf_cache` 的副本；没有副本就提示重新选择文件夹，而不是改从 Graph 下载。附件菜单里主动点“重新下载”才直接走 OneDrive。
 
-### 3.4 Room 模型
+### 3.2 下载、缓存与“已离线”
 
-`AppDatabase` 的实体列表见 `data/db/AppDatabase.kt:12-26`：
+下载的查找顺序是先走精确路径、再走目录回退（见“附件匹配”一节）；实际网络调用先取 token，再解析 driveItem。解析遇 401 刷新令牌后重试一次，429/503 则按 `Retry-After` 重试一次。随后清理同 key 目录的遗留 `.part`，用 `driveItem.name` 生成落盘名，流式写入 `<name>.<random>.part`，原子 move 到最终文件，再清理同 key 的旧兄弟文件并回写 `localCachePath` / `remoteETag` / `cachedSizeBytes` / `lastOpenedAt`，最后触发 LRU（保护当前附件）。
 
-| 表 | 实体 | 关键内容 |
-| :--- | :--- | :--- |
-| `collections` | `CollectionEntity` | key、name、parentKey、version、isDeleted |
-| `items` | `ItemEntity` | 书目字段、`isRead`、`lastReadAt`、三个 PDF 派生标记 |
-| `item_collections` | `ItemCollectionCrossRef` | 多对多关联 |
-| `item_tags` | `ItemTagEntity` | 手动/自动标签 |
-| `notes` | `NoteEntity` | HTML 正文、纯文本、父条目 |
-| `attachments` | `AttachmentEntity` | filename、contentType、`localCachePath`、`remoteETag`、`cachedSizeBytes`、`lastOpenedAt`、`lastReadPage`、`totalPages` |
-| `annotations` | `AnnotationEntity` | 类型、摘录、评论、颜色、页码标签、sortIndex |
-| `item_fts` | `ItemFtsEntity` | 手工维护的 FTS4 索引；`itemKey` 为 `notindexed` |
-| `sync_state` | `SyncStateEntity` | 单行；libraryVersion、lastCollectionVersion、lastSyncTimestamp、lastError |
+传输优先使用 Graph 返回的预签名 `@microsoft.graph.downloadUrl`；该 URL 必须是 HTTPS 公网域名，不能是 IP 字面量、localhost、内网后缀或含内嵌凭据。预签名请求不带 Bearer；过期时回退到带 Bearer 的 `/me/drive/items/{id}/content`。下载按块写 `.part`，可取消，可感知“清除全部数据”；瞬态 I/O 失败整文件重试，每次重试先删 `.part`，不使用 Range 续传。
 
-设计要点：
+缓存根目录固定为 `filesDir/pdf_cache`，布局是 `pdf_cache/<附件Key>/<sanitized filename>`。`PdfCacheEvictor` 按 `lastOpenedAt` 从旧到新淘汰，从未打开过的预取文件排在最前；当前阅读的附件通过 `protectedAttachmentKeys` 跳过本轮清理，因此一轮淘汰可能暂时高于上限，但不会删掉正在看的 PDF。默认上限 2 GB，设置页可选 500 MB / 1 GB / 2 GB / 5 GB / 不限。
 
-- **本地列不被远端覆盖**：`upsertItemsPreservingLocalState` 与 `upsertAttachmentsPreservingCache` 显式保留阅读状态和缓存路径（`LibraryDao.kt:1167-1243`）。这是"同步不丢阅读进度"的实现基础。
-- **派生数据增量维护**：FTS 与三个附件标记只对批次触达的 key 更新（`LibraryDao.kt:1334-1337`），不再每次同步全量重建。
-- **迁移非破坏性**：v1→v2 只加索引；v2→v3 加索引并重建 `item_fts`。`fallbackToDestructiveMigration` 被刻意禁用（`AppDatabase.kt:154-162`）。
-- **删除墓碑**：`/deleted` 通过 `applyDeletedKeysAndMaintainDerivedState` 在一个事务里标记删除、刷新派生标记并重建相关 FTS（`LibraryDao.kt:1369-1397`）。
+集合预取是随界面（`viewModelScope`）运行的前台协程，不是系统调度任务；只配置本地文件夹时走 `ensureLocalMirrorForPrefetch`，单篇失败只记录并继续，整批没有任何可用文件才返回失败。
 
-### 3.5 UI 读路径
+“已缓存离线”只认一个事实：路径存在、是普通文件、可读、长度大于 0，并且位于本附件的 `pdf_cache/<附件Key>/` 内、文件名与期望名有名称依据。`.part`、隐藏文件、其他附件的 key 目录、名称不符的旧文件都不算。界面上的离线标记和阅读器的缓存命中共用同一套 `inspectCachedCandidate` 检查，所以徽标与打开行为不会互相矛盾；缓存扫描/淘汰路径会发现数据库里的陈旧指针并清掉缓存列，而不是继续显示“已离线”。
 
-`MainViewModel` 不直接调用网络，只组合 Room `Flow` 与偏好/服务状态：
+### 3.3 渲染
 
-```text
-LibraryDao.observeAllItemListRows()  ─┐
-observeUnreadItemListRows()          ─┤
-observeItemListRowsByCollection...() ─┼─► rawFilteredItems ─► applyOrder ─► displayedItems
-searchItemListRowsFts/Like()         ─┤        ▲
-observeCachedItemListRows()          ─┘        │
-                                    navigationFilter + debouncedSearchQuery + sortOrder
-```
+`PdfViewerScreen` 在文件路径、附件 key 或重载令牌变化时调用 `PdfPageRenderer.open`。打开在单线程 `ZoteroPdfRenderer` executor 上串行执行：校验文件存在、可读、长度大于 0、PDF 头有效，`ParcelFileDescriptor` 只读打开，构造 `android.graphics.pdf.PdfRenderer`，页数为 0 视为损坏。打开失败分为 missing / empty / password-protected / corrupted，UI 据此提供“重新下载”或“外部打开”。
 
-| 状态 | 位置 |
-| :--- | :--- |
-| 服务与偏好直通 | `ui/MainViewModel.kt:889-892` |
-| `sync_state` 观察 | `ui/MainViewModel.kt:967-982` |
-| 侧栏计数 | `ui/MainViewModel.kt:1008-1024` |
-| 列表投影与过滤 | `ui/MainViewModel.kt:1108-1158` |
-| 选中详情 | `ui/MainViewModel.kt:1309-1344` |
-| 当前 PDF 状态 | `ui/MainViewModel.kt:1382-1402` |
+所有 native 调用（openPage/render/close）都在同一个 executor 上串行。页面位图按 `(pageIndex, widthBucketPx, renderTier)` 缓存，`LruCache` 容量约为 VM 最大内存的 1/6，并夹在 16–128 MiB 的安全上下限内；宽度按 32px 分桶，位图有边长与像素上限。`prefetchPage` 预热相邻页，预热窗口会参考缓存容量，避免把当前页挤出。
 
-列表使用 Room 投影（只取 `ItemListRow` 需要的列，不加载 `abstractNote`/`htmlContent` 全文），并按导航过滤器切换 DAO 查询；搜索同时执行 FTS4 与 `LIKE` 两条查询，再按键合并去重（FTS 结果优先），任一查询失败都降级为空结果而不是崩溃（`MainViewModel.kt:3461-3485`；DAO 查询见 `LibraryDao.kt:433,463`）。当前实现**没有分页库**：查询结果整体进入内存，再交给 Compose `LazyColumn`；对大库的约束由索引和投影控制，而不是 Paging3。
+页面落定后，`MainViewModel.onPdfPageChanged` 写入 `attachments.lastReadPage` / `totalPages`，下次全新打开从该页开始；Activity 重建或阅读器内“重新下载”不是全新打开，会话会报告最新的落点。退出、切换附件或重载时会先 flush 当前页。
 
-布局按窗口宽度与可用详情宽度分档（`ui/MainScreen.kt` 的 `AdaptiveLayoutPolicy.resolve`）：
+`MainActivity` 声明 `configChanges`，折叠/旋转不重建 Activity；深色模式、字体大小或语言变化仍会重建，阅读器靠 `hasLanded` 落到最新页、缩放回 1x。Zotero Key、粘贴的回调 URL 和备份口令是普通 `remember`，不会进 Activity 的 saved instance state；Client ID 与 base path 等非敏感草稿才用 `rememberSaveable`。
 
-- `>= 840dp`（Expanded）：**候选**三栏。侧栏(252) + 列表(348) + 详情三列后详情仍需 ≥400dp（窗口 ≥1002dp）才真正排三栏；否则沿用 839dp 的两栏分栏，侧栏改为抽屉，且只有宽度 ≥1002dp 时才提供内联展开按钮。
-- `600–839dp`：抽屉侧栏 + 列表/详情两栏。
-- `< 600dp`：单栏，列表与详情通过选中状态切换。
+## 4. 附件匹配与缓存复用
 
-因此 840dp 的 Expanded 首帧不会把详情从 839dp 的 478dp 压到 238dp；代价是 840–1001dp 的折叠屏内屏为两栏 + 抽屉，而不是三栏。
+附件匹配回答的是“给定一个 Zotero 附件，哪个文件才算它”。规则集中在 `AttachmentNameMatcher`，Graph `/children`、SAF 目录和旧缓存复用共用同一套名称关系；不同入口的选择策略不完全一样。
 
-`MainActivity` 声明了 `configChanges`，折叠/展开不会重建 Activity（`AndroidManifest.xml:41-46`），选中项与滚动位置由 Compose 状态保存。
+### 4.1 候选资格与三级名称关系
 
-#### 3.5.1 字符串资源与取文案
+候选进入选择器前必须同时满足：不是文件夹；名称非空且不以 `.` 开头；大小大于 0；同一数据源内非空 id 不重复。PDF 附件的候选还必须是 PDF（后缀 `.pdf` 或 MIME `application/pdf`）。空文件名、零字节文件、隐藏文件和文件夹都不参与自动选择。
 
-界面文案集中在 `app/src/main/res/values/strings*.xml`，按区域分文件：`strings.xml`（应用级、通知与平台入口）、`strings_data_onedrive.xml`、`strings_data_zotero.xml`、`strings_viewmodel.xml`、`strings_sidebar.xml`、`strings_settings.xml`、`strings_reader.xml`。`values/` 是中文默认资源，`values-en/` 是逐文件、逐资源名对应的英文资源（同名 `strings*.xml`）；没有 `values-zh/`，也没有应用内语言切换，系统语言是中文或英文时取对应资源，其他语言回退到默认中文。可翻译文案不写进 Kotlin 字面量，资源名带区域前缀，一条源字面量对应一条资源。
+名称关系按最高命中取一级：
 
-Composable 自己显示的文字用 `stringResource(R.string.…)` / `pluralStringResource(R.plurals.…, count, …)`；Composable 要把文案交给非 Composable 的 copy 对象或纯函数时用 `rememberAppStrings()`；`MainViewModel` 通过 `deps.strings` 取，应用入口通过 `AppDependencies.strings` 暴露 `ResourceAppStrings`（`ZoteroOdApp.kt:252`、`domain/Contracts.kt:637`）。`AppStrings` 只有 `get`/`format`/`plural` 三个方法，分别对应 `Resources.getString` 与 `getQuantityString`（`domain/AppStrings.kt:25-37`、`ResourceAppStrings.kt:15-31`）；文案每次调用时解析，跟随系统 locale。新增资源用 `%1$s` 形式的编号占位符，字面百分号写 `%%` 并用 `format`；复数在英文侧必须提供 `one` 与 `other`。
+- **R1 精确匹配**：`NFC(期望名) == NFC(候选名)`，大小写敏感，不 trim 候选名。
+- **R2 规范化后唯一**：两侧都做 `NFC(trim(name)).lowercase(Locale.ROOT)` 后相等，但不满足 R1；典型是大小写或首尾空白差异。
+- **R3 同后缀且词干等价**：两侧后缀都非空、忽略大小写相等，两个词干规范化后相等，但不满足 R1/R2；典型是词干首尾空白的差异。
+- **R4 同后缀且词干包含**：只表示“相似”，不是身份证明。自动选择必须拒绝 R4；为避免 `a.pdf` 命中 `Paper.pdf`，较短词干还要求至少 2 个 Unicode 码点。
+- **NONE**：其他一切情况。
 
-`i18n/ResourceParityTest` 检查中英文件名、资源名、占位符与英文复数形式一致；`i18n/HardcodedUiTextTest` 检查 `app/src/main/java` 里没有写死的中文界面文案（`// not-ui-text: <原因>` 标注不到界面的文字，`// deferred-ui-text: H-<编号> <原因>` 标注按 `docs/decisions.md` 的决定暂时留在代码里的文字）；`i18n/MigratedResourceValuesTest` 冻结每个区域文件的中文取值；`i18n/StringResourceCallSiteTest` 静态核对每个取资源的调用点与资源里的占位符匹配；`i18n/EnglishCopyTest` 在 JVM 上展开英文的 `one`/`other` 与英文日期模式。隐私政策与 `NOTICE` 不参与这套资源，仍是只有中文的法律/许可文本（H-39）；是否提供应用内切换或 Android 13+ 的系统语言入口登记为 H-40。英文资源已存在，但英文排版与系统语言切换行为未在真机验证。
+规范化只做 NFC、去首尾空白、大小写折叠；不去重音、不折叠空白、不剥扩展名、不替换标点。R3 要求词干相等，不是包含；`Paper.pdf` 对 `Paper_v2.pdf`、`Paper_补充材料.pdf` 都是 R4。选择器不会按文件大小、修改时间、响应顺序或“唯一的相似文件”兜底。
 
-### 3.6 失败、重试与账号切换
+### 4.2 精确路径、目录回退与失败
 
-- `SyncProgress` 是 `StateFlow`，包含 stage、当前/总数、错误文本与是否全量（`domain/Contracts.kt` 中 `SyncProgress` 定义；UI 消费见 `MainScreen.kt:587-599,647-687`）。
-- 网络层对 `429`、`503`、`Retry-After`、`Backoff` 做有界等待；成功后若仍有 `Backoff`，超过阈值会直接报错而不是静默缩短（`ZoteroSyncRepository.kt:1361` 起的 `executeWithRetry`）。
-- 失败不会回滚已提交的批次；增量同步的进度是检查点，重启后从已保存水位继续。「重新拉取全部」是例外：它的批次不推进水位，进度不是检查点，重试从版本 0 开始；失败提示直接写明这一点，不再说「进度已保存」（`failureMessage`，`ZoteroSyncRepository.kt:881-914`）。
-- 全量重建不会重置水位（`ZoteroSyncRepository.kt:355-364,625-655`）。错误条/侧栏的「重试」按失败操作的模式重放：`MainViewModel.retryFailedSync`（`ui/MainViewModel.kt:2875-2885`）把三个输入交给 `nextSyncRetryMode`（`:3755-3765`），按优先级判断——仓库持久化的“上次失败是全量重拉”为真即全量；否则 ViewModel 记下的请求模式说了算；两者都没有观察过时才看失败进度的 `isFullSync`。前两个内存输入在进程被杀后都不在了，重启后依据的是 `AppPreferences.lastSyncFailureWasFullRefetch`：仓库只在 `lastError` 写成功后写它（`ZoteroSyncRepository.kt:769-784`），全量重拉重试成功（`:680-702`；普通同步成功时若仍有未完成的全量重拉，错误与记录都保留）、用户放弃（`:332-351`）、账号切换（`:1078`）、备份导入跨账号清库（`ui/MainViewModel.kt:3176-3185`）与「清除全部数据」（`data/prefs/AppPreferences.kt:968-980`）时清除。因此重启后点「重试」仍是一次全量重拉。
-- 未完成的全量重拉不会自己消失（`docs/decisions.md` H-42）。列表顶栏、空状态与设置页的普通同步仍按增量运行，不会被它卡住，但成功后错误条留着，只把文字换成不带原因的一句；「放弃重拉」（只在列表错误条上出现）才清除提醒，已写入的内容不回退，要完成重建再到设置页点「重新拉取全部」。这个动作只在 `MainViewModel.fullRefetchPending` 为真时交给列表（`ui/MainViewModel.kt:985-1003`）：它由两个各占一半的事实共同决定——`sync_state.lastError` 非空，且 `AppPreferences.lastSyncFailureWasFullRefetch` 为真（`MainViewModel.isFullRefetchPending`）。两者先后落盘（先错误、后记录），所以任一变化时都重新读取（仓库侧的同一判定是 `isFullRefetchPending`，`ZoteroSyncRepository.kt:323-330`；成功路径见 `:680-702`，失败路径见 `:761-784`）；仓库在两者都写完之后才报告「不再运行中」，放弃时重写的是错误那一行。放弃走 `abandonFullRefetch`（`ui/MainViewModel.kt:2887-2915`）：清除全部数据进行中或正在同步时直接返回，否则作为可被清除全部数据中止的写入任务调用仓库，仓库拿到互斥锁后再核对一次是否确有未完成的全量重拉，只有真的清掉了才提示「已放弃未完成的全量重拉」。失败提示条（Snackbar）上的「重试」重放的是它那句话所说的操作：发送失败结果时读取记录，而不是在点击时读取。
-- 账号切换：验证到的 Key 属于另一个 Zotero 用户时，`saveVerifiedApiKey` 先返回 `ConfirmationRequired`，界面弹窗说明后果；用户确认后才保存。保存时 `persistKeyInfo` 在一个事务里清空上一个账号的本地文库（连同只存在于本机的已读标记和阅读位置），再通过 `onAccountSwitched` 清空 PDF 缓存（`domain/Contracts.kt:229-247`、`ZoteroSyncRepository.kt:1065-1082`、`ZoteroOdApp.kt:257-264`）。
+`OneDriveGraphClient.resolveDriveItem` 是两段式查找：
 
----
+1. 精确路径 `GET /me/drive/root:/<basePath>/<附件Key>/<filename>`。返回 200 且响应是文件即命中，**终局**。
+2. 只有精确路径返回 404 才查 `<附件Key>:/children`，在子项中按 `AttachmentNameMatcher.selectUnique` 选唯一候选。
 
-## 4. 流程 B：Graph → PDF 缓存 → PdfRenderer
+精确路径返回 200 但响应是 folder 是 `FOLDER_NOT_FILE` 终局失败，不得进入目录回退；401 刷新 token 后重试一次，其他状态码或解析失败直接失败，都不降级为“猜一个文件”。`filename` 为空时跳过精确路径，仍会请求目录，但选择器返回 `EMPTY_FILENAME`，不会按后缀选一个。
 
-### 4.1 入口与前置检查
+自动选择只在 R1、R2、R3 各自“恰好一个”候选时返回文件；同一级出现多个候选立即 `AMBIGUOUS`，不会退到下一级。R4 和 NONE 都返回 `WRONG_NAME_ONLY`，并带上实际候选文件名（最多展示 3 个）。失败原因能区分 `EMPTY_FILENAME`（附件无文件名）、`FOLDER_NOT_FILE`（精确路径是文件夹）、`FOLDER_MISSING`（目录回退 404）、`NO_CANDIDATES`（无合格文件）、`NON_PDF_ONLY`（PDF 附件无 PDF 候选）、`WRONG_NAME_ONLY`（无 R1/R2/R3 唯一命中）和 `AMBIGUOUS`（可选择级别多候选）。
 
-`MainViewModel.openAttachmentInReader`（`ui/MainViewModel.kt:1788-1808,1838-1930`）先判断：
+匹配失败时不得下载、不得创建 `.part`、不得写 `localCachePath`/`remoteETag`/`cachedSizeBytes`、不得把 `hasCachedPdf` 置真，也不得把失败缓存成“已离线”；下次打开必须重新走完整匹配。详情页的附件卡显示期望文件名；`WRONG_NAME_ONLY` 的失败消息才带实际候选名（最多展示 3 个），其他原因不会带候选列表。恢复入口按失败类型分流：本地文件夹问题回到文件夹选择器，认证问题才去设置；匹配失败可改名后在 Zotero/OneDrive 修正并重新下载。“手动指定某个远端候选”目前没有持久化模型（`AttachmentEntity` 没有对应字段），属于待做能力。
 
-- 是否正在"清除全部数据"（`rejectWhileClearing`）；
-- 附件是否已有可读本地文件；
-- 没有本地文件且 OneDrive/本地文件夹都未配置时，直接提示"需要先连接 PDF 来源"，不发起网络请求。
+普通目录镜像比 Graph/SAF 更严格：精确名失败后只接受唯一的 R1/R2，多候选直接跳过镜像；SAF 和 Graph 目录共用 R1–R3 的选择器。
 
-通过后，同一附件如果已有打开请求在途（`readerCoordinator.inFlightFor`，`:601`），本次点击就沿用那个请求：普通重复点击什么也不做，带页码的「定位」只经 `OpenLandingPage` 修正落点（`:654`），不会取消下载从 0 字节重来；请求在协程结束时 `finish`（`:1825-1830`），取消后不留下过期的在途记录。没有在途请求才调用 `OneDriveFileService.ensureCachedAttachment`，把结果变成 `PdfDocumentSession`；`openPdfState` 再组合会话、笔记、批注与切换进度（`MainViewModel.kt:1382-1402`）。
+### 4.3 旧缓存复用
 
-### 4.2 三级解析顺序
+`resolveExistingCachedFile` 在发网络请求前判断 `pdf_cache/<附件Key>/` 是否已有属于当前期望文件的副本，顺序是“先文件名、后 MD5”：
 
-`OneDriveFileManager.ensureCachedAttachment`（`data/onedrive/OneDriveFileManager.kt:1186-1200`）与预取用的 `ensureCachedForPrefetch`（`:1193-1200`）都走 `resolveCachedAttachment`（`:1208-1343`）：
+- 期望文件名为空时直接不复用；没有名称依据时，任何缓存都可能是旧版本 fallback 留下的任意文件。
+- 候选来自数据库记录路径、附件记录路径、确定性默认路径；每个候选先规范化到 `pdf_cache` 内，再要求位于本附件的 `<附件Key>/` 目录内。
+- 名称核对用 `isCacheNameCompatible` 和 `AttachmentNameMatcher.rankForCache`，接受 R1/R2/R3/R4；R4 只为兼容旧版本已经下载的 `Paper_v2.pdf` 一类文件，不会放宽新下载的选择。`<KEY>.pdf` 这种 key 回退名不算名称依据。
+- 名称通过后才核对 Zotero 提供的 MD5；没有有效 MD5 时跳过这一项，但错名文件仍不得复用。
 
-```text
-1. resolveLocalMirrorFile       用户授权的本地副本（普通路径或 SAF tree URI）
-2. resolveExistingCachedFile    files/pdf_cache/<KEY>/ 中仍有效的文件
-3. downloadFromOneDriveLocked   Microsoft Graph 按需下载
-```
+名称或 MD5 不符时只定向失效那一个文件：删除它、清该附件的缓存列、刷新父条目的离线标记；同目录其他仍匹配的文件、`lastReadPage` 和 `totalPages` 都保留，绝不递归删除整个附件目录。候选在 `pdf_cache` 内、但不在本附件 key 目录时只清缓存列，不删除文件；候选本身不在 `pdf_cache` 内（以及不可读、隐藏或 `.part`）时直接跳过。
 
-- **本地镜像**优先且只读。普通路径按 `<mirrorRoot>/<KEY>/<filename>` 解析；文件名精确匹配失败时，只接受唯一的 NFC/大小写等价候选，多个候选视为歧义并跳过（`OneDriveFileManager.kt:1725` 起的 `resolveLocalMirrorFile`）。镜像已配置但读不到（授权被撤销、目录不存在或不可读）时不会改走 Graph：只用此前已复制到 `pdf_cache` 的副本，没有副本就返回“重新选择文件夹”的可恢复错误；附件菜单里主动点“重新下载”才直接走 OneDrive（`resolveCachedAttachment` 里 `localMirrorFailure` 的分支与 `redownloadAttachment`）。
-- **SAF 镜像**通过 `content://` tree URI 读取，校验持久化读权限，并把内容复制到 `pdf_cache/<KEY>/` 后再交给 `PdfRenderer`（`OneDriveFileManager.kt:1809` 起的 `resolveSafMirrorFile`）。复制前先由 `decideMirrorStage`（`:292-300`）判断：没有 Zotero MD5 且现有副本来自 OneDrive（`remoteETag` 非空且非 `saf:`）时保留现有副本、不暂存；其余情况先写到 `.part`，由 `judgeStagedMirrorCopy`（`:329-350`）按 MD5（没有 MD5 时按提供方声明的大小）判定，通过后才替换现有文件，校验不符抛 `LocalMirrorCopyMismatchException`（`:1950-1956`）。
-- **已有缓存**必须同时满足：路径存在、是文件、可读、长度 > 0。命中后是否更新 `lastOpenedAt` 取决于入口：阅读器打开传 `recordOpen=true`，集合预取传 `false`（`:1185-1198`），所以预取不会把文件标成读过。
-- 三级都不命中才进入 Graph。
+精确路径命中时，本地落盘名使用 OneDrive 返回的 `driveItem.name`，可能与 Zotero 文件名只有大小写差异。下次复用按 R2 接受这种差异，不得因为“名称必须逐字相等”判为错件。缓存复用命中后，如果数据库记录的路径与命中的文件不同，会把实际的 `localCachePath` 补写回附件行并刷新离线标记。
 
-集合预取在 `PdfCacheManager.prefetchCollectionWithReport`（`data/onedrive/PdfCacheManager.kt:495-647`）：只配置本地文件夹时传 `localOnly=true`，循环走 `ensureLocalMirrorForPrefetch`（`OneDriveFileManager.kt:1360-1367`），本地缺一篇只记该附件失败并继续处理下一个；其它配置走 `ensureCachedForPrefetch`。整批没有可用文件时才返回失败，并透传本地文件夹的失败类型。预取循环内的提交后淘汰把阅读器当前附件作为 `additionalProtectedAttachmentKeys` 传下去（`PdfCacheManager.kt:530-543`；`OneDriveFileManager.kt:907-930`）。
+**边界**：附件匹配器只保证自身不重置 `lastReadPage` / `totalPages`。Zotero 同步检测到文件名变化时会把这两列归零，这是同步层的既有语义；跨改名保留阅读进度需要单独改同步层，不在匹配器内。
 
-### 4.3 Graph 解析
+### 4.4 多 PDF 与双语配对
 
-`OneDriveGraphClient.resolveDriveItem`（`data/onedrive/OneDriveGraphClient.kt` 的 `resolveDriveItem`）是两段式查找：
+同一文献有多份 PDF 时，详情页和阅读器不会默认打开第一份。详情页在候选数 ≥2 时打开显式列表；阅读器更多菜单也逐行列出。每行使用真实的 `attachment.filename`（为空时用可识别占位），并标记当前、下载中、下载失败或上次阅读页，**不得用 Zotero 标题冒充文件名**。
 
-1. **精确路径**：`GET /me/drive/root:/<basePath>/<attachmentKey>/<filename>`（URL 构造见同文件的 `buildDirectItemUrl`）。
-2. **目录回退**：精确路径返回 404 时，`GET /me/drive/root:/<basePath>/<attachmentKey>:/children`（同文件的 `buildChildrenUrl`），在子项中按名称匹配规则挑候选。
+“原版 / 双语”快捷切换只在可证明的配对下出现：恰好一份双语 PDF 加恰好一份普通 PDF，且当前附件是其中一方（`resolveBilingualTargets(...).canToggle == true`）。三份及以上一律显示完整列表，不猜配对。页码迁移也只对 `isProvenBilingualPairSwitch` 为真的两侧执行；切到补充材料、扫描件或其他版次时使用目标附件自己的 `lastReadPage`。
 
-匹配遵循 `docs/attachment-match-contract.md`：精确名 → 唯一的大小写/NFC 等价名 → 其他有名称依据的候选；不再使用"最大文件"兜底。隐藏文件（`.` 开头）被排除。
+笔记详情默认只渲染前 6 条，其余通过“展开其余 N 条笔记”出现（例如 75 条笔记只渲染 6 条，展开其余 69 条），“全部展开”才把全部条目放进列表。PDF 分屏只显示笔记摘要 chip，切换 chip 不加载正文；只有点“展开正文”时，`PdfSplitNoteBodyController` 才读取并缓存一条正文。这个按需加载契约是几十条笔记的论文不卡顿的前提。
 
-路径安全：`OneDrivePathEncoder` 校验 attachment key 与远端文件名，拒绝 `..`、路径分隔符、控制字符等；所有本地目标都经 `ensureWithinDirectory` 规范化，确保不逃出 `pdf_cache`。
+## 5. 存储
 
-### 4.4 下载与提交
+Room 数据库 `zotero_od.db` 当前 schema 版本 3，九张表：`collections`、`items`、`item_collections`、`item_tags` 存书目、分组、关系和标签；`notes` 存笔记 HTML 与纯文本；`annotations` 存批注、摘录、评论和页码标签；`attachments` 存文件名、Content-Type、MD5、`localCachePath`、`remoteETag`、`cachedSizeBytes`、`lastOpenedAt`、`lastReadPage`、`totalPages` 和双语标记；`item_fts` 是手工维护的 FTS4 索引（覆盖标题、作者摘要、出版物、摘要、标签和笔记文本，`itemKey` 声明为 `notindexed`）；`sync_state` 是单行，保存文库水位、collection 水位、上次同步时间和 `lastError`。
 
-`downloadFromOneDriveLocked`（`OneDriveFileManager.kt:2374` 起的 `downloadFromOneDriveLocked`）：
+FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`hasCachedPdf`）只对同步批次触达的 item 增量维护；只有显式全量重拉才全量重建。迁移是非破坏性的：`AppDatabase` 显式注册 `MIGRATION_1_2`、`MIGRATION_2_3`，`fallbackToDestructiveMigration` 被刻意禁用；不要用“删库重建”换 schema。
 
-```text
-getValidAccessToken
-  → resolveDriveItem (401 时强制刷新令牌后重试一次)
-  → 429/503 时按 Retry-After 等待后重试解析
-  → 选中 driveItem
-  → 创建 files/pdf_cache/<KEY>/
-  → 清理该目录内遗留的 .part
-  → 选择最终文件名（sanitize）
-  → 下载到 <filename>.<random>.part
-  → 原子 move 到最终文件
-  → 删除同目录旧文件/兄弟文件
-  → 写 attachments.localCachePath / remoteETag / cachedSizeBytes / lastOpenedAt
-  → 触发 LRU（保护本附件）
-```
+本地库**不做应用层加密**：没有 SQLCipher 一类的依赖，依赖 Android 应用沙盒与系统文件级加密；连接打开时执行 `PRAGMA secure_delete = ON`，减少删除后的页残留，但不等于给数据库加密。Zotero Key、OneDrive 令牌和账号资料不在数据库里，而在 Keystore 保护的 `EncryptedSharedPreferences` 中。配置备份是另一条路径：PBKDF2-HMAC-SHA256 + AES-256-GCM 的加密容器，只含 Zotero 凭据、OneDrive Client ID/刷新令牌与账号资料、云端路径和四项阅读偏好，不含文库、笔记、批注、阅读进度或 PDF。
 
-传输细节：
+## 6. 清除全部数据
 
-- 优先使用 Graph 返回的预签名 `@microsoft.graph.downloadUrl`；该 URL 必须是 HTTPS 公网域名，不能是 IP 字面量、localhost、内网后缀或含内嵌凭据（`OneDriveGraphClient.kt` 的 `isAcceptablePreSignedDownloadUrl`）。
-- 预签名 URL 返回 401/403 视为过期，回退到带 Bearer 的 `/me/drive/items/{id}/content`（`OneDriveGraphClient.kt` 的 `downloadToPartFile`；`OneDriveFileManager.kt` 的 `downloadFromOneDriveLocked`）。
-- 预签名请求**不发送** `Authorization` 头；Bearer 只用于 Graph 官方端点。
-- 下载流按块写入 `.part` 并上报字节进度；可取消、可感知"清除全部数据"。
-- 瞬态 I/O 失败与 429/503 做有界整文件重试；每次重试先删 `.part`，不使用 Range 续传（服务器支持未验证）。
-- 原子 move 使用 `Files.move(..., ATOMIC_MOVE)`；失败时回退普通 move（`OneDriveFileManager.kt` 的 `atomicMoveFile`）。
-- 提交与清除竞争：`beginClear` 会冻结新的下载/复制并取消在途操作；晚到的提交会回滚缓存指针并删除文件（`OneDriveFileManager.kt:598-614` 的 `DownloadQuiescer`、`:1534-1551`、`rollbackCommittedCachePointer`；`PdfCacheManager.kt:384` 起的 `clearAllCache`）。
+“清除全部数据”由 `sync/ClearAllDataController` 在应用级作用域执行，不随发起它的 Activity 或 ViewModel 取消。顺序固定：停本 ViewModel 的写入方 → 停同步并等待结束 → 等待在途的 OAuth 回调 → 释放全部 SAF 持久授权（含历史授权）→ 清空 PDF 缓存 → 清空本地文库 → 文库确实清掉后，退出 OneDrive、清凭据。
 
-### 4.5 缓存与 LRU
+**清掉的内容**：Zotero API Key、用户 ID/用户名；OneDrive 的 access token、refresh token、账号资料、scope 状态、PKCE/state；OneDrive Client ID、base path、本地文件夹路径；`pdf_cache` 下的全部文件及附件缓存列；`items`/`collections`/`notes`/`annotations`/`attachments`/标签/关系/FTS/`sync_state`；解析失败计数和“上次失败是全量重拉”的记录。清库后还会做 WAL checkpoint 和 `VACUUM`。只在本机删除，不调用 Microsoft 的撤销端点。
 
-缓存根目录固定为 `context.filesDir/pdf_cache`（`PdfCacheManager.kt:221-235`），布局为：
+**保留的内容**：阅读偏好（缓存上限、夜间反色、屏幕保护、自动标签、折叠/固定分组等）；`filesDir/last_crash.txt`（脱敏后的崩溃记录，不在擦除目标里）；用户自己通过 SAF 保存的配置备份文件；用户本地文件夹里的原始文件。应用只删除自己私有目录中的 PDF 缓存，绝不会去用户授权目录里删文件。
 
-```text
-files/pdf_cache/
-  <attachmentKey>/
-    <sanitized filename>
-```
+凭据最后清，是因为凭据里带着 Zotero 用户 ID；这个 ID 既是“保存另一个账号的 Key 时要先确认”的依据，也是确认后清掉旧文库的依据。先清凭据会留下一个窗口：旧账号的文库还在设备上，却又能保存另一个账号的 Key，绕过换账号确认。因此文库没清掉时，凭据（和用户 ID）保留，账号切换保护仍然有效。
 
-`PdfCacheEvictor`（`OneDriveFileManager.kt:794` 起的 `PdfCacheEvictor`）：
+擦除开始前先在独立的 SharedPreferences 文件里同步写入“清除未完成”标记（`commit()`，不参与备份）。协程被取消（典型是进程被杀）会留下标记，下次启动 `ClearAllDataController` 在 `init` 里发现它就补做一次。擦除跑到终点，包括中止、步骤失败或自身抛错，都会尝试清掉标记；失败或中止的运行不会自动重试，结果会逐项报告。若标记本身删不掉，结果会带上 `noteRemains`，下次启动仍会再擦一次——磁盘上和“进程被杀后继续”看起来一样。标记写不进去时拒绝开始擦除，避免一次无法续做的半清除。
 
-- `scanCachedFiles` 递归统计非隐藏、非 `.part` 文件。
-- `evictIfNeeded` 从 Room 读取 `localCachePath` 非空的附件，按 `lastOpenedAt ASC` 排序（`LibraryDao.kt:741-748`）。
-- 只删除规范化后位于 `pdf_cache` 内的文件；外部路径永远不删。
-- 刚下载的附件通过 `protectedAttachmentKey` 跳过本轮清理。
+## 7. 安全不变量
 
-`PdfCacheManager` 还提供：
+这些是代码层不变量，不等于已经通过安全审计或设备验证。
 
-- `getCacheStats`：磁盘实际字节数 + 文件数 + 当前上限（`:279-287`）。
-- `clearAllCache`：先冻结/取消在途下载与预取，再递归删除并清空数据库缓存列（`:374-421`）。
-- `prefetchCollection`：按 collection（可含子 collection）顺序预取，遇认证失败立即停止整批（`:470`、`:481`）。
-- `removeStaleCachePaths`：同步发现远端附件变化时删除失效缓存（`:423` 起）。
+- **Zotero 只读**：只声明 GET；应用层与网络层两道拦截器都拒绝其他方法；host pin；禁用重定向。Key 不落明文、不写日志。
+- **OneDrive 只读**：Graph 客户端在应用层和网络层各一道 `GraphReadOnlyInterceptor`，联网前拒绝非 GET；只有令牌端点的 POST 走单独客户端。预签名下载 URL 不带 Bearer，跨源重定向剥离 Authorization，拒绝 HTTPS→HTTP。
+- **OneDrive 最小权限**：登录固定走 `consumers` 端点，界面不显示租户类型，只申请 `Files.Read`、`User.Read`、`offline_access`。待回调的 PKCE 会话 10 分钟有效，PKCE 为 S256 且一次性消费，`state` 用常量时间比较；浏览器回调和“粘贴回调”走同一套校验。换浏览器会重新生成 state 与 PKCE，旧回调作废。要换 Microsoft 账号时不要先退出登录，直接点“重新登录”，界面会用 `prompt=select_account` 强制选择账号。
+- **令牌响应的 scope 白名单**：响应里出现三项之外的任何 scope 就不保存、不使用这组令牌；旧版本留下的过宽授权会在管理器创建时或取令牌前被丢弃。
+- **OneDrive Client ID 变更**：忽略大小写和首尾空白后 ID 不同时，清除 access token、refresh token、账号资料、scope 状态和待回调 PKCE，并让在途兑换/刷新结果作废；只改大小写不失效。只点“保存路径”时失效是惰性的，要等下一次取令牌、回调或登录才发生；改回旧 ID 不会恢复已删除的令牌。
+- **更新检查匿名且只读**：只声明一个 GitHub GET，应用拦截器拒绝非 GET 并去掉 `Authorization` 与 `Cookie`，网络拦截器锁定 `api.github.com`、要求 HTTPS、禁重定向和自动重试。结果只用于在浏览器打开发布页；没有 `REQUEST_INSTALL_PACKAGES`，也不在应用内下载或安装。
+- **本地路径不越界**：附件 key 和远端文件名有白名单校验，所有本地目标经 `ensureWithinDirectory` 规范化；只删除 `pdf_cache` 内的文件。普通目录和 SAF 镜像都只读，不在用户授权目录内创建、改名或删除文件。
+- **外部打开只读**：非导出 `FileProvider`，只加 `FLAG_GRANT_READ_URI_PERMISSION`。笔记 WebView 关闭 JavaScript、文件/内容访问、DOM 存储和网络加载，HTML 清洗并施加 CSP；子资源请求被拦截。
+- **凭据与备份**：`allowBackup=false`、`fullBackupContent=false`、`dataExtractionRules`，`usesCleartextTraffic=false`；清单只声明 `INTERNET`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、`POST_NOTIFICATIONS` 四个平台权限，没有运行时权限申请。
+- **Keystore 降级**：初始化失败时先删除损坏的加密容器并重建；仍失败则切到纯内存存储，绝不把密钥降级成明文 SharedPreferences。运行时任何一次解密/加密异常都会尝试销毁磁盘容器和主密钥，切到空的内存存储；删除失败会作为凭据清除失败暴露。已保存的 Zotero Key 和 OneDrive 登录需要重新输入，之后只存在内存里。这条降级路径没有在真机或故障注入下验证过，不能描述成无损的安全降级。
 
-缓存上限的 UI 选项为 500 MB / 1 GB / 2 GB / 5 GB / 不限，默认 2 GB（`ui/settings/SettingsScreen.kt:173-184` 的 `CACHE_LIMIT_OPTIONS`、`data/prefs/AppPreferences.kt:1102`）。
+## 8. 测试与构建
 
-### 4.6 渲染
-
-`PdfViewerScreen`（`ui/pdf/PdfViewerScreen.kt:538-540`）在文件路径、附件 key 或重载令牌变化时调用 `PdfPageRenderer.open`。
-
-`PdfPageRenderer`（`ui/pdf/PdfPageRenderer.kt`）：
-
-- `open`（`:473-552`）在单线程 `ZoteroPdfRenderer` executor 上：
-  1. 校验文件存在、可读、长度 > 0、PDF 头有效；
-  2. `ParcelFileDescriptor.open(..., MODE_READ_ONLY)`；
-  3. 构造 `android.graphics.pdf.PdfRenderer`；
-  4. 读取页数，页数为 0 视为损坏；
-  5. 同步探测前几页尺寸，其余页后台探测。
-- 所有 native 调用（openPage/render/close）都在同一 executor 上串行，避免 `PdfRenderer` 并发限制。
-- 页面位图按 `(pageIndex, widthBucketPx, renderTier)` 缓存；`LruCache` 容量约为 VM 最大内存的 1/6，并夹在安全上下限内（`:110` 起的 `bitmapCache`、`:554-560` 的 `computeCacheCapacityKb`）。
-- 每页渲染前填入不透明白色，避免透明背景变黑。
-- `PdfRenderTier` 按缩放选择渲染倍率（`ui/pdf/PdfReaderLogic.kt:29-43`）；宽度按 32px 分桶（`:78`）；位图尺寸有像素与边长上限（`:75-77`）。
-- `prefetchPage` 预热相邻页，预热窗口会参考缓存容量，避免把当前页挤出（`PdfReaderLogic.kt:452` 起的 `planPrefetchWindow`）。
-- 打开失败被分类为 missing / empty / password-protected / corrupted，UI 据此提供"重新下载"或"外部打开"（`PdfReaderLogic.kt:620-645`）。
-
-阅读进度：页面变化后由 `MainViewModel.onPdfPageChanged`（`ui/MainViewModel.kt:2229`）节流写入 `attachments.lastReadPage` / `totalPages`（`:2259`），下次全新打开从该页开始。Activity 重建或阅读器内「重新下载」不是全新打开：会话在报告页码时把 `hasLanded` 置真（`:2245`），桥接层据此用会话里最新的 `lastReadPage` 作为落点（`ui/pdf/PdfReaderLogic.kt:731-735`、`ui/pdf/EmbeddedPdfReaderBridge.kt:53-62`）；切换附件时 `hasLanded` 复位（`:2161`）。退出、切换附件或重载时还会先 flush 当前页（`ui/pdf/PdfViewerScreen.kt:757-772`）。缩放在重建后仍回 1x。
-
----
-
-## 5. 状态、并发与生命周期
-
-| 机制 | 位置 | 说明 |
-| :--- | :--- | :--- |
-| 进程级服务 | `ZoteroOdApp.kt`（`onCreate`、`clearAllData`、`warmUpCriticalDependencies`） | `by lazy` 单例；冷启动在 IO 线程并行预热 prefs、数据库、服务与 WebView 加固；`onCreate` 触碰应用级 `clearAllData`，补做上次进程未完成的擦除 |
-| 同步单飞 | `ZoteroSyncRepository.kt:139,306-311` | `Mutex` 保证同一时刻只有一个同步；重复点击不会并发写库 |
-| 同步前台服务 | `sync/SyncController.kt:35-64`；`sync/SyncForegroundService.kt:38-200`；`AndroidManifest.xml:73-77` | 每次同步被 `SyncController.start` 接受时启动一个 `dataSync` 类型的前台服务；它只负责保持进程存活和显示进度通知，自己不访问网络和数据库。同步结束、被取消，或启动后 5 秒内没有进入运行态时停止；Android 15+ 的 dataSync 超时回调会取消同步。没有 WorkManager、AlarmManager 或开机自启 |
-| 请求节流 | `ZoteroSyncRepository.kt:161,1261-1295` | `requestGate` 限制请求速率，并处理服务端冷却 |
-| 下载单飞 | `OneDriveFileManager.kt:1136-1137,1165` | 每个 attachment key 一把 `Mutex`；同一附件不会并行下载两次 |
-| 清除协调 | `OneDriveFileManager.kt:598-614,1534-1551`；`PdfCacheManager.kt:384-431` | 清除开始时拒绝新操作、取消在途操作；晚到的缓存指针会回滚 |
-| UI 清除纪元 | `MainViewModel.kt:907` | `clearEpoch` 让晚到的协程结果被识别为过期，避免清除后"复活"数据 |
-| 清除全部数据的归属 | `sync/ClearAllDataController.kt`；`ZoteroOdApp.kt`（`clearAllData`） | 「清除全部数据」的擦除在应用级作用域运行，不随发起它的 Activity 或 ViewModel 取消；开始前同步写入“清除未完成”标记（单独的 SharedPreferences 文件，不参与备份），下次启动发现标记就补做一次。顺序固定：停 ViewModel 的写入方 → 停同步 → 等登录回调 → 释放文件夹授权（`sync/SafGrantRelease.kt`）→ 清 PDF 缓存 → 清文库 → 退出 OneDrive → 清凭据；文库没清掉时凭据（含 Zotero 用户 ID）保留，账号切换保护仍在。擦除跑到终点（包括中止、步骤失败、擦除自身抛错）就清除标记；只有协程被取消（进程被杀）才保留到下次启动补做，所以失败或中止的擦除不会自动重试。标记写不进去时拒绝擦除。 |
-| 进程死亡 | Room + `sync_state` + prefs | 已提交批次与水位持久化；重启后列表与阅读位置来自数据库，不依赖内存缓存。失败的全量重拉另把“这次是全量”记在 prefs，重启后「重试」仍按全量重跑（§3.6） |
-| 配置变化 | `AndroidManifest.xml:41-46` | 折叠/旋转不重建 Activity；Compose `rememberSaveable` 保存阅读器模式与设置页未保存的 Client ID、本地文件夹路径（Zotero Key、粘贴的回调 URL 与备份口令是普通 `remember`，不写入 saved instance state）。深色模式、字体大小或语言变化仍会重建 Activity，阅读器用会话的 `hasLanded` 落到最新页（§7），缩放在重建后回到 1x |
-
-`MainViewModel` 的所有 Room 流都用 `stateIn(..., SharingStarted.WhileSubscribed(5_000), ...)` 共享，列表不在屏上时停止收集，既避免重复查询，也不在后台跟着 Room 的失效通知重算（唯一的 `Eagerly` 是 `listContentLoaded` 这一个布尔值，`:1240-1247`）；异常统一走 `SafeCrashRecorder.recordNonFatal` 并降级为空列表/空状态（列表查询抛出时 `displayedList`/`displayedNoteList` 为空值），而不是让界面崩溃（`MainViewModel.kt:1100-1148`、`:1218-1260`）。
-
----
-
-## 6. 跨层安全不变量
-
-| 不变量 | 实现 | 证据 |
-| :--- | :--- | :--- |
-| Zotero 只读 | 只声明 GET；两道拦截器拒绝非 GET；host pin；禁重定向 | `ZoteroApi.kt:25-77,98-140,150-161` |
-| Zotero Key 不落明文 | `EncryptedSharedPreferences`；Keystore 异常时纯内存回退 | `AppPreferences.kt:567-594` |
-| OneDrive 最小权限 | consumer 租户 + `Files.Read User.Read offline_access`；PKCE S256；state 常量时间比较；10 分钟 TTL；一次性消费；令牌响应的 `scope` 按白名单判定，出现这三项以外的任何一项就不保存、不使用这组令牌（登录提示撤销授权后重新登录，刷新按需重新登录并清除会话；旧版本留下的“检测到写权限范围”会话在管理器创建时与取令牌前被清除） | `Contracts.kt:113-123`；`OneDriveAuthManager.kt` 的 `buildAuthorizeUrl`、`handleAuthCallbackUrl`、`executeTokenRequest`、`evaluateGrantedScopeStatus`、`dropOverbroadStoredGrantLocked`；`PkceHelper.kt:32-78` |
-| OneDrive 请求只读 | 经过 OneDrive 客户端的请求只放行 `GET`：应用拦截器与网络拦截器各一道，在联网前拒绝其他方法；令牌端点的 `POST` 走单独的客户端 | `OneDriveGraphClient.kt:90-103` 的 `GraphReadOnlyInterceptor`，装配于同文件 `:627-628` 与 `OneDriveAuthManager.kt:117-118` |
-| GitHub 发布接口只读且匿名 | 只声明一个 GET；应用拦截器拒绝非 GET 并去掉 `Authorization` 与 `Cookie`；网络拦截器要求 HTTPS、锁定 `api.github.com`；禁重定向、禁自动重试；发布页地址由仓库名和解析通过的版本号拼出，不采用返回里的链接 | `data/updates/GitHubReleasesApi.kt:53-107`（两道拦截器）、`:109-142`（装配：禁用重定向）；`data/updates/AppUpdateChecker.kt:113-114`（`releasePageUrl`）；清单权限不变（没有 `REQUEST_INSTALL_PACKAGES`），由 `data/updates/AppUpdateContractTest.kt` 读源码钉住 |
-| 下载地址不泄令牌 | 预签名 URL 不带 Bearer；跨源重定向剥离 Authorization；拒绝 HTTPS→HTTP | `OneDriveGraphClient.kt` 的 `BearerHostGuardInterceptor`、`isAcceptablePreSignedDownloadUrl` |
-| 本地路径不越界 | attachment key/文件名白名单；`ensureWithinDirectory`；只删 `pdf_cache` 内文件 | `OneDriveFileManager.kt` 的 `PdfCacheEvictor`；`OneDrivePathEncoder.ensureWithinDirectory`；`PdfCacheManager.kt` 的 `removeAttachmentCache` |
-| 备份/明文流量关闭 | `allowBackup=false`、`fullBackupContent=false`、`dataExtractionRules`；`usesCleartextTraffic=false` | `AndroidManifest.xml:26-28,38`；`res/xml/network_security_config.xml` |
-| 外部打开只读 | 非导出 `FileProvider` + `FLAG_GRANT_READ_URI_PERMISSION` | `AndroidManifest.xml:79-87`；`util/ExternalPdfOpener.kt:44,82` |
-| 笔记 WebView 零外联 | JS/文件/内容/DOM/网络加载关闭；HTML 清洗；严格 CSP；子资源拦截 | `ui/detail/NoteWebView.kt` |
-| 崩溃日志不泄密 | 本地文件、16 KB 上限、写盘前脱敏 | `util/SafeCrashRecorder.kt`；`util/SecretRedactor.kt` |
-| 清单权限最小化 | 只声明 `INTERNET`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、`POST_NOTIFICATIONS` 四个平台权限；没有运行时权限申请；本地文件夹走 SAF 选择器 | `AndroidManifest.xml:5-8`；在 `app/src/main` 下 grep `requestPermission`、`RequestPermission`、`areNotificationsEnabled` 均无命中 |
-
-这些是**代码层不变量**，不等于已经通过安全审计或设备验证。
-
----
-
-## 7. 已知架构约束
-
-- **无分页**：列表是 Room 查询结果整体进内存。大库依赖索引、投影和 FTS；如果未来数据量继续增长，需要引入 Paging 或窗口化查询。
-- **无数据库加密**：Room 依赖应用沙盒与 FBE；root/解锁 Bootloader 的设备可读取本地缓存（`PRIVACY.md` §5.1 与 §12）。这是已披露的边界，不是 bug。
-- **同步与 UI 同进程**：同步在 `Dispatchers.IO`，但结果通过进程内 `StateFlow` 分发。同步任务挂在应用级作用域（`SyncController`），运行期间有前台服务保持进程存活，所以不随 Activity 重建或退到后台而取消；但没有 WorkManager 一类的后台任务，进程被杀后不会自动续传（下次由用户触发的同步从水位继续）。
-- **本地镜像有两种形态**：普通文件路径的镜像被原地只读打开，不进入 `pdf_cache`，因此不计入缓存、也不被 LRU 删除；SAF tree URI 的镜像会先复制到 `pdf_cache/<KEY>/`，写入缓存元数据并参与 LRU（`OneDriveFileManager.kt:1686-1758` 与 `:1766` 起）。UI 文案与缓存统计必须区分这两种情况，不能笼统说"本地文件夹不占空间"。
-- **预取是前台协程**：`prefetchCollection` 随界面生命周期运行，不是系统调度任务。
-
----
-
-## 8. 测试与验证入口
-
-### 8.1 仓库内测试
-
-`app/src/test/` 是纯 JVM 测试（2026-12-07 实现 H-48 的检查更新之后的完整门禁是 112 个测试类、926 个用例，见 `docs/quality-backlog.md`「门禁记录」；当前数量用 `grep -rho '@Test\b' app/src/test | wc -l` 统计）。`app/src/androidTest/` 下另有 3 个仪器测试类、9 个 `@Test`（`data/db/MigrationInstrumentedTest.kt`、`data/prefs/SecretStoreInstrumentedTest.kt`、`ui/OnboardingSmokeTest.kt`），它们需要设备或模拟器，在仓库里从未执行过；Docker 脚本默认只编译 `:app:assembleDebugAndroidTest`（不执行），CI 也不包含任何 `androidTest` 任务。JVM 测试覆盖大致分为：
-
-| 领域 | 示例测试类 |
-| :--- | :--- |
-| Zotero 解析与同步 | `data/zotero/ZoteroJsonParserTest.kt`、`ZoteroSyncRepositoryTest.kt` |
-| 数据库与迁移 | `data/db/Migration2To3ExecutionTest.kt`、`LibraryDatabaseAndQueryStressTest.kt` |
-| OneDrive / Graph / 缓存 | `data/onedrive/OneDriveGraphClientTest.kt`、`OneDriveFileManagerAttachmentMatchTest.kt`、`PdfCacheManagerTest.kt`、`OAuthSessionLifecycleTest.kt` |
-| PDF 逻辑 | `ui/pdf/PdfReaderLogicTest.kt` |
-| 更新检查 | `data/updates/AppUpdateCheckerTest.kt`、`GitHubClientGuardTest.kt`、`GitHubReleaseParserTest.kt`、`AppUpdateContractTest.kt`；`domain/AppVersionTest.kt`；`ui/settings/UpdateCheckCopyTest.kt` |
-| UI 逻辑与安全 | `ui/UiLogicAndSecurityTest.kt`、`ui/sidebar/*Test.kt`、`util/*Test.kt` |
-
-迁移测试使用桌面 SQLite JDBC，而不是 Android SQLite（`app/build.gradle.kts:194-197`）。它验证 SQL 语法与 FTS 回填，但不能替代设备上的 Room 迁移执行。
-
-### 8.2 命令
+`app/src/test` 是纯 JVM 测试（926 个 `@Test`、111 个测试类），`app/src/androidTest` 只有三个需要设备的仪器测试类（数据库迁移、密钥存储、入门冒烟）。常用命令：
 
 ```bash
-# Docker，默认 testDebugUnitTest + assembleDebug
-bash docker-build.sh
-
-# 直接 Gradle
-./gradlew :app:testDebugUnitTest
-./gradlew :app:assembleDebug
-./gradlew :app:assembleRelease   # 默认未签名；根目录有 keystore.properties 且四项齐全时才签名
-./gradlew :app:connectedDebugAndroidTest   # 仪器测试，需要设备或模拟器；仓库内没有执行记录
+./gradlew :app:testDebugUnitTest          # JVM 测试
+./gradlew :app:lintRelease                # release lint
+./gradlew :app:assembleDebugAndroidTest   # 只编译仪器测试，不执行
+./gradlew :app:connectedDebugAndroidTest  # 需要设备或模拟器
+bash docker-build.sh                      # 默认跑 testDebugUnitTest + assembleDebug + 编译 androidTest
 ```
 
-CI 定义为 `.github/workflows/check.yml:62` 与 `.github/workflows/release.yml:80`。运行记录在 GitHub Actions 上而不在仓库里：仓库历史在 2026-12-06 做公开准备时压缩成了一个提交，压缩之前的提交和它们的 `check.yml` 运行记录（9 次，全部通过）不在仓库里，当前提交的结果以 GitHub Actions 为准；`release.yml` 没有任何运行记录（用 `gh run list --workflow check.yml` / `--workflow release.yml` 复核；另见 `SECURITY.md` 与 `CHANGELOG.md`）。
+CI 的 `check.yml` 在每次 push/PR 上跑 `:app:testDebugUnitTest :app:lintRelease`；`release.yml` 额外构建未签名 release。CI 不跑 `androidTest`；`docker-build.sh` 默认只编译它。仓库里没有设备执行记录，真机行为不能由 JVM 测试替代。
 
-> **本文没有运行上述任何命令。** 仓库里的测试结论来自两处外部记录，都只对应各自的运行：`check.yml` 在当前提交上的运行（历史压缩之前的运行记录不在仓库里；`check.yml` 不上传测试报告）；以及 `docs/quality-backlog.md`「门禁记录」记下的本地 Docker 门禁（2026-12-04 是 62 个测试类、605 个用例；2026-12-05 两次，先是 63 个测试类、631 个用例，中英双语之后是 73 个测试类、686 个用例；修复与打磨这一轮收尾后是 105 个测试类、868 个用例；同日实现 H-42、H-46、H-47 之后是 106 个测试类、883 个用例；2026-12-07 实现检查更新（H-48）之后是 112 个测试类、926 个用例；每次都是 0 失败、0 错误、1 跳过，`lintRelease` 0 错误，`assembleRelease` 产出未签名 APK）。这两处记录之后的新改动是否仍然通过，必须以针对该提交的实际运行结果为准。
+各类测试守的东西不同：
 
-### 8.3 文档不能替代的验证
+- **Zotero 解析与同步**：`ZoteroJsonParserTest`、`ZoteroSyncRepositoryTest`、`ZoteroAccountSwitchTest`、`SyncRetryFlowTest` 守字段解析、水位/批次、重试模式和换账号确认。
+- **附件匹配与缓存**：`AttachmentNameMatcherStrictTest` 是 R1/R2/R3/R4/歧义/空集的表驱动测试；`OneDriveGraphClientTest` 守精确路径、404 回退、失败无下载；`OneDriveFileManagerAttachmentMatchTest` 守旧缓存复用、定向失效和保留阅读进度；`PdfCacheManagerTest`、`OfflineTruthTest` 守 LRU、删除范围和离线判定。
+- **数据库**：`Migration2To3ExecutionTest` 用桌面 SQLite JDBC 执行迁移，`LibraryDatabaseAndQueryStressTest` 守查询与规模；这能抓 SQL 语法和 FTS 回填错误，但不能替代设备上的 Room 迁移执行。
+- **清除全部数据**：`ClearAllDataControllerTest`、`ClearAllWipeOrderTest` 守应用级所有权、顺序和续做语义；`ClearAllOwnershipContractTest`、`ClearAllDataFlowTest` 守 ViewModel 不再自己擦除。
+- **PDF 与 UI 逻辑**：`PdfReaderLogicTest` 守双语文档配对、页码迁移、picker 文件名；`PdfSplitNoteBodyControllerTest` 守“切 chip 不读正文、展开只读一条”；`AdaptiveLayoutPolicyTest` 守 600/840/1002dp 分档。
+- **更新检查**：`AppUpdateCheckerTest`、`GitHubClientGuardTest`、`GitHubReleaseParserTest` 与 `AppUpdateContractTest` 一起守“只有设置按钮能触发、匿名、只读、不安装”。
+- **国际化与文案**：`ResourceParityTest`、`HardcodedUiTextTest`、`StringResourceCallSiteTest` 等守中英资源、占位符和硬编码界面文案。
 
-以下项目只能由真机/模拟器或真实账号确认，本文与仓库内 JVM 测试都不能证明：
+其中一批 `*ContractTest` 只读源码文本，证明的是“文件里写了什么”，不是运行时行为。新行为多数只有 JVM 测试；PR 中要区分“JVM 通过”“仪器测试编译通过”和“设备实测”三种证据，设备项没跑就标未覆盖。
 
-- OAuth 浏览器回跳与"粘贴回调"在真实浏览器/厂商 ROM 上的行为；
-- Keystore/StrongBox 实际安全级别与降级路径；
-- SAF 持久化授权在重启、换机、权限回收后的行为；
-- `PdfRenderer` 对真实 PDF（加密、损坏、超大页、双语）的渲染结果；
-- 折叠屏展开/折叠的布局与状态保持；
-- 无障碍、字体缩放、RTL、输入法遮挡；
-- 同步期间退到后台后进程是否存活到同步结束，以及 Android 13+ 上未授予通知权限时前台服务通知的实际呈现（依据官方文档与代码推断，未在真机验证）。
+项目没有声明 `abiFilters`，native 库按四个 ABI 全量打包；当前唯一的 native 依赖是 `libandroidx.graphics.path.so`。以后引入新的 native 依赖时，四 ABI 全量打包会成倍放大体积，需要重新评估 `abiFilters`、App Bundle 或按 ABI 分包，而不是假定当前体积不变。
 
----
+## 9. 延伸阅读
 
-## 9. 与发布相关的架构事实
-
-- `release` 构建类型的签名是可选的：根目录存在 `keystore.properties` 且四项齐全时才注册并使用 `signingConfigs.release`，否则 `assembleRelease` 只产出未签名 APK（`app/build.gradle.kts:35-70,86-95,100-102`）。仓库不提供 keystore，CI 上也没有这个文件；通过 `docker-build.sh` 构建时，仓库外的 keystore 在容器里不可见，目前做不出本地签名的 release 包（`docs/releasing.md` §5.3 第 6 条）。
-- 没有公共 OneDrive Client ID；用户必须自填 Entra Application ID（`docs/oauth-client-id.md`）。
-- 隐私政策文本随 APK 打包在 `app/src/main/assets/privacy_policy.txt`，设置页「隐私政策」卡片的「查看完整隐私说明」按钮可以离线打开它（卡片与按钮在 `ui/settings/SettingsScreen.kt:2355-2374`，读取随包文本在 `:495-503`，全屏对话框从 `:2605` 起）。文本对应 `PRIVACY.md` 文档版本 1.0.2（更新与生效日期 2026-12-07，不是法律意见），当前没有公网网址；最终文本、是否部署公网网址与联系方式仍待维护者确认（`docs/decisions.md` 的 H-03 与 §3.4.1）。
-- 设置页「版本与更新」卡片的「检查更新」只读 GitHub 的 `releases/latest`（`data/updates/AppUpdateChecker.kt:78-111`）：草稿和 pre-release 不会被看到，tag 必须是 `v` + `versionName` 才被识别，比较用 `domain/AppVersion.kt:47-61` 的 `parse`。它要等仓库公开、并且有一个正式 Release 之后才有内容可查。应用内不下载、不安装，所以正式签名（H-04）仍是任何一次实际升级的前提。卡片在 `ui/settings/AppUpdateCard.kt:77`，入口在 `ui/settings/SettingsScreen.kt:2448-2473`。
-- 许可证文本随 APK 打包在 `app/src/main/assets/licenses/`，设置页「隐私政策」卡片内有「查看开源许可」入口；`release.yml` 构建后逐字节校验这些副本与仓库源一致（`.github/workflows/release.yml:111-115,129-134`）。
-- 截图尚未采集；采集计划见 `docs/screenshots/README.md`。
-- `applicationId` 已定为 `io.github.lionelsy.zoteroreader`（`docs/decisions.md` D-16）。应用名与商标（H-02）维护者已于 2026-12-06 决定不改名、不申请许可；许可证最终文本（H-01）、正式签名（H-04）仍是维护者待确认项。
+界面文案与测试要求见 [`CONTRIBUTING.md`](../CONTRIBUTING.md)；签名、发布和发布前设备检查清单见 [`docs/releasing.md`](releasing.md)；只读边界、数据库不加密等设计取舍见 [`docs/decisions.md`](decisions.md)。

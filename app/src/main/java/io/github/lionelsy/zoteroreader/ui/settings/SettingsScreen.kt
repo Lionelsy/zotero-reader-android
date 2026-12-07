@@ -404,9 +404,10 @@ fun SettingsScreen(
     // clearing state into `isSyncing`; accepting it separately lets a host wire it directly
     // without changing this screen again, and makes the intent of every gate below explicit.
     isClearingAllData: Boolean = false,
-    // H-48: the manual update check. A null `onCheckForUpdates` keeps the card out (a preview, a
-    // host that does not wire it); otherwise the card shows `updateCheck` and its second button
-    // opens `releasesPageUrl`, or the release a check found. Nothing here can start a check by itself.
+    // The manual update check: only a button tap starts it, and a null `onCheckForUpdates` keeps
+    // the card out (a preview, a host that does not wire it); otherwise the card shows
+    // `updateCheck` and its second button opens `releasesPageUrl`, or the release a check found.
+    // Nothing here can start a check by itself.
     updateCheck: UpdateCheckUiState = UpdateCheckUiState.Idle,
     releasesPageUrl: String? = null,
     onCheckForUpdates: (() -> Unit)? = null
@@ -1264,8 +1265,9 @@ fun SettingsScreen(
                                     )
                                     val accountName = displayAccount?.takeIf { it.isNotBlank() }
                                         ?: stringResource(R.string.settings_onedrive_account_fallback)
-                                    // H-27 keeps the write-detected branch: it is rendered, not
-                                    // dropped, whenever the stored grant reports write scope.
+                                    // The write-detected branch must stay rendered, not dropped,
+                                    // whenever the stored grant reports write scope, even though
+                                    // the app only reads.
                                     val scopeBadge: @Composable () -> Unit = {
                                         when (settings.oneDriveScopeStatus) {
                                             OneDriveScopeStatus.VERIFIED_READ_ONLY -> {
@@ -2448,7 +2450,7 @@ fun SettingsScreen(
                 }
 
                 // =============================================================
-                // Section 5: Version & update check (H-48). Manual only: the card exists
+                // Section 5: Version & update check. Manual only: the card exists
                 // when the host wires the action, and only its button starts a check.
                 // =============================================================
                 if (onCheckForUpdates != null) {

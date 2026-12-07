@@ -24,7 +24,9 @@ import java.io.File
 import java.text.Normalizer
 
 /**
- * Attachment-matching tests for `OneDriveFileManager` (docs/attachment-match-contract.md §6/§7).
+ * Attachment-matching tests for `OneDriveFileManager`, following the "附件匹配" section of
+ * `docs/architecture.md`: a wrong-name cache must be dropped, a matching cache reused, and SAF
+ * must not pick a different file.
  *
  * Deliberately independent of `OneDriveGraphClientTest`: every case here is a counterexample
  * ("wrong-name cache must be dropped", "matching cache must survive", "SAF must not pick

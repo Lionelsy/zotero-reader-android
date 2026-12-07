@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 /**
  * The two guards of the update-check client, the same pair every network client of this app has.
  *
- * H-48 keeps the update check at "read one document": the application interceptor refuses every
+ * The update check is kept at "read one document": the application interceptor refuses every
  * verb but GET before a request exists on the wire, and the network interceptor repeats that at
  * the socket and adds the host pin, so the one thing this client does can never turn into a
  * write to GitHub or a request to whoever else.

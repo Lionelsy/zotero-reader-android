@@ -5,7 +5,7 @@
 [`NOTICE`](../../NOTICE)；本文件只说明“哪些全文在这里、哪些不在这里、为什么”，
 以及本轮实际执行的校验命令与结果。
 
-状态：P02 草稿（2026-12-03），不构成法律意见。根 `NOTICE` 已于 2026-12-05 修订，本文件的
+状态：草稿（2026-12-03），不构成法律意见。根 `NOTICE` 已于 2026-12-05 修订，本文件的
 §2、§4 与 §6 随之更新了过期的事实（见各处的日期标注）。
 
 ---
@@ -167,18 +167,17 @@ unzip -Z1 app/build/outputs/apk/release/app-release-unsigned.apk | grep -E "META
 
 与根 `NOTICE` §7 对应，本目录直接相关的是：
 
-- **H-NOTICE-1**：MPL-2.0 合规方式。现状：MPL-2.0 全文与 PSL NOTICE 已随 APK 打包
+- **MPL-2.0 合规方式**：现状：MPL-2.0 全文与 PSL NOTICE 已随 APK 打包
   （`app/src/main/assets/licenses/`），并在应用内“开源许可”页面列出；这种随附方式是否
   足够，以及如何对外说明 OkHttp 源码的可得性，仍待确认。
-- **H-NOTICE-2**：`com.google.guava:listenablefuture:1.0` 无 `<licenses>`，
-  是否接受继承 `guava-parent:26.0-android` 的 Apache-2.0 声明。
-- **H-NOTICE-7**：Tink 1.8.0 shade 的 protobuf 精确上游版本；当前 BSD 文本取自
-  protobuf `v21.7`，需确认是否与 Tink 1.8.0 的依赖锁定版本一致。
-- **H-NOTICE-8**：已实施（2026-12-05 更新）：许可证全文随 APK 打包、应用内有离线入口
+- **guava `listenablefuture` 的许可证声明**：`com.google.guava:listenablefuture:1.0` 无
+  `<licenses>`，是否接受继承 `guava-parent:26.0-android` 的 Apache-2.0 声明。
+- **Tink 1.8.0 shade 的 protobuf 上游版本**：当前 BSD 文本取自 protobuf `v21.7`，
+  需确认是否与 Tink 1.8.0 的依赖锁定版本一致。
+- **许可证全文的随包与发布资产**（已实施）：许可证全文随 APK 打包、应用内有离线入口
   （“查看开源许可”），`release.yml` 把 `LICENSE`、`NOTICE` 与本目录三份文本暂存为
   Release 资产（根 `NOTICE` §5.3、§7.10）。上一版写的“发布资产只有 APK 与
-  SHA256SUMS、拿不到全文”已不成立；仍需维护者签收文本与入口（H-01、H-NOTICE-1）。
-- **H-01**：Apache-2.0 是否最终生效；在维护者确认前，根 `LICENSE` 与本目录都只是
-  草稿。
-- **H-NOTICE-5**：若未来分发测试产物或构建期产物，需补 EPL-1.0 与 ANTLR BSD
-  全文。
+  SHA256SUMS、拿不到全文”已不成立；仍需维护者签收文本与入口，并确认 MPL-2.0 的合规方式。
+- **Apache-2.0 是否最终生效**：在维护者确认前，根 `LICENSE` 与本目录都只是草稿。
+- **未来分发测试产物或构建期产物的许可证覆盖**：若分发这类产物，需补 EPL-1.0 与 ANTLR
+  BSD 全文。

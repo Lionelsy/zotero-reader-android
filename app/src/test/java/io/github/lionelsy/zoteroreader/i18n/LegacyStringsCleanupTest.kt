@@ -6,7 +6,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * H-21: every name below was reported by lint's `UnusedResources` for the legacy
+ * Every name below was reported by lint's `UnusedResources` for the legacy
  * `values/strings.xml`, and none has a call site in `app/src`. `guide_step3_action` was the odd
  * one: only `OnboardingSmokeTest` read it, and it passed only because the card rendered a
  * different resource with the same Chinese text; the test now reads

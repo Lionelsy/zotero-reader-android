@@ -338,7 +338,9 @@ internal sealed interface MatchOutcome {
 }
 
 /**
- * Pure, deterministic attachment-name matcher implementing `docs/attachment-match-contract.md` §4.
+ * Pure, deterministic attachment-name matcher implementing the rules in the "附件匹配" section of
+ * `docs/architecture.md`: automatic selection acts only on R1-R3 and refuses the merely similar
+ * R4, while cache reuse accepts R1-R4 so an old `Paper_v2.pdf` stays usable offline.
  *
  * All callers share one relation table ([relationRank]): R1 (NFC exact), R2 (NFC + case-folded
  * exact), R3 (same suffix + equivalent normalized stems) and R4 (same suffix + stem *containment*,

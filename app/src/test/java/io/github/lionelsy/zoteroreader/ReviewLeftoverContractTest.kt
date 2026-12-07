@@ -7,10 +7,8 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Locks the cleanup of `docs/quality-backlog.md`「评审遗留项（未复核，严重度为 low）」item 5.
- *
- * The removed members had no production caller (the `ZoteroKeyInfo` overload only tests, the
- * adopt counter nobody at all), and the interface member was only reached from inside
+ * Locks the removal of members that had no production caller: an unused `ZoteroKeyInfo` overload,
+ * an adopt counter with no caller, and an interface member reached only from inside
  * `adoptRestoredSession`. A source-level check is used because compilation alone would let a new
  * unused overload or a re-widened interface member back in without failing anything.
  */

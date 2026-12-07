@@ -8,7 +8,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * H-47: the release workflow's license gate runs before the APK is uploaded, and the reports are
+ * The release workflow's license gate runs before the APK is uploaded, and the reports are
  * uploaded whatever the outcome.
  *
  * Until 2026-12-06 the gate (`scripts/license-check.sh`) ran after the upload, so a build whose

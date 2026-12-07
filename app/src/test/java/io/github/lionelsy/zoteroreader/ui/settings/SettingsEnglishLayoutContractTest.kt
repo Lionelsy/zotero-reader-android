@@ -127,7 +127,7 @@ class SettingsEnglishLayoutContractTest {
             "the decision needs the card width",
             account.contains("BoxWithConstraints(")
         )
-        // H-27 keeps the write-detected branch: it must still be rendered.
+        // The write-detected branch must still be rendered: the stored grant can report write scope.
         assertTrue(account.contains("settings_onedrive_badge_write_detected"))
     }
 

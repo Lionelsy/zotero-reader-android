@@ -457,7 +457,8 @@ sealed interface ZoteroKeyValidationUiState {
 }
 
 /**
- * What the Settings card says about the manual update check (H-48). Held in memory only:
+ * What the Settings card says about the manual update check. The check runs only on an explicit
+ * tap, and this state is held in memory only:
  * nothing is persisted, and a new process starts at [Idle].
  */
 sealed interface UpdateCheckUiState {

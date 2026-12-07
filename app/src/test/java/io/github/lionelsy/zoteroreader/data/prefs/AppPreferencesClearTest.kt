@@ -14,8 +14,8 @@ import java.security.GeneralSecurityException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Clear-all regression tests for the encrypted credential container
- * (`docs/clear-all-inventory.md`, W-48/W-50 and the P0-5 follow-up).
+ * Clear-all regression tests for the encrypted credential container: a failed Keystore operation
+ * must not leave credential ciphertext on disk while the UI reports the data as cleared.
  *
  * The production behaviours pinned here are in [AppPreferences]:
  *

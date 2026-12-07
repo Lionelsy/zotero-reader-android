@@ -8,8 +8,9 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Source-level wiring tests for the P02 review findings that cannot be exercised on a plain JVM
- * (they depend on Compose state, Android SAF providers or the ViewModel's coroutine ownership).
+ * Source-level wiring tests for the attachment-matching, offline-truth and mirror-connection
+ * rules that cannot be exercised on a plain JVM (they depend on Compose state, Android SAF
+ * providers or the ViewModel's coroutine ownership).
  *
  * The pure/behavioral halves are covered by:
  * - `OneDriveFileManagerAttachmentMatchTest.readerSwitchFastPath_neverReusesAWrongNameDbPointer`

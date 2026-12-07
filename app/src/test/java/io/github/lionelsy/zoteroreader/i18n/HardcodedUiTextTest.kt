@@ -16,9 +16,9 @@ import java.util.Base64
  *  - carry a `// not-ui-text: <reason>` comment on the same line: text that never reaches the
  *    screen, a notification or the accessibility tree (a log line, a file name, a regular
  *    expression), or
- *  - carry a `// deferred-ui-text: H-<decision> <reason>` comment on the same line and be one of
- *    the literals listed in [DEFERRED_RESOURCE]: user-visible text that a decision registered in
- *    `docs/decisions.md` keeps in code for now.
+ *  - carry a `// deferred-ui-text: <decision title> | <reason>` comment on the same line and be
+ *    one of the literals listed in [DEFERRED_RESOURCE]: user-visible text that a decision
+ *    registered as a level-2 heading in `docs/decisions.md` keeps in code for now.
  * A marker explains a line only when that line has a single literal; a line with two literals must
  * be split first, otherwise the marker would hide the other one. A marker counts only when it is a
  * real comment, i.e. the `//` sits outside the string literals of that line.
@@ -78,7 +78,7 @@ class HardcodedUiTextTest {
                         if (entry !in allowlist) {
                             reject(
                                 "deferred-ui-text is only allowed for a literal listed in $DEFERRED_RESOURCE" +
-                                    " with the same decision id; otherwise move the text to a string resource" +
+                                    " with the same decision title; otherwise move the text to a string resource" +
                                     " (or add `// not-ui-text: <reason>` if it never reaches the UI)"
                             )
                         } else if (!usedAllowlistEntries.add(entry)) {
@@ -123,10 +123,18 @@ class HardcodedUiTextTest {
         assertFalse(markerOn("val fake = \"// not-ui-text: 字符串里的字不算\""))
         assertFalse(markerOn("val pattern = Regex(\"中文\") //"))
         assertFalse(markerOn("val pattern = Regex(\"中文\") // not-ui-text:"))
-        assertEquals("H-41", deferredDecisionOn("val x = \"中文\" // deferred-ui-text: H-41 用户可见"))
-        assertNull(deferredDecisionOn("val x = \"// deferred-ui-text: H-41 字符串里的字不算\""))
+        assertEquals(
+            "超大笔记的占位提示暂时留在代码里",
+            deferredDecisionOn("val x = \"中文\" // deferred-ui-text: 超大笔记的占位提示暂时留在代码里 | 用户可见")
+        )
+        assertNull(
+            deferredDecisionOn(
+                "val x = \"// deferred-ui-text: 超大笔记的占位提示暂时留在代码里 | 字符串里的字不算\""
+            )
+        )
         assertNull(deferredDecisionOn("val x = \"中文\" // deferred-ui-text: 用户可见"))
-        assertNull(deferredDecisionOn("val x = \"中文\" // deferred-ui-text: H-41"))
+        assertNull(deferredDecisionOn("val x = \"中文\" // deferred-ui-text: 超大笔记的占位提示暂时留在代码里"))
+        assertNull(deferredDecisionOn("val x = \"中文\" // deferred-ui-text:  | 用户可见"))
     }
 
     @Test
@@ -137,12 +145,15 @@ class HardcodedUiTextTest {
         val decisions = allowlist.map { it.decision }.toSet()
         decisions.forEach { decision ->
             assertTrue(
-                "$decision must have a table row in docs/decisions.md" +
-                    " (`| $decision | … |`), because deferred-ui-text is user-visible text kept in code",
+                "$decision must be a full `## $decision` level-2 heading in docs/decisions.md," +
+                    " because deferred-ui-text is user-visible text kept in code",
                 decisionRegistered(decision)
             )
         }
-        assertFalse("a decision id nobody registered must not pass", decisionRegistered("H-999999"))
+        assertFalse(
+            "a decision title nobody registered must not pass",
+            decisionRegistered("没有登记过的决定标题")
+        )
     }
 
     private data class Violation(
@@ -152,7 +163,7 @@ class HardcodedUiTextTest {
         val reason: String
     )
 
-    /** One allowlist row: the literal as written in the source, and the decision that keeps it there. */
+    /** One allowlist row: the literal as written in the source, and the decision title that keeps it there. */
     private data class DeferredLiteral(val relativePath: String, val decision: String, val text: String)
 
     /** Chinese ideographs plus CJK punctuation and full-width forms. */
@@ -166,17 +177,17 @@ class HardcodedUiTextTest {
     }
 
     /**
-     * A real `// deferred-ui-text: H-<decision> <reason>` comment with a non-blank reason.
-     * Returns the decision id, or null when the line carries no such comment.
+     * A real `// deferred-ui-text: <decision title> | <reason>` comment with a non-blank title and
+     * reason. Returns the decision title, or null when the line carries no such comment.
      */
     private fun deferredDecisionOn(line: String): String? {
         val start = commentStart(line) ?: return null
         return DEFERRED_UI_TEXT_MARKER.find(line.substring(start))?.groupValues?.get(1)
     }
 
-    /** A `docs/decisions.md` table row such as `| H-41 | … |` registers the decision. */
+    /** A `docs/decisions.md` level-2 heading such as `## 超大笔记的占位提示暂时留在代码里` registers the decision. */
     private fun decisionRegistered(decision: String): Boolean =
-        Regex("""(?m)^\|\s*${Regex.escape(decision)}\s*\|""").containsMatchIn(decisionsDocText)
+        Regex("""(?m)^## ${Regex.escape(decision)}[ \t]*$""").containsMatchIn(decisionsDocText)
 
     private val decisionsDocText: String by lazy {
         sequenceOf(File("../docs/decisions.md"), File("docs/decisions.md"))
@@ -184,7 +195,7 @@ class HardcodedUiTextTest {
             ?.readText()
             ?: error(
                 "docs/decisions.md not found from ${File(".").absolutePath};" +
-                    " a deferred-ui-text decision must be registered before the test accepts it"
+                    " a deferred-ui-text decision title must be a level-2 heading before the test accepts it"
             )
     }
 
@@ -217,7 +228,7 @@ class HardcodedUiTextTest {
     }
 
     /**
-     * `path<TAB>decision<TAB>base64(text)` per line. The path is relative to `app/src/main/java/`;
+     * `path<TAB>decision title<TAB>base64(text)` per line. The path is relative to `app/src/main/java/`;
      * the text is the literal exactly as written between the quotes (an escape such as `\n` stays
      * two characters), base64-encoded because it may contain newlines and tabs.
      */
@@ -230,11 +241,11 @@ class HardcodedUiTextTest {
                 if (line.isEmpty()) return@forEachIndexed
                 val columns = line.split('\t')
                 require(columns.size == 3) {
-                    "malformed $DEFERRED_RESOURCE line ${index + 1}: expected path, decision, base64(text)"
+                    "malformed $DEFERRED_RESOURCE line ${index + 1}: expected path, decision title, base64(text)"
                 }
                 val (path, decision, encoded) = columns
-                require(DECISION_ID.matches(decision)) {
-                    "malformed $DEFERRED_RESOURCE line ${index + 1}: decision id is $decision"
+                require(DECISION_TITLE.matches(decision)) {
+                    "malformed $DEFERRED_RESOURCE line ${index + 1}: decision title is $decision"
                 }
                 val text = String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
                 require(entries.add(DeferredLiteral(path, decision, text))) {
@@ -257,12 +268,13 @@ class HardcodedUiTextTest {
     private companion object {
         const val DEFERRED_RESOURCE = "/i18n/deferred_ui_text.tsv"
 
-        val DECISION_ID = Regex("""H-\d+""")
+        /** A non-blank decision title with no leading or trailing whitespace. */
+        val DECISION_TITLE = Regex("""\S(?:.*\S)?""")
 
         /** `// not-ui-text: <reason>` with a non-blank reason. */
         val NOT_UI_TEXT_MARKER = Regex("""^//\s*not-ui-text:\s*\S""")
 
-        /** `// deferred-ui-text: H-<number> <reason>` with a decision id and a non-blank reason. */
-        val DEFERRED_UI_TEXT_MARKER = Regex("""^//\s*deferred-ui-text:\s*(H-\d+)\s+\S""")
+        /** `// deferred-ui-text: <decision title> | <reason>` with both parts non-blank. */
+        val DEFERRED_UI_TEXT_MARKER = Regex("""^//\s*deferred-ui-text:\s*(\S.*?)\s*\|\s*\S""")
     }
 }
