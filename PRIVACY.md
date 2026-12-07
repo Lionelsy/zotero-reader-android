@@ -132,9 +132,11 @@ OneDrive 使用你在 Microsoft Entra ID 注册的公共客户端应用。你需
 
 ### 5.1 Room 文库数据库
 
-本地数据库文件是 zotero_od.db，位于应用私有目录，包含 9 张业务表：collections、items、item_collections、item_tags、notes、attachments、annotations、item_fts、sync_state。
+本地数据库文件是 zotero_od.db，位于应用私有目录，包含 10 张业务表：collections、items、item_collections、item_tags、notes、attachments、annotations、item_fts、bilingual_pairs、sync_state。
 
-其中 item_fts 是 FTS4 全文搜索索引，保存标题、作者摘要、出版物、摘要、标签和笔记纯文本，用于本地搜索。写入索引时有长度上限：摘要最多 8000 字符，单个条目的笔记文本合计最多 32000 字符。
+其中 item_fts 是 FTS4 全文搜索索引，保存标题、全部作者姓名、出版物、摘要、标签和笔记纯文本，用于本地搜索。写入索引时有长度上限：摘要最多 8000 字符，单个条目的笔记文本合计最多 32000 字符。
+
+bilingual_pairs 保存你手动指定的双语配对：文献键，以及原版和译文两份 PDF 附件的键。它属于本机数据，不随 Zotero 同步，也不会上传；只指定一边时，另一边的键为空。
 
 数据库没有使用 SQLCipher 等应用层加密，依赖 Android 系统提供的存储加密（通常为文件级加密 FBE，具体取决于系统版本和设备）。应用开启了 PRAGMA secure_delete；执行“清除全部数据”时还会截断 WAL 并执行 VACUUM，减少已删除内容残留在数据库文件和 -wal 文件中的机会。
 

@@ -109,6 +109,15 @@ In the backup, **automatic tags** are the keywords Zotero extracts from items, s
 - The item list can be sorted by **Recently added**, **Publication year**, or **Title A–Z**. The choice is saved and still applies after you restart the app.
 - **Recently read** is ordered by when you last read each item, and sorting cannot change that order; without a search term, this view does not show a sort option. Once you enter a search term, the search results can be sorted as usual.
 
+## Search
+
+The search box sits above the list and searches as you type; the search key on the keyboard dismisses the keyboard.
+
+- **Several words**: separate words with spaces. Every word must match; they do not have to be next to each other. In item search, the words can be spread across the title, author, abstract, tags, and note text; in note search, across the note body, note title, and parent item title.
+- **By author**: item search matches any author, not only the one shown in the list summary. When the match is an author the summary does not show (for example the second or third of three or more), the result says "Matched: <name>".
+- **Scope**: in Unread, Recently read, Cached offline, a collection (including its subcollections), or a tag, only hits that also belong to the current view are shown; the sort choice still applies. All items searches the whole library, and All notes searches all notes.
+- In any view other than All items, searching shows the scope in the filter bar and offers **Search whole library**: it switches to All items and keeps the term. This applies once; switching to another view afterwards searches only that view.
+
 ## Opening and reading PDFs
 
 - The first time you open a given PDF, the app downloads it from OneDrive or copies it from the local folder; after that it prefers the cache. Cached files also open without a network connection. Collection offline caching also fetches files in advance, so you do not need to open each one.
@@ -117,6 +126,17 @@ In the backup, **automatic tags** are the keywords Zotero extracts from items, s
 - A password-protected PDF cannot be opened in the built-in reader; use **Open with external reader** in the attachment menu. If a PDF is corrupted or was downloaded incompletely, tap **Re-download**.
 - The reader supports zoom, two-page spread, night inversion, and page memory; in a sufficiently wide window, you can put notes and annotations in a split view next to the PDF. The reading position is preserved when the system dark mode, font size, or language changes.
 - **Mark as read** on the detail page only changes the local read status and is not written back to Zotero; the **Unread**, **Recently read**, and **Cached offline** views are all based on these local records.
+
+### Pairing a bilingual PDF by hand
+
+When the file-name rule does not apply (for example the translation's file name has no `_zh-CN_dual`, or the item contains other PDFs), you can designate which two files are the original and the translation:
+
+1. Open the item's detail page, open the menu of one PDF card under **PDF**, and choose **Set as bilingual pair original**.
+2. In the other PDF's menu, choose **Set as bilingual pair translation**. The pair takes effect once both sides are set; with only one side set it does not apply yet, and filename-based detection stays in charge. The same PDF cannot be both sides.
+3. The PDF cards on the detail page and the reader's PDF list label them **Original** and **Bilingual translation**. Switching between the two (with the **Bilingual** switch or from the PDF list) moves the page; choosing any other PDF opens it at its own last read page.
+4. To cancel, choose **Clear bilingual pair** in either PDF's menu on the detail page; filename-based detection applies again.
+
+The manual pair is stored only on this device and takes precedence over the file-name rule. If either side is deleted or moved out, the pair stops applying and detection falls back to file names. Changing Zotero accounts or using **Clear all data** clears the manual pair too.
 
 ## Collection offline cache
 

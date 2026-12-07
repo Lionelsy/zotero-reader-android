@@ -55,9 +55,21 @@ SAF 镜像 / Microsoft Graph ──► files/pdf_cache/<附件Key>/ ──► Pd
 
 Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不落盘；`saveVerifiedApiKey` 在保存前再次比较当前 Zotero 用户 ID。Key 属于另一个账号时先返回 `ConfirmationRequired`，用户确认后才清空上一个账号的本地文库（连同只存在于本机的已读标记和阅读位置），并通过 `onAccountSwitched` 清空 PDF 缓存。已读状态和阅读位置无法从服务器恢复，所以这一步必须显式确认。
 
-`MainViewModel` 不直接调用网络，只组合 Room `Flow`、偏好和服务状态。列表使用 `ItemListRow` 投影，不加载摘要/笔记全文；搜索同时执行 FTS4 与 `LIKE` 两条查询，再按键合并去重（FTS 结果优先），任一查询失败都降级为空结果而不是崩溃。Room 流用 `stateIn(..., WhileSubscribed(5_000))` 共享，列表不在屏上时停止收集。
+`MainViewModel` 不直接调用网络，只组合 Room `Flow`、偏好和服务状态。列表使用 `ItemListRow` 投影，不加载摘要/笔记全文；搜索的执行与视图范围见 2.5。Room 流用 `stateIn(..., WhileSubscribed(5_000))` 共享，列表不在屏上时停止收集。
 
-### 2.5 并发、生命周期与清除
+### 2.5 搜索
+
+全文索引是 `item_fts`（FTS4），列为 `itemKey`（`notindexed`）、`title`、`creatorsSummary`、`creatorsText`、`publicationTitle`、`abstractNote`、`tagsText`、`notesText`。`creatorsSummary` 仍是列表显示的那行摘要（三位及以上作者时只有第一作者）；`creatorsText` 由 `CreatorNames.buildFtsText` 从 `items.creatorsJson` 生成，覆盖每位作者的 `名 姓`、`姓, 名`、机构名，以及中文姓名的连写形式，重复写法只保留一次。摘要截到 8000 字符，单个条目的笔记文本合计截到 32000 字符。
+
+条目搜索同时执行 FTS4 与 `LIKE` 两条查询，按 key 合并去重：同一 key 两边都命中时保留 FTS 的行，仅 `LIKE` 命中的行补在后面，之后由列表按用户选择的排序在内存中重排。FTS 对整条查询做一次 `MATCH`，tokenizer 本身要求每个词都命中；`LIKE` 回退用 `LibraryQueryHelpers.splitSearchTerms` 按空白拆词（最多 8 个词，忽略大小写去重），每个词一次 `LIKE`，再用 `intersectByKey` 按键求交集。因此每个词都必须命中同一个条目，但可以落在不同列。`LIKE` 还匹配 `items.creatorsJson`，所以尚未写入 `creatorsText` 的第二、第三作者也能命中。笔记搜索没有 FTS：同样逐词 `LIKE` 后取交集，匹配 `notes.plainText`、笔记标题和父条目标题。
+
+命中作者提示只对条目：搜索投影 `ItemSearchListRow` 多带一列 `creatorsJson`。`CreatorNames.matchedHiddenAuthor` 只在条目有三位及以上作者（`creatorsSummary` 只显示第一作者）时，找出查询命中、但摘要没有显示的那位作者，返回其显示名；列表随后在元数据行追加「命中：姓名」，并允许这一行显示两行。两位及以下作者时摘要已列出全部作者，不显示提示。
+
+搜索范围由 `resolveListSource` 与 `isSearchScopedToView` 决定。全部文献和全部笔记不限定范围；未读、最近阅读、已缓存离线、分组和标签把全库命中与该视图自己的列表求交（`intersectSearchWithView`），只借视图列表判断成员资格，结果仍来自搜索命中并保持去重，`Preordered.NONE` 表示之后的排序选择对交集结果照常生效。视图列表按空查询加载，所以最近阅读只在它自己的范围内匹配。筛选条的「搜整个文库」调用 `searchWholeLibrary`，切到全部文献并保留搜索词，只是一次性动作，不改变之后切换视图的行为。
+
+升级重建：`MIGRATION_3_4` 删除并重建 `item_fts`（FTS4 不能原地加列），从现有表回填原有列，`creatorsText` 先留空，其他列的搜索在重建前后都能用。数据库打开后，`ZoteroOdApplication` 在后台调用 `FtsCreatorsIndexUpgrade.runOnce`：没有标记且文库有条目时执行 `rebuildFtsIndex`，成功后写入持久标记；失败不写标记，下次启动重试；空文库直接写标记，首次同步的增量索引会自己填 `creatorsText`。清除全部数据会删掉这个标记。
+
+### 2.6 并发、生命周期与清除
 
 同步任务挂在应用级作用域，由 `syncMutex` 单飞；项目没有 WorkManager、AlarmManager 或开机自启，进程被杀后不会自动续跑，下次由用户触发的同步从已保存水位继续。下载侧每个附件一把 `Mutex`，清除开始时 `beginClear`/`DownloadQuiescer` 拒绝新操作并取消在途下载与 SAF 复制；UI 侧 `clearEpoch` 让晚到的协程结果作废，防止清除后旧结果把数据或阅读器状态写回来。
 
@@ -147,15 +159,17 @@ SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退�
 
 同一文献有多份 PDF 时，详情页和阅读器不会默认打开第一份。详情页在候选数 ≥2 时打开显式列表；阅读器更多菜单也逐行列出。每行使用真实的 `attachment.filename`（为空时用可识别占位），并标记当前、下载中、下载失败或上次阅读页，**不得用 Zotero 标题冒充文件名**。
 
-“原版 / 双语”快捷切换只在可证明的配对下出现：排除文件名像补充材料的 PDF 后，恰好一份双语 PDF 加恰好一份普通 PDF，且当前附件是其中一方（`resolveBilingualTargets(...).canToggle == true`）。补充材料不会被选为任何一方，也不占普通 PDF 的名额；两份普通 PDF、多个双语副本、缺少一方或当前附件不在配对中时显示完整列表，不猜配对。页码迁移也只对 `isProvenBilingualPairSwitch` 为真的两侧执行；切到补充材料、扫描件或其他版次时使用目标附件自己的 `lastReadPage`。
+“原版 / 双语”快捷切换的配对来源有两条：用户手动指定优先，其后才是文件名自动判断。`resolveBilingualPair`（PDF 列表）与 `resolveBilingualTargets`（当前附件的切换）都按这个顺序取值。自动规则仍是排除文件名像补充材料的 PDF 后，恰好一份双语 PDF 加恰好一份普通 PDF；补充材料不会被选为任何一方，也不占普通 PDF 的名额；两份普通 PDF、多个双语副本或缺少一方时不出现开关，不猜配对。手动配对存在 `bilingual_pairs` 表：主键是文献键，`originalAttachmentKey` 与 `bilingualAttachmentKey` 各存一个附件键，可以只填一边。它只在两边都指向该文献下现存、未删除的 PDF 且不是同一份文件时生效，生效后优先于自动规则，文件名不再参与判断，改名不会破坏配对。只填一边、附件被删除或键不再对得上时视为无效，回到自动规则；解析过程不改写这一行，下一次设置配对时才会丢弃已不存在的附件键再写回。详情页的附件菜单负责设置与清除，详情页和阅读器的 PDF 列表用同一个 `resolveBilingualPair` 标出「原版」「双语译文」。
+
+无论配对来自手动还是自动，阅读器的切换都要求当前附件是配对的一方；打开第三份 PDF 时不显示这对切换，但详情页与阅读器的 PDF 列表仍会标出配对的两侧。页码迁移只对 `isProvenBilingualPairSwitch` 为真的两侧执行；切到补充材料、扫描件或其他版次时使用目标附件自己的 `lastReadPage`。
 
 笔记详情默认只渲染前 6 条，其余通过“展开其余 N 条笔记”出现（例如 75 条笔记只渲染 6 条，展开其余 69 条），“全部展开”才把全部条目放进列表。PDF 分屏只显示笔记摘要 chip，切换 chip 不加载正文；只有点“展开正文”时，`PdfSplitNoteBodyController` 才读取并缓存一条正文。这个按需加载契约是几十条笔记的论文不卡顿的前提。
 
 ## 5. 存储
 
-Room 数据库 `zotero_od.db` 当前 schema 版本 3，九张表：`collections`、`items`、`item_collections`、`item_tags` 存书目、分组、关系和标签；`notes` 存笔记 HTML 与纯文本；`annotations` 存批注、摘录、评论和页码标签；`attachments` 存文件名、Content-Type、MD5、`localCachePath`、`remoteETag`、`cachedSizeBytes`、`lastOpenedAt`、`lastReadPage`、`totalPages` 和双语标记；`item_fts` 是手工维护的 FTS4 索引（覆盖标题、作者摘要、出版物、摘要、标签和笔记文本，`itemKey` 声明为 `notindexed`）；`sync_state` 是单行，保存文库水位、collection 水位、上次同步时间和 `lastError`。
+Room 数据库 `zotero_od.db` 当前 schema 版本 4，十张表：`collections`、`items`、`item_collections`、`item_tags` 存书目、分组、关系和标签；`notes` 存笔记 HTML 与纯文本；`annotations` 存批注、摘录、评论和页码标签；`attachments` 存文件名、Content-Type、MD5、`localCachePath`、`remoteETag`、`cachedSizeBytes`、`lastOpenedAt`、`lastReadPage`、`totalPages` 和双语标记；`item_fts` 是手工维护的 FTS4 索引（列为标题、作者摘要、全部作者姓名、出版物、摘要、标签和笔记文本，`itemKey` 声明为 `notindexed`，见 2.5）；`bilingual_pairs` 存用户手动指定的双语配对（文献键、原版附件键、译文附件键，两侧都可为空）；`sync_state` 是单行，保存文库水位、collection 水位、上次同步时间和 `lastError`。
 
-FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`hasCachedPdf`）只对同步批次触达的 item 增量维护；只有显式全量重拉才全量重建。迁移是非破坏性的：`AppDatabase` 显式注册 `MIGRATION_1_2`、`MIGRATION_2_3`，`fallbackToDestructiveMigration` 被刻意禁用；不要用“删库重建”换 schema。
+FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`hasCachedPdf`）只对同步批次触达的 item 增量维护；显式全量重拉，以及 v4 升级后的那一次重建，才会全量重建 FTS。迁移是非破坏性的：`AppDatabase` 显式注册 `MIGRATION_1_2`、`MIGRATION_2_3`、`MIGRATION_3_4`，`fallbackToDestructiveMigration` 被刻意禁用；不要用“删库重建”换 schema。`MIGRATION_3_4` 重建的是派生索引 `item_fts`，不丢用户状态。
 
 本地库**不做应用层加密**：没有 SQLCipher 一类的依赖，依赖 Android 应用沙盒与系统文件级加密；连接打开时执行 `PRAGMA secure_delete = ON`，减少删除后的页残留，但不等于给数据库加密。Zotero Key、OneDrive 令牌和账号资料不在数据库里，而在 Keystore 保护的 `EncryptedSharedPreferences` 中。配置备份是另一条路径：PBKDF2-HMAC-SHA256 + AES-256-GCM 的加密容器，只含 Zotero 凭据、OneDrive Client ID/刷新令牌与账号资料、云端路径和四项阅读偏好，不含文库、笔记、批注、阅读进度或 PDF。
 
@@ -204,7 +218,7 @@ CI 的 `check.yml` 在每次 push/PR 上跑 `:app:testDebugUnitTest :app:lintRel
 
 - **Zotero 解析与同步**：`ZoteroJsonParserTest`、`ZoteroSyncRepositoryTest`、`ZoteroAccountSwitchTest`、`SyncRetryFlowTest` 守字段解析、水位/批次、重试模式和换账号确认。
 - **附件匹配与缓存**：`AttachmentNameMatcherStrictTest` 是 R1/R2/R3/R4/歧义/空集的表驱动测试；`OneDriveGraphClientTest` 守精确路径、404 回退、失败无下载；`OneDriveFileManagerAttachmentMatchTest` 守旧缓存复用、定向失效和保留阅读进度；`PdfCacheManagerTest`、`OfflineTruthTest` 守 LRU、删除范围和离线判定。
-- **数据库**：`Migration2To3ExecutionTest` 用桌面 SQLite JDBC 执行迁移，`LibraryDatabaseAndQueryStressTest` 守查询与规模；这能抓 SQL 语法和 FTS 回填错误，但不能替代设备上的 Room 迁移执行。
+- **数据库**：`Migration2To3ExecutionTest`、`Migration3To4ExecutionTest` 用桌面 SQLite JDBC 执行迁移，`LibraryDatabaseAndQueryStressTest` 守查询与规模；这能抓 SQL 语法和 FTS 回填错误，但不能替代设备上的 Room 迁移执行。
 - **清除全部数据**：`ClearAllDataControllerTest`、`ClearAllWipeOrderTest` 守应用级所有权、顺序和续做语义；`ClearAllOwnershipContractTest`、`ClearAllDataFlowTest` 守 ViewModel 不再自己擦除。
 - **PDF 与 UI 逻辑**：`PdfReaderLogicTest` 守双语文档配对、页码迁移、picker 文件名；`PdfSplitNoteBodyControllerTest` 守“切 chip 不读正文、展开只读一条”；`AdaptiveLayoutPolicyTest` 守 600/840/1002dp 分档。
 - **更新检查**：`AppUpdateCheckerTest`、`GitHubClientGuardTest`、`GitHubReleaseParserTest` 与 `AppUpdateContractTest` 一起守“只有设置按钮能触发、匿名、只读、不安装”。
