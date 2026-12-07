@@ -8,8 +8,16 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Source contracts for the three behaviours that cannot be exercised by a plain JVM test (they
- * need Compose/Android IO): switch-attempt ownership, real local-folder state, and cache truth.
+ * Source contracts for the behaviours that cannot be exercised by a plain JVM test (they need
+ * Compose/Android IO): switch-attempt ownership, real local-folder state, cache truth, and the
+ * manual original <-> translation pairing.
+ *
+ * The manual pairing is checked here for the same reason: reading it is a Room `Flow` observed by
+ * a [io.github.lionelsy.zoteroreader.ui.MainViewModel] that needs a real `Application`, writing it
+ * goes through that ViewModel's clear-aware coroutine scope, and the menu that triggers a write is
+ * a Compose `DropdownMenu`. A JVM test cannot construct any of those, so these assertions guard
+ * the wiring (read/write/clear through the one stored row, and the reader/list consuming the same
+ * row) until a device run can exercise the taps.
  *
  * These assertions fail if the production guard is removed - they must never be "fixed" by
  * reverting the behaviour.
@@ -26,6 +34,7 @@ class PdfSwitchLifecycleContractTest {
     private val mainScreen = source("src/main/java/io/github/lionelsy/zoteroreader/ui/MainScreen.kt")
     private val settingsScreen = source("src/main/java/io/github/lionelsy/zoteroreader/ui/settings/SettingsScreen.kt")
     private val detailPane = source("src/main/java/io/github/lionelsy/zoteroreader/ui/detail/ItemDetailPane.kt")
+    private val libraryDao = source("src/main/java/io/github/lionelsy/zoteroreader/data/db/LibraryDao.kt")
     private val strings = ResourceFileAppStrings()
 
     @Test
@@ -136,6 +145,91 @@ class PdfSwitchLifecycleContractTest {
         assertFalse(
             "the old '阅读双语 PDF' label implied a proven pair",
             detailPane.contains("阅读\${UiTerms.PDF_BILINGUAL} PDF")
+        )
+    }
+
+    @Test
+    fun manualBilingualPairIsStoredAndReadByTheCapsuleSwitchAndLists() {
+        assertTrue(
+            "the detail pane must observe the stored pair for the selected item",
+            viewModel.contains("libraryDao.observeBilingualPair(itemKey)")
+        )
+        assertTrue(
+            "the reader must observe the pair of the session's item, not only the selection",
+            viewModel.contains("activePdfBilingualPair")
+        )
+        assertTrue(
+            "writing a side must read the current row first so the other side survives",
+            viewModel.contains("current = libraryDao.getBilingualPair(item.key)")
+        )
+        assertTrue(
+            "the accepted assignment must be persisted",
+            viewModel.contains("libraryDao.upsertBilingualPair(it)")
+        )
+        assertTrue(
+            "clear must remove the row so automatic detection applies again",
+            viewModel.contains("libraryDao.deleteBilingualPair(item.key)")
+        )
+        assertTrue(
+            "the reader state must carry the same stored row",
+            viewModel.contains("bilingualPair = bilingualPair")
+        )
+        assertTrue(
+            "the detail pane must receive the pair and both menu callbacks",
+            mainScreen.contains("bilingualPair = selectedBilingualPair") &&
+                mainScreen.contains("viewModel.assignBilingualPairSide(") &&
+                mainScreen.contains("viewModel::clearBilingualPair")
+        )
+        assertTrue(
+            "the reader bridge must forward the stored pair",
+            mainScreen.contains("bilingualPair = pdfState.bilingualPair")
+        )
+
+        val viewer = source("src/main/java/io/github/lionelsy/zoteroreader/ui/pdf/PdfViewerScreen.kt")
+        assertTrue(
+            "the capsule pair must use the manual choice",
+            viewer.contains("resolveBilingualTargets(currentAttachment, pdfCandidates, manualBilingualPair)")
+        )
+        assertTrue(
+            "page transfer must use the same manual pair",
+            viewer.contains("manualPair = manualBilingualPair")
+        )
+        assertTrue(
+            "the PDF list must label the same effective pair",
+            viewer.contains("bilingualPair = pdfListPair")
+        )
+        assertTrue(
+            "the detail PDF list must label the effective pair too",
+            detailPane.contains("resolveBilingualPair(pdfAttachments, bilingualPair)") &&
+                detailPane.contains("bilingualPair = effectivePair")
+        )
+        assertTrue(
+            "the detail PDF cards must mark the pair's original / translation sides",
+            detailPane.contains("pairSide: PdfPairSide?") &&
+                detailPane.contains("R.string.reader_pdf_picker_pair_original") &&
+                detailPane.contains("R.string.reader_pdf_picker_pair_translation")
+        )
+
+        assertTrue(
+            "each PDF card menu must offer both roles and the clear action",
+            detailPane.contains("R.string.reader_bilingual_pair_set_original") &&
+                detailPane.contains("R.string.reader_bilingual_pair_set_translation") &&
+                detailPane.contains("R.string.reader_bilingual_pair_clear") &&
+                detailPane.contains("BilingualPairSide.ORIGINAL") &&
+                detailPane.contains("BilingualPairSide.BILINGUAL")
+        )
+        assertTrue(
+            "the menu feedback must come from string resources",
+            strings[R.string.reader_bilingual_pair_set_original] == "设为双语配对的原版" &&
+                strings[R.string.reader_bilingual_pair_set_translation] == "设为双语配对的译文" &&
+                strings[R.string.reader_bilingual_pair_clear] == "清除双语配对"
+        )
+        val clearAllBlock = libraryDao
+            .substringAfter("open suspend fun clearAllLibraryData()")
+            .substringBefore("}")
+        assertTrue(
+            "clear-all must wipe the pair table together with the library",
+            clearAllBlock.contains("deleteAllBilingualPairs()")
         )
     }
 

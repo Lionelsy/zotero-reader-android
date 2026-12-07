@@ -31,6 +31,17 @@
     <string name="reader_pdf_picker_status_last_read">Last read page %1$s</string>
     <string name="reader_pdf_picker_status_offline">Available offline</string>
     <string name="reader_pdf_picker_missing_filename">(attachment %1$s has no filename)</string>
+    <string name="reader_pdf_picker_pair_original">Original</string>
+    <string name="reader_pdf_picker_pair_translation">Bilingual translation</string>
+    <string name="reader_bilingual_pair_set_original">Set as bilingual pair original</string>
+    <string name="reader_bilingual_pair_set_translation">Set as bilingual pair translation</string>
+    <string name="reader_bilingual_pair_clear">Clear bilingual pair</string>
+    <string name="reader_bilingual_pair_original_only_hint">Set as the original. Choose Set as bilingual pair translation from the translation\'s menu.</string>
+    <string name="reader_bilingual_pair_translation_only_hint">Set as the translation. Choose Set as bilingual pair original from the original\'s menu.</string>
+    <string name="reader_bilingual_pair_active_notice">The bilingual pair is active. The reading page moves between the original and the translation.</string>
+    <string name="reader_bilingual_pair_same_file_rejected">The same PDF can\'t be both the original and the translation. Choose another PDF.</string>
+    <string name="reader_bilingual_pair_cleared_notice">Bilingual pair cleared. Automatic detection applies again.</string>
+    <string name="reader_bilingual_pair_none_to_clear">No manual bilingual pair is set.</string>
     <string name="reader_pdf_error_missing_title">The local PDF file doesn\'t exist</string>
     <string name="reader_pdf_error_missing_detail">The local file may have been evicted. Download it again.</string>
     <string name="reader_pdf_error_incomplete_title">The PDF file is incomplete</string>

@@ -13,6 +13,7 @@ import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.userMessageForOAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
 import io.github.lionelsy.zoteroreader.data.db.CollectionItemMembership
 import io.github.lionelsy.zoteroreader.data.db.CollectionWithCount
@@ -70,6 +71,9 @@ import io.github.lionelsy.zoteroreader.ui.list.applySearchDebounce
 import io.github.lionelsy.zoteroreader.ui.list.asSnapshot
 import io.github.lionelsy.zoteroreader.ui.list.resolveListSource
 import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
+import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairAssignOutcome
+import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
+import io.github.lionelsy.zoteroreader.ui.pdf.assignBilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationAttachment
 import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
@@ -450,7 +454,13 @@ data class OpenPdfReaderState(
      */
     val noteSummaries: List<NoteSummaryRow>,
     val annotations: List<AnnotationEntity>,
-    val switchingProgress: PdfSwitchProgress? = null
+    val switchingProgress: PdfSwitchProgress? = null,
+    /**
+     * The user's stored manual original <-> translation pair for the session's item. Null means
+     * automatic detection, so a reader opened before this feature (or after "清除双语配对")
+     * behaves exactly as it always did.
+     */
+    val bilingualPair: BilingualPairEntity? = null
 )
 
 data class CollectionPrefetchState(
@@ -1427,18 +1437,58 @@ class MainViewModel(
             }
         }
 
+    /**
+     * The manual pair of the item the reader currently has open. Keyed by the session rather than
+     * the selection so a reader opened from the list (where nothing is selected in the detail
+     * pane) still reads the same stored row as the detail entry.
+     */
+    private val activePdfBilingualPair: Flow<BilingualPairEntity?> = _pdfSession
+        .map { it?.itemKey }
+        .distinctUntilChanged()
+        .flatMapLatest { itemKey ->
+            if (itemKey == null) {
+                flowOf(null)
+            } else {
+                libraryDao.observeBilingualPair(itemKey).catch { e ->
+                    SafeCrashRecorder.recordNonFatal("flow_pdf_bilingual_pair", e)
+                    emit(null)
+                }
+            }
+        }
+
+    /**
+     * The stored manual original <-> translation choice of the selected item. The detail pane uses
+     * it for the attachment-menu state and the PDF picker labels; the pure pair rules treat a
+     * half-filled row as "not effective" and fall back to automatic detection.
+     */
+    val selectedBilingualPair: StateFlow<BilingualPairEntity?> = _selectedItemKey
+        .flatMapLatest { itemKey ->
+            if (itemKey == null) {
+                flowOf(null)
+            } else {
+                libraryDao.observeBilingualPair(itemKey).catch { e ->
+                    SafeCrashRecorder.recordNonFatal("flow_selected_bilingual_pair", e)
+                    emit(null)
+                }
+            }
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
     val openPdfState: StateFlow<OpenPdfReaderState?> = combine(
         _pdfSession,
         activePdfNoteSummaries,
         activePdfAnnotations,
-        _pdfSwitchProgress
-    ) { session, noteSummaries, annotations, switchProgress ->
+        _pdfSwitchProgress,
+        activePdfBilingualPair
+    ) { session, noteSummaries, annotations, switchProgress, bilingualPair ->
         session?.let {
             OpenPdfReaderState(
                 session = it,
                 noteSummaries = noteSummaries,
                 annotations = annotations,
-                switchingProgress = switchProgress
+                switchingProgress = switchProgress,
+                bilingualPair = bilingualPair
             )
         }
     }
@@ -2553,6 +2603,77 @@ class MainViewModel(
             refreshCacheStats()
             refreshOfflineTruth()
         }
+    }
+
+    /**
+     * Stores [attachment] as one side of [item]'s manual original <-> translation pair. The other
+     * side, if any, is kept so the user can complete the pair in either order. Choosing the file
+     * that is already the other side is rejected with an explanation instead of silently dropping
+     * one of the two choices.
+     */
+    fun assignBilingualPairSide(
+        item: ItemEntity,
+        attachment: AttachmentEntity,
+        side: BilingualPairSide
+    ) {
+        if (rejectWhileClearing()) return
+        if (attachment.isDeleted || !attachment.isPdf() || attachment.parentItemKey != item.key) return
+        viewModelScope.launch(safeCoroutineHandler) {
+            val outcome = withContext(Dispatchers.IO) {
+                val livePdfKeys = libraryDao.getAttachmentsForItem(item.key)
+                    .filter { it.isPdf() && !it.isDeleted }
+                    .mapTo(HashSet()) { it.key }
+                // The stored row may name a file that was deleted/trashed since. Ignore such a
+                // side (as the reader also does) and drop it on the next write, so "both sides
+                // are set" below really means a usable pair.
+                val current = libraryDao.getBilingualPair(item.key)?.let { stored ->
+                    stored.copy(
+                        originalAttachmentKey = stored.originalAttachmentKey
+                            ?.takeIf { it in livePdfKeys },
+                        bilingualAttachmentKey = stored.bilingualAttachmentKey
+                            ?.takeIf { it in livePdfKeys }
+                    )
+                }
+                val assignment = assignBilingualPairSide(
+                    itemKey = item.key,
+                    attachmentKey = attachment.key,
+                    side = side,
+                    current = current
+                )
+                assignment.persist?.let { libraryDao.upsertBilingualPair(it) }
+                assignment.outcome
+            }
+            emitSnackbar(deps.strings[bilingualPairSnackbar(outcome)])
+        }
+    }
+
+    /** Removes the item's manual pair so the filename-based automatic rule applies again. */
+    fun clearBilingualPair(item: ItemEntity) {
+        if (rejectWhileClearing()) return
+        viewModelScope.launch(safeCoroutineHandler) {
+            val hadPair = withContext(Dispatchers.IO) {
+                val existed = libraryDao.getBilingualPair(item.key) != null
+                if (existed) libraryDao.deleteBilingualPair(item.key)
+                existed
+            }
+            emitSnackbar(
+                deps.strings[
+                    if (hadPair) {
+                        R.string.reader_bilingual_pair_cleared_notice
+                    } else {
+                        R.string.reader_bilingual_pair_none_to_clear
+                    }
+                ]
+            )
+        }
+    }
+
+    private fun bilingualPairSnackbar(outcome: BilingualPairAssignOutcome): Int = when (outcome) {
+        BilingualPairAssignOutcome.PAIRED -> R.string.reader_bilingual_pair_active_notice
+        BilingualPairAssignOutcome.ORIGINAL_ONLY -> R.string.reader_bilingual_pair_original_only_hint
+        BilingualPairAssignOutcome.BILINGUAL_ONLY -> R.string.reader_bilingual_pair_translation_only_hint
+        BilingualPairAssignOutcome.REJECTED_SAME_ATTACHMENT ->
+            R.string.reader_bilingual_pair_same_file_rejected
     }
 
     fun cancelAttachmentDownload(attachmentKey: String) {

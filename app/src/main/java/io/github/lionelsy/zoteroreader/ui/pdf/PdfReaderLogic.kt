@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.ui.pdf
 
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.BilingualPdfDetector
 import java.io.File
@@ -201,6 +202,147 @@ internal fun isBilingualPdf(attachment: AttachmentEntity): Boolean {
         BilingualPdfDetector.isBilingualDual(attachment.filename, emptyList())
 }
 
+/** Which half of a manually specified original <-> translation pair a menu action addresses. */
+enum class BilingualPairSide {
+    ORIGINAL,
+    BILINGUAL
+}
+
+/** What one "set as original/translation" action did, so the host can say it in one sentence. */
+internal enum class BilingualPairAssignOutcome {
+    /** Only the original side is set; the user still has to pick the translation. */
+    ORIGINAL_ONLY,
+    /** Only the translation side is set; the user still has to pick the original. */
+    BILINGUAL_ONLY,
+    /** Both sides are set, so the pair is effective. */
+    PAIRED,
+    /** The chosen file already is the other side; one PDF cannot play both roles. */
+    REJECTED_SAME_ATTACHMENT
+}
+
+internal data class BilingualPairAssignment(
+    val outcome: BilingualPairAssignOutcome,
+    /** The row to persist, or null when the action was rejected. */
+    val persist: BilingualPairEntity?
+)
+
+/**
+ * Applies one attachment-menu choice to the stored manual pair.
+ *
+ * A side can be set before the other exists, so the row is kept with a null key on the missing
+ * side. Assigning the attachment that is already stored as the *other* side is rejected instead of
+ * silently dropping either choice: one PDF cannot be both the original and its translation.
+ */
+internal fun assignBilingualPairSide(
+    itemKey: String,
+    attachmentKey: String,
+    side: BilingualPairSide,
+    current: BilingualPairEntity?
+): BilingualPairAssignment {
+    val base = current?.takeIf { it.itemKey == itemKey }
+    val original = if (side == BilingualPairSide.ORIGINAL) {
+        attachmentKey
+    } else {
+        base?.originalAttachmentKey
+    }
+    val bilingual = if (side == BilingualPairSide.BILINGUAL) {
+        attachmentKey
+    } else {
+        base?.bilingualAttachmentKey
+    }
+    if (original != null && original == bilingual) {
+        return BilingualPairAssignment(
+            outcome = BilingualPairAssignOutcome.REJECTED_SAME_ATTACHMENT,
+            persist = null
+        )
+    }
+    val outcome = when {
+        original.isNullOrBlank() -> BilingualPairAssignOutcome.BILINGUAL_ONLY
+        bilingual.isNullOrBlank() -> BilingualPairAssignOutcome.ORIGINAL_ONLY
+        else -> BilingualPairAssignOutcome.PAIRED
+    }
+    return BilingualPairAssignment(
+        outcome = outcome,
+        persist = BilingualPairEntity(
+            itemKey = itemKey,
+            originalAttachmentKey = original,
+            bilingualAttachmentKey = bilingual
+        )
+    )
+}
+
+/**
+ * The pair the files themselves prove: exactly one bilingual PDF and exactly one ordinary PDF.
+ * Supplements never occupy a slot and a translated supplement never stands in for the
+ * translation. Returns an empty target set when the folder does not prove a pair.
+ */
+private fun provenAutomaticBilingualTargets(
+    livePdfs: List<AttachmentEntity>
+): PdfBilingualTargets {
+    val bilinguals = livePdfs.filter { isBilingualPdf(it) }
+    // Drop supplements before counting originals: otherwise a supplement occupies the single
+    // ordinary slot and the pair disappears even though the supplement is never a valid side.
+    val originals = livePdfs
+        .filterNot { isBilingualPdf(it) || isSupplementLikePdfFilename(it.filename) }
+    if (bilinguals.size != 1 || originals.size != 1) {
+        return PdfBilingualTargets(original = null, bilingual = null)
+    }
+    val original = originals.single()
+    val bilingual = bilinguals.single()
+    if (isSupplementLikePdfFilename(bilingual.filename)) {
+        return PdfBilingualTargets(original = null, bilingual = null)
+    }
+    return PdfBilingualTargets(original = original, bilingual = bilingual)
+}
+
+/**
+ * The pair a stored manual choice asks for, or null when the choice is not usable (yet).
+ *
+ * It is effective only when both sides are named, they are different files, and both are live PDFs
+ * of the stored [BilingualPairEntity.itemKey]. Deleted/trashed attachments drop out of
+ * [livePdfs], so a pairing whose other file is gone simply stops applying. Filenames are never
+ * consulted, so renaming either file cannot break the pairing.
+ */
+private fun resolveManualBilingualPair(
+    livePdfs: List<AttachmentEntity>,
+    manualPair: BilingualPairEntity?
+): PdfBilingualTargets? {
+    if (manualPair == null) return null
+    val itemKey = manualPair.itemKey.trim()
+    val originalKey = manualPair.originalAttachmentKey?.trim().orEmpty()
+    val bilingualKey = manualPair.bilingualAttachmentKey?.trim().orEmpty()
+    if (itemKey.isEmpty() || originalKey.isEmpty() || bilingualKey.isEmpty()) return null
+    if (originalKey == bilingualKey) return null
+    val byKey = livePdfs
+        .filter { it.parentItemKey == itemKey }
+        .associateBy { it.key }
+    val original = byKey[originalKey] ?: return null
+    val bilingual = byKey[bilingualKey] ?: return null
+    return PdfBilingualTargets(original = original, bilingual = bilingual)
+}
+
+private fun livePdfCandidates(candidates: List<AttachmentEntity>): List<AttachmentEntity> =
+    candidates
+        .filter { !it.isDeleted && it.isPdf() }
+        .distinctBy { it.key }
+
+/**
+ * Resolves the original <-> translation pair behind the reader capsule and the PDF lists,
+ * independent of which attachment is active.
+ *
+ * An effective manual pair always wins over the filename-based automatic rule. A half-filled or
+ * stale manual row is ignored (and automatic detection applies again) instead of being rewritten
+ * behind the user's back.
+ */
+internal fun resolveBilingualPair(
+    candidates: List<AttachmentEntity>,
+    manualPair: BilingualPairEntity? = null
+): PdfBilingualTargets {
+    val livePdfs = livePdfCandidates(candidates)
+    return resolveManualBilingualPair(livePdfs, manualPair)
+        ?: provenAutomaticBilingualTargets(livePdfs)
+}
+
 /**
  * Deleted and non-PDF attachments are never offered as switch targets; duplicates (the active
  * attachment is normally also present in the sibling list) are collapsed by key.
@@ -242,50 +384,52 @@ internal data class PdfBilingualTargets(
  * must not make the folder look like two ordinary PDFs and hide the proven pair. Such a file also
  * cannot stand in for either side: a lone supplement next to a bilingual copy must not stand in
  * for the original, and a translated supplement must not stand in for the paper's translation.
+ *
+ * [manualPair] is the user's stored choice. When it is effective (both sides are live PDFs of the
+ * same item and are different files) it overrides the automatic rule; the active attachment must
+ * still be one of its two sides, and a third PDF never inherits the manual pair.
  */
 internal fun resolveBilingualTargets(
     currentAttachment: AttachmentEntity,
-    candidates: List<AttachmentEntity>
+    candidates: List<AttachmentEntity>,
+    manualPair: BilingualPairEntity? = null
 ): PdfBilingualTargets {
     // Defensive: callers normally pass the current attachment too. Include it once so a caller
     // that only forwards siblings cannot accidentally pair two sibling files while the active
     // attachment is something else.
-    val distinct = (listOf(currentAttachment) + candidates)
-        .filter { !it.isDeleted && it.isPdf() }
-        .distinctBy { it.key }
-    val bilinguals = distinct.filter { isBilingualPdf(it) }
-    // Drop supplements before counting originals: otherwise a supplement occupies the single
-    // ordinary slot and the pair disappears even though the supplement is never a valid side.
-    val originals = distinct
-        .filterNot { isBilingualPdf(it) || isSupplementLikePdfFilename(it.filename) }
-    if (bilinguals.size != 1 || originals.size != 1) {
-        return PdfBilingualTargets(original = null, bilingual = null)
+    val distinct = livePdfCandidates(listOf(currentAttachment) + candidates)
+    val manual = resolveManualBilingualPair(distinct, manualPair)
+    if (manual != null) {
+        // The manual choice is authoritative: an attachment outside it gets no pair at all rather
+        // than falling back to a different automatic pair.
+        val currentBelongsToManualPair = currentAttachment.key == manual.original?.key ||
+            currentAttachment.key == manual.bilingual?.key
+        return if (currentBelongsToManualPair) manual else PdfBilingualTargets(null, null)
     }
-    val original = originals.single()
-    val bilingual = bilinguals.single()
-    if (isSupplementLikePdfFilename(bilingual.filename)) {
-        return PdfBilingualTargets(original = null, bilingual = null)
-    }
-    val currentBelongsToPair = currentAttachment.key == original.key ||
-        currentAttachment.key == bilingual.key
+    val pair = provenAutomaticBilingualTargets(distinct)
+    if (!pair.canToggle) return PdfBilingualTargets(original = null, bilingual = null)
+    val currentBelongsToPair = currentAttachment.key == pair.original?.key ||
+        currentAttachment.key == pair.bilingual?.key
     if (!currentBelongsToPair) {
         return PdfBilingualTargets(original = null, bilingual = null)
     }
-    return PdfBilingualTargets(original = original, bilingual = bilingual)
+    return pair
 }
 
 /**
  * True only when both [current] and [target] are the two sides of the proven pair resolved by
- * [resolveBilingualTargets]. Page-progress transfer is allowed for that switch and nothing else;
- * a supplement/scan/other edition must open at its own `lastReadPage`.
+ * [resolveBilingualTargets] (or of an effective [manualPair]). Page-progress transfer is allowed
+ * for that switch and nothing else; a supplement/scan/other edition must open at its own
+ * `lastReadPage`.
  */
 internal fun isProvenBilingualPairSwitch(
     current: AttachmentEntity,
     target: AttachmentEntity,
-    candidates: List<AttachmentEntity>
+    candidates: List<AttachmentEntity>,
+    manualPair: BilingualPairEntity? = null
 ): Boolean {
     if (target.key == current.key) return false
-    val pair = resolveBilingualTargets(current, candidates)
+    val pair = resolveBilingualTargets(current, candidates, manualPair)
     if (!pair.canToggle) return false
     val original = pair.original ?: return false
     val bilingual = pair.bilingual ?: return false
@@ -329,6 +473,16 @@ internal fun resolveBilingualSwitchPage(
 }
 
 /**
+ * A PDF's role in the pair the picker is showing. Only the two sides of the effective pair carry
+ * one; every other PDF has none. This is deliberately independent of the filename-based bilingual
+ * badge on cards.
+ */
+internal enum class PdfPairSide {
+    ORIGINAL,
+    TRANSLATION
+}
+
+/**
  * One row of the explicit PDF picker. The reader/detail entry uses this instead of silently
  * choosing "the first odd PDF": every PDF is listed by its real filename and carries its own
  * current/downloading/failed/offline state.
@@ -342,7 +496,9 @@ internal data class PdfPickerEntry(
     val isDownloading: Boolean,
     val isFailed: Boolean,
     val isOffline: Boolean,
-    val lastReadPage: Int
+    val lastReadPage: Int,
+    /** Original / translation role in the effective pair, if this PDF is one of its two sides. */
+    val pairSide: PdfPairSide? = null
 ) {
     /** Compact status shown next to the filename; null means no extra state to report. */
     fun statusLabel(strings: AppStrings): String? = when {
@@ -352,6 +508,13 @@ internal data class PdfPickerEntry(
         lastReadPage > 0 -> strings.format(R.string.reader_pdf_picker_status_last_read, lastReadPage + 1)
         isOffline -> strings[R.string.reader_pdf_picker_status_offline]
         else -> null
+    }
+
+    /** Pair role shown next to [statusLabel]; null when this PDF is not one of the pair's sides. */
+    fun pairSideLabel(strings: AppStrings): String? = when (pairSide) {
+        PdfPairSide.ORIGINAL -> strings[R.string.reader_pdf_picker_pair_original]
+        PdfPairSide.TRANSLATION -> strings[R.string.reader_pdf_picker_pair_translation]
+        null -> null
     }
 }
 
@@ -372,9 +535,12 @@ internal fun buildPdfPickerEntries(
     downloadingKeys: Set<String> = emptySet(),
     failedKeys: Set<String> = emptySet(),
     offlineKeys: Set<String> = emptySet(),
-    strings: AppStrings
+    strings: AppStrings,
+    bilingualPair: PdfBilingualTargets? = null
 ): List<PdfPickerEntry> {
     val currentKey = currentAttachment?.key
+    val pairOriginalKey = bilingualPair?.takeIf { it.canToggle }?.original?.key
+    val pairBilingualKey = bilingualPair?.takeIf { it.canToggle }?.bilingual?.key
     return candidates
         .filter { !it.isDeleted && it.isPdf() }
         .distinctBy { it.key }
@@ -392,7 +558,14 @@ internal fun buildPdfPickerEntries(
                 isDownloading = attachment.key in downloadingKeys,
                 isFailed = attachment.key in failedKeys,
                 isOffline = attachment.key in offlineKeys,
-                lastReadPage = attachment.lastReadPage.coerceAtLeast(0)
+                lastReadPage = attachment.lastReadPage.coerceAtLeast(0),
+                pairSide = when {
+                    pairOriginalKey != null && attachment.key == pairOriginalKey ->
+                        PdfPairSide.ORIGINAL
+                    pairBilingualKey != null && attachment.key == pairBilingualKey ->
+                        PdfPairSide.TRANSLATION
+                    else -> null
+                }
             )
         }
 }

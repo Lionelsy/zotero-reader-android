@@ -193,6 +193,20 @@ data class ItemFtsEntity(
     val notesText: String
 )
 
+/**
+ * The user's manual original <-> translation pair for one item. Either side may be missing while
+ * the user picks the second file; a row with one side is stored but does not pair anything yet.
+ *
+ * The pair is local-only: it is not part of the Zotero sync payload and is wiped together with the
+ * rest of the library.
+ */
+@Entity(tableName = "bilingual_pairs")
+data class BilingualPairEntity(
+    @PrimaryKey val itemKey: String,
+    val originalAttachmentKey: String? = null,
+    val bilingualAttachmentKey: String? = null
+)
+
 @Entity(tableName = "sync_state")
 data class SyncStateEntity(
     @PrimaryKey val id: Int = SINGLETON_ID,

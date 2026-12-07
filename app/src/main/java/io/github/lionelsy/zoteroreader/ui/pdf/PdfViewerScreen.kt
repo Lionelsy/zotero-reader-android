@@ -156,6 +156,7 @@ import androidx.core.view.WindowCompat
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.ui.detail.NoteWebView
@@ -409,6 +410,11 @@ fun PdfViewerScreen(
     // CursorWindow-safe body loader for the split pane. Called only when the user explicitly
     // expands one note; the summary list itself never carries htmlContent / plainText.
     onLoadNoteContent: suspend (noteKey: String) -> NoteEntity? = { null },
+    /**
+     * The user's stored manual original <-> translation pair for this item. Null (or a row that is
+     * no longer effective) keeps the filename-based automatic rule exactly as before.
+     */
+    manualBilingualPair: BilingualPairEntity? = null,
     noteContentSlot: (@Composable (notes: List<NoteSummaryRow>, annotations: List<AnnotationEntity>) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -530,9 +536,22 @@ fun PdfViewerScreen(
     val pdfCandidates = remember(siblingPdfAttachments, currentAttachment) {
         resolvePdfCandidates(currentAttachment, siblingPdfAttachments)
     }
-    val isCurrentBilingual = remember(currentAttachment) { isBilingualPdf(currentAttachment) }
-    val bilingualTargets = remember(pdfCandidates, currentAttachment) {
-        resolveBilingualTargets(currentAttachment, pdfCandidates)
+    val bilingualTargets = remember(pdfCandidates, currentAttachment, manualBilingualPair) {
+        resolveBilingualTargets(currentAttachment, pdfCandidates, manualBilingualPair)
+    }
+    // The pair shown in the PDF list is independent of the active attachment: a third PDF (scan,
+    // supplement, other edition) must not hide which two files the capsule/list are pairing.
+    val pdfListPair = remember(pdfCandidates, manualBilingualPair) {
+        resolveBilingualPair(pdfCandidates, manualBilingualPair)
+    }
+    // The capsule must follow the same pair: a manually designated translation is the bilingual
+    // side even when its filename carries no marker; outside the pair the filename rule remains.
+    val isCurrentBilingual = remember(currentAttachment, bilingualTargets) {
+        if (bilingualTargets.canToggle) {
+            bilingualTargets.bilingual?.key == currentAttachment.key
+        } else {
+            isBilingualPdf(currentAttachment)
+        }
     }
     val originalPdf = bilingualTargets.original
     val bilingualPdf = bilingualTargets.bilingual
@@ -838,7 +857,8 @@ fun PdfViewerScreen(
         val isBilingualPair = isProvenBilingualPairSwitch(
             current = currentAttachment,
             target = target,
-            candidates = pdfCandidates
+            candidates = pdfCandidates,
+            manualPair = manualBilingualPair
         )
         val switchPage = resolveBilingualSwitchPage(
             isProvenPair = isBilingualPair,
@@ -1006,6 +1026,7 @@ fun PdfViewerScreen(
                     paperTitle = paperTitle,
                     currentAttachment = currentAttachment,
                     siblingPdfAttachments = pdfCandidates,
+                    pdfListPair = pdfListPair,
                     originalPdf = originalPdf,
                     bilingualPdf = bilingualPdf,
                     canToggleBilingual = canToggleBilingual,
@@ -1577,6 +1598,8 @@ private fun PdfTopOverlayBar(
     paperTitle: String,
     currentAttachment: AttachmentEntity,
     siblingPdfAttachments: List<AttachmentEntity>,
+    /** The effective pair for the PDF list's 原版 / 双语译文 labels, independent of the active PDF. */
+    pdfListPair: PdfBilingualTargets,
     originalPdf: AttachmentEntity?,
     bilingualPdf: AttachmentEntity?,
     canToggleBilingual: Boolean,
@@ -1624,7 +1647,8 @@ private fun PdfTopOverlayBar(
         downloadingKeys = switchingAttachmentKey?.let { key -> setOf(key) } ?: emptySet(),
         failedKeys = failedSwitchKeys,
         offlineKeys = offlineAttachmentKeys,
-        strings = strings
+        strings = strings,
+        bilingualPair = pdfListPair
     )
 
     Surface(
@@ -1968,17 +1992,35 @@ private fun PdfTopOverlayBar(
                                                     overflow = TextOverflow.Ellipsis,
                                                     fontWeight = if (entrySelected) FontWeight.SemiBold else FontWeight.Normal
                                                 )
-                                                entry.statusLabel(strings)?.let { status ->
-                                                    Text(
-                                                        text = status,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = if (entry.isFailed) {
-                                                            MaterialTheme.colorScheme.error
-                                                        } else {
-                                                            mutedColor
-                                                        },
-                                                        maxLines = 1
-                                                    )
+                                                val pairLabel = entry.pairSideLabel(strings)
+                                                val status = entry.statusLabel(strings)
+                                                if (pairLabel != null || status != null) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        if (pairLabel != null) {
+                                                            Text(
+                                                                text = pairLabel,
+                                                                style = MaterialTheme.typography.labelSmall
+                                                                    .copy(fontWeight = FontWeight.SemiBold),
+                                                                color = accentColor,
+                                                                maxLines = 1
+                                                            )
+                                                        }
+                                                        if (status != null) {
+                                                            Text(
+                                                                text = status,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = if (entry.isFailed) {
+                                                                    MaterialTheme.colorScheme.error
+                                                                } else {
+                                                                    mutedColor
+                                                                },
+                                                                maxLines = 1
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         },

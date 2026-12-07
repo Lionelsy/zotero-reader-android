@@ -38,6 +38,7 @@ import androidx.compose.material.icons.automirrored.rounded.Notes
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -104,6 +105,7 @@ import androidx.compose.ui.unit.sp
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
@@ -115,10 +117,13 @@ import io.github.lionelsy.zoteroreader.ui.DetailLookup
 import io.github.lionelsy.zoteroreader.ui.DetailPlaceholder
 import io.github.lionelsy.zoteroreader.ui.ItemDetailsState
 import io.github.lionelsy.zoteroreader.ui.detailPlaceholder
+import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
+import io.github.lionelsy.zoteroreader.ui.pdf.PdfPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.buildPdfPickerEntries
 import io.github.lionelsy.zoteroreader.ui.pdf.isBilingualPdf
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfDisplayFilename
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationPageIndex
+import io.github.lionelsy.zoteroreader.ui.pdf.resolveBilingualPair
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.valueForSelectedItem
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
@@ -153,6 +158,13 @@ fun ItemDetailPane(
     onRedownloadAttachment: (AttachmentEntity) -> Unit,
     onRemoveAttachmentCache: (AttachmentEntity) -> Unit,
     onCancelDownload: (attachmentKey: String) -> Unit,
+    /**
+     * The stored manual original <-> translation pair of [selectedItemKey]. Null/one-sided rows
+     * mean automatic detection applies.
+     */
+    bilingualPair: BilingualPairEntity? = null,
+    onAssignBilingualPairSide: ((AttachmentEntity, BilingualPairSide) -> Unit)? = null,
+    onClearBilingualPair: (() -> Unit)? = null,
     onOpenNoteFullScreen: (noteKey: String, parentTitle: String?) -> Unit,
     onLoadNoteContent: suspend (noteKey: String) -> NoteEntity?,
     modifier: Modifier = Modifier,
@@ -246,6 +258,11 @@ fun ItemDetailPane(
     val notes = remember(currentDetails.noteSummaries) {
         currentDetails.noteSummaries.distinctBy { it.key }
     }
+    // The stored pair belongs to one item; a row still cached from the previous selection must not
+    // label this pane's PDFs or menu state.
+    val effectiveBilingualPair = remember(bilingualPair, item.key) {
+        bilingualPair?.takeIf { it.itemKey == item.key }
+    }
     val annotations = remember(core) {
         core.allActiveAnnotations.distinctBy { it.key }
     }
@@ -331,6 +348,7 @@ fun ItemDetailPane(
             item = item,
             showBackButton = showBackButton,
             pdfAttachments = pdfAttachments,
+            bilingualPair = effectiveBilingualPair,
             downloadStates = downloadStates,
             offlineAttachmentKeys = offlineAttachmentKeys,
             onBack = onBack,
@@ -589,6 +607,7 @@ fun ItemDetailPane(
                     PdfAttachmentsSection(
                         item = item,
                         pdfAttachments = pdfAttachments,
+                        bilingualPair = effectiveBilingualPair,
                         downloadStates = downloadStates,
                         isOneDriveReady = isOneDriveReady,
                         offlineAttachmentKeys = offlineAttachmentKeys,
@@ -616,6 +635,8 @@ fun ItemDetailPane(
                         },
                         onRemoveCache = onRemoveAttachmentCache,
                         onCancelDownload = onCancelDownload,
+                        onAssignBilingualPairSide = onAssignBilingualPairSide,
+                        onClearBilingualPair = onClearBilingualPair,
                         returnFocusAttachmentKey = returnFocusAttachmentKey,
                         returnFocusAttachmentRequester = returnFocusAttachmentRequester
                     )
@@ -808,6 +829,7 @@ private fun DetailTopBar(
     item: ItemEntity,
     showBackButton: Boolean,
     pdfAttachments: List<AttachmentEntity>,
+    bilingualPair: BilingualPairEntity? = null,
     downloadStates: Map<String, DownloadState>,
     offlineAttachmentKeys: Set<String>,
     onBack: () -> Unit,
@@ -819,11 +841,15 @@ private fun DetailTopBar(
     val fontScale = LocalDensity.current.fontScale
     val strings = rememberAppStrings()
     var pdfPickerExpanded by remember { mutableStateOf(false) }
+    val effectivePair = remember(pdfAttachments, bilingualPair) {
+        resolveBilingualPair(pdfAttachments, bilingualPair)
+    }
     val pdfPickerEntries = remember(
         pdfAttachments,
         downloadStates,
         offlineAttachmentKeys,
-        strings
+        strings,
+        effectivePair
     ) {
         buildPdfPickerEntries(
             currentAttachment = null,
@@ -831,7 +857,8 @@ private fun DetailTopBar(
             downloadingKeys = downloadStates.filterValues { it is DownloadState.Downloading }.keys,
             failedKeys = downloadStates.filterValues { it is DownloadState.Failed }.keys,
             offlineKeys = offlineAttachmentKeys,
-            strings = strings
+            strings = strings,
+            bilingualPair = effectivePair
         )
     }
 
@@ -1038,6 +1065,20 @@ private fun DetailTopBar(
                                                     colors.error
                                                 } else {
                                                     colors.onSurfaceVariant
+                                                },
+                                                maxLines = 1
+                                            )
+                                        }
+                                        entry.pairSideLabel(strings)?.let { pairLabel ->
+                                            Text(
+                                                text = pairLabel,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = if (entry.pairSide == PdfPairSide.TRANSLATION) {
+                                                    extended.bilingualBadgeText
+                                                } else {
+                                                    colors.primary
                                                 },
                                                 maxLines = 1
                                             )
@@ -1324,6 +1365,7 @@ private fun TagChip(
 private fun PdfAttachmentsSection(
     item: ItemEntity,
     pdfAttachments: List<AttachmentEntity>,
+    bilingualPair: BilingualPairEntity? = null,
     downloadStates: Map<String, DownloadState>,
     isOneDriveReady: Boolean = true,
     offlineAttachmentKeys: Set<String> = emptySet(),
@@ -1333,6 +1375,8 @@ private fun PdfAttachmentsSection(
     onRedownload: (AttachmentEntity) -> Unit,
     onRemoveCache: (AttachmentEntity) -> Unit,
     onCancelDownload: (String) -> Unit,
+    onAssignBilingualPairSide: ((AttachmentEntity, BilingualPairSide) -> Unit)? = null,
+    onClearBilingualPair: (() -> Unit)? = null,
     // Forwarded to the row that opened the PDF reader, so closing the reader can focus it again.
     returnFocusAttachmentKey: String? = null,
     returnFocusAttachmentRequester: FocusRequester? = null
@@ -1340,6 +1384,11 @@ private fun PdfAttachmentsSection(
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val hasUncachedPdf = pdfAttachments.any { att -> att.key !in offlineAttachmentKeys }
+    // The same pair the reader capsule/list uses, so the cards can mark its two sides. Automatic
+    // detection is included; the stored row (when effective) wins over it.
+    val pair = remember(pdfAttachments, bilingualPair) {
+        resolveBilingualPair(pdfAttachments, bilingualPair)
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         DetailSectionHeader(
@@ -1422,6 +1471,12 @@ private fun PdfAttachmentsSection(
             pdfAttachments.forEach { attachment ->
                 PdfAttachmentCard(
                     attachment = attachment,
+                    bilingualPair = bilingualPair,
+                    pairSide = when {
+                        pair.canToggle && pair.original?.key == attachment.key -> PdfPairSide.ORIGINAL
+                        pair.canToggle && pair.bilingual?.key == attachment.key -> PdfPairSide.TRANSLATION
+                        else -> null
+                    },
                     downloadState = downloadStates[attachment.key] ?: DownloadState.Idle,
                     isOneDriveReady = isOneDriveReady,
                     isOffline = attachment.key in offlineAttachmentKeys,
@@ -1432,6 +1487,8 @@ private fun PdfAttachmentsSection(
                     onRedownload = { onRedownload(attachment) },
                     onRemoveCache = { onRemoveCache(attachment) },
                     onCancelDownload = { onCancelDownload(attachment.key) },
+                    onAssignBilingualPairSide = onAssignBilingualPairSide,
+                    onClearBilingualPair = onClearBilingualPair,
                     // Return focus to this exact row when its reader closes.
                     focusRequester = returnFocusAttachmentRequester
                         ?.takeIf { attachment.key == returnFocusAttachmentKey }
@@ -1445,6 +1502,9 @@ private fun PdfAttachmentsSection(
 @Composable
 private fun PdfAttachmentCard(
     attachment: AttachmentEntity,
+    bilingualPair: BilingualPairEntity? = null,
+    /** Original / translation role in the effective pair; null for every other PDF. */
+    pairSide: PdfPairSide? = null,
     downloadState: DownloadState,
     isOneDriveReady: Boolean = true,
     isOffline: Boolean,
@@ -1455,6 +1515,8 @@ private fun PdfAttachmentCard(
     onRedownload: () -> Unit,
     onRemoveCache: () -> Unit,
     onCancelDownload: () -> Unit,
+    onAssignBilingualPairSide: ((AttachmentEntity, BilingualPairSide) -> Unit)? = null,
+    onClearBilingualPair: (() -> Unit)? = null,
     /** Attached only for the row that opened the PDF reader. */
     focusRequester: FocusRequester? = null
 ) {
@@ -1474,6 +1536,9 @@ private fun PdfAttachmentCard(
         else -> 0L
     }
     val displayName = pdfDisplayFilename(attachment, strings)
+    // Roles come from the stored pair only; a one-sided/none row leaves both false.
+    val isOriginalSide = bilingualPair?.originalAttachmentKey == attachment.key
+    val isTranslationSide = bilingualPair?.bilingualAttachmentKey == attachment.key
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1543,6 +1608,39 @@ private fun PdfAttachmentCard(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
+                        }
+
+                        // Separate from the filename-based 双语副本 badge above: this is the role
+                        // in the effective pair (automatic or manual) the reader/list switches
+                        // between.
+                        if (pairSide != null) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = when (pairSide) {
+                                    PdfPairSide.TRANSLATION -> extended.bilingualBadgeBg
+                                    PdfPairSide.ORIGINAL -> colors.surfaceVariant
+                                }
+                            ) {
+                                Text(
+                                    text = when (pairSide) {
+                                        PdfPairSide.TRANSLATION ->
+                                            stringResource(R.string.reader_pdf_picker_pair_translation)
+                                        PdfPairSide.ORIGINAL ->
+                                            stringResource(R.string.reader_pdf_picker_pair_original)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = when (pairSide) {
+                                        PdfPairSide.TRANSLATION -> extended.bilingualBadgeText
+                                        PdfPairSide.ORIGINAL -> colors.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
                         }
 
                         if (isCached && !isDownloading) {
@@ -1745,6 +1843,64 @@ private fun PdfAttachmentCard(
                             onClick = {
                                 menuExpanded = false
                                 onRemoveCache()
+                            }
+                        )
+                        // Manual original <-> translation pairing. Only PDFs reach this card, so
+                        // every menu here may offer the pair actions. A check mark shows the role
+                        // this file already plays; choosing the other role is rejected by the host
+                        // with an explanation, never silently applied.
+                        HorizontalDivider(color = extended.hairlineDivider)
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    stringResource(R.string.reader_bilingual_pair_set_original),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            },
+                            trailingIcon = if (isOriginalSide) {
+                                { Icon(Icons.Rounded.Check, contentDescription = null) }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onAssignBilingualPairSide?.invoke(
+                                    attachment,
+                                    BilingualPairSide.ORIGINAL
+                                )
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    stringResource(R.string.reader_bilingual_pair_set_translation),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            },
+                            trailingIcon = if (isTranslationSide) {
+                                { Icon(Icons.Rounded.Check, contentDescription = null) }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onAssignBilingualPairSide?.invoke(
+                                    attachment,
+                                    BilingualPairSide.BILINGUAL
+                                )
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    stringResource(R.string.reader_bilingual_pair_clear),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            },
+                            enabled = bilingualPair != null,
+                            onClick = {
+                                menuExpanded = false
+                                onClearBilingualPair?.invoke()
                             }
                         )
                     }

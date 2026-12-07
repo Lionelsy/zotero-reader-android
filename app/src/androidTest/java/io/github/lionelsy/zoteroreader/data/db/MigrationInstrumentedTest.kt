@@ -19,13 +19,15 @@ import org.junit.runner.RunWith
  * Migration coverage for [AppDatabase] that runs against the **real Android SQLite** engine
  * (framework `SQLiteDatabase` via `SupportSQLiteDatabase`), not Robolectric or a desktop JDBC
  * substitute. It exercises the exact schema versions exported to `app/schemas`
- * (`io.github.lionelsy.zoteroreader.data.db.AppDatabase/1.json`, `2.json`, `3.json`) through
- * [MigrationTestHelper], which is mounted as androidTest assets by `app/build.gradle.kts`
+ * (`io.github.lionelsy.zoteroreader.data.db.AppDatabase/1.json`, `2.json`, `3.json`, `4.json`)
+ * through [MigrationTestHelper], which is mounted as androidTest assets by `app/build.gradle.kts`
  * (`androidTest.assets.srcDir("$projectDir/schemas")`).
  *
- * Both supported upgrade paths are covered:
- *  - v1 -> v3 (fresh installs from the first release): `MIGRATION_1_2` + `MIGRATION_2_3`
- *  - v2 -> v3 (installs that already have the v2 indices): `MIGRATION_2_3`
+ * Every supported upgrade path is covered:
+ *  - v1 -> v4 (fresh installs from the first release): `MIGRATION_1_2` + `MIGRATION_2_3` +
+ *    `MIGRATION_3_4`
+ *  - v2 -> v4 (installs that already have the v2 indices): `MIGRATION_2_3` + `MIGRATION_3_4`
+ *  - v3 -> v4 (installs that already rebuilt the FTS index): `MIGRATION_3_4`
  *
  * The assertions pin the guarantees the migrations promise:
  *  - local read state (`isRead`, `lastReadAt`) survives untouched,
@@ -36,6 +38,7 @@ import org.junit.runner.RunWith
  *    and trashed/deleted items excluded, abstract capped at 8,000 chars),
  *  - `item_fts.itemKey` is `notindexed` so key prefixes never match search queries,
  *  - the v2/v3 indices exist after the upgrade,
+ *  - the v4 `bilingual_pairs` table exists with the entity's exact nullable-key shape,
  *  - ordinary queries (including the production DAO) still read the migrated rows.
  */
 @RunWith(AndroidJUnit4::class)
@@ -51,8 +54,8 @@ class MigrationInstrumentedTest {
         get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test
-    fun v1ToV3_preservesReadPageCachePointers_andBackfillsFts() {
-        val dbName = DATABASE_V1_TO_V3
+    fun v1ToV4_preservesReadPageCachePointers_andBackfillsFts() {
+        val dbName = DATABASE_V1_TO_V4
 
         helper.createDatabase(dbName, 1).use { legacyDatabase ->
             seedLegacyV1V2Database(legacyDatabase)
@@ -63,7 +66,8 @@ class MigrationInstrumentedTest {
             APP_DATABASE_VERSION,
             true,
             AppDatabase.MIGRATION_1_2,
-            AppDatabase.MIGRATION_2_3
+            AppDatabase.MIGRATION_2_3,
+            AppDatabase.MIGRATION_3_4
         )
         try {
             assertEquals(APP_DATABASE_VERSION, migrated.version)
@@ -71,6 +75,7 @@ class MigrationInstrumentedTest {
             assertUserOwnedStatePreserved(migrated)
             assertFtsBackfilledFromLegacyRows(migrated)
             assertIndicesPresent(migrated, V2_INDICES + V3_INDICES)
+            assertBilingualPairsTable(migrated)
             assertBasicSqlQueries(migrated)
         } finally {
             migrated.close()
@@ -82,8 +87,8 @@ class MigrationInstrumentedTest {
     }
 
     @Test
-    fun v2ToV3_rebuildsFtsWithoutStaleRows_andPreservesUserState() {
-        val dbName = DATABASE_V2_TO_V3
+    fun v2ToV4_rebuildsFtsWithoutStaleRows_andPreservesUserState() {
+        val dbName = DATABASE_V2_TO_V4
 
         helper.createDatabase(dbName, 2).use { legacyDatabase ->
             seedLegacyV1V2Database(legacyDatabase)
@@ -102,7 +107,8 @@ class MigrationInstrumentedTest {
             dbName,
             APP_DATABASE_VERSION,
             true,
-            AppDatabase.MIGRATION_2_3
+            AppDatabase.MIGRATION_2_3,
+            AppDatabase.MIGRATION_3_4
         )
         try {
             assertEquals(APP_DATABASE_VERSION, migrated.version)
@@ -119,7 +125,66 @@ class MigrationInstrumentedTest {
             )
             assertFtsBackfilledFromLegacyRows(migrated)
             assertIndicesPresent(migrated, V2_INDICES + V3_INDICES)
+            assertBilingualPairsTable(migrated)
             assertBasicSqlQueries(migrated)
+        } finally {
+            migrated.close()
+        }
+    }
+
+    @Test
+    fun v3ToV4_addsThePairTableWithoutTouchingUserState() {
+        val dbName = DATABASE_V3_TO_V4
+
+        helper.createDatabase(dbName, 3).use { legacyDatabase ->
+            seedLegacyV1V2Database(legacyDatabase)
+            // A v3 database already has the FTS row MIGRATION_2_3 backfills; this path must not
+            // touch it, and the ordinary queries below still need it.
+            legacyDatabase.execSQL(
+                "INSERT INTO item_fts (" +
+                    "itemKey, title, creatorsSummary, publicationTitle, abstractNote, " +
+                    "tagsText, notesText) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                arrayOf<Any?>(
+                    ITEM_KEY,
+                    "Deep Reading",
+                    "Ada Lovelace",
+                    "Journal of Migrations",
+                    "abstracttoken",
+                    "alpha beta",
+                    "Research note noteonlytoken"
+                )
+            )
+        }
+
+        val migrated = helper.runMigrationsAndValidate(
+            dbName,
+            APP_DATABASE_VERSION,
+            true,
+            AppDatabase.MIGRATION_3_4
+        )
+        try {
+            assertEquals(APP_DATABASE_VERSION, migrated.version)
+
+            assertUserOwnedStatePreserved(migrated)
+            assertBilingualPairsTable(migrated)
+            assertBasicSqlQueries(migrated)
+
+            // A one-sided manual choice is valid at v4: the missing side is simply null.
+            migrated.execSQL(
+                "INSERT INTO bilingual_pairs (`itemKey`, `originalAttachmentKey`, `bilingualAttachmentKey`) " +
+                    "VALUES (?, ?, NULL)",
+                arrayOf<Any?>(ITEM_KEY, ATTACHMENT_KEY)
+            )
+            assertEquals(
+                1L,
+                migrated.longValue(
+                    "SELECT COUNT(*) FROM bilingual_pairs " +
+                        "WHERE `itemKey` = ? AND `originalAttachmentKey` = ? " +
+                        "AND `bilingualAttachmentKey` IS NULL",
+                    ITEM_KEY,
+                    ATTACHMENT_KEY
+                )
+            )
         } finally {
             migrated.close()
         }
@@ -431,6 +496,41 @@ class MigrationInstrumentedTest {
         }
     }
 
+    /**
+     * The v4 pair table must accept the entity's shape: a required item key as primary key plus
+     * two nullable attachment keys, so the user can store one side before choosing the other.
+     */
+    private fun assertBilingualPairsTable(db: SupportSQLiteDatabase) {
+        assertEquals(
+            "MIGRATION_3_4 did not create bilingual_pairs",
+            1L,
+            db.longValue(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                "bilingual_pairs"
+            )
+        )
+        val columns = mutableListOf<Triple<String, Boolean, Int>>()
+        db.query("PRAGMA table_info(`bilingual_pairs`)").use { cursor ->
+            assertTrue("bilingual_pairs has no columns", cursor.moveToFirst())
+            do {
+                columns += Triple(
+                    cursor.getString(cursor.getColumnIndexOrThrow("name")),
+                    cursor.getInt(cursor.getColumnIndexOrThrow("notnull")) != 0,
+                    cursor.getInt(cursor.getColumnIndexOrThrow("pk"))
+                )
+            } while (cursor.moveToNext())
+        }
+        assertEquals(
+            listOf(
+                Triple("itemKey", true, 1),
+                Triple("originalAttachmentKey", false, 0),
+                Triple("bilingualAttachmentKey", false, 0)
+            ),
+            columns
+        )
+        assertEquals(0L, db.longValue("SELECT COUNT(*) FROM bilingual_pairs"))
+    }
+
     private fun assertBasicSqlQueries(db: SupportSQLiteDatabase) {
         assertEquals(
             1L,
@@ -506,6 +606,17 @@ class MigrationInstrumentedTest {
             assertEquals(1, ftsHits.size)
             assertEquals(ITEM_KEY, ftsHits.single().key)
 
+            // The v4 pair table is writable/readable through the production DAO even with one
+            // side still unspecified.
+            val pair = BilingualPairEntity(
+                itemKey = ITEM_KEY,
+                originalAttachmentKey = ATTACHMENT_KEY,
+                bilingualAttachmentKey = null
+            )
+            runBlocking { dao.upsertBilingualPair(pair) }
+            assertEquals(pair, runBlocking { dao.getBilingualPair(ITEM_KEY) })
+            assertEquals(pair, runBlocking { dao.observeBilingualPair(ITEM_KEY).first() })
+
             assertEquals(1, runBlocking { dao.countActiveItems() })
         } finally {
             roomDb.close()
@@ -529,10 +640,11 @@ class MigrationInstrumentedTest {
         }
 
     private companion object {
-        const val APP_DATABASE_VERSION = 3
+        const val APP_DATABASE_VERSION = 4
 
-        const val DATABASE_V1_TO_V3 = "migration-v1-to-v3-test.db"
-        const val DATABASE_V2_TO_V3 = "migration-v2-to-v3-test.db"
+        const val DATABASE_V1_TO_V4 = "migration-v1-to-v4-test.db"
+        const val DATABASE_V2_TO_V4 = "migration-v2-to-v4-test.db"
+        const val DATABASE_V3_TO_V4 = "migration-v3-to-v4-test.db"
 
         // "QKEY..." so `MATCH 'qkey*'` proves itemKey is not part of the FTS index.
         const val ITEM_KEY = "QKEYITEM"

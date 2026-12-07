@@ -869,6 +869,31 @@ abstract class LibraryDao {
     )
     abstract fun observeAnnotationsForAttachment(attachmentKey: String): Flow<List<AnnotationEntity>>
 
+    // -------------------------------------------------------------------------
+    // Manual Bilingual Pairs (local-only)
+    // -------------------------------------------------------------------------
+
+    /**
+     * The user-picked original <-> translation pair for [itemKey]. A row with only one side means
+     * the user has picked the first file and not its counterpart yet; an empty Flow value means
+     * "no manual pair", and automatic detection applies.
+     */
+    @Query("SELECT * FROM bilingual_pairs WHERE itemKey = :itemKey LIMIT 1")
+    abstract fun observeBilingualPair(itemKey: String): Flow<BilingualPairEntity?>
+
+    @Query("SELECT * FROM bilingual_pairs WHERE itemKey = :itemKey LIMIT 1")
+    abstract suspend fun getBilingualPair(itemKey: String): BilingualPairEntity?
+
+    /** Replaces the whole row for the pair's item; either attachment key may be null. */
+    @Upsert
+    abstract suspend fun upsertBilingualPair(pair: BilingualPairEntity)
+
+    @Query("DELETE FROM bilingual_pairs WHERE itemKey = :itemKey")
+    abstract suspend fun deleteBilingualPair(itemKey: String)
+
+    @Query("DELETE FROM bilingual_pairs")
+    abstract suspend fun deleteAllBilingualPairs()
+
     @Query(
         """
         SELECT ann.* FROM annotations ann
@@ -1476,6 +1501,9 @@ abstract class LibraryDao {
     @Transaction
     open suspend fun clearAllLibraryData() {
         deleteAllFts()
+        // Local-only user choices are part of the library too: a "clear all" or an account switch
+        // must not leave a pairing pointing at attachments that no longer exist.
+        deleteAllBilingualPairs()
         deleteAllAnnotations()
         deleteAllAttachments()
         deleteAllNotes()

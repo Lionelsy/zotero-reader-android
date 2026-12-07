@@ -5,6 +5,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
@@ -36,7 +37,9 @@ fun EmbeddedPdfReaderScreen(
     offlineAttachmentKeys: Set<String> = emptySet(),
     onOpenExternalUrl: (String) -> Unit = {},
     onRedownload: ((AttachmentEntity) -> Unit)? = null,
-    onLoadNoteContent: suspend (noteKey: String) -> NoteEntity? = { null }
+    onLoadNoteContent: suspend (noteKey: String) -> NoteEntity? = { null },
+    /** Stored manual original <-> translation pair for this session's item; null = automatic. */
+    bilingualPair: BilingualPairEntity? = null
 ) {
     val pdfFile = remember(session.filePath) { File(session.filePath) }
     val siblingAttachments = remember(session.activeAttachment, session.alternateAttachments) {
@@ -82,6 +85,7 @@ fun EmbeddedPdfReaderScreen(
         onToggleSplitNotes = callbacks.onToggleSplitNotes,
         onToggleTwoPageSpread = callbacks.onToggleTwoPageSpread,
         onLoadNoteContent = onLoadNoteContent,
+        manualBilingualPair = bilingualPair,
         modifier = modifier
     )
 }

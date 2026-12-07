@@ -24,7 +24,7 @@ import java.lang.reflect.Proxy
  * - 999 SQLite bind-parameter chunking (`observeItemsByCollections`, `getPdfAttachmentsInCollections`, etc.)
  * - 2,500-item + >2 MB note FTS index rebuild without loading `htmlContent`
  * - Merged sidebar count / list-metadata projections and incremental FTS maintenance (v3)
- * - Non-destructive `AppDatabase.MIGRATION_1_2` and `MIGRATION_2_3` contracts
+ * - Non-destructive `AppDatabase.MIGRATION_1_2`, `MIGRATION_2_3` and `MIGRATION_3_4` contracts
  */
 class LibraryDatabaseAndQueryStressTest {
 
@@ -809,6 +809,50 @@ class LibraryDatabaseAndQueryStressTest {
     }
 
     @Test
+    fun migration3To4_isRegisteredAndCreatesOnlyThePairTable() {
+        assertTrue(AppDatabase.ALL_MIGRATIONS.contains(AppDatabase.MIGRATION_3_4))
+        assertEquals(3, AppDatabase.MIGRATION_3_4.startVersion)
+        assertEquals(4, AppDatabase.MIGRATION_3_4.endVersion)
+
+        val executedSql = mutableListOf<String>()
+        val recordingDb = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java)
+        ) { _, method, args ->
+            if (method.name == "execSQL" && args != null && args.isNotEmpty()) {
+                executedSql.add(args[0] as String)
+                return@newProxyInstance null
+            }
+            when (method.returnType) {
+                java.lang.Boolean.TYPE -> false
+                java.lang.Integer.TYPE -> 0
+                java.lang.Long.TYPE -> 0L
+                else -> null
+            }
+        } as SupportSQLiteDatabase
+
+        AppDatabase.MIGRATION_3_4.migrate(recordingDb)
+
+        assertEquals("MIGRATION_3_4 must execute exactly 1 statement", 1, executedSql.size)
+        val createTable = executedSql.single()
+        assertEquals(
+            "CREATE TABLE IF NOT EXISTS `bilingual_pairs` (" +
+                "`itemKey` TEXT NOT NULL, " +
+                "`originalAttachmentKey` TEXT, " +
+                "`bilingualAttachmentKey` TEXT, " +
+                "PRIMARY KEY(`itemKey`))",
+            createTable
+        )
+        for (sql in executedSql) {
+            val upper = sql.uppercase()
+            assertFalse("Migration must never drop tables: $sql", upper.contains("DROP "))
+            assertFalse("Migration must never delete rows: $sql", upper.contains("DELETE "))
+            assertFalse("Migration must never alter tables: $sql", upper.contains("ALTER "))
+            assertFalse("Migration must never update rows: $sql", upper.startsWith("UPDATE"))
+        }
+    }
+
+    @Test
     fun productionDatabaseBuilder_neverEnablesDestructiveFallback() {
         val candidates = listOf(
             File("src/main/java/io/github/lionelsy/zoteroreader/data/db/AppDatabase.kt"),
@@ -824,17 +868,17 @@ class LibraryDatabaseAndQueryStressTest {
         assertFalse(text.contains(".fallbackToDestructiveMigration("))
         assertFalse(text.contains(".fallbackToDestructiveMigrationFrom("))
         assertFalse(text.contains(".fallbackToDestructiveMigrationOnDowngrade("))
-        assertTrue("AppDatabase must be on schema version 3", text.contains("version = 3"))
+        assertTrue("AppDatabase must be on schema version 4", text.contains("version = 4"))
     }
 
     @Test
-    fun schemaV3Json_declaresNewIndicesAndNotIndexedFts() {
+    fun schemaV3Json_keepsItsHistoricalIndicesAndNotIndexedFts() {
         val candidates = listOf(
             File("schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/3.json"),
             File("app/schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/3.json")
         )
         val schemaFile = candidates.firstOrNull { it.isFile }
-        assertNotNull("3.json must be visible from the unit-test working directory", schemaFile)
+        assertNotNull("3.json must stay available for MigrationTestHelper", schemaFile)
 
         val json = schemaFile!!.readText()
         assertTrue(json.contains("\"version\": 3"))
@@ -844,10 +888,38 @@ class LibraryDatabaseAndQueryStressTest {
             Regex("\"notIndexedColumns\":\\s*\\[\\s*\"itemKey\"\\s*]").containsMatchIn(json)
         )
         assertTrue(json.contains("notindexed=`itemKey`"))
-        // 1.json/2.json must remain available for MigrationTestHelper.
+        // 1.json/2.json/3.json must remain available for MigrationTestHelper's upgrade paths.
         val schemaDir = schemaFile.parentFile
         assertTrue(File(schemaDir, "1.json").isFile)
         assertTrue(File(schemaDir, "2.json").isFile)
+        assertTrue(File(schemaDir, "4.json").isFile)
+
+        // The historical schema stays self-consistent (identity hash == the setup query's value).
+        val identityHash = Regex("\"identityHash\":\\s*\"([0-9a-f]{32})\"")
+            .find(json)?.groupValues?.get(1)
+        assertNotNull(identityHash)
+        val setupHash = Regex("VALUES\\(42, '([0-9a-f]{32})'\\)")
+            .find(json)?.groupValues?.get(1)
+        assertEquals(identityHash, setupHash)
+    }
+
+    @Test
+    fun schemaV4Json_declaresBilingualPairsAndMatchesGeneratedHash() {
+        val schemaFile = sequenceOf(
+            File("schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/4.json"),
+            File("app/schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/4.json")
+        ).firstOrNull { it.isFile }
+        assertNotNull("4.json must be visible from the unit-test working directory", schemaFile)
+
+        val json = schemaFile!!.readText()
+        assertTrue(json.contains("\"version\": 4"))
+        assertTrue(json.contains("\"tableName\": \"bilingual_pairs\""))
+        assertTrue(
+            json.contains(
+                "`itemKey` TEXT NOT NULL, `originalAttachmentKey` TEXT, " +
+                    "`bilingualAttachmentKey` TEXT, PRIMARY KEY(`itemKey`)"
+            )
+        )
 
         // The recorded identity hash must match the hash written by the setup query.
         val identityHash = Regex("\"identityHash\":\\s*\"([0-9a-f]{32})\"")
@@ -858,7 +930,7 @@ class LibraryDatabaseAndQueryStressTest {
         assertEquals(identityHash, setupHash)
 
         // ...and the committed schema must match the hash Room/KSP actually generated from the
-        // current entities. A stale schema JSON would make an installed v3 database fail Room's
+        // current entities. A stale schema JSON would make an installed v4 database fail Room's
         // data-integrity check on the next launch.
         val generatedCandidates = listOf(
             File("build/generated/ksp/debug/java/io/github/lionelsy/zoteroreader/data/db/AppDatabase_Impl.java"),
@@ -869,7 +941,7 @@ class LibraryDatabaseAndQueryStressTest {
         val generatedHash = Regex("VALUES\\(42, '([0-9a-f]{32})'\\)")
             .find(generated!!.readText())?.groupValues?.get(1)
         assertNotNull("Generated Room implementation must embed an identity hash", generatedHash)
-        assertEquals("Committed 3.json identityHash must match KSP output", generatedHash, identityHash)
+        assertEquals("Committed 4.json identityHash must match KSP output", generatedHash, identityHash)
     }
 
     // -------------------------------------------------------------------------
@@ -934,6 +1006,7 @@ class LibraryDatabaseAndQueryStressTest {
         val itemTags = LinkedHashMap<Pair<String, String>, ItemTagEntity>()
         val notes = LinkedHashMap<String, NoteEntity>()
         val attachments = LinkedHashMap<String, AttachmentEntity>()
+        val bilingualPairs = LinkedHashMap<String, BilingualPairEntity>()
         val annotations = LinkedHashMap<String, AnnotationEntity>()
         val ftsEntries = mutableListOf<ItemFtsEntity>()
         var syncState: SyncStateEntity? = null
@@ -1249,6 +1322,24 @@ class LibraryDatabaseAndQueryStressTest {
 
         override fun observeAttachmentByKey(attachmentKey: String): Flow<AttachmentEntity?> =
             flowOf(attachments[attachmentKey])
+
+        override fun observeBilingualPair(itemKey: String): Flow<BilingualPairEntity?> =
+            flowOf(bilingualPairs[itemKey])
+
+        override suspend fun getBilingualPair(itemKey: String): BilingualPairEntity? =
+            bilingualPairs[itemKey]
+
+        override suspend fun upsertBilingualPair(pair: BilingualPairEntity) {
+            bilingualPairs[pair.itemKey] = pair
+        }
+
+        override suspend fun deleteBilingualPair(itemKey: String) {
+            bilingualPairs.remove(itemKey)
+        }
+
+        override suspend fun deleteAllBilingualPairs() {
+            bilingualPairs.clear()
+        }
 
         override suspend fun getAttachmentByKey(attachmentKey: String): AttachmentEntity? =
             attachments[attachmentKey]

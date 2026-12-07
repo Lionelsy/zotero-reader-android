@@ -4,6 +4,7 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentWithAnnotations
 import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
 import io.github.lionelsy.zoteroreader.data.db.CollectionItemMembership
@@ -3173,6 +3174,7 @@ class ZoteroSyncRepositoryTest {
         val itemTags = LinkedHashMap<Pair<String, String>, ItemTagEntity>()
         val notes = LinkedHashMap<String, NoteEntity>()
         val attachments = LinkedHashMap<String, AttachmentEntity>()
+        val bilingualPairs = LinkedHashMap<String, BilingualPairEntity>()
         val annotations = LinkedHashMap<String, AnnotationEntity>()
         val ftsEntries = mutableListOf<ItemFtsEntity>()
         var syncState: SyncStateEntity? = null
@@ -3493,6 +3495,24 @@ class ZoteroSyncRepositoryTest {
 
         override fun observeAttachmentByKey(attachmentKey: String): Flow<AttachmentEntity?> =
             flowOf(attachments[attachmentKey])
+
+        override fun observeBilingualPair(itemKey: String): Flow<BilingualPairEntity?> =
+            flowOf(bilingualPairs[itemKey])
+
+        override suspend fun getBilingualPair(itemKey: String): BilingualPairEntity? =
+            bilingualPairs[itemKey]
+
+        override suspend fun upsertBilingualPair(pair: BilingualPairEntity) {
+            bilingualPairs[pair.itemKey] = pair
+        }
+
+        override suspend fun deleteBilingualPair(itemKey: String) {
+            bilingualPairs.remove(itemKey)
+        }
+
+        override suspend fun deleteAllBilingualPairs() {
+            bilingualPairs.clear()
+        }
 
         override suspend fun getAttachmentByKey(attachmentKey: String): AttachmentEntity? =
             attachments[attachmentKey]

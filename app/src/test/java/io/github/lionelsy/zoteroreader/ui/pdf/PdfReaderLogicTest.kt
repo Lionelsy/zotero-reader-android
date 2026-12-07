@@ -3,6 +3,7 @@ package io.github.lionelsy.zoteroreader.ui.pdf
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -27,13 +28,25 @@ class PdfReaderLogicTest {
         filename: String = "$key.pdf",
         contentType: String = "application/pdf",
         bilingual: Boolean = false,
-        deleted: Boolean = false
+        deleted: Boolean = false,
+        parentItemKey: String? = null
     ): AttachmentEntity = AttachmentEntity(
         key = key,
+        parentItemKey = parentItemKey,
         filename = filename,
         contentType = contentType,
         isBilingualDual = bilingual,
         isDeleted = deleted
+    )
+
+    private fun manualPair(
+        itemKey: String = "ITEM",
+        originalKey: String?,
+        translationKey: String?
+    ): BilingualPairEntity = BilingualPairEntity(
+        itemKey = itemKey,
+        originalAttachmentKey = originalKey,
+        bilingualAttachmentKey = translationKey
     )
 
     // ------------------------------------------------------------------
@@ -215,6 +228,244 @@ class PdfReaderLogicTest {
         assertFalse(isProvenBilingualPairSwitch(original, original, pair))
     }
 
+    // ------------------------------------------------------------------
+    // Manual original <-> translation pair
+    // ------------------------------------------------------------------
+
+    @Test
+    fun manualPair_switchesAmongThreePdfsAndOnlyItsTwoSidesTransferPages() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf", parentItemKey = "ITEM")
+        val translation = pdfAttachment("TRANS", filename = "Paper_translated.pdf", parentItemKey = "ITEM")
+        val third = pdfAttachment("THIRD", filename = "Paper_scan.pdf", parentItemKey = "ITEM")
+        val candidates = listOf(original, translation, third)
+        val pair = manualPair(originalKey = "ORIG", translationKey = "TRANS")
+
+        for (current in listOf(original, translation)) {
+            val targets = resolveBilingualTargets(current, candidates, pair)
+            assertTrue("both sides of the manual pair must be switchable", targets.canToggle)
+            assertEquals("ORIG", targets.original?.key)
+            assertEquals("TRANS", targets.bilingual?.key)
+        }
+        assertFalse(
+            "a third PDF never inherits the manual pair",
+            resolveBilingualTargets(third, candidates, pair).canToggle
+        )
+
+        assertTrue(isProvenBilingualPairSwitch(original, translation, candidates, pair))
+        assertTrue(isProvenBilingualPairSwitch(translation, original, candidates, pair))
+        assertFalse(
+            "the page may only move between the two paired files",
+            isProvenBilingualPairSwitch(original, third, candidates, pair)
+        )
+        assertFalse(isProvenBilingualPairSwitch(translation, third, candidates, pair))
+
+        val betweenPair = resolveBilingualSwitchPage(
+            isProvenPair = isProvenBilingualPairSwitch(original, translation, candidates, pair),
+            sourcePageIndex = 7,
+            sourceTotalPages = 20,
+            targetSavedPage = 0
+        )
+        assertTrue(betweenPair.transfersPage)
+        assertEquals(7, betweenPair.targetPageIndex)
+
+        val toThird = resolveBilingualSwitchPage(
+            isProvenPair = isProvenBilingualPairSwitch(original, third, candidates, pair),
+            sourcePageIndex = 7,
+            sourceTotalPages = 20,
+            targetSavedPage = 3
+        )
+        assertFalse("an unrelated PDF opens at its own saved page", toThird.transfersPage)
+        assertEquals(3, toThird.targetPageIndex)
+    }
+
+    @Test
+    fun manualPair_oneSidedChoiceDoesNotPairYet() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf", parentItemKey = "ITEM")
+        val translation = pdfAttachment("TRANS", filename = "Paper_translated.pdf", parentItemKey = "ITEM")
+        val candidates = listOf(original, translation)
+
+        val originalOnly = manualPair(originalKey = "ORIG", translationKey = null)
+        val translationOnly = manualPair(originalKey = null, translationKey = "TRANS")
+
+        for (pair in listOf(originalOnly, translationOnly)) {
+            assertFalse(resolveBilingualPair(candidates, pair).canToggle)
+            assertFalse(resolveBilingualTargets(original, candidates, pair).canToggle)
+            assertFalse(isProvenBilingualPairSwitch(original, translation, candidates, pair))
+        }
+    }
+
+    @Test
+    fun manualPair_deletedOrMissingSideStopsApplying() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf", parentItemKey = "ITEM")
+        val translation = pdfAttachment("TRANS", filename = "Paper_translated.pdf", parentItemKey = "ITEM")
+        val deletedTranslation = translation.copy(isDeleted = true)
+        val pair = manualPair(originalKey = "ORIG", translationKey = "TRANS")
+
+        assertFalse(
+            "a pairing whose translation was deleted/trashed must not resolve",
+            resolveBilingualPair(listOf(original, deletedTranslation), pair).canToggle
+        )
+        assertFalse(resolveBilingualTargets(original, listOf(original, deletedTranslation), pair).canToggle)
+        assertFalse(
+            "no page may be transferred from a file that no longer exists in the pair",
+            isProvenBilingualPairSwitch(original, deletedTranslation, listOf(original, deletedTranslation), pair)
+        )
+        assertFalse(
+            "a row pointing at an attachment that is no longer a candidate is ignored too",
+            resolveBilingualPair(listOf(original, translation), pair.copy(bilingualAttachmentKey = "GONE")).canToggle
+        )
+    }
+
+    @Test
+    fun manualPair_requiresBothSidesToBelongToTheSameItem() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf", parentItemKey = "ITEM")
+        val foreign = pdfAttachment("FOREIGN", filename = "Other.pdf", parentItemKey = "OTHER_ITEM")
+        val pair = manualPair(originalKey = "ORIG", translationKey = "FOREIGN")
+
+        assertFalse(
+            "an attachment of another item must not become this item's translation",
+            resolveBilingualPair(listOf(original, foreign), pair).canToggle
+        )
+        assertFalse(resolveBilingualTargets(original, listOf(original, foreign), pair).canToggle)
+    }
+
+    @Test
+    fun manualPair_survivesRenamingEitherFile() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf", parentItemKey = "ITEM")
+        val translation = pdfAttachment("TRANS", filename = "Paper_translated.pdf", parentItemKey = "ITEM")
+        val pair = manualPair(originalKey = "ORIG", translationKey = "TRANS")
+
+        val renamedOriginal = original.copy(filename = "renamed-original.pdf")
+        val renamedTranslation = translation.copy(filename = "renamed-translation.pdf")
+        val targets = resolveBilingualTargets(
+            renamedOriginal,
+            listOf(renamedOriginal, renamedTranslation),
+            pair
+        )
+
+        assertTrue("the stored keys, not the filenames, define the pair", targets.canToggle)
+        assertEquals("ORIG", targets.original?.key)
+        assertEquals("TRANS", targets.bilingual?.key)
+        assertTrue(
+            isProvenBilingualPairSwitch(
+                renamedOriginal,
+                renamedTranslation,
+                listOf(renamedOriginal, renamedTranslation),
+                pair
+            )
+        )
+    }
+
+    @Test
+    fun manualPair_takesPrecedenceOverAutomaticDetection() {
+        val plain = pdfAttachment("PLAIN", filename = "Paper.pdf", parentItemKey = "ITEM")
+        val dual = pdfAttachment("DUAL", filename = "Paper_zh-CN_dual.pdf", parentItemKey = "ITEM")
+        val candidates = listOf(plain, dual)
+
+        val automatic = resolveBilingualPair(candidates)
+        assertEquals("PLAIN", automatic.original?.key)
+        assertEquals("DUAL", automatic.bilingual?.key)
+
+        // The user may disagree with the filename heuristic about which file is the original.
+        val reversed = manualPair(originalKey = "DUAL", translationKey = "PLAIN")
+        val manual = resolveBilingualPair(candidates, reversed)
+        assertEquals("DUAL", manual.original?.key)
+        assertEquals("PLAIN", manual.bilingual?.key)
+
+        val fromPlain = resolveBilingualTargets(plain, candidates, reversed)
+        assertEquals("DUAL", fromPlain.original?.key)
+        assertEquals("PLAIN", fromPlain.bilingual?.key)
+        assertTrue("both sides remain switch targets", fromPlain.canToggle)
+        assertTrue(isProvenBilingualPairSwitch(plain, dual, candidates, reversed))
+    }
+
+    @Test
+    fun manualPair_worksForTwoOrdinaryFilenamesThatAutomaticDetectionCannotPair() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf", parentItemKey = "ITEM")
+        val translation = pdfAttachment("TRANS", filename = "Paper_cn.pdf", parentItemKey = "ITEM")
+        val candidates = listOf(original, translation)
+        val pair = manualPair(originalKey = "ORIG", translationKey = "TRANS")
+
+        assertFalse("no filename proves a pair", resolveBilingualPair(candidates).canToggle)
+        val manual = resolveBilingualPair(candidates, pair)
+        assertTrue("the user's explicit choice does", manual.canToggle)
+        assertEquals("ORIG", manual.original?.key)
+        assertEquals("TRANS", manual.bilingual?.key)
+    }
+
+    @Test
+    fun manualPair_ineffectivePrefersTheSameResultAsNoPreference() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf", parentItemKey = "ITEM")
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf", parentItemKey = "ITEM")
+        val candidates = listOf(original, bilingual)
+
+        val withoutPreference = resolveBilingualPair(candidates)
+        assertTrue(withoutPreference.canToggle)
+
+        for (ineffective in listOf(
+            manualPair(originalKey = null, translationKey = null),
+            manualPair(originalKey = "ORIG", translationKey = null),
+            manualPair(originalKey = "MISSING", translationKey = "BI"),
+            manualPair(originalKey = "ORIG", translationKey = "ORIG")
+        )) {
+            assertEquals(
+                "an unusable manual row leaves automatic detection exactly as it was",
+                withoutPreference,
+                resolveBilingualPair(candidates, ineffective)
+            )
+            assertEquals(
+                resolveBilingualTargets(original, candidates),
+                resolveBilingualTargets(original, candidates, ineffective)
+            )
+        }
+    }
+
+    @Test
+    fun assignBilingualPairSide_buildsEitherOrderAndRejectsTheSameFileForBothSides() {
+        val originalFirst = assignBilingualPairSide(
+            itemKey = "ITEM",
+            attachmentKey = "ORIG",
+            side = BilingualPairSide.ORIGINAL,
+            current = null
+        )
+        assertEquals(BilingualPairAssignOutcome.ORIGINAL_ONLY, originalFirst.outcome)
+        assertEquals("ORIG", originalFirst.persist?.originalAttachmentKey)
+        assertNull(originalFirst.persist?.bilingualAttachmentKey)
+
+        val paired = assignBilingualPairSide(
+            itemKey = "ITEM",
+            attachmentKey = "TRANS",
+            side = BilingualPairSide.BILINGUAL,
+            current = originalFirst.persist
+        )
+        assertEquals(BilingualPairAssignOutcome.PAIRED, paired.outcome)
+        assertEquals("ORIG", paired.persist?.originalAttachmentKey)
+        assertEquals("TRANS", paired.persist?.bilingualAttachmentKey)
+
+        val translationFirst = assignBilingualPairSide(
+            itemKey = "ITEM",
+            attachmentKey = "TRANS",
+            side = BilingualPairSide.BILINGUAL,
+            current = null
+        )
+        assertEquals(BilingualPairAssignOutcome.BILINGUAL_ONLY, translationFirst.outcome)
+        assertNull(translationFirst.persist?.originalAttachmentKey)
+        assertEquals("TRANS", translationFirst.persist?.bilingualAttachmentKey)
+
+        val rejected = assignBilingualPairSide(
+            itemKey = "ITEM",
+            attachmentKey = "TRANS",
+            side = BilingualPairSide.ORIGINAL,
+            current = paired.persist
+        )
+        assertEquals(
+            "one PDF cannot be both the original and its translation",
+            BilingualPairAssignOutcome.REJECTED_SAME_ATTACHMENT,
+            rejected.outcome
+        )
+        assertNull("a rejected choice must not overwrite the stored pair", rejected.persist)
+    }
+
     @Test
     fun isSupplementLikePdfFilename_matchesWholeTokensAcrossSeparators() {
         assertTrue(isSupplementLikePdfFilename("Paper_supplement.pdf"))
@@ -311,6 +562,48 @@ class PdfReaderLogicTest {
         assertTrue(byKey.getValue("BI").isBilingual)
         assertFalse(byKey.getValue("ORIG").isBilingual)
         assertEquals(4, byKey.getValue("SUPP").lastReadPage)
+    }
+
+    @Test
+    fun buildPdfPickerEntries_marksThePairSidesAndNothingElse() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf", parentItemKey = "ITEM")
+        val translation = pdfAttachment("TRANS", filename = "Paper_translated.pdf", parentItemKey = "ITEM")
+        val third = pdfAttachment("THIRD", filename = "Paper_scan.pdf", parentItemKey = "ITEM")
+        val candidates = listOf(original, translation, third)
+        val pair = manualPair(originalKey = "ORIG", translationKey = "TRANS")
+
+        val entries = buildPdfPickerEntries(
+            currentAttachment = null,
+            candidates = candidates,
+            strings = strings,
+            bilingualPair = resolveBilingualPair(candidates, pair)
+        )
+        val byKey = entries.associateBy { it.attachment.key }
+
+        assertEquals(PdfPairSide.ORIGINAL, byKey.getValue("ORIG").pairSide)
+        assertEquals(PdfPairSide.TRANSLATION, byKey.getValue("TRANS").pairSide)
+        assertNull("an unrelated PDF is not part of the pair", byKey.getValue("THIRD").pairSide)
+        assertEquals(
+            strings[R.string.reader_pdf_picker_pair_original],
+            byKey.getValue("ORIG").pairSideLabel(strings)
+        )
+        assertEquals(
+            strings[R.string.reader_pdf_picker_pair_translation],
+            byKey.getValue("TRANS").pairSideLabel(strings)
+        )
+        assertNull(byKey.getValue("THIRD").pairSideLabel(strings))
+
+        // The automatic pair is labelled exactly the same way.
+        val automaticEntries = buildPdfPickerEntries(
+            currentAttachment = null,
+            candidates = listOf(original, third.copy(filename = "Paper_zh-CN_dual.pdf")),
+            strings = strings,
+            bilingualPair = resolveBilingualPair(
+                listOf(original, third.copy(filename = "Paper_zh-CN_dual.pdf"))
+            )
+        ).associateBy { it.attachment.key }
+        assertEquals(PdfPairSide.ORIGINAL, automaticEntries.getValue("ORIG").pairSide)
+        assertEquals(PdfPairSide.TRANSLATION, automaticEntries.getValue("THIRD").pairSide)
     }
 
     @Test

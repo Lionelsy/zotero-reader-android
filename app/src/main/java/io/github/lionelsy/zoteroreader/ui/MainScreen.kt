@@ -805,6 +805,7 @@ fun MainScreen(
                 }
             )
             val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+            val selectedBilingualPair by viewModel.selectedBilingualPair.collectAsStateWithLifecycle()
             val oneDriveAccount by viewModel.oneDriveAccount.collectAsStateWithLifecycle()
             // Mirror the list pane's first-run gate so the detail pane does not tell the user to
             // "pick a paper on the left" while the left pane is showing the guide card.
@@ -865,6 +866,15 @@ fun MainScreen(
                 onRedownloadAttachment = viewModel::redownloadAttachment,
                 onRemoveAttachmentCache = viewModel::removeAttachmentCache,
                 onCancelDownload = viewModel::cancelAttachmentDownload,
+                bilingualPair = selectedBilingualPair,
+                onAssignBilingualPairSide = { attachment, side ->
+                    detailsForSelection?.core?.item?.let { item ->
+                        viewModel.assignBilingualPairSide(item, attachment, side)
+                    }
+                },
+                onClearBilingualPair = {
+                    detailsForSelection?.core?.item?.let(viewModel::clearBilingualPair)
+                },
                 onOpenNoteFullScreen = { noteKey, parentTitle ->
                     noteTriggerSurface = ReaderOverlayFocusPolicy.triggerSurface(openedFromList = false)
                     noteReturnTarget = ReaderReturnTarget(
@@ -1217,6 +1227,7 @@ fun MainScreen(
                         onOpenExternalUrl = { url -> viewModel.openExternalUrl(context, url) },
                         onRedownload = viewModel::redownloadAttachment,
                         onLoadNoteContent = viewModel::loadNoteSafely,
+                        bilingualPair = pdfState.bilingualPair,
                         modifier = Modifier.fillMaxSize()
                     )
 

@@ -28,6 +28,17 @@
     <string name="reader_pdf_picker_status_last_read">上次第 %1$s 页</string>
     <string name="reader_pdf_picker_status_offline">已离线</string>
     <string name="reader_pdf_picker_missing_filename">（附件 %1$s 缺少文件名）</string>
+    <string name="reader_pdf_picker_pair_original">原版</string>
+    <string name="reader_pdf_picker_pair_translation">双语译文</string>
+    <string name="reader_bilingual_pair_set_original">设为双语配对的原版</string>
+    <string name="reader_bilingual_pair_set_translation">设为双语配对的译文</string>
+    <string name="reader_bilingual_pair_clear">清除双语配对</string>
+    <string name="reader_bilingual_pair_original_only_hint">已设为原版，请到译文那份的菜单里选择「设为双语配对的译文」</string>
+    <string name="reader_bilingual_pair_translation_only_hint">已设为译文，请到原版那份的菜单里选择「设为双语配对的原版」</string>
+    <string name="reader_bilingual_pair_active_notice">双语配对已生效，切换原版与译文时会迁移阅读页码</string>
+    <string name="reader_bilingual_pair_same_file_rejected">同一份 PDF 不能同时作为原版和译文，请选择另一份 PDF</string>
+    <string name="reader_bilingual_pair_cleared_notice">已清除双语配对，恢复自动判断</string>
+    <string name="reader_bilingual_pair_none_to_clear">当前没有手动双语配对</string>
     <string name="reader_pdf_error_missing_title">本地 PDF 文件不存在</string>
     <string name="reader_pdf_error_missing_detail">本地文件可能已被清理，请重新下载。</string>
     <string name="reader_pdf_error_incomplete_title">PDF 文件不完整</string>

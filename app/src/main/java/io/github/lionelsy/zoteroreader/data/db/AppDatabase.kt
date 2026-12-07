@@ -19,9 +19,10 @@ import kotlinx.coroutines.withContext
         AttachmentEntity::class,
         AnnotationEntity::class,
         ItemFtsEntity::class,
+        BilingualPairEntity::class,
         SyncStateEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -152,6 +153,25 @@ abstract class AppDatabase : RoomDatabase() {
         }
 
         /**
+         * Strictly non-destructive schema migration v3 -> v4.
+         *
+         * Adds the local-only `bilingual_pairs` table that stores a user-specified original <->
+         * translation pair per item. No existing table, index or user-owned column is touched, so
+         * a one-sided choice can be written now and completed later.
+         */
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `bilingual_pairs` (" +
+                        "`itemKey` TEXT NOT NULL, " +
+                        "`originalAttachmentKey` TEXT, " +
+                        "`bilingualAttachmentKey` TEXT, " +
+                        "PRIMARY KEY(`itemKey`))"
+                )
+            }
+        }
+
+        /**
          * Explicit non-destructive Room migrations.
          *
          * Destructive fallback (`fallbackToDestructiveMigration`) is intentionally disabled so
@@ -159,7 +179,8 @@ abstract class AppDatabase : RoomDatabase() {
          * `lastReadAt`, `lastReadPage`, `totalPages`, and cached PDF pointers). Any future
          * version bump MUST append a tested [Migration] here.
          */
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+        val ALL_MIGRATIONS: Array<Migration> =
+            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
 
         private val SECURE_DELETE_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
