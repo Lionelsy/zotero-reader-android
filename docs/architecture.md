@@ -115,7 +115,7 @@ SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退�
 
 页面落定后，`MainViewModel.onPdfPageChanged` 写入 `attachments.lastReadPage` / `totalPages`，下次全新打开从该页开始；Activity 重建或阅读器内“重新下载”不是全新打开，会话会报告最新的落点。退出、切换附件或重载时会先 flush 当前页。
 
-`MainActivity` 声明 `configChanges`，折叠/旋转不重建 Activity；深色模式、字体大小或语言变化仍会重建，阅读器靠 `hasLanded` 落到最新页、缩放回 1x。Zotero Key、粘贴的回调 URL 和备份口令是普通 `remember`，不会进 Activity 的 saved instance state；Client ID 与 base path 等非敏感草稿才用 `rememberSaveable`。
+`MainActivity` 声明 `configChanges`，折叠/旋转不重建 Activity；深色模式、字体大小或语言变化仍会重建，阅读器靠 `hasLanded` 落到最新页、缩放回 1x。应用语言在 Android 13 及以上由 `LocaleManager.applicationLocales` 保存：`AppLanguageApi33` 只在 SDK ≥ 33 时加载，清单里的 `android:localeConfig` 指向 `res/xml/locales_config.xml`，声明 zh-CN 与 en，系统设置的应用信息页因此也会出现「应用语言」；Android 12 及以下没有这个 API，设置行只显示说明并保持禁用。语言不在 `configChanges` 里，所以切换后 Activity 会重建并按新的应用语言重新解析文案。Zotero Key、粘贴的回调 URL 和备份口令是普通 `remember`，不会进 Activity 的 saved instance state；Client ID 与 base path 等非敏感草稿才用 `rememberSaveable`。
 
 ## 4. 附件匹配与缓存复用
 
@@ -181,7 +181,9 @@ Room 数据库 `zotero_od.db` 当前 schema 版本 4，十张表：`collections`
 
 FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`hasCachedPdf`）只对同步批次触达的 item 增量维护；显式全量重拉，以及 v4 升级后的那一次重建，才会全量重建 FTS。迁移是非破坏性的：`AppDatabase` 显式注册 `MIGRATION_1_2`、`MIGRATION_2_3`、`MIGRATION_3_4`，`fallbackToDestructiveMigration` 被刻意禁用；不要用“删库重建”换 schema。`MIGRATION_3_4` 重建的是派生索引 `item_fts`，不丢用户状态。
 
-本地库**不做应用层加密**：没有 SQLCipher 一类的依赖，依赖 Android 应用沙盒与系统文件级加密；连接打开时执行 `PRAGMA secure_delete = ON`，减少删除后的页残留，但不等于给数据库加密。Zotero Key、OneDrive 令牌和账号资料不在数据库里，而在 Keystore 保护的 `EncryptedSharedPreferences` 中。配置备份是另一条路径：PBKDF2-HMAC-SHA256 + AES-256-GCM 的加密容器，只含 Zotero 凭据、OneDrive Client ID/刷新令牌与账号资料、云端路径和四项阅读偏好，不含文库、笔记、批注、阅读进度或 PDF。
+本地库**不做应用层加密**：没有 SQLCipher 一类的依赖，依赖 Android 应用沙盒与系统文件级加密；连接打开时执行 `PRAGMA secure_delete = ON`，减少删除后的页残留，但不等于给数据库加密。Zotero Key、OneDrive 令牌和账号资料不在数据库里，而在 Keystore 保护的 `EncryptedSharedPreferences` 中。配置备份是另一条路径：PBKDF2-HMAC-SHA256 + AES-256-GCM 的加密容器，格式版本 2；默认含 Zotero 凭据、OneDrive Client ID/刷新令牌与账号资料、云端路径和四项阅读偏好；导出时勾选「包含本地阅读进度」还会带上条目 key 与已读标记/最后阅读时间、附件 key 与页码/总页数、折叠与固定分组 key（只有标识符、数字和布尔值），不含文库、笔记、批注或 PDF。版本 1 的旧备份仍可导入，未勾选时写出的仍是版本 2、不带 `progress` 段。
+
+阅读进度的恢复由 `ReadingProgressRestore` 负责，它是应用级单例，不随发起导入的界面销毁，也不放进数据库。导入写完配置后调用 `restore`：先比较备份的 `zotero.userId` 与当前账号（两者都 trim，空值不匹配），不一致返回 `ForeignAccount`，不写任何进度，也不写暂存；一致则立刻把备份的折叠/固定分组 key 与本机偏好取并集、保存并发布到界面，再逐行处理条目与附件。写入只发生在本地 `lastReadAt == 0` 或 `lastReadPage == 0` 的行，SQL 的 `WHERE` 会再检查一次；本机已有进度的行保留原值，也算已匹配。文库还没有的行（`getItemsWithReadState` 与 `getAttachmentPageStates` 查不到）写进 `filesDir/imported-reading-progress.json`：文件带备份账号 ID，先写临时文件再改名，不是数据库表，也不在 cacheDir，清除缓存不会删掉它。一次同步成功完成、`COMPLETED` 上报之前，`ZoteroSyncRepository` 通过 `onSyncCompleted` 回调再跑同一段逻辑，只保留仍未匹配的 key，全部匹配后删除文件；账号在导入后改变时直接删除暂存。导入的配置不带 Key 时不会切换账号，进度按当前账号判断。恢复失败只体现在 `ReadingProgressRestoreReport`（导入结果显示「阅读进度没有恢复」），不会让导入或同步失败；「清除全部数据」和换账号确认后的清库也会删除暂存文件。
 
 ## 6. 清除全部数据
 
