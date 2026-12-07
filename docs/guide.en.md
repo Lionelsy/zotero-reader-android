@@ -1,0 +1,129 @@
+# Zotero Reader User Guide
+
+This guide is for people who have installed Zotero Reader and plan to read with it over the long term. It does not explain how the project is implemented; it answers the practical questions that come up in use: how sync works, where PDFs are stored, what is lost when you uninstall or change phones, how to carry your configuration over, and what happens when you change Zotero accounts. For first-time setup, see "Setup paths" in the [README](../README.en.md).
+
+## How sync works
+
+### Day-to-day sync pulls only changes
+
+When you tap **Sync now**, the app fetches only collections, items, attachments, notes, and annotations that changed since the last successful sync; unchanged content is not fetched again. Sync itself does not download PDFs; a PDF is fetched only when you open an item or explicitly cache a collection for offline use.
+
+The first sync is a full sync: N in the progress display is the total number of Zotero objects (papers, attachments, notes, and annotations), not the number of papers. A large library may take several minutes. Sync does not depend on the screen you have open, and a foreground service runs and shows progress during it. On Android 13 and later, if notifications are not allowed in system settings, the notification shade does not show progress, but sync continues normally. By design, the app can keep working when you switch to another app, but it is safest to stay in the foreground during the first sync of a large library.
+
+### Failures do not lose progress
+
+Each batch of changes is saved on your phone before sync moves on, and sync never moves backward. Whether the network drops, the server returns an error, requests are rate-limited, or the process is killed mid-sync, everything already saved and sync's progress are kept. The failure reason appears in the error strip at the top of the list, in the sidebar, and in Settings.
+
+**Retry** on the error strip runs the failed operation again: an incremental sync continues from where it stopped, while a failed full re-fetch starts over from the beginning. Saved batches are not lost by retrying.
+
+### Re-fetching everything
+
+Use this only when items are missing or the data is clearly wrong. **Re-fetch everything** in Settings goes through collections, items, and deletion records again from the beginning and refreshes the local library data. It fetches metadata only, does not re-download PDFs, and may take several minutes. It does not reset where sync has reached; after it finishes, the next **Sync now** is still incremental.
+
+If a re-fetch fails, **Retry reruns it from the beginning**, not from the failure point; the failure message says so as well. While a re-fetch is unfinished, ordinary sync can still fetch only changes and is never blocked, but the error strip keeps the reminder that the re-fetch has not finished. Any sync failure during this period is reported as a failure of this re-fetch, and **Retry** always reruns the full re-fetch.
+
+To abandon the re-fetch, tap **Discard re-fetch** on the error strip: the reminder is cleared, and content already saved stays on your phone. If you need to finish the re-fetch later, use **Re-fetch everything** in Settings again. If the process is killed and you reopen the app, **Retry** still reruns the full re-fetch from the beginning as long as the re-fetch has not been discarded.
+
+### Rate limiting, backoff, and retry
+
+When Zotero asks the app to wait through `Retry-After` or `Backoff`, the app backs off and retries automatically, and the progress bar shows "Retrying (attempt N); resuming in M seconds…". If the server-requested cooldown exceeds 60 seconds, the app reports an error instead of silently shortening the wait. Do not tap sync repeatedly or kill the process; wait for the cooldown to end and try again.
+
+## Where PDFs come from and how the cache is counted
+
+There are two sources for PDFs; you can configure one or both:
+
+- **OneDrive**: the app looks up files by attachment key under the root path you configure (default `Zotero/storage`), and downloads them on demand.
+- **Local folder**: grant access to the `Zotero/storage` directory on your phone through the system file picker; when you open a PDF, the app copies it from the local folder first, using no mobile data.
+
+| Source | File the app opens | Counts toward the cache |
+| :--- | :--- | :--- |
+| OneDrive | A copy in the app-private cache | Yes |
+| Local folder (system file picker) | A copy in the app-private cache (copied from the original) | Yes; the original is untouched |
+| External reader (file not in the cache directory) | A temporary preview copy in the app-private cache | Yes |
+
+- There are five cache limits: `500MB`, `1GB`, `2GB` (default), `5GB`, and `unlimited`. When the limit is exceeded, the app first removes leftover files in the cache that have no record, then deletes cached PDFs, starting with the least recently opened one; a PDF just downloaded or copied is not deleted by that cleanup.
+- Opening a PDF, completing a download, and completing a local copy all update the "last opened" time. OneDrive downloads and local copies write to a temporary file first and replace the final file only on success, so a partial file is never treated as a complete PDF.
+- **Clear offline cache** deletes only PDFs in the app cache (including temporary copies for external readers) and updates attachments so they no longer show as cached. Bibliographic data, notes, annotations, reading progress, credentials, and local folder access are all kept.
+- **Cached offline** counts PDFs in the app cache. Copies made from a local folder are already in the cache, so they also appear in this view; the original files in `storage` are not counted in the app cache and are not deleted by **Clear offline cache**.
+- If local folder access becomes invalid or the folder is moved, opening a PDF uses only copies already in the cache; with no cached copy, the app asks you to re-select the folder and does not switch to OneDrive automatically. When OneDrive is signed in, **Re-download** in the attachment menu accesses OneDrive; when only a local folder is configured, it re-reads only the local folder.
+- The app first looks for the exact path `<root>/<attachmentKey>/<filename>` in OneDrive; if that is not found, it lists only the `<root>/<attachmentKey>` level, ignores hidden, temporary, and empty files, and accepts only a PDF that uniquely matches the Zotero file name. If several similar files exist, it reports "Attachment match failed" rather than picking one arbitrarily. The safest approach is to keep the file names in OneDrive identical to the Zotero attachment file names.
+
+## What uninstall, upgrade, or clearing data loses
+
+| Operation | Library / notes / annotations | Reading progress (read status, page) | Offline PDFs | Credentials / folder access |
+| :--- | :--- | :--- | :--- | :--- |
+| In-place upgrade with the same signature | Kept | Kept | Kept | Kept |
+| Overwrite install with a different signature | Install fails; after manual uninstall the library and notes are lost (they can be synced again) | Lost | Lost | Export a Configuration backup before uninstalling to restore the key, sign-in, and preferences; the local folder must be authorized again |
+| Uninstall the app | Deleted | Deleted | Deleted | Deleted; original files in `storage` are kept |
+| Settings **Clear all data** | Deleted | Deleted | Deleted | Deleted; reading preferences are kept |
+| Settings **Clear offline cache** | Kept | Kept | Deleted | Kept |
+
+- **An in-place upgrade** requires the same package name, the same signing certificate, and a version that is not lower. When these are met, Android keeps the app-private data, and local fields such as reading progress are not cleared.
+- A different signature cannot be installed over the existing app: the system reports an install failure. First export a **Configuration backup** in Settings, then uninstall the old package, install the new one, and import the backup. Exporting before uninstalling restores the key, OneDrive sign-in, and reading preferences; the library, reading progress, and downloaded PDFs still need to be synced or downloaded again.
+- **Uninstalling deletes the app-private directory**: the local library (including notes and annotations), PDF cache, encrypted key and OneDrive tokens, and local folder access are all deleted. Original files in the `storage` directory, the Zotero cloud library, and OneDrive files are unaffected.
+- **There is no cloud backup**: the app disables Android cloud backup and device transfer, so local reading progress cannot be recovered after uninstalling or changing phones. The only thing you can carry over is a configuration backup exported manually from Settings.
+- **Clear all data** deletes credentials, the OneDrive Client ID (Azure app ID) and path, local folder access, the local library, and downloaded PDFs, but keeps reading preferences such as the cache limit, night inversion, and screenshot protection, as well as the crash diagnostic record `last_crash.txt`. Clearing runs in the background; if the process is killed and the operation is interrupted, the next launch finishes it and notifies you. If a step fails or is aborted, the app lists the steps that did not finish but does not retry them automatically at the next launch. To delete the crash diagnostic record, use **Clear** on the **Recent crash diagnostics** card in Settings, or clear the app's storage in system settings.
+- **If an install fails, read the message first**: do not uninstall immediately when the signature does not match or the version is lower; export a configuration backup first, then decide whether to uninstall or switch packages.
+
+## Configuration backup (reinstall / new device)
+
+Open **Settings → Configuration backup (reinstall / new device)**. It backs up only the configuration that a re-sync cannot recover; it is not a full data export.
+
+| Item | Contents |
+| :--- | :--- |
+| Included | Zotero API key, userId / username, read-only verification result; OneDrive Client ID, cloud path, sign-in refresh token, account email / display name; reading preferences (cache limit, automatic tags, night inversion, screenshot protection) |
+| Not included | Library, notes, annotations, reading progress, downloaded PDFs, local folder (SAF) access |
+| Format | A password-encrypted `.zoterood` file; whether it can be opened depends on the password |
+| Password | At least 8 characters, entered twice when exporting; not stored, and cannot be recovered if forgotten |
+| Saved to | The system file picker, at a location you choose; the app never uploads it automatically |
+
+In the backup, **automatic tags** are the keywords Zotero extracts from items, shown in the sidebar; **Screenshot protection**, when enabled, blocks screenshots and screen recording. Both are in **Reading, cache, and security** in Settings.
+
+- **Export**: enter and confirm a password, then choose where to save the file. The file contains long-lived credentials (the Zotero key and OneDrive refresh token): anyone who obtains the file and knows the password can use the key to access your library and can view the files in your OneDrive with read-only access. Use a strong password that you use only here, and keep the file and the password separate.
+- **Import**: select a backup file and enter the same password; this replaces the current Zotero key, OneDrive sign-in, and reading preferences.
+    - If the backup belongs to the same Zotero account as the current one (or this device has no key yet), the local library, read statuses, reading positions, and downloaded PDFs are kept; only when the backup's cache limit is smaller are PDFs over the limit evicted automatically.
+    - If the backup belongs to another Zotero account, a dialog explains this after decryption; only after you confirm does the app clear the previous account's local library, read statuses, reading positions, and downloaded PDFs, then import. Read statuses and reading positions are stored only on this device and cannot be recovered after clearing; if you cancel, nothing changes.
+- A restored OneDrive sign-in takes effect immediately, without restarting the app; local folder access must be selected again in the system picker.
+- A wrong password or corrupted ciphertext produces "The password is wrong or the backup file is corrupted"; a file that is not a backup from this app, is incomplete, or has an invalid header produces a different message.
+- A normal overwrite install with the same signature does not require a backup; you need to restore from one only after uninstalling, installing with a different signature, or using **Clear all data**.
+
+## What happens when you change Zotero accounts
+
+- When you verify a new key in Settings, if it belongs to a different Zotero user, the app does not save it right away; it first explains the consequences in a dialog: the previous account's local library, read statuses, reading positions, and downloaded PDFs on this device will be cleared. It saves the new key only after you confirm, and the next **Sync now** then runs a full sync for the new account.
+- Read statuses and reading positions are stored only on this device and cannot be recovered after clearing; items, notes, annotations, and PDFs can be synced and downloaded again for the new account.
+- If you cancel, the new key is not saved, and the existing configuration and local data are unchanged.
+- You cannot change the key while a sync is in progress.
+- Importing another account's configuration backup works the same way: the app asks for confirmation first and clears the previous account's local data only after you confirm; for the same account, or if this device has no key yet, there is no confirmation and nothing is cleared.
+
+## What data is on the device and what is in the cloud
+
+- Zotero's cloud stores items, collections, tags, notes, and annotations; the app syncs a read-only copy to the phone, and all edits are still made in Zotero.
+- The app does not download PDF files from Zotero; PDFs are read from OneDrive or a local folder only, and once fetched they are placed in the app-private cache. OneDrive files and original files in `storage` are never modified.
+- Read statuses, the last page read, and the last opened time are stored only on this device. Zotero has no such fields, so they cannot be recovered after uninstalling, changing Zotero accounts, or using **Clear all data**.
+- The Zotero API key is sent only to Zotero as an authorization header; OneDrive access and refresh tokens are sent only to Microsoft's sign-in service and Graph; the local library and reading progress are never uploaded.
+- When signing in to or refreshing OneDrive, the app checks the authorization scopes Microsoft returns; if they go beyond `Files.Read`, `User.Read`, and `offline_access`, it neither saves nor uses that token set, and it asks you to revoke the authorization on your Microsoft account's "Apps and services" page and sign in again.
+- A configuration backup carries only credentials and reading preferences; it does not include the library, notes, annotations, reading progress, or PDFs, which must be synced or downloaded again.
+
+## Opening and reading PDFs
+
+- The first time you open a given PDF, the app downloads it from OneDrive or copies it from the local folder; after that it prefers the cache. Cached files also open without a network connection. Collection offline caching also fetches files in advance, so you do not need to open each one.
+- When an item has multiple PDFs, the detail page and the reader list the file names line by line, along with statuses such as "Current", "Downloading", "Download failed", "Available offline", and "Last read page N", and you choose; the app does not guess "the first one" by default.
+- Only when an item has exactly one bilingual PDF (file name containing `_zh-CN_dual`, or tagged `BabelDOC_translated`) and exactly one ordinary PDF does the reader show the **Bilingual** switch, which lets you switch between the two PDFs while preserving the current reading position as far as possible. Other combinations (scans, supplementary material, multiple versions) do not show this switch.
+- A password-protected PDF cannot be opened in the built-in reader; use **Open with external reader** in the attachment menu. If a PDF is corrupted or was downloaded incompletely, tap **Re-download**.
+- The reader supports zoom, two-page spread, night inversion, and page memory; in a sufficiently wide window, you can put notes and annotations in a split view next to the PDF. The reading position is preserved when the system dark mode, font size, or language changes.
+- **Mark as read** on the detail page only changes the local read status and is not written back to Zotero; the **Unread**, **Recently read**, and **Cached offline** views are all based on these local records.
+
+## Collection offline cache
+
+Here, "collection" refers to a collection in your personal library, not a group library.
+
+- In the menu of a collection in the sidebar, tap **Cache this collection's PDFs for offline use**; the app processes the attachments in that collection one by one and shows progress and a cancel button at the top of the list.
+- Offline caching also works when only a local folder is configured: attachments not present locally are recorded as failed and the rest are still processed, so the whole batch does not stop just because OneDrive is not signed in.
+- The cache is subject to the cache limit in Settings. PDFs cached for offline use that have never been opened are evicted first, and PDFs you have actually read are evicted after them; offline caching itself does not mark items as read or change the last page read.
+- When it finishes, a one-line summary reports how many are available offline, how many were evicted by the limit, and how many failed. Evicted files are fetched again when you open them.
+
+## Still have questions
+
+- For quick fixes to common problems, see the [README FAQ](../README.en.md#frequently-asked-questions).
+- For permissions, where data is stored, and the security boundaries, see [PRIVACY.md](../PRIVACY.md) (currently in Chinese).
+- For private reporting of security vulnerabilities, see [SECURITY.md](../SECURITY.md) (currently in Chinese).

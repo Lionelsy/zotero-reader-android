@@ -1,243 +1,121 @@
-# Zotero Reader（Android）
+[English](README.en.md) | 简体中文
 
-非官方、只读的 Zotero 阅读客户端：从 Zotero 个人库同步书目、笔记和批注，PDF 按需从 OneDrive 或手机本地文件夹读取。应用没有自有服务器；对 Zotero 只发 `GET`，对 OneDrive 只申请 `Files.Read`、`User.Read` 与 `offline_access`，没有写权限，不会修改或删除云端资料。
+# Zotero Reader
 
-> **当前状态：技术预览，未发布。** 当前版本 `1.0.1`（`versionCode 2`；唯一来源是根目录 `version.properties`）。没有正式签名包和公开下载链接，也没有真机或模拟器验证。下面的步骤适用于本仓库构建出的 APK，不构成发布承诺。系统要求 Android 8.0（API 26）及以上。
+在 Android 手机上，以只读方式浏览自己的 Zotero 文库、笔记和 PDF。
 
-## 界面语言
+Zotero Reader 是非官方、只读的 Zotero 客户端：从 Zotero 个人库同步书目、笔记和批注，PDF 按需从 OneDrive 或手机本地文件夹读取。应用没有自有服务器，也不运营账号系统；请求直接发往 Zotero、Microsoft 和 GitHub，你用自己的 Zotero API Key 与自建 Azure 应用登录。
 
-界面跟随系统语言：系统语言是中文时显示中文，是英文时显示英文；目前没有应用内语言切换。中文是默认资源（`app/src/main/res/values/`），英文在 `app/src/main/res/values-en/`；其他系统语言会回退到中文默认资源。英文界面的实际排版尚未在真机或模拟器验证。
+> **状态：** 首个版本尚未发布，也没有在真机上系统验证。现在可以从源码构建，或等第一个 Release。
 
-隐私政策（`PRIVACY.md` 与随包副本）和 `NOTICE` 是法律与许可文本，目前只有中文，不随界面语言切换；是否提供英文版由维护者决定（`docs/decisions.md` H-39）。是否增加应用内语言切换或在 Android 13 及以上的系统设置里列出应用支持的语言，登记为 H-40。
+## 功能
 
-超过 1 MB 的笔记被截断或省略内嵌图片时，提示文字随笔记一起保存，目前只有中文，英文界面下也显示中文（`docs/decisions.md` H-41）。
+- 只读同步 Zotero 个人文库：条目、多级分组（Zotero 分类）与标签、HTML 笔记、PDF 批注；日常同步只取变化。
+- 摘要、笔记和批注可以离线阅读；已经缓存的 PDF 断网也能打开。
+- PDF 按需取用：OneDrive 个人账户（只读），或手机上已有的 `Zotero/storage` 副本；原件不会被修改或删除。
+- 内置 PDF 阅读器：缩放、双页对开、夜间反色、页码记忆；同一文献恰好有一份文件名含 `_zh-CN_dual`（或带 `BabelDOC_translated` 标签）的双语 PDF 和一份普通 PDF 时，可一键在两份 PDF 之间切换并尽量保持阅读位置。
+- 分组批量离线缓存，缓存上限可选 500MB、1GB、2GB（默认）、5GB 或不限，超限时先清理最久未打开的 PDF。
+- 折叠屏和平板自适应单栏、双栏、三栏；阅读 PDF 时可以把笔记与批注分屏对照。
+- 视图包括全部文献、未读、最近阅读、已缓存离线、全部笔记；可搜索标题、作者、摘要、标签和笔记正文。
+- 配置备份：把 Zotero Key、OneDrive 登录和阅读偏好导出为密码加密的 `.zoterood` 文件，重装或换机后导入。
+- 界面跟随系统语言显示中文或英文；隐私政策和开源许可可以离线查看。
 
-## 3 分钟快速开始
+## 下载与安装
+
+- 目前没有发布版，需要自己构建 APK，见下文「从源码构建」；构建出的 debug 包可以直接安装。
+- 系统要求：Android 8.0（API 26）及以上。
+- 发布页：<https://github.com/Lionelsy/zotero-reader-android/releases>。第一个 Release 发布后从这里下载。
+
+## 三步上手
 
 三条路径共用 Zotero 文库配置；本地文件夹和 OneDrive 只解决「PDF 从哪里读」，不能替代文库同步。
 
-| 你想读 | 走哪条 | 额外准备 |
+| 你想读 | 需要做什么 | 额外准备 |
 | :--- | :--- | :--- |
 | 摘要、笔记、批注 | **A（必做）** | Zotero 只读 API Key |
-| 手机里已有的 PDF | **A + B** | 一份 `Zotero/storage` 本地副本 |
-| OneDrive 里的 PDF | **A + C** | 自建 Azure 应用并填写 Client ID |
-
-「3 分钟」指 A 的配置；首次同步和 C 的 Azure 注册另计。
+| 手机里已有的 PDF | **A + B（可选）** | 一份 `Zotero/storage` 本地副本 |
+| OneDrive 里的 PDF | **A + C（可选）** | 自建 Azure 应用并填写 Client ID |
 
 ### A. Zotero 文库与笔记（必做）
 
-1. **安装 APK。** 仓库默认没有 release keystore，`assembleRelease` 产出未签名 APK，不能安装；debug 构建可以直接安装。只有维护者在本地提供 `keystore.properties` 时才会生成签名 release 包（仍不是公开发布包；用 Docker 构建时这条路目前走不通，见文末「构建与产物」）。若手头还没有 APK，先按文末「构建与产物」生成。
-   ```bash
-   adb install -r app/build/outputs/apk/debug/app-debug.apk
-   ```
-2. **创建只读 Key。** 打开 <https://www.zotero.org/settings/keys/new>：
-   - `Key Description` 任意填写，例如 `Android Reader`；
-   - Personal Library 只勾 **`Allow library access`** 和 **`Allow notes access`**；
-   - **不要勾 `Allow write access`**；Default Group Permissions 保持 `None`；
-   - 点 **Save Key**，复制只显示一次的 Key。
-3. **在 App 里保存并同步。** 首启卡片点 **「去粘贴 Key」**（或打开侧栏底部的齿轮 → **设置** → **Zotero 文库**），粘贴 Key → **验证并保存**。看到「已验证只读 Zotero API Key」后，点 **立即同步**。
-4. **等首次同步完成。** 首次同步是全量拉取：进度里的 N 是 Zotero 对象总数（论文 + 附件 + 笔记 + 批注），不是论文篇数；耗时取决于库大小和网络。同步在应用级作用域里运行，期间会启动一个前台服务（通知标题「正在同步 Zotero 文库」）保持进程存活，所以按设计可以退到后台；但这一行为和厂商系统对后台的限制都没有在真机验证，大库首次同步时留在前台最稳妥。中断后已写入的批次和水位会保留。
+1. 安装并打开 App。首启卡片点 **「去粘贴 Key」**；也可以从侧栏进入 **设置 →「Zotero 文库」**。
+2. 打开 <https://www.zotero.org/settings/keys/new>：描述随意填写；个人文库只勾 **`Allow library access`** 和 **`Allow notes access`**；**不要勾 `Allow write access`**；Default Group Permissions 保持 `None`；点 **Save Key**，复制只显示一次的 Key。
+3. 回到 App 粘贴 Key，点 **「验证并保存」**。看到「已验证只读 Zotero API Key」后，点 **「立即同步」**。
+4. 首次同步是拉全库：进度里的 N 是论文、附件、笔记和批注的总数，不是论文篇数。同步期间会运行前台服务并显示进度；Android 13 及以上如果没有允许通知，通知栏看不到进度，但同步照常进行。按设计可以退到后台；中断后已写入的批次和同步位置会保留，再点同步会接着拉取。
 
-同步完成后，摘要、笔记、批注都能离线阅读；PDF 还没有下载，需要继续选 B 或 C。
+同步完成后，摘要、笔记和批注都能离线阅读；PDF 还没有下载，需要继续选 B 或 C。
 
 ### B. 手机里已有的 PDF（本地文件夹，可选）
 
-前提：A 已完成。B 只改变 PDF 来源。
-
-1. 把 Zotero 数据目录中的 `storage` 文件夹复制到手机（FolderSync、Syncthing、USB 均可）。目录结构必须是：
-   ```text
-   storage/<附件Key>/<文件名>.pdf
-   ```
-   `<附件Key>` 是 Zotero 附件的 8 位 key，也就是 `storage` 下的子目录名。
-2. 在 App 中打开 **设置** → **OneDrive（PDF 云端存储）** 卡片，拉到卡片底部，点开 **「本地文件夹 PDF（可选）· 状态」** 这一行（`·` 后面是当前状态：`未配置`、`检查中`、`已连接`、`需处理` 或 `未确认`）→ **选择文件夹**。
-3. **选 `storage` 目录本身**，不要选它的父目录 `Zotero`，也不要只选某个 `<附件Key>` 子目录。选错一层会出现「已授权」但打开 PDF 时找不到文件。
-4. 打开带 PDF 的文献。App 按 `<所选目录>/<附件Key>/<文件名>` 查找；文件名仅有大小写或 NFC 差异且候选唯一时也会匹配。找到后会把文件**复制**到 App 私有缓存 `files/pdf_cache/<附件Key>/`，再交给阅读器。**原文件只读，App 不修改、不删除。**
-5. 这份副本**计入 App 缓存，并参与 LRU 清理**——本地文件夹省流量，但不省手机空间。权限失效时设置页会提示重新选择；此时打开 PDF 只用已经复制到缓存的副本，没有缓存就提示重新选择文件夹，不会自动改从 OneDrive 下载。
+1. 把 Zotero 数据目录里的 `storage` 文件夹复制到手机（FolderSync、Syncthing、USB 均可），目录结构必须是 `storage/<附件Key>/<文件名>.pdf`；`<附件Key>` 就是 Zotero 附件的 8 位 key。
+2. 打开 **设置 →「OneDrive（PDF 云端存储）」** 卡片。这张卡片同时管理 OneDrive 和本地文件夹；拉到卡片底部，点 **「本地文件夹 PDF（可选）· 状态」** 这一行，再点 **「选择文件夹」**。
+3. 选 `storage` 目录本身，不要选它的父目录 `Zotero`，也不要只选某个 `<附件Key>` 子目录。
+4. 打开带 PDF 的文献。App 会把文件复制到应用私有缓存后再阅读；原文件只读，不会被修改或删除。这份副本计入缓存，也参与按上限清理。
 
 ### C. OneDrive 里的 PDF（可选）
 
-前提：A 已完成，并有一个**个人 Microsoft 账户**。C 需要一次性注册 Azure 应用（通常 5–10 分钟），之后登录约 1 分钟。
+前提：有个人 Microsoft 账户；工作或学校账户会登录失败。需要一次性注册 Azure 应用（通常 5–10 分钟），之后登录约 1 分钟。
 
-1. **注册公共客户端应用。** 用个人 Microsoft 账户登录 <https://portal.azure.com/>：
-   - 进入 **Microsoft Entra ID** → **应用注册** → **新注册**；
-   - 名称任意；**受支持的账户类型**选择 **「仅个人 Microsoft 账户」**；
-   - **重定向 URI** 平台选 **「公共客户端/本机（移动和桌面应用程序）」**，值精确填写：
-     ```text
-     zoterood://oauth/callback
-     ```
-   - 点 **注册**，在「概述」页复制 **应用程序(客户端) ID**。不要创建 Client Secret。
-2. **在 App 里连接。** **设置** → **OneDrive（PDF 云端存储）**：
-   - 粘贴 **Azure 应用 ID（Client ID）**；
-   - **OneDrive 里的 PDF 文件夹** 默认是 `Zotero/storage`，按你的实际目录修改；
-   - 点 **登录 OneDrive**，在系统浏览器登录个人账户并同意只读授权。成功后回到 App，卡片会显示已连接账号（邮箱或显示名）。
-3. **路径规则。** App 先按下面的精确路径取文件：
-   ```text
-   <OneDrive 根路径>/<附件Key>/<文件名>
-   ```
-   默认即 `Zotero/storage/<附件Key>/<文件名>`。如果这个路径 404，App 只列出 `<根路径>/<附件Key>` 这一层，忽略 `.zotero-*`、`.DS_Store`、空文件名和 0 字节文件，只接受与 Zotero 文件名**唯一匹配**的 PDF；有多个相近文件时会报「附件匹配失败：文件夹里有多个相近文件，无法确定是哪一个」，不会随便挑一个。最稳妥的做法是让 OneDrive 中的文件名与 Zotero 附件文件名一致。
-4. **浏览器没有自动跳回 App。** 在等待面板点 **「换浏览器」** 选 Chrome 或 Edge；或者复制地址栏里以 `zoterood://oauth/callback` 开头、同时含 `code=` 与 `state=` 的整段 URL，展开 **「登录后没有自动跳回 App？」** → 粘贴 → **完成登录**。登录会话只有 10 分钟，过期需重新发起。这段 URL 含一次性授权码，**不要发给他人**；如果地址栏里根本没有 `code` / `state`，说明浏览器没有把授权码交出来，请换浏览器重试。
-5. OneDrive 只支持**个人 Microsoft 账户**；工作或学校账户会登录失败。
+1. 用个人 Microsoft 账户登录 <https://portal.azure.com/>，进入 **Microsoft Entra ID → 应用注册 → 新注册**。
+2. 名称任意；**受支持的账户类型**选择 **「仅个人 Microsoft 账户」**。
+3. **重定向 URI** 平台选 **「公共客户端/本机（移动和桌面应用程序）」**，值精确填写 `zoterood://oauth/callback`，然后点 **注册**。
+4. 在「概述」页复制 **应用程序(客户端) ID**。不要创建 Client Secret。
+5. 回到 App 的 **设置 →「OneDrive（PDF 云端存储）」**：粘贴 Client ID；**「OneDrive 里的 PDF 文件夹」** 默认是 `Zotero/storage`，按实际目录修改；点 **「登录 OneDrive」**，在系统浏览器登录并同意只读授权。成功后卡片会显示已连接账号。
+6. 浏览器没有自动跳回 App：在等待面板点 **「换浏览器」** 选 Chrome 或 Edge；或复制地址栏里以 `zoterood://oauth/callback` 开头、同时含 `code=` 与 `state=` 的整段 URL，展开 **「登录后没有自动跳回 App？」**，粘贴后点 **「完成登录」**。登录会话只有 10 分钟，这段 URL 含一次性授权码，不要发给他人。
 
-## 文件、缓存与离线
+路径规则：App 先按 `<OneDrive 根路径>/<附件Key>/<文件名>` 精确查找；文件名不一致时只接受与 Zotero 文件名唯一匹配的 PDF，有多个相近文件会报「附件匹配失败」，不会随便挑一个。
 
-| 来源 | App 实际打开的文件 | 计入缓存 |
-| :--- | :--- | :--- |
-| OneDrive | `files/pdf_cache/<附件Key>/<文件名>` | 是 |
-| 本地文件夹（SAF） | `files/pdf_cache/<附件Key>/<文件名>`（从原件复制） | 是；原件不动 |
-| 外部阅读器（文件不在缓存目录时） | `files/pdf_cache/external_preview/<文件名>` | 是 |
+## 隐私与权限
 
-- 缓存上限五档：`500MB` / `1GB` / `2GB`（默认）/ `5GB` / `不限`。超过上限时，先清理数据库中未登记的孤儿文件，再按附件的 `lastOpenedAt` 从最久未打开的开始删除；下载或 SAF 复制完成后的那次清理会跳过刚完成的附件。
-- 打开 PDF、下载完成、SAF 复制完成都会更新 `lastOpenedAt`。OneDrive 下载和 SAF 复制先写 `.part` 临时文件，成功后再原子替换，避免半截文件被当成完整 PDF。
-- **清空离线缓存**只删除 `files/pdf_cache/` 下的文件（含 `external_preview/`），重置附件缓存标记；书目、笔记、批注、阅读进度、凭据和本地文件夹授权都保留。
-- 「已缓存离线」统计的是 App 缓存中的 PDF；通过 SAF 复制进来的副本已经进入缓存，因此**也会出现在该视图中**。SAF 目录里的原文件始终不计入 App 空间，也不会被「清空离线缓存」删除。
+- 没有自有服务器，也没有广告、统计或第三方崩溃上报；文库数据只在手机、Zotero 和 OneDrive 之间流转。
+- 对 Zotero 只发 `GET`，不会创建、修改或删除条目、笔记、批注或附件记录。
+- OneDrive 只申请两项数据读取权限（`Files.Read`、`User.Read`）和一项保持登录的 `offline_access`；服务端的 `Files.Read` 覆盖整个个人 OneDrive，应用代码只访问你配置的路径。
+- 应用只声明联网、前台服务与通知权限；本地文件夹通过系统文件选择器授权，不申请存储权限。
+- Zotero API Key 和 OneDrive 令牌用 Android Keystore 加密保存；本地文库和 PDF 缓存没有应用层加密，依赖 Android 应用沙盒。
+- 只有你在设置页点「检查更新」时，应用才向 GitHub 发送一次不带凭据的请求。
 
-## 同步、失败与重试
+详见 [PRIVACY.md](PRIVACY.md)。
 
-- **增量同步**：日常点 **立即同步**，只请求上次成功水位（`since`）之后发生变化的条目，每 50 个 key 一批取详情。没有变化时不会重复拉取内容，同步本身也从不下载 PDF。
-- **失败不丢进度**：每批详情写入数据库后才推进水位，水位只前进、不后退。断网、429/503、服务端错误甚至同步中被杀进程，已写入的批次和对应水位都会保留；失败原因显示在列表顶部的红色错误条、侧栏和设置页。错误条上的 **重试** 会重放失败的那次操作：增量从当前水位继续，全量按全量重跑，已保存的批次不会丢。
-- **全量重建**：只在文献缺失或数据明显不对时使用。设置页的 **重新拉取全部** 会从版本 0 重放 `/collections`、`/items` 与 `/deleted`，重建本地索引；只拉元数据，不重新下载 PDF，可能持续几分钟。它不会重置已有水位，完成后下一次「立即同步」仍是增量。
-- **全量失败后的重试**：错误条上的 **重试** 会重放失败的那次操作——**全量失败仍按全量重跑**，增量失败仍是增量，已写入批次保留。全量重拉不保存进度，重试会从头开始，失败提示里也这样写；App 被杀后重开，错误条仍记得那一次是全量重拉，点 **重试** 依旧全量重跑。未完成的全量重拉不会自己消失：期间改点普通同步照常按增量运行、不会卡住，但错误条留着提醒「重新拉取尚未完成」，此时任何同步失败也都按这次重拉来报告，**重试** 一律续跑全量。想放下这次重拉就点错误条上的 **放弃重拉**：提醒清除，之后的同步与失败恢复平常的样子；已写入的内容不回退，需要完成重建时再到设置页点 **重新拉取全部**（`docs/decisions.md` H-42）。
-- **429 / 503**：Zotero 通过 `Retry-After` / `Backoff` 要求等待时，App 会自动退避重试；进度条会显示「正在重试（第 N 次），M 秒后继续…」。服务器冷却超过 60 秒时会直接报错，不会静默缩短等待。此时不要反复点同步或杀进程。
-- **换 Zotero 账号**：验证新 Key 时如果发现属于另一个 Zotero 用户，不会立刻保存，而是先弹窗说明后果；确认后才保存新 Key，并清空上一个账号的本地文库、已读标记、阅读位置和已下载的 PDF 缓存，再按新账号全量同步——这是避免串库的必要行为。已读标记与阅读位置只保存在本机，清空后无法恢复；取消则不保存新 Key，原有配置和本地数据不变。同步进行中不能更换 Key。
+## 已知限制
 
-## 卸载、升级与数据影响
+- 只同步 Zotero 个人库；群组文库不在本版范围。
+- OneDrive 只支持个人 Microsoft 账户，也没有内置公共 Client ID：每位用户都要自己注册 Azure 应用，工作或学校账户会登录失败。
+- 没有后台定时同步；同步、登录和下载都要在 App 内主动触发。大库首次同步和全量重建可能要几分钟。
+- OneDrive 的 `Files.Read` 在 Microsoft 服务端是整个个人 OneDrive 的读取权限，无法限制到单个子目录。
+- 本地文库和 PDF 缓存没有应用层加密；设备已 Root 或解锁 Bootloader 时，具备 root 权限的程序可能读取这些文件。
+- 内置阅读器不能解密受密码保护的 PDF，需要用外部阅读器打开。
+- 笔记超过约 1 MB 时会省略内嵌图片或截断尾部，并在笔记里插入提示；提示文字目前只有中文。
+- 「检查更新」只读取 GitHub 上已有的正式 Release；应用内不下载也不安装更新。
 
-| 操作 | 文库 / 笔记 / 批注 | 阅读进度（已读、页码） | 离线 PDF | 凭据 / 文件夹授权 |
-| :--- | :--- | :--- | :--- | :--- |
-| 同签名原位升级 | 保留 | 保留 | 保留 | 保留 |
-| 换签名覆盖（如 debug → 正式包） | 安装失败，必须先卸载 → 文库/笔记丢失（可重新同步） | 丢失 | 丢失 | 可用「配置备份」恢复 Key/登录/偏好；SAF 需重新授权 |
-| 卸载应用 | 删除 | 删除 | 删除 | 删除；SAF 原文件保留 |
-| 设置页「清除全部数据」 | 删除 | 删除 | 删除 | 删除；阅读偏好保留 |
-| 设置页「清空离线缓存」 | 保留 | 保留 | 删除 | 保留 |
+## 常见问题
 
-- **原位升级的条件**：`applicationId` 相同、签名证书相同、`versionCode` 不降低。满足时 Android 保留应用私有数据；Room 1→2、2→3 是非破坏性迁移，`isRead`、`lastReadPage` 等本地字段不会被清空。**注意：本项目还没有真机升级演练**，上表是 Android 安装机制与迁移代码的设计结论，不是实测结果。
-- **签名不同不能覆盖安装**：当前 debug 包使用 debug 证书；正式证书尚未提供，`assembleRelease` 默认产出未签名包。即使本地用 `keystore.properties` 临时签名，只要证书与已安装包不同，覆盖仍会报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。唯一路径是卸载后重装；卸载前先导出「配置备份」，可恢复 Key、OneDrive 登录与阅读偏好，但文库、阅读进度和已下载 PDF 仍需重新同步/下载。
-- **卸载会删除应用私有目录**：Room 文库（含笔记、批注）、`files/pdf_cache/`、加密保存的 Key 与 OneDrive 令牌、SAF 持久授权、`last_crash.txt` 都会删除。SAF 目录里的原文件、Zotero 云端文库、OneDrive 文件不受影响。
-- **安装失败先看错误码**：`INSTALL_FAILED_UPDATE_INCOMPATIBLE` 表示包名相同但签名证书不同；`INSTALL_FAILED_VERSION_DOWNGRADE` 表示新包 `versionCode` 更低。两者都不要直接卸载：先到设置页「配置备份（重装 / 换机）」导出加密备份，再卸载/换包/导入。
-- **没有云备份，但配置可手动加密导出**：`allowBackup=false`，`data_extraction_rules` 排除了云备份与设备到设备迁移。设置页「配置备份（重装 / 换机）」可把 Zotero API Key、userId / 用户名、只读校验结果、OneDrive 应用 ID / 云端路径 / 登录刷新令牌 / 账号显示信息，以及阅读偏好导出为密码加密的 `.zoterood` 文件，卸载、换签名或换手机后可导入恢复。密码至少 8 位，不会保存；文件用 PBKDF2-HMAC-SHA256（210,000 次）+ AES-256-GCM 加密。它**不包含**文库、笔记、批注、阅读进度、已下载 PDF 和本地文件夹（SAF）授权；文库/笔记/批注需重新同步，PDF 需重新下载，SAF 需重新授权，已读状态与上次页码无法恢复。备份含长期凭据，请与密码分开保管。
-- **「清除全部数据」不等于卸载**：它会删除凭据、Client ID、云端路径、SAF 授权、本地文库和 PDF，但保留缓存上限、夜间反色、防截屏等阅读偏好，也保留 `last_crash.txt`。清除在后台进行，开始前会在应用私有目录记一个“清除未完成”标记：进程被系统结束而中断时，下次启动会接着完成并提示这是上次没做完的清除；步骤失败或中止时，提示会列出没有完成的步骤，但不会在下次启动自动重试；标记写不进去时清除不会开始，界面保持原样；标记在清除完成后仍删不掉时，应用会提示下次启动将再清除一次。需要彻底删除崩溃记录时，用设置页崩溃卡片里的「清除」，或在系统设置中清除应用存储。
-
-## 配置备份（重装 / 换机）
-
-设置页 → **「配置备份（重装 / 换机）」**。它只备份“重新同步也拿不回来”的配置，不是完整数据导出。
-
-| 项 | 内容 |
+| 问题 | 简短回答 |
 | :--- | :--- |
-| 包含 | Zotero API Key、userId / 用户名、只读校验结果；OneDrive 应用 ID、云端路径、登录刷新令牌、账号邮箱 / 显示名；阅读偏好（缓存上限、自动标签、夜间反色、防截屏） |
-| 不包含 | 文库、笔记、批注、阅读进度、已下载 PDF、本地文件夹（SAF）授权 |
-| 格式 | `.zoterood` 文件，PBKDF2-HMAC-SHA256（210,000 次）派生密钥 + AES-256-GCM 认证加密；能否被解开取决于密码：太简单可能被猜出，忘记后无法恢复 |
-| 密码 | 至少 8 位，导出时输入两次；不保存，忘记后无法恢复 |
-| 保存位置 | 系统文件选择器，由你决定；App 不会自动上传 |
+| 同步后为什么打不开 PDF？ | 还没有配置本地文件夹（B）或 OneDrive（C）；文献信息和笔记不受影响。 |
+| OneDrive 提示找不到这个 PDF？ | 电脑端还没把附件传到 OneDrive，或根路径填错；核对 `Zotero/storage/<附件Key>/<文件名>`。 |
+| 提示「附件匹配失败」？ | 同一附件目录里有多个相近文件，或文件名与 Zotero 记录不一致；只留一个或改成与 Zotero 文件名一致。 |
+| 本地文件夹提示权限失效？ | 到设置页重新选择 `storage`；失效时只用已经缓存的副本，不会自动改从 OneDrive 下载。 |
+| PDF 受密码保护？ | 内置阅读器不解密，用附件菜单里的「用外部阅读器打开」。 |
+| 同步一直停在重试？ | 等自动退避完成，不要反复点同步；确认网络可达、Key 没有被撤销。 |
+| 重装或换手机怎么保留配置？ | 先导出配置备份，再在新安装里导入；文库和 PDF 要重新同步、下载。 |
+| 可以切换界面语言吗？ | 界面跟随系统语言，目前没有应用内切换。 |
 
-- **导出**：输入密码并确认 → 选择保存位置。文件含长期凭据（Zotero Key、OneDrive 刷新令牌），请与密码分开保管，不要上传到公开位置。导出对话框会先把这一点说清楚：备份里是长期有效的凭据，任何拿到这个文件又知道密码的人，都能用其中的 Key 访问你的 Zotero 文库，并以只读方式查看你 OneDrive 里的文件；请使用只用于此处的强密码。
-- **导入**：选择备份文件 → 输入同一密码。会覆盖当前的 Zotero Key、OneDrive 登录和阅读偏好。导入对话框同样先说明文件里是长期凭据，并提示导入后文件里仍有凭据、要继续与密码分开保管。
-  - 备份与当前是同一个 Zotero 账号（或本机还没有 Key）：本地文库、已读标记、阅读位置和已下载 PDF 都保留；只有备份里的缓存上限更小时，超出上限的 PDF 会被自动清理。
-  - 备份属于**另一个 Zotero 账号**：解密后会先弹窗说明，确认后才清除上一个账号的本地文库、已读标记、阅读位置和已下载 PDF，再导入。条目、笔记、批注和 PDF 可以按新账号重新同步、下载，但已读标记与阅读位置只保存在本机，清除后无法恢复；取消则不做任何更改。
-- 导入恢复的 OneDrive 登录在同一进程内即可使用，不需要重启 App。本地文件夹授权需在系统选择器里重新选择。
-- 错误密码、文件被篡改或不是本应用的备份，会统一提示「密码不正确，或备份文件已损坏」，不会进入解析流程。
-- 正常同签名覆盖安装不需要备份；只有卸载、换签名安装或「清除全部数据」后才需要从备份恢复。
+同步、缓存、备份与卸载的数据影响见 [使用说明](docs/guide.md)。
 
-## 常见故障
+## 从源码构建
 
-| 现象 | 处理 |
-| :--- | :--- |
-| 「需要先连接 PDF 来源」 | 还没配置 B 或 C；文献信息和笔记不受影响。 |
-| 「OneDrive 里找不到这个 PDF」 | 电脑端还没把附件传到 OneDrive，或根路径填错；核对 `Zotero/storage/<附件Key>/<文件名>`。 |
-| 「附件匹配失败：文件夹里有多个相近文件」 | 同一附件目录里有多个大小写/NFC 相近的 PDF；只保留一个，或改成与 Zotero 文件名一致。 |
-| 「附件匹配失败：只找到文件名不匹配的 PDF。实际候选：…」 | 文件名与 Zotero 记录不一致（例如 `Paper_v2.pdf` 对 `Paper.pdf`）；按提示核对实际候选并改名，或在详情页手动选择 PDF。 |
-| 本地文件夹提示权限失效 | 系统回收了 SAF 授权；到设置页 OneDrive 卡片底部的「本地文件夹 PDF（可选）」行点「重新选择文件夹」。 |
-| 「本地 PDF 文件不存在」 | 缓存被清空或被 LRU 淘汰；点附件菜单里的「重新下载」。 |
-| 「此 PDF 受密码保护」 | 内置只读阅读器不解密；用附件菜单的「用外部阅读器打开」。 |
-| 同步长时间停在重试 | 等自动退避完成，不要反复点同步或杀进程；确认 `api.zotero.org` 可达、Key 未被撤销。 |
+需要 JDK 17 和 Android SDK 35，或者只用 Docker 运行 `bash docker-build.sh`；debug APK 在 `app/build/outputs/apk/debug/app-debug.apk`。完整的环境、测试与产物说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 1.0.1 本轮变更（未发布）
+## 商标与非官方声明
 
-本轮相对 `1.0.0` 技术预览，重点是数据正确性、折叠屏 / 无障碍、性能和发布硬化。它是本地草稿轮次，没有 tag、GitHub Release 或商店提交。
+Zotero Reader 的源代码采用 Apache-2.0 许可，许可全文见 [LICENSE](LICENSE)。Zotero 是 Corporation for Digital Scholarship 的注册商标；本项目是第三方非官方客户端，与 Zotero 项目、Corporation for Digital Scholarship 及 Microsoft 均无隶属、赞助或背书关系，OneDrive、Microsoft 等名称归各自所有者。
 
-### 数据正确性
+## 文档
 
-- **分屏批注打开所属 PDF**：批注跳转按 `parentAttachmentKey` 找到批注所属的附件，不再跳到当前打开的“另一份”PDF；所属附件缺失时显示「批注所属 PDF 不可用」。只有已证明的双语配对切换才迁移页码。
-- **切换文献不再串上一篇**：详情页回调带选中项 key，切换后旧条目的点击、已读切换、下载状态不会作用到新条目；打开/切换 PDF 使用请求协调器，旧请求晚到的结果不能覆盖新会话。
-- **切换附件可取消**：A→B→C 或取消切换时，先作废旧请求并取消底层 OkHttp / SAF 阻塞读取；旧任务不会回写进度、会话或错误。
-- **本地文件夹状态说真话**：只有持久 SAF 授权或直接路径真实可读时才显示「已连接」；权限撤销显示「需处理」并提供「重新授权文件夹」，不会静默改走 OneDrive。
-- **离线/预取状态对应真实文件**：打开前核对缓存根目录、附件 key 目录、文件名、非空且非 `.part`；文件被外部删除或 LRU 淘汰后撤掉「已离线」徽标。预取成功数按最终可读文件结算，下载后又被清理的不算成功。
-- **相似文件名不再静默选错**：自动选择只接受 R1（NFC 精确）、R2（规范化唯一）、R3（同后缀且词干等价）。`Paper_v2.pdf` 对 `Paper.pdf` 这类仅词干包含关系不再自动打开，而是报「只找到文件名不匹配的 PDF」并列出实际候选；旧版本已缓存的相似名文件仍可离线复用，不会被强制重下或删除。
-- **多 PDF 入口列真实文件名**：详情页和阅读器在候选 ≥2 时逐行显示文件名与当前/下载中/失败状态，不再用「第一份 PDF」猜目标；双语胶囊只在已证明配对时出现。
-- **全量重拉失败后，重启仍按全量重试**：全量重拉不保存进度，失败提示写明「重试会从头开始」；这条记录与错误一起持久化，进程被杀后重开，错误条上的「重试」仍是一次全量重拉。普通同步不会替它收尾：照常按增量运行、不会卡住，但错误条留着，并且多一个「放弃重拉」，点了才清除。
-- **只配置本地文件夹时，分组离线缓存不再半途而废**：本地缺哪篇只记哪篇失败，继续缓存其余附件，不再把「尚未配置 OneDrive」当成整批中止的理由并引导去配置 OneDrive。
-- **预取不再把文件标成读过**：缓存超限时先淘汰从未打开过的副本，并保护阅读器当前显示的 PDF；真正读过的文献不会被预取文件挤掉。本地文件夹的副本也改为先按 Zotero 的 MD5（没有 MD5 时按声明大小）校验、通过后才替换缓存，「重新下载」修好的副本不会被下一次普通打开覆盖。
-
-### 折叠屏、无障碍与外观
-
-- **840dp 不再强行三栏**：三栏需要窗口宽度足够让详情保持 ≥400dp（约 ≥1002dp）；840–1001dp 沿用 839dp 的两栏 + 抽屉，避免详情从 478dp 突然压到约 238dp。宽屏仍可内联展开侧栏。
-- **双页对开**：窗口宽度 ≥840dp 且未打开笔记分屏时可用，按文献记住选择；折叠、分屏开关或模式切换时保持当前页码。
-- **分屏笔记按「文献 + 附件」记忆**：切换文献或 PDF 不再串用另一篇的选中笔记。
-- **焦点与 TalkBack**：全屏笔记/PDF 阅读器打开时把工作区移出无障碍树，关闭后焦点回到触发面板；PDF 页码、附件选择、分屏选中态增加可读标签与选中状态。
-- **笔记预览不抢手势**：详情里的内联笔记预览拒绝触摸事件，纵向滑动交给详情列表，首次快滑不会失效；需要交互时打开完整笔记阅读器。
-- **200% 字体**：详情标题/动作行按可用宽度换行，筛选胶囊改为最小 40dp 高度，不再因固定高度裁切文字；页码仍为 11sp，但提高了对比度；笔记 WebView 按系统字体比例设置 `textZoom`，200% 时正文重排而不是横向裁切。
-- **首启三路径分层**：Zotero 连接与同步是主按钮；OneDrive 和本地文件夹各自显示独立的连接状态与恢复动作，不再用「某个 PDF 来源已就绪」推断 OneDrive 已连接。
-- **英文与大字体排版**：详情页 Notes 副标题、附件状态行、下载失败详情、PDF 来源提示、详情/列表空态，以及设置页的备份按钮、缓存上限分段、安全姿态值、写权限徽章、同步页脚、侧栏快捷视图标签，都在放不下时改为换行、分行或滚动；中文默认字号下版式基本不变，只有三处不同：同步页脚两栏改为按 55/45 分宽，配置备份按钮的左右内边距统一为 12dp，360dp 手机上 OneDrive 写权限徽章会独占一行（这个分支只在旧版本遗留的登录状态下出现）。设置页未保存的 Client ID 与本地文件夹路径在 Activity 重建后保留；Zotero Key 与粘贴的回调 URL 不保留，和备份口令一样只留在内存里（它们是凭据，不写入系统保存的 Activity 状态）。
-- **同步通知**：正文可展开读完整进度；每次同步启动都会重新注册通知渠道，切换系统语言后下一次同步即更新渠道名称与说明。
-
-### 性能
-
-- **笔记全文搜索**：笔记列表搜索改到 SQLite 对整个 `notes.plainText` 匹配（仍只返回 500 字预览），超过 500 字的正文关键词也能命中；列表投影在同步批次期间合并，减少重复重组。
-- **阅读时不反复刷全库**：`items.lastReadAt` 只在打开、停留后和关闭时写入，不再每次翻页都让列表/侧栏投影失效；页码写入仍由阅读器防抖。
-- **PDF 首屏更快**：打开时先探测恢复页/可见页尺寸，再在后台探测邻近页，不再固定扫描封面 0..3 页；渲染任务取消后不把旧位图放进缓存、不淘汰新页位图。
-- **缓存校验更省 IO**：MD5 结果按“路径 + 大小 + mtime”记忆（默认 8 条），重复打开不重复整文件哈希；「已离线」探测只做轻量可读性检查，不哈希整个文件。
-- **批量下载更稳**：下载进度事件按字节/时间阈值合并；LRU 清理在提交后合并执行，避免每次下载都全盘扫描；同步期间的 collection/tag/笔记投影合并刷新。
-- 本轮没有引入全库 Paging、替换 FTS、Range 下载或分块渲染。
-
-### 配置备份与发布硬化
-
-- 新增设置页「配置备份（重装 / 换机）」：密码加密导出/导入 Zotero Key、OneDrive 登录与阅读偏好，详见上一节。
-- 版本号改由根目录 `version.properties` 提供，当前 `versionCode=2`、`versionName=1.0.1`；`app/build.gradle.kts` 在配置阶段读取并校验。
-- 新增可选 release 签名：根目录 `keystore.properties` 存在且四项齐全时启用 `signingConfigs.release`；文件不存在时仍产出未签名 APK，不破坏 CI。模板见 `keystore.properties.example`。
-- 许可证随包：根 `LICENSE`、`NOTICE` 与 `third_party/licenses/` 的全文复制到 `app/src/main/assets/licenses/`，设置页「隐私政策」卡片内新增「查看开源许可」，离线阅读；`release.yml` 会校验 APK 内文件与仓库源逐字节一致，并暂存 `LICENSE`/`NOTICE`/三份第三方文本/`SHA256SUMS.txt` 作为手工创建 GitHub Release 时的资产。
-- OneDrive 令牌只接受申请的三项只读权限：登录或刷新令牌时，如果 Microsoft 返回的权限范围超出 `Files.Read`、`User.Read`、`offline_access`，App 不保存、也不使用这组令牌，并提示撤销授权后重新登录；旧版本留下、当时被标为“检测到写权限范围”的登录（按旧版规则，即授权含 `Files.ReadWrite*` 或 `Files.Read.All`）会在启动时清除，带其他额外权限的旧登录不会被启动清除。OneDrive 客户端在网络层只放行 `GET`。详见「已知限制与发布状态」。
-- Android 权限清单删去 `ACCESS_NETWORK_STATE`（应用没有查询网络状态的代码），只声明 4 个平台权限；同步期间运行一个 `dataSync` 类的前台服务，见「已知限制与发布状态」与文末「Android 权限」。
-- 应用内提示更如实：首次同步提示不再承诺通知栏一定显示进度；配置备份的导出与导入对话框先说明备份里是长期有效的凭据；本地文件夹相关提示指向设置页实际存在的那一行「本地文件夹 PDF（可选）」。
-- 新增 JVM 回归测试覆盖上述数据正确性、布局策略、备份加密和缓存真值；设备/仪器测试仍未执行。
-- 新增设置页「版本与更新」卡片：点「检查更新」时，应用向 GitHub 的公开发布接口发送一次不带任何凭据的 `GET`，把最新的正式发布与当前版本比较；有新版本时点「打开发布页」，由浏览器下载、系统安装器安装。应用不会自动检查，也不在应用内下载或安装（`docs/decisions.md` 的 H-48）。
-
-## 已知限制与发布状态
-
-- **未做真机/模拟器验证。** 仓库已有 `app/src/androidTest/`（3 个仪器测试类、9 个 `@Test`），但本轮没有真机/模拟器，未执行任何仪器测试；OAuth 浏览器回跳、SAF 授权、Keystore、PDF 渲染、折叠屏分屏等设备行为均未在设备上验收。本文是配置指引，不是稳定性承诺。
-- **公共 OneDrive Client ID 延期。** 当前不内置公共 Client ID，每位用户都要自己注册 Azure 应用；首次配置 C 的门槛明显高于普通应用。工作/学校账户不支持。
-- **正式签名未定。** 仓库默认没有可用的 release 签名（未提供 keystore），`assembleRelease` 只产出未签名 APK；本地可通过 `keystore.properties` 启用签名，但正式 keystore、alias 和口令尚未由维护者提供，临时签名包只用于本地验证，不是发布证书。用 Docker 构建时，仓库外的 keystore 在容器里不可见，目前做不出本地签名的 release 包（见 `docs/releasing.md` §5.3 第 6 条）。`release.yml` 的 tag 校验读取 `version.properties`，与版本号唯一来源一致。
-- **1.0.1 仍是本地草稿。** 没有创建 tag、没有 GitHub Release、没有上传商店，也没有公开下载链接；不要把它说成公开发布版本。
-- **发布渠道未就绪。** 首发只按 GitHub Releases 草稿准备；远端 `origin` 已配置（2026-12-06 做公开准备时仓库还是私有的，是否公开以 GitHub 上的可见性为准），没有推送 tag 或创建 Release；F-Droid 与 Google Play 不在首发范围。F-Droid 元数据模板已归档到 `docs/release/archive/fdroid-metadata.yml`，不随首发提交。渠道预验收结论见 `docs/release/channel-preflight.md`。
-- **更新只做到“检查”。** 「检查更新」只读取 GitHub 上最新的正式发布（`releases/latest`）：仓库公开、并且有一个不是预发布的正式 Release 之后，才有内容可查；在此之前它报告“还没有正式发布”。预发布和草稿不会被提示。每次点击用掉一次 GitHub 匿名接口的额度（每个 IP 每小时 60 次），应用不自动检查。应用内下载与安装没有做：那需要“安装未知应用”权限，留到正式签名和首发之后再决定。卡片本身没有在真机上看过。
-- **非官方客户端。** 本应用与 Zotero 项目、Microsoft 均无隶属、赞助或背书关系；Zotero、OneDrive 等名称和标志归各自所有者。应用名 `Zotero Reader` 与 OAuth scheme `zoterood` 保持不变（2026-12-06 维护者决定不改名，见 `docs/decisions.md` 的 H-02）。`applicationId` 已定为 `io.github.lionelsy.zoteroreader`：改名前安装的构建属于另一个应用，需要卸载后在新应用里重新配置。
-- **只同步 Zotero 个人库。** 群组文库不在本版范围。
-- **OneDrive 授权范围。** `Files.Read` 在 Microsoft 服务端是整个个人 OneDrive 的读取权限；App 代码只访问你配置的根路径和当前附件 Key，不遍历其他目录，也没有写/删逻辑，但无法把服务端令牌限制到单个子目录。App 只申请 `Files.Read`、`User.Read`、`offline_access` 三项；登录或刷新令牌时，如果 Microsoft 返回的权限范围超出这三项（例如带 `Files.ReadWrite*`），App 不保存、也不使用这组令牌，并提示到 Microsoft 账号的「应用与服务权限」页面撤销对本应用的授权后重新登录。旧版本留下、当时被标为“检测到写权限范围”的登录（按旧版规则，即授权含 `Files.ReadWrite*` 或 `Files.Read.All`）会在升级后启动时被清除，需要重新登录。旧版本把带其他额外权限（例如 `Sites.ReadWrite.All`、`Mail.Read`）的授权记为“只读已验证”，这类登录启动时不会被清除：访问令牌仍有效时照常使用，刷新时若服务端仍返回超出三项的范围才会被拒绝并清除会话。
-- **本地数据库没有应用层加密。** Room 与 PDF 缓存依赖 Android 应用私有沙盒和系统文件级加密，没有 SQLCipher；设备已 Root 或解锁 Bootloader 时，具备 root 权限的程序可能读取这些文件。
-- **隐私政策为本地文本。** `PRIVACY.md` 是源文本（文档版本 1.0.2，更新与生效日期 2026-12-07，不是法律意见）；App 内设置页的 **「隐私政策」** 入口离线读取 `app/src/main/assets/privacy_policy.txt`，发布前需与源文本同步。联系渠道写的是本项目的 GitHub 仓库 Issues。当前没有公网网址；最终文本、是否部署公网网址和联系方式仍待维护者确认（`docs/decisions.md` 的 H-03 与 §3.4）。
-- **没有后台定时同步。** 同步、登录、下载都由你在 App 内主动触发。同步进行期间会运行一个 `dataSync` 类型的前台服务（只在这段时间存在，用来保持进程存活并显示进度通知）；没有定时任务、开机自启或后台自动续传。大库的首次同步和全量重建会花几分钟。应用不会弹出通知权限申请：Android 13 及以上如果没有在系统设置里允许本应用通知，同步时看不到进度通知，同步本身不受影响（依据 Android 官方文档与代码推断，未在真机验证）。
-
-## 构建与产物
-
-构建统一走 Docker，避免本机安装 Android SDK / Gradle：
-
-```bash
-# 默认运行 JVM 单元测试、打包 debug APK，并编译仪器测试（不执行）
-bash docker-build.sh
-
-# 只构建 release；没有 keystore.properties 时产物未签名，不能安装或分发
-bash docker-build.sh :app:assembleRelease
-```
-
-- **版本号**：唯一来源是根目录 `version.properties`（当前 `versionCode=2`、`versionName=1.0.1`）。`app/build.gradle.kts` 在配置阶段读取并校验；不要在其他文件另写一份字面量。递增规则见 `docs/releasing.md`。
-- **可选 release 签名**：把 `keystore.properties.example` 复制为根目录 `keystore.properties`，填入 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`。文件不存在时 release 仍产出未签名 APK（CI 即此路径）；文件存在但四项缺失时构建直接失败，不会静默退回未签名或 debug 证书。`keystore.properties` 和 keystore 文件都不得提交。**Docker 限制**：`docker-build.sh` 只把项目目录挂进容器，仓库外的 keystore 在容器里不可见；keystore 按规定放在仓库外，所以走 Docker 现在做不出本地签名的 release 包——根目录留着一份指向仓库外 keystore 的 `keystore.properties` 时，任何 Gradle 任务都会在配置阶段失败。要签名，需要在运行 `docker run` 时把 keystore 目录只读挂载进容器，或构建后手工执行 `apksigner sign`（`docs/releasing.md` §5.3 第 6 条，三种方式都还没有实施）。
-- Debug APK：`app/build/outputs/apk/debug/app-debug.apk`
-- 未签名 release：`app/build/outputs/apk/release/app-release-unsigned.apk`
-- 本地签名 release（提供 `keystore.properties`，且 keystore 对构建进程可见时；用 `docker-build.sh` 时目前不满足，见上面的 Docker 限制）：`app/build/outputs/apk/release/app-release.apk`
-- `.github/workflows/check.yml` 先跑 `scripts/tests/license-check-test.sh`（许可核对脚本自己的用例，不依赖 Gradle 或 Docker），再运行 `testDebugUnitTest` + `lintRelease`；`release.yml` 只构建未签名产物，不签名、不发布。构建后它会先确认 `app/src/main/assets/licenses/` 与仓库源文件逐字一致，再解包 APK 校验 `assets/licenses/` 的六个文件并暂存 `LICENSE`、`NOTICE`、三份第三方文本与 `SHA256SUMS.txt`；随后运行 `scripts/license-check.sh --runner gradle`，把解析出的 release 依赖清单与 `NOTICE` §3.1/§3.2 比对，并比对 APK 内 OkHttp 自带的 PSL NOTICE，**通过之后才上传**未签名 APK 与许可材料（`docs/decisions.md` H-47），单元测试报告与 lint 报告则无论成败都上传。这组文件是手工创建 GitHub Release 时必须附上的资产。tag 校验从 `version.properties` 读取 `versionName`，与版本号唯一来源一致。
-
-## 许可与隐私
-
-`LICENSE` 暂按 Apache-2.0 准备；`NOTICE` 列出第三方组件与许可证归属。根 `LICENSE`、`NOTICE` 与 `third_party/licenses/` 的全文已复制到 `app/src/main/assets/licenses/` 随 APK 打包；设置页 →「隐私政策」→「查看开源许可」可离线阅读，不发起网络请求。`release.yml` 会校验 APK 内许可证文件与仓库源逐字节一致，并把 `LICENSE`、`NOTICE`、三份第三方文本与 `SHA256SUMS.txt` 暂存为手工创建 GitHub Release 时的资产。最终许可证文本、版权主体和商标措辞仍需维护者确认。隐私说明见 `PRIVACY.md`，当前不是法律意见，也没有公网 URL。
-
-**商标与非官方声明。** Zotero 是 Corporation for Digital Scholarship 的注册商标。本项目是由第三方开发的非官方客户端，与 Zotero 项目及 Corporation for Digital Scholarship 没有关联，也未获得其背书或赞助；OneDrive、Microsoft 等名称和标志归其各自所有者。应用名 `Zotero Reader` 与包名 `io.github.lionelsy.zoteroreader` 保持不变：维护者 2026-12-06 决定不改名，也不向商标持有方申请书面许可（见 `docs/decisions.md` 的 H-02）。
-
-**Android 权限。** 清单只声明 4 个平台权限（`app/src/main/AndroidManifest.xml:5-8`）：`INTERNET`（访问 Zotero API、Microsoft 登录与 Graph，以及在你点「检查更新」时读取 GitHub 的发布信息）、`FOREGROUND_SERVICE` 与 `FOREGROUND_SERVICE_DATA_SYNC`（同步期间的前台服务）、`POST_NOTIFICATIONS`（同步进度通知）。不再声明 `ACCESS_NETWORK_STATE`：应用没有查询网络状态的代码。应用不在运行时申请任何权限；本地文件夹通过系统文件选择器授予只读访问，不需要存储权限。
+- [使用说明](docs/guide.md)
+- [架构](docs/architecture.md)
+- [设计决定](docs/decisions.md)
+- [发布流程](docs/releasing.md)
+- [贡献指南](CONTRIBUTING.md)
+- [安全政策](SECURITY.md)
+- [更新日志](CHANGELOG.md)
