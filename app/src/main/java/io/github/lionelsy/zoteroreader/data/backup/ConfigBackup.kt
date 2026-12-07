@@ -1,6 +1,8 @@
 package io.github.lionelsy.zoteroreader.data.backup
 
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
+import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
@@ -40,11 +42,18 @@ data class ConfigBackupPayload(
     val appPackage: String = ConfigBackupManager.APP_PACKAGE,
     val zotero: ZoteroConfigBackup? = null,
     val oneDrive: OneDriveConfigBackup? = null,
-    val preferences: PreferencesConfigBackup? = null
+    val preferences: PreferencesConfigBackup? = null,
+    /**
+     * Local reading progress, written since schema version 2 and only when the user asked for it
+     * at export. Absent from a version 1 backup and from an export that left the option unchecked;
+     * imports of this version ignore it until the restore side exists.
+     */
+    val progress: ReadingProgressConfigBackup? = null
 ) {
     override fun toString(): String =
         "ConfigBackupPayload(schemaVersion=$schemaVersion, exportedAtEpochMillis=$exportedAtEpochMillis, " +
-            "appPackage=$appPackage, zotero=$zotero, oneDrive=$oneDrive, preferences=$preferences)"
+            "appPackage=$appPackage, zotero=$zotero, oneDrive=$oneDrive, preferences=$preferences, " +
+            "progress=$progress)"
 }
 
 @Serializable
@@ -84,6 +93,40 @@ data class PreferencesConfigBackup(
     val pdfNightInvert: Boolean? = null,
     val screenProtectionEnabled: Boolean? = null
 )
+
+/**
+ * The local reading progress: read marks, PDF page positions and the sidebar's collapsed/pinned
+ * group keys. Optional since schema version 2 and only written when the user asked for it.
+ *
+ * The rows carry item/attachment keys, numbers and booleans only — no titles, file names or note
+ * text — so a backup never contains library content. Field names are one character and rows are
+ * sorted by key because a large library has thousands of them and the same data has to serialize
+ * to the same bytes (the encryption itself is randomized by its salt and IV).
+ *
+ * - [items]: `k` = `items.key`, `r` = `items.isRead`, `t` = `items.lastReadAt` (only `t > 0`)
+ * - [attachments]: `k` = `attachments.key`, `p` = `attachments.lastReadPage`, `n` = `totalPages`
+ *   (only `p > 0`)
+ */
+@Serializable
+data class ReadingProgressConfigBackup(
+    val items: List<ReadingProgressItem> = emptyList(),
+    val attachments: List<ReadingProgressAttachment> = emptyList(),
+    val collapsedCollectionKeys: List<String> = emptyList(),
+    val pinnedCollectionKeys: List<String> = emptyList()
+) {
+    /** Counts only: the keys of a large library would flood a log through here. */
+    override fun toString(): String =
+        "ReadingProgressConfigBackup(items=${items.size}, attachments=${attachments.size}, " +
+            "collapsedGroups=${collapsedCollectionKeys.size}, pinnedGroups=${pinnedCollectionKeys.size})"
+}
+
+/** One read mark: [k] is the Zotero item key, [r] `items.isRead`, [t] `items.lastReadAt`. */
+@Serializable
+data class ReadingProgressItem(val k: String, val r: Boolean, val t: Long)
+
+/** One page position: [k] is the Zotero attachment key, [p] `lastReadPage`, [n] `totalPages`. */
+@Serializable
+data class ReadingProgressAttachment(val k: String, val p: Int, val n: Int)
 
 data class ConfigBackupApplyReport(
     val restoredZotero: Boolean,
@@ -172,7 +215,10 @@ data class ConfigBackupImportPlan(
 class ConfigBackupException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 object ConfigBackupManager {
-    const val SCHEMA_VERSION = 1
+    /** Version 2 adds the optional [ConfigBackupPayload.progress] section. */
+    const val SCHEMA_VERSION = 2
+    /** A version 1 backup has no progress section; it stays importable exactly as before. */
+    private const val MIN_SCHEMA_VERSION = 1
     const val APP_PACKAGE = "io.github.lionelsy.zoteroreader"
     const val MIME_TYPE = "application/octet-stream"
     const val FILE_EXTENSION = "zoterood"
@@ -182,11 +228,19 @@ object ConfigBackupManager {
     private val json = Json {
         encodeDefaults = true
         ignoreUnknownKeys = true
+        // An export that left reading progress out has no `progress` key at all, not a null one.
+        explicitNulls = false
     }
 
+    /**
+     * What an export writes: credentials, preferences and — when the user asked for it — the
+     * local reading progress. The library rows behind [progress] are read by the caller so this
+     * stays a pure read of the preferences.
+     */
     fun capture(
         prefs: AppPreferences,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        progress: ReadingProgressConfigBackup? = null
     ): ConfigBackupPayload = ConfigBackupPayload(
         schemaVersion = SCHEMA_VERSION,
         exportedAtEpochMillis = nowMillis,
@@ -209,7 +263,29 @@ object ConfigBackupManager {
             showAutoTags = prefs.showAutoTags,
             pdfNightInvert = prefs.pdfNightInvert,
             screenProtectionEnabled = prefs.screenProtectionEnabled
-        )
+        ),
+        progress = progress
+    )
+
+    /**
+     * The optional progress section, built from the local library rows. Rows and key sets are
+     * sorted rather than passed through: a library whose rows only changed order must still
+     * produce the same payload for the same data.
+     */
+    fun readingProgress(
+        items: List<ReadingProgressItemRow>,
+        attachments: List<ReadingProgressAttachmentRow>,
+        collapsedCollectionKeys: Set<String>,
+        pinnedCollectionKeys: Set<String>
+    ): ReadingProgressConfigBackup = ReadingProgressConfigBackup(
+        items = items
+            .map { ReadingProgressItem(k = it.key, r = it.isRead, t = it.lastReadAt) }
+            .sortedBy { it.k },
+        attachments = attachments
+            .map { ReadingProgressAttachment(k = it.key, p = it.lastReadPage, n = it.totalPages) }
+            .sortedBy { it.k },
+        collapsedCollectionKeys = collapsedCollectionKeys.filter { it.isNotBlank() }.sorted(),
+        pinnedCollectionKeys = pinnedCollectionKeys.filter { it.isNotBlank() }.sorted()
     )
 
     fun encode(
@@ -219,11 +295,18 @@ object ConfigBackupManager {
     ): ByteArray {
         validatePayload(payload, strings)
         val plaintext = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
-        return try {
+        val encrypted = try {
             ConfigBackupCrypto.encrypt(plaintext, passphrase, strings)
         } finally {
             plaintext.fill(0)
         }
+        // The UI writes the array it gets back to the chosen document, so an oversized backup has
+        // to be refused here: otherwise a file the import will reject would be written first.
+        if (encrypted.size > MAX_BACKUP_BYTES) {
+            encrypted.fill(0)
+            throw ConfigBackupException(strings[R.string.settings_backup_export_too_large])
+        }
+        return encrypted
     }
 
     fun decode(
@@ -365,7 +448,9 @@ object ConfigBackupManager {
     }
 
     private fun validatePayload(payload: ConfigBackupPayload, strings: AppStrings) {
-        if (payload.schemaVersion != SCHEMA_VERSION) {
+        // Version 1 (no progress section) and version 2 (optional progress) are both readable;
+        // anything else may carry fields this build would silently drop, so it is refused.
+        if (payload.schemaVersion !in MIN_SCHEMA_VERSION..SCHEMA_VERSION) {
             throw ConfigBackupException(
                 strings.format(R.string.settings_backup_schema_unsupported, payload.schemaVersion)
             )

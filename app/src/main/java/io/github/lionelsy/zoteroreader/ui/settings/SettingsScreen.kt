@@ -74,6 +74,7 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -383,7 +384,8 @@ fun SettingsScreen(
     // and hosts that do not wire it yet. The import is two steps: `onInspect` decrypts and decides
     // (nothing written); `onApply` only runs directly when no account switch is involved, and with
     // `confirmedAccountSwitch = true` after the user agreed to the confirmation dialog.
-    onExportConfigBackup: (suspend (CharArray) -> Result<ByteArray>)? = null,
+    // `onExport` gets the export passphrase and whether the local reading progress is included.
+    onExportConfigBackup: (suspend (CharArray, Boolean) -> Result<ByteArray>)? = null,
     onInspectConfigBackup: (suspend (ByteArray, CharArray) -> Result<ConfigBackupImportPlan>)? = null,
     onApplyConfigBackup:
         (suspend (ConfigBackupImportPlan, confirmedAccountSwitch: Boolean) -> Result<String>)? = null,
@@ -3468,7 +3470,7 @@ private enum class ConfigBackupMode { EXPORT, IMPORT }
 @Composable
 private fun ConfigBackupCard(
     enabled: Boolean,
-    onExport: suspend (CharArray) -> Result<ByteArray>,
+    onExport: suspend (CharArray, Boolean) -> Result<ByteArray>,
     onInspect: suspend (ByteArray, CharArray) -> Result<ConfigBackupImportPlan>,
     onApply: suspend (ConfigBackupImportPlan, confirmedAccountSwitch: Boolean) -> Result<String>,
     onFeedback: (String) -> Unit
@@ -3481,6 +3483,10 @@ private fun ConfigBackupCard(
     var mode by remember { mutableStateOf<ConfigBackupMode?>(null) }
     var passphrase by remember { mutableStateOf("") }
     var confirmPassphrase by remember { mutableStateOf("") }
+    // Whether the export carries the local reading progress. Not persisted: every export dialog
+    // opens with the choice on again, and only the pending export carries it to the file picker.
+    var includeProgress by remember { mutableStateOf(true) }
+    var pendingExportIncludeProgress by remember { mutableStateOf(true) }
     var backupError by remember { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
     var workingLabel by remember { mutableStateOf(strings[R.string.settings_backup_working_checking]) }
@@ -3494,6 +3500,7 @@ private fun ConfigBackupCard(
         ActivityResultContracts.CreateDocument(ConfigBackupManager.MIME_TYPE)
     ) { uri ->
         val pass = pendingExportPassphrase
+        val withProgress = pendingExportIncludeProgress
         pendingExportPassphrase = null
         if (uri == null || pass == null) {
             pass?.fill('\u0000')
@@ -3501,7 +3508,7 @@ private fun ConfigBackupCard(
         }
         scope.launch {
             working = true
-            val encrypted = onExport(pass)
+            val encrypted = onExport(pass, withProgress)
             pass.fill('\u0000')
             val message = encrypted.fold(
                 onSuccess = { bytes ->
@@ -3661,6 +3668,7 @@ private fun ConfigBackupCard(
                         onClick = {
                             passphrase = ""
                             confirmPassphrase = ""
+                            includeProgress = true
                             backupError = null
                             mode = ConfigBackupMode.EXPORT
                         }
@@ -3686,6 +3694,7 @@ private fun ConfigBackupCard(
                         onClick = {
                             passphrase = ""
                             confirmPassphrase = ""
+                            includeProgress = true
                             backupError = null
                             mode = ConfigBackupMode.EXPORT
                         }
@@ -3832,6 +3841,28 @@ private fun ConfigBackupCard(
                                 .fillMaxWidth()
                                 .semantics { password() }
                         )
+
+                        // Optional since schema version 2. The state is dialog-only: reopening the
+                        // dialog starts checked again, and nothing here reaches the preferences.
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = includeProgress,
+                                onCheckedChange = {
+                                    includeProgress = it
+                                    backupError = null
+                                },
+                                enabled = !working
+                            )
+                            Text(
+                                text = stringResource(R.string.settings_backup_export_include_progress),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
 
                     if (working) {
@@ -3881,6 +3912,7 @@ private fun ConfigBackupCard(
                                 return@Button
                             }
                             pendingExportPassphrase = pass.toCharArray()
+                            pendingExportIncludeProgress = includeProgress
                             mode = null
                             passphrase = ""
                             confirmPassphrase = ""

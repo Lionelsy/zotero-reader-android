@@ -240,6 +240,8 @@
     <string name="settings_backup_export_failed">导出失败：%1$s</string>
     <string name="settings_backup_encrypt_failed_fallback">无法生成加密备份</string>
     <string name="settings_backup_export_encrypt_failed">导出失败：%1$s</string>
+    <string name="settings_backup_export_too_large">备份超过 1 MB，没有导出；请取消勾选阅读进度后再试</string>
+    <string name="settings_backup_progress_read_failed">无法读取本地阅读进度，未导出备份</string>
     <string name="settings_backup_file_too_large_open">备份文件过大，可能不是本应用的配置备份</string>
     <string name="settings_backup_read_selected_failed">无法读取所选文件</string>
     <string name="settings_backup_file_too_large_read">备份文件过大，可能不是本应用的配置备份</string>
@@ -248,7 +250,7 @@
     <string name="settings_backup_restoring">正在恢复…</string>
     <string name="settings_backup_import_failed">导入失败，请检查密码或文件</string>
     <string name="settings_backup_card_title">配置备份（重装 / 换机）</string>
-    <string name="settings_backup_card_subtitle">加密保存 Key、OneDrive 登录与偏好；不含文库和 PDF</string>
+    <string name="settings_backup_card_subtitle">加密保存 Key、OneDrive 登录、偏好与本地阅读进度；不含文库和 PDF</string>
     <string name="settings_backup_card_hint">正常覆盖安装会保留应用数据。只有卸载、换签名安装或「清除全部数据」后，才需要从这里恢复。</string>
     <string name="settings_backup_export_action">导出加密备份</string>
     <string name="settings_backup_import_action">导入加密备份</string>
@@ -257,6 +259,7 @@
     <string name="settings_backup_import_dialog_title">导入加密备份</string>
     <string name="settings_backup_passphrase_label">备份密码（至少 %1$s 位）</string>
     <string name="settings_backup_passphrase_confirm_label">再输入一次</string>
+    <string name="settings_backup_export_include_progress">包含本地阅读进度（已读标记、PDF 页码与分组折叠状态）</string>
     <string name="settings_backup_encrypting">正在加密…</string>
     <string name="settings_backup_passphrase_too_short_dialog">备份密码至少需要 %1$s 位</string>
     <string name="settings_backup_passphrase_mismatch">两次输入的密码不一致</string>
@@ -270,7 +273,7 @@
     <string name="settings_account_switch_cancel">取消</string>
 
     <string name="settings_backup_secret_facts_export">备份文件里有已保存的 Zotero API Key 和 OneDrive 的长期刷新令牌（相当于登录状态）。任何拿到这个文件又知道密码的人，都能用其中的 Key 访问你的 Zotero 文库，并以只读方式查看你 OneDrive 里的文件。</string>
-    <string name="settings_backup_details_export">备份包含 Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好，不含文库和 PDF。文件用 AES-256-GCM 加密，但能否被解开取决于密码：密码太简单可能被猜出，忘记后无法恢复。</string>
+    <string name="settings_backup_details_export">备份包含 Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好，不含文库和 PDF。勾选「包含本地阅读进度」时还会带上已读标记、PDF 页码与分组折叠状态；这些进度只在本机，不会上传。文件用 AES-256-GCM 加密，但能否被解开取决于密码：密码太简单可能被猜出，忘记后无法恢复。</string>
     <string name="settings_backup_secret_facts_import">备份文件里有导出时保存的 Zotero API Key 和 OneDrive 的长期刷新令牌（相当于登录状态）。任何拿到这个文件又知道密码的人，都能用其中的 Key 访问备份对应的 Zotero 文库，并以只读方式查看对应 OneDrive 里的文件。</string>
 
     <!-- 设置页「版本与更新」卡片：只在点按钮时检查；不自动检查，不下载，不安装。 -->

@@ -17,7 +17,8 @@ import java.io.File
  * lives in `strings_settings.xml` (the shared warning and export inventory) and in
  * [ConfigBackupDisclosureCopy.importEffects] (the import effects sentence), so the wording itself
  * is asserted here through [ResourceFileAppStrings]; the rest pins that both dialogs actually show
- * it, as a warning, and that the reassuring half-sentence it replaces is gone.
+ * it, as a warning, that the export dialog's progress choice starts checked and reaches the export,
+ * and that the reassuring half-sentence it replaces is gone.
  *
  * Source-level checks are used for the wiring only, because the dialogs are Compose and cannot be
  * rendered on a plain JVM.
@@ -68,6 +69,11 @@ class ConfigBackupDisclosureContractTest {
         assertTrue(
             "the complete inventory, with the token named as long-lived",
             details.contains("Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好")
+        )
+        assertTrue(
+            "the optional progress is described, and only as a local one",
+            details.contains("勾选「包含本地阅读进度」时还会带上已读标记、PDF 页码与分组折叠状态") &&
+                details.contains("这些进度只在本机，不会上传")
         )
         assertTrue(details.contains("AES-256-GCM"))
         assertTrue("a forgotten passphrase cannot be recovered", details.contains("忘记后无法恢复"))
@@ -194,6 +200,41 @@ class ConfigBackupDisclosureContractTest {
         // …and the reassuring half-sentence it replaces is gone from the screen.
         assertFalse(settings.contains("只有输入同一密码才能恢复"))
         assertFalse(settings.contains("登录刷新令牌和阅读偏好"))
+    }
+
+    @Test
+    fun exportDialogOffersProgressCheckedByDefault_andPassesItToTheExport() {
+        val settings = source("ui/settings/SettingsScreen.kt")
+        val card = blockBetween(
+            settings,
+            "private fun ConfigBackupCard(",
+            "private fun defaultBackupFileName(): String {"
+        )
+        assertTrue(
+            "the progress choice starts checked and stays dialog state",
+            card.contains("var includeProgress by remember { mutableStateOf(true) }")
+        )
+        assertFalse(
+            "the checkbox must not persist: it is not part of the saved state",
+            card.contains("includeProgress by rememberSaveable")
+        )
+
+        val dialog = blockBetween(
+            card,
+            "mode?.takeIf { accountSwitch == null }?.let { currentMode ->",
+            "confirmButton = {"
+        )
+        assertTrue(
+            "the export dialog shows the progress checkbox with its own copy",
+            dialog.contains("checked = includeProgress") &&
+                resourceCall("settings_backup_export_include_progress").containsMatchIn(dialog)
+        )
+
+        // The system document picker returns after the dialog closed, so the choice has to be kept
+        // with the pending passphrase and handed to the export that runs from that callback.
+        assertTrue(card.contains("val withProgress = pendingExportIncludeProgress"))
+        assertTrue(card.contains("pendingExportIncludeProgress = includeProgress"))
+        assertTrue(card.contains("onExport(pass, withProgress)"))
     }
 
     @Test

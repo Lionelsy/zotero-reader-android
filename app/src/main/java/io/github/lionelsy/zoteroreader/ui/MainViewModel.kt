@@ -29,11 +29,13 @@ import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.db.TagWithCount
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupException
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportEffects
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportOutcome
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportStep
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressConfigBackup
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadStateSynchronizer
 import io.github.lionelsy.zoteroreader.data.onedrive.GraphUnauthorizedException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorAttachmentMissingException
@@ -3530,24 +3532,56 @@ class MainViewModel(
     }
 
     /**
-     * Portable config backup: Zotero Key, OneDrive app ID + refresh token and reading preferences,
-     * encrypted with a user passphrase. The library and PDF cache stay local; they can be re-synced
-     * or re-downloaded. Runs off the main thread because PBKDF2 is intentionally expensive.
+     * Portable config backup: Zotero Key, OneDrive app ID + refresh token, reading preferences and
+     * — when [includeReadingProgress] is true — the local reading progress, encrypted with a user
+     * passphrase. The library and PDF cache stay local; they can be re-synced or re-downloaded.
+     * Runs off the main thread because PBKDF2 is intentionally expensive.
+     *
+     * A failed progress read fails the export instead of writing a backup without the progress the
+     * user asked for; the dialog reports that failure and no file is written.
      */
-    suspend fun exportConfigBackup(passphrase: CharArray): Result<ByteArray> {
+    suspend fun exportConfigBackup(
+        passphrase: CharArray,
+        includeReadingProgress: Boolean
+    ): Result<ByteArray> {
         if (isClearingAllData.value) {
             return Result.failure(IllegalStateException(deps.strings[R.string.viewmodel_clearing_in_progress]))
         }
         return withContext(Dispatchers.Default) {
             runCatching {
+                val progress = if (includeReadingProgress) captureReadingProgress() else null
                 ConfigBackupManager.encode(
-                    ConfigBackupManager.capture(deps.prefs),
+                    ConfigBackupManager.capture(deps.prefs, progress = progress),
                     passphrase,
                     deps.strings
                 )
             }
         }
     }
+
+    /**
+     * Reads the rows behind the optional progress section. A large library is thousands of rows,
+     * so the queries run on [Dispatchers.IO]. Their failure is wrapped in a user-facing message and
+     * rethrown: an export must not quietly drop the progress it was asked to include.
+     */
+    private suspend fun captureReadingProgress(): ReadingProgressConfigBackup =
+        withContext(Dispatchers.IO) {
+            try {
+                ConfigBackupManager.readingProgress(
+                    items = libraryDao.getItemsWithReadTimestamps(),
+                    attachments = libraryDao.getAttachmentsWithReadingPosition(),
+                    collapsedCollectionKeys = deps.prefs.collapsedCollectionKeys,
+                    pinnedCollectionKeys = deps.prefs.pinnedCollectionKeys
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw ConfigBackupException(
+                    deps.strings[R.string.settings_backup_progress_read_failed],
+                    e
+                )
+            }
+        }
 
     /**
      * Step 1 of an import: decrypts the backup and works out what applying it would do, compared

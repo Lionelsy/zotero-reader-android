@@ -666,6 +666,12 @@ abstract class LibraryDao {
     // Attachments, Annotations, Reading Progress & Cache Management
     // -------------------------------------------------------------------------
 
+    @Query(ITEMS_WITH_READ_TIMESTAMPS_SQL)
+    abstract suspend fun getItemsWithReadTimestamps(): List<ReadingProgressItemRow>
+
+    @Query(ATTACHMENTS_WITH_READING_POSITION_SQL)
+    abstract suspend fun getAttachmentsWithReadingPosition(): List<ReadingProgressAttachmentRow>
+
     @Query(
         """
         SELECT * FROM attachments
@@ -1617,6 +1623,33 @@ abstract class LibraryDao {
             FROM item_collections ic
             INNER JOIN items i ON ic.itemKey = i.`key`
             WHERE i.deleted = 0 AND i.isTrashed = 0
+        """
+
+        /**
+         * Exact statement behind [getItemsWithReadTimestamps]. `lastReadAt > 0` selects every item
+         * the device has read — including one read and then marked unread, whose timestamp is kept
+         * — and leaves never-opened items out. Kept as a `const` so
+         * [io.github.lionelsy.zoteroreader.data.db.ReadingProgressSqlTest] can run the same SQL on
+         * sqlite-jdbc and prove what it selects and returns.
+         */
+        internal const val ITEMS_WITH_READ_TIMESTAMPS_SQL = """
+            SELECT `key`, isRead, lastReadAt
+            FROM items
+            WHERE lastReadAt > 0
+            ORDER BY `key` ASC
+        """
+
+        /**
+         * Exact statement behind [getAttachmentsWithReadingPosition]. `lastReadPage > 0` leaves out
+         * attachments that were never paged through. Kept as a `const` for
+         * [io.github.lionelsy.zoteroreader.data.db.ReadingProgressSqlTest], like the item statement
+         * above.
+         */
+        internal const val ATTACHMENTS_WITH_READING_POSITION_SQL = """
+            SELECT `key`, lastReadPage, totalPages
+            FROM attachments
+            WHERE lastReadPage > 0
+            ORDER BY `key` ASC
         """
     }
 }

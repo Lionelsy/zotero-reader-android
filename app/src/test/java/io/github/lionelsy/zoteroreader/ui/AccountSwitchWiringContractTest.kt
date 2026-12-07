@@ -8,14 +8,15 @@ import java.io.File
 
 /**
  * Source-level wiring test for the two paths that move the device to another Zotero account
- * (Key change, backup import).
+ * (Key change, backup import), plus the backup export's optional progress read.
  *
  * [MainViewModel] cannot be built on the plain JVM (see `ClearAllDataFlowTest`), so the decisions
  * live in units that are tested directly — `ZoteroSyncRepositoryTest` (save refuses an unconfirmed
  * switch), `ConfigBackupImportStepTest` (import clears nothing unconfirmed),
- * `OAuthSessionLifecycleTest` (restored OneDrive session), `ZoteroAccountSwitchTest` (wording).
- * What is left to pin is that the ViewModel and the settings screen call those units the way the
- * rules require, which is what this test reads out of the source.
+ * `OAuthSessionLifecycleTest` (restored OneDrive session), `ZoteroAccountSwitchTest` (wording),
+ * `ConfigBackupTest` (progress payload and the size limit). What is left to pin is that the
+ * ViewModel and the settings screen call those units the way the rules require, which is what this
+ * test reads out of the source.
  */
 class AccountSwitchWiringContractTest {
 
@@ -260,5 +261,36 @@ class AccountSwitchWiringContractTest {
         assertTrue(mainScreen.contains("onCancelZoteroAccountSwitch = viewModel::cancelZoteroAccountSwitch"))
         assertTrue(mainScreen.contains("onInspectConfigBackup = viewModel::inspectConfigBackup"))
         assertTrue(mainScreen.contains("onApplyConfigBackup = viewModel::applyConfigBackup"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Backup export
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun exportReadsProgressOnIo_andFailsInsteadOfExportingWithoutIt() {
+        val viewModel = source("ui/MainViewModel.kt")
+        val export = blockBetween(
+            viewModel,
+            "    suspend fun exportConfigBackup(",
+            "    /**\n     * Step 1 of an import"
+        )
+        assertTrue(
+            "the progress read only happens for an export that asked for it",
+            export.contains("val progress = if (includeReadingProgress) captureReadingProgress() else null")
+        )
+        assertTrue(export.contains("ConfigBackupManager.capture(deps.prefs, progress = progress)"))
+
+        val read = blockBetween(
+            viewModel,
+            "    private suspend fun captureReadingProgress(",
+            "    /**\n     * Step 1 of an import"
+        )
+        assertTrue("the rows are read off the main thread", read.contains("withContext(Dispatchers.IO)"))
+        assertTrue(
+            "a failed read fails the export instead of returning a backup without progress",
+            read.contains("throw ConfigBackupException(")
+        )
+        assertTrue(read.contains("R.string.settings_backup_progress_read_failed"))
     }
 }

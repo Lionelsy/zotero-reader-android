@@ -1,6 +1,9 @@
 package io.github.lionelsy.zoteroreader.data.backup
 
+import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
+import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import org.junit.Assert.assertEquals
@@ -160,6 +163,297 @@ class ConfigBackupTest {
             ConfigBackupManager.encode(empty, passphrase, strings)
         }
     }
+
+    @Test
+    fun versionOneBackup_decodesPlansAndAppliesAsBefore() {
+        // Exactly what a version 1 export wrote: schemaVersion 1 and no progress key at all.
+        val versionOneJson = """
+            {
+              "schemaVersion": 1,
+              "exportedAtEpochMillis": 1700000000000,
+              "appPackage": "io.github.lionelsy.zoteroreader",
+              "zotero": {
+                "apiKey": "zotero-secret",
+                "userId": "12345",
+                "username": "test-user",
+                "readOnlyVerified": true
+              },
+              "oneDrive": {
+                "clientId": "00000000-0000-0000-0000-000000000001",
+                "basePath": "Zotero/storage",
+                "refreshToken": "refresh-secret",
+                "accountEmail": "user@example.com",
+                "accountDisplayName": "Test User"
+              },
+              "preferences": {
+                "cacheLimitBytes": 123456789,
+                "showAutoTags": true,
+                "pdfNightInvert": true,
+                "screenProtectionEnabled": true
+              }
+            }
+        """.trimIndent()
+        val encrypted = ConfigBackupCrypto.encrypt(
+            versionOneJson.toByteArray(Charsets.UTF_8),
+            passphrase,
+            strings
+        )
+
+        val decoded = ConfigBackupManager.decode(encrypted, passphrase, strings)
+
+        assertEquals(1, decoded.schemaVersion)
+        assertNull("a version 1 backup has no progress section", decoded.progress)
+        assertEquals(samplePayload().copy(schemaVersion = 1), decoded)
+
+        val plan = ConfigBackupManager.planImport("12345", "test-user", decoded, strings)
+        assertTrue(plan.restoresZotero)
+        assertTrue(plan.restoresOneDrive)
+        assertTrue(plan.restoresPreferences)
+        assertFalse("the same account never asks to clear the library", plan.switchesZoteroAccount)
+        assertNull(plan.accountSwitchConfirmation)
+
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val report = ConfigBackupManager.apply(prefs, decoded, strings)
+        assertTrue(report.restoredZotero)
+        assertTrue(report.restoredOneDrive)
+        assertTrue(report.restoredPreferences)
+        assertEquals("zotero-secret", prefs.zoteroApiKey)
+        assertEquals("refresh-secret", prefs.oneDriveRefreshToken)
+        assertEquals(123_456_789L, prefs.cacheLimitBytes)
+        assertTrue(prefs.showAutoTags)
+    }
+
+    @Test
+    fun versionTwoPayloadWithProgress_roundTripsExactly() {
+        val payload = samplePayload().copy(progress = sampleProgress())
+
+        val decoded = ConfigBackupManager.decode(
+            ConfigBackupManager.encode(payload, passphrase, strings),
+            passphrase,
+            strings
+        )
+
+        assertEquals(2, decoded.schemaVersion)
+        assertEquals(payload, decoded)
+        assertEquals(listOf("ITEM_A", "ITEM_B"), decoded.progress?.items?.map { it.k })
+        assertEquals(listOf(true, false), decoded.progress?.items?.map { it.r })
+        assertEquals(listOf("ATT_A", "ATT_B"), decoded.progress?.attachments?.map { it.k })
+        assertEquals(listOf("COLL_A", "COLL_B"), decoded.progress?.collapsedCollectionKeys)
+        assertEquals(listOf("COLL_C"), decoded.progress?.pinnedCollectionKeys)
+    }
+
+    @Test
+    fun captureWritesProgressOnlyWhenItIsGiven() {
+        val prefs = AppPreferences.createForTesting(strings = strings)
+
+        assertNull(ConfigBackupManager.capture(prefs, nowMillis = 1L).progress)
+
+        val without = plaintextOf(ConfigBackupManager.capture(prefs, nowMillis = 1L))
+        assertFalse("an export without progress has no progress key", without.contains("\"progress\""))
+        assertTrue(without.contains("\"schemaVersion\":2"))
+
+        val progress = sampleProgress()
+        assertEquals(
+            progress,
+            ConfigBackupManager.capture(prefs, nowMillis = 1L, progress = progress).progress
+        )
+        val with = plaintextOf(
+            ConfigBackupManager.capture(prefs, nowMillis = 1L, progress = progress)
+        )
+        assertTrue("the progress section is written when it is given", with.contains("\"progress\""))
+
+        val decoded = ConfigBackupManager.decode(
+            ConfigBackupManager.encode(
+                ConfigBackupManager.capture(prefs, nowMillis = 1L, progress = progress),
+                passphrase,
+                strings
+            ),
+            passphrase,
+            strings
+        )
+        assertEquals(progress, decoded.progress)
+    }
+
+    @Test
+    fun theSameProgressRowsAlwaysProduceTheSameSection() {
+        val items = listOf(
+            ReadingProgressItemRow("ITEM_B", isRead = false, lastReadAt = 2_000L),
+            ReadingProgressItemRow("ITEM_A", isRead = true, lastReadAt = 1_000L)
+        )
+        val attachments = listOf(
+            ReadingProgressAttachmentRow("ATT_B", lastReadPage = 7, totalPages = 20),
+            ReadingProgressAttachmentRow("ATT_A", lastReadPage = 3, totalPages = 12)
+        )
+        val collapsed = setOf("COLL_B", "COLL_A")
+        val pinned = setOf("COLL_C")
+
+        val first = ConfigBackupManager.readingProgress(items, attachments, collapsed, pinned)
+        // Same data, different row order: a library that only reordered its rows must still
+        // produce the same payload, so the encrypted file holds the same plaintext bytes.
+        val second = ConfigBackupManager.readingProgress(
+            items.reversed(),
+            attachments.reversed(),
+            collapsed.reversed().toSet(),
+            pinned
+        )
+
+        assertEquals(first, second)
+        assertEquals(listOf("ITEM_A", "ITEM_B"), first.items.map { it.k })
+        assertEquals(listOf("ATT_A", "ATT_B"), first.attachments.map { it.k })
+        assertEquals(listOf("COLL_A", "COLL_B"), first.collapsedCollectionKeys)
+        assertEquals(listOf("COLL_C"), first.pinnedCollectionKeys)
+
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        assertEquals(
+            ConfigBackupManager.capture(prefs, nowMillis = 1L, progress = first),
+            ConfigBackupManager.capture(prefs, nowMillis = 1L, progress = second)
+        )
+        // Same data must mean the same plaintext, byte for byte. Only the container's random salt
+        // and IV make two encryptions of it differ.
+        assertEquals(
+            plaintextOf(ConfigBackupManager.capture(prefs, nowMillis = 1L, progress = first)),
+            plaintextOf(ConfigBackupManager.capture(prefs, nowMillis = 1L, progress = second))
+        )
+    }
+
+    @Test
+    fun unsupportedSchemaVersionsAreRejected() {
+        listOf(0, 3).forEach { version ->
+            val message = strings.format(R.string.settings_backup_schema_unsupported, version)
+
+            val encodeFailure = assertThrows(ConfigBackupException::class.java) {
+                ConfigBackupManager.encode(
+                    samplePayload().copy(schemaVersion = version),
+                    passphrase,
+                    strings
+                )
+            }
+            assertEquals(message, encodeFailure.message)
+
+            val json = """{"schemaVersion":$version,"appPackage":"${ConfigBackupManager.APP_PACKAGE}"}"""
+            val encrypted = ConfigBackupCrypto.encrypt(
+                json.toByteArray(Charsets.UTF_8),
+                passphrase,
+                strings
+            )
+            val decodeFailure = assertThrows(ConfigBackupException::class.java) {
+                ConfigBackupManager.decode(encrypted, passphrase, strings)
+            }
+            assertEquals(message, decodeFailure.message)
+        }
+    }
+
+    @Test
+    fun aFullLibraryOfProgressStaysWellUnderTheSizeLimit() {
+        val items = (1..1_600).map { index ->
+            ReadingProgressItemRow(
+                key = "ITEM%04d".format(index),
+                isRead = index % 3 != 0,
+                lastReadAt = 1_700_000_000_000L + index
+            )
+        }
+        val attachments = (1..2_000).map { index ->
+            ReadingProgressAttachmentRow(
+                key = "ATT%05d".format(index),
+                lastReadPage = (index % 499) + 1,
+                totalPages = 500
+            )
+        }
+        val payload = ConfigBackupManager.capture(
+            AppPreferences.createForTesting(strings = strings),
+            nowMillis = 1L,
+            progress = ConfigBackupManager.readingProgress(
+                items = items,
+                attachments = attachments,
+                collapsedCollectionKeys = (1..200).map { "COLL%03d".format(it) }.toSet(),
+                pinnedCollectionKeys = (1..50).map { "COLL%03d".format(it) }.toSet()
+            )
+        )
+
+        val encrypted = ConfigBackupManager.encode(payload, passphrase, strings)
+
+        assertTrue(
+            "1,600 items and 2,000 attachments must stay far below the 1 MB limit; " +
+                "got ${encrypted.size} bytes",
+            encrypted.size <= ConfigBackupManager.MAX_BACKUP_BYTES / 4
+        )
+    }
+
+    @Test
+    fun anOversizedBackupIsRejectedWithTheLimitCopy() {
+        val items = (1..30_000).map { index ->
+            ReadingProgressItemRow(
+                key = "ITEM%06d".format(index),
+                isRead = true,
+                lastReadAt = 1_700_000_000_000L + index
+            )
+        }
+        val payload = ConfigBackupManager.capture(
+            AppPreferences.createForTesting(strings = strings),
+            nowMillis = 1L,
+            progress = ConfigBackupManager.readingProgress(items, emptyList(), emptySet(), emptySet())
+        )
+
+        val failure = assertThrows(ConfigBackupException::class.java) {
+            ConfigBackupManager.encode(payload, passphrase, strings)
+        }
+
+        assertEquals(strings[R.string.settings_backup_export_too_large], failure.message)
+    }
+
+    @Test
+    fun applyIgnoresTheProgressSectionForNow() {
+        val withProgress = AppPreferences.createForTesting(strings = strings)
+        val withoutProgress = AppPreferences.createForTesting(strings = strings)
+
+        val with = ConfigBackupManager.apply(
+            withProgress,
+            samplePayload().copy(progress = sampleProgress()),
+            strings
+        )
+        val without = ConfigBackupManager.apply(withoutProgress, samplePayload(), strings)
+
+        // The restore side of the next task writes progress; until then applying a version 2
+        // backup must be exactly a version 2 backup's configuration restore.
+        assertEquals(without, with)
+        assertEquals(deviceConfiguration(withoutProgress), deviceConfiguration(withProgress))
+    }
+
+    private fun plaintextOf(payload: ConfigBackupPayload): String =
+        ConfigBackupCrypto.decrypt(
+            ConfigBackupManager.encode(payload, passphrase, strings),
+            passphrase,
+            strings
+        ).toString(Charsets.UTF_8)
+
+    private fun sampleProgress() = ConfigBackupManager.readingProgress(
+        items = listOf(
+            ReadingProgressItemRow("ITEM_B", isRead = false, lastReadAt = 2_000L),
+            ReadingProgressItemRow("ITEM_A", isRead = true, lastReadAt = 1_000L)
+        ),
+        attachments = listOf(
+            ReadingProgressAttachmentRow("ATT_B", lastReadPage = 7, totalPages = 20),
+            ReadingProgressAttachmentRow("ATT_A", lastReadPage = 3, totalPages = 12)
+        ),
+        collapsedCollectionKeys = setOf("COLL_B", "COLL_A"),
+        pinnedCollectionKeys = setOf("COLL_C")
+    )
+
+    private fun deviceConfiguration(prefs: AppPreferences): List<Any?> = listOf(
+        prefs.zoteroApiKey,
+        prefs.zoteroUserId,
+        prefs.zoteroUsername,
+        prefs.zoteroReadOnlyVerified,
+        prefs.oneDriveClientId,
+        prefs.oneDriveBasePath,
+        prefs.oneDriveRefreshToken,
+        prefs.oneDriveAccountEmail,
+        prefs.oneDriveAccountDisplayName,
+        prefs.cacheLimitBytes,
+        prefs.showAutoTags,
+        prefs.pdfNightInvert,
+        prefs.screenProtectionEnabled
+    )
 
     private fun samplePayload() = ConfigBackupPayload(
         schemaVersion = ConfigBackupManager.SCHEMA_VERSION,

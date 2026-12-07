@@ -151,6 +151,8 @@ class SettingsCopyResourcesTest {
         )
         assertEquals(
             "备份包含 Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好，不含文库和 PDF。" +
+                "勾选「包含本地阅读进度」时还会带上已读标记、PDF 页码与分组折叠状态；" +
+                "这些进度只在本机，不会上传。" +
                 "文件用 AES-256-GCM 加密，但能否被解开取决于密码：密码太简单可能被猜出，忘记后无法恢复。",
             strings[R.string.settings_backup_details_export]
         )

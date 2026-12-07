@@ -1416,6 +1416,18 @@ class LibraryDatabaseAndQueryStressTest {
         override suspend fun getAttachmentsForItem(itemKey: String): List<AttachmentEntity> =
             attachments.values.filter { it.parentItemKey == itemKey && !it.isDeleted }
 
+        override suspend fun getItemsWithReadTimestamps(): List<ReadingProgressItemRow> =
+            items.values
+                .filter { it.lastReadAt > 0 }
+                .sortedBy { it.key }
+                .map { ReadingProgressItemRow(it.key, it.isRead, it.lastReadAt) }
+
+        override suspend fun getAttachmentsWithReadingPosition(): List<ReadingProgressAttachmentRow> =
+            attachments.values
+                .filter { it.lastReadPage > 0 }
+                .sortedBy { it.key }
+                .map { ReadingProgressAttachmentRow(it.key, it.lastReadPage, it.totalPages) }
+
         override suspend fun getPdfAttachmentsInCollectionsChunk(
             collectionKeys: List<String>
         ): List<AttachmentEntity> {

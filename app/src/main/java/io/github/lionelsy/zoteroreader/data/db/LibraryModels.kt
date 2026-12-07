@@ -30,6 +30,24 @@ data class CollectionItemMembership(
     val itemKey: String
 )
 
+/**
+ * One item with a local read timestamp, for the optional reading-progress section of a
+ * configuration backup. `lastReadAt > 0` is what selects the row; it also holds for an item read
+ * and then marked unread, which is why the flag is carried along.
+ */
+data class ReadingProgressItemRow(
+    val key: String,
+    val isRead: Boolean,
+    val lastReadAt: Long
+)
+
+/** One attachment with a saved page position, for the optional reading-progress backup section. */
+data class ReadingProgressAttachmentRow(
+    val key: String,
+    val lastReadPage: Int,
+    val totalPages: Int
+)
+
 data class NoteWithItemInfo(
     @Embedded val note: NoteEntity,
     val parentItemTitle: String?
