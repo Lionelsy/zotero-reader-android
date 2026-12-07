@@ -19,7 +19,7 @@ import java.io.File
  * - `AttachmentNameMatcherStrictTest.graphWrongNameFailureMessageSurvivesTheSnackbarSanitizer`
  * - `LocalMirrorConnectionTruthRegressionTest.aGrantWhoseTreeRootIsNotQueryableIsRejectedInsteadOfConnected`
  */
-class P02RegressionContractTest {
+class AttachmentSourceWiringTest {
 
     private val strings = ResourceFileAppStrings()
 

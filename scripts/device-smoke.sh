@@ -5,7 +5,7 @@
 # 作用
 #   - 用 adb 安装 app-debug.apk 或 dist/app-release-rehearsal.apk；
 #   - 收集设备/包信息，写入证据目录；
-#   - 按本脚本 `--help` 列出的 case 逐个打印步骤与预期，等待执行者判定
+#   - 按本脚本 `--list` 列出的 case 逐个打印步骤与预期，等待执行者判定
 #     pass / fail / notCovered，并可在现场截图或抓 crash buffer。
 #   - 发布前的设备验收清单与证据要求见 docs/releasing.md 的“发布前检查清单”一节。
 #

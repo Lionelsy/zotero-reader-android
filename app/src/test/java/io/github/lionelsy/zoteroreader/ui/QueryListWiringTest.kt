@@ -12,7 +12,7 @@ import java.io.File
  * - `LastReadAtWriteCoalescerTest` (pause/leave write coalescing with virtual time)
  * - `SyncProjectionCoalescingTest` (`coalesceDuringSync` burst/dedupe semantics)
  */
-class P04QueryListContractTest {
+class QueryListWiringTest {
 
     private fun source(relativePath: String): String {
         val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")

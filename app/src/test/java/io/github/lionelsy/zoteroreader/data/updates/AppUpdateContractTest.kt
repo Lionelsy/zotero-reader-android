@@ -12,9 +12,10 @@ import java.io.File
  * `AppUpdateCheckerTest` and `GitHubClientGuardTest` run the checker. These assertions read the
  * sources instead, for what a unit test of the checker cannot see: that nothing but the Settings
  * button can start a check (no effect, receiver, service or startup path), that the manifest
- * gained no install permission and no code downloads or installs an APK, that the GitHub client
- * is not even created before the first tap, and that the privacy policy and its packaged copy
- * both describe the endpoint.
+ * gained no install permission and no code downloads or installs an APK, that startup never
+ * builds the update service or its GitHub client (both are lazy: opening the Settings screen
+ * builds them, and nothing is requested before the button is tapped), and that the privacy
+ * policy and its packaged copy both describe the endpoint.
  *
  * `docs/decisions.md` records the manual, read-only update check; this is the code that keeps it.
  */
@@ -95,7 +96,10 @@ class AppUpdateContractTest {
     }
 
     @Test
-    fun theClientIsCreatedOnFirstUse_notAtStartup() {
+    fun theServiceAndItsClientAreLazy_andStartupNeverBuildsThem() {
+        // The Settings screen reads the releases page URL to enable its second button, so opening
+        // Settings is what first builds the service and its client. No request leaves before a tap;
+        // that part is pinned by onlyTheSettingsButtonCanStartACheck.
         val app = source("ZoteroOdApp.kt")
         val warmupStart = app.indexOf("private fun warmUpCriticalDependencies()")
         val warmupEnd = app.indexOf("private val baseOkHttpClient")

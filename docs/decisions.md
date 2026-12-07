@@ -53,9 +53,8 @@ Android 自动备份被关闭，应用内配置备份只含凭据、账号资料
 
 ## 保留应用名 Zotero Reader，不向商标持有方申请书面许可
 
-没有向 Zotero 商标持有方申请书面许可，维护者知情后仍决定沿用现名；这是对商标风险的接受，不是法律意见，NOTICE 的商标说明按这条决定执行。
-这没有满足“取得书面许可或改名”的发布条件，公开分发前仍需维护者明确接受该风险。
-README 与 NOTICE 必须保留非官方声明和商标归属，不能暗示与 Zotero 项目、Corporation for Digital Scholarship 或 Microsoft 存在隶属、赞助或背书关系。
+维护者知情后决定沿用现名，不向 Zotero 商标持有方申请书面许可；这是对商标风险的接受，不是法律意见，NOTICE 的商标说明按这条决定执行。
+README 与 NOTICE 保留非官方声明和商标归属，不暗示与 Zotero 项目、Corporation for Digital Scholarship 或 Microsoft 存在隶属、赞助或背书关系。
 当前 applicationId 是 io.github.lionelsy.zoteroreader；改名前的包是另一个应用，旧包的配置备份不能导入，改 applicationId 会破坏原位升级，改 OAuth scheme 会破坏已注册回调的归属。
 只改显示名不影响安装升级，但要同步 NOTICE、README、隐私政策与 Microsoft 同意页上的品牌呈现；商标持有方提出异议或要更换分发身份时，先决定新名称、新 applicationId 与回调 scheme，再改代码和发布记录。
 

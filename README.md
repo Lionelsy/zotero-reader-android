@@ -108,7 +108,7 @@ Zotero Reader 是非官方、只读的 Zotero 客户端：从 Zotero 个人库�
 
 ## 商标与非官方声明
 
-Zotero Reader 的源代码采用 Apache-2.0 许可，许可全文见 [LICENSE](LICENSE)。Zotero 是 Corporation for Digital Scholarship 的注册商标；本项目是第三方非官方客户端，与 Zotero 项目、Corporation for Digital Scholarship 及 Microsoft 均无隶属、赞助或背书关系，OneDrive、Microsoft 等名称归各自所有者。
+许可证全文见 [LICENSE](LICENSE)，第三方组件的归属见 [NOTICE](NOTICE)。Zotero 是 Corporation for Digital Scholarship 的注册商标；本项目是第三方非官方客户端，与 Zotero 项目、Corporation for Digital Scholarship 及 Microsoft 均无隶属、赞助或背书关系，OneDrive、Microsoft 等名称归各自所有者。
 
 ## 文档
 

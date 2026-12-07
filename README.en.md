@@ -111,7 +111,7 @@ You need JDK 17 and Android SDK 35, or you can build with Docker alone by runnin
 
 ## Trademark and non-affiliation
 
-The source code of Zotero Reader is licensed under Apache-2.0; see [LICENSE](LICENSE) for the full text. Zotero is a registered trademark of the Corporation for Digital Scholarship. This project is a third-party unofficial client and is not affiliated with, sponsored by, or endorsed by the Zotero project, the Corporation for Digital Scholarship, or Microsoft. OneDrive, Microsoft, and other names belong to their respective owners.
+The license text is in [LICENSE](LICENSE); third-party attributions are in [NOTICE](NOTICE). Zotero is a registered trademark of the Corporation for Digital Scholarship. This project is a third-party unofficial client and is not affiliated with, sponsored by, or endorsed by the Zotero project, the Corporation for Digital Scholarship, or Microsoft. OneDrive, Microsoft, and other names belong to their respective owners.
 
 ## Documentation
 
