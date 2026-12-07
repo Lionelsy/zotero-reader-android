@@ -1363,7 +1363,9 @@ class MainViewModel(
      * unreachable. A non-empty query now runs [LibraryDao.searchNoteSummaries], which matches
      * `notes.plainText` (plus note title / parent item title) in SQLite and still selects only the
      * 500-character preview. Multiple whitespace-separated words must all match (one SQL pass per
-     * word, intersected by note key), mirroring the item list.
+     * word, intersected by note key), mirroring the item list. A query with more words than
+     * [LibraryQueryHelpers.MAX_FTS_TOKENS] shows no rows: like the item search's LIKE side, it is
+     * not truncated and does not run one scan per word.
      */
     private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> {
         if (query.isEmpty()) {
@@ -1372,7 +1374,9 @@ class MainViewModel(
                 emit(emptyList())
             }
         }
-        val terms = LibraryQueryHelpers.splitSearchTerms(query)
+        val split = LibraryQueryHelpers.splitSearchTerms(query)
+        if (split.exceedsLimit) return flowOf(emptyList())
+        val terms = split.terms
         val searches = terms.map { term ->
             libraryDao.searchNoteSummaries(LibraryQueryHelpers.buildLikePattern(term)).catch { e ->
                 SafeCrashRecorder.recordNonFatal("flow_note_search", e)
@@ -3920,14 +3924,20 @@ class MainViewModel(
      * FTS stays one MATCH query on the full query (its tokenizer already requires every word),
      * unless the query needs more tokens than one MATCH may carry: then
      * `LibraryQueryHelpers.buildFtsMatchQuery` returns empty and the per-word LIKE intersection
-     * is the whole search, so no word is silently dropped. Both projections carry `creatorsJson`
-     * so a hit on a second or third author can be labelled even though `creatorsSummary` hides
-     * that name.
+     * is the whole search, so no word is silently dropped. The LIKE side applies the same token
+     * cap and is skipped entirely beyond it, instead of running one scan per word. Both projections
+     * carry `creatorsJson` so a hit on a second or third author can be labelled even though
+     * `creatorsSummary` hides that name.
      */
     private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {
         val safeQuery = query.trim().take(LibraryQueryHelpers.MAX_LIKE_QUERY_LENGTH)
         val ftsQuery = LibraryQueryHelpers.buildFtsMatchQuery(safeQuery)
-        val likeFlow = likeRowsForTerms(LibraryQueryHelpers.splitSearchTerms(safeQuery))
+        val split = LibraryQueryHelpers.splitSearchTerms(safeQuery)
+        val likeFlow: Flow<List<ItemSearchListRow>> = if (split.exceedsLimit) {
+            flowOf(emptyList())
+        } else {
+            likeRowsForTerms(split.terms)
+        }
         val snapshotFlow: Flow<SearchRowsSnapshot> = if (ftsQuery.isBlank()) {
             likeFlow.map { likeResults -> searchRowsSnapshot(likeResults, emptyList(), safeQuery) }
         } else {

@@ -18,7 +18,9 @@ import java.io.File
  *
  * The scoped-search wiring pinned below is the same kind: the row intersection runs inside a
  * `MainViewModel` that needs the Application and its Room dependencies, and the widened action is
- * a Compose callback, so neither can be exercised as a JVM unit test.
+ * a Compose callback, so neither can be exercised as a JVM unit test. The word-cap branch of the
+ * item and notes searches is also inside that ViewModel, so it is pinned here while the splitting
+ * and the cap itself are covered behaviourally by `LibrarySearchTermsTest`.
  */
 class QueryListWiringTest {
 
@@ -58,7 +60,11 @@ class QueryListWiringTest {
         )
         assertTrue(
             "a multi-word notes query must be split into per-word SQL passes",
-            viewModel.contains("LibraryQueryHelpers.splitSearchTerms(query)")
+            viewModel.contains("val split = LibraryQueryHelpers.splitSearchTerms(query)")
+        )
+        assertTrue(
+            "a notes query past the word cap must show no rows instead of one scan per word",
+            viewModel.contains("if (split.exceedsLimit) return flowOf(emptyList())")
         )
         assertFalse(
             "the old in-memory preview filter must be gone (it silently missed text past 500)",
@@ -77,8 +83,10 @@ class QueryListWiringTest {
         assertTrue("title search must keep the FTS branch", combined.contains("libraryDao.searchItemListRowsFts(ftsQuery)"))
         assertTrue("both branches must still be merged", combined.contains("combine(ftsFlow, likeFlow)"))
         assertTrue(
-            "the LIKE branch must be the word-split fallback",
-            combined.contains("likeRowsForTerms(LibraryQueryHelpers.splitSearchTerms(safeQuery))")
+            "the LIKE branch must be the word-split fallback, skipped past the word cap",
+            combined.contains("val split = LibraryQueryHelpers.splitSearchTerms(safeQuery)") &&
+                combined.contains("if (split.exceedsLimit)") &&
+                combined.contains("likeRowsForTerms(split.terms)")
         )
 
         val like = blockBetween(

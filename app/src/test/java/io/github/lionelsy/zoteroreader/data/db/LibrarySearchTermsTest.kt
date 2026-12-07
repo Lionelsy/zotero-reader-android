@@ -1,13 +1,14 @@
 package io.github.lionelsy.zoteroreader.data.db
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * Behaviour of the multi-word LIKE search helpers: [LibraryQueryHelpers.splitSearchTerms] and
- * [LibraryQueryHelpers.intersectByKey]. They are pure, so the JVM test covers the splitting and the
- * "every word must match the same item/note" rule without Room.
+ * [LibraryQueryHelpers.intersectByKey]. They are pure, so the JVM test covers the splitting, the
+ * word cap and the "every word must match the same item/note" rule without Room.
  */
 class LibrarySearchTermsTest {
 
@@ -15,7 +16,7 @@ class LibrarySearchTermsTest {
     fun splitSearchTerms_keepsChineseWordsWhole() {
         assertEquals(
             listOf("机器学习", "综述"),
-            LibraryQueryHelpers.splitSearchTerms("机器学习 综述")
+            LibraryQueryHelpers.splitSearchTerms("机器学习 综述").terms
         )
     }
 
@@ -23,28 +24,63 @@ class LibrarySearchTermsTest {
     fun splitSearchTerms_splitsEnglishOnAnyWhitespaceAndDeduplicates() {
         assertEquals(
             listOf("Deep", "learning"),
-            LibraryQueryHelpers.splitSearchTerms("Deep  deep\nlearning\tDEEP")
+            LibraryQueryHelpers.splitSearchTerms("Deep  deep\nlearning\tDEEP").terms
         )
     }
 
     @Test
     fun splitSearchTerms_returnsASingleWordUnchanged() {
-        assertEquals(listOf("克劳德"), LibraryQueryHelpers.splitSearchTerms(" 克劳德 "))
+        assertEquals(
+            listOf("克劳德"),
+            LibraryQueryHelpers.splitSearchTerms(" 克劳德 ").terms
+        )
     }
 
     @Test
     fun splitSearchTerms_returnsNothingForBlankInput() {
-        assertTrue(LibraryQueryHelpers.splitSearchTerms("").isEmpty())
-        assertTrue(LibraryQueryHelpers.splitSearchTerms(" \t\n ").isEmpty())
+        val blank = LibraryQueryHelpers.splitSearchTerms("")
+        assertTrue(blank.terms.isEmpty())
+        assertFalse(blank.exceedsLimit)
+        assertTrue(LibraryQueryHelpers.splitSearchTerms(" \t\n ").terms.isEmpty())
     }
 
     @Test
     fun splitSearchTerms_keepsEveryWordSoTheAndIsNotWeakened() {
         val words = (1..12).map { "word$it" }
-        assertEquals(
-            words,
-            LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
-        )
+        val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
+
+        assertEquals(words, split.terms)
+        assertFalse(split.exceedsLimit)
+    }
+
+    @Test
+    fun splitSearchTerms_keepsAQueryAtTheFtsTokenCap() {
+        // Short words keep all 32 inside MAX_LIKE_QUERY_LENGTH, which is applied before the count.
+        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS).map { "w$it" }
+        val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
+
+        assertEquals(words, split.terms)
+        assertFalse(split.exceedsLimit)
+    }
+
+    @Test
+    fun splitSearchTerms_reportsAQueryPastTheFtsTokenCapWithoutTruncatingIt() {
+        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS + 1).map { "w$it" }
+        val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
+
+        // The full list stays available so "too many" is not confused with "no words".
+        assertEquals(words, split.terms)
+        assertTrue(split.exceedsLimit)
+    }
+
+    @Test
+    fun splitSearchTerms_deduplicatesBeforeCheckingTheCap() {
+        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS).map { "w$it" }
+        val withRepeats = words + words.take(10) + words.last().uppercase()
+        val split = LibraryQueryHelpers.splitSearchTerms(withRepeats.joinToString(" "))
+
+        assertEquals(words, split.terms)
+        assertFalse(split.exceedsLimit)
     }
 
     @Test

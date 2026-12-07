@@ -116,7 +116,7 @@ internal object CreatorNames {
      * (the first one, or the second of exactly two) returns null, and so does an empty query.
      */
     fun matchedHiddenAuthor(creatorsJson: String, query: String): String? {
-        val terms = LibraryQueryHelpers.splitSearchTerms(query)
+        val terms = LibraryQueryHelpers.splitSearchTerms(query).terms
         if (terms.isEmpty()) return null
         val creators = parse(creatorsJson)
         val authors = creators.filter { it.creatorType.equals("author", ignoreCase = true) }

@@ -370,6 +370,18 @@ object LibraryQueryHelpers {
     private val QUERY_TERM_SEPARATOR_REGEX = Regex("""\s+""")
 
     /**
+     * A query split into the words a multi-word LIKE search requires.
+     *
+     * [terms] is the deduplicated word list [splitSearchTerms] would search, still set when
+     * [exceedsLimit] is true. The flag is kept apart from an empty [terms] on purpose, so "no
+     * words" and "too many words" never share the same empty-list branch.
+     */
+    data class SearchTermSplit(
+        val terms: List<String>,
+        val exceedsLimit: Boolean
+    )
+
+    /**
      * Returns [rootKey] plus all descendant collection keys (cycle-safe BFS).
      * Tolerates self-loops (`parentKey == key`), multi-node cycles (`A -> B -> A`),
      * and deleted collections without ever infinite-looping.
@@ -475,7 +487,8 @@ object LibraryQueryHelpers {
      * Returns an empty string if there are no searchable tokens, or if the query needs more than
      * [MAX_FTS_TOKENS] tokens. In the latter case a truncated MATCH would keep rows that match
      * only the first tokens, so the caller must fall back to the per-word `LIKE` intersection
-     * ([splitSearchTerms]) that still requires every word.
+     * ([splitSearchTerms]), which applies the same cap and reports an over-limit query instead of
+     * running one LIKE scan per word.
      */
     fun buildFtsMatchQuery(rawQuery: String): String {
         val bounded = rawQuery.trim().take(MAX_RAW_QUERY_SCAN_CHARS)
@@ -525,10 +538,17 @@ object LibraryQueryHelpers {
      * The whole query is bounded to [MAX_LIKE_QUERY_LENGTH] characters, which also keeps a long
      * paste from starting an unbounded number of SQL queries. A blank query (or one that is only
      * whitespace) yields no words and therefore no search.
+     *
+     * After deduplication, a query with more than [MAX_FTS_TOKENS] words is reported through
+     * [SearchTermSplit.exceedsLimit] instead of being cut to the first [MAX_FTS_TOKENS]: the item
+     * and notes searches run one LIKE query per word, so a huge paste would otherwise fan out into
+     * dozens of full-table scans. The caller must then show no rows. [SearchTermSplit.terms] still
+     * holds the words within the [MAX_LIKE_QUERY_LENGTH] bound, so a search caller must check the
+     * flag before passing that list to the per-word queries.
      */
-    fun splitSearchTerms(rawQuery: String): List<String> {
+    fun splitSearchTerms(rawQuery: String): SearchTermSplit {
         val bounded = rawQuery.trim().take(MAX_LIKE_QUERY_LENGTH)
-        if (bounded.isEmpty()) return emptyList()
+        if (bounded.isEmpty()) return SearchTermSplit(emptyList(), exceedsLimit = false)
         val seen = LinkedHashSet<String>()
         val terms = ArrayList<String>()
         for (part in QUERY_TERM_SEPARATOR_REGEX.split(bounded)) {
@@ -538,7 +558,7 @@ object LibraryQueryHelpers {
                 terms.add(cleaned)
             }
         }
-        return terms
+        return SearchTermSplit(terms, exceedsLimit = terms.size > MAX_FTS_TOKENS)
     }
 
     /**
