@@ -823,8 +823,9 @@ fun PdfViewerScreen(
     }
 
     // Helper: switch PDF attachments. Page continuity is only claimed for a proven
-    // original<->bilingual pair (exactly one bilingual + one ordinary PDF, current is one side);
-    // unrelated PDFs (supplements, scans, different editions) open at their own saved page
+    // original<->bilingual pair (exactly one bilingual + one ordinary PDF, current is one side)
+    // once the source renderer has reported its page count; unrelated PDFs (supplements, scans,
+    // different editions) and a source whose count is still unknown open at their own saved page
     // instead of inheriting a meaningless page number.
     fun handleSwitchAttachment(target: AttachmentEntity) {
         if (target.key == currentAttachment.key) return
@@ -839,21 +840,23 @@ fun PdfViewerScreen(
             target = target,
             candidates = pdfCandidates
         )
-        val targetPageIndex = if (isBilingualPair) {
-            if (pageCount > 0) {
-                latestOnPageChanged(currentPageIndex, pageCount)
-                pendingPageTransfer = PageTransferState(
-                    targetAttachmentKey = target.key,
-                    sourcePageIndex = currentPageIndex,
-                    sourceTotalPages = pageCount
-                )
-            }
-            currentPageIndex
+        val switchPage = resolveBilingualSwitchPage(
+            isProvenPair = isBilingualPair,
+            sourcePageIndex = currentPageIndex,
+            sourceTotalPages = pageCount,
+            targetSavedPage = target.lastReadPage.coerceAtLeast(0)
+        )
+        if (switchPage.transfersPage) {
+            latestOnPageChanged(currentPageIndex, pageCount)
+            pendingPageTransfer = PageTransferState(
+                targetAttachmentKey = target.key,
+                sourcePageIndex = currentPageIndex,
+                sourceTotalPages = pageCount
+            )
         } else {
             pendingPageTransfer = null
-            target.lastReadPage.coerceAtLeast(0)
         }
-        onSwitchAttachmentWithPage?.invoke(target, targetPageIndex)
+        onSwitchAttachmentWithPage?.invoke(target, switchPage.targetPageIndex)
         onSwitchAttachment(target)
     }
 

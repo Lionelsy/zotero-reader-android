@@ -196,6 +196,74 @@ class PdfReaderLogicTest {
     }
 
     @Test
+    fun isSupplementLikePdfFilename_matchesWholeTokensAcrossSeparators() {
+        assertTrue(isSupplementLikePdfFilename("Paper_supplement.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper-Supplement.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper.supplements.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper Supplemental Material.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper_supplementary_material.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper Supporting Information.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper_supporting_information.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper_appendix.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper (Appendices).pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper_SI.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper（SI）.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper-MMC.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper_补充材料.pdf"))
+        assertTrue(isSupplementLikePdfFilename("Paper（补充材料）.pdf"))
+    }
+
+    @Test
+    fun isSupplementLikePdfFilename_doesNotMatchInsideOtherWords() {
+        assertFalse("SI must not match the end of design", isSupplementLikePdfFilename("design.pdf"))
+        assertFalse(isSupplementLikePdfFilename("thesis.pdf"))
+        assertFalse(isSupplementLikePdfFilename("residual.pdf"))
+        assertFalse(
+            "the words may contain the letters without being the marker",
+            isSupplementLikePdfFilename("Paper_design_thesis_residual.pdf")
+        )
+        assertFalse(
+            "no separator means one token, not a supplement marker",
+            isSupplementLikePdfFilename("Paper_supplementalanalysis.pdf")
+        )
+        assertFalse(isSupplementLikePdfFilename("Paper.pdf"))
+        assertFalse(isSupplementLikePdfFilename(""))
+    }
+
+    @Test
+    fun resolveBilingualTargets_neverPairsASupplementAsTheOriginal() {
+        val supplement = pdfAttachment("SUPP", filename = "Paper_补充材料.pdf")
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
+        val candidates = resolvePdfCandidates(supplement, listOf(supplement, bilingual))
+
+        val targets = resolveBilingualTargets(supplement, candidates)
+
+        assertNull("A supplement must not stand in for the missing original", targets.original)
+        assertNull(targets.bilingual)
+        assertFalse(targets.canToggle)
+        assertFalse(
+            "The supplement must not receive a pair page transfer",
+            isProvenBilingualPairSwitch(supplement, bilingual, candidates)
+        )
+    }
+
+    @Test
+    fun resolveBilingualTargets_neverPairsABilingualSupplementAsTheTranslation() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val translatedSupplement = pdfAttachment(
+            "BI_SUPP",
+            filename = "Paper_supplement_zh-CN_dual.pdf"
+        )
+        val candidates = resolvePdfCandidates(original, listOf(original, translatedSupplement))
+
+        val targets = resolveBilingualTargets(original, candidates)
+
+        assertNull("A translated supplement is not the paper's translation", targets.bilingual)
+        assertNull(targets.original)
+        assertFalse(targets.canToggle)
+    }
+
+    @Test
     fun buildPdfPickerEntries_listsEveryRealFilenameWithItsOwnState() {
         val original = pdfAttachment("ORIG", filename = "Paper.pdf")
         val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
@@ -240,6 +308,69 @@ class PdfReaderLogicTest {
     // ------------------------------------------------------------------
     // Page transfer across attachments
     // ------------------------------------------------------------------
+
+    @Test
+    fun resolveBilingualSwitchPage_unknownSourcePageCountNeverTransfersThePage() {
+        val switchPage = resolveBilingualSwitchPage(
+            isProvenPair = true,
+            sourcePageIndex = 0,
+            sourceTotalPages = 0,
+            targetSavedPage = 12
+        )
+
+        assertEquals(
+            "an unknown source count must open the target at its own saved page, not page 0",
+            12,
+            switchPage.targetPageIndex
+        )
+        assertFalse("there is no reading position to migrate yet", switchPage.transfersPage)
+
+        val negativeSavedPage = resolveBilingualSwitchPage(
+            isProvenPair = true,
+            sourcePageIndex = 0,
+            sourceTotalPages = 0,
+            targetSavedPage = -4
+        )
+        assertEquals(0, negativeSavedPage.targetPageIndex)
+        assertFalse(negativeSavedPage.transfersPage)
+    }
+
+    @Test
+    fun resolveBilingualSwitchPage_knownSourcePageCountStillTransfersThePage() {
+        val switchPage = resolveBilingualSwitchPage(
+            isProvenPair = true,
+            sourcePageIndex = 7,
+            sourceTotalPages = 40,
+            targetSavedPage = 21
+        )
+
+        assertEquals(7, switchPage.targetPageIndex)
+        assertTrue("a known source count keeps the relative-progress transfer", switchPage.transfersPage)
+        assertEquals(4, mapTransferredPage(switchPage.targetPageIndex, 40, 21))
+
+        // A one-page source already counted as known must keep the old behaviour too.
+        val onePageSource = resolveBilingualSwitchPage(
+            isProvenPair = true,
+            sourcePageIndex = 0,
+            sourceTotalPages = 1,
+            targetSavedPage = 9
+        )
+        assertTrue(onePageSource.transfersPage)
+        assertEquals(0, onePageSource.targetPageIndex)
+    }
+
+    @Test
+    fun resolveBilingualSwitchPage_unrelatedSwitchOpensTheTargetSavedPage() {
+        val switchPage = resolveBilingualSwitchPage(
+            isProvenPair = false,
+            sourcePageIndex = 7,
+            sourceTotalPages = 40,
+            targetSavedPage = 12
+        )
+
+        assertEquals(12, switchPage.targetPageIndex)
+        assertFalse(switchPage.transfersPage)
+    }
 
     @Test
     fun mapTransferredPage_keepsExactPageWhenPageCountsAreClose() {

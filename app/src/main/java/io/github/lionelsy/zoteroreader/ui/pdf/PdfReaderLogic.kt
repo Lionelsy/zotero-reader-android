@@ -157,6 +157,42 @@ internal fun isCachedBitmapSufficient(cachedWidthPx: Int, targetWidthPx: Int): B
 // Original <-> Bilingual attachment switching
 // -----------------------------------------------------------------------------
 
+private val PDF_FILENAME_TOKEN_SEPARATOR = Regex("[^a-z0-9\\u4e00-\\u9fff]+")
+
+/** Whole-token markers of supplementary material; never matched as substrings. */
+private val PDF_SUPPLEMENT_TOKENS = setOf(
+    "supplement",
+    "supplements",
+    "supplemental",
+    "supplementary",
+    "appendix",
+    "appendices",
+    "si",
+    "mmc",
+    "补充材料"
+)
+
+/**
+ * True when [filename] names supplementary material instead of the paper itself or its
+ * translation.
+ *
+ * Matching is per token, never per substring: every run of non letter/digit/CJK characters
+ * (hyphen, underscore, dot, space, parentheses, ...) is a word boundary, so `SI` matches
+ * `Paper_SI.pdf`, `Paper (SI).pdf` and `Paper-SI-1.pdf` but never `design.pdf`, `thesis.pdf` or
+ * `residual.pdf`. `supporting information` is matched as an adjacent token pair because neither
+ * word alone is specific enough.
+ */
+internal fun isSupplementLikePdfFilename(filename: String): Boolean {
+    val tokens = filename
+        .lowercase()
+        .split(PDF_FILENAME_TOKEN_SEPARATOR)
+        .filter { it.isNotEmpty() }
+    val hasSupportingInformation = tokens.zipWithNext().any { (first, second) ->
+        first == "supporting" && second == "information"
+    }
+    return hasSupportingInformation || tokens.any { it in PDF_SUPPLEMENT_TOKENS }
+}
+
 /**
  * Shared detection rule used by the reader's proven-pair capsule and by the sibling menu.
  */
@@ -199,6 +235,10 @@ internal data class PdfBilingualTargets(
  * and exactly one ordinary copy. Anything else (0 bilinguals, 2+ bilinguals, 2+ ordinary PDFs)
  * yields [PdfBilingualTargets.canToggle] = false; callers must show the full PDF list instead of
  * pairing a guess.
+ *
+ * A filename that names supplementary material ([isSupplementLikePdfFilename]) disqualifies its
+ * PDF from either side: a lone supplement next to a bilingual copy must not stand in for the
+ * original, and a translated supplement must not stand in for the paper's translation.
  */
 internal fun resolveBilingualTargets(
     currentAttachment: AttachmentEntity,
@@ -217,6 +257,11 @@ internal fun resolveBilingualTargets(
     }
     val original = originals.single()
     val bilingual = bilinguals.single()
+    if (isSupplementLikePdfFilename(original.filename) ||
+        isSupplementLikePdfFilename(bilingual.filename)
+    ) {
+        return PdfBilingualTargets(original = null, bilingual = null)
+    }
     val currentBelongsToPair = currentAttachment.key == original.key ||
         currentAttachment.key == bilingual.key
     if (!currentBelongsToPair) {
@@ -242,6 +287,41 @@ internal fun isProvenBilingualPairSwitch(
     val bilingual = pair.bilingual ?: return false
     val pairKeys = setOf(original.key, bilingual.key)
     return current.key in pairKeys && target.key in pairKeys
+}
+
+/**
+ * Page the reader opens the target attachment on, and whether it must carry the current reading
+ * position across.
+ *
+ * [transfersPage] is true only for a proven pair switch whose source document has already
+ * reported its page count. That count is the basis of the relative-progress mapping in
+ * [mapTransferredPage], which runs once the target renderer reports its own count. Before the
+ * source count is known there is no reading position to map: the reader's `currentPageIndex` is
+ * fixed at 0 and would otherwise both open the target on page 0 and let the debounced progress
+ * callback overwrite the target's saved page with 0. Such a switch opens at [targetSavedPage] and
+ * transfers nothing; unrelated PDFs already do the same.
+ */
+internal data class PdfBilingualSwitchPage(
+    val targetPageIndex: Int,
+    val transfersPage: Boolean
+)
+
+internal fun resolveBilingualSwitchPage(
+    isProvenPair: Boolean,
+    sourcePageIndex: Int,
+    sourceTotalPages: Int,
+    targetSavedPage: Int
+): PdfBilingualSwitchPage {
+    if (!isProvenPair || sourceTotalPages <= 0) {
+        return PdfBilingualSwitchPage(
+            targetPageIndex = targetSavedPage.coerceAtLeast(0),
+            transfersPage = false
+        )
+    }
+    return PdfBilingualSwitchPage(
+        targetPageIndex = sourcePageIndex.coerceAtLeast(0),
+        transfersPage = true
+    )
 }
 
 /**
