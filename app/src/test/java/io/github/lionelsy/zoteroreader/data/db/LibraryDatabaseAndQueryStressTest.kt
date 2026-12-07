@@ -1428,6 +1428,49 @@ class LibraryDatabaseAndQueryStressTest {
                 .sortedBy { it.key }
                 .map { ReadingProgressAttachmentRow(it.key, it.lastReadPage, it.totalPages) }
 
+        override suspend fun getItemsWithReadStateChunk(keys: List<String>): List<ReadingProgressItemRow> {
+            checkBindLimit(keys, "getItemsWithReadStateChunk")
+            return keys.mapNotNull { key ->
+                items[key]?.let { ReadingProgressItemRow(it.key, it.isRead, it.lastReadAt) }
+            }
+        }
+
+        override suspend fun getAttachmentPageStatesChunk(
+            keys: List<String>
+        ): List<ReadingProgressAttachmentRow> {
+            checkBindLimit(keys, "getAttachmentPageStatesChunk")
+            return keys.mapNotNull { key ->
+                attachments[key]?.let {
+                    ReadingProgressAttachmentRow(it.key, it.lastReadPage, it.totalPages)
+                }
+            }
+        }
+
+        override suspend fun applyImportedItemProgress(
+            itemKey: String,
+            isRead: Boolean,
+            lastReadAt: Long
+        ): Int {
+            val item = items[itemKey] ?: return 0
+            if (item.lastReadAt != 0L) return 0
+            items[itemKey] = item.copy(isRead = isRead, lastReadAt = lastReadAt)
+            return 1
+        }
+
+        override suspend fun applyImportedAttachmentProgress(
+            attachmentKey: String,
+            lastReadPage: Int,
+            totalPages: Int
+        ): Int {
+            val attachment = attachments[attachmentKey] ?: return 0
+            if (attachment.lastReadPage != 0) return 0
+            attachments[attachmentKey] = attachment.copy(
+                lastReadPage = lastReadPage,
+                totalPages = if (totalPages > 0) totalPages else attachment.totalPages
+            )
+            return 1
+        }
+
         override suspend fun getPdfAttachmentsInCollectionsChunk(
             collectionKeys: List<String>
         ): List<AttachmentEntity> {

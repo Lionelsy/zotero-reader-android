@@ -4,6 +4,9 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.webkit.WebView
+import io.github.lionelsy.zoteroreader.data.backup.LibraryDaoReadingProgressStore
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressGroups
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressRestore
 import io.github.lionelsy.zoteroreader.data.db.AppDatabase
 import io.github.lionelsy.zoteroreader.data.db.FtsCreatorsIndexUpgrade
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
@@ -43,6 +46,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
+import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -130,6 +134,8 @@ class ZoteroOdApplication : Application(), AppDependencies {
                         clearLibrary = {
                             withContext(Dispatchers.IO) {
                                 database.libraryDao().clearAllLibraryData()
+                                // The staged progress belongs to the library that just went.
+                                readingProgressRestore.discardPending()
                                 database.walCheckpointTruncate()
                                 database.vacuum()
                             }
@@ -275,13 +281,40 @@ class ZoteroOdApplication : Application(), AppDependencies {
         ResourceAppStrings(resources)
     }
 
+    /**
+     * Restores the optional reading progress an imported configuration backup carries. Owned by
+     * the application, not by the ViewModel: after an import it stages the rows the library does
+     * not have yet and fills them in when a later sync completes, which may happen long after the
+     * screen that started the import is gone.
+     */
+    internal val readingProgressRestore: ReadingProgressRestore by lazy {
+        ReadingProgressRestore(
+            pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME),
+            currentUserId = { prefs.zoteroUserId },
+            library = LibraryDaoReadingProgressStore(database.libraryDao()),
+            groups = ReadingProgressGroups(
+                collapsed = { prefs.collapsedCollectionKeys },
+                pinned = { prefs.pinnedCollectionKeys },
+                save = { collapsed, pinned ->
+                    prefs.collapsedCollectionKeys = collapsed
+                    prefs.pinnedCollectionKeys = pinned
+                }
+            )
+        )
+    }
+
     override val zoteroSync: ZoteroSyncService by lazy {
         ZoteroSyncRepository(
             database = database,
             prefs = prefs,
             okHttpClient = zoteroOkHttpClient,
-            onAccountSwitched = { pdfCache.clearAllCache() },
+            onAccountSwitched = {
+                pdfCache.clearAllCache()
+                // The staging describes rows of the library that just went.
+                readingProgressRestore.discardPending()
+            },
             onInvalidateCachedFiles = { paths -> pdfCache.removeStaleCachePaths(paths) },
+            onSyncCompleted = { readingProgressRestore.restorePendingAfterSync() },
             strings = strings
         )
     }

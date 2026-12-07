@@ -3642,6 +3642,17 @@ class MainViewModel(
                         },
                         adoptRestoredOneDriveSession = { write ->
                             deps.oneDriveAuth.adoptRestoredSession(write)
+                        },
+                        restoreReadingProgress = {
+                            application.readingProgressRestore.restore(
+                                progress = plan.payload.progress,
+                                backupUserId = plan.payload.zotero?.userId
+                            ) { collapsed, pinned ->
+                                // The preferences are already written; the sidebar must show the
+                                // union without waiting for the next process start.
+                                _collapsedCollectionKeys.value = collapsed
+                                _pinnedCollectionKeys.value = pinned
+                            }
                         }
                     ),
                     strings = deps.strings
@@ -3702,6 +3713,9 @@ class MainViewModel(
         // selection whose item is gone and no late reader request republishes a deleted file.
         withContext(Dispatchers.Main.immediate) { resetSelectionAndReaderSession() }
         libraryDao.clearAllLibraryData()
+        // Staged imported progress describes rows of the library that just went; the account
+        // check before every use is the real guard, this only keeps the file from lingering.
+        application.readingProgressRestore.discardPending()
         deps.prefs.parseFailureCounts = emptyMap()
         // The sync state row is gone, and with it the error this record described.
         deps.prefs.lastSyncFailureWasFullRefetch = false

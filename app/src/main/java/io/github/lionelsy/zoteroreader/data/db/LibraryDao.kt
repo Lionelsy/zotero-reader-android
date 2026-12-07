@@ -672,6 +672,75 @@ abstract class LibraryDao {
     @Query(ATTACHMENTS_WITH_READING_POSITION_SQL)
     abstract suspend fun getAttachmentsWithReadingPosition(): List<ReadingProgressAttachmentRow>
 
+    /**
+     * Local read state for a batch of keys, including rows that have no timestamp yet: the import
+     * restore has to tell "row exists, no progress" (write it) from "row missing" (stage it).
+     */
+    @Query(
+        """
+        SELECT `key`, isRead, lastReadAt
+        FROM items
+        WHERE `key` IN (:keys)
+        """
+    )
+    abstract suspend fun getItemsWithReadStateChunk(keys: List<String>): List<ReadingProgressItemRow>
+
+    /** Chunk-safe wrapper over [getItemsWithReadStateChunk] for a whole backup's rows. */
+    open suspend fun getItemsWithReadState(keys: List<String>): List<ReadingProgressItemRow> {
+        val uniqueKeys = keys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) return getItemsWithReadStateChunk(uniqueKeys)
+        val rows = ArrayList<ReadingProgressItemRow>(uniqueKeys.size)
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            rows.addAll(getItemsWithReadStateChunk(chunk))
+        }
+        return rows
+    }
+
+    /** Local page state for a batch of keys, including attachments that were never paged through. */
+    @Query(
+        """
+        SELECT `key`, lastReadPage, totalPages
+        FROM attachments
+        WHERE `key` IN (:keys)
+        """
+    )
+    abstract suspend fun getAttachmentPageStatesChunk(keys: List<String>): List<ReadingProgressAttachmentRow>
+
+    /** Chunk-safe wrapper over [getAttachmentPageStatesChunk]. */
+    open suspend fun getAttachmentPageStates(keys: List<String>): List<ReadingProgressAttachmentRow> {
+        val uniqueKeys = keys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) return getAttachmentPageStatesChunk(uniqueKeys)
+        val rows = ArrayList<ReadingProgressAttachmentRow>(uniqueKeys.size)
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            rows.addAll(getAttachmentPageStatesChunk(chunk))
+        }
+        return rows
+    }
+
+    /**
+     * Conditional write of an imported read mark. `lastReadAt = 0` in the WHERE clause is what
+     * makes a local mark always win, even over a write that arrived after the row was read.
+     */
+    @Query(APPLY_IMPORTED_ITEM_PROGRESS_SQL)
+    abstract suspend fun applyImportedItemProgress(
+        itemKey: String,
+        isRead: Boolean,
+        lastReadAt: Long
+    ): Int
+
+    /**
+     * Conditional write of an imported page. `lastReadPage = 0` in the WHERE clause keeps a local
+     * position, and `totalPages` is written only when the backup has a positive one.
+     */
+    @Query(APPLY_IMPORTED_ATTACHMENT_PROGRESS_SQL)
+    abstract suspend fun applyImportedAttachmentProgress(
+        attachmentKey: String,
+        lastReadPage: Int,
+        totalPages: Int
+    ): Int
+
     @Query(
         """
         SELECT * FROM attachments
@@ -1650,6 +1719,30 @@ abstract class LibraryDao {
             FROM attachments
             WHERE lastReadPage > 0
             ORDER BY `key` ASC
+        """
+
+        /**
+         * Exact statement behind [applyImportedItemProgress]. The `lastReadAt = 0` condition is the
+         * rule "local progress wins": a row that already has a timestamp is left alone (and counts
+         * as matched). Kept as a `const` so
+         * [io.github.lionelsy.zoteroreader.data.db.ReadingProgressSqlTest] can run it on sqlite-jdbc.
+         */
+        internal const val APPLY_IMPORTED_ITEM_PROGRESS_SQL = """
+            UPDATE items
+            SET isRead = :isRead, lastReadAt = :lastReadAt
+            WHERE `key` = :itemKey AND lastReadAt = 0
+        """
+
+        /**
+         * Exact statement behind [applyImportedAttachmentProgress]. `lastReadPage = 0` keeps a
+         * local position, and `totalPages` only takes the backup's value when it is positive.
+         * Kept as a `const` for the same sqlite-jdbc test as the item statement above.
+         */
+        internal const val APPLY_IMPORTED_ATTACHMENT_PROGRESS_SQL = """
+            UPDATE attachments
+            SET lastReadPage = :lastReadPage,
+                totalPages = CASE WHEN :totalPages > 0 THEN :totalPages ELSE totalPages END
+            WHERE `key` = :attachmentKey AND lastReadPage = 0
         """
     }
 }

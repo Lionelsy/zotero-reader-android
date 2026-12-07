@@ -102,13 +102,15 @@ class ZoteroSyncRepositoryTest {
     }
 
     private fun createRepository(
-        client: OkHttpClient = OkHttpClient()
+        client: OkHttpClient = OkHttpClient(),
+        onSyncCompleted: (suspend () -> Unit)? = null
     ): ZoteroSyncRepository = ZoteroSyncRepository(
         libraryDao = dao,
         prefs = prefs,
         okHttpClient = client,
         baseUrl = server.url("/").toString(),
         clock = { fakeNow },
+        onSyncCompleted = onSyncCompleted,
         strings = strings
     )
 
@@ -2088,6 +2090,116 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun syncLibrary_callsOnSyncCompletedExactlyOnceAfterASuccessfulRun() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CALLBACK"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        var calls = 0
+        val repo = createRepository(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            onSyncCompleted = { calls++ }
+        )
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        server.enqueue(jsonResponse(100, "[]"))
+        server.enqueue(emptyDeletedResponse(100))
+        server.enqueue(jsonResponse(100, "[]"))
+
+        assertTrue(repo.syncLibraryWithResult(forceFullSync = false).isSuccess)
+        assertEquals(1, calls)
+        assertEquals(SyncStage.COMPLETED, repo.syncProgress.value.stage)
+    }
+
+    @Test
+    fun syncLibrary_aThrowingOnSyncCompletedNeverFailsTheSuccessfulRun() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CALLBACK"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val repo = createRepository(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            onSyncCompleted = { throw IllegalStateException("staged progress unreadable") }
+        )
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        server.enqueue(jsonResponse(100, "[]"))
+        server.enqueue(emptyDeletedResponse(100))
+        server.enqueue(jsonResponse(100, "[]"))
+
+        val result = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("a restore failure must not fail the sync that committed", result.isSuccess)
+        assertEquals(SyncStage.COMPLETED, repo.syncProgress.value.stage)
+        assertEquals(100L, dao.getSyncState()!!.libraryVersion)
+    }
+
+    @Test
+    fun syncLibrary_aFailedRunNeverCallsOnSyncCompleted() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CALLBACK"
+        prefs.zoteroUserId = "123456"
+        var calls = 0
+        val repo = createRepository(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            onSyncCompleted = { calls++ }
+        )
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        server.enqueue(jsonResponse(100, "[]"))
+        server.enqueue(emptyDeletedResponse(100))
+        server.enqueue(MockResponse().setResponseCode(401).setBody("denied"))
+
+        assertTrue(repo.syncLibrary(forceFullSync = false).isFailure)
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun syncLibrary_aRunWithoutAKeyNeverCallsOnSyncCompleted() = runBlocking {
+        prefs.zoteroApiKey = null
+        var calls = 0
+        val repo = createRepository(onSyncCompleted = { calls++ })
+
+        assertTrue(repo.syncLibrary(forceFullSync = false).isFailure)
+        assertEquals(0, calls)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun syncLibrary_aCancelledRunNeverCallsOnSyncCompleted() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CANCEL"
+        prefs.zoteroUserId = "123456"
+        var calls = 0
+        val repo = createRepository(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            onSyncCompleted = { calls++ }
+        )
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+        server.enqueue(jsonResponse(300, "[]").addHeader("Backoff", "30"))
+
+        val job = launch(Dispatchers.IO) {
+            runCatching { repo.syncLibraryWithResult(forceFullSync = false) }
+        }
+        withTimeout(5_000L) { while (server.requestCount < 1) delay(10L) }
+        withTimeout(10_000L) { job.cancelAndJoin() }
+
+        assertTrue(job.isCancelled)
+        assertEquals(0, calls)
+    }
+
+    @Test
     fun syncLibraryWithResult_reportsPerTypeCountsAndHumanReadableMessage() = runBlocking {
         prefs.zoteroApiKey = "RO_KEY_OUTCOME"
         prefs.zoteroUserId = "123456"
@@ -3543,6 +3655,43 @@ class ZoteroSyncRepositoryTest {
                 .filter { it.lastReadPage > 0 }
                 .sortedBy { it.key }
                 .map { ReadingProgressAttachmentRow(it.key, it.lastReadPage, it.totalPages) }
+
+        override suspend fun getItemsWithReadStateChunk(keys: List<String>): List<ReadingProgressItemRow> =
+            keys.mapNotNull { key ->
+                items[key]?.let { ReadingProgressItemRow(it.key, it.isRead, it.lastReadAt) }
+            }
+
+        override suspend fun getAttachmentPageStatesChunk(keys: List<String>): List<ReadingProgressAttachmentRow> =
+            keys.mapNotNull { key ->
+                attachments[key]?.let {
+                    ReadingProgressAttachmentRow(it.key, it.lastReadPage, it.totalPages)
+                }
+            }
+
+        override suspend fun applyImportedItemProgress(
+            itemKey: String,
+            isRead: Boolean,
+            lastReadAt: Long
+        ): Int {
+            val item = items[itemKey] ?: return 0
+            if (item.lastReadAt != 0L) return 0
+            items[itemKey] = item.copy(isRead = isRead, lastReadAt = lastReadAt)
+            return 1
+        }
+
+        override suspend fun applyImportedAttachmentProgress(
+            attachmentKey: String,
+            lastReadPage: Int,
+            totalPages: Int
+        ): Int {
+            val attachment = attachments[attachmentKey] ?: return 0
+            if (attachment.lastReadPage != 0) return 0
+            attachments[attachmentKey] = attachment.copy(
+                lastReadPage = lastReadPage,
+                totalPages = if (totalPages > 0) totalPages else attachment.totalPages
+            )
+            return 1
+        }
 
         override suspend fun getPdfAttachmentsInCollectionsChunk(collectionKeys: List<String>): List<AttachmentEntity> {
             require(collectionKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${collectionKeys.size}" }

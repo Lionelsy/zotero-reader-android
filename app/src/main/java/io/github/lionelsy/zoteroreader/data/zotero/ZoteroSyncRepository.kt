@@ -107,6 +107,13 @@ class ZoteroSyncRepository internal constructor(
     private val onInvalidateCachedFiles: (suspend (List<String>) -> Unit)? = null,
     private val onAfterLibraryCleared: (suspend () -> Unit)? = null,
     /**
+     * Runs once at the successful end of a sync, after the final state is committed and before
+     * COMPLETED is reported. The app uses it to fill in reading progress an imported backup staged
+     * for rows the library did not have yet. An exception here is swallowed: the run has already
+     * succeeded. Failures, cancellations and a run without a Key never call it.
+     */
+    private val onSyncCompleted: (suspend () -> Unit)? = null,
+    /**
      * Best-effort "papers first" pass for a large full sync. The primary constructor defaults to
      * false so unit tests keep their exact request sequences; the production constructor enables
      * it explicitly. The pass never advances the watermark; a failed page is simply retried by
@@ -123,6 +130,7 @@ class ZoteroSyncRepository internal constructor(
         baseUrl: String = ZoteroApiConstants.DEFAULT_BASE_URL,
         onAccountSwitched: (suspend () -> Unit)? = null,
         onInvalidateCachedFiles: (suspend (List<String>) -> Unit)? = null,
+        onSyncCompleted: (suspend () -> Unit)? = null,
         strings: AppStrings
     ) : this(
         libraryDao = database.libraryDao(),
@@ -132,6 +140,7 @@ class ZoteroSyncRepository internal constructor(
         onAccountSwitched = onAccountSwitched,
         onInvalidateCachedFiles = onInvalidateCachedFiles,
         onAfterLibraryCleared = { database.walCheckpointTruncate() },
+        onSyncCompleted = onSyncCompleted,
         topFirstEnabled = true,
         strings = strings
     )
@@ -700,6 +709,9 @@ class ZoteroSyncRepository internal constructor(
             // With the error gone, so is the record of which kind of run left it; a pending pull
             // keeps both. The run is already committed, so this write must never be what fails it.
             runCatching { prefs.lastSyncFailureWasFullRefetch = fullRefetchPending }
+            // The run is committed: whatever the callback does, the result below is a success. A
+            // failure here is swallowed on purpose, like the state write above.
+            runCatching { onSyncCompleted?.invoke() }
             val completedMessage = completionMessage(run, forceFullSync)
             emitBase(
                 SyncProgress(

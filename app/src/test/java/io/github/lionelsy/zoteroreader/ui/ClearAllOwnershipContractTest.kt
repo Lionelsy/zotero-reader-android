@@ -18,7 +18,9 @@ import java.io.File
  * The behaviour is in `sync/ClearAllDataController.kt` and is tested in `ClearAllDataControllerTest`
  * and `ClearAllWipeOrderTest`. `MainViewModel` cannot be built on the plain JVM (see
  * `ClearAllDataFlowTest`), so what is pinned here by reading the source is that the ViewModel hands
- * the wipe to the application-scoped owner and keeps no wipe of its own.
+ * the wipe to the application-scoped owner and keeps no wipe of its own. It also pins that the
+ * application's library step drops the staged import progress: the file belongs to the library that
+ * the step is deleting (its rules are tested in `ReadingProgressRestoreTest`).
  */
 class ClearAllOwnershipContractTest {
 
@@ -107,6 +109,23 @@ class ClearAllOwnershipContractTest {
             val position = clear.indexOf(effect)
             assertTrue("$effect must follow the refusal", position > refused)
         }
+    }
+
+    @Test
+    fun theApplicationWipeDropsTheStagedImportProgressWithTheLibrary() {
+        val application = source("ZoteroOdApp.kt")
+        val clearLibrary = blockBetween(
+            application,
+            "                        clearLibrary = {",
+            "                        signOutOneDrive = {"
+        )
+        val wipe = clearLibrary.indexOf("database.libraryDao().clearAllLibraryData()")
+        val discard = clearLibrary.indexOf("readingProgressRestore.discardPending()")
+        assertTrue("the library step must wipe the rows", wipe >= 0)
+        // The staged rows named keys of the library that just went: keeping the file would leave
+        // progress for rows this device no longer has. Deleting is best effort; the account check
+        // before every use is the real guard (ReadingProgressRestoreTest).
+        assertTrue("the library step must also drop the staged import progress", discard > wipe)
     }
 
     @Test

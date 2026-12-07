@@ -17,6 +17,7 @@ import org.junit.Assert.fail
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 
 /**
  * Step 2 of the backup import ("apply"), driven with an event log instead of Room, files and the
@@ -98,7 +99,10 @@ class ConfigBackupImportStepTest {
         prefs.showAutoTags
     )
 
-    private fun step(payload: ConfigBackupPayload) = ConfigBackupImportStep(
+    private fun step(
+        payload: ConfigBackupPayload,
+        progress: ReadingProgressRestoreReport = ReadingProgressRestoreReport.NotIncluded
+    ) = ConfigBackupImportStep(
         currentUserId = { deviceUserId },
         currentUsername = { deviceUsername },
         effects = ConfigBackupImportEffects(
@@ -113,6 +117,10 @@ class ConfigBackupImportStepTest {
                 val report = write()
                 events += "adopt-end"
                 report
+            },
+            restoreReadingProgress = {
+                events += "restore-progress"
+                progress
             }
         ),
         strings = strings
@@ -125,8 +133,10 @@ class ConfigBackupImportStepTest {
     /** Both steps, with the device account unchanged in between. */
     private suspend fun apply(
         payload: ConfigBackupPayload,
-        confirmedAccountSwitch: Boolean
-    ): ConfigBackupImportOutcome = step(payload).apply(plan(payload), confirmedAccountSwitch)
+        confirmedAccountSwitch: Boolean,
+        progress: ReadingProgressRestoreReport = ReadingProgressRestoreReport.NotIncluded
+    ): ConfigBackupImportOutcome =
+        step(payload, progress).apply(plan(payload), confirmedAccountSwitch)
 
     private fun appliedReport(outcome: ConfigBackupImportOutcome): ConfigBackupApplyReport {
         assertTrue("expected the import to be applied, got $outcome", outcome is ConfigBackupImportOutcome.Applied)
@@ -157,7 +167,14 @@ class ConfigBackupImportStepTest {
         val report = appliedReport(apply(backup(), confirmedAccountSwitch = true))
 
         assertEquals(
-            listOf("clear-previous-account", "sign-out-onedrive", "adopt-begin", "write", "adopt-end"),
+            listOf(
+                "clear-previous-account",
+                "sign-out-onedrive",
+                "adopt-begin",
+                "write",
+                "adopt-end",
+                "restore-progress"
+            ),
             events
         )
         assertTrue(report.clearedPreviousAccountData)
@@ -184,8 +201,8 @@ class ConfigBackupImportStepTest {
 
         assertFalse(report.clearedPreviousAccountData)
         assertEquals(
-            "only the OneDrive restore sequence runs; nothing of the library is touched",
-            listOf("sign-out-onedrive", "adopt-begin", "write", "adopt-end"),
+            "the OneDrive restore sequence runs, then the progress; nothing of the library is touched",
+            listOf("sign-out-onedrive", "adopt-begin", "write", "adopt-end", "restore-progress"),
             events
         )
         assertEquals("KEY_ALICE_ROTATED", prefs.zoteroApiKey)
@@ -235,7 +252,7 @@ class ConfigBackupImportStepTest {
 
         appliedReport(apply(payload, confirmedAccountSwitch = false))
 
-        assertEquals(listOf("write"), events)
+        assertEquals(listOf("write", "restore-progress"), events)
         assertEquals("device-refresh", prefs.oneDriveRefreshToken)
         assertEquals("device-access", prefs.oneDriveAccessToken)
     }
@@ -315,7 +332,17 @@ class ConfigBackupImportStepTest {
         val report = appliedReport(step(backup()).apply(confirmedPlan, confirmedAccountSwitch = true))
 
         assertTrue(report.clearedPreviousAccountData)
-        assertEquals(listOf("clear-previous-account", "sign-out-onedrive", "adopt-begin", "write", "adopt-end"), events)
+        assertEquals(
+            listOf(
+                "clear-previous-account",
+                "sign-out-onedrive",
+                "adopt-begin",
+                "write",
+                "adopt-end",
+                "restore-progress"
+            ),
+            events
+        )
     }
 
     @Test
@@ -343,6 +370,10 @@ class ConfigBackupImportStepTest {
                     val report = write()
                     events += "adopt-end"
                     report
+                },
+                restoreReadingProgress = {
+                    events += "restore-progress"
+                    ReadingProgressRestoreReport.NotIncluded
                 }
             ),
             strings = strings
@@ -416,11 +447,12 @@ class ConfigBackupImportStepTest {
     // The result line no longer claims "not modified" unconditionally
     // -------------------------------------------------------------------------
 
-    private fun expectedRestoredSummary(): String = listOf(
-        "Zotero Key",
-        strings[R.string.settings_backup_restored_one_drive_login],
-        strings[R.string.settings_backup_restored_preferences]
-    ).joinToString(strings[R.string.settings_backup_restored_separator])
+    private fun expectedRestoredSummary(readingProgress: Boolean = false): String = buildList {
+        add("Zotero Key")
+        add(strings[R.string.settings_backup_restored_one_drive_login])
+        add(strings[R.string.settings_backup_restored_preferences])
+        if (readingProgress) add(strings[R.string.settings_backup_restored_reading_progress])
+    }.joinToString(strings[R.string.settings_backup_restored_separator])
 
     @Test
     fun summary_saysTheLocalDataWasCleared_afterAnAccountSwitch() = runBlocking {
@@ -490,6 +522,165 @@ class ConfigBackupImportStepTest {
                 restoredOneDrive = false,
                 restoredPreferences = false
             ).summary(strings)
+        )
+    }
+
+    @Test
+    fun summary_listsReadingProgress_whenEveryRowMatchedImmediately() = runBlocking {
+        val report = appliedReport(
+            apply(
+                backup(userId = "111", username = "alice", apiKey = "KEY_ALICE_ROTATED"),
+                confirmedAccountSwitch = false,
+                progress = ReadingProgressRestoreReport.Applied()
+            )
+        )
+
+        assertEquals(ReadingProgressRestoreReport.Applied(), report.readingProgress)
+        val summary = report.summary(strings)
+        assertEquals(
+            strings.format(
+                R.string.settings_backup_summary_restored_with_progress,
+                expectedRestoredSummary(readingProgress = true)
+            ),
+            summary
+        )
+        assertTrue(summary, summary.contains("阅读进度"))
+        assertFalse("nothing is left for a sync", summary.contains("同步后会补回"))
+        assertFalse("the summary must not claim read marks were untouched", summary.contains("未被修改"))
+    }
+
+    @Test
+    fun summary_saysTheRestComesAfterTheSync_whenSomeRowsAreStillStaged() = runBlocking {
+        val report = appliedReport(
+            apply(
+                backup(userId = "111", username = "alice", apiKey = "KEY_ALICE_ROTATED"),
+                confirmedAccountSwitch = false,
+                progress = ReadingProgressRestoreReport.Applied(pendingItems = 2, pendingAttachments = 1)
+            )
+        )
+
+        val summary = report.summary(strings)
+        assertEquals(
+            strings.format(
+                R.string.settings_backup_summary_with_note,
+                strings.format(
+                    R.string.settings_backup_summary_restored_with_progress,
+                    expectedRestoredSummary()
+                ),
+                strings[R.string.settings_backup_progress_pending_sync]
+            ),
+            summary
+        )
+        assertTrue(summary, summary.contains("文库同步后会补回阅读进度"))
+        assertFalse("a partly staged progress is not listed as restored", summary.contains("、阅读进度"))
+    }
+
+    @Test
+    fun summary_saysReadingProgressWasNotRestored_forAForeignAccountOrAFailure() = runBlocking {
+        // A foreign account is refused before anything could be written, so the plain "local data
+        // untouched" line is still true for it. A restore that failed may already have written a
+        // mark, so its base line must not promise that either.
+        val cases = listOf(
+            ReadingProgressRestoreReport.ForeignAccount to R.string.settings_backup_summary_restored,
+            ReadingProgressRestoreReport.Failed to R.string.settings_backup_summary_restored_with_progress
+        )
+        for ((progress, base) in cases) {
+            val report = appliedReport(
+                apply(
+                    backup(userId = "111", username = "alice", apiKey = "KEY_ALICE_ROTATED"),
+                    confirmedAccountSwitch = false,
+                    progress = progress
+                )
+            )
+
+            val summary = report.summary(strings)
+            assertEquals(
+                strings.format(
+                    R.string.settings_backup_summary_with_note,
+                    strings.format(base, expectedRestoredSummary()),
+                    strings[R.string.settings_backup_progress_not_restored]
+                ),
+                summary
+            )
+            assertTrue(summary, summary.contains("阅读进度没有恢复"))
+        }
+    }
+
+    @Test
+    fun summary_stillPromisesUntouchedLocalData_forABackupWithoutProgress() = runBlocking {
+        val report = appliedReport(
+            apply(
+                backup(userId = "111", username = "alice", apiKey = "KEY_ALICE_ROTATED"),
+                confirmedAccountSwitch = false
+            )
+        )
+
+        assertEquals(ReadingProgressRestoreReport.NotIncluded, report.readingProgress)
+        val summary = report.summary(strings)
+        assertEquals(
+            strings.format(R.string.settings_backup_summary_restored, expectedRestoredSummary()),
+            summary
+        )
+        assertFalse(summary, summary.contains("阅读进度"))
+    }
+
+    @Test
+    fun aFailingProgressRestore_neverFailsTheImport() = runBlocking {
+        val payload = backup(userId = "111", username = "alice", apiKey = "KEY_ALICE_ROTATED")
+        val failingStep = ConfigBackupImportStep(
+            currentUserId = { deviceUserId },
+            currentUsername = { deviceUsername },
+            effects = ConfigBackupImportEffects(
+                clearPreviousAccountData = { events += "clear-previous-account" },
+                signOutOneDrive = { events += "sign-out-onedrive" },
+                writeConfiguration = {
+                    events += "write"
+                    ConfigBackupManager.apply(prefs, payload, strings)
+                },
+                adoptRestoredOneDriveSession = { write -> write() },
+                // The configuration is already written when this runs; its failure must stay in
+                // the report instead of turning the import into an error.
+                restoreReadingProgress = { throw IOException("disk full") }
+            ),
+            strings = strings
+        )
+
+        val report = appliedReport(
+            failingStep.apply(plan(payload), confirmedAccountSwitch = false)
+        )
+
+        assertEquals(ReadingProgressRestoreReport.Failed, report.readingProgress)
+        assertTrue(report.restoredZotero)
+        assertEquals("KEY_ALICE_ROTATED", prefs.zoteroApiKey)
+        assertEquals("111", prefs.zoteroUserId)
+        assertTrue(report.summary(strings), report.summary(strings).contains("阅读进度没有恢复"))
+    }
+
+    @Test
+    fun plan_listsReadingProgressInTheSwitchConfirmation_onlyWhenItHasAnOwner() {
+        val withProgress = backup().copy(
+            progress = ReadingProgressConfigBackup(
+                items = listOf(ReadingProgressItem(k = "ITEM1", r = true, t = 10))
+            )
+        )
+        val confirmation = ConfigBackupManager.planImport("111", "alice", withProgress, strings)
+            .accountSwitchConfirmation
+        assertNotNull(confirmation)
+        val listed = confirmation!!
+        assertTrue(listed, listed.contains(strings[R.string.settings_backup_restored_reading_progress]))
+
+        // No owning account in the backup: the confirmation must not promise progress the account
+        // rule will refuse, even though the section is present.
+        val ownerless = withProgress.copy(
+            zotero = ZoteroConfigBackup(apiKey = "KEY_BOB", userId = "  ", username = "bob")
+        )
+        val ownerlessConfirmation = ConfigBackupManager.planImport("111", "alice", ownerless, strings)
+            .accountSwitchConfirmation
+        assertNotNull(ownerlessConfirmation)
+        val ownerlessListed = ownerlessConfirmation!!
+        assertFalse(
+            ownerlessListed,
+            ownerlessListed.contains(strings[R.string.settings_backup_restored_reading_progress])
         )
     }
 }

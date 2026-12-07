@@ -14,9 +14,9 @@ import java.io.File
  * live in units that are tested directly — `ZoteroSyncRepositoryTest` (save refuses an unconfirmed
  * switch), `ConfigBackupImportStepTest` (import clears nothing unconfirmed),
  * `OAuthSessionLifecycleTest` (restored OneDrive session), `ZoteroAccountSwitchTest` (wording),
- * `ConfigBackupTest` (progress payload and the size limit). What is left to pin is that the
- * ViewModel and the settings screen call those units the way the rules require, which is what this
- * test reads out of the source.
+ * `ConfigBackupTest` (progress payload and the size limit), `ReadingProgressRestoreTest` (the
+ * progress rules). What is left to pin is that the ViewModel and the settings screen call those
+ * units the way the rules require, which is what this test reads out of the source.
  */
 class AccountSwitchWiringContractTest {
 
@@ -122,7 +122,8 @@ class AccountSwitchWiringContractTest {
             "signOut",
             "resetSelectionAndReaderSession",
             "ConfigBackupManager.apply",
-            "adoptRestoredSession"
+            "adoptRestoredSession",
+            "readingProgressRestore"
         )) {
             assertFalse("decrypting and deciding must not $effect", inspect.contains(effect))
         }
@@ -141,6 +142,15 @@ class AccountSwitchWiringContractTest {
         // cache-only refresh can never rebind the Client ID.
         assertTrue(apply.contains("deps.oneDriveAuth.adoptRestoredSession(write)"))
         assertFalse(apply.contains("refreshAccountStateFromPrefs"))
+        // The progress restore is a side effect of the apply step, through the unit tested above.
+        // The payload's section goes in with the account it belongs to; the union the unit
+        // persists is also published to the two flows the sidebar renders.
+        assertTrue(apply.contains("restoreReadingProgress = {"))
+        assertTrue(apply.contains("application.readingProgressRestore.restore("))
+        assertTrue(apply.contains("progress = plan.payload.progress"))
+        assertTrue(apply.contains("backupUserId = plan.payload.zotero?.userId"))
+        assertTrue(apply.contains("_collapsedCollectionKeys.value = collapsed"))
+        assertTrue(apply.contains("_pinnedCollectionKeys.value = pinned"))
 
         val clear = blockBetween(
             viewModel,
@@ -153,6 +163,33 @@ class AccountSwitchWiringContractTest {
         assertTrue("the pointers must go before the rows do", wipe > reset)
         // The reader coordinator is documented for the main dispatcher only.
         assertTrue(clear.contains("withContext(Dispatchers.Main.immediate) { resetSelectionAndReaderSession() }"))
+        // Staged imported progress describes the library that just went. Deleting it is best
+        // effort; the account check on every use is the real guard.
+        val discard = clear.indexOf("readingProgressRestore.discardPending()")
+        assertTrue("an account switch must drop the staged import progress", discard >= 0)
+        assertTrue("the staging belongs to the library that is being wiped", discard > wipe)
+    }
+
+    @Test
+    fun theApplicationWiresTheAfterSyncPass_andDropsTheStagingWhenTheAccountChanges() {
+        // Wiring inside the Application cannot run on the JVM. The callback contract itself is
+        // tested in ZoteroSyncRepositoryTest; this only pins that production connects it to the
+        // restore owner, and that the Key-change path also drops a staging of the old library.
+        val application = source("ZoteroOdApp.kt")
+        assertTrue(
+            application.contains(
+                "onSyncCompleted = { readingProgressRestore.restorePendingAfterSync() }"
+            )
+        )
+        val switch = blockBetween(
+            application,
+            "            onAccountSwitched = {",
+            "            onInvalidateCachedFiles ="
+        )
+        assertTrue(
+            "a Key change wipes the library the staging describes",
+            switch.contains("readingProgressRestore.discardPending()")
+        )
     }
 
     @Test

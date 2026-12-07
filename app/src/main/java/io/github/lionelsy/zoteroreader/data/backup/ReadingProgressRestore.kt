@@ -1,0 +1,293 @@
+package io.github.lionelsy.zoteroreader.data.backup
+
+import io.github.lionelsy.zoteroreader.data.db.LibraryDao
+import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
+import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+
+/**
+ * The local library access the restore needs. Injected so the rules below run on the JVM with a
+ * fake, without Room.
+ */
+internal interface ReadingProgressStore {
+    /** The local rows for [keys] that exist, keyed by key; a key the library does not have is absent. */
+    suspend fun itemRows(keys: List<String>): Map<String, ReadingProgressItemRow>
+
+    /** The local rows for [keys] that exist, keyed by key. */
+    suspend fun attachmentRows(keys: List<String>): Map<String, ReadingProgressAttachmentRow>
+
+    /**
+     * Writes the backup's read mark into [item]'s row. The caller only calls this for a row whose
+     * `lastReadAt` is still 0; the production statement checks that again, so a local mark written
+     * meanwhile always wins.
+     */
+    suspend fun writeItem(item: ReadingProgressItem)
+
+    /**
+     * Writes the backup's page into [attachment]'s row. The caller only calls this for a row whose
+     * `lastReadPage` is still 0; `totalPages` is written only when the backup has a positive one.
+     */
+    suspend fun writeAttachment(attachment: ReadingProgressAttachment)
+}
+
+/** The sidebar's collapsed/pinned group keys, read and persisted as one pair. */
+internal class ReadingProgressGroups(
+    val collapsed: () -> Set<String>,
+    val pinned: () -> Set<String>,
+    val save: (collapsed: Set<String>, pinned: Set<String>) -> Unit
+)
+
+/**
+ * Restores the optional reading progress of an imported configuration backup.
+ *
+ * Pure Kotlin (files, the library, the preferences and the account are injected), so its rules are
+ * tested directly instead of being read out of the ViewModel:
+ *
+ * - the progress belongs to the Zotero account that made the backup (`zotero.userId`), never to
+ *   whichever account the device has later. Every use compares the two trimmed IDs; a mismatch at
+ *   import applies nothing and writes no staging, a mismatch before a backfill drops the staging;
+ * - the group state is applied immediately: the local collapsed/pinned sets are unioned with the
+ *   backup's, persisted and reported to the caller (the ViewModel's two state flows);
+ * - a read mark is written only into a row that exists and still has `lastReadAt == 0`; a row with
+ *   a local timestamp keeps it and still counts as matched. A page is written the same way
+ *   (`lastReadPage == 0`), and `totalPages` only when the backup has a positive one;
+ * - a row the library does not have yet is staged in [pendingFile] — an app-private JSON file that
+ *   carries the account ID, written through a temporary file and a rename. It is not a database
+ *   table and not in the cache directory: clearing the cache must not drop it. A corrupt or
+ *   unreadable file counts as none;
+ * - a new import's progress replaces the staging; a backup without progress never touches it;
+ * - after a successful sync the same pass runs again and deletes exactly the matched keys. Only
+ *   when nothing is left does the file go away; a sync that wrote some rows never empties it.
+ *
+ * Failures of this step are contained: [restore] reports [ReadingProgressRestoreReport.Failed] and
+ * [restorePendingAfterSync] gives up silently, so a restore can never fail an import that already
+ * wrote its configuration or a sync that already committed.
+ */
+internal class ReadingProgressRestore(
+    /** Staged rows, e.g. `filesDir/imported-reading-progress.json`. */
+    private val pendingFile: File,
+    private val currentUserId: () -> String?,
+    private val library: ReadingProgressStore,
+    private val groups: ReadingProgressGroups
+) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+    }
+
+    /**
+     * Restores [progress] from a backup whose `zotero.userId` is [backupUserId], right after the
+     * import wrote the configuration.
+     *
+     * [onGroupsApplied] publishes the unioned group state to the ViewModel's flows; the preferences
+     * have been written when it is called.
+     */
+    suspend fun restore(
+        progress: ReadingProgressConfigBackup?,
+        backupUserId: String?,
+        onGroupsApplied: (collapsed: Set<String>, pinned: Set<String>) -> Unit = { _, _ -> }
+    ): ReadingProgressRestoreReport {
+        if (progress == null) {
+            // Not even an older staging may be touched: this backup said nothing about progress.
+            return ReadingProgressRestoreReport.NotIncluded
+        }
+        return try {
+            if (!sameAccount(backupUserId, currentUserId())) {
+                ReadingProgressRestoreReport.ForeignAccount
+            } else {
+                applyGroups(progress, onGroupsApplied)
+                val remaining = applyRows(
+                    userId = backupUserId.orEmpty().trim(),
+                    items = progress.items,
+                    attachments = progress.attachments
+                )
+                writePending(remaining)
+                ReadingProgressRestoreReport.Applied(
+                    pendingItems = remaining.items.size,
+                    pendingAttachments = remaining.attachments.size
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ReadingProgressRestoreReport.Failed
+        }
+    }
+
+    /**
+     * Second pass, at the successful end of a sync: writes the staged rows the sync just added into
+     * the library and keeps the ones it did not add for the next sync.
+     */
+    suspend fun restorePendingAfterSync() {
+        val pending = readPending() ?: return
+        try {
+            if (!sameAccount(pending.userId, currentUserId())) {
+                // The account changed after the import: these rows belong to a library this device
+                // no longer has, and nothing may write them into the current one.
+                deletePending()
+                return
+            }
+            val remaining = applyRows(pending.userId, pending.items, pending.attachments)
+            if (remaining.items.isEmpty() && remaining.attachments.isEmpty()) {
+                deletePending()
+            } else {
+                writePending(remaining)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Best effort: the run this follows has committed, and the rows that are still staged
+            // are picked up by the next successful sync.
+        }
+    }
+
+    /**
+     * Deletes the staged rows. Best effort only: the account check before every use is what keeps
+     * a staging from being applied to another account.
+     */
+    fun discardPending() {
+        runCatching { if (pendingFile.exists()) pendingFile.delete() }
+    }
+
+    private fun sameAccount(backupUserId: String?, currentUserId: String?): Boolean =
+        sameReadingProgressAccount(backupUserId, currentUserId)
+
+    private fun applyGroups(
+        progress: ReadingProgressConfigBackup,
+        onGroupsApplied: (collapsed: Set<String>, pinned: Set<String>) -> Unit
+    ) {
+        val collapsed = groups.collapsed() + progress.collapsedCollectionKeys.filter { it.isNotBlank() }
+        val pinned = groups.pinned() + progress.pinnedCollectionKeys.filter { it.isNotBlank() }
+        groups.save(collapsed, pinned)
+        onGroupsApplied(collapsed, pinned)
+    }
+
+    /** Writes what the library already has and returns the rows it does not have (still staged). */
+    private suspend fun applyRows(
+        userId: String,
+        items: List<ReadingProgressItem>,
+        attachments: List<ReadingProgressAttachment>
+    ): PendingReadingProgress {
+        val wantedItems = items.filter { it.k.isNotBlank() }.distinctBy { it.k }
+        val localItems = library.itemRows(wantedItems.map { it.k })
+        val remainingItems = wantedItems.filter { item ->
+            val local = localItems[item.k] ?: return@filter true
+            // The local progress wins; a row that already has one is matched all the same.
+            if (local.lastReadAt == 0L) library.writeItem(item)
+            false
+        }
+
+        val wantedAttachments = attachments.filter { it.k.isNotBlank() }.distinctBy { it.k }
+        val localAttachments = library.attachmentRows(wantedAttachments.map { it.k })
+        val remainingAttachments = wantedAttachments.filter { attachment ->
+            val local = localAttachments[attachment.k] ?: return@filter true
+            if (local.lastReadPage == 0) library.writeAttachment(attachment)
+            false
+        }
+
+        return PendingReadingProgress(
+            userId = userId,
+            items = remainingItems,
+            attachments = remainingAttachments
+        )
+    }
+
+    private fun readPending(): PendingReadingProgress? {
+        if (!pendingFile.isFile) return null
+        // A damaged or unreadable file is the same as no staging: nothing to restore, no crash.
+        return runCatching {
+            json.decodeFromString<PendingReadingProgress>(pendingFile.readText())
+        }.getOrNull()?.takeIf { it.userId.isNotBlank() }
+    }
+
+    private fun writePending(pending: PendingReadingProgress) {
+        if (pending.items.isEmpty() && pending.attachments.isEmpty()) {
+            deletePending()
+            return
+        }
+        val bytes = json.encodeToString(pending).toByteArray(Charsets.UTF_8)
+        val parent = pendingFile.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        // Write beside the target and rename, so a crash mid-write cannot leave half a JSON file
+        // that the next use would read as corrupt.
+        val temp = File(parent, "${pendingFile.name}.tmp")
+        FileOutputStream(temp).use { stream ->
+            stream.write(bytes)
+            stream.flush()
+            runCatching { stream.fd.sync() }
+        }
+        val moved = temp.renameTo(pendingFile) || run {
+            pendingFile.delete()
+            temp.renameTo(pendingFile)
+        }
+        if (!moved) {
+            temp.delete()
+            throw IOException("could not replace the staged reading progress")
+        }
+    }
+
+    private fun deletePending() {
+        runCatching { if (pendingFile.exists()) pendingFile.delete() }
+    }
+
+    @Serializable
+    private data class PendingReadingProgress(
+        val userId: String,
+        val items: List<ReadingProgressItem> = emptyList(),
+        val attachments: List<ReadingProgressAttachment> = emptyList()
+    )
+
+    companion object {
+        /** Name of the staged-progress file inside the app's private files directory. */
+        const val PENDING_FILE_NAME = "imported-reading-progress.json"
+    }
+}
+
+/**
+ * Whether [payload]'s progress would be restored for the account the import leaves configured: an
+ * import that brings a Key writes `zotero.userId`, one that does not keeps the current account.
+ *
+ * Only used to keep the account-switch confirmation from listing progress the account rule would
+ * refuse; [ReadingProgressRestore.restore] decides again, against the live account.
+ */
+internal fun readingProgressAppliesToAccount(
+    payload: ConfigBackupPayload,
+    currentUserId: String?
+): Boolean {
+    val owner = payload.zotero?.userId?.trim().orEmpty()
+    if (owner.isEmpty()) return false
+    val accountAfterImport = if (!payload.zotero?.apiKey.isNullOrBlank()) {
+        owner
+    } else {
+        currentUserId?.trim().orEmpty()
+    }
+    return owner == accountAfterImport
+}
+
+/** The trimmed-ID comparison every use of a backup's progress makes. */
+private fun sameReadingProgressAccount(backupUserId: String?, currentUserId: String?): Boolean {
+    val owner = backupUserId?.trim().orEmpty()
+    return owner.isNotEmpty() && owner == currentUserId?.trim().orEmpty()
+}
+
+/** The Room-backed [ReadingProgressStore] used by the app. */
+internal class LibraryDaoReadingProgressStore(private val dao: LibraryDao) : ReadingProgressStore {
+    override suspend fun itemRows(keys: List<String>): Map<String, ReadingProgressItemRow> =
+        dao.getItemsWithReadState(keys).associateBy { it.key }
+
+    override suspend fun attachmentRows(keys: List<String>): Map<String, ReadingProgressAttachmentRow> =
+        dao.getAttachmentPageStates(keys).associateBy { it.key }
+
+    override suspend fun writeItem(item: ReadingProgressItem) {
+        dao.applyImportedItemProgress(item.k, item.r, item.t)
+    }
+
+    override suspend fun writeAttachment(attachment: ReadingProgressAttachment) {
+        dao.applyImportedAttachmentProgress(attachment.k, attachment.p, attachment.n)
+    }
+}

@@ -402,7 +402,7 @@ class ConfigBackupTest {
     }
 
     @Test
-    fun applyIgnoresTheProgressSectionForNow() {
+    fun applyWritesOnlyTheConfiguration_andLeavesTheProgressToTheRestoreStep() {
         val withProgress = AppPreferences.createForTesting(strings = strings)
         val withoutProgress = AppPreferences.createForTesting(strings = strings)
 
@@ -413,8 +413,9 @@ class ConfigBackupTest {
         )
         val without = ConfigBackupManager.apply(withoutProgress, samplePayload(), strings)
 
-        // The restore side of the next task writes progress; until then applying a version 2
-        // backup must be exactly a version 2 backup's configuration restore.
+        // The progress section is written by the restore step after this one, against the account
+        // that is configured then; applying a version 2 backup here is still only the
+        // configuration restore, exactly like a version 1 backup.
         assertEquals(without, with)
         assertEquals(deviceConfiguration(withoutProgress), deviceConfiguration(withProgress))
     }

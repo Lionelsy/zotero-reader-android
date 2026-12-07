@@ -29,6 +29,12 @@
     <string name="settings_backup_import_effects">Importing replaces your current configuration with the Zotero API key, OneDrive sign-in (long-lived refresh token, if the backup includes a sign-in), and reading preferences from the backup.\n\nIf the backup belongs to a different Zotero account, a dialog asks for confirmation first, and only after you confirm is the previous account\'s %1$s cleared; for the same account (or if this device has no API key yet) none of this changes. Only when the backup\'s cache limit is smaller are PDFs over the limit evicted automatically.</string>
     <string name="settings_backup_summary_restored_with_cache_limit">Restored %1$s. The local library, read statuses, and reading positions were not changed; downloaded PDFs are kept (the cache limit was restored from the backup, and PDFs over the limit are evicted automatically)</string>
     <string name="settings_backup_summary_restored">Restored %1$s. The local library, read statuses, and reading positions were not changed; downloaded PDFs are kept</string>
+    <string name="settings_backup_summary_restored_with_progress">Restored %1$s. The local library and downloaded PDFs are kept</string>
+    <string name="settings_backup_summary_restored_with_progress_with_cache_limit">Restored %1$s. The local library and downloaded PDFs are kept (the cache limit was restored from the backup, and PDFs over the limit are evicted automatically)</string>
+    <string name="settings_backup_restored_reading_progress">reading progress</string>
+    <string name="settings_backup_progress_pending_sync">reading progress will be filled in after the library syncs</string>
+    <string name="settings_backup_progress_not_restored">reading progress was not restored</string>
+    <string name="settings_backup_summary_with_note">%1$s; %2$s</string>
     <string name="settings_backup_restored_one_drive_login">OneDrive sign-in</string>
     <string name="settings_backup_restored_preferences">reading preferences</string>
     <string name="settings_backup_restored_separator">", "</string>

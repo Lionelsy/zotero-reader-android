@@ -28,6 +28,12 @@
     <string name="settings_backup_import_effects">导入会用备份里的 Zotero API Key、OneDrive 登录（长期刷新令牌，备份里有登录时）和阅读偏好覆盖当前配置。\n\n备份属于另一个 Zotero 账号时，会先弹窗确认，确认后才清除上一个账号的%1$s；同一账号（或本机还没有 Key）时这些都不动，只有备份里的缓存上限更小时，超出上限的 PDF 会被自动清理。</string>
     <string name="settings_backup_summary_restored_with_cache_limit">已恢复%1$s；本地文库、已读标记与阅读位置未被修改，已下载 PDF 保留（缓存上限已按备份恢复，超出上限的 PDF 会被自动清理）</string>
     <string name="settings_backup_summary_restored">已恢复%1$s；本地文库、已读标记与阅读位置未被修改，已下载 PDF 保留</string>
+    <string name="settings_backup_summary_restored_with_progress">已恢复%1$s；本地文库与已下载 PDF 保留</string>
+    <string name="settings_backup_summary_restored_with_progress_with_cache_limit">已恢复%1$s；本地文库与已下载 PDF 保留（缓存上限已按备份恢复，超出上限的 PDF 会被自动清理）</string>
+    <string name="settings_backup_restored_reading_progress">阅读进度</string>
+    <string name="settings_backup_progress_pending_sync">文库同步后会补回阅读进度</string>
+    <string name="settings_backup_progress_not_restored">阅读进度没有恢复</string>
+    <string name="settings_backup_summary_with_note">%1$s；%2$s</string>
     <string name="settings_backup_restored_one_drive_login">OneDrive 登录</string>
     <string name="settings_backup_restored_preferences">阅读偏好</string>
     <string name="settings_backup_restored_separator">、</string>

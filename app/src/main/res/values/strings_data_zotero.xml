@@ -24,6 +24,7 @@
     <string name="data_zotero_account_switch_import_confirmation">备份里的 Key 属于 Zotero 用户 %1$s；本机当前保存的是用户 %2$s。\n\n继续导入会先清除上一个账号在本机的%3$s，再恢复备份里的%4$s。\n\n条目、笔记、批注和 PDF 可以按新账号重新同步、下载；%5$s。\n\n取消不会改动任何内容。</string>
     <string name="data_zotero_account_switch_key_confirmation">这个 Key 属于 Zotero 用户 %1$s；本机当前保存的是用户 %2$s。\n\n继续会保存新 Key，并清除上一个账号在本机的%3$s；之后点「立即同步」会按新账号重新同步。\n\n条目、笔记、批注和 PDF 可以重新同步、下载；%4$s。\n\n取消则不保存新 Key，继续使用原来的 Key，本地数据不变。</string>
     <string name="data_zotero_account_switch_import_switched_account">已恢复%1$s；已切换到另一个 Zotero 账号，上一个账号的%2$s 已清除，请点「立即同步」重新同步（已读标记与阅读位置无法恢复）</string>
+    <string name="data_zotero_account_switch_import_switched_account_with_progress">已恢复%1$s；已切换到另一个 Zotero 账号，上一个账号的%2$s 已清除，请点「立即同步」重新同步</string>
     <string name="data_zotero_account_switch_key_saved_after_switch">Zotero 已连接：%1$s · %2$s；已切换到另一个 Zotero 账号，上一个账号的%3$s 已清除，请点「立即同步」重新同步（已读标记与阅读位置无法恢复）</string>
     <string name="data_zotero_sync_key_empty">Zotero API Key 不能为空</string>
     <string name="data_zotero_sync_key_verifying">正在验证 Zotero API Key 权限…</string>

@@ -118,13 +118,25 @@ internal object ZoteroAccountSwitchCopy {
     /**
      * Result line of an import that switched accounts. [restored] is what the import wrote, e.g.
      * `Zotero Key、OneDrive 登录`.
+     *
+     * [readingProgressCarried] is true when the backup carries reading progress: that progress
+     * belongs to the incoming account, so the sentence must not say read marks and reading
+     * positions cannot be recovered. The progress itself is described by the import result around
+     * this line.
      */
-    fun importSwitchedAccount(restored: String, strings: AppStrings): String =
-        strings.format(
-            R.string.data_zotero_account_switch_import_switched_account,
-            restored,
-            clearedLocalData(strings)
-        )
+    fun importSwitchedAccount(
+        restored: String,
+        strings: AppStrings,
+        readingProgressCarried: Boolean = false
+    ): String = strings.format(
+        if (readingProgressCarried) {
+            R.string.data_zotero_account_switch_import_switched_account_with_progress
+        } else {
+            R.string.data_zotero_account_switch_import_switched_account
+        },
+        restored,
+        clearedLocalData(strings)
+    )
 
     /** Snackbar after a Key change that switched accounts; [statusLabel] is the Key's read-only verdict. */
     fun keySavedAfterSwitch(info: ZoteroKeyInfo, statusLabel: String, strings: AppStrings): String =

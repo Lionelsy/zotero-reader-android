@@ -8,6 +8,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchPolicy
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
@@ -45,8 +46,8 @@ data class ConfigBackupPayload(
     val preferences: PreferencesConfigBackup? = null,
     /**
      * Local reading progress, written since schema version 2 and only when the user asked for it
-     * at export. Absent from a version 1 backup and from an export that left the option unchecked;
-     * imports of this version ignore it until the restore side exists.
+     * at export. Absent from a version 1 backup and from an export that left the option unchecked.
+     * The import restores it after the configuration is written ([ReadingProgressRestore]).
      */
     val progress: ReadingProgressConfigBackup? = null
 ) {
@@ -128,6 +129,39 @@ data class ReadingProgressItem(val k: String, val r: Boolean, val t: Long)
 @Serializable
 data class ReadingProgressAttachment(val k: String, val p: Int, val n: Int)
 
+/**
+ * What an import did with the optional [ConfigBackupPayload.progress] section.
+ *
+ * Rows the local library does not have yet cannot be written now: they are staged in the app's
+ * private files directory (not a database table) until a successful sync has added them.
+ */
+sealed interface ReadingProgressRestoreReport {
+    /** The backup carried no progress: the import says nothing about it. */
+    data object NotIncluded : ReadingProgressRestoreReport
+
+    /**
+     * The progress belonged to the configured Zotero account and was applied: the group state to
+     * the preferences, the rows the library already has to their rows.
+     */
+    data class Applied(val pendingItems: Int = 0, val pendingAttachments: Int = 0) :
+        ReadingProgressRestoreReport {
+        /** Some rows are staged and will be filled in once a sync has added them. */
+        val pendingSync: Boolean get() = pendingItems > 0 || pendingAttachments > 0
+    }
+
+    /**
+     * The progress belongs to another Zotero account than the one configured now: nothing was
+     * applied and no staging was written for it.
+     */
+    data object ForeignAccount : ReadingProgressRestoreReport
+
+    /**
+     * The restore failed on its own (a file or a library write). The configuration import still
+     * succeeded; the result says the progress was not restored.
+     */
+    data object Failed : ReadingProgressRestoreReport
+}
+
 data class ConfigBackupApplyReport(
     val restoredZotero: Boolean,
     val restoredOneDrive: Boolean,
@@ -145,29 +179,80 @@ data class ConfigBackupApplyReport(
      * library, so a report straight from it leaves the flag false, and its summary then correctly
      * says the library was not modified.
      */
-    val clearedPreviousAccountData: Boolean = false
+    val clearedPreviousAccountData: Boolean = false,
+    /**
+     * What the optional progress section did. [ConfigBackupManager.apply] only writes the
+     * configuration, so it leaves this [ReadingProgressRestoreReport.NotIncluded].
+     */
+    val readingProgress: ReadingProgressRestoreReport = ReadingProgressRestoreReport.NotIncluded
 ) {
     /** What was restored, e.g. `Zotero Key、阅读偏好`; null when the backup held nothing to restore. */
     fun restoredSummary(strings: AppStrings): String? =
-        restoredParts(restoredZotero, restoredOneDrive, restoredPreferences, strings)
+        restoredParts(
+            restoredZotero = restoredZotero,
+            restoredOneDrive = restoredOneDrive,
+            restoredPreferences = restoredPreferences,
+            // Named in the list only when nothing is left for a sync: a partly restored progress
+            // is described by the sentence that says the rest comes after the sync.
+            restoredReadingProgress =
+                readingProgress is ReadingProgressRestoreReport.Applied &&
+                    !readingProgress.pendingSync,
+            strings = strings
+        )
 
     /**
      * Result line shown after an import. It states what happened to the local library and the
-     * downloaded PDFs instead of assuming: a backup from another Zotero account clears both.
+     * downloaded PDFs instead of assuming: a backup from another Zotero account clears both, and
+     * the progress section either was applied now, waits for a sync, or was not restored.
      */
     fun summary(strings: AppStrings): String {
         val restored = restoredSummary(strings)
             ?: return strings[R.string.settings_backup_nothing_to_restore]
-        return when {
+        // A restore that ran (or tried to) may have written read marks, so the sentence that says
+        // they were not modified must not be used for it.
+        val progressTouched = readingProgress is ReadingProgressRestoreReport.Applied ||
+            readingProgress is ReadingProgressRestoreReport.Failed
+        val base = when {
             clearedPreviousAccountData ->
-                ZoteroAccountSwitchCopy.importSwitchedAccount(restored, strings)
+                ZoteroAccountSwitchCopy.importSwitchedAccount(
+                    restored = restored,
+                    strings = strings,
+                    readingProgressCarried =
+                        readingProgress !is ReadingProgressRestoreReport.NotIncluded
+                )
             restoredCacheLimit ->
                 strings.format(
-                    R.string.settings_backup_summary_restored_with_cache_limit,
+                    if (progressTouched) {
+                        R.string.settings_backup_summary_restored_with_progress_with_cache_limit
+                    } else {
+                        R.string.settings_backup_summary_restored_with_cache_limit
+                    },
                     restored
                 )
-            else -> strings.format(R.string.settings_backup_summary_restored, restored)
+            else -> strings.format(
+                if (progressTouched) {
+                    R.string.settings_backup_summary_restored_with_progress
+                } else {
+                    R.string.settings_backup_summary_restored
+                },
+                restored
+            )
         }
+        val note = when (readingProgress) {
+            is ReadingProgressRestoreReport.Applied ->
+                if (readingProgress.pendingSync) {
+                    strings[R.string.settings_backup_progress_pending_sync]
+                } else {
+                    null
+                }
+            ReadingProgressRestoreReport.ForeignAccount,
+            ReadingProgressRestoreReport.Failed ->
+                strings[R.string.settings_backup_progress_not_restored]
+            ReadingProgressRestoreReport.NotIncluded -> null
+        }
+        return note?.let {
+            strings.format(R.string.settings_backup_summary_with_note, base, it)
+        } ?: base
     }
 }
 
@@ -176,11 +261,13 @@ internal fun restoredParts(
     restoredZotero: Boolean,
     restoredOneDrive: Boolean,
     restoredPreferences: Boolean,
+    restoredReadingProgress: Boolean,
     strings: AppStrings
 ): String? = buildList {
     if (restoredZotero) add("Zotero Key")
     if (restoredOneDrive) add(strings[R.string.settings_backup_restored_one_drive_login])
     if (restoredPreferences) add(strings[R.string.settings_backup_restored_preferences])
+    if (restoredReadingProgress) add(strings[R.string.settings_backup_restored_reading_progress])
 }.takeIf { it.isNotEmpty() }?.joinToString(strings[R.string.settings_backup_restored_separator])
 
 /**
@@ -439,7 +526,17 @@ object ConfigBackupManager {
                 ZoteroAccountSwitchCopy.importConfirmation(
                     switch,
                     restored = requireNotNull(
-                        restoredParts(true, restoresOneDrive, restoresPreferences, strings)
+                        restoredParts(
+                            restoredZotero = true,
+                            restoredOneDrive = restoresOneDrive,
+                            restoredPreferences = restoresPreferences,
+                            // The decision is made again when the step applies the backup; here
+                            // this only keeps the dialog from promising progress the payload's
+                            // account rules will refuse.
+                            restoredReadingProgress = payload.progress != null &&
+                                readingProgressAppliesToAccount(payload, currentUserId),
+                            strings = strings
+                        )
                     ),
                     strings = strings
                 )
@@ -535,7 +632,13 @@ internal class ConfigBackupImportEffects(
      * the write produced.
      */
     val adoptRestoredOneDriveSession:
-        suspend (writeConfiguration: () -> ConfigBackupApplyReport) -> ConfigBackupApplyReport
+        suspend (writeConfiguration: () -> ConfigBackupApplyReport) -> ConfigBackupApplyReport,
+    /**
+     * Restores the optional progress section after the configuration is written. Runs after the
+     * previous account's data was cleared on a switch, so the staging it writes is not deleted with
+     * that library. Its own failures are reported and never fail the import.
+     */
+    val restoreReadingProgress: suspend () -> ReadingProgressRestoreReport
 )
 
 /**
@@ -593,8 +696,22 @@ internal class ConfigBackupImportStep(
         } else {
             effects.writeConfiguration()
         }
+        // Only after the write (and, on a switch, after the wipe): restoring earlier would leave
+        // the staged progress of the new account inside the library the wipe is about to drop.
+        val progress = try {
+            effects.restoreReadingProgress()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A restore failure is part of the result, never of the import: the configuration is
+            // already written and must not be reported as a failed import because of it.
+            ReadingProgressRestoreReport.Failed
+        }
         return ConfigBackupImportOutcome.Applied(
-            report.copy(clearedPreviousAccountData = live.switchesZoteroAccount)
+            report.copy(
+                clearedPreviousAccountData = live.switchesZoteroAccount,
+                readingProgress = progress
+            )
         )
     }
 }
