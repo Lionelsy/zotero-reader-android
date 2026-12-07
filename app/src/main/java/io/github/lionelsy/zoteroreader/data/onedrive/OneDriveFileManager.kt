@@ -1104,7 +1104,13 @@ class OneDriveFileManager internal constructor(
     okHttpClient: OkHttpClient = OkHttpClient(),
     graphBaseUrl: String = OneDriveGraphClient.DEFAULT_GRAPH_BASE_URL,
     private val appContext: Context? = null,
-    private val strings: AppStrings
+    private val strings: AppStrings,
+    /**
+     * Where "仍打开" stages a local-folder copy that Zotero's checksum rejects. Deliberately
+     * outside `files/pdf_cache/`: such a copy is not cache state and must be invisible to the
+     * cache statistics, the LRU order and the "已缓存离线" truth. Tests pass a temporary folder.
+     */
+    unverifiedCopyDirOverride: File? = null
 ) : OneDriveFileService, DownloadQuiescer, AttachmentResolutionProvenance, PrefetchFileResolver, DownloadStateSynchronizer,
     CachedDigestMemoInvalidator {
 
@@ -1124,8 +1130,21 @@ class OneDriveFileManager internal constructor(
         okHttpClient = okHttpClient,
         graphBaseUrl = graphBaseUrl,
         appContext = context.applicationContext ?: context,
-        strings = strings
+        strings = strings,
+        unverifiedCopyDirOverride = File(
+            (context.applicationContext ?: context).cacheDir,
+            UNVERIFIED_LOCAL_COPY_DIR_NAME
+        )
     )
+
+    /** Temporary-copy directory, resolved next to the app cache and never inside `files/pdf_cache/`. */
+    private val unverifiedCopyDir: File =
+        unverifiedCopyDirOverride
+            ?: appContext?.let { File(it.cacheDir, UNVERIFIED_LOCAL_COPY_DIR_NAME) }
+            ?: File(
+                cacheRootDir.absoluteFile.parentFile ?: cacheRootDir.absoluteFile,
+                UNVERIFIED_LOCAL_COPY_DIR_NAME
+            )
 
     internal val graphClient: OneDriveGraphClient = OneDriveGraphClient(okHttpClient, graphBaseUrl, strings)
     internal var clock: () -> Long = { System.currentTimeMillis() }
@@ -1187,7 +1206,10 @@ class OneDriveFileManager internal constructor(
         resolveCachedAttachment(
             attachment = attachment,
             recordOpen = true,
-            protectedAttachmentKeys = emptySet()
+            protectedAttachmentKeys = emptySet(),
+            // The reader asks the user what to do with a local copy that contradicts Zotero's
+            // checksum instead of silently replacing the local source with a download.
+            surfaceLocalCopyMismatch = true
         )
 
     override suspend fun ensureCachedForPrefetch(
@@ -1196,7 +1218,10 @@ class OneDriveFileManager internal constructor(
     ): Result<File> = resolveCachedAttachment(
         attachment = attachment,
         recordOpen = false,
-        protectedAttachmentKeys = protectedAttachmentKeys
+        protectedAttachmentKeys = protectedAttachmentKeys,
+        // A prefetch has no user in front of it: it keeps falling through to the app cache and
+        // Graph exactly as before, and never opens the mismatch dialog.
+        surfaceLocalCopyMismatch = false
     )
 
     /**
@@ -1204,11 +1229,17 @@ class OneDriveFileManager internal constructor(
      * on a mirror hit, a cache hit and a fresh commit. A prefetch passes `false`: it must not look
      * like a read, or its never-opened files would outrank the papers the user really read in the
      * LRU order and in the "已缓存离线" list.
+     *
+     * [surfaceLocalCopyMismatch] keeps the reader's typed `LocalMirrorCopyMismatchException` from
+     * being swallowed: the caller can offer "仍打开" / "改从 OneDrive 重新下载" instead of quietly
+     * downloading over the user's chosen local source. With a readable app-private copy the copy
+     * still wins, because it is already verified local data.
      */
     private suspend fun resolveCachedAttachment(
         attachment: AttachmentEntity,
         recordOpen: Boolean,
-        protectedAttachmentKeys: Set<String>
+        protectedAttachmentKeys: Set<String>,
+        surfaceLocalCopyMismatch: Boolean
     ): Result<File> {
         val safeKey = try {
             OneDrivePathEncoder.validateAttachmentKey(attachment.key)
@@ -1250,9 +1281,15 @@ class OneDriveFileManager internal constructor(
                     } catch (localFailure: LocalMirrorUnavailableException) {
                         localMirrorFailure = localFailure
                         null
+                    } catch (localFailure: LocalMirrorCopyMismatchException) {
+                        // The folder holds the attachment, but not the copy Zotero recorded. The
+                        // reader entry lets the user decide; a prefetch treats it as "no usable
+                        // mirror file" and keeps the old cache-or-Graph fallback.
+                        if (surfaceLocalCopyMismatch) localMirrorFailure = localFailure
+                        null
                     } catch (_: Throwable) {
-                        // No usable mirror file for this attachment (absent, unprovable, or a
-                        // copy that contradicts Zotero's checksum): the app cache and Graph decide.
+                        // No usable mirror file for this attachment (absent or unprovable): the
+                        // app cache and Graph decide.
                         null
                     }
                     if (mirrorFile != null && isReadableLocalFile(mirrorFile)) {
@@ -1475,6 +1512,76 @@ class OneDriveFileManager internal constructor(
             }
         } finally {
             unregisterOperation(operation)
+        }
+    }
+
+    /**
+     * Serves the local-folder copy of [attachment] for the reader's "仍打开", even though Zotero's
+     * checksum says it is not the recorded copy.
+     *
+     * A SAF document is copied into [unverifiedCopyDir], outside `files/pdf_cache/`. A directly
+     * readable folder is read where it is; copying it would only duplicate the user's own file.
+     * The copy is never cache state: no metadata path/eTag is written, no LRU eviction or cache
+     * statistics see it, and the ordinary open path never looks here, so the next open verifies
+     * the folder again. Every call re-copies the document, so an older "仍打开" copy cannot be
+     * served in place of a file the user just changed.
+     */
+    suspend fun openUnverifiedLocalCopy(attachment: AttachmentEntity): Result<File> {
+        val safeKey = try {
+            OneDrivePathEncoder.validateAttachmentKey(attachment.key)
+        } catch (e: IllegalArgumentException) {
+            return Result.failure(e)
+        }
+        val mirrorPath = prefs.localStorageMirrorPath
+        if (mirrorPath.isBlank()) {
+            return Result.failure(LocalMirrorAttachmentMissingException(mirrorPath, strings))
+        }
+        if (!mirrorPath.startsWith("content://", ignoreCase = true)) {
+            return try {
+                withContext(ioDispatcher) {
+                    resolveDirectMirrorFile(
+                        mirrorPath = mirrorPath,
+                        safeKey = safeKey,
+                        attachment = attachment
+                    )?.let { Result.success(it) }
+                        ?: Result.failure(LocalMirrorAttachmentMissingException(mirrorPath, strings))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+
+        val context = appContext
+            ?: return Result.failure(LocalMirrorUnavailableException(mirrorPath, strings))
+        return try {
+            withContext(ioDispatcher) {
+                currentCoroutineContext().ensureActive()
+                val document = selectSafMirrorDocument(
+                    safeKey = safeKey,
+                    attachment = attachment,
+                    treeUriString = mirrorPath,
+                    // No cache operation is registered for this copy: it writes nothing that a
+                    // cache wipe must roll back, and the reader request's Job cancels it.
+                    operation = null
+                ) ?: return@withContext Result.failure(
+                    LocalMirrorAttachmentMissingException(mirrorPath, strings)
+                )
+                stageUnverifiedLocalCopy(
+                    safeKey = safeKey,
+                    filename = document.displayName.ifBlank { attachment.filename },
+                    isPdf = attachment.isPdf(),
+                    openStream = {
+                        context.contentResolver.openInputStream(document.docUri)
+                            ?: throw IOException("SAF mirror document stream is unavailable")
+                    }
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -1745,6 +1852,24 @@ class OneDriveFileManager internal constructor(
             )
         }
 
+        return resolveDirectMirrorFile(
+            mirrorPath = mirrorPath,
+            safeKey = safeKey,
+            attachment = attachment
+        )
+    }
+
+    /**
+     * Resolves [attachment] inside a directly readable local folder (a plain filesystem path such
+     * as a FolderSync/Syncthing target, not a SAF tree). The file itself is the answer: there is
+     * no staging copy and no checksum comparison, so a caller that deliberately opens an
+     * unverified copy gets this same file.
+     */
+    private fun resolveDirectMirrorFile(
+        mirrorPath: String,
+        safeKey: String,
+        attachment: AttachmentEntity
+    ): File? {
         val mirrorRoot = File(mirrorPath)
         if (!mirrorRoot.exists() || !mirrorRoot.isDirectory || !mirrorRoot.canRead()) {
             // The configured folder is gone/unreadable. Do not silently download from Graph: the
@@ -1797,23 +1922,31 @@ class OneDriveFileManager internal constructor(
     }
 
     /**
-     * Resolves an attachment inside a user-authorized SAF document tree (`content://...`) on
-     * Android 10+ (scoped storage compliant, strictly read-only) and stages a validated local copy
-     * under `files/pdf_cache/{KEY}/` so [android.graphics.pdf.PdfRenderer] and [FileProvider] can
-     * read it with zero network traffic while LRU cache eviction keeps disk bounded.
-     *
-     * Returns `null` when the folder holds no usable copy of the attachment, including when the
-     * local file is not allowed to displace the cached copy; the caller then resolves from the
-     * app cache and, if configured, OneDrive.
+     * One SAF document selected for an attachment, with exactly the fields staging and the
+     * reader's "仍打开" copy need. [docUri] is the content URI inside the granted tree.
      */
-    private suspend fun resolveSafMirrorFile(
+    private data class SafMirrorDocument(
+        val docUri: Uri,
+        val displayName: String,
+        val sizeBytes: Long,
+        val lastModified: Long
+    )
+
+    /**
+     * The SAF document the configured folder holds for [attachment], after the shared name and
+     * eligibility selection. Both the ordinary staging path and the reader's "仍打开" copy use
+     * this, so an unverified copy is the same document the verified path picked.
+     *
+     * Returns `null` when the folder holds no usable candidate for this attachment. An unreadable
+     * or revoked tree, and a folder whose candidates cannot be told apart, stay typed failures as
+     * before. [operation] may be null for a copy that is not part of a cache operation.
+     */
+    private suspend fun selectSafMirrorDocument(
         safeKey: String,
         attachment: AttachmentEntity,
         treeUriString: String,
-        operation: ActiveOperation,
-        recordOpen: Boolean,
-        protectedAttachmentKeys: Set<String>
-    ): File? {
+        operation: ActiveOperation?
+    ): SafMirrorDocument? {
         ensureOperationActive(operation, safeKey)
         val context = appContext ?: return null
         val resolver = context.contentResolver
@@ -1831,7 +1964,7 @@ class OneDriveFileManager internal constructor(
             throw LocalMirrorUnavailableException(formatSafTreeLabel(treeUri, strings), strings)
         }
         // The persisted grant can outlive the provider/tree. Report that as an unavailable local
-        // source instead of a generic "file not found" later in this method.
+        // source instead of a generic "file not found" later in the caller.
         val rootReachable = runCatching {
             val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
             resolver.query(
@@ -1865,7 +1998,40 @@ class OneDriveFileManager internal constructor(
                 strings = strings
             )
         }
-        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, matchedDoc.docId)
+        return SafMirrorDocument(
+            docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, matchedDoc.docId),
+            displayName = matchedDoc.displayName,
+            sizeBytes = matchedDoc.sizeBytes,
+            lastModified = matchedDoc.lastModified
+        )
+    }
+
+    /**
+     * Resolves an attachment inside a user-authorized SAF document tree (`content://...`) on
+     * Android 10+ (scoped storage compliant, strictly read-only) and stages a validated local copy
+     * under `files/pdf_cache/{KEY}/` so [android.graphics.pdf.PdfRenderer] and [FileProvider] can
+     * read it with zero network traffic while LRU cache eviction keeps disk bounded.
+     *
+     * Returns `null` when the folder holds no usable copy of the attachment, including when the
+     * local file is not allowed to displace the cached copy; the caller then resolves from the
+     * app cache and, if configured, OneDrive.
+     */
+    private suspend fun resolveSafMirrorFile(
+        safeKey: String,
+        attachment: AttachmentEntity,
+        treeUriString: String,
+        operation: ActiveOperation,
+        recordOpen: Boolean,
+        protectedAttachmentKeys: Set<String>
+    ): File? {
+        val context = appContext ?: return null
+        val matchedDoc = selectSafMirrorDocument(
+            safeKey = safeKey,
+            attachment = attachment,
+            treeUriString = treeUriString,
+            operation = operation
+        ) ?: return null
+        val docUri = matchedDoc.docUri
 
         if (!cacheRootDir.exists()) {
             cacheRootDir.mkdirs()
@@ -1932,7 +2098,7 @@ class OneDriveFileManager internal constructor(
             val stage = try {
                 stageMirrorCopy(
                     openStream = {
-                        resolver.openInputStream(docUri)
+                        context.contentResolver.openInputStream(docUri)
                             ?: throw IOException("SAF mirror document stream is unavailable")
                     },
                     partFile = partFile,
@@ -2080,6 +2246,93 @@ class OneDriveFileManager internal constructor(
         }
         invalidateCachedDigest(targetFile.absolutePath)
         return MirrorStageOutcome.REPLACED
+    }
+
+    /**
+     * Copies the document served by [openStream] into [unverifiedCopyDir]`/<KEY>/<name>` and
+     * returns it. This is the reader's "仍打开" copy: it is deliberately not verified against
+     * Zotero's checksum (that is the point), and it is deliberately not cache state — nothing here
+     * writes an attachment cache path/eTag, touches LRU eviction or updates cache statistics.
+     *
+     * The caller supplies the stream, so the SAF `ContentResolver` stays outside and this runs on
+     * the plain JVM (see `UnverifiedLocalCopyTest`). The file is replaced atomically on every call;
+     * an empty or failing stream leaves no file behind.
+     */
+    internal suspend fun stageUnverifiedLocalCopy(
+        safeKey: String,
+        filename: String,
+        isPdf: Boolean,
+        openStream: () -> InputStream
+    ): Result<File> {
+        val keyDir = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(
+                unverifiedCopyDir,
+                File(unverifiedCopyDir, safeKey)
+            )
+        }.getOrNull() ?: return Result.failure(
+            IOException("Unverified local copy directory is invalid")
+        )
+        if (!keyDir.exists() && !keyDir.mkdirs()) {
+            return Result.failure(IOException("Unable to create the unverified local copy directory"))
+        }
+        val safeName = OneDrivePathEncoder.sanitizeLocalFilename(
+            filename = filename,
+            fallbackKey = safeKey,
+            isPdf = isPdf
+        )
+        val targetFile = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(unverifiedCopyDir, File(keyDir, safeName))
+        }.getOrNull() ?: return Result.failure(
+            IOException("Unverified local copy path is invalid")
+        )
+        val partFile = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(
+                unverifiedCopyDir,
+                File(keyDir, "$safeName.${UUID.randomUUID().toString().take(8)}.part")
+            )
+        }.getOrNull() ?: return Result.failure(
+            IOException("Unverified local copy path is invalid")
+        )
+
+        val copied = try {
+            currentCoroutineContext().ensureActive()
+            openStream().use { input ->
+                FileOutputStream(partFile).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        // A SAF provider read can block for a long time; check between chunks so
+                        // a superseded open stops the copy instead of finishing it unseen.
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        if (read > 0) output.write(buffer, 0, read)
+                    }
+                    output.flush()
+                }
+            }
+            partFile.length() > 0L
+        } catch (ce: CancellationException) {
+            cleanupFileQuietly(partFile)
+            throw ce
+        } catch (t: Throwable) {
+            cleanupFileQuietly(partFile)
+            return Result.failure(t)
+        }
+        if (!copied) {
+            cleanupFileQuietly(partFile)
+            return Result.failure(IOException("The local file is empty"))
+        }
+
+        return try {
+            atomicMoveFile(partFile, targetFile)
+            Result.success(targetFile)
+        } catch (ce: CancellationException) {
+            cleanupFileQuietly(partFile)
+            throw ce
+        } catch (t: Throwable) {
+            cleanupFileQuietly(partFile)
+            Result.failure(t)
+        }
     }
 
     internal data class SafChildEntry(
@@ -2971,6 +3224,9 @@ class OneDriveFileManager internal constructor(
     companion object {
         private const val TAG = "OneDriveFileManager"
         private val MD5_HEX_REGEX = Regex("^[0-9a-fA-F]{32}$")
+
+        /** Subdirectory of the app cache that holds "仍打开" copies; never `pdf_cache/`. */
+        internal const val UNVERIFIED_LOCAL_COPY_DIR_NAME = "unverified_local_copies"
 
         /** Total attempts per download (1 initial + 1 whole-file replay) for transient failures. */
         internal const val MAX_TRANSIENT_DOWNLOAD_ATTEMPTS = 2

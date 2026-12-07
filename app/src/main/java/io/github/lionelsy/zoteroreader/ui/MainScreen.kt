@@ -12,12 +12,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -27,15 +30,20 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -43,6 +51,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
@@ -355,6 +364,9 @@ fun MainScreen(
     val offlineAttachmentKeys by viewModel.offlineAttachmentKeys.collectAsStateWithLifecycle()
     val offlineItemKeys by viewModel.offlineItemKeys.collectAsStateWithLifecycle()
     val failedPdfSwitchKeys by viewModel.failedPdfSwitchKeys.collectAsStateWithLifecycle()
+    // A reader open whose local folder copy contradicts Zotero's checksum. The dialog lives here,
+    // above the workspace and the reader overlay, because the open that failed has no reader yet.
+    val localCopyMismatchPrompt by viewModel.localCopyMismatchPrompt.collectAsStateWithLifecycle()
     val localFolderReady = localFolderStatus.isAccessible
 
     val itemListState = rememberLazyListState()
@@ -1284,6 +1296,89 @@ fun MainScreen(
             )
         }
     }
+
+    localCopyMismatchPrompt?.let { prompt ->
+        LocalCopyMismatchDialog(
+            prompt = prompt,
+            onOpenAnyway = viewModel::openUnverifiedLocalCopyAnyway,
+            onRedownload = viewModel::redownloadLocalCopyMismatch,
+            onDismiss = viewModel::dismissLocalCopyMismatch
+        )
+    }
+}
+
+/**
+ * The reader entry's copy-mismatch question: the configured local folder holds this PDF, but
+ * Zotero's checksum says it is not the recorded copy.
+ *
+ * The buttons are decided by [localCopyMismatchActions], so a folder-only setup never sees the
+ * OneDrive action. All three are 48dp tall here: the dialog is modal, so a mis-tap is the only
+ * way to leave it, and the standard Material buttons are shorter than that target.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LocalCopyMismatchDialog(
+    prompt: LocalCopyMismatchPrompt,
+    onOpenAnyway: () -> Unit,
+    onRedownload: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val strings = rememberAppStrings()
+    val colors = MaterialTheme.colorScheme
+    val actions = localCopyMismatchActions(prompt.hasOneDriveSource)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = strings[R.string.viewmodel_local_copy_mismatch_title],
+                style = MaterialTheme.typography.titleMedium
+            )
+        },
+        text = {
+            // At 200% text the explanation is taller than an AlertDialog body; a scrollable body
+            // keeps the three actions on screen while the whole text stays reachable.
+            Box(
+                modifier = Modifier
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = strings[R.string.viewmodel_local_copy_mismatch_body],
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            // One FlowRow rather than one Material button slot per action: three slots do not
+            // exist, and this layout wraps instead of squeezing "改从 OneDrive 重新下载".
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(strings[R.string.viewmodel_local_copy_mismatch_cancel])
+                }
+                if (LocalCopyMismatchAction.REDOWNLOAD_FROM_ONEDRIVE in actions) {
+                    OutlinedButton(
+                        onClick = onRedownload,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text(strings[R.string.viewmodel_local_copy_mismatch_redownload])
+                    }
+                }
+                Button(
+                    onClick = onOpenAnyway,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(strings[R.string.viewmodel_local_copy_mismatch_open_anyway])
+                }
+            }
+        }
+    )
 }
 
 @Composable

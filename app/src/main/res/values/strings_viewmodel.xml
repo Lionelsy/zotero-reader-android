@@ -148,6 +148,13 @@
     <string name="viewmodel_action_reselect_folder_attachment">重新选择</string>
     <string name="viewmodel_action_open_settings_attachment">去设置</string>
 
+    <!-- 打开附件时本地副本与 Zotero 校验值不一致的对话框；按钮由 localCopyMismatchActions 决定 -->
+    <string name="viewmodel_local_copy_mismatch_title">本地副本与 Zotero 记录不一致</string>
+    <string name="viewmodel_local_copy_mismatch_body">本地文件夹里的这份 PDF 与 Zotero 记录的校验值不一致，可能不是 Zotero 中保存的那一版。仍可打开这份本地文件，但它不会写入离线缓存，下次打开时会重新校验。</string>
+    <string name="viewmodel_local_copy_mismatch_open_anyway">仍打开</string>
+    <string name="viewmodel_local_copy_mismatch_redownload">改从 OneDrive 重新下载</string>
+    <string name="viewmodel_local_copy_mismatch_cancel">取消</string>
+
     <!-- main 输入区共享的固定提示 -->
     <string name="viewmodel_clearing_in_progress">正在清除本地数据，请稍候…</string>
     <string name="viewmodel_config_import_account_mismatch">这个备份属于另一个 Zotero 账号，需要先确认才会清除本地数据；请重新导入并确认</string>

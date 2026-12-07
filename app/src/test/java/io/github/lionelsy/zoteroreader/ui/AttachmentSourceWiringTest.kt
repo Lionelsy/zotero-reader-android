@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.ui
 
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -18,6 +19,14 @@ import java.io.File
  * - `CacheStateInvalidationTest.removeStaleCachePathsInvalidatesTheDeletedKeys`
  * - `AttachmentNameMatcherStrictTest.graphWrongNameFailureMessageSurvivesTheSnackbarSanitizer`
  * - `LocalMirrorConnectionTruthRegressionTest.aGrantWhoseTreeRootIsNotQueryableIsRejectedInsteadOfConnected`
+ *
+ * The copy-mismatch dialog's wiring is checked here for the same reason: recognising
+ * `LocalMirrorCopyMismatchException` happens inside the ViewModel's open coroutine (it needs an
+ * Application for the manager and the clear-epoch/request ownership), and the dialog itself is
+ * Compose. The decisions beneath it run for real:
+ * - `LocalCopyMismatchActionTest` pins which buttons a folder-only or OneDrive setup sees;
+ * - `UnverifiedLocalCopyTest` pins the "仍打开" copy's location, bytes and the absence of any
+ *   cache metadata on the manager.
  */
 class AttachmentSourceWiringTest {
 
@@ -178,6 +187,66 @@ class AttachmentSourceWiringTest {
         assertTrue(
             "the overlay must only say OneDrive when no local source is configured",
             mainScreen.contains("} else if (fromLocalFolder) {")
+        )
+    }
+
+    @Test
+    fun copyMismatchPromptIsWiredFromTheOpenFailureToTheReaderAndDialog() {
+        val viewModel = source("ui/MainViewModel.kt")
+        val openBlock = blockAfter(viewModel, "private fun openAttachmentInReader(", maxChars = 8_000)
+
+        assertTrue(
+            "the reader entry must recognise the checksum mismatch instead of only showing a snackbar",
+            openBlock.contains("if (error is LocalMirrorCopyMismatchException)")
+        )
+        assertTrue(
+            "the prompt must carry what the reader needs to open the same request",
+            openBlock.contains("_localCopyMismatchPrompt.value = LocalCopyMismatchPrompt(") &&
+                openBlock.contains("hasOneDriveSource = hasOneDriveSource()")
+        )
+
+        val openAnywayBlock = blockAfter(viewModel, "fun openUnverifiedLocalCopyAnyway(", maxChars = 4_000)
+        assertTrue(
+            "仍打开 must ask the manager for the temporary local copy",
+            openAnywayBlock.contains("manager.openUnverifiedLocalCopy(prompt.attachment)")
+        )
+        assertTrue(
+            "仍打开 must publish the temporary file through the ordinary session gates",
+            openAnywayBlock.contains("publishOpenedPdfSession(")
+        )
+
+        val redownloadBlock = blockAfter(viewModel, "fun redownloadLocalCopyMismatch(", maxChars = 600)
+        assertTrue(
+            "改从 OneDrive 重新下载 must reuse the Graph-first redownload",
+            redownloadBlock.contains("redownloadAttachment(prompt.attachment)")
+        )
+        assertTrue(
+            "取消/返回 must clear the prompt",
+            blockAfter(viewModel, "fun dismissLocalCopyMismatch(", maxChars = 200)
+                .contains("_localCopyMismatchPrompt.value = null")
+        )
+
+        val mainScreen = source("ui/MainScreen.kt")
+        assertTrue(
+            "MainScreen must observe the prompt",
+            mainScreen.contains("viewModel.localCopyMismatchPrompt.collectAsStateWithLifecycle()")
+        )
+        val dialogBlock = blockAfter(mainScreen, "private fun LocalCopyMismatchDialog(", maxChars = 3_000)
+        assertTrue(
+            "the dialog's buttons must come from the pure action list",
+            dialogBlock.contains("val actions = localCopyMismatchActions(prompt.hasOneDriveSource)") &&
+                dialogBlock.contains("if (LocalCopyMismatchAction.REDOWNLOAD_FROM_ONEDRIVE in actions)")
+        )
+        assertTrue(
+            "still-open, redownload and cancel must reach their ViewModel actions",
+            dialogBlock.contains("onClick = onOpenAnyway") &&
+                dialogBlock.contains("onClick = onRedownload") &&
+                dialogBlock.contains("onClick = onDismiss")
+        )
+        assertEquals(
+            "each of the three actions needs a 48dp touch target",
+            3,
+            dialogBlock.split("heightIn(min = 48.dp)").size - 1
         )
     }
 }

@@ -431,6 +431,10 @@ internal fun attachmentFailureNeedsOneDriveSettings(error: Throwable?): Boolean 
  * to the folder picker ("重新选择文件夹"), never to the OneDrive settings card, whatever its text
  * says. [LocalMirrorCopyMismatchException] belongs here too: the folder holds the attachment but
  * contradicts Zotero's checksum, and only the user can replace that copy.
+ *
+ * The reader's open entry handles that one type before this decision, to offer "仍打开" /
+ * "改从 OneDrive 重新下载". Every other entry point (external open, in-reader switch, a prefetch
+ * report) still shows the folder-picker snackbar.
  */
 internal fun attachmentFailureIsLocalFolderProblem(error: Throwable?): Boolean = when (error) {
     is LocalMirrorPermissionRevokedException,
@@ -439,6 +443,45 @@ internal fun attachmentFailureIsLocalFolderProblem(error: Throwable?): Boolean =
     is LocalMirrorCopyMismatchException -> true
     else -> false
 }
+
+/** One action the copy-mismatch dialog can offer. */
+internal enum class LocalCopyMismatchAction {
+    OPEN_ANYWAY,
+
+    /** Only offered when OneDrive is configured; it bypasses the local folder. */
+    REDOWNLOAD_FROM_ONEDRIVE,
+    CANCEL
+}
+
+/**
+ * The buttons of the copy-mismatch dialog. "仍打开" and "取消" always exist; "改从 OneDrive
+ * 重新下载" only makes sense when that source is configured, so a folder-only setup never sees
+ * a button that cannot work.
+ */
+internal fun localCopyMismatchActions(hasOneDriveSource: Boolean): List<LocalCopyMismatchAction> =
+    if (hasOneDriveSource) {
+        listOf(
+            LocalCopyMismatchAction.OPEN_ANYWAY,
+            LocalCopyMismatchAction.REDOWNLOAD_FROM_ONEDRIVE,
+            LocalCopyMismatchAction.CANCEL
+        )
+    } else {
+        listOf(LocalCopyMismatchAction.OPEN_ANYWAY, LocalCopyMismatchAction.CANCEL)
+    }
+
+/**
+ * A reader open that failed because the local folder holds a copy contradicting Zotero's
+ * checksum, waiting for the user's decision. It carries everything the retry needs, so "仍打开"
+ * can publish the same reader session an ordinary open would have.
+ */
+data class LocalCopyMismatchPrompt(
+    val attachment: AttachmentEntity,
+    val item: ItemEntity,
+    val allPdfAttachments: List<AttachmentEntity>,
+    val initialPageOverride: Int?,
+    /** Captured when the failure is reported: decides whether "改从 OneDrive 重新下载" is shown. */
+    val hasOneDriveSource: Boolean
+)
 
 data class PdfSwitchProgress(
     val targetAttachment: AttachmentEntity,
@@ -889,6 +932,15 @@ class MainViewModel(
 
     private val _pdfSession = MutableStateFlow<PdfDocumentSession?>(null)
     private val _pdfSwitchProgress = MutableStateFlow<PdfSwitchProgress?>(null)
+
+    /**
+     * The local-copy mismatch the reader's open is waiting on. Null unless a reader open just
+     * failed with [LocalMirrorCopyMismatchException]; the dialog is the only thing that consumes
+     * it, so prefetch and cache paths can never trigger the prompt.
+     */
+    private val _localCopyMismatchPrompt = MutableStateFlow<LocalCopyMismatchPrompt?>(null)
+    val localCopyMismatchPrompt: StateFlow<LocalCopyMismatchPrompt?> =
+        _localCopyMismatchPrompt.asStateFlow()
 
     /**
      * Saved two-page-spread choice per item. The reader's `rememberSaveable` only survives while
@@ -2077,49 +2129,33 @@ class MainViewModel(
             try {
                 val result = resolveAttachmentFile(attachment)
                 result.onSuccess { file ->
-                    if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
-                        return@onSuccess
-                    }
-                    val freshAttachment = withContext(Dispatchers.IO) {
-                        val now = System.currentTimeMillis()
-                        libraryDao.markItemRead(item.key, isRead = true, lastReadAt = now)
-                        libraryDao.updateAttachmentLastOpened(attachment.key, now)
-                        libraryDao.getAttachmentByKey(attachment.key) ?: attachment
-                    }
-                    val refreshedAlternates = withContext(Dispatchers.IO) {
-                        libraryDao.getAttachmentsForItem(item.key).filter { it.isPdf() }
-                    }.ifEmpty { allPdfAttachments }
-                    // A clear could have started, or a newer open/switch request could have been
-                    // issued, while the blocking download/DB section was running; only the current
-                    // request may publish the session.
-                    if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
-                        return@onSuccess
-                    }
-
-                    _pdfSwitchProgress.value = null
-                    _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshAttachment.key
-                    _pdfSession.value = PdfDocumentSession(
-                        itemKey = item.key,
-                        itemTitle = item.title,
-                        activeAttachment = freshAttachment,
-                        filePath = file.absolutePath,
-                        alternateAttachments = refreshedAlternates,
-                        initialPage = landing.page
-                            ?: freshAttachment.lastReadPage.coerceAtLeast(0),
-                        showSplitNotes = false,
-                        showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
+                    publishOpenedPdfSession(
+                        request = request,
+                        startedEpoch = startedEpoch,
+                        item = item,
+                        attachment = attachment,
+                        allPdfAttachments = allPdfAttachments,
+                        file = file,
+                        landing = landing
                     )
-                    // The open write above already set `items.lastReadAt`; this takes over the pause
-                    // timer and flushes a superseded item's session instead of letting it fire late.
-                    lastReadAtWrites.onOpened(item.key)
-                    refreshCacheStats()
-                    refreshOfflineTruth()
                 }.onFailure { error ->
                     if (error !is CancellationException &&
                         !isStaleClearEpoch(startedEpoch) &&
                         readerCoordinator.isCurrent(request)
                     ) {
-                        showAttachmentFailure(prefix = null, error = error)
+                        if (error is LocalMirrorCopyMismatchException) {
+                            // The local folder holds a copy, but not the recorded one. Ask before
+                            // either reading those bytes or downloading over the local source.
+                            _localCopyMismatchPrompt.value = LocalCopyMismatchPrompt(
+                                attachment = attachment,
+                                item = item,
+                                allPdfAttachments = allPdfAttachments,
+                                initialPageOverride = initialPageOverride,
+                                hasOneDriveSource = hasOneDriveSource()
+                            )
+                        } else {
+                            showAttachmentFailure(prefix = null, error = error)
+                        }
                     }
                 }
             } finally {
@@ -2137,6 +2173,137 @@ class MainViewModel(
                 activeOpenLandingPages.remove(attachment.key)
             }
         }
+    }
+
+    /**
+     * Publishes the reader session for a resolved [file], once [request] still owns the open and
+     * no clear started meanwhile. Shared by an ordinary open and the copy-mismatch dialog's
+     * "仍打开", which differ only in how [file] was obtained.
+     */
+    private suspend fun publishOpenedPdfSession(
+        request: ReaderRequestCoordinator.Request,
+        startedEpoch: Long,
+        item: ItemEntity,
+        attachment: AttachmentEntity,
+        allPdfAttachments: List<AttachmentEntity>,
+        file: File,
+        landing: OpenLandingPage
+    ) {
+        if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) return
+        val freshAttachment = withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            libraryDao.markItemRead(item.key, isRead = true, lastReadAt = now)
+            libraryDao.updateAttachmentLastOpened(attachment.key, now)
+            libraryDao.getAttachmentByKey(attachment.key) ?: attachment
+        }
+        val refreshedAlternates = withContext(Dispatchers.IO) {
+            libraryDao.getAttachmentsForItem(item.key).filter { it.isPdf() }
+        }.ifEmpty { allPdfAttachments }
+        // A clear could have started, or a newer open/switch request could have been
+        // issued, while the blocking download/DB section was running; only the current
+        // request may publish the session.
+        if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) return
+
+        _pdfSwitchProgress.value = null
+        _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshAttachment.key
+        _pdfSession.value = PdfDocumentSession(
+            itemKey = item.key,
+            itemTitle = item.title,
+            activeAttachment = freshAttachment,
+            filePath = file.absolutePath,
+            alternateAttachments = refreshedAlternates,
+            initialPage = landing.page
+                ?: freshAttachment.lastReadPage.coerceAtLeast(0),
+            showSplitNotes = false,
+            showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
+        )
+        // The open write above already set `items.lastReadAt`; this takes over the pause
+        // timer and flushes a superseded item's session instead of letting it fire late.
+        lastReadAtWrites.onOpened(item.key)
+        refreshCacheStats()
+        refreshOfflineTruth()
+    }
+
+    /**
+     * "仍打开" on the copy-mismatch dialog: opens the local file despite Zotero's checksum.
+     *
+     * The copy comes from [OneDriveFileManager.openUnverifiedLocalCopy] and lives outside
+     * `files/pdf_cache/`; it is not cache state, so the attachment row, the offline list and the
+     * LRU order stay untouched. The file is published through the same request/clear-epoch gates
+     * as an ordinary open, so a superseded open or a clear-all still wins.
+     */
+    fun openUnverifiedLocalCopyAnyway() {
+        val prompt = _localCopyMismatchPrompt.value ?: return
+        _localCopyMismatchPrompt.value = null
+        if (rejectWhileClearing()) return
+        val manager = deps.oneDriveFiles as? OneDriveFileManager
+        if (manager == null) {
+            showAttachmentFailure(
+                prefix = null,
+                error = LocalMirrorUnavailableException(
+                    settings.value.localStorageMirrorPath,
+                    deps.strings
+                )
+            )
+            return
+        }
+        val startedEpoch = clearEpoch.get()
+        val request = beginReaderRequest(
+            kind = ReaderRequestCoordinator.Kind.OPEN,
+            attachmentKey = prompt.attachment.key
+        )
+        val landing = OpenLandingPage(prompt.initialPageOverride)
+        activeOpenLandingPages[prompt.attachment.key] = landing
+        val job = launchClearableWriter(
+            name = "pdf-open-unverified:${prompt.attachment.key}",
+            attachmentKey = prompt.attachment.key
+        ) {
+            try {
+                val result = manager.openUnverifiedLocalCopy(prompt.attachment)
+                result.onSuccess { file ->
+                    publishOpenedPdfSession(
+                        request = request,
+                        startedEpoch = startedEpoch,
+                        item = prompt.item,
+                        attachment = prompt.attachment,
+                        allPdfAttachments = prompt.allPdfAttachments,
+                        file = file,
+                        landing = landing
+                    )
+                }.onFailure { error ->
+                    if (error !is CancellationException &&
+                        !isStaleClearEpoch(startedEpoch) &&
+                        readerCoordinator.isCurrent(request)
+                    ) {
+                        showAttachmentFailure(prefix = null, error = error)
+                    }
+                }
+            } finally {
+                readerCoordinator.finish(request)
+            }
+        }
+        activeOpenAttachmentJobs[prompt.attachment.key] = job
+        job.invokeOnCompletion {
+            if (activeOpenAttachmentJobs[prompt.attachment.key] === job) {
+                activeOpenAttachmentJobs.remove(prompt.attachment.key)
+                activeOpenLandingPages.remove(prompt.attachment.key)
+            }
+        }
+    }
+
+    /**
+     * "改从 OneDrive 重新下载" on the copy-mismatch dialog. Delegates to the existing
+     * [redownloadAttachment], whose first step is a Graph download and therefore never re-reads
+     * the local folder.
+     */
+    fun redownloadLocalCopyMismatch() {
+        val prompt = _localCopyMismatchPrompt.value ?: return
+        _localCopyMismatchPrompt.value = null
+        redownloadAttachment(prompt.attachment)
+    }
+
+    fun dismissLocalCopyMismatch() {
+        _localCopyMismatchPrompt.value = null
     }
 
     /**
@@ -2174,6 +2341,8 @@ class MainViewModel(
         activeOpenAttachmentJobs.values.forEach { it.cancel() }
         activeOpenAttachmentJobs.clear()
         _pdfSwitchProgress.value = null
+        // A new reader request supersedes an unanswered mismatch question for the old one.
+        _localCopyMismatchPrompt.value = null
         return readerCoordinator.begin(kind, attachmentKey)
     }
 

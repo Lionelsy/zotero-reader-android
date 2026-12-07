@@ -156,6 +156,13 @@
     <string name="viewmodel_action_reselect_folder_attachment">Re-select</string>
     <string name="viewmodel_action_open_settings_attachment">Go to Settings</string>
 
+    <!-- Copy-mismatch dialog on the reader entry; its buttons are decided by localCopyMismatchActions -->
+    <string name="viewmodel_local_copy_mismatch_title">Local copy doesn\'t match Zotero\'s record</string>
+    <string name="viewmodel_local_copy_mismatch_body">This PDF in the local folder doesn\'t match the checksum Zotero recorded, so it may not be the version saved in Zotero. You can still open this local file, but it won\'t be added to the offline cache and it will be checked again the next time you open it.</string>
+    <string name="viewmodel_local_copy_mismatch_open_anyway">Open anyway</string>
+    <string name="viewmodel_local_copy_mismatch_redownload">Download from OneDrive instead</string>
+    <string name="viewmodel_local_copy_mismatch_cancel">Cancel</string>
+
     <!-- Fixed hints shared with the main input area -->
     <string name="viewmodel_clearing_in_progress">Clearing local data. One moment…</string>
     <string name="viewmodel_config_import_account_mismatch">This backup belongs to a different Zotero account. Local data is only cleared after you confirm; import it again and confirm.</string>
