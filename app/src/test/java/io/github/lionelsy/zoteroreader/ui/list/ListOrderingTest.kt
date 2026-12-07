@@ -1,15 +1,17 @@
 package io.github.lionelsy.zoteroreader.ui.list
 
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
-import io.github.lionelsy.zoteroreader.ui.ItemSortOrder
+import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ListOrderingTest {
@@ -157,6 +159,24 @@ class ListOrderingTest {
         // The notes view always wins, search term or not.
         assertEquals(ListSource.NOTES, resolveListSource(NavigationFilter.AllNotes, ""))
         assertEquals(ListSource.NOTES, resolveListSource(NavigationFilter.AllNotes, "x"))
+    }
+
+    @Test
+    fun offersSortChoice_onlyWhereAPickedOrderCanChangeTheList() {
+        // "Recently Read" is shown in lastReadAt DESC whatever the pick; a sort menu would just
+        // make it a new key and scroll it to the top.
+        assertFalse(offersSortChoice(NavigationFilter.RecentlyRead, ""))
+        // A search term replaces that list with search results, which are sorted in memory.
+        assertTrue(offersSortChoice(NavigationFilter.RecentlyRead, "attention"))
+        // The notes list keeps its own order, search term or not.
+        assertFalse(offersSortChoice(NavigationFilter.AllNotes, ""))
+        assertFalse(offersSortChoice(NavigationFilter.AllNotes, "attention"))
+
+        assertTrue(offersSortChoice(NavigationFilter.AllItems, ""))
+        assertTrue(offersSortChoice(NavigationFilter.Unread, ""))
+        assertTrue(offersSortChoice(NavigationFilter.CachedOffline, ""))
+        assertTrue(offersSortChoice(NavigationFilter.Collection("K", "n"), ""))
+        assertTrue(offersSortChoice(NavigationFilter.Tag("t"), ""))
     }
 
     @Test

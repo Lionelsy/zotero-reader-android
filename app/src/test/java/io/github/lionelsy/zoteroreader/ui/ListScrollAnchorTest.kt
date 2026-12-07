@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui
 
 import androidx.compose.foundation.lazy.LazyListState
+import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

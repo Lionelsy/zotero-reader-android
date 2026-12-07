@@ -1,7 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui.list
 
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
-import io.github.lionelsy.zoteroreader.ui.ItemSortOrder
+import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 
 /**
@@ -61,6 +61,20 @@ internal fun resolveListSource(filter: NavigationFilter, query: String): ListSou
         NavigationFilter.AllNotes -> ListSource.NOTES
     }
 }
+
+/**
+ * Whether the list offers its sort choice for [filter] and the applied [query].
+ *
+ * "Recently Read" arrives in `lastReadAt DESC` and [applyOrder] passes that ordering through, so
+ * picking another order would only make the list a different key and scroll it to its top. A
+ * search term replaces that preordered list with search results, which are sorted in memory, so
+ * the choice is offered again. The notes list keeps its own order in every case.
+ */
+internal fun offersSortChoice(filter: NavigationFilter, query: String): Boolean =
+    when (resolveListSource(filter, query)) {
+        ListSource.RECENTLY_READ, ListSource.NOTES -> false
+        else -> true
+    }
 
 /**
  * Applies the user-selected sort order on top of the query's guaranteed ordering.

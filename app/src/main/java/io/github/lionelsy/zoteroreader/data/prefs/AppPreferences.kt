@@ -11,6 +11,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -597,7 +598,7 @@ private class SharedPrefsGeneralStore(
  *   [isSecureStorageAvailable] becomes `false`; the encrypted container on disk is destroyed so
  *   stale ciphertext cannot outlive the downgrade.
  * - Non-sensitive preferences (`zoteroUserId`, `zoteroUsername`, `oneDriveClientId`,
- *   `oneDriveBasePath`, `localStorageMirrorPath`, `oneDriveScopeStatus`,
+ *   `oneDriveBasePath`, `localStorageMirrorPath`, `oneDriveScopeStatus`, `itemSortOrder`,
  *   `cacheLimitBytes`, `showAutoTags`, `pdfNightInvert`, `screenProtectionEnabled`) live in a
  *   separate standard SharedPreferences file.
  */
@@ -823,6 +824,21 @@ class AppPreferences internal constructor(
         }
 
     /**
+     * The order the item list is shown in, stored by enum name so the read does not depend on the
+     * enum's ordinal. A missing or unrecognized name reads as [ItemSortOrder.DATE_ADDED_DESC],
+     * the order the list has always started in.
+     */
+    var itemSortOrder: ItemSortOrder
+        get() {
+            val persisted = generalStore.getString(KEY_ITEM_SORT_ORDER)
+            return ItemSortOrder.entries.firstOrNull { it.name == persisted }
+                ?: ItemSortOrder.DATE_ADDED_DESC
+        }
+        set(value) {
+            generalStore.putString(KEY_ITEM_SORT_ORDER, value.name)
+        }
+
+    /**
      * Collection-tree keys the user explicitly collapsed. Persisted (general, non-sensitive
      * prefs) so the sidebar expansion state survives process death; effective expansion is
      * `defaults - collapsed + pinned` (see `CollectionExpansion`).
@@ -975,6 +991,8 @@ class AppPreferences internal constructor(
             KEY_PARSE_FAILURE_COUNTS,
             // Describes the sync error of the library this wipe deletes; it must not outlive it.
             KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH,
+            // The list order belongs to the library being deleted; the next one starts default.
+            KEY_ITEM_SORT_ORDER,
             KEY_ONEDRIVE_CLIENT_ID,
             KEY_ONEDRIVE_BASE_PATH,
             KEY_LOCAL_STORAGE_MIRROR_PATH,
@@ -1161,6 +1179,7 @@ class AppPreferences internal constructor(
         private const val KEY_ONEDRIVE_SCOPE_STATUS = "onedrive_scope_status"
         private const val KEY_CACHE_LIMIT_BYTES = "cache_limit_bytes"
         private const val KEY_SHOW_AUTO_TAGS = "show_auto_tags"
+        private const val KEY_ITEM_SORT_ORDER = "item_sort_order"
         private const val KEY_PDF_NIGHT_INVERT = "pdf_night_invert"
         private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
         private const val KEY_COLLAPSED_COLLECTION_KEYS = "collapsed_collection_keys"

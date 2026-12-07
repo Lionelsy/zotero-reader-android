@@ -55,6 +55,7 @@ import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckFailure
 import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckResult
 import io.github.lionelsy.zoteroreader.domain.CacheStats
 import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
@@ -132,18 +133,6 @@ sealed interface NavigationFilter {
         AllNotes -> strings[R.string.viewmodel_navigation_all_notes]
         is Collection -> collectionName
         is Tag -> "#$tag"
-    }
-}
-
-enum class ItemSortOrder {
-    DATE_ADDED_DESC,
-    YEAR_DESC,
-    TITLE_ASC;
-
-    fun label(strings: AppStrings): String = when (this) {
-        DATE_ADDED_DESC -> strings[R.string.viewmodel_sort_date_added]
-        YEAR_DESC -> strings[R.string.viewmodel_sort_year_desc]
-        TITLE_ASC -> strings[R.string.viewmodel_sort_title_asc]
     }
 }
 
@@ -825,7 +814,9 @@ class MainViewModel(
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    private val _sortOrder = MutableStateFlow(ItemSortOrder.DATE_ADDED_DESC)
+    // The order the user picked survives process death; the preference reads back the default
+    // when nothing is stored or the stored name is unknown.
+    private val _sortOrder = MutableStateFlow(deps.prefs.itemSortOrder)
     val sortOrder: StateFlow<ItemSortOrder> = _sortOrder.asStateFlow()
 
     private val _tagFilterQuery = MutableStateFlow("")
@@ -1760,6 +1751,7 @@ class MainViewModel(
 
     fun updateSortOrder(order: ItemSortOrder) {
         _sortOrder.value = order
+        deps.prefs.itemSortOrder = order
     }
 
     fun selectItem(itemKey: String?) {
@@ -3395,6 +3387,9 @@ class MainViewModel(
         _oneDriveAuthBrowserLabel.value = null
         _selectedItemKey.value = null
         _openNoteTarget.value = null
+        // The order preference is wiped with the library; do not keep a choice on screen that the
+        // next process will not have.
+        _sortOrder.value = ItemSortOrder.DATE_ADDED_DESC
         // There is no failed attempt to replay after the library was wiped.
         lastRequestedFullSync = null
     }

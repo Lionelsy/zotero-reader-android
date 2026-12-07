@@ -25,6 +25,12 @@ import java.io.File
  *  - The anchors live at the root, with the hoisted `LazyListState`s, as plain `remember`: a
  *    recreated composition that shows the same list must not look like a filter change, or the
  *    restored scroll position would be thrown away.
+ *
+ * The persisted sort order is pinned here for the same JVM reason: `MainViewModel` takes the
+ * `Application` and its Room/OneDrive dependencies, so a unit test cannot construct it and observe
+ * that it starts from the preference and writes the pick back. The preference's own round trip is
+ * a behavior test (`AppPreferencesSortOrderTest`); this class only pins that the ViewModel uses it
+ * in both directions.
  */
 class ListScrollResetContractTest {
 
@@ -109,7 +115,19 @@ class ListScrollResetContractTest {
             notesCombined.contains("copy(sort")
         )
         // Picking the order that is already in force changes nothing: no second list, no scroll.
-        assertTrue(viewModel.contains("fun updateSortOrder(order: ItemSortOrder) {\n        _sortOrder.value = order"))
+        // It is also written to the preference, so the next process starts in it.
+        assertTrue(
+            "a sort pick must update the shown order and persist it",
+            viewModel.contains(
+                "fun updateSortOrder(order: ItemSortOrder) {\n" +
+                    "        _sortOrder.value = order\n" +
+                    "        deps.prefs.itemSortOrder = order"
+            )
+        )
+        assertTrue(
+            "a new process must start in the order the user last picked, not in the default",
+            viewModel.contains("private val _sortOrder = MutableStateFlow(deps.prefs.itemSortOrder)")
+        )
     }
 
     @Test

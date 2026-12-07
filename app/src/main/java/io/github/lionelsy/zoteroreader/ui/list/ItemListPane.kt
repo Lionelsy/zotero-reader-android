@@ -95,9 +95,9 @@ import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
+import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.CollectionPrefetchState
-import io.github.lionelsy.zoteroreader.ui.ItemSortOrder
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCard
@@ -175,6 +175,9 @@ fun ItemListPane(
     val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
     val isNotesView = activeFilter is NavigationFilter.AllNotes
+    // "Recently Read" is preordered by recency and applyOrder never re-sorts it: a sort menu there
+    // would only move the list to its top. Search results are sorted, so the choice comes back.
+    val sortChoiceAvailable = offersSortChoice(activeFilter, appliedSearchQuery)
     val hasEverSynced: Boolean? = UiCopy.hasEverSynced(
         syncStateLoaded = syncStateLoaded,
         lastSyncTimestamp = syncState?.lastSyncTimestamp
@@ -199,6 +202,7 @@ fun ItemListPane(
             searchQuery = searchQuery,
             sortOrder = sortOrder,
             isNotesView = isNotesView,
+            sortChoiceAvailable = sortChoiceAvailable,
             isSyncing = syncProgress.isRunning,
             showDrawerMenuButton = showDrawerMenuButton,
             showExpandSidebarButton = showExpandSidebarButton,
@@ -365,6 +369,7 @@ private fun ListTopBar(
     searchQuery: String,
     sortOrder: ItemSortOrder,
     isNotesView: Boolean,
+    sortChoiceAvailable: Boolean,
     isSyncing: Boolean,
     showDrawerMenuButton: Boolean,
     showExpandSidebarButton: Boolean,
@@ -539,7 +544,12 @@ private fun ListTopBar(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = stringResource(R.string.sidebar_list_action_sort_and_settings),
+                            // Name what the menu actually holds: without a sort entry it is Settings.
+                            contentDescription = if (sortChoiceAvailable) {
+                                stringResource(R.string.sidebar_list_action_sort_and_settings)
+                            } else {
+                                stringResource(R.string.sidebar_list_action_settings_compact)
+                            },
                             tint = colors.onSurfaceVariant,
                             modifier = Modifier.size(20.dp)
                         )
@@ -548,7 +558,7 @@ private fun ListTopBar(
                         expanded = compactOverflowExpanded,
                         onDismissRequest = { compactOverflowExpanded = false }
                     ) {
-                        if (!isNotesView) {
+                        if (sortChoiceAvailable) {
                             ItemSortOrder.entries.forEach { order ->
                                 DropdownMenuItem(
                                     text = {
@@ -602,8 +612,9 @@ private fun ListTopBar(
                     }
                 }
             } else {
-                // Sort Button
-                if (!isNotesView) {
+                // Sort Button. It exists only where there is something to sort, so the remaining
+                // Settings button keeps its own description and never has to speak for a menu.
+                if (sortChoiceAvailable) {
                     Box {
                         IconButton(
                             onClick = { sortMenuExpanded = true },
