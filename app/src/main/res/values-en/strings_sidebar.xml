@@ -217,7 +217,8 @@
     <string name="sidebar_list_action_sync">Sync</string>
     <string name="sidebar_list_action_settings">Settings</string>
     <string name="sidebar_list_search_title_notes">Search in notes for \"%1$s\"</string>
-    <string name="sidebar_list_search_title_with_filter">Search in the whole library for \"%1$s\" · Current: %2$s</string>
+    <string name="sidebar_list_search_title_with_filter">Search within \"%2$s\" for \"%1$s\"</string>
+    <string name="sidebar_list_action_search_whole_library">Search whole library</string>
     <string name="sidebar_list_search_title">Search for \"%1$s\"</string>
     <string name="sidebar_list_search_matched_author">Matched: %1$s</string>
     <string name="sidebar_list_action_back_to_all">Back to all</string>

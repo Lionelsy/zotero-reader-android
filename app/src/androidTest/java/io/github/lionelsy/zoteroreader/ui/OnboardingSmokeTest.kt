@@ -271,6 +271,7 @@ private fun EmptyLibraryPane(onOpenSettings: () -> Unit) {
         onAbandonSync = null,
         onOpenSettings = onOpenSettings,
         onClearFilterToAll = {},
+        onSearchWholeLibrary = {},
         onItemClick = {},
         onNoteClick = {},
         onCancelPrefetch = {},

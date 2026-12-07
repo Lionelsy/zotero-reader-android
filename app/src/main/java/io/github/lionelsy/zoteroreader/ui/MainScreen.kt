@@ -759,6 +759,7 @@ fun MainScreen(
                 onOpenExternalUrl = { url -> viewModel.openExternalUrl(context, url) },
                 onOpenSettings = viewModel::openSettings,
                 onClearFilterToAll = viewModel::resetToAllItems,
+                onSearchWholeLibrary = viewModel::searchWholeLibrary,
                 onItemClick = { item -> viewModel.selectItem(item.key) },
                 onNoteClick = { noteSummary ->
                     // Remember which pane owned the trigger and which exact card, so closing the

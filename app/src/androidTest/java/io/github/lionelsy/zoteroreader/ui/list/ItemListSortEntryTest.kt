@@ -126,6 +126,7 @@ private fun ListPane(filter: NavigationFilter, query: String, compact: Boolean) 
             onAbandonSync = null,
             onOpenSettings = {},
             onClearFilterToAll = {},
+            onSearchWholeLibrary = {},
             onItemClick = {},
             onNoteClick = {},
             onCancelPrefetch = {},

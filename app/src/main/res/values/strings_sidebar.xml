@@ -207,7 +207,8 @@
     <string name="sidebar_list_action_sync">同步</string>
     <string name="sidebar_list_action_settings">设置</string>
     <string name="sidebar_list_search_title_notes">在笔记中搜索「%1$s」</string>
-    <string name="sidebar_list_search_title_with_filter">整个文库搜索「%1$s」 · 当前：%2$s</string>
+    <string name="sidebar_list_search_title_with_filter">在「%2$s」中搜索「%1$s」</string>
+    <string name="sidebar_list_action_search_whole_library">搜整个文库</string>
     <string name="sidebar_list_search_title">搜索「%1$s」</string>
     <string name="sidebar_list_search_matched_author">命中：%1$s</string>
     <string name="sidebar_list_action_back_to_all">返回全部</string>

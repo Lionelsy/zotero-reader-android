@@ -11,8 +11,14 @@ import java.io.File
  * - `NoteSummarySearchSqlTest` (runs the production notes-search SQL on sqlite-jdbc)
  * - `LastReadAtWriteCoalescerTest` (pause/leave write coalescing with virtual time)
  * - `SyncProjectionCoalescingTest` (`coalesceDuringSync` burst/dedupe semantics)
+ * - `ListOrderingTest` (a scoped search intersects the whole-library hits with the view's rows;
+ *   All Items and the notes view stay library-wide)
  * - `ListSelectionNavigationTest` (a detail-pane chip jump clears the search term; a sidebar
  *   view switch keeps it)
+ *
+ * The scoped-search wiring pinned below is the same kind: the row intersection runs inside a
+ * `MainViewModel` that needs the Application and its Room dependencies, and the widened action is
+ * a Compose callback, so neither can be exercised as a JVM unit test.
  */
 class QueryListWiringTest {
 
@@ -87,6 +93,78 @@ class QueryListWiringTest {
         assertTrue(
             "the per-word results must be intersected by item key",
             like.contains("LibraryQueryHelpers.intersectByKey(results.toList()) { it.item.key }")
+        )
+    }
+
+    @Test
+    fun aSearchedViewIntersectsTheWholeLibraryHitsWithItsOwnUnsearchedRows() {
+        val viewModel = source("ui/MainViewModel.kt")
+        val rowsFor = blockBetween(
+            viewModel,
+            "    private fun listRowsFor(",
+            "    /**\n     * Null until a list has arrived"
+        )
+        assertTrue(
+            "a searched view must ask whether its search is scoped to the view",
+            rowsFor.contains("if (!isSearchScopedToView(filter)) {")
+        )
+        assertTrue(
+            "a scoped search must still run the whole-library search",
+            rowsFor.contains("searchItemsCombined(query),")
+        )
+        assertTrue(
+            "the view's rows must be the same view loaded with no term",
+            rowsFor.contains("listRowsFor(resolveListSource(filter, \"\"), filter, \"\")")
+        )
+        assertTrue(
+            "the scoped result must be the search hits intersected with the view's rows",
+            rowsFor.contains("intersectSearchWithView(hits, view.rows)")
+        )
+        assertTrue(
+            "the intersection must not inherit a SQL ordering: the picked sort still applies",
+            rowsFor.contains(
+                "RowsSnapshot(intersectSearchWithView(hits, view.rows), Preordered.NONE)"
+            )
+        )
+    }
+
+    @Test
+    fun theScopedSearchBarWidensToAllItemsAndKeepsTheTerm() {
+        val viewModel = source("ui/MainViewModel.kt")
+        val action = blockBetween(
+            viewModel,
+            "    fun searchWholeLibrary() {",
+            "    fun selectCollectionByEntity(collection: CollectionEntity) {"
+        )
+        assertTrue(
+            "the action must land on All Items",
+            action.contains("filter = NavigationFilter.AllItems")
+        )
+        assertTrue(
+            "the term must survive the widening, as on any sidebar view switch",
+            action.contains("origin = FilterSelectionOrigin.SIDEBAR")
+        )
+
+        val itemListPane = source("ui/list/ItemListPane.kt")
+        val bar = blockBetween(
+            itemListPane,
+            "private fun FilterContextBar(",
+            "private fun SyncBannerHost("
+        )
+        assertTrue(
+            "the bar must offer the action on every searched non-root view, notes included",
+            bar.contains("val showsWholeLibraryAction = isSearching && hasNonRootFilter")
+        )
+        assertTrue(
+            "the bar must hand its action to the host callback",
+            bar.contains("onClick = onSearchWholeLibrary")
+        )
+
+        val mainScreen = source("ui/MainScreen.kt")
+        val listPane = blockBetween(mainScreen, "            ItemListPane(", "        val detailPaneContent")
+        assertTrue(
+            "the list pane's widened search must reach the ViewModel action",
+            listPane.contains("onSearchWholeLibrary = viewModel::searchWholeLibrary")
         )
     }
 

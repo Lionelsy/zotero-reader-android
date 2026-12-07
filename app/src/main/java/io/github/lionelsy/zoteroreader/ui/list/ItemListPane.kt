@@ -138,6 +138,9 @@ fun ItemListPane(
     onAbandonSync: (() -> Unit)?,
     onOpenSettings: () -> Unit,
     onClearFilterToAll: () -> Unit,
+    // The scoped search bar's one-off "search the whole library" action: the host switches to
+    // All Items and keeps the term (see MainViewModel.searchWholeLibrary).
+    onSearchWholeLibrary: () -> Unit,
     onItemClick: (ItemListRow) -> Unit,
     onNoteClick: (NoteSummaryRow) -> Unit,
     onCancelPrefetch: () -> Unit,
@@ -231,7 +234,8 @@ fun ItemListPane(
             activeFilter = activeFilter,
             searchQuery = appliedSearchQuery,
             resultCount = if (contentLoaded) (if (isNotesView) notes.size else items.size) else null,
-            onClearFilter = onClearFilterToAll
+            onClearFilter = onClearFilterToAll,
+            onSearchWholeLibrary = onSearchWholeLibrary
         )
 
         // Slim Sync / Prefetch Progress Strip
@@ -721,16 +725,21 @@ private fun FilterContextBar(
     activeFilter: NavigationFilter,
     searchQuery: String,
     resultCount: Int?,
-    onClearFilter: () -> Unit
+    onClearFilter: () -> Unit,
+    onSearchWholeLibrary: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     val strings = rememberAppStrings()
     val isSearching = searchQuery.isNotBlank()
     val hasNonRootFilter = activeFilter != NavigationFilter.AllItems
+    // The title says what the search currently covers. Every searched non-root view can widen
+    // to All Items; All Items itself is already the whole library and has nothing to widen to.
+    val scopedSearch = isSearching && isSearchScopedToView(activeFilter)
+    val showsWholeLibraryAction = isSearching && hasNonRootFilter
     val titleText = when {
         isSearching && activeFilter is NavigationFilter.AllNotes ->
             stringResource(R.string.sidebar_list_search_title_notes, searchQuery.trim())
-        isSearching && hasNonRootFilter ->
+        scopedSearch ->
             stringResource(
                 R.string.sidebar_list_search_title_with_filter,
                 searchQuery.trim(),
@@ -773,22 +782,42 @@ private fun FilterContextBar(
             }
         }
 
-        if (showReset) {
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onClearFilter)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            if (showsWholeLibraryAction) {
+                FilterContextAction(
+                    text = stringResource(R.string.sidebar_list_action_search_whole_library),
+                    onClick = onSearchWholeLibrary
+                )
+            }
+            if (showReset) {
+                FilterContextAction(
                     text = stringResource(R.string.sidebar_list_action_back_to_all),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.primary
+                    onClick = onClearFilter
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun FilterContextAction(text: String, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.primary
+        )
     }
 }
 

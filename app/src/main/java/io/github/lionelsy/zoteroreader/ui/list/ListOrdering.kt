@@ -15,7 +15,7 @@ internal enum class Preordered {
     /** `ORDER BY lastReadAt DESC` (Recently Read view: recency is never re-sorted). */
     RECENCY,
 
-    /** No usable ordering (cached offline, FTS ∪ LIKE search results). */
+    /** No usable ordering (cached offline, search hits, and search ∩ view rows). */
     NONE
 }
 
@@ -31,6 +31,12 @@ internal enum class ListSource(val preordered: Preordered) {
     CACHED_OFFLINE(Preordered.NONE),
     COLLECTION(Preordered.DATE_ADDED_DESC),
     TAG(Preordered.DATE_ADDED_DESC),
+
+    /**
+     * The search term is applied. For a view that scopes the search (see
+     * [isSearchScopedToView]) the rows are the whole-library hits intersected with that view's
+     * list, so the search ordering is still the one to keep.
+     */
     SEARCH(Preordered.NONE),
     NOTES(Preordered.NONE)
 }
@@ -47,6 +53,11 @@ internal data class RowsSnapshot(
 /**
  * Single routing point for the list pane: notes view wins over search, search wins over the plain
  * filter, then the remaining filters map 1:1 to a [ListSource].
+ *
+ * [ListSource.SEARCH] only means that the term is applied. Whether the hits are narrowed to the
+ * view is [isSearchScopedToView]'s answer: All Items searches the whole library, while a searched
+ * Unread, Recently Read, Cached Offline, collection or tag view intersects the hits with its own
+ * list in [intersectSearchWithView].
  */
 internal fun resolveListSource(filter: NavigationFilter, query: String): ListSource {
     if (filter is NavigationFilter.AllNotes) return ListSource.NOTES
@@ -63,12 +74,50 @@ internal fun resolveListSource(filter: NavigationFilter, query: String): ListSou
 }
 
 /**
+ * Whether a search term is narrowed to [filter]'s own rows.
+ *
+ * All Items searches the whole library, and the notes view already searches every note; neither
+ * is scoped. The other views search only what they list: Unread, Recently Read (its recent 50),
+ * Cached Offline, and a collection or tag with its subtree.
+ */
+internal fun isSearchScopedToView(filter: NavigationFilter): Boolean = when (filter) {
+    NavigationFilter.AllItems, NavigationFilter.AllNotes -> false
+    NavigationFilter.Unread,
+    NavigationFilter.RecentlyRead,
+    NavigationFilter.CachedOffline,
+    is NavigationFilter.Collection,
+    is NavigationFilter.Tag -> true
+}
+
+/**
+ * The whole-library search hits that also belong to the view's own list, in search order.
+ *
+ * The view list only supplies membership: the rows stay the search rows, the first occurrence of
+ * a key wins, so a key repeated by either side appears once, and an empty search or an empty view
+ * yields nothing.
+ */
+internal fun intersectSearchWithView(
+    searchRows: List<ItemListRow>,
+    viewRows: List<ItemListRow>
+): List<ItemListRow> {
+    if (searchRows.isEmpty() || viewRows.isEmpty()) return emptyList()
+    val viewKeys = viewRows.mapTo(HashSet(viewRows.size)) { it.key }
+    val seen = HashSet<String>(searchRows.size)
+    val rows = ArrayList<ItemListRow>(minOf(searchRows.size, viewRows.size))
+    for (row in searchRows) {
+        if (row.key in viewKeys && seen.add(row.key)) rows += row
+    }
+    return rows
+}
+
+/**
  * Whether the list offers its sort choice for [filter] and the applied [query].
  *
  * "Recently Read" arrives in `lastReadAt DESC` and [applyOrder] passes that ordering through, so
  * picking another order would only make the list a different key and scroll it to its top. A
- * search term replaces that preordered list with search results, which are sorted in memory, so
- * the choice is offered again. The notes list keeps its own order in every case.
+ * search term replaces that preordered list with search results (for a view that scopes the
+ * search, the hits intersected with the view's list), which are sorted in memory, so the choice
+ * is offered again. The notes list keeps its own order in every case.
  */
 internal fun offersSortChoice(filter: NavigationFilter, query: String): Boolean =
     when (resolveListSource(filter, query)) {

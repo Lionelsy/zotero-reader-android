@@ -149,7 +149,10 @@ class ListOrderingTest {
         )
         assertEquals(ListSource.TAG, resolveListSource(NavigationFilter.Tag("t"), ""))
 
-        // Search wins over every non-notes filter.
+        // A non-empty term still resolves to the search source for every non-notes filter. The
+        // row loading is where the view narrows it: `isSearchScopedToView` and
+        // `intersectSearchWithView` below decide between the whole-library hits and their
+        // intersection with the view's own rows.
         assertEquals(ListSource.SEARCH, resolveListSource(NavigationFilter.Unread, "diff"))
         assertEquals(
             ListSource.SEARCH,
@@ -159,6 +162,51 @@ class ListOrderingTest {
         // The notes view always wins, search term or not.
         assertEquals(ListSource.NOTES, resolveListSource(NavigationFilter.AllNotes, ""))
         assertEquals(ListSource.NOTES, resolveListSource(NavigationFilter.AllNotes, "x"))
+    }
+
+    @Test
+    fun isSearchScopedToView_isFalseOnlyWhereTheWholeListIsAlreadySearched() {
+        // All Items searches the whole library, and the notes view already searches every note.
+        assertFalse(isSearchScopedToView(NavigationFilter.AllItems))
+        assertFalse(isSearchScopedToView(NavigationFilter.AllNotes))
+
+        assertTrue(isSearchScopedToView(NavigationFilter.Unread))
+        assertTrue(isSearchScopedToView(NavigationFilter.RecentlyRead))
+        assertTrue(isSearchScopedToView(NavigationFilter.CachedOffline))
+        assertTrue(isSearchScopedToView(NavigationFilter.Collection("K", "n")))
+        assertTrue(isSearchScopedToView(NavigationFilter.Tag("t")))
+    }
+
+    @Test
+    fun intersectSearchWithView_keepsSearchOrderAndDropsRowsOutsideTheView() {
+        val searchRows = listOf(row("B"), row("A"), row("D"))
+        val viewRows = listOf(row("A"), row("C"), row("B"))
+
+        // The view list only decides membership; the result stays in search order.
+        assertEquals(
+            listOf("B", "A"),
+            intersectSearchWithView(searchRows, viewRows).keys()
+        )
+    }
+
+    @Test
+    fun intersectSearchWithView_keepsOneRowPerKey() {
+        val searchRows = listOf(row("A"), row("B"), row("A"))
+        val viewRows = listOf(row("A"), row("B"), row("B"))
+
+        assertEquals(
+            listOf("A", "B"),
+            intersectSearchWithView(searchRows, viewRows).keys()
+        )
+    }
+
+    @Test
+    fun intersectSearchWithView_isEmptyWhenTheSearchOrTheViewIsEmpty() {
+        val rows = listOf(row("A"))
+
+        assertTrue(intersectSearchWithView(emptyList(), rows).isEmpty())
+        assertTrue(intersectSearchWithView(rows, emptyList()).isEmpty())
+        assertTrue(intersectSearchWithView(emptyList(), emptyList()).isEmpty())
     }
 
     @Test

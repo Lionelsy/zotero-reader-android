@@ -71,6 +71,8 @@ import io.github.lionelsy.zoteroreader.ui.list.RowsSnapshot
 import io.github.lionelsy.zoteroreader.ui.list.applyOrder
 import io.github.lionelsy.zoteroreader.ui.list.applySearchDebounce
 import io.github.lionelsy.zoteroreader.ui.list.asSnapshot
+import io.github.lionelsy.zoteroreader.ui.list.intersectSearchWithView
+import io.github.lionelsy.zoteroreader.ui.list.isSearchScopedToView
 import io.github.lionelsy.zoteroreader.ui.list.resolveListSource
 import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairAssignOutcome
@@ -168,11 +170,12 @@ internal data class ListSelection(
  * Pure, so both rules are unit-tested.
  *
  * A jump from the detail pane's collection or tag chips starts the tapped list with no search
- * term. The list is searched for any non-empty applied term (`resolveListSource` returns
- * [ListSource.SEARCH]), so a jump that kept the term showed the search results the user was
- * leaving instead of the tapped collection or tag. Clearing the typed term is enough for both
- * search values: the applied one follows it, and an empty term skips the debounce
- * (`applySearchDebounce`), so a term still waiting to be applied cannot arrive after the jump.
+ * term. The list applies any non-empty applied term (`resolveListSource` returns
+ * [ListSource.SEARCH], narrowed to the view when [isSearchScopedToView]), so a jump that kept the
+ * term showed a search of the tapped collection or tag instead of its whole list. Clearing the
+ * typed term is enough for both search values: the applied one follows it, and an empty term
+ * skips the debounce (`applySearchDebounce`), so a term still waiting to be applied cannot arrive
+ * after the jump.
  *
  * A sidebar view switch keeps the term: it is meant to apply to the view selected next. Both
  * kinds of selection drop the selected item, which only makes sense while it is in the list beside
@@ -1260,8 +1263,22 @@ class MainViewModel(
         query: String
     ): Flow<RowsSnapshot> = when (source) {
         ListSource.NOTES -> flowOf(RowsSnapshot(emptyList(), Preordered.NONE))
-        ListSource.SEARCH -> searchItemsCombined(query)
-            .map { rows -> RowsSnapshot(rows, Preordered.NONE) }
+        ListSource.SEARCH ->
+            if (!isSearchScopedToView(filter)) {
+                searchItemsCombined(query)
+                    .map { rows -> RowsSnapshot(rows, Preordered.NONE) }
+            } else {
+                // No scoped search SQL exists: the whole-library hits stay the result, and the
+                // view's own list, loaded as if no term was typed, only decides which of them
+                // stay. The search order is kept and `Preordered.NONE` leaves the picked sort in
+                // charge, so a searched Recently Read list still offers it.
+                combine(
+                    searchItemsCombined(query),
+                    listRowsFor(resolveListSource(filter, ""), filter, "")
+                ) { hits, view ->
+                    RowsSnapshot(intersectSearchWithView(hits, view.rows), Preordered.NONE)
+                }
+            }
         ListSource.ALL ->
             libraryDao.observeAllItemListRows().asSnapshot(source, syncRunning)
         ListSource.UNREAD ->
@@ -1744,6 +1761,20 @@ class MainViewModel(
         _searchQuery.value = ""
         _navigationFilter.value = NavigationFilter.AllItems
         _selectedItemKey.value = null
+    }
+
+    /**
+     * The scoped search bar's one-off "search the whole library" action: the term stays and the
+     * view becomes All Items. A sidebar origin, because the term is meant to apply to the view
+     * selected next. Nothing is remembered: picking another view later searches that view again.
+     */
+    fun searchWholeLibrary() {
+        applyListSelection(
+            listSelection().afterSelectingFilter(
+                filter = NavigationFilter.AllItems,
+                origin = FilterSelectionOrigin.SIDEBAR
+            )
+        )
     }
 
     fun selectCollectionByEntity(collection: CollectionEntity) {
