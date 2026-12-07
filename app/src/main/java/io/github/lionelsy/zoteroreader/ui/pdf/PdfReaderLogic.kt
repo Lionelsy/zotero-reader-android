@@ -169,7 +169,7 @@ private val PDF_SUPPLEMENT_TOKENS = setOf(
     "appendices",
     "si",
     "mmc",
-    "补充材料"
+    "补充材料" // not-ui-text: PDF file-name marker, never rendered
 )
 
 /**
@@ -218,9 +218,10 @@ internal fun resolvePdfCandidates(
  * The two targets behind the 原版 / 双语 capsule.
  *
  * Both sides are non-null only for a *proven* pair: exactly one bilingual PDF and exactly one
- * non-bilingual PDF, with the active attachment being one of them. The reader must never fall
- * back to "the first non-bilingual sibling": with a supplement, a scan or a third edition in the
- * folder that guess would switch to the wrong file and silently transfer the reading page.
+ * ordinary (non-bilingual, non-supplement) PDF, with the active attachment being one of them. The
+ * reader must never fall back to "the first non-bilingual sibling": with a supplement, a scan or a
+ * third edition in the folder that guess would switch to the wrong file and silently transfer the
+ * reading page.
  */
 internal data class PdfBilingualTargets(
     val original: AttachmentEntity?,
@@ -236,9 +237,11 @@ internal data class PdfBilingualTargets(
  * yields [PdfBilingualTargets.canToggle] = false; callers must show the full PDF list instead of
  * pairing a guess.
  *
- * A filename that names supplementary material ([isSupplementLikePdfFilename]) disqualifies its
- * PDF from either side: a lone supplement next to a bilingual copy must not stand in for the
- * original, and a translated supplement must not stand in for the paper's translation.
+ * A filename that names supplementary material ([isSupplementLikePdfFilename]) is never counted
+ * as the ordinary side: with `Paper.pdf`, `Paper_SI.pdf` and `Paper_zh-CN_dual.pdf` the supplement
+ * must not make the folder look like two ordinary PDFs and hide the proven pair. Such a file also
+ * cannot stand in for either side: a lone supplement next to a bilingual copy must not stand in
+ * for the original, and a translated supplement must not stand in for the paper's translation.
  */
 internal fun resolveBilingualTargets(
     currentAttachment: AttachmentEntity,
@@ -251,15 +254,16 @@ internal fun resolveBilingualTargets(
         .filter { !it.isDeleted && it.isPdf() }
         .distinctBy { it.key }
     val bilinguals = distinct.filter { isBilingualPdf(it) }
-    val originals = distinct.filterNot { isBilingualPdf(it) }
+    // Drop supplements before counting originals: otherwise a supplement occupies the single
+    // ordinary slot and the pair disappears even though the supplement is never a valid side.
+    val originals = distinct
+        .filterNot { isBilingualPdf(it) || isSupplementLikePdfFilename(it.filename) }
     if (bilinguals.size != 1 || originals.size != 1) {
         return PdfBilingualTargets(original = null, bilingual = null)
     }
     val original = originals.single()
     val bilingual = bilinguals.single()
-    if (isSupplementLikePdfFilename(original.filename) ||
-        isSupplementLikePdfFilename(bilingual.filename)
-    ) {
+    if (isSupplementLikePdfFilename(bilingual.filename)) {
         return PdfBilingualTargets(original = null, bilingual = null)
     }
     val currentBelongsToPair = currentAttachment.key == original.key ||

@@ -638,14 +638,7 @@ abstract class LibraryDao {
     )
     abstract fun observeCollectionsWithCount(): Flow<List<CollectionWithCount>>
 
-    @Query(
-        """
-        SELECT DISTINCT ic.collectionKey AS collectionKey, ic.itemKey AS itemKey
-        FROM item_collections ic
-        INNER JOIN items i ON ic.itemKey = i.`key`
-        WHERE i.deleted = 0 AND i.isTrashed = 0
-        """
-    )
+    @Query(ACTIVE_COLLECTION_ITEM_MEMBERSHIPS_SQL)
     abstract fun observeActiveCollectionItemMemberships(): Flow<List<CollectionItemMembership>>
 
     @Query(
@@ -1556,6 +1549,19 @@ abstract class LibraryDao {
                 i.title LIKE :pattern
             )
             ORDER BY n.dateModified DESC
+        """
+
+        /**
+         * Exact statement behind [observeActiveCollectionItemMemberships]. Kept as a `const` so
+         * [io.github.lionelsy.zoteroreader.data.db.CollectionItemMembershipSqlTest] can run the
+         * same SQL on sqlite-jdbc and prove that deleted/trashed items are excluded and each
+         * (collection, item) pair is returned once.
+         */
+        internal const val ACTIVE_COLLECTION_ITEM_MEMBERSHIPS_SQL = """
+            SELECT DISTINCT ic.collectionKey AS collectionKey, ic.itemKey AS itemKey
+            FROM item_collections ic
+            INNER JOIN items i ON ic.itemKey = i.`key`
+            WHERE i.deleted = 0 AND i.isTrashed = 0
         """
     }
 }

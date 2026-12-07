@@ -117,8 +117,8 @@ class PdfReaderLogicTest {
         val original = pdfAttachment("ORIG", filename = "Paper.pdf")
         val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
 
-        // Current is a third PDF, so there are two ordinary candidates: the original cannot be
-        // proven and the capsule must stay hidden.
+        // The original and the bilingual copy prove a pair, but the supplement is neither side,
+        // so opening the supplement must not offer that pair.
         val targets = resolveBilingualTargets(supplement, listOf(original, bilingual))
 
         assertNull(targets.original)
@@ -127,29 +127,35 @@ class PdfReaderLogicTest {
     }
 
     @Test
-    fun resolveBilingualTargets_originalPlusBilingualPlusSupplement_hasNoPair() {
+    fun resolveBilingualTargets_supplementDoesNotOccupyTheOrdinarySlot() {
         val original = pdfAttachment("ORIG", filename = "Paper.pdf")
         val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
         val supplement = pdfAttachment("SUPP", filename = "Paper_补充材料.pdf")
         val candidates = resolvePdfCandidates(original, listOf(original, bilingual, supplement))
 
-        for (current in listOf(original, bilingual, supplement)) {
+        for (current in listOf(original, bilingual)) {
             val targets = resolveBilingualTargets(current, candidates)
-            assertFalse(
-                "3 PDFs (original + bilingual + supplement) must not expose a guessed pair",
+            assertTrue(
+                "A supplement must not make the folder look like two ordinary PDFs",
                 targets.canToggle
             )
-            assertNull(targets.original)
-            assertNull(targets.bilingual)
+            assertEquals("ORIG", targets.original?.key)
+            assertEquals("BI", targets.bilingual?.key)
         }
+
+        // The supplement itself is never one of the two sides.
+        val fromSupplement = resolveBilingualTargets(supplement, candidates)
+        assertFalse(fromSupplement.canToggle)
+        assertNull(fromSupplement.original)
+        assertNull(fromSupplement.bilingual)
     }
 
     @Test
     fun resolveBilingualTargets_bilingualPlusTwoOrdinaryPdfs_hasNoPair() {
         val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
         val scans = pdfAttachment("SCAN", filename = "Paper_scan.pdf")
-        val supplement = pdfAttachment("SUPP", filename = "Paper_补充材料.pdf")
-        val candidates = resolvePdfCandidates(bilingual, listOf(bilingual, scans, supplement))
+        val prints = pdfAttachment("PRINT", filename = "Paper_print.pdf")
+        val candidates = resolvePdfCandidates(bilingual, listOf(bilingual, scans, prints))
 
         val fromBilingual = resolveBilingualTargets(bilingual, candidates)
         assertFalse(
@@ -160,6 +166,20 @@ class PdfReaderLogicTest {
 
         val fromScan = resolveBilingualTargets(scans, candidates)
         assertFalse("A non-pair current attachment must not get a pair", fromScan.canToggle)
+    }
+
+    @Test
+    fun resolveBilingualTargets_supplementDoesNotCountAsASecondOrdinaryPdf() {
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
+        val scans = pdfAttachment("SCAN", filename = "Paper_scan.pdf")
+        val supplement = pdfAttachment("SUPP", filename = "Paper_补充材料.pdf")
+        val candidates = resolvePdfCandidates(bilingual, listOf(bilingual, scans, supplement))
+
+        val targets = resolveBilingualTargets(bilingual, candidates)
+
+        assertTrue("The only ordinary PDF still proves the pair", targets.canToggle)
+        assertEquals("SCAN", targets.original?.key)
+        assertEquals("BI", targets.bilingual?.key)
     }
 
     @Test
@@ -188,8 +208,8 @@ class PdfReaderLogicTest {
             "A supplement must never receive the pair page transfer",
             isProvenBilingualPairSwitch(original, supplement, withSupplement)
         )
-        assertFalse(
-            "With a supplement the pair is not proven at all",
+        assertTrue(
+            "A supplement is neither side and must not break the proven pair",
             isProvenBilingualPairSwitch(original, bilingual, withSupplement)
         )
         assertFalse(isProvenBilingualPairSwitch(original, original, pair))

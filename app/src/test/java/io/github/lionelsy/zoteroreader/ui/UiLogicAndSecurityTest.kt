@@ -226,6 +226,35 @@ class UiLogicAndSecurityTest {
     }
 
     @Test
+    fun buildVisibleCollectionTree_withoutMemberships_countsNoBadgeItems() {
+        val entries = listOf(
+            CollectionWithCount(
+                collection = CollectionEntity(key = "EMPTY_A", name = "Alpha"),
+                directItemCount = 5
+            ),
+            CollectionWithCount(
+                collection = CollectionEntity(key = "EMPTY_B", name = "Beta", parentKey = "EMPTY_A"),
+                directItemCount = 7
+            )
+        )
+
+        // The membership flow can emit before the pair rows are read (or fail); the tree must
+        // still render, with no recursive badge instead of reusing the direct counts.
+        val nodes = MainViewModel.buildVisibleCollectionTree(
+            entries = entries,
+            expandedKeys = setOf("EMPTY_A"),
+            memberships = emptyList()
+        )
+
+        val parent = nodes.single { it.collection.key == "EMPTY_A" }
+        val child = nodes.single { it.collection.key == "EMPTY_B" }
+        assertEquals(5, parent.directItemCount)
+        assertEquals(0, parent.recursiveItemCount)
+        assertEquals(7, child.directItemCount)
+        assertEquals(0, child.recursiveItemCount)
+    }
+
+    @Test
     fun sanitizeNoteHtml_preservesAcademicTablesHighlightColorsLinksAndCodeBlocks() {
         val academicNote = """
             <h2>Methods</h2>
