@@ -58,14 +58,6 @@ README 与 NOTICE 保留非官方声明和商标归属，不暗示与 Zotero 项
 当前 applicationId 是 io.github.lionelsy.zoteroreader；改名前的包是另一个应用，旧包的配置备份不能导入，改 applicationId 会破坏原位升级，改 OAuth scheme 会破坏已注册回调的归属。
 只改显示名不影响安装升级，但要同步 NOTICE、README、隐私政策与 Microsoft 同意页上的品牌呈现；商标持有方提出异议或要更换分发身份时，先决定新名称、新 applicationId 与回调 scheme，再改代码和发布记录。
 
-## 超大笔记的占位提示暂时留在代码里
-
-笔记 HTML 超过约 1 MB（1,000,000 个 UTF-8 字节）时，ZoteroJsonParser 会先移除所有内嵌 base64 data URI（载荷不少于 64 字符），并在开头插入图片省略提示。
-如果移除后仍然超限，再按字节截断尾部并追加截断提示；两条提示都直接存进 NoteEntity.htmlContent，所以英文界面也会显示中文。
-两条提示暂时保留中文，是因为改成语言中立的标记或独立字段会改变 htmlContent 的存储格式与截断字节预算，还要为已有笔记做回填或兼容。
-本地化要从 ZoteroJsonParser 的截断逻辑和 htmlContent 的渲染消费端一起改，并决定旧笔记是否需要回填。
-改变笔记存储格式时一并处理这两条提示，不要只替换字符串。
-
 ## PDF 正文朗读不能算作无障碍通过证据
 
 PDF 页面以位图渲染，TalkBack 只能读到“第 N 页”或“第 N 页，正在加载”，正文文字不可读。

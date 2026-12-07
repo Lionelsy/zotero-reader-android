@@ -121,6 +121,7 @@ The search box sits above the list and searches as you type; the search key on t
 ## Opening and reading PDFs
 
 - The first time you open a given PDF, the app downloads it from OneDrive or copies it from the local folder; after that it prefers the cache. Cached files also open without a network connection. Collection offline caching also fetches files in advance, so you do not need to open each one.
+- When you open an item's PDF and the copy in the local folder does not match the checksum Zotero recorded, the app does not open it directly. A dialog explains that the file may not be the version saved in Zotero: **Open anyway** opens a temporary copy in the app's private cache, leaving the original untouched; that copy does not count toward the cache and does not appear in **Cached offline**, and the file is checked again the next time you open it. **Download from OneDrive instead** appears only when OneDrive is signed in, and fetches the PDF from OneDrive instead of reading the local folder. **Cancel** changes nothing. Collection offline caching does not show this dialog and behaves as before.
 - When an item has multiple PDFs, the detail page and the reader list the file names line by line, along with statuses such as "Current", "Downloading", "Download failed", "Available offline", and "Last read page N", and you choose; the app does not guess "the first one" by default.
 - When there is no manual pair, the reader decides from file names: only when an item, after ignoring PDFs whose file names look like supplementary material, has exactly one bilingual PDF (file name containing `_zh-CN_dual`, or tagged `BabelDOC_translated`) and exactly one ordinary PDF does the reader show the **Bilingual** switch, which lets you switch between the two PDFs while preserving the current reading position as far as possible; if you switch before the page count is known, the target PDF opens at its own last read page. A PDF is never chosen as either side of a pair, and does not take the ordinary-PDF slot, when its file name contains a standalone `SI`, `mmc`, `supplement`, `supplements`, `supplemental`, `supplementary`, `appendix`, or `appendices` token, the adjacent words `supporting information`, or the Chinese marker `补充材料`; with those files excluded, two ordinary PDFs, more than one bilingual copy, or one of the two missing still hides the switch. A manual pair takes precedence over all of this.
 - A password-protected PDF cannot be opened in the built-in reader; use **Open with external reader** in the attachment menu. If a PDF is corrupted or was downloaded incompletely, tap **Re-download**.
@@ -137,6 +138,13 @@ When the file-name rule does not apply (for example the translation's file name 
 4. To cancel, choose **Clear bilingual pair** in either PDF's menu on the detail page; filename-based detection applies again.
 
 The manual pair is stored only on this device and takes precedence over the file-name rule. If either side is deleted or moved out, the pair stops applying and detection falls back to file names. Changing Zotero accounts or using **Clear all data** clears the manual pair too.
+
+## Reading notes
+
+Notes can be read on the item detail page, in the PDF split view, and in **All notes**; they can also be opened in the full-screen reader.
+
+- Links in a note open only when you tap them: web links go to the system browser, and email links (`mailto:`) go to the system email app, where the app you choose handles them.
+- If the rich layout fails to load, the note first falls back to plain text; **Retry rich-text rendering** loads the rich layout again, at most twice, and the button is no longer shown after that.
 
 ## Collection offline cache
 

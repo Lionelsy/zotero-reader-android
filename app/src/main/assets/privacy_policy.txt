@@ -35,7 +35,7 @@
 - graph.microsoft.com：读取当前 Microsoft 账户资料，以及读取你配置的 OneDrive 路径和 PDF 文件，全部为 GET。
 - Microsoft Graph 返回的 @microsoft.graph.downloadUrl 预签名 HTTPS 地址：用于下载当前 PDF，全部为 GET，请求不携带访问令牌。预签名地址失效时，应用改用 graph.microsoft.com 的文件内容地址下载。
 - api.github.com：仅在你于设置页点「检查更新」时发送一次 GET，读取本项目最新的正式发布。请求不带访问令牌、Cookie 或任何 Zotero、Microsoft 凭据；User-Agent 里带有应用版本号。应用不会自行发起这个请求。
-- 你主动点击应用内的外部链接（例如获取 Zotero Key 的网页、检查更新后的「打开发布页」）或使用外部 PDF 阅读器时，由 Android 系统把链接或只读文件 URI 交给对应的浏览器或阅读器。这不是应用代码发起的网络请求。
+- 你主动点击应用内的外部链接（例如获取 Zotero Key 的网页、检查更新后的「打开发布页」）或使用外部 PDF 阅读器时，由 Android 系统把链接或只读文件 URI 交给对应的应用：网页链接交给浏览器，笔记里的邮件链接（mailto:）交给系统邮件应用，PDF 交给外部阅读器。这不是应用代码发起的网络请求。
 
 除上述端点外，应用没有自有服务器、没有中转代理，也不向维护者控制的服务器上传文库、笔记、批注、PDF 或凭据。
 
@@ -150,6 +150,8 @@ PDF 缓存在应用私有目录 files/pdf_cache/，按附件 Key 分目录。下
 
 从本地镜像打开外部阅读器时，如果文件不在 FileProvider 覆盖范围内，应用会把它复制到 files/pdf_cache/external_preview/；这个副本同样计入缓存统计，并参与 LRU 清理。
 
+例外的临时副本：本地文件夹由系统文件选择器授权时，如果其中的副本与 Zotero 记录的校验值（MD5）不一致，应用不会把它写进 files/pdf_cache/；如果你在提示里选择“仍打开”，应用会把这一个文件复制到应用私有缓存目录（cacheDir）下的 unverified_local_copies/，再把这份临时副本交给阅读器。它不是缓存数据：不计入缓存统计，不出现在“已缓存离线”里，不写入附件表的缓存路径和 ETag，也不参与 LRU 清理；它可能被系统清理，下次打开同一附件时会重新校验。选择“改从 OneDrive 重新下载”时，应用从 OneDrive 重新下载并写入缓存，不会读取这份临时副本。
+
 “清空离线缓存”只删除 files/pdf_cache/ 下的文件并重置附件缓存标记，保留书目、笔记、批注和阅读进度。
 
 5.3 本地文件夹授权（SAF）
@@ -216,7 +218,7 @@ PDF 缓存在应用私有目录 files/pdf_cache/，按附件 Key 分目录。下
 
 Zotero 笔记的 HTML 在本地 WebView 中渲染。应用禁用 JavaScript、文件访问、Content URI 访问、DOM Storage、数据库、地理位置、表单保存、多窗口和混合内容；设置 blockNetworkLoads 和 blockNetworkImage 为 true；注入 default-src 'none' 的 CSP，并设置 no-referrer。
 
-除应用自己生成的主框架和安全的内联非 SVG data:image 图片外，远程或本地子资源都会被拦截。Zotero 笔记中如果包含远程图片、追踪像素或外部样式，应用不会加载。笔记中的外部链接只在用户主动点击时交给系统浏览器打开。
+除应用自己生成的主框架和安全的内联非 SVG data:image 图片外，远程或本地子资源都会被拦截。Zotero 笔记中如果包含远程图片、追踪像素或外部样式，应用不会加载。笔记中的外部链接只在用户主动点击时打开：网页链接交给系统浏览器，邮件链接（mailto:）交给系统邮件应用，由你选择的应用处理。
 
 6.6 检查更新
 
@@ -230,7 +232,7 @@ Zotero 笔记的 HTML 在本地 WebView 中渲染。应用禁用 JavaScript、�
 
 外部阅读器是你主动选择的应用。它可能复制、缓存、上传或以其他方式处理这份 PDF，相关行为受该应用自己的隐私政策约束，本应用无法控制。
 
-打开外部链接时（包括设置页的「打开发布页」），应用只接受 http://、https://、doi: 或裸 DOI/域名，并规范化为 http/https 链接；拒绝 file://、content://、javascript:、intent: 等 scheme。链接由系统浏览器打开，浏览器的数据处理适用其自身政策。
+打开外部链接时（包括设置页的「打开发布页」），应用接受 http://、https://、doi:、裸 DOI/域名和格式有效的 mailto: 邮件链接；doi:、裸 DOI 和裸域名会被规范化为 http/https 链接。mailto: 链接的收件人部分必须至少是一个形如 本地部分@域名 的地址，整条链接不能含空白或控制字符，长度也有上限。file://、content://、javascript:、intent: 等其它 scheme 一律拒绝。网页链接由系统浏览器打开，邮件由你选择的邮件应用处理，它们的数据处理适用各自的政策。
 
 8. 崩溃诊断与脱敏
 
@@ -255,7 +257,7 @@ Zotero 笔记的 HTML 在本地 WebView 中渲染。应用禁用 JavaScript、�
 - 你配置并同步 Zotero 时，应用向 api.zotero.org 发送只读请求，并携带你的 API Key；
 - 你登录并使用 OneDrive 时，应用向 Microsoft 登录端点和 Microsoft Graph 发送 OAuth/Graph 请求，并携带访问令牌；PDF 从 Microsoft Graph 或它返回的预签名地址下载；
 - 你主动导出配置备份时，包含 Zotero API Key 与 OneDrive 刷新令牌的加密文件写入你在系统文件选择器中选定的位置；
-- 你主动选择外部 PDF 阅读器或浏览器时，应用通过系统组件把只读 URI 或链接交给该应用；
+- 你主动选择外部 PDF 阅读器、浏览器或邮件应用时，应用通过系统组件把只读 URI 或链接交给该应用；
 - 你主动复制崩溃诊断信息并发送给他人时。
 
 除此之外，应用没有自有服务器，不向维护者或其他第三方上传数据。Zotero 和 Microsoft 对其各自服务中的数据处理适用其隐私政策。

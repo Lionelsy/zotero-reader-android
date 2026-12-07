@@ -61,7 +61,7 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 全文索引是 `item_fts`（FTS4），列为 `itemKey`（`notindexed`）、`title`、`creatorsSummary`、`creatorsText`、`publicationTitle`、`abstractNote`、`tagsText`、`notesText`。`creatorsSummary` 仍是列表显示的那行摘要（三位及以上作者时只有第一作者）；`creatorsText` 由 `CreatorNames.buildFtsText` 从 `items.creatorsJson` 生成，覆盖每位作者的 `名 姓`、`姓, 名`、机构名，以及中文姓名的连写形式，重复写法只保留一次。摘要截到 8000 字符，单个条目的笔记文本合计截到 32000 字符。
 
-条目搜索默认同时执行 FTS4 与 `LIKE` 两条查询，按 key 合并去重：同一 key 两边都命中时保留 FTS 的行，仅 `LIKE` 命中的行补在后面，之后由列表按用户选择的排序在内存中重排。FTS 对整条查询做一次 `MATCH`，tokenizer 本身要求每个词都命中；查询需要超过 32 个 token 时不发 `MATCH`（`buildFtsMatchQuery` 返回空串），整个搜索交给 `LIKE` 回退，避免截断的 `MATCH` 放行只命中前几个词的条目。`LIKE` 回退用 `LibraryQueryHelpers.splitSearchTerms` 按空白拆词（忽略大小写去重，整条查询按 200 字符截断），每个词一次 `LIKE`，再用 `intersectByKey` 按键求交集。因此每个词都必须命中同一个条目，但可以落在不同列。`LIKE` 还匹配 `items.creatorsJson`，所以尚未写入 `creatorsText` 的第二、第三作者也能命中。笔记搜索没有 FTS：同样逐词 `LIKE` 后取交集，匹配 `notes.plainText`、笔记标题和父条目标题。
+条目搜索默认同时执行 FTS4 与 `LIKE` 两条查询，按 key 合并去重：同一 key 两边都命中时保留 FTS 的行，仅 `LIKE` 命中的行补在后面，之后由列表按用户选择的排序在内存中重排。FTS 对整条查询做一次 `MATCH`，tokenizer 本身要求每个词都命中；查询需要超过 32 个 token 时不发 `MATCH`（`buildFtsMatchQuery` 返回空串），整个搜索交给 `LIKE` 回退，避免截断的 `MATCH` 放行只命中前几个词的条目。`LIKE` 回退用 `LibraryQueryHelpers.splitSearchTerms` 按空白拆词（忽略大小写去重，整条查询按 200 字符截断），每个词一次 `LIKE`，再用 `intersectByKey` 按键求交集。因此每个词都必须命中同一个条目，但可以落在不同列。去重后超过 32 个词时，逐词 `LIKE` 一次也不执行，结果为空，与 `MATCH` 的上限一致；`splitSearchTerms` 返回 `SearchTermSplit`，用 `exceedsLimit` 把“没有词”和“词太多”分开，条目搜索和笔记搜索都要先看这个标记，不能把超限当成空列表继续逐词查询。`LIKE` 还匹配 `items.creatorsJson`，所以尚未写入 `creatorsText` 的第二、第三作者也能命中。笔记搜索没有 FTS：同样逐词 `LIKE` 后取交集，匹配 `notes.plainText`、笔记标题和父条目标题，词数上限相同。
 
 命中作者提示只对条目：搜索投影 `ItemSearchListRow` 多带一列 `creatorsJson`。`CreatorNames.matchedHiddenAuthor` 只在条目有三位及以上作者（`creatorsSummary` 只显示第一作者）时，找出姓名包含全部查询词、但摘要没有显示的那位作者，返回其显示名；查询词分散在作者名和其他字段时不会给出提示。列表随后在元数据行追加「命中：姓名」，并允许这一行显示两行。两位及以下作者时摘要已列出全部作者，不显示提示。
 
@@ -73,6 +73,14 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 同步任务挂在应用级作用域，由 `syncMutex` 单飞；项目没有 WorkManager、AlarmManager 或开机自启，进程被杀后不会自动续跑，下次由用户触发的同步从已保存水位继续。下载侧每个附件一把 `Mutex`，清除开始时 `beginClear`/`DownloadQuiescer` 拒绝新操作并取消在途下载与 SAF 复制；UI 侧 `clearEpoch` 让晚到的协程结果作废，防止清除后旧结果把数据或阅读器状态写回来。
 
+### 2.7 笔记渲染
+
+笔记从同步写入的 `notes.htmlContent` 到显示，最后一环由 `NoteWebView` 完成：它在关闭 JavaScript、拦截远程子资源的前提下渲染，详情页、PDF 分屏和「全部笔记」共用它。三条与用户可见行为有关的规则：
+
+- **超大笔记的提示。** `ZoteroJsonParser` 在笔记超过约 1 MB 时先移除内嵌 base64 图片，仍然超限再按 UTF-8 字节截断尾部。两种情况下写进 `htmlContent` 的是语言中立的空段落标记（`NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER` 与 `TRUNCATED_END_MARKER`，形如 `<p data-zoterood-note-notice="..."></p>`），不是句子：标记不含任何一种语言的文字，并能原样通过 `sanitizeNoteHtml`（HTML 注释会被清洗掉）。显示时 `localizeNoteNotices` 在清洗之后把标记换成当前界面语言的文案；旧版本存进 `htmlContent` 的两条中文提示也在这一步按原文识别并替换，不回填数据库。
+- **排版失败后的重试。** WebView 初始化失败或渲染进程退出时，`NoteWebView` 改用纯文本视图。纯文本视图按 `noteWebViewRetryPlan` 的结论显示「重试加载排版」：每次点击把代次计数加一、以新键重建 WebView，而不是只重排纯文本；最多 `MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS`（2）次，之后不再显示按钮，避免反复失败的渲染器陷入循环。
+- **邮件链接。** 笔记里的链接只在 `request.hasGesture()` 为真时处理，`isSafeNoteExternalNavigationUrl` 只放行 `http://`、`https://` 和通过 `normalizeSafeMailtoUrl` 校验的 `mailto:`，其他 scheme 一律拒绝。`MainViewModel.resolveExternalUrlOpenPlan` 再把地址分为网页、邮件和不支持三类：邮件走 `ExternalPdfOpener.openEmail` 的 `ACTION_SENDTO` 意图，由系统让用户选择邮件应用；`mailto:` 不再被改写成 `https://`，没有可处理的应用时只提示。
+
 ## 3. PDF：本地文件夹或 OneDrive → 缓存 → 渲染
 
 ### 3.1 解析顺序
@@ -82,6 +90,8 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 普通目录镜像按 `<mirrorRoot>/<附件Key>/<filename>` 找精确名；找不到时只接受唯一的 NFC/大小写等价候选（R1/R2），多候选视为歧义并跳过镜像。它原地只读打开，不复制进 `pdf_cache`，所以不计入缓存统计，也不被 LRU 删除；预取和普通打开都不会在用户目录里创建、改名或删除文件。SAF 镜像则复制进 `pdf_cache`、写缓存元数据、计入缓存统计并参与 LRU，因此界面文案必须区分两种镜像，不能笼统说“本地文件夹不占空间”。
 
 SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退共用 `AttachmentNameMatcher` 选唯一候选，选中后复制到应用私有的 `pdf_cache/<附件Key>/` 再交给渲染器；复制先写 `.part`。有 Zotero MD5 时由 MD5 决定是否替换；没有 MD5 且现有副本来自 OneDrive（`remoteETag` 非空且非 `saf:`）时直接保留现有副本、不暂存，以保护用户“重新下载”修好的文件；没有现有副本时，提供方声明的大小不符也仍会接受。所有写操作都只发生在 `pdf_cache`。
+
+校验不一致的副本永远不写进 `pdf_cache`。阅读器的打开入口（`resolveAttachmentFile` 的两条路径：配置了 OneDrive 时的 `ensureCachedAttachment`、只配置本地文件夹时的 `ensureLocalMirrorAttachment`）把 `LocalMirrorCopyMismatchException` 交给 `MainViewModel`，由它弹对话框；阅读器内切换 PDF、用外部阅读器打开等其他入口仍显示原来的文件夹提示。“仍打开”调用 `openUnverifiedLocalCopy`，把同一份 SAF 文档复制到 `cacheDir/unverified_local_copies/<附件Key>/` 再交给阅读器：这份临时副本不写附件表的缓存路径和 ETag、不计入缓存统计、不参与 LRU、不进“已缓存离线”，普通打开路径从不读它，所以下次打开会重新校验。“改从 OneDrive 重新下载”只在有 OneDrive 来源时出现，复用 `redownloadAttachment`，第一步就是 Graph 下载，不重读本地文件夹。预取不弹这个对话框：配置了 OneDrive 时（`ensureCachedForPrefetch`）把不一致当成“没有可用的镜像文件”，继续沿用缓存或 Graph 的旧回退；只配置本地文件夹时（`ensureLocalMirrorForPrefetch`）记为失败。可直接读取的普通目录镜像本来就不做 MD5 比较，所以不会出现这个对话框。
 
 本地来源不可用时，镜像根目录不存在、不是目录或不可读、权限被撤销，都会返回带类型的可恢复错误，不会改走 OneDrive；只配置本地文件夹时，附件缺失或为空也一样。权限失效时先只用已复制到 `pdf_cache` 的副本；没有副本就提示重新选择文件夹，而不是改从 Graph 下载。附件菜单里主动点“重新下载”才直接走 OneDrive。
 

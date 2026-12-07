@@ -49,7 +49,6 @@ bash docker-build.sh :app:assembleRelease
 - **格式与转义。** 一条 `<string>` 一行；换行写 `\n`，不写真实换行；撇号写 `\'`，双引号写 `\"`；不用 `&apos;`、`&#39;`、`&#x27;`；不要富文本标签；行首 `@`/`?` 转义。英文用直引号；英文资源不得含中文标点、全角符号或弯引号，`ResourceParityTest` 会拦住。
 - **日期。** 不要在代码里拼月/日数字对；日期模式放 `sidebar_ui_copy_relative_month_day` 和 `sidebar_ui_copy_date_month_day`，由 `UiCopy` 按语言取用。
 - **硬编码文案。** 不会出现在界面、通知或无障碍朗读里的文字，同一行加 `// not-ui-text: <原因>`，一行只能有一个这样的字面量。它只覆盖中文和中文标点，英文文案也要自觉放资源。
-- **延后的界面文案。** 用户可见、但按已登记的决定暂时留在代码里的文字，行尾写 `// deferred-ui-text: <决定标题> | <原因>`，例如 `// deferred-ui-text: 超大笔记的占位提示暂时留在代码里 | 用户可见；存进 NoteEntity.htmlContent，英文界面暂显示中文`。同一个决定标题写进 `app/src/test/resources/i18n/deferred_ui_text.tsv` 的第二列；清单每行三列，依次是相对 `app/src/main/java/` 的源文件路径、决定标题、字面量的 base64。`docs/decisions.md` 用同名二级标题登记（如 `## 超大笔记的占位提示暂时留在代码里`），测试会逐字核对这一行；标题里不加编号，也不要把决定放进表格。`HardcodedUiTextTest` 检查两点：标记里的决定标题必须出现在 tsv 里；tsv 里出现的每个决定标题都必须是 `docs/decisions.md` 里一行完整的二级标题。
 - **改中文文案。** 用 `bash docker-build.sh :app:testDebugUnitTest --tests "*MigratedResourceValuesTest" -PrewriteI18nFixtures` 重新生成夹具，再读 diff 确认只改了想改的文案。
 - **其他 i18n 测试。** `StringResourceCallSiteTest` 核对调用点和占位符是否匹配；`EnglishCopyTest` 在 JVM 上展开英文复数与日期。
 - **法律文本不在这套文案里。** `PRIVACY.md`、随包副本 `app/src/main/assets/privacy_policy.txt`、`NOTICE` 与 `app/src/main/assets/licenses/NOTICE` 目前只有中文；不要擅自翻译或加进 `values-en/`，是否提供英文版由维护者决定。`PRIVACY.md` 改动后，随包副本按去掉标题井号和 `.zoterood` 反引号重新生成，`AppUpdateContractTest` 会逐字节比对。

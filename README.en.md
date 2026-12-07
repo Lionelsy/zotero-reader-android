@@ -87,7 +87,7 @@ See [PRIVACY.md](PRIVACY.md) for details; the document is currently in Chinese.
 - On Microsoft's side, the OneDrive `Files.Read` permission covers the entire personal OneDrive and cannot be limited to a single subfolder.
 - The local library and PDF cache have no app-layer encryption; on a rooted device or one with an unlocked bootloader, programs with root access may be able to read these files.
 - The built-in reader cannot decrypt password-protected PDFs; open them in an external reader.
-- Notes larger than about 1 MB are truncated at the end, or have their embedded images removed, and a notice is inserted into the note; the notice text is currently Chinese-only.
+- Notes larger than about 1 MB are truncated at the end, or have their embedded images removed, and a notice is inserted into the note.
 - **Check for updates** only reads existing stable Releases on GitHub; the app does not download or install updates.
 
 ## Frequently asked questions
