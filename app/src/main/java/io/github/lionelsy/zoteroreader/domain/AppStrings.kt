@@ -10,8 +10,8 @@ import androidx.annotation.StringRes
  * never fetched from a global. There is no global singleton on purpose.
  *
  * Implementations:
- *  - production: `ResourceAppStrings`, a thin wrapper over `Resources`, so text follows the
- *    system language;
+ *  - production: `ResourceAppStrings`, a thin wrapper over `Resources`, so text follows the app's
+ *    language (the system language, or the per-app language picked in Settings on Android 13+);
  *  - plain JVM unit tests: `ResourceFileAppStrings`, which parses the default (Chinese) resource
  *    files, so tests keep asserting the same Chinese wording.
  *

@@ -47,8 +47,8 @@ class SyncForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Re-register the channel on every start. Creating an existing channel id updates its
-        // stored name and description, so after a system language switch the notification
-        // settings page stops showing the previous language from onCreate time.
+        // stored name and description, so after a language change (system or per-app) the
+        // notification settings page stops showing the previous language from onCreate time.
         createChannel()
         val app = application as ZoteroOdApplication
         startForegroundCompat(buildNotification(app.zoteroSync.syncProgress.value))

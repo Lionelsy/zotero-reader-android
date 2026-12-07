@@ -159,6 +159,13 @@
     <string name="settings_pref_secure_screen_title">防截屏</string>
     <string name="settings_pref_secure_screen_subtitle">开启后禁止截屏与录屏，最近任务里不显示内容</string>
 
+    <string name="settings_language_title">应用语言</string>
+    <string name="settings_language_follow_system">跟随系统</string>
+    <string name="settings_language_chinese_simplified">简体中文</string>
+    <string name="settings_language_english">English</string>
+    <string name="settings_language_unavailable">应用内切换语言需要 Android 13 或更高版本；当前跟随系统语言</string>
+    <string name="settings_language_cancel">取消</string>
+
     <string name="settings_cache_usage_title">离线缓存</string>
     <string name="settings_cache_limit_unlimited">不限</string>
     <plurals name="settings_cache_usage_value">

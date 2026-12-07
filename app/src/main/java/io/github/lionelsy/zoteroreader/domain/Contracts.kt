@@ -640,7 +640,10 @@ interface AppUpdateService {
 interface AppDependencies {
     val database: AppDatabase
     val prefs: AppPreferences
-    /** User-facing text for everything built without a Composable; follows the system language. */
+    /**
+     * User-facing text for everything built without a Composable; follows the app's language
+     * (the system language, or the per-app language picked in Settings on Android 13+).
+     */
     val strings: AppStrings
     val zoteroSync: ZoteroSyncService
     val oneDriveAuth: OneDriveAuthService

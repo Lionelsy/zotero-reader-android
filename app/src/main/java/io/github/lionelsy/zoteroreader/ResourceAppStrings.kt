@@ -4,11 +4,12 @@ import android.content.res.Resources
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 
 /**
- * [AppStrings] over the platform [Resources], so every text follows the system language.
+ * [AppStrings] over the platform [Resources], so every text follows the app's language: the
+ * system language, or the per-app language the user picked in Settings on Android 13 and above.
  *
- * It holds no text of its own: each call goes through [resources], which Android reconfigures in
- * place on a locale change. Created only where an Android [Resources] is in reach, namely the
- * application entry ([ZoteroOdApplication], exposed as `AppDependencies.strings`) and
+ * It holds no text of its own: each call goes through [resources], whose configuration Android
+ * updates in place on a language change. Created only where an Android [Resources] is in reach,
+ * namely the application entry ([ZoteroOdApplication], exposed as `AppDependencies.strings`) and
  * `rememberAppStrings()` for Composables. Non-UI code must depend on [AppStrings] only and never
  * construct this class itself, so a JVM test can hand in another implementation.
  */

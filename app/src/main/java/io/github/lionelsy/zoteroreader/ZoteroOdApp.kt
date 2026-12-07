@@ -276,7 +276,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
     }
 
     // Lazy like the other dependencies: the base Context is only attached after construction.
-    // A bare wrapper over Resources, so it reads whatever locale the system is in at each call.
+    // A bare wrapper over Resources, so it reads whatever app language applies at each call.
     override val strings: AppStrings by lazy {
         ResourceAppStrings(resources)
     }

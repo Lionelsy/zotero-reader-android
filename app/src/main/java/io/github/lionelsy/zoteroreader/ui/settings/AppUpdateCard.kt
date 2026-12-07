@@ -31,9 +31,9 @@ import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
  * The status sentence of the "Version and updates" card, one per [UpdateCheckUiState]; null
  * until a check has run in this process.
  *
- * Every sentence comes from a resource, so it follows the system language, and the only thing
- * taken from the check is what [UpdateCheckUiState] carries: a version in its canonical text and
- * a fixed failure detail. Nothing here repeats text a server sent.
+ * Every sentence comes from a resource, so it follows the app's language (system or per-app),
+ * and the only thing taken from the check is what [UpdateCheckUiState] carries: a version in its
+ * canonical text and a fixed failure detail. Nothing here repeats text a server sent.
  */
 internal object UpdateCheckCopy {
 

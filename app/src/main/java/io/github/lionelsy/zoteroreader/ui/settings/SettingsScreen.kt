@@ -50,6 +50,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -84,6 +85,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -146,6 +148,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountLabel
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitch
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
+import io.github.lionelsy.zoteroreader.domain.AppLanguage
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.CacheStats
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
@@ -163,6 +166,8 @@ import io.github.lionelsy.zoteroreader.ui.sidebar.UiTerms
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import io.github.lionelsy.zoteroreader.util.appLanguage
+import io.github.lionelsy.zoteroreader.util.setAppLanguage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -474,6 +479,13 @@ fun SettingsScreen(
     var advancedMirrorExpanded by remember { mutableStateOf(settings.localStorageMirrorPath.isNotBlank()) }
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showClearCredentialsDialog by remember { mutableStateOf(false) }
+    var showLanguageDialog by remember { mutableStateOf(false) }
+
+    // The system owns this choice (Android 13+: LocaleManager.applicationLocales), so it is not
+    // in AppPreferences and not in a config backup. Reading it from this Activity's context means
+    // the recreation after a change recomputes the row's subtitle from the new configuration.
+    val appLanguageSupported = AppLanguage.isSelectableOnSdk(Build.VERSION.SDK_INT)
+    val selectedAppLanguage = remember(context) { context.appLanguage() }
 
     var lastCrashReport by remember { mutableStateOf<String?>(null) }
     var crashReportExpanded by remember { mutableStateOf(false) }
@@ -1993,6 +2005,19 @@ fun SettingsScreen(
                             }
                         )
 
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        SettingsLanguageRow(
+                            title = stringResource(R.string.settings_language_title),
+                            subtitle = if (appLanguageSupported) {
+                                stringResource(appLanguageLabelRes(selectedAppLanguage))
+                            } else {
+                                stringResource(R.string.settings_language_unavailable)
+                            },
+                            enabled = appLanguageSupported,
+                            onClick = { showLanguageDialog = true }
+                        )
+
                         Spacer(modifier = Modifier.height(14.dp))
                         HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
                         Spacer(modifier = Modifier.height(14.dp))
@@ -2573,6 +2598,19 @@ fun SettingsScreen(
         )
     }
 
+    // The system stores the per-app language and recreates the Activity, so each option applies
+    // on tap: the dialog closes first and there is nothing left to confirm.
+    if (showLanguageDialog) {
+        AppLanguageDialog(
+            selected = selectedAppLanguage,
+            onSelect = { language ->
+                showLanguageDialog = false
+                context.setAppLanguage(language)
+            },
+            onDismiss = { showLanguageDialog = false }
+        )
+    }
+
     // Confirmation Dialog: a Key from another Zotero account. Nothing has been saved when this is
     // shown — verifying writes nothing — so backing out (button, back or tapping outside) keeps
     // the configured Key, its account and all local data exactly as they were.
@@ -3085,6 +3123,120 @@ private fun SettingsSwitchRow(
             )
         )
     }
+}
+
+/**
+ * The "App language" row. It is a navigation row rather than a switch because the choice lives
+ * in the system ([io.github.lionelsy.zoteroreader.util.appLanguage]); on Android 12 and below it
+ * is not clickable, but the subtitle still explains why and that the app follows the system.
+ */
+@Composable
+private fun SettingsLanguageRow(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = colors.onSurface
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant
+            )
+        }
+        if (enabled) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+/**
+ * The three language choices. Selecting one is the whole action: the system stores it and the
+ * Activity is recreated, so the dialog closes before the change and shows no confirm button.
+ */
+@Composable
+private fun AppLanguageDialog(
+    selected: AppLanguage,
+    onSelect: (AppLanguage) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = stringResource(R.string.settings_language_title),
+                style = MaterialTheme.typography.titleMedium
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                AppLanguage.entries.forEach { language ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .selectable(
+                                selected = language == selected,
+                                role = Role.RadioButton,
+                                onClick = { onSelect(language) }
+                            )
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = language == selected,
+                            onClick = null
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(appLanguageLabelRes(language)),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurface
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.settings_language_cancel))
+            }
+        }
+    )
+}
+
+@StringRes
+private fun appLanguageLabelRes(language: AppLanguage): Int = when (language) {
+    AppLanguage.SYSTEM -> R.string.settings_language_follow_system
+    AppLanguage.SIMPLIFIED_CHINESE -> R.string.settings_language_chinese_simplified
+    AppLanguage.ENGLISH -> R.string.settings_language_english
 }
 
 @Composable
