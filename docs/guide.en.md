@@ -104,11 +104,16 @@ In the backup, **automatic tags** are the keywords Zotero extracts from items, s
 - When signing in to or refreshing OneDrive, the app checks the authorization scopes Microsoft returns; if they go beyond `Files.Read`, `User.Read`, and `offline_access`, it neither saves nor uses that token set, and it asks you to revoke the authorization on your Microsoft account's "Apps and services" page and sign in again.
 - A configuration backup carries only credentials and reading preferences; it does not include the library, notes, annotations, reading progress, or PDFs, which must be synced or downloaded again.
 
+## Lists and sorting
+
+- The item list can be sorted by **Recently added**, **Publication year**, or **Title A–Z**. The choice is saved and still applies after you restart the app.
+- **Recently read** is ordered by when you last read each item, and sorting cannot change that order; without a search term, this view does not show a sort option. Once you enter a search term, the search results can be sorted as usual.
+
 ## Opening and reading PDFs
 
 - The first time you open a given PDF, the app downloads it from OneDrive or copies it from the local folder; after that it prefers the cache. Cached files also open without a network connection. Collection offline caching also fetches files in advance, so you do not need to open each one.
 - When an item has multiple PDFs, the detail page and the reader list the file names line by line, along with statuses such as "Current", "Downloading", "Download failed", "Available offline", and "Last read page N", and you choose; the app does not guess "the first one" by default.
-- Only when an item has exactly one bilingual PDF (file name containing `_zh-CN_dual`, or tagged `BabelDOC_translated`) and exactly one ordinary PDF does the reader show the **Bilingual** switch, which lets you switch between the two PDFs while preserving the current reading position as far as possible. Other combinations (scans, supplementary material, multiple versions) do not show this switch.
+- Only when an item has exactly one bilingual PDF (file name containing `_zh-CN_dual`, or tagged `BabelDOC_translated`) and exactly one ordinary PDF does the reader show the **Bilingual** switch, which lets you switch between the two PDFs while preserving the current reading position as far as possible; if you switch before the page count is known, the target PDF opens at its own last read page. A PDF is never paired automatically, and does not count as the ordinary PDF, when its file name contains a standalone `SI`, `supplement`, or `appendix` token, or the phrase `supporting information`; with two ordinary PDFs, more than one bilingual copy, or one of the two missing, the switch does not appear either.
 - A password-protected PDF cannot be opened in the built-in reader; use **Open with external reader** in the attachment menu. If a PDF is corrupted or was downloaded incompletely, tap **Re-download**.
 - The reader supports zoom, two-page spread, night inversion, and page memory; in a sufficiently wide window, you can put notes and annotations in a split view next to the PDF. The reading position is preserved when the system dark mode, font size, or language changes.
 - **Mark as read** on the detail page only changes the local read status and is not written back to Zotero; the **Unread**, **Recently read**, and **Cached offline** views are all based on these local records.

@@ -13,7 +13,7 @@ Zotero Reader is an unofficial, read-only Zotero client: it syncs bibliographic 
 - Read-only sync of a personal Zotero library: items, multi-level collections and tags, HTML notes, and PDF annotations; day-to-day sync fetches only changes.
 - Abstracts, notes, and annotations can be read offline; PDFs already cached also open without a network connection.
 - PDFs on demand: a personal OneDrive account (read-only), or a `Zotero/storage` copy already on the phone; original files are never modified or deleted.
-- Built-in PDF reader: zoom, two-page spread, night inversion, and page memory. When an item has exactly one bilingual PDF (file name containing `_zh-CN_dual`, or tagged `BabelDOC_translated`) and exactly one ordinary PDF, you can switch between the two with one tap while preserving the reading position as far as possible.
+- Built-in PDF reader: zoom, two-page spread, night inversion, and page memory. When an item has exactly one bilingual PDF (file name containing `_zh-CN_dual`, or tagged `BabelDOC_translated`) and exactly one ordinary PDF whose file name does not look like supplementary material, you can switch between the two with one tap while preserving the reading position as far as possible.
 - Cache a collection for offline use in bulk; the cache limit can be set to 500MB, 1GB, 2GB (default), 5GB, or unlimited, and when the limit is exceeded the least recently opened PDFs are evicted first.
 - Adapts to one, two, or three columns on foldables and tablets; when reading a PDF, you can view notes and annotations side by side in a split view.
 - Views include All items, Unread, Recently read, Cached offline, and All notes; you can search titles, authors, abstracts, tags, and note text.
