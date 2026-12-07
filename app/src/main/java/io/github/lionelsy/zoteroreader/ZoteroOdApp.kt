@@ -9,9 +9,11 @@ import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
 import io.github.lionelsy.zoteroreader.data.onedrive.PdfCacheManager
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.updates.AppUpdateChecker
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroSyncRepository
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.AppUpdateService
 import io.github.lionelsy.zoteroreader.domain.ExternalPdfOpenerService
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
@@ -226,6 +228,17 @@ class ZoteroOdApplication : Application(), AppDependencies {
             .build()
     }
 
+    // GitHub release lookup (the manual update check): one anonymous GET, never a redirect, and
+    // no automatic retry that would spend a second request of the hourly anonymous quota.
+    private val githubOkHttpClient: OkHttpClient by lazy {
+        baseOkHttpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
     override val database: AppDatabase by lazy {
         AppDatabase.getInstance(this)
     }
@@ -287,6 +300,18 @@ class ZoteroOdApplication : Application(), AppDependencies {
 
     override val externalOpener: ExternalPdfOpenerService by lazy {
         ExternalPdfOpener()
+    }
+
+    /**
+     * Created on the first "Check for updates" tap and never before: nothing at startup reads
+     * GitHub. The version in the `User-Agent` is the only thing this call says about the app.
+     */
+    override val appUpdates: AppUpdateService by lazy {
+        AppUpdateChecker(
+            okHttpClient = githubOkHttpClient,
+            currentVersion = { BuildConfig.VERSION_NAME },
+            userAgent = "${AppUpdateChecker.DEFAULT_USER_AGENT}/${BuildConfig.VERSION_NAME}"
+        )
     }
 
     private val _oauthCallbackStatus = MutableStateFlow<OAuthCallbackStatus>(OAuthCallbackStatus.Idle)

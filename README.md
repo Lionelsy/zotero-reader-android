@@ -198,6 +198,7 @@
 - Android 权限清单删去 `ACCESS_NETWORK_STATE`（应用没有查询网络状态的代码），只声明 4 个平台权限；同步期间运行一个 `dataSync` 类的前台服务，见「已知限制与发布状态」与文末「Android 权限」。
 - 应用内提示更如实：首次同步提示不再承诺通知栏一定显示进度；配置备份的导出与导入对话框先说明备份里是长期有效的凭据；本地文件夹相关提示指向设置页实际存在的那一行「本地文件夹 PDF（可选）」。
 - 新增 JVM 回归测试覆盖上述数据正确性、布局策略、备份加密和缓存真值；设备/仪器测试仍未执行。
+- 新增设置页「版本与更新」卡片：点「检查更新」时，应用向 GitHub 的公开发布接口发送一次不带任何凭据的 `GET`，把最新的正式发布与当前版本比较；有新版本时点「打开发布页」，由浏览器下载、系统安装器安装。应用不会自动检查，也不在应用内下载或安装（`docs/decisions.md` 的 H-48）。
 
 ## 已知限制与发布状态
 
@@ -206,11 +207,12 @@
 - **正式签名未定。** 仓库默认没有可用的 release 签名（未提供 keystore），`assembleRelease` 只产出未签名 APK；本地可通过 `keystore.properties` 启用签名，但正式 keystore、alias 和口令尚未由维护者提供，临时签名包只用于本地验证，不是发布证书。用 Docker 构建时，仓库外的 keystore 在容器里不可见，目前做不出本地签名的 release 包（见 `docs/releasing.md` §5.3 第 6 条）。`release.yml` 的 tag 校验读取 `version.properties`，与版本号唯一来源一致。
 - **1.0.1 仍是本地草稿。** 没有创建 tag、没有 GitHub Release、没有上传商店，也没有公开下载链接；不要把它说成公开发布版本。
 - **发布渠道未就绪。** 首发只按 GitHub Releases 草稿准备；远端 `origin` 已配置（2026-12-06 做公开准备时仓库还是私有的，是否公开以 GitHub 上的可见性为准），没有推送 tag 或创建 Release；F-Droid 与 Google Play 不在首发范围。F-Droid 元数据模板已归档到 `docs/release/archive/fdroid-metadata.yml`，不随首发提交。渠道预验收结论见 `docs/release/channel-preflight.md`。
+- **更新只做到“检查”。** 「检查更新」只读取 GitHub 上最新的正式发布（`releases/latest`）：仓库公开、并且有一个不是预发布的正式 Release 之后，才有内容可查；在此之前它报告“还没有正式发布”。预发布和草稿不会被提示。每次点击用掉一次 GitHub 匿名接口的额度（每个 IP 每小时 60 次），应用不自动检查。应用内下载与安装没有做：那需要“安装未知应用”权限，留到正式签名和首发之后再决定。卡片本身没有在真机上看过。
 - **非官方客户端。** 本应用与 Zotero 项目、Microsoft 均无隶属、赞助或背书关系；Zotero、OneDrive 等名称和标志归各自所有者。应用名 `Zotero Reader` 与 OAuth scheme `zoterood` 保持不变（2026-12-06 维护者决定不改名，见 `docs/decisions.md` 的 H-02）。`applicationId` 已定为 `io.github.lionelsy.zoteroreader`：改名前安装的构建属于另一个应用，需要卸载后在新应用里重新配置。
 - **只同步 Zotero 个人库。** 群组文库不在本版范围。
 - **OneDrive 授权范围。** `Files.Read` 在 Microsoft 服务端是整个个人 OneDrive 的读取权限；App 代码只访问你配置的根路径和当前附件 Key，不遍历其他目录，也没有写/删逻辑，但无法把服务端令牌限制到单个子目录。App 只申请 `Files.Read`、`User.Read`、`offline_access` 三项；登录或刷新令牌时，如果 Microsoft 返回的权限范围超出这三项（例如带 `Files.ReadWrite*`），App 不保存、也不使用这组令牌，并提示到 Microsoft 账号的「应用与服务权限」页面撤销对本应用的授权后重新登录。旧版本留下、当时被标为“检测到写权限范围”的登录（按旧版规则，即授权含 `Files.ReadWrite*` 或 `Files.Read.All`）会在升级后启动时被清除，需要重新登录。旧版本把带其他额外权限（例如 `Sites.ReadWrite.All`、`Mail.Read`）的授权记为“只读已验证”，这类登录启动时不会被清除：访问令牌仍有效时照常使用，刷新时若服务端仍返回超出三项的范围才会被拒绝并清除会话。
 - **本地数据库没有应用层加密。** Room 与 PDF 缓存依赖 Android 应用私有沙盒和系统文件级加密，没有 SQLCipher；设备已 Root 或解锁 Bootloader 时，具备 root 权限的程序可能读取这些文件。
-- **隐私政策为本地文本。** `PRIVACY.md` 是源文本（文档版本 1.0.2，更新与生效日期 2026-12-06，不是法律意见）；App 内设置页的 **「隐私政策」** 入口离线读取 `app/src/main/assets/privacy_policy.txt`，发布前需与源文本同步。联系渠道写的是本项目的 GitHub 仓库 Issues。当前没有公网网址；最终文本、是否部署公网网址和联系方式仍待维护者确认（`docs/decisions.md` 的 H-03 与 §3.4）。
+- **隐私政策为本地文本。** `PRIVACY.md` 是源文本（文档版本 1.0.2，更新与生效日期 2026-12-07，不是法律意见）；App 内设置页的 **「隐私政策」** 入口离线读取 `app/src/main/assets/privacy_policy.txt`，发布前需与源文本同步。联系渠道写的是本项目的 GitHub 仓库 Issues。当前没有公网网址；最终文本、是否部署公网网址和联系方式仍待维护者确认（`docs/decisions.md` 的 H-03 与 §3.4）。
 - **没有后台定时同步。** 同步、登录、下载都由你在 App 内主动触发。同步进行期间会运行一个 `dataSync` 类型的前台服务（只在这段时间存在，用来保持进程存活并显示进度通知）；没有定时任务、开机自启或后台自动续传。大库的首次同步和全量重建会花几分钟。应用不会弹出通知权限申请：Android 13 及以上如果没有在系统设置里允许本应用通知，同步时看不到进度通知，同步本身不受影响（依据 Android 官方文档与代码推断，未在真机验证）。
 
 ## 构建与产物
@@ -238,4 +240,4 @@ bash docker-build.sh :app:assembleRelease
 
 **商标与非官方声明。** Zotero 是 Corporation for Digital Scholarship 的注册商标。本项目是由第三方开发的非官方客户端，与 Zotero 项目及 Corporation for Digital Scholarship 没有关联，也未获得其背书或赞助；OneDrive、Microsoft 等名称和标志归其各自所有者。应用名 `Zotero Reader` 与包名 `io.github.lionelsy.zoteroreader` 保持不变：维护者 2026-12-06 决定不改名，也不向商标持有方申请书面许可（见 `docs/decisions.md` 的 H-02）。
 
-**Android 权限。** 清单只声明 4 个平台权限（`app/src/main/AndroidManifest.xml:5-8`）：`INTERNET`（访问 Zotero API、Microsoft 登录与 Graph）、`FOREGROUND_SERVICE` 与 `FOREGROUND_SERVICE_DATA_SYNC`（同步期间的前台服务）、`POST_NOTIFICATIONS`（同步进度通知）。不再声明 `ACCESS_NETWORK_STATE`：应用没有查询网络状态的代码。应用不在运行时申请任何权限；本地文件夹通过系统文件选择器授予只读访问，不需要存储权限。
+**Android 权限。** 清单只声明 4 个平台权限（`app/src/main/AndroidManifest.xml:5-8`）：`INTERNET`（访问 Zotero API、Microsoft 登录与 Graph，以及在你点「检查更新」时读取 GitHub 的发布信息）、`FOREGROUND_SERVICE` 与 `FOREGROUND_SERVICE_DATA_SYNC`（同步期间的前台服务）、`POST_NOTIFICATIONS`（同步进度通知）。不再声明 `ACCESS_NETWORK_STATE`：应用没有查询网络状态的代码。应用不在运行时申请任何权限；本地文件夹通过系统文件选择器授予只读访问，不需要存储权限。

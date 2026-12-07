@@ -1099,6 +1099,7 @@ fun MainScreen(
             val oneDriveSignInPending by viewModel.oneDriveSignInPending.collectAsStateWithLifecycle()
             val oneDriveAuthBrowserLabel by viewModel.oneDriveAuthBrowserLabel.collectAsStateWithLifecycle()
             val isClearingAllData by viewModel.isClearingAllData.collectAsStateWithLifecycle()
+            val updateCheck by viewModel.updateCheck.collectAsStateWithLifecycle()
 
             // Settings is the third full-screen overlay, so it needs the same boundary as the two
             // readers: TalkBack must not traverse the still-composed workspace behind it, and a
@@ -1158,7 +1159,10 @@ fun MainScreen(
                     },
                     initialFocus = settingsFocus,
                     isSyncing = syncProgress.isRunning || isClearingAllData,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize(),
+                    updateCheck = updateCheck,
+                    releasesPageUrl = viewModel.releasesPageUrl,
+                    onCheckForUpdates = viewModel::checkForUpdates
                 )
             }
         }

@@ -43,7 +43,7 @@
 
 补充说明：
 
-- 「隐私政策」的截图暂缓：入口在源码里已经接通——设置页「隐私政策」卡片的「查看完整隐私说明」会打开随包的离线文本（`app/src/main/java/io/github/lionelsy/zoteroreader/ui/settings/SettingsScreen.kt:2196-2225`，`onClick = { showPrivacyPolicy = true }` 在 `:2211`），但还没有在设备上验证过。此前这里写的“设置页没有可达的阅读入口”已过时。等入口在设备上验证后再补条目；截图时注意不要把上方卡片里的账号邮箱或 Client ID 拍进去。
+- 「隐私政策」的截图暂缓：入口在源码里已经接通——设置页「隐私政策」卡片的「查看完整隐私说明」会打开随包的离线文本（`app/src/main/java/io/github/lionelsy/zoteroreader/ui/settings/SettingsScreen.kt:2205-2234`，`onClick = { showPrivacyPolicy = true }` 在 `:2220`），但还没有在设备上验证过。此前这里写的“设置页没有可达的阅读入口”已过时。等入口在设备上验证后再补条目；截图时注意不要把上方卡片里的账号邮箱或 Client ID 拍进去。
 - **不要**用「设置页显示完整 Client ID」作为卖点截图；Client ID 虽是公开标识，但没有必要公开具体值。
 - **不要**拍系统「最近任务」缩略图；若必须证明防截屏，另开条目并单独评审，不要混在常规截图里。
 

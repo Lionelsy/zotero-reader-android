@@ -2,13 +2,13 @@
 
 文档版本：1.0.2
 
-更新日期：2026-12-06
+更新日期：2026-12-07
 
-生效日期：2026-12-06
+生效日期：2026-12-07
 
 适用应用：Zotero Reader（Android 应用，applicationId 为 io.github.lionelsy.zoteroreader，versionName 为 1.0.1）
 
-文档状态：本文本依据 2026-12-06 的当前代码编写，不是法律意见。当前没有公网网址；纯文本副本位于 app/src/main/assets/privacy_policy.txt，设置页“隐私政策”卡片里的“查看完整隐私说明”读取该文件（不发起网络请求）。发布前必须确保该副本与本文同步。
+文档状态：本文本依据 2026-12-07 的当前代码编写，不是法律意见。当前没有公网网址；纯文本副本位于 app/src/main/assets/privacy_policy.txt，设置页“隐私政策”卡片里的“查看完整隐私说明”读取该文件（不发起网络请求）。发布前必须确保该副本与本文同步。
 
 本应用是一个独立的第三方 Zotero 客户端：它从 Zotero 官方 Web API 只读同步你的个人文库，并按需从 Microsoft OneDrive 下载 PDF。应用没有自建后端服务器，也不运营收集个人数据的在线账户系统。你的数据主要在你的设备、Zotero 官方服务和 Microsoft OneDrive 之间流转。
 
@@ -22,7 +22,8 @@
 - 你主动同步时，应用会运行一个 dataSync 类型的前台服务，按设计让同步在你离开应用界面后继续。
 - Zotero API Key、OneDrive 访问令牌和刷新令牌保存在 Android Keystore 保护的加密偏好中；系统 Keystore 不可用或运行时加解密失败时，应用改为只用内存保存此后输入的凭据（不写入磁盘），此前保存的凭据需要重新输入；本地文库和 PDF 缓存位于应用私有目录。
 - 本地 Room 数据库保存文库元数据、笔记、批注、附件元数据和阅读进度；PDF 缓存位于 files/pdf_cache/，按上限做 LRU 清理。
-- 应用自身发起的网络请求只连接 Zotero 官方 API、Microsoft 登录端点、Microsoft Graph，以及 Microsoft 返回的 HTTPS 预签名下载地址；OAuth 登录页由系统浏览器加载。所有请求都不经过本应用的自有中转服务器。
+- 应用自身发起的网络请求只连接 Zotero 官方 API、Microsoft 登录端点、Microsoft Graph、Microsoft 返回的 HTTPS 预签名下载地址，以及你手动检查更新时的 GitHub 公开发布接口；OAuth 登录页由系统浏览器加载。所有请求都不经过本应用的自有中转服务器。
+- 应用不会自动检查更新。只有你在设置页点「检查更新」时，应用才会向 GitHub 发送一次不带任何凭据的请求；下载由浏览器完成，安装由系统安装器完成，应用内不下载、不安装（见 6.6 节）。
 - 你主动导出的配置备份包含 Zotero API Key 和 OneDrive 长期刷新令牌，导出文件由你设置的密码加密。
 
 2. 应用会连接的网络端点
@@ -33,7 +34,8 @@
 - login.microsoftonline.com/consumers/oauth2/v2.0：在系统浏览器或 Chrome Custom Tabs 中打开授权页；授权码兑换和刷新令牌由应用直接向 /token 端点发送 POST。
 - graph.microsoft.com：读取当前 Microsoft 账户资料，以及读取你配置的 OneDrive 路径和 PDF 文件，全部为 GET。
 - Microsoft Graph 返回的 @microsoft.graph.downloadUrl 预签名 HTTPS 地址：用于下载当前 PDF，全部为 GET，请求不携带访问令牌。预签名地址失效时，应用改用 graph.microsoft.com 的文件内容地址下载。
-- 你主动点击应用内的外部链接（例如获取 Zotero Key 的网页）或使用外部 PDF 阅读器时，由 Android 系统把链接或只读文件 URI 交给对应的浏览器或阅读器。这不是应用代码发起的网络请求。
+- api.github.com：仅在你于设置页点「检查更新」时发送一次 GET，读取本项目最新的正式发布。请求不带访问令牌、Cookie 或任何 Zotero、Microsoft 凭据；User-Agent 里带有应用版本号。应用不会自行发起这个请求。
+- 你主动点击应用内的外部链接（例如获取 Zotero Key 的网页、检查更新后的「打开发布页」）或使用外部 PDF 阅读器时，由 Android 系统把链接或只读文件 URI 交给对应的浏览器或阅读器。这不是应用代码发起的网络请求。
 
 除上述端点外，应用没有自有服务器、没有中转代理，也不向维护者控制的服务器上传文库、笔记、批注、PDF 或凭据。
 
@@ -178,7 +180,7 @@ PDF 缓存在应用私有目录 files/pdf_cache/，按附件 Key 分目录。下
 
 应用声明 4 个 Android 平台权限，各自的用途是：
 
-- INTERNET：连接 Zotero API、Microsoft 登录端点和 Microsoft Graph，以及下载 PDF。
+- INTERNET：连接 Zotero API、Microsoft 登录端点和 Microsoft Graph，下载 PDF，以及在你手动检查更新时读取 GitHub 的发布信息。
 - FOREGROUND_SERVICE 与 FOREGROUND_SERVICE_DATA_SYNC：运行 6.2 节所述的 dataSync 类型前台服务。
 - POST_NOTIFICATIONS：在通知栏显示同步进度通知。
 
@@ -202,7 +204,7 @@ PDF 缓存在应用私有目录 files/pdf_cache/，按附件 Key 分目录。下
 
 6.3 网络安全
 
-应用强制 HTTPS，禁止明文 HTTP，只信任系统根证书。Zotero 请求锁定 api.zotero.org 并禁用重定向；Graph 请求在跨源跳转时移除 Authorization 头并拒绝 HTTPS 降级，并且只放行 GET：应用的拦截器与网络拦截器都会在联网前拒绝其他方法（4.2 节的令牌请求走另一个客户端）；OAuth 令牌请求禁用重定向和 Cookie，并关闭连接失败时的自动重试（网络库仍会自动重发同一请求的少数情况见 4.2 节）。
+应用强制 HTTPS，禁止明文 HTTP，只信任系统根证书。Zotero 请求锁定 api.zotero.org 并禁用重定向；Graph 请求在跨源跳转时移除 Authorization 头并拒绝 HTTPS 降级，并且只放行 GET：应用的拦截器与网络拦截器都会在联网前拒绝其他方法（4.2 节的令牌请求走另一个客户端）；OAuth 令牌请求禁用重定向和 Cookie，并关闭连接失败时的自动重试（网络库仍会自动重发同一请求的少数情况见 4.2 节）。GitHub 发布接口的请求走单独的客户端：只放行 GET，锁定 api.github.com 并禁用重定向，不携带 Authorization 和 Cookie，也不自动重试。
 
 6.4 广告、统计与第三方 SDK
 
@@ -214,13 +216,19 @@ Zotero 笔记的 HTML 在本地 WebView 中渲染。应用禁用 JavaScript、�
 
 除应用自己生成的主框架和安全的内联非 SVG data:image 图片外，远程或本地子资源都会被拦截。Zotero 笔记中如果包含远程图片、追踪像素或外部样式，应用不会加载。笔记中的外部链接只在用户主动点击时交给系统浏览器打开。
 
+6.6 检查更新
+
+应用不会自动检查更新：没有后台任务、定时任务，也不在启动时检查。只有你在设置页「版本与更新」卡片里点「检查更新」时，应用才会读取一次 GitHub 上本项目最新的正式发布，与你安装的版本比较。结果只显示在这张卡片上，不保存，应用进程结束后不再保留。
+
+这次请求发送到 api.github.com，内容是读取公开发布信息的一个 GET，不带任何令牌或账号信息。GitHub 会看到你的 IP 地址、请求时间和 User-Agent 里的应用版本号，并按自己的政策处理这些数据。预发布和草稿不会被当作更新；发布页上的安装包不经过本应用，下载由浏览器完成，安装由系统安装器完成。
+
 7. 外部 PDF 阅读器与外部链接
 
 应用通过非导出 FileProvider（authority 为 io.github.lionelsy.zoteroreader.fileprovider，路径仅限 files/pdf_cache/）把本地 PDF 提供给外部阅读器。URI 只附带 FLAG_GRANT_READ_URI_PERMISSION，不授予写权限。
 
 外部阅读器是你主动选择的应用。它可能复制、缓存、上传或以其他方式处理这份 PDF，相关行为受该应用自己的隐私政策约束，本应用无法控制。
 
-打开外部链接时，应用只接受 http://、https://、doi: 或裸 DOI/域名，并规范化为 http/https 链接；拒绝 file://、content://、javascript:、intent: 等 scheme。链接由系统浏览器打开，浏览器的数据处理适用其自身政策。
+打开外部链接时（包括设置页的「打开发布页」），应用只接受 http://、https://、doi: 或裸 DOI/域名，并规范化为 http/https 链接；拒绝 file://、content://、javascript:、intent: 等 scheme。链接由系统浏览器打开，浏览器的数据处理适用其自身政策。
 
 8. 崩溃诊断与脱敏
 
@@ -318,7 +326,7 @@ Zotero 笔记的 HTML 在本地 WebView 中渲染。应用禁用 JavaScript、�
 - 敏感凭据存放在 Android Keystore 保护的 EncryptedSharedPreferences 中，使用 AES256_SIV 加密键名、AES256_GCM 加密值；主密钥优先申请 StrongBox，不支持时使用系统默认的 Keystore 主密钥。设置页会显示实际状态。
 - 如果 Keystore 不可用或运行时加解密失败，应用切换到纯内存存储并删除磁盘上的加密容器，不降级为明文磁盘存储；此前保存的凭据因此需要重新输入（见 4.4 节）。
 - 设置页只显示 API Key 的后 4 位掩码；提交 Key 或 OAuth 回调后，如果系统剪贴板的当前内容与所提交的值完全相同，应用会尝试清空剪贴板。
-- 应用禁止明文 HTTP，只信任系统根证书；Zotero 请求锁定主机并禁用重定向；Graph 请求只放行 GET，跨源时移除 Bearer 头并拒绝 HTTPS 降级；OAuth 令牌请求禁用重定向和 Cookie，并关闭连接失败时的自动重试（例外见 4.2 节）。
+- 应用禁止明文 HTTP，只信任系统根证书；Zotero 请求锁定主机并禁用重定向；Graph 请求只放行 GET，跨源时移除 Bearer 头并拒绝 HTTPS 降级；GitHub 发布接口的请求只放行 GET、锁定主机、禁用重定向且不携带凭据；OAuth 令牌请求禁用重定向和 Cookie，并关闭连接失败时的自动重试（例外见 4.2 节）。
 - allowBackup=false，且 data_extraction_rules 排除了所有应用私有数据，本地数据不会进入 Android 云备份或换机迁移。
 - 设置页提供“防截屏”开关，默认关闭；开启后使用 FLAG_SECURE 阻止截屏、录屏，并在最近任务中隐藏画面。
 - 本地缓存路径和文件名会做目录穿越校验，外部阅读器只获得只读 URI。
@@ -333,7 +341,7 @@ Zotero 笔记的 HTML 在本地 WebView 中渲染。应用禁用 JavaScript、�
 
 13. 政策更新与联系
 
-本文本版本为 1.0.2，更新日期与生效日期均为 2026-12-05。应用更新时，如果数据处理方式发生重大变化，会更新版本号和日期。本文本以纯文本文件 app/src/main/assets/privacy_policy.txt 随应用打包；当前没有公网网址，设置页“隐私政策”卡片中的“查看完整隐私说明”读取的就是该打包文件，不需要联网。发布前需同步源文本与该副本。
+本文本版本为 1.0.2，更新日期与生效日期均为 2026-12-07。应用更新时，如果数据处理方式发生重大变化，会更新版本号和日期。本文本以纯文本文件 app/src/main/assets/privacy_policy.txt 随应用打包；当前没有公网网址，设置页“隐私政策”卡片中的“查看完整隐私说明”读取的就是该打包文件，不需要联网。发布前需同步源文本与该副本。
 
 联系渠道：如果你对本隐私政策有疑问，或想了解、更正、删除与你有关的数据，请通过本项目的 GitHub 仓库 Issues 联系维护者。
 

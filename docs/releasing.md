@@ -538,6 +538,7 @@ adb shell dumpsys package io.github.lionelsy.zoteroreader | grep -E "versionCode
    ```
 
    若要发布预发布版，加 `--prerelease`，且 tag/`versionName` 必须带同样的 `-rc.N`/`-beta.N` 后缀。
+   应用内「检查更新」只读 `GET /repos/<owner>/<repo>/releases/latest`（`docs/decisions.md` H-48）：草稿和 pre-release 不会被它看到。正式版不要加 `--prerelease`；tag 必须是 `v` + `versionName`，否则检查那一端识别不了这个版本。
 
 5. 审核 draft：`gh release view v1.0.1`，逐项确认：
    - 资产正好 7 个：正式签名 APK、`LICENSE`、`NOTICE`、`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`、`protobuf-BSD-3-Clause.txt`、`SHA256SUMS.txt`；没有 unsigned/rehearsal/debug 包；

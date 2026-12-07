@@ -1,6 +1,6 @@
 # 设备 UI 实测检查表：TalkBack / 200% 字体 / IME / 手势与三键 / 横屏 / 折叠与平板 / 低内存 / 英文界面
 
-> **状态：未执行（59/59 `notCovered`）。** 本轮没有真机、模拟器、设备农场，宿主机也没有 `adb`（`command -v adb` 退出码 1，无输出；`aapt`、`zipalign` 同样退出码 1）。本文是执行剧本、逐条预期与取证字段，**不是通过记录**；没有任何一条可以写成 `pass`。2026-12-04 新增的 11 条 UI 回归（UI-30–UI-40）同样**未执行**，没有真机观察，也没有运行 JVM 测试。体检后增补的 UI-41（换 Zotero 账号的确认，§5.7）同样**未执行**。2026-12-05 增补的 10 条英文界面检查（UI-42–UI-51，§5.8）也**未执行**：没有英文系统设备，没有运行 Gradle，也没有真机观察。2026-12-06 增补的 8 条行为检查（UI-52–UI-59，§5.9）也**未执行**。
+> **状态：未执行（60/60 `notCovered`）。** 本轮没有真机、模拟器、设备农场，宿主机也没有 `adb`（`command -v adb` 退出码 1，无输出；`aapt`、`zipalign` 同样退出码 1）。本文是执行剧本、逐条预期与取证字段，**不是通过记录**；没有任何一条可以写成 `pass`。2026-12-04 新增的 11 条 UI 回归（UI-30–UI-40）同样**未执行**，没有真机观察，也没有运行 JVM 测试。体检后增补的 UI-41（换 Zotero 账号的确认，§5.7）同样**未执行**。2026-12-05 增补的 10 条英文界面检查（UI-42–UI-51，§5.8）也**未执行**：没有英文系统设备，没有运行 Gradle，也没有真机观察。2026-12-06 增补的 8 条行为检查（UI-52–UI-59，§5.9）也**未执行**。2026-12-07 增补的 UI-60（检查更新卡片，§5.9）同样**未执行**。
 >
 > **角色**：P07 版式实测员。**日期**：2026-12-03；**2026-12-04 P06 增补**；**2026-12-05 英文界面增补**。
 >
@@ -8,7 +8,7 @@
 >
 > **本文不覆盖**：API 26/29/31/34/35/36 全矩阵、SAF provider 底层实现、OAuth 浏览器回跳与真实账号、完整的 Zotero/OneDrive 数据正确性、16 KB 页。这些见 `docs/device-matrix.md`、`docs/release/fresh-account-script.md`、`docs/release/packaging-check.md`；重叠处本文只引用结论，不重复执行。2026-12-04 增补项的数据层回归与源码契约见 `docs/device-matrix.md` §4.2。
 >
-> **依据（首版读过的文件；2026-12-05 起只保留能复核的行号，其余按文件引用，因为这些源码在持续修改）**：`app/build.gradle.kts:74-84`；`app/src/main/AndroidManifest.xml`；`MainActivity.kt`；`ui/MainScreen.kt`；`ui/list/ItemListPane.kt`；`ui/sidebar/FirstRunGuideCard.kt`；`ui/settings/SettingsScreen.kt`；`ui/pdf/PdfViewerScreen.kt`；`ui/detail/ItemDetailPane.kt`；`ui/detail/NoteWebView.kt`；`ui/MainViewModel.kt:720-735,1359-1385`；`ui/pdf/PdfSplitNoteBodyController.kt`；`res/values/strings.xml`；`res/values-en/strings*.xml`。为节省宽度，`MainActivity.kt`、`ui/...` 相对于 `app/src/main/java/io/github/lionelsy/zoteroreader/`，`res/...` 相对于 `app/src/main/res/`。
+> **依据（首版读过的文件；2026-12-05 起只保留能复核的行号，其余按文件引用，因为这些源码在持续修改）**：`app/build.gradle.kts:74-84`；`app/src/main/AndroidManifest.xml`；`MainActivity.kt`；`ui/MainScreen.kt`；`ui/list/ItemListPane.kt`；`ui/sidebar/FirstRunGuideCard.kt`；`ui/settings/SettingsScreen.kt`；`ui/pdf/PdfViewerScreen.kt`；`ui/detail/ItemDetailPane.kt`；`ui/detail/NoteWebView.kt`；`ui/MainViewModel.kt:739-754,1378-1404`；`ui/pdf/PdfSplitNoteBodyController.kt`；`res/values/strings.xml`；`res/values-en/strings*.xml`。为节省宽度，`MainActivity.kt`、`ui/...` 相对于 `app/src/main/java/io/github/lionelsy/zoteroreader/`，`res/...` 相对于 `app/src/main/res/`。
 >
 > **2026-12-04 增补依据（本轮实际读过，未运行测试）**：`ui/MainViewModel.kt`；`ui/MainScreen.kt`；`ui/detail/ItemDetailPane.kt`；`ui/pdf/PdfViewerScreen.kt`；`ui/pdf/PdfReaderLogic.kt`；`data/onedrive/OneDriveFileManager.kt`；`data/onedrive/PdfCacheManager.kt`；`data/onedrive/OneDriveGraphClient.kt`；`data/backup/ConfigBackup.kt`；`ui/settings/SettingsScreen.kt`；`ui/detail/NoteWebView.kt`；`ui/theme/Theme.kt`。对应 JVM 测试文件仅用于确认契约存在，**本轮没有运行**（未执行 `./gradlew testDebugUnitTest`）。
 >
@@ -22,10 +22,10 @@
 
 | 项 | 数值 | 说明 |
 |---|---:|---|
-| 检查项 | 59 | 见 §5；29 条原有（7 个维度 × 5 个界面的适用组合）+ 11 条 2026-12-04 P06 增补 UI 回归（UI-30–UI-40）+ 1 条体检后增补（UI-41）+ 10 条 2026-12-05 英文界面增补（UI-42–UI-51）+ 8 条 2026-12-05「修复与打磨」行为增补（UI-52–UI-59） |
+| 检查项 | 60 | 见 §5；29 条原有（7 个维度 × 5 个界面的适用组合）+ 11 条 2026-12-04 P06 增补 UI 回归（UI-30–UI-40）+ 1 条体检后增补（UI-41）+ 10 条 2026-12-05 英文界面增补（UI-42–UI-51）+ 8 条 2026-12-05「修复与打磨」行为增补（UI-52–UI-59）+ 1 条 2026-12-07 增补（UI-60） |
 | 本轮实际执行 | 0 | 无设备、无 `adb`、无账号、无英文系统；增补项也未执行 |
 | `pass` / `fail` | 0 / 0 | 不允许把未执行写成通过 |
-| `notCovered` | **59** | 29 条原有 + 11 条 P06 增补 + 1 条体检后增补 + 10 条英文界面增补 + 8 条行为增补，全部未覆盖 |
+| `notCovered` | **60** | 29 条原有 + 11 条 P06 增补 + 1 条体检后增补 + 10 条英文界面增补 + 8 条行为增补 + 1 条检查更新卡片，全部未覆盖 |
 | `blocked` / `n/a` | 0 / 0 | 本轮统一记 `notCovered`，不细化 |
 | 静态核对 | 12 个增补回归测试文件存在（2026-12-05 复核仍在）；旧 APK 哈希/大小因文件已被覆盖或已不存在而删除 | 见 §8.1；这是只读检查，不是设备结果，也不代表 JVM 测试已运行 |
 | 源码级风险 | 9 条原有（F1/F5/F7/F9 已修复待确认）+ 3 条增补观察点；均未通过真机确认 | 见 §8.2 |
@@ -88,7 +88,7 @@
 
 | 取值 | 含义 | 本轮 |
 |---|---|---|
-| `notCovered` | 没有设备/账号/条件，或执行者未走到该步；**不得**用代码阅读代替 | 59/59 |
+| `notCovered` | 没有设备/账号/条件，或执行者未走到该步；**不得**用代码阅读代替 | 60/60 |
 | `pass` | 在指定设备上观察到“预期”列的全部可观察结果，无崩溃、无敏感信息泄漏 | 0 |
 | `fail` | 出现与预期不同的 UI/错误，或崩溃、卡死、数据丢失、遮挡导致操作不可完成 | 0 |
 | `blocked` | 被外部条件挡住（无设备、无 PDF 夹具、无真实回调链接）；不是产品失败 | 0 |
@@ -136,7 +136,7 @@ docs/device-evidence/2026-12-03-p07-ui/
 └── ...
 ```
 
-2026-12-04 增补回归的计划根目录：`docs/device-evidence/2026-12-04-p06-reg/`（与 `docs/device-matrix.md` §4.2 共用）。**未创建**；UI-30–UI-59 使用同一目录结构，配置备份与 UI-41 额外保留 E14 的只读文件检查。2026-12-05 增补的 UI-42–UI-51 计划根目录为 `docs/device-evidence/2026-12-05-en-ui/`，**同样未创建**。
+2026-12-04 增补回归的计划根目录：`docs/device-evidence/2026-12-04-p06-reg/`（与 `docs/device-matrix.md` §4.2 共用）。**未创建**；UI-30–UI-60 使用同一目录结构，配置备份与 UI-41 额外保留 E14 的只读文件检查。2026-12-05 增补的 UI-42–UI-51 计划根目录为 `docs/device-evidence/2026-12-05-en-ui/`，**同样未创建**。
 
 ### 3.4 脱敏规则
 
@@ -175,7 +175,7 @@ docs/device-evidence/2026-12-03-p07-ui/
 - `BACKUP_ROUNDTRIP`：可卸载/「清除全部数据」的 debug 安装 + 主机侧 SAF 文件访问 + 一份可篡改的备份副本，用于 UI-40。
 - `SECOND_ZOTERO_ACCOUNT`（2026-12-04 体检后增补）：第二个 Zotero 账号的只读 Key，以及该账号导出的一份加密配置备份；当前账号需已同步并产生已读标记、阅读位置与 ≥1 个已缓存 PDF，用于 UI-41（与 `REG-12` 共用）。
 - 英文界面增补（UI-42–UI-51）不需要新的 Zotero/OneDrive 数据夹具，但系统语言必须切到 English（美国）或等价；通知渠道名、系统语言切换与渠道语言残留需要可改系统语言的设备。
-- 2026-12-06 行为增补（UI-52–UI-59）需要的条件：UI-52 要能在同步中途断网；UI-53 要一个只配置本地文件夹、未配置 OneDrive 的安装；UI-55 要一条带批注的 PDF；UI-56、UI-57 要 debug 包（可 `run-as`、`am kill`）；UI-59 要能把缓存上限调到小于一个分组的总大小。
+- 2026-12-06 行为增补（UI-52–UI-59）需要的条件：UI-52 要能在同步中途断网；UI-53 要一个只配置本地文件夹、未配置 OneDrive 的安装；UI-55 要一条带批注的 PDF；UI-56、UI-57 要 debug 包（可 `run-as`、`am kill`）；UI-59 要能把缓存上限调到小于一个分组的总大小。UI-60 要能访问 GitHub；要看到“有新版本”需要一个已发布的正式 Release。
 - 没有对应夹具时，相关 UI 条目记 `blocked`，不得用相似场景外推。
 
 ---
@@ -285,8 +285,8 @@ PDF 阅读器为全屏层（`MainScreen.kt`）。顶栏含返回、标题、双�
 | UI-44 | 英文/折叠 | C6/C7；英文系统；252dp 内联侧栏；`font_scale=2.0` | 展开内屏侧栏 → 五个导航项逐个看 → Tags 段 `Manual + automatic` → 滚到底看上次同步 | ① `Recently read`/`Cached offline` 在 252dp + 2x 下允许用第二行（`maxLines=2`），不再以单行省略号截断或出现半个单词被硬裁；中文仍单行（`LibrarySidebar.kt:515-521`；`MainScreen.kt:147`；`values-en/strings_sidebar.xml:182-183`）。<br>② `Manual + automatic` 分段在 2x 下可读，不把 `Tags` 段标题挤出屏幕（`LibrarySidebar.kt:667-696,279-292`）。<br>③ 底部 `Last sync · Today 14:30` 省略后仍能看出日期（`LibrarySidebar.kt:877-883`）；上次同步不在今天、也不在今年之外时，日期写作 `Mar 5`（资源 `sidebar_ui_copy_relative_month_day` 是日期模式 `MMM d`），不是会被读反的 `3/5`。<br>④ 同步中 headline `Re-fetching the entire library · 1,234 / 5,678 processed` 单行省略，不覆盖状态点（`LibrarySidebar.kt:432-445`；`values-en/strings_sidebar.xml:148`）。 | E3 E8 E6 | notCovered |
 | UI-45 | 英文/布局 | C7 或 C5；英文系统；三栏详情宽 400dp（1002dp 窗口）；1x 与 2x | 选中一条含 2 个 PDF、已读到第 12 页的文献 → 看详情顶栏 → 点已读与 PDF 动作 → 2x 再看 | ① 400dp/1x 的非换行分支行高至少 58dp，「已读」开关的标签换行时整行随内容增高（`heightIn(min = 58.dp)`），`Mark as unread` 与 `Continue reading · Page 12` 不重叠，PDF 动作不被上下切边（`ItemDetailPane.kt:1102-1113`；`values-en/strings_reader.xml:144-148`）。单 PDF 动作标签本轮加了单行省略（`ItemDetailPane.kt:966`），被挤时省略而不是换行。<br>② 2x 时 `detailRowsMustWrap` 生效，已读与 PDF 动作各占一行（`MainScreen.kt:179-182`）。<br>③ 返回、已读、PDF 三个可点区域均 ≥48dp。 | E3 E8 E6 | notCovered |
 | UI-46 | 英文/文案 | C7；英文系统；400dp/478dp 详情；1x 与 2x | 打开含笔记与批注的文献 → Notes 节标题/副标题 → 笔记卡头部两动作 → 一条批注卡 → 制造一次下载失败看详情错误条 | ① `reader_item_detail_notes_subtitle`（71 字符）在 400/478dp 不再内联，改在标题行下方完整换行，`Tap a title to preview it` 与 `Full screen` 都可见；更宽时仍单行内联（`ItemDetailPane.kt:2312-2476`，判定 `detailSectionHeaderFitsInline` 在 `:2462-2476`；`values-en/strings_reader.xml:143`）。<br>② 笔记卡的两个动作用流式布局（`ItemDetailPane.kt` 的 `EmbeddedNoteCard`）：同一行放不下时 `Full screen` 落到 `Expand preview` 下一行，标题保持可读，胶囊不变成多行窄柱。<br>③ 批注卡 `Highlight`/`Underline` + `Locate` 在 400dp/2x 下不重叠，`Locate` 不被裁（`ItemDetailPane.kt:2215-2271`）。<br>④ 元数据 `Published in`/`Publisher` 在 42–76dp 标签列内不压住值（`ItemDetailPane.kt:1228,1258`；`values-en/strings_reader.xml:151-152`）。<br>⑤ 下载失败 `Details: …` 不再限制两行，长错误（171–310 字符）整段换行，末尾的恢复建议可读到；卡片可随详情列表滚动（`ItemDetailPane.kt:1866-1878`；`values-en/strings_data_onedrive.xml:26,29,41,52,65`）。 | E3 E8 E6 | notCovered |
-| UI-47 | 英文/布局 | C2；英文系统；360dp；1x 与 2x | 设置页从上滚到底：配置备份卡 → OneDrive 登录/保存路径 → 本地文件夹 → 缓存上限 5 段 → 安全姿态行 → Zotero 同步卡 | ① `Export encrypted backup`/`Import encrypted backup` 现在按实测标签宽度决定排布：360dp 英文放不下时整行竖排，竖排后 1x 单行、2x 最多两行（可用标签宽度约 246dp，`Export encrypted backup` 在 2x 约 288dp），按钮不互相挤压；中文仍并排（`SettingsScreen.kt:214-219,3597-3667`；`values-en/strings_settings.xml:254-255`）。<br>② `Sign in to OneDrive again` 与 `Save path` 用流式布局（`SettingsScreen.kt` 的 OneDrive 卡片）：同一行放不下时 `Save path` 落到第二行，两个按钮都完整可点；不得变成逐字竖排或不可见（`values-en/strings_settings.xml:122,124`）。<br>③ 缓存上限改为按实测最宽标签选每行段数（`cacheLimitColumnCount`，`SettingsScreen.kt:233-247,2044-2103`）：英文 `Unlimited` 在 2x 下减少每行段数，不再拆成两行/被圆角裁掉；中文仍 5 段（`values-en/strings_settings.xml:156`）。<br>④ `SecurityPostureRow` 值放不下时独占一行，`Has write access (a read-only key is recommended)` 不再被省略号吞掉 `read-only key is recommended`（`SettingsScreen.kt:257-261,3347-3401`）。<br>⑤ OneDrive 写权限胶囊放不下时独占一行，`Sign out` 留在账号名一行，不被挤走（`SettingsScreen.kt:277-281,1206-1319`；`values-en/strings_settings.xml:110`）。<br>⑥ `Re-fetch everything` 的提示在宽度 <280dp 或字体 ≥150% 时移到计数下方，否则按 0.55/0.45 分宽，左侧同步计数始终有宽度（`SettingsScreen.kt:291-292,1116-1189`；`values-en/strings.xml:58`）。 | E3 E8 E6 | notCovered |
-| UI-48 | 英文/文案 | C2/C5；英文系统；360dp；2x；横屏 | 打开清全部数据对话框 → 换账号确认对话框 → 设置换 Key 成功/取消后的 Snackbar → PDF 来源提示 | ① 清全部数据与换账号对话框正文可滚动，两个按钮在 2x + 横屏仍在屏内（`SettingsScreen.kt:2505-2506,3971-3972`）。<br>② 换账号成功 Snackbar（填充后约 296–298 字符，`data_zotero_account_switch_key_saved_after_switch`）带关闭按钮、一直停留到用户关闭，不自动消失（`MainViewModel.kt` 的 `UiSnackbar.persistent`，`MainScreen.kt` 的 Snackbar 收集处）；确认「read statuses and reading positions can't be recovered」完整可读，点关闭后消失，读不到或不消失记 fail（`values-en/strings_data_zotero.xml:30`）。<br>③ 取消更换 Key 的 Snackbar（104 字符）同样检查（`values-en/strings_data_zotero.xml:23`）。<br>④ `pdf_source_prompt_text`（183 字符）正文现在包在可滚动 `Column` 里（`ItemDetailPane.kt:765-782`）；2x 横屏可滚动读完，两个按钮不随正文滚走、仍在屏内（`values-en/strings.xml:46`）。 | E3 E6 E8 | notCovered |
+| UI-47 | 英文/布局 | C2；英文系统；360dp；1x 与 2x | 设置页从上滚到底：配置备份卡 → OneDrive 登录/保存路径 → 本地文件夹 → 缓存上限 5 段 → 安全姿态行 → Zotero 同步卡 | ① `Export encrypted backup`/`Import encrypted backup` 现在按实测标签宽度决定排布：360dp 英文放不下时整行竖排，竖排后 1x 单行、2x 最多两行（可用标签宽度约 246dp，`Export encrypted backup` 在 2x 约 288dp），按钮不互相挤压；中文仍并排（`SettingsScreen.kt:217-222,3631-3701`；`values-en/strings_settings.xml:254-255`）。<br>② `Sign in to OneDrive again` 与 `Save path` 用流式布局（`SettingsScreen.kt` 的 OneDrive 卡片）：同一行放不下时 `Save path` 落到第二行，两个按钮都完整可点；不得变成逐字竖排或不可见（`values-en/strings_settings.xml:122,124`）。<br>③ 缓存上限改为按实测最宽标签选每行段数（`cacheLimitColumnCount`，`SettingsScreen.kt:236-250,2053-2112`）：英文 `Unlimited` 在 2x 下减少每行段数，不再拆成两行/被圆角裁掉；中文仍 5 段（`values-en/strings_settings.xml:156`）。<br>④ `SecurityPostureRow` 值放不下时独占一行，`Has write access (a read-only key is recommended)` 不再被省略号吞掉 `read-only key is recommended`（`SettingsScreen.kt:260-264,3381-3435`）。<br>⑤ OneDrive 写权限胶囊放不下时独占一行，`Sign out` 留在账号名一行，不被挤走（`SettingsScreen.kt:280-284,1215-1328`；`values-en/strings_settings.xml:110`）。<br>⑥ `Re-fetch everything` 的提示在宽度 <280dp 或字体 ≥150% 时移到计数下方，否则按 0.55/0.45 分宽，左侧同步计数始终有宽度（`SettingsScreen.kt:294-295,1125-1198`；`values-en/strings.xml:58`）。 | E3 E8 E6 | notCovered |
+| UI-48 | 英文/文案 | C2/C5；英文系统；360dp；2x；横屏 | 打开清全部数据对话框 → 换账号确认对话框 → 设置换 Key 成功/取消后的 Snackbar → PDF 来源提示 | ① 清全部数据与换账号对话框正文可滚动，两个按钮在 2x + 横屏仍在屏内（`SettingsScreen.kt:2539-2540,4005-4006`）。<br>② 换账号成功 Snackbar（填充后约 296–298 字符，`data_zotero_account_switch_key_saved_after_switch`）带关闭按钮、一直停留到用户关闭，不自动消失（`MainViewModel.kt` 的 `UiSnackbar.persistent`，`MainScreen.kt` 的 Snackbar 收集处）；确认「read statuses and reading positions can't be recovered」完整可读，点关闭后消失，读不到或不消失记 fail（`values-en/strings_data_zotero.xml:30`）。<br>③ 取消更换 Key 的 Snackbar（104 字符）同样检查（`values-en/strings_data_zotero.xml:23`）。<br>④ `pdf_source_prompt_text`（183 字符）正文现在包在可滚动 `Column` 里（`ItemDetailPane.kt:765-782`）；2x 横屏可滚动读完，两个按钮不随正文滚走、仍在屏内（`values-en/strings.xml:46`）。 | E3 E6 E8 | notCovered |
 | UI-49 | 英文/200% 字体 | C2 英文系统 360dp；另用 C7 平板 840dp 复看顶栏 | 打开 480 页 PDF → 缩放到 125% 看底栏 → 2x 看页码与重置胶囊 → 开分屏看 Notes/Annotations 标签 → 制造 missing/corrupted 错误看错误卡 | ① 底栏 `Page 12 of 480` 与 `125% · Reset` 同行时页码不被挤到不可读；重置胶囊没有省略号，若被裁成 `125% · R` 记 fail（`PdfViewerScreen.kt:2402-2443`；`values-en/strings_reader.xml:88,96`）。<br>② 分屏标签 `Annotations 12` 在 840dp 分屏 + 2x 下不被省略号吃掉计数（`PdfViewerScreen.kt:2852-2871,3275-3304`；`values-en/strings_reader.xml:107-108`）。<br>③ 错误卡次级动作改为 `FlowRow`（`PdfViewerScreen.kt:2697-2706`）：`Retry` + `Open externally` 在 2x 360dp 下放不下时整块换到下一行，标签保持单行完整、`Open externally` 可点（`values-en/strings_reader.xml:103-104`）。<br>④ 840dp 平板 2x 顶栏按标题预算卸控件（`PdfReaderLogic.kt:846-877`；`PdfViewerScreen.kt:1660-1670,2062`）：标题至少保留 96dp×字体缩放；先去掉开关文字（图标与无障碍描述保留），再把双语胶囊移到第二行，仍不够才把开关与夜间反色收进「更多操作」。中文 1x/2x 布局不变（`values-en/strings_reader.xml:69,71,76`）。 | E3 E8 E6 | notCovered |
 | UI-50 | 英文/通知 | C1/C2；英文系统；`font_scale=2.0`；通知权限允许 | 启动一次同步 → 下拉通知栏 → 锁屏 → 系统设置 → 应用 → 通知 → 看渠道名与说明 → 把系统语言切到中文再切回英文、再启动一次同步、复看渠道 | ① 通知标题 `Syncing your Zotero library` 在 200% 与锁屏下被系统截断的程度；正文 `%1$d / %2$d processed` 可读，折叠行被截断时可展开读完整进度（`BigTextStyle`，`SyncForegroundService.kt:131-132`；`values-en/strings.xml:15,17`）。<br>② 渠道名 `Library sync` 与说明 `Shows progress during the first sync or a manual sync` 在通知设置页不被截断（`SyncForegroundService.kt:169-181`；`values-en/strings.xml:15-16`）。<br>③ 渠道在每次同步启动前重新注册（`SyncForegroundService.kt:48-52,169-181`），同 id 会更新已存在渠道的名称/说明；把系统语言切到中文再切回英文后，下一次同步应把渠道名与说明刷新为英文，不再残留旧语言。若切换后不发起同步，渠道仍保持切换前的语言。 | E1 E3 E6 E13 | notCovered |
 | UI-51 | 英文/TalkBack | C1；英文系统；TalkBack 开启 | 首屏、设置、详情、PDF 阅读器逐项聚焦：菜单/同步/设置/清除搜索、PDF 返回/双语/双页/分屏/夜间/更多、页码与滑杆、笔记卡「Full screen」 | ① 图标按钮朗读英文名称且与视觉一致：`Open menu`/`Sync`/`Settings`/`Clear search`（`ItemListPane.kt:424-431,499-502,519-523,676-680`；`values-en/strings_sidebar.xml:198-217`）。<br>② PDF 顶栏 `Back`、`Bilingual copy`、`Two-page`、`Notes & annotations split view`、`Turn on night inversion`、`More actions` 均可读（`values-en/strings_reader.xml:66-84`）。<br>③ 页面朗读 `Page 12`/`Page 12, loading`；滑杆 `Page navigation` + 当前页（`values-en/strings_reader.xml:63,66,97`）。<br>④ 笔记卡「Full screen」是否被重复朗读两次（icon 的 `reader_item_detail_fullscreen_note_a11y` 与可见文字并存）；记录实际朗读（`ItemDetailPane.kt:2069-2083`；`values-en/strings_reader.xml:191-192`）。 | E3 E4 E5 E6 | notCovered |
@@ -297,14 +297,15 @@ PDF 阅读器为全屏层（`MainScreen.kt`）。顶栏含返回、标题、双�
 
 | ID | 维度 | 配置/前置 | 步骤（摘要） | 预期（逐项判定） | 证据字段 | 状态 |
 |---|---|---|---|---|---|---|
-| UI-52 | 同步/重试 | C2；已配置只读 Key 且成功同步过；可在同步中途断网 | 设置页点「重新拉取全部」→ 进度过一批后开飞行模式 → 看侧栏与设置页的错误条 → 点「重试」并恢复网络 → 再做一次：失败后 HOME、`am kill`、冷开、点「重试」→ 第三次：失败后改点普通同步，先让它成功，再让它失败一次 → 最后点列表错误条上的「放弃重拉」 | ① 失败后侧栏与设置页显示「重新拉取尚未完成…重试会从头开始」（`values/strings_data_zotero.xml:56-57`），不再说进度已保存。<br>② 「重试」是一次从头开始的全量重拉，计数从第一批重新开始；记录 `data/zotero/ZoteroSyncRepository.kt:761-784`、`ui/MainViewModel.kt:2825-2835`。<br>③ 进程被杀后重开，「重试」仍是全量（记录已落盘，`data/prefs/AppPreferences.kt:868`）。<br>④ 改点普通同步：按增量运行（只请求水位之后的变更，几秒内结束），不会卡住，也不会去续跑全量重拉；成功后错误条还在，文字变为「重新拉取尚未完成，重试会从头开始」（`values/strings_data_zotero.xml` 的 `data_zotero_sync_full_refetch_unfinished`），不再带原因和计数。<br>⑤ 未完成期间，列表的错误条上有「放弃重拉」和「重试」两个动作：消息占一行，动作在下一行靠右，「重试」在最后；英文 2x 下两个标签放不下时换行，不互相挤压。侧栏页脚与设置页仍只有「重试」。<br>⑥ 未完成期间让普通同步失败一次（再开飞行模式后点同步）：提示条与错误条写的都是「重新拉取尚未完成，重试会从头开始：<原因>」，不是「同步失败：<原因>」；两处的「重试」都从头重跑全量。<br>⑦ 点「放弃重拉」：错误条消失，提示「已放弃未完成的全量重拉；需要时可在设置里点「重新拉取全部」」。之后在断网状态点一次普通同步：提示回到「同步失败：<原因>」，错误条上只有「重试」，重试按增量运行。<br>⑧ 英文 `Re-fetching everything didn't finish. …`（`values-en/strings_data_zotero.xml:63-65`）与 `Discard re-fetch` 在 2x 下换行后可读全，恢复建议不被裁。 | E3 E6 E12 E13 | notCovered |
+| UI-52 | 同步/重试 | C2；已配置只读 Key 且成功同步过；可在同步中途断网 | 设置页点「重新拉取全部」→ 进度过一批后开飞行模式 → 看侧栏与设置页的错误条 → 点「重试」并恢复网络 → 再做一次：失败后 HOME、`am kill`、冷开、点「重试」→ 第三次：失败后改点普通同步，先让它成功，再让它失败一次 → 最后点列表错误条上的「放弃重拉」 | ① 失败后侧栏与设置页显示「重新拉取尚未完成…重试会从头开始」（`values/strings_data_zotero.xml:56-57`），不再说进度已保存。<br>② 「重试」是一次从头开始的全量重拉，计数从第一批重新开始；记录 `data/zotero/ZoteroSyncRepository.kt:761-784`、`ui/MainViewModel.kt:2875-2885`。<br>③ 进程被杀后重开，「重试」仍是全量（记录已落盘，`data/prefs/AppPreferences.kt:868`）。<br>④ 改点普通同步：按增量运行（只请求水位之后的变更，几秒内结束），不会卡住，也不会去续跑全量重拉；成功后错误条还在，文字变为「重新拉取尚未完成，重试会从头开始」（`values/strings_data_zotero.xml` 的 `data_zotero_sync_full_refetch_unfinished`），不再带原因和计数。<br>⑤ 未完成期间，列表的错误条上有「放弃重拉」和「重试」两个动作：消息占一行，动作在下一行靠右，「重试」在最后；英文 2x 下两个标签放不下时换行，不互相挤压。侧栏页脚与设置页仍只有「重试」。<br>⑥ 未完成期间让普通同步失败一次（再开飞行模式后点同步）：提示条与错误条写的都是「重新拉取尚未完成，重试会从头开始：<原因>」，不是「同步失败：<原因>」；两处的「重试」都从头重跑全量。<br>⑦ 点「放弃重拉」：错误条消失，提示「已放弃未完成的全量重拉；需要时可在设置里点「重新拉取全部」」。之后在断网状态点一次普通同步：提示回到「同步失败：<原因>」，错误条上只有「重试」，重试按增量运行。<br>⑧ 英文 `Re-fetching everything didn't finish. …`（`values-en/strings_data_zotero.xml:63-65`）与 `Discard re-fetch` 在 2x 下换行后可读全，恢复建议不被裁。 | E3 E6 E12 E13 | notCovered |
 | UI-53 | 离线缓存 | 只选了本地文件夹、未配置 OneDrive；一个分组里 3 篇，其中 1 篇本地缺文件 | 侧栏在该分组上点「缓存此分组的 PDF」→ 看进度与结果提示 → 再在缓存中途打开其中一篇 | ① 不因未配置 OneDrive 而整批中止，逐篇处理（`data/onedrive/PdfCacheManager.kt:495-500`、`data/onedrive/OneDriveFileManager.kt:1360-1361`）。<br>② 结果提示里 2 篇成功、1 篇按单个附件计失败，原因是本地文件夹的失败类型。<br>③ 整批都没有可用文件时，提示说的是本地文件夹的原因，不是 OneDrive 登录。<br>④ 缓存中途正在阅读器里打开的那篇不会被缓存上限淘汰（`data/onedrive/OneDriveFileManager.kt:907-930`）。 | E3 E6 E12 E13 | notCovered |
-| UI-54 | 列表/滚动 | C5、C6；分组、未读、标签里有内容 | 「全部文献」滚到中部 → 切到「未读」→ 切一个分组 → 改搜索词 → 清空搜索 → 改排序 → 旋转 → 折叠/展开 → 切换布局 | ① 切到另一个列表（筛选、标签、搜索词变化）时回到顶部。<br>② 同一个列表内旋转、折叠/展开、布局切换后保持原来的滚动位置，不跳回顶部。<br>③ 换排序同样回到顶部：同一个视图或分组换一种排序，列表从新排序的第一条开始（`ListQueryKey` 含排序方式，`ui/MainViewModel.kt:157-162`、`:179-188`、`ui/MainScreen.kt:323-327`）；再点一次当前排序不滚动。<br>④ 整个过程中没有一帧显示上一个列表的行。 | E3 E4 E8 E9 E13 | notCovered |
-| UI-55 | PDF 打开 | C7；一条带批注的 PDF；网络受限或文件够大，下载可持续数秒 | 详情顶栏单 PDF 按钮点一下 → 下载中再连点两次 → 点卡片上的「取消下载」→ 立刻再点「阅读 PDF」→ 另做一次：下载中点一条批注的「定位」 | ① 下载期间顶栏按钮不可点并显示百分比，不从 0 字节重来（`ui/detail/ItemDetailPane.kt:897-945`、`ui/MainViewModel.kt:1833-1836`）。<br>② 取消后马上再点能立刻开始新的打开，没有被吞掉、没有无反馈（`ui/MainViewModel.kt:2470-2484`）。<br>③ 下载中点批注「定位」不重新下载，下载完成后落在批注所在页。<br>④ 多 PDF 的「选择 PDF」菜单里，下载中的那一行不可点（`ui/detail/ItemDetailPane.kt:1010-1014`）。 | E3 E4 E6 E12 E13 | notCovered |
-| UI-56 | 详情面板 | debug 包；可让详情查询失败（`run-as` 破坏库文件或注入异常）；另需在桌面端删除一条已选中的文献后同步 | 选中一条文献让详情查询失败 → 看右栏 → 点「重试」→ 换一条再换回来 → 桌面端删除已选中的文献并同步 → 看右栏 | ① 查询失败时右栏显示失败面板和「重试」，不是一直加载；点「重试」能恢复（`ui/MainViewModel.kt:235-328`、`:1308-1319`）。<br>② 换选中项后详情正常，不卡在失败。<br>③ 文献已不在文库时显示「这篇文献已不在文库中」（`values/strings_reader.xml:198-199`），有返回列表的入口。<br>④ 失败与不存在两种面板都能随屏幕旋转保持，按钮不被裁。 | E3 E6 E8 E13 | notCovered |
+| UI-54 | 列表/滚动 | C5、C6；分组、未读、标签里有内容 | 「全部文献」滚到中部 → 切到「未读」→ 切一个分组 → 改搜索词 → 清空搜索 → 改排序 → 旋转 → 折叠/展开 → 切换布局 | ① 切到另一个列表（筛选、标签、搜索词变化）时回到顶部。<br>② 同一个列表内旋转、折叠/展开、布局切换后保持原来的滚动位置，不跳回顶部。<br>③ 换排序同样回到顶部：同一个视图或分组换一种排序，列表从新排序的第一条开始（`ListQueryKey` 含排序方式，`ui/MainViewModel.kt:159-164`、`:181-190`、`ui/MainScreen.kt:323-327`）；再点一次当前排序不滚动。<br>④ 整个过程中没有一帧显示上一个列表的行。 | E3 E4 E8 E9 E13 | notCovered |
+| UI-55 | PDF 打开 | C7；一条带批注的 PDF；网络受限或文件够大，下载可持续数秒 | 详情顶栏单 PDF 按钮点一下 → 下载中再连点两次 → 点卡片上的「取消下载」→ 立刻再点「阅读 PDF」→ 另做一次：下载中点一条批注的「定位」 | ① 下载期间顶栏按钮不可点并显示百分比，不从 0 字节重来（`ui/detail/ItemDetailPane.kt:897-945`、`ui/MainViewModel.kt:1852-1855`）。<br>② 取消后马上再点能立刻开始新的打开，没有被吞掉、没有无反馈（`ui/MainViewModel.kt:2489-2503`）。<br>③ 下载中点批注「定位」不重新下载，下载完成后落在批注所在页。<br>④ 多 PDF 的「选择 PDF」菜单里，下载中的那一行不可点（`ui/detail/ItemDetailPane.kt:1010-1014`）。 | E3 E4 E6 E12 E13 | notCovered |
+| UI-56 | 详情面板 | debug 包；可让详情查询失败（`run-as` 破坏库文件或注入异常）；另需在桌面端删除一条已选中的文献后同步 | 选中一条文献让详情查询失败 → 看右栏 → 点「重试」→ 换一条再换回来 → 桌面端删除已选中的文献并同步 → 看右栏 | ① 查询失败时右栏显示失败面板和「重试」，不是一直加载；点「重试」能恢复（`ui/MainViewModel.kt:237-330`、`:1327-1338`）。<br>② 换选中项后详情正常，不卡在失败。<br>③ 文献已不在文库时显示「这篇文献已不在文库中」（`values/strings_reader.xml:198-199`），有返回列表的入口。<br>④ 失败与不存在两种面板都能随屏幕旋转保持，按钮不被裁。 | E3 E6 E8 E13 | notCovered |
 | UI-57 | 清除全部数据 | debug 包；已同步、有缓存 PDF、已登录 OneDrive；可 `am kill` | 设置 →「清除全部数据」→ 确认后立刻 HOME → `am kill` → 冷启动 → 看提示与各处数据 → 再做一次：清除进行中旋转屏幕 | ① 冷启动后自动继续清除，结果提示「上次未完成的清除已继续完成…」（`values/strings_viewmodel.xml:125`）；文库、PDF 缓存、登录状态都为空（`sync/ClearAllDataController.kt:228`、`:93-172`）。<br>② 清除过程中离开设置页再回来，显示「正在清除本地数据…」，按钮不可重复触发。<br>③ 清除进行中界面旋转，不会出现一半旧数据一半新数据。<br>④ 「清除进度记录没能删除…」只在进度记录删不掉时出现（`values/strings_viewmodel.xml:126`）；构造不出时记 `blocked`，不得写成通过。 | E3 E6 E12 E13 | notCovered |
-| UI-58 | PDF 落点/顶栏 | C7、C6；一条读过几页的 PDF、一条双语 PDF、另一条有自己阅读进度的 PDF | 打开 A 翻到第 N 页 → 返回 → 再打开 → 阅读器内「重新下载」→ 切到 B → 840dp + 2x 英文、双语 PDF 下载中看顶栏 | ① 全新打开 A 从第 N 页开始。<br>② Activity 重建或阅读器内「重新下载」后停在当前页，不跳回初始页（`ui/pdf/PdfReaderLogic.kt:731-735`、`ui/MainViewModel.kt:2194`、`:2226`）。<br>③ 切到 B 时从 B 自己的起始页开始，不沿用 A 的页码。<br>④ 840dp + 2x 英文、双语胶囊显示下载进度圈时，标题仍有至少 96dp×字体缩放的宽度，没有被胶囊挤没（`ui/pdf/PdfReaderLogic.kt:846-877`）。 | E3 E8 E12 E13 | notCovered |
+| UI-58 | PDF 落点/顶栏 | C7、C6；一条读过几页的 PDF、一条双语 PDF、另一条有自己阅读进度的 PDF | 打开 A 翻到第 N 页 → 返回 → 再打开 → 阅读器内「重新下载」→ 切到 B → 840dp + 2x 英文、双语 PDF 下载中看顶栏 | ① 全新打开 A 从第 N 页开始。<br>② Activity 重建或阅读器内「重新下载」后停在当前页，不跳回初始页（`ui/pdf/PdfReaderLogic.kt:731-735`、`ui/MainViewModel.kt:2213`、`:2245`）。<br>③ 切到 B 时从 B 自己的起始页开始，不沿用 A 的页码。<br>④ 840dp + 2x 英文、双语胶囊显示下载进度圈时，标题仍有至少 96dp×字体缩放的宽度，没有被胶囊挤没（`ui/pdf/PdfReaderLogic.kt:846-877`）。 | E3 E8 E12 E13 | notCovered |
 | UI-59 | 缓存淘汰/本地副本 | 现有账号；缓存上限可调到小于一个分组的总大小；本地文件夹里放一篇与 Zotero MD5 不符的副本 | 调小缓存上限 → 缓存一个分组 → 看哪些被淘汰 → 打开 MD5 不符的那篇 → 再在没有 Zotero MD5、已有 OneDrive 副本的文献上放本地副本并打开 | ① 先被淘汰的是从未打开过的副本；「已缓存离线」里从未打开的排在最后，之间按条目修改时间倒序（`data/db/LibraryDao.kt:136`、`:747`）。<br>② MD5 不符时提示与 Zotero 记录的校验和不一致，现有副本不动，并有「重新选择文件夹」按钮（`data/onedrive/OneDriveFileManager.kt:292-300`）。<br>③ 没有 Zotero MD5 且缓存的副本来自 OneDrive 时，不被本地文件替换——这是已知取舍；「重新下载」的结果也不会被本地文件覆盖。<br>④ 全过程不崩溃，缓存占用数字与实际文件一致。 | E3 E6 E12 E13 | notCovered |
+| UI-60 | 检查更新卡片 | 能访问 GitHub 的网络；要看到“有新版本”还需要一个已发布的正式 Release（可以是别的仓库） | 设置 → 滑到底部「版本与更新」→ 点「检查更新」→ 断网再点 → 点「打开发布页」→ 英文界面、200% 字体、折叠态再看卡片 | ① 卡片标题「版本与更新」，副标题写当前版本与版本号（`ui/settings/SettingsScreen.kt:2448-2473`）。<br>② 点「检查更新」之前，应用没有向 `api.github.com` 发过任何请求；点后按钮禁用并显示「正在检查更新…」，网络面板里恰好一次 GET。<br>③ 有新版本时显示「有新版本 X」，「打开发布页」打开该版本的发布页；已是最新时显示「已是最新版本（X）」。<br>④ 断网时点，显示「连不上 GitHub（…）」；此时「打开发布页」仍可点，打开发布列表。<br>⑤ 360dp + 200% 字体下两个按钮上下堆叠，文字不被截断。<br>⑥ 离开设置页再回来，上次的结果还在；杀进程重开后卡片没有状态行（结果不落盘） |
 
 ---
 
@@ -435,7 +436,8 @@ sqlite3 -readonly /tmp/zoterood-readonly.db \
 | 2026-12-04 体检后增补（跨维度） | UI-41 换 Zotero 账号确认 | 1 |
 | 2026-12-05 英文界面增补（跨维度） | UI-42 英文首屏布局、UI-43 英文 200% 字体、UI-44 英文折叠、UI-45 英文详情顶栏、UI-46 英文详情文案、UI-47 英文设置、UI-48 英文对话框/Snackbar、UI-49 英文 PDF、UI-50 英文通知、UI-51 英文 TalkBack | 10 |
 | 2026-12-06「修复与打磨」行为增补（跨维度） | UI-52 全量重拉失败与重试、UI-53 仅本地文件夹的离线缓存、UI-54 列表切换回顶、UI-55 PDF 重复点击与取消、UI-56 详情失败与已不存在、UI-57 清除全部数据的续跑、UI-58 PDF 落点与顶栏预算、UI-59 缓存淘汰与本地副本校验 | 8 |
-| **合计** | 29 条原有 + 11 条 P06 增补 + 1 条体检后增补 + 10 条英文界面增补 + 8 条行为增补 | **59** |
+| 2026-12-07 增补（跨维度） | UI-60 检查更新卡片 | 1 |
+| **合计** | 29 条原有 + 11 条 P06 增补 + 1 条体检后增补 + 10 条英文界面增补 + 8 条行为增补 + 1 条检查更新卡片 | **60** |
 
 > 增补的 30 条不重复计入上面的 7 个维度，避免把同一场景算两次；它们的状态仍全部 `notCovered`。
 
@@ -462,7 +464,7 @@ sqlite3 -readonly /tmp/zoterood-readonly.db \
 
 **明确没有运行**：`adb install`、`adb shell am start`、`logcat`、`screencap`、`screenrecord`、`am send-trim-memory`、`am kill`；没有 Gradle/Docker；没有 `assembleDebug`/`assembleRelease`/`testDebugUnitTest`/androidTest；2026-12-04 增补的 12 个 JVM 测试文件也**没有运行**（文件存在不等于通过）；没有登录 Zotero/OneDrive；没有创建 `docs/device-evidence/` 目录；没有截图/录屏。
 
-### 8.2 源码级风险（12 条；F1/F2/F5/F7/F9 已由源码契约修复但仍需真机确认，其余 `unconfirmed`；必须由 UI-01–UI-59 实测确认或排除）
+### 8.2 源码级风险（12 条；F1/F2/F5/F7/F9 已由源码契约修复但仍需真机确认，其余 `unconfirmed`；必须由 UI-01–UI-60 实测确认或排除）
 
 | 编号 | 位置 | 风险 | 对应检查项 |
 |---|---|---|---|
@@ -490,7 +492,7 @@ sqlite3 -readonly /tmp/zoterood-readonly.db \
 
 ## 9. 未覆盖清单
 
-### 9.1 59 条全部未覆盖
+### 9.1 60 条全部未覆盖
 
 - 首屏：UI-01、UI-02、UI-03、UI-04、UI-05、UI-06、UI-07。
 - 设置：UI-08、UI-09、UI-10、UI-11、UI-12、UI-13。
@@ -501,6 +503,7 @@ sqlite3 -readonly /tmp/zoterood-readonly.db \
 - 2026-12-04 体检后增补：UI-41。
 - 2026-12-05 英文界面增补：UI-42、UI-43、UI-44、UI-45、UI-46、UI-47、UI-48、UI-49、UI-50、UI-51。
 - 2026-12-06「修复与打磨」行为增补：UI-52、UI-53、UI-54、UI-55、UI-56、UI-57、UI-58、UI-59。
+- 2026-12-07 增补：UI-60。
 
 没有任何一条具备“设备信息 + 包信息 + 实际操作 + 截图/录屏 + 判定”的完整证据。
 
@@ -518,7 +521,7 @@ sqlite3 -readonly /tmp/zoterood-readonly.db \
 
 ### 9.3 与发布门的关系
 
-`docs/decisions.md` 的 H-09 把“折叠/平板、TalkBack/200% 字体/IME/三键/横屏”列为 P06/P07 设备门。本文没有关闭其中任何一项；在 59 条中至少各维度的关键条目取得真机证据前，不能宣称“UI 已适配/无障碍已通过/折叠屏已验证”。
+`docs/decisions.md` 的 H-09 把“折叠/平板、TalkBack/200% 字体/IME/三键/横屏”列为 P06/P07 设备门。本文没有关闭其中任何一项；在 60 条中至少各维度的关键条目取得真机证据前，不能宣称“UI 已适配/无障碍已通过/折叠屏已验证”。
 
 ---
 
@@ -536,7 +539,7 @@ sqlite3 -readonly /tmp/zoterood-readonly.db \
 10. **变体选择**：UI 检查用 debug 还是 rehearsal；rehearsal 不可 `run-as`，无法做 §6.10 的 DB 核对，需明确哪些条目允许只用 UI 观察。
 11. **增补夹具**：`ITEM_MULTI_PDF`、`ITEM_SLOW_SWITCH`、`ITEM_STEM_MATCH`、`FOLDER_REVOKE`、`WIN_839_840`、`BACKUP_ROUNDTRIP` 均不在仓库内；谁提供测试库/文件夹/可调窗口设备，需要维护者指定。没有夹具时对应 UI 记 `blocked`。
 12. **配置备份的测试数据**：备份含 Zotero Key 与 OneDrive refresh token。导出文件、`strings` 输出和截图如何脱敏、由谁保管、测试后如何销毁，需要维护者定规则；不得把真实备份提交仓库。
-13. **增补项是否纳入 `scripts/device-smoke.sh`**：脚本仍为 17 条；UI-30–UI-59 只能手工执行。是否脚本化由维护者决定。
+13. **增补项是否纳入 `scripts/device-smoke.sh`**：脚本仍为 17 条；UI-30–UI-60 只能手工执行。是否脚本化由维护者决定。
 
 ---
 
@@ -551,3 +554,4 @@ sqlite3 -readonly /tmp/zoterood-readonly.db \
 | 2026-12-05 | 增补英文界面：新增 UI-42–UI-51 共 10 条（英文系统下的首屏、200% 字体、折叠、详情、设置、对话框、PDF、通知、TalkBack）；§5.8、§0/§7/§9 统计与 §4 配置用途同步 | **未执行**；无设备、无英文系统；51/51 `notCovered`；只做了 `values-en` 资源与源码行号的只读核对 |
 | 2026-12-06 | 「修复与打磨」之后：新增 UI-52–UI-59 共 8 条行为检查（全量重拉失败与重试、仅本地文件夹的离线缓存、列表切换回顶、PDF 重复点击与取消、详情失败与已不存在、清除全部数据的续跑、PDF 落点与顶栏预算、缓存淘汰与本地副本校验）；UI-42–UI-51 的英文资源行号按资源名改正，UI-45 ①、UI-47 ① 的预期按实际会换行的元素改写；§0/§4/§7/§9 统计同步 | **未执行**；无设备、无真实账号；59/59 `notCovered`；只做了源码与资源的只读核对 |
 | 2026-12-06 | 按仓库主人选定的方案改写预期：UI-52 的 ④–⑧（普通同步成功后错误条保留；未完成期间同步失败按全量重拉报告；「放弃重拉」与放弃之后恢复平常，`docs/decisions.md` H-42），UI-54 ③（换排序同样回到顶部，H-46）；两行里的源码行号随代码更新 | **未执行**；无设备、无真实账号；59/59 `notCovered`；JVM 单元测试已运行，设备上没有看过 |
+| 2026-12-07 | 新增 UI-60（检查更新卡片，`docs/decisions.md` H-48）；§0/§4/§7/§9 的统计由 59 改为 60 | **未执行**；无设备、无可用的正式 Release；60/60 `notCovered`；JVM 单元测试已运行（检查器、两道拦截、版本比较、文案与读源码的契约），设备上没有看过 |

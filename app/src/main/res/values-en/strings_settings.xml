@@ -273,4 +273,19 @@
     <string name="settings_backup_secret_facts_export">The backup file contains your saved Zotero API key and the OneDrive long-lived refresh token (equivalent to a sign-in). Anyone who has this file and knows the password can use the key in it to access your Zotero library and view the files in your OneDrive with read-only access.</string>
     <string name="settings_backup_details_export">The backup contains your Zotero API key, OneDrive app ID, long-lived refresh token, and reading preferences; it doesn\'t include the library or PDFs. The file is encrypted with AES-256-GCM, but whether it can be opened depends on the password: a password that\'s too simple can be guessed, and a forgotten one can\'t be recovered.</string>
     <string name="settings_backup_secret_facts_import">The backup file contains the Zotero API key and OneDrive long-lived refresh token saved when the backup was exported (equivalent to a sign-in). Anyone who has this file and knows the password can use the key in it to access the Zotero library the backup belongs to and view the files in the corresponding OneDrive with read-only access.</string>
+
+    <!-- Settings card "Version and updates" (H-48): checked only on tap; nothing is checked, downloaded or installed on its own. -->
+    <string name="settings_update_card_title">Version and updates</string>
+    <string name="settings_update_card_subtitle">Current version %1$s (version code %2$s)</string>
+    <string name="settings_update_hint">The app contacts GitHub to read the latest stable release only when you tap \"Check for updates\". It never checks on its own, and it never downloads or installs an update.</string>
+    <string name="settings_update_action_check">Check for updates</string>
+    <string name="settings_update_action_releases">Open the releases page</string>
+    <string name="settings_update_state_checking">Checking for updates…</string>
+    <string name="settings_update_state_up_to_date">You are on the latest version (%1$s).</string>
+    <string name="settings_update_state_available">Version %1$s is available. Tap \"Open the releases page\" to download the APK; installing it replaces this version, and the APK must be signed with the same key as the installed app.</string>
+    <string name="settings_update_state_failed_offline">Could not reach GitHub (%1$s). Check your connection and try again, or open the releases page.</string>
+    <string name="settings_update_state_failed_rate_limited">GitHub is temporarily limiting requests from this network (%1$s). Try again later, or open the releases page.</string>
+    <string name="settings_update_state_failed_no_release">No stable release has been published on GitHub yet.</string>
+    <string name="settings_update_state_failed_server">GitHub is not responding as expected right now (%1$s). Try again later, or open the releases page.</string>
+    <string name="settings_update_state_failed_unexpected">GitHub returned something this app could not read (%1$s). Open the releases page to look yourself.</string>
 </resources>

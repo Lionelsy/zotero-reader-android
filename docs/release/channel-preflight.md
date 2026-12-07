@@ -108,7 +108,7 @@ Zotero Reader 是一个独立的、非官方的 Android 客户端：它只读同
 ### 许可与隐私
 
 - 许可证：Apache-2.0。`LICENSE`、`NOTICE` 与 `third_party/licenses/` 随本 Release 提供。
-- 隐私说明：随 APK 打包，应用内「设置 → 隐私政策 → 查看完整隐私说明」可离线阅读；本 Release 同时附 `PRIVACY.md`（文档版本 1.0.2，更新与生效日期 2026-12-06）。
+- 隐私说明：随 APK 打包，应用内「设置 → 隐私政策 → 查看完整隐私说明」可离线阅读；本 Release 同时附 `PRIVACY.md`（文档版本 1.0.2，更新与生效日期 2026-12-07）。
 - 当前没有公网隐私政策 URL；正式上架前需由维护者补齐。
 
 ### 已知限制
@@ -335,7 +335,7 @@ fdroid build --server io.github.lionelsy.zoteroreader:2
 | H-3 | 首发用 `v1.0.1` + `--prerelease`，还是先把 `versionName` 改成 `1.0.1-rc.1` | 保持 `1.0.1`，用 `v1.0.1` + prerelease | 决定 tag 是否会被 `release.yml` 接受 |
 | H-4 | LICENSE 是否最终为 Apache-2.0；`NOTICE` 的版权主体与第三方声明是否足够 | 暂按 Apache-2.0 | 决定 Release 的许可声明与资产清单 |
 | H-5 | 应用名 `Zotero Reader`、`applicationId=io.github.lionelsy.zoteroreader`、OAuth scheme `zoterood` 是否最终保留 | 保留 | 影响商标、F-Droid 审核、升级关系与 OAuth 回调 |
-| H-6 | 隐私政策：是否部署公网 URL、最终文本、联系渠道、生效日期 | 不部署，应用内本地文本（文档版本 1.0.2，生效日期 2026-12-06，联系方式为 GitHub 仓库 Issues；细分待定项见 `docs/decisions.md` 的 H-17～H-21） | 阻断 Play Data safety；GitHub Release 只能用资产/仓库链接 |
+| H-6 | 隐私政策：是否部署公网 URL、最终文本、联系渠道、生效日期 | 不部署，应用内本地文本（文档版本 1.0.2，生效日期 2026-12-07，联系方式为 GitHub 仓库 Issues；细分待定项见 `docs/decisions.md` 的 H-17～H-21） | 阻断 Play Data safety；GitHub Release 只能用资产/仓库链接 |
 | H-7 | 隐私文本（`PRIVACY.md` 与随包副本）与设置页实际行为是否一致 | 2026-12-05 复核：此前“已对齐”的结论不成立，独立评审指出文本里有 5 处与代码不符的陈述（Keystore 不可用或解密失败时已保存凭据的下场、离线预取在本地文件夹失效时的提示、PDF 缓存自动删除的前提、前台服务超时时的行为、“退出登录”删除的键），已按代码改写（`PRIVACY.md:23`、`:84`、`:123`、`:127`、`:155`、`:171`、`:195`、`:199`、`:291`、`:302`、`:317`）。改后逐项对照源码：4 个权限与清单（`app/src/main/AndroidManifest.xml:5-8`）、dataSync 前台服务及其超时行为（清单 `:73-78`、`sync/SyncForegroundService.kt:87-91`）、设置页卡片「隐私政策」与「查看完整隐私说明」按钮（`ui/settings/SettingsScreen.kt:1986`、`:2009`）、本地文件夹失效时不自动改从 OneDrive 下载（`SettingsScreen.kt:1589`、`data/onedrive/OneDriveFileManager.kt:1083-1086`）均一致；随包副本由源文本重新生成，去掉 Markdown 标题标记与反引号后 `cmp` 退出码 0，两份都是 342 行。只做了源码对照，没有在真机上验证 | 发布前必须一致，否则随 APK 分发的隐私文本自相矛盾；APK 里的隐私文本是构建那一刻工作区里的版本，每次构建都会不同，以发布构建上 `release.yml` 的 APK 内校验（`.github/workflows/release.yml:119-135`）为准 |
 | H-8 | 是否把 `LICENSE`、`NOTICE`、`PRIVACY.md`、`third_party/licenses/` 加入 Release 资产 | 按 `docs/releasing.md` §8.2 加入（`NOTICE` §7.10 同此）；其中 `PRIVACY.md` 是否算 Release 资产，§8.2（不含）与本文 §2.4（含）说法不一，待维护者决定（`docs/decisions.md` 的 H-17） | 不加入则 Apache-2.0/BSD-3-Clause 文本无法随 APK 交付（发布阻断） |
 | H-9 | 是否启动 F-Droid 提交；OneDrive 是否声明 `NonFreeNet`/`TetheredNet`；名称是否加 `(unofficial)` | 不提交；AntiFeatures 不声明 | 决定 F-Droid 能否收录及列表披露 |

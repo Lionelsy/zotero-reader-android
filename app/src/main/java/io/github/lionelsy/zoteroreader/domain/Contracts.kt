@@ -591,6 +591,42 @@ data class PdfReaderUiCallbacks(
 )
 
 // -----------------------------------------------------------------------------
+// App Update Check Contracts
+// -----------------------------------------------------------------------------
+
+/**
+ * Why a manual update check could not answer. The UI builds its sentence from this type; the
+ * `detail` next to it is a short fixed phrase (an HTTP status, the name of an exception class),
+ * never text from the response.
+ */
+enum class AppUpdateCheckFailure { OFFLINE, RATE_LIMITED, NO_RELEASE, SERVER_ERROR, UNEXPECTED }
+
+sealed interface AppUpdateCheckResult {
+    /** The newest stable release is not newer than the running app. */
+    data class UpToDate(val latestVersion: AppVersion) : AppUpdateCheckResult
+
+    /** A newer stable release exists; [releasePageUrl] is where a browser can download it. */
+    data class Available(val version: AppVersion, val releasePageUrl: String) : AppUpdateCheckResult
+
+    data class Failed(val reason: AppUpdateCheckFailure, val detail: String) : AppUpdateCheckResult
+}
+
+/**
+ * Reads the newest stable release of the project on GitHub. Nothing here is automatic: the only
+ * trigger is the user tapping "Check for updates" in Settings.
+ *
+ * One `GET /repos/{owner}/{repo}/releases/latest` per check, with no credentials and no redirect
+ * following. Nothing is downloaded besides that JSON document, nothing is installed, and nothing
+ * is written: the APK is fetched and installed by the browser and the system installer.
+ */
+interface AppUpdateService {
+    /** The page that lists the releases, for the user who wants to look without checking. */
+    val releasesPageUrl: String
+
+    suspend fun checkForUpdate(): AppUpdateCheckResult
+}
+
+// -----------------------------------------------------------------------------
 // Application Dependency Container Contract
 // -----------------------------------------------------------------------------
 
@@ -604,4 +640,5 @@ interface AppDependencies {
     val oneDriveFiles: OneDriveFileService
     val pdfCache: PdfCacheService
     val externalOpener: ExternalPdfOpenerService
+    val appUpdates: AppUpdateService
 }

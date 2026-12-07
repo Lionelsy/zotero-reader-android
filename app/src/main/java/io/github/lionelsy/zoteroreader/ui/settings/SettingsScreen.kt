@@ -68,6 +68,7 @@ import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -131,6 +132,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import io.github.lionelsy.zoteroreader.BuildConfig
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
@@ -149,6 +151,7 @@ import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
+import io.github.lionelsy.zoteroreader.ui.UpdateCheckUiState
 import io.github.lionelsy.zoteroreader.ui.ZoteroKeyValidationUiState
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
@@ -400,7 +403,13 @@ fun SettingsScreen(
     // Dedicated "clear all in progress" flag. The current host (MainScreen) already folds the
     // clearing state into `isSyncing`; accepting it separately lets a host wire it directly
     // without changing this screen again, and makes the intent of every gate below explicit.
-    isClearingAllData: Boolean = false
+    isClearingAllData: Boolean = false,
+    // H-48: the manual update check. A null `onCheckForUpdates` keeps the card out (a preview, a
+    // host that does not wire it); otherwise the card shows `updateCheck` and its second button
+    // opens `releasesPageUrl`, or the release a check found. Nothing here can start a check by itself.
+    updateCheck: UpdateCheckUiState = UpdateCheckUiState.Idle,
+    releasesPageUrl: String? = null,
+    onCheckForUpdates: (() -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
@@ -2435,6 +2444,31 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.onSurfaceVariant
                         )
+                    }
+                }
+
+                // =============================================================
+                // Section 5: Version & update check (H-48). Manual only: the card exists
+                // when the host wires the action, and only its button starts a check.
+                // =============================================================
+                if (onCheckForUpdates != null) {
+                    item(key = "section_update_check") {
+                        SettingsCard(
+                            icon = Icons.Rounded.SystemUpdate,
+                            title = stringResource(R.string.settings_update_card_title),
+                            subtitle = stringResource(
+                                R.string.settings_update_card_subtitle,
+                                BuildConfig.VERSION_NAME,
+                                BuildConfig.VERSION_CODE.toString()
+                            )
+                        ) {
+                            AppUpdateCardContent(
+                                state = updateCheck,
+                                releasesPageUrl = releasesPageUrl.orEmpty(),
+                                onCheck = onCheckForUpdates,
+                                onOpenUrl = openExternalUrl
+                            )
+                        }
                     }
                 }
 

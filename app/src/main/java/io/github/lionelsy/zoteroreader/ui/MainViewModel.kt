@@ -50,6 +50,8 @@ import io.github.lionelsy.zoteroreader.data.prefs.AppSettingsSnapshot
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckFailure
+import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckResult
 import io.github.lionelsy.zoteroreader.domain.CacheStats
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
@@ -452,6 +454,23 @@ sealed interface ZoteroKeyValidationUiState {
         val readOnlyVerified: Boolean
     ) : ZoteroKeyValidationUiState
     data class Error(val message: String) : ZoteroKeyValidationUiState
+}
+
+/**
+ * What the Settings card says about the manual update check (H-48). Held in memory only:
+ * nothing is persisted, and a new process starts at [Idle].
+ */
+sealed interface UpdateCheckUiState {
+    /** No check has run in this process. */
+    data object Idle : UpdateCheckUiState
+
+    data object Checking : UpdateCheckUiState
+
+    data class UpToDate(val version: String) : UpdateCheckUiState
+
+    data class Available(val version: String, val releasePageUrl: String) : UpdateCheckUiState
+
+    data class Failed(val reason: AppUpdateCheckFailure, val detail: String) : UpdateCheckUiState
 }
 
 /**
@@ -2483,6 +2502,37 @@ class MainViewModel(
         deps.oneDriveFiles.cancelDownload(attachmentKey)
     }
 
+    // -------------------------------------------------------------------------
+    // Manual update check (Settings only; nothing triggers it on its own)
+    // -------------------------------------------------------------------------
+
+    private val _updateCheck = MutableStateFlow<UpdateCheckUiState>(UpdateCheckUiState.Idle)
+    val updateCheck: StateFlow<UpdateCheckUiState> = _updateCheck.asStateFlow()
+
+    /** The page that lists the releases; safe to open whether or not a check has run. */
+    val releasesPageUrl: String
+        get() = deps.appUpdates.releasesPageUrl
+
+    /**
+     * Runs one check. Its only caller is the "Check for updates" button in Settings (pinned by
+     * `AppUpdateContractTest`), so each tap costs at most one request of GitHub's anonymous hourly
+     * quota: a second tap while one is running does nothing.
+     */
+    fun checkForUpdates() {
+        if (_updateCheck.value is UpdateCheckUiState.Checking) return
+        _updateCheck.value = UpdateCheckUiState.Checking
+        viewModelScope.launch(safeCoroutineHandler) {
+            _updateCheck.value = try {
+                toUpdateCheckUiState(deps.appUpdates.checkForUpdate())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (unexpected: Exception) {
+                // The card must never be left saying "checking": whatever this was, it is a failed check.
+                UpdateCheckUiState.Failed(AppUpdateCheckFailure.UNEXPECTED, unexpected.javaClass.simpleName)
+            }
+        }
+    }
+
     fun openExternalUrl(context: Context, url: String) {
         val normalized = url.trim()
         if (normalized.isEmpty()) return
@@ -3724,6 +3774,17 @@ class MainViewModel(
             persistedError: String?,
             persistedFailureIsFullRefetch: Boolean
         ): Boolean = !persistedError.isNullOrBlank() && persistedFailureIsFullRefetch
+
+        /**
+         * Pure mapping behind [checkForUpdates]. A version reaches the card in its canonical text
+         * (`1.0.2`, `1.0.2-rc.1`), built from the parsed number and never echoed from the response.
+         */
+        internal fun toUpdateCheckUiState(result: AppUpdateCheckResult): UpdateCheckUiState = when (result) {
+            is AppUpdateCheckResult.UpToDate -> UpdateCheckUiState.UpToDate(result.latestVersion.toString())
+            is AppUpdateCheckResult.Available ->
+                UpdateCheckUiState.Available(result.version.toString(), result.releasePageUrl)
+            is AppUpdateCheckResult.Failed -> UpdateCheckUiState.Failed(result.reason, result.detail)
+        }
 
         internal fun buildVisibleCollectionTree(
             entries: List<CollectionWithCount>,

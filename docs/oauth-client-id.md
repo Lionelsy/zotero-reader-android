@@ -26,11 +26,11 @@
 | 事实 | 代码依据 |
 |---|---|
 | Client ID 是可为空的普通偏好，默认没有值 | `AppPreferences.kt:731`（`var oneDriveClientId: String?`）；快照字段在 `AppPreferences.kt:47` |
-| 保存配置时 `trim()`，空串写成 `null` | `MainViewModel.kt:2727-2739` |
+| 保存配置时 `trim()`，空串写成 `null` | `MainViewModel.kt:2777-2789` |
 | 鉴权管理器读取时再次 `trim()`，空串视为未配置 | `OneDriveAuthManager.kt:896-897` |
 | 构造授权 URL 时只要求非空，没有格式/GUID 校验 | `OneDriveAuthManager.kt:297-301` |
 | 主源码中没有硬编码的 GUID Client ID | 本轮 `grep -rnE "[0-9a-fA-F]{8}-..." app/src/main/java` 无输出（退出码 1） |
-| 设置页输入框是本地状态，初值取自偏好；点「保存路径」或「登录 OneDrive」时先做 GUID 格式校验，通过才写偏好 | `SettingsScreen.kt:452-457`、`:599-662`（`AZURE_CLIENT_ID_PATTERN` 在 `:349-350`） |
+| 设置页输入框是本地状态，初值取自偏好；点「保存路径」或「登录 OneDrive」时先做 GUID 格式校验，通过才写偏好 | `SettingsScreen.kt:461-466`、`:608-671`（`AZURE_CLIENT_ID_PATTERN` 在 `:352-353`） |
 
 因此「公共 Client ID」不是改一个默认值就能完成的小事：当前代码**只读偏好**，没有「内置默认 + 用户覆盖」的分支。要引入公共 ID，必须新增一个明确的优先级规则（内置值 vs 用户自填值）并保持 §5 的失效语义，这属于代码行为变更，超出本轮「只写文档、不改默认值」的范围。
 
@@ -85,13 +85,13 @@ Microsoft 的 authorization code flow 文档也明确：公共客户端（含原
 
 | 环节 | 行为 | 代码依据 |
 |---|---|---|
-| 设置页输入 | 标签「Azure 应用 ID（Client ID）」；无自动纠错、无自动大写、ASCII 键盘、单行；空值或不符合 GUID 格式时显示可修正的提示，不保存、不登录 | `SettingsScreen.kt:1355-1409`、`:600-608` |
-| 回调地址提示 | 显示并可一键复制 `zoterood://oauth/callback` | `SettingsScreen.kt:1422-1447` |
-| 登录按钮 | 先 `onSaveOneDriveConfig(...)`，再 `onSignInOneDrive(clientId)` | `SettingsScreen.kt:644-662`（`submitOneDriveSignIn`）；按钮在 `:1485-1507` |
-| 只保存 | 「保存路径」只写偏好，不发起登录 | `SettingsScreen.kt:615-643`（`saveOneDriveConfig(false)`）；按钮在 `:1509-1521` |
-| 保存配置 | `oneDriveClientId = clientId.trim().ifEmpty { null }`，同时写 base path 与本地镜像路径 | `MainViewModel.kt:2727-2739` |
-| 发起登录 | 空值拒绝；写偏好；已登录则 `buildReauthorizeIntent`（`prompt=select_account`），否则 `buildAuthorizeIntent` | `MainViewModel.kt:2960-2981` |
-| 打开浏览器 | `OAuthBrowserLauncher.launch(...)`，失败提示「没有可用的浏览器」 | `MainScreen.kt:1411-1426`（`OAuthBrowserLauncher.launch` 在 `:1419`，提示在 `:1423`）；调用点 `:737`、`:1121-1122`、`:1145` |
+| 设置页输入 | 标签「Azure 应用 ID（Client ID）」；无自动纠错、无自动大写、ASCII 键盘、单行；空值或不符合 GUID 格式时显示可修正的提示，不保存、不登录 | `SettingsScreen.kt:1364-1418`、`:609-617` |
+| 回调地址提示 | 显示并可一键复制 `zoterood://oauth/callback` | `SettingsScreen.kt:1431-1456` |
+| 登录按钮 | 先 `onSaveOneDriveConfig(...)`，再 `onSignInOneDrive(clientId)` | `SettingsScreen.kt:653-671`（`submitOneDriveSignIn`）；按钮在 `:1494-1516` |
+| 只保存 | 「保存路径」只写偏好，不发起登录 | `SettingsScreen.kt:624-652`（`saveOneDriveConfig(false)`）；按钮在 `:1518-1530` |
+| 保存配置 | `oneDriveClientId = clientId.trim().ifEmpty { null }`，同时写 base path 与本地镜像路径 | `MainViewModel.kt:2777-2789` |
+| 发起登录 | 空值拒绝；写偏好；已登录则 `buildReauthorizeIntent`（`prompt=select_account`），否则 `buildAuthorizeIntent` | `MainViewModel.kt:3010-3031` |
+| 打开浏览器 | `OAuthBrowserLauncher.launch(...)`，失败提示「没有可用的浏览器」 | `MainScreen.kt:1415-1430`（`OAuthBrowserLauncher.launch` 在 `:1423`，提示在 `:1427`）；调用点 `:737`、`:1122-1123`、`:1146` |
 
 **现状（需要知道）**：输入框里改字不会立即写偏好；只有点「保存路径」或「登录 OneDrive」才会写。点「保存路径」只保存，不主动调用鉴权管理器清理旧会话；旧会话的失效是**惰性**的（见 §5.2）。
 
@@ -104,7 +104,7 @@ Microsoft 的 authorization code flow 文档也明确：公共客户端（含原
 
 ### 2.4 代码没有做的事（避免误解）
 
-- **鉴权管理器不做 GUID 格式校验**（设置页做）：任意非空字符串都能生成授权 URL，格式错误到 Microsoft 侧才失败（`OneDriveAuthManager.kt:297-301`）；设置页在保存与登录前先校验 8-4-4-4-12 的 GUID 格式，不符合时显示提示，既不保存也不发起登录（`SettingsScreen.kt:600-608`、`:622-625`、`:649-652`）。
+- **鉴权管理器不做 GUID 格式校验**（设置页做）：任意非空字符串都能生成授权 URL，格式错误到 Microsoft 侧才失败（`OneDriveAuthManager.kt:297-301`）；设置页在保存与登录前先校验 8-4-4-4-12 的 GUID 格式，不符合时显示提示，既不保存也不发起登录（`SettingsScreen.kt:609-617`、`:631-634`、`:658-661`）。
 - **没有内置回退 Client ID**：`effectiveClientIdLocked()` 只返回偏好值或 `null`（`OneDriveAuthManager.kt:896-897`）。
 - **没有 client secret / 证书**：代码不读取、不保存、不发送 secret。
 - **没有使用 MSAL**：授权 URL、PKCE、state、兑换、刷新、scope 校验都由应用自己实现（`OneDriveAuthManager.kt:84-158`）。
@@ -244,7 +244,7 @@ Microsoft 的 authorization code flow 文档也明确：公共客户端（含原
 |---|---|
 | 读取时 `trim()`，空串视为 `null` | `OneDriveAuthManager.kt:896-897` |
 | 比较时忽略大小写（Azure Client ID 是 GUID） | `OneDriveAuthManager.kt:900-903` |
-| 保存时 `trim()`，空串写成 `null` | `MainViewModel.kt:2696`；发起登录时也 `trim()`（`MainViewModel.kt:2965-2972`） |
+| 保存时 `trim()`，空串写成 `null` | `MainViewModel.kt:2746`；发起登录时也 `trim()`（`MainViewModel.kt:3015-3022`） |
 | 只改大小写/前后空格 = 同一个应用 | 会话保留；测试 `OAuthSessionLifecycleTest.kt:899-958` 明确覆盖 `client-alpha` → `CLIENT-Alpha` |
 
 ### 5.2 触发点（什么时候检查）
@@ -257,9 +257,9 @@ Microsoft 的 authorization code flow 文档也明确：公共客户端（含原
 | 真正处理回调 | 先同步绑定；变化则返回 `client_id_changed`，不兑换 | `OneDriveAuthManager.kt:385-601` |
 | 判断是否有活跃 PKCE 会话 | 先同步绑定 | `OneDriveAuthManager.kt:177-184` |
 | 构造授权 URL / 点击登录 | `applyAuthorizeClientIdLocked()`；不同 ID 先清旧会话，再写新 PKCE | `OneDriveAuthManager.kt:305-317`、`OneDriveAuthManager.kt:992-1012` |
-| 仅点「保存路径」 | 只写偏好，**不主动清会话**；失效延迟到下一次取令牌/回调/登录 | `MainViewModel.kt:2727-2739`；`syncClientBindingLocked()` 在 `OneDriveAuthManager.kt:960-982` 惰性执行 |
+| 仅点「保存路径」 | 只写偏好，**不主动清会话**；失效延迟到下一次取令牌/回调/登录 | `MainViewModel.kt:2777-2789`；`syncClientBindingLocked()` 在 `OneDriveAuthManager.kt:960-982` 惰性执行 |
 
-> **现状提醒**：点「保存路径」换 Client ID 后，设置页可能仍显示「已连接 Microsoft 账号」，因为 `isSignedIn` 读的是 `oneDriveAccount.isSignedIn || settings.hasOneDriveToken`（`SettingsScreen.kt:1200`），而令牌要等到下一次使用才被清除。这是「惰性失效」的表现，不是会话仍然可用。
+> **现状提醒**：点「保存路径」换 Client ID 后，设置页可能仍显示「已连接 Microsoft 账号」，因为 `isSignedIn` 读的是 `oneDriveAccount.isSignedIn || settings.hasOneDriveToken`（`SettingsScreen.kt:1209`），而令牌要等到下一次使用才被清除。这是「惰性失效」的表现，不是会话仍然可用。
 
 ### 5.3 变化时清除什么
 
@@ -300,7 +300,7 @@ Microsoft 的 authorization code flow 文档也明确：公共客户端（含原
 | 有材料，但配置的 Client ID 为 `null`（legacy token 早于 Client ID 存储） | 无法归因，暂不删除；登录成功会覆盖。在配置 ID 前不会发起刷新（返回 `not_configured`）；若 refresh token 为空且已有账号资料，则按 `session_expired` 清除 | `OneDriveAuthManager.kt:964-978`、`OneDriveAuthManager.kt:665-676`、`:686-704` |
 | 配置 ID 为空且没有任何 token | 返回 `not_configured`，不发起网络 | `OneDriveAuthManager.kt:665-676`、`:709-714` |
 | 只改大小写 | 视为同一个应用，保留会话与待回调 PKCE | `OneDriveAuthManager.kt:900-903`；`OAuthSessionLifecycleTest.kt:899-958` |
-| 已登录时点「登录 OneDrive」但 ID 未变 | 走 `prompt=select_account` 重新授权；旧会话在新授权成功前仍保留 | `MainViewModel.kt:2871-2876`；`OneDriveAuthManager.kt:263-266` |
+| 已登录时点「登录 OneDrive」但 ID 未变 | 走 `prompt=select_account` 重新授权；旧会话在新授权成功前仍保留 | `MainViewModel.kt:2921-2926`；`OneDriveAuthManager.kt:263-266` |
 
 ### 5.6 用户可见行为
 
@@ -325,7 +325,7 @@ Microsoft 的 authorization code flow 文档也明确：公共客户端（含原
 | 刷新拿到超范围令牌 | 按需要重新登录处理：返回失败并清除本机会话（令牌、账号资料、PKCE 状态与 scope 状态）；失败原因即上面那段提示 | `getAccessTokenInternal` 的失败分支（`:767-799`） |
 | 旧版本留下的、当时记为“检测到写权限范围”的登录 | 管理器创建时以及每次取令牌之前被清除，不会被使用或刷新；取令牌时返回同样的“授权过宽”失败 | `dropOverbroadStoredGrantLocked`（`:936-947`），调用点 `:159-163`、`:628-657` |
 | 旧版本留下的、当时记为“只读已验证”或“未核验”的登录 | 启动时不清除：访问令牌仍有效时照常使用，刷新时若服务端仍返回超范围才被拒绝并清除。经配置备份恢复的登录，范围状态是“未核验” | `dropOverbroadStoredGrantLocked` 只匹配 `WRITE_DETECTED`；`ConfigBackup.kt:265` |
-| 界面 | 新版本里没有任何提交路径会写入“检测到写权限范围”，所以设置页的「授权包含写权限 · 建议重新登录」徽章不会再出现；登录被拒绝的说明以 Snackbar 显示，消失后设置页没有常驻提示 | `SettingsScreen.kt:1261-1287`、`:2203-2204` |
+| 界面 | 新版本里没有任何提交路径会写入“检测到写权限范围”，所以设置页的「授权包含写权限 · 建议重新登录」徽章不会再出现；登录被拒绝的说明以 Snackbar 显示，消失后设置页没有常驻提示 | `SettingsScreen.kt:1270-1296`、`:2212-2213` |
 | 请求方法 | 经过 OneDrive 客户端（Graph 下载与 `/me`）的请求只放行 `GET`，应用拦截器与网络拦截器各一道；令牌端点的 `POST` 走单独的客户端，不受影响 | `GraphReadOnlyInterceptor`（`OneDriveGraphClient.kt:90-103`），装配于 `:627-628` 与 `OneDriveAuthManager.kt:117-118` |
 
 真实账号下服务端是否会回传三项以外的 scope、撤销授权后是否收窄，都没有用真实账号验证。
@@ -370,7 +370,7 @@ Microsoft 的 authorization code flow 文档也明确：公共客户端（含原
 | S-01 | README/PRIVACY/SECURITY 的自填流程与 Microsoft 门户现状一致 | 每次发布前按门户走一遍；菜单改名时更新文档 |
 | S-02 | 错误提示可诊断：`invalid_client`、`AADSTS50011`、账户类型不支持、浏览器不回跳、授权过宽被拒 | 浏览器不回跳与账户类型见 README「C. OneDrive 里的 PDF（可选）」第 4、5 步；`invalid_client`、`AADSTS50011` 与授权过宽目前只在本文 §4.5 有对照，README「常见故障」没有对应条目；不把 OAuth 原始错误码直接暴露给普通用户 |
 | S-03 | 不宣称「开箱即用」；明确写出需要 Azure 注册与约 5–10 分钟 | README 首段/安装段/商店文案一致 |
-| S-04 | 支持成本评估：用户注册失败的主要原因是重定向 URI 与账户类型 | 把 Top 3 失败原因写进 FAQ；保留 `zoterood://oauth/callback` 一键复制（`SettingsScreen.kt:1422-1447`） |
+| S-04 | 支持成本评估：用户注册失败的主要原因是重定向 URI 与账户类型 | 把 Top 3 失败原因写进 FAQ；保留 `zoterood://oauth/callback` 一键复制（`SettingsScreen.kt:1431-1456`） |
 | S-05 | 撤销路径清晰：退出登录只删本地令牌；真正撤销要去 Microsoft 账号页或删除应用注册 | 与 `PRIVACY.md` §10.6、§11.2 一致 |
 
 ### 6.4 发布门（两种方案都适用）
@@ -409,8 +409,8 @@ Microsoft 的 authorization code flow 文档也明确：公共客户端（含原
 | 会话失效与在途丢弃 | `app/src/main/java/io/github/lionelsy/zoteroreader/data/onedrive/OneDriveAuthManager.kt:159-171`、`:385-601`、`:615-819`、`:922-1012` |
 | 授权 URL / 兑换 / 刷新请求体 | `OneDriveAuthManager.kt:255-335`、`:1032-1061` |
 | 清除会话的字段清单 | `app/src/main/java/io/github/lionelsy/zoteroreader/data/prefs/AppPreferences.kt:920-939` |
-| 设置页输入/复制/登录 | `app/src/main/java/io/github/lionelsy/zoteroreader/ui/settings/SettingsScreen.kt:349-350`、`:599-662`、`:1355-1667` |
-| 保存/登录 ViewModel | `app/src/main/java/io/github/lionelsy/zoteroreader/ui/MainViewModel.kt:2727-2877` |
+| 设置页输入/复制/登录 | `app/src/main/java/io/github/lionelsy/zoteroreader/ui/settings/SettingsScreen.kt:352-353`、`:608-671`、`:1364-1676` |
+| 保存/登录 ViewModel | `app/src/main/java/io/github/lionelsy/zoteroreader/ui/MainViewModel.kt:2777-2927` |
 | 回调 Activity 注册 | `app/src/main/AndroidManifest.xml:53-71` |
 | 既有注册步骤 | README「C. OneDrive 里的 PDF（可选）」；浏览器不回跳的处理在同一节第 4 步 |
 | 隐私说明 | `PRIVACY.md` §4（Client ID、授权与令牌）、§10.6 与 §11.2（退出登录与撤销授权） |

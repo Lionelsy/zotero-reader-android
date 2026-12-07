@@ -272,4 +272,19 @@
     <string name="settings_backup_secret_facts_export">备份文件里有已保存的 Zotero API Key 和 OneDrive 的长期刷新令牌（相当于登录状态）。任何拿到这个文件又知道密码的人，都能用其中的 Key 访问你的 Zotero 文库，并以只读方式查看你 OneDrive 里的文件。</string>
     <string name="settings_backup_details_export">备份包含 Zotero API Key、OneDrive 应用 ID、长期刷新令牌和阅读偏好，不含文库和 PDF。文件用 AES-256-GCM 加密，但能否被解开取决于密码：密码太简单可能被猜出，忘记后无法恢复。</string>
     <string name="settings_backup_secret_facts_import">备份文件里有导出时保存的 Zotero API Key 和 OneDrive 的长期刷新令牌（相当于登录状态）。任何拿到这个文件又知道密码的人，都能用其中的 Key 访问备份对应的 Zotero 文库，并以只读方式查看对应 OneDrive 里的文件。</string>
+
+    <!-- 设置页「版本与更新」卡片（H-48）：只在点按钮时检查；不自动检查，不下载，不安装。 -->
+    <string name="settings_update_card_title">版本与更新</string>
+    <string name="settings_update_card_subtitle">当前版本 %1$s（版本号 %2$s）</string>
+    <string name="settings_update_hint">只有点「检查更新」时，应用才会连接 GitHub 读取最新的正式发布；不会自动检查，也不会在应用内下载或安装更新。</string>
+    <string name="settings_update_action_check">检查更新</string>
+    <string name="settings_update_action_releases">打开发布页</string>
+    <string name="settings_update_state_checking">正在检查更新…</string>
+    <string name="settings_update_state_up_to_date">已是最新版本（%1$s）。</string>
+    <string name="settings_update_state_available">有新版本 %1$s。点「打开发布页」下载安装包；安装会覆盖当前版本，安装包必须与当前版本使用同一签名。</string>
+    <string name="settings_update_state_failed_offline">连不上 GitHub（%1$s）。请检查网络后重试，或直接打开发布页。</string>
+    <string name="settings_update_state_failed_rate_limited">GitHub 暂时限制了来自当前网络的请求次数（%1$s）。请稍后再试，或直接打开发布页。</string>
+    <string name="settings_update_state_failed_no_release">GitHub 上还没有正式发布。</string>
+    <string name="settings_update_state_failed_server">GitHub 暂时不可用（%1$s）。请稍后再试，或直接打开发布页。</string>
+    <string name="settings_update_state_failed_unexpected">GitHub 返回的内容无法识别（%1$s）。可以直接打开发布页查看。</string>
 </resources>

@@ -450,7 +450,7 @@ sealed interface MatchOutcome {
 ### 7.2 SAF 特有规则
 
 - 只在 `prefs.localStorageMirrorPath` 以 `content://` 开头时启用（`OneDriveFileManager.kt:583-585`）。
-- 必须持有该 tree URI 的持久读权限；没有权限时返回 null，并记录权限缺失日志，由 UI 提示“重新选择”（`OneDriveFileManager.kt:650-656`、`SettingsScreen.kt:1379`）。
+- 必须持有该 tree URI 的持久读权限；没有权限时返回 null，并记录权限缺失日志，由 UI 提示“重新选择”（`OneDriveFileManager.kt:650-656`、`SettingsScreen.kt:1388`）。
 - 根目录下按 `displayName == safeKey` 且 MIME 为目录查找 key 目录；找不到返回 null（`OneDriveFileManager.kt:658-663`）。
 - 子项先转成 `MatchCandidate`；文件夹、空名、`.` 开头、`size <= 0` 由共用选择器过滤（`OneDriveFileManager.kt:665-670`、`OneDriveGraphClient.kt:353-362`）。
 - 选中后复制到 `pdf_cache/<KEY>/`，使用 `.part` + 原子移动；复用已存在的 staged 文件时校验 size、mtime、可选 MD5（`OneDriveFileManager.kt:695-738`）。不得在用户 SAF 目录写入/改名/删除。
@@ -494,14 +494,14 @@ sealed interface MatchOutcome {
 ### 8.1 展示位置
 
 - 条目详情页的附件卡片：内联失败横幅（`ItemDetailPane.kt:1467-1506`），必须显示标题、原因、期望文件名和动作按钮。
-- 从列表/批注直接打开 PDF 的入口：snackbar 只能作为摘要，必须带“处理”动作打开同一个可恢复面板；不得只显示一句消息（现状 `MainViewModel.kt:1960-1978` 对非认证错误只发普通 snackbar）。
+- 从列表/批注直接打开 PDF 的入口：snackbar 只能作为摘要，必须带“处理”动作打开同一个可恢复面板；不得只显示一句消息（现状 `MainViewModel.kt:1979-1997` 对非认证错误只发普通 snackbar）。
 - 阅读器内的附件切换失败：保留“切换附件失败”前缀，并附同样的动作。
 
 ### 8.2 三个动作（必须同时提供可发现入口）
 
 | 动作 | 行为 | 现有基础 |
 |---|---|---|
-| **重新选择** | 打开设置并定位到 OneDrive 段；若配置了 SAF 本地镜像，直接触发“重新选择文件夹”的 `OpenDocumentTree` 流程 | `SettingsFocus.ONEDRIVE`、`openSettingsFor`、`SettingsScreen.kt:1458` |
+| **重新选择** | 打开设置并定位到 OneDrive 段；若配置了 SAF 本地镜像，直接触发“重新选择文件夹”的 `OpenDocumentTree` 流程 | `SettingsFocus.ONEDRIVE`、`openSettingsFor`、`SettingsScreen.kt:1467` |
 | **改名后重试** | 展示期望文件名与复制按钮；提示用户在 Zotero 桌面端/OneDrive 中把文件改成该名并同步；点击“重试”调用 `redownloadAttachment(attachment)` | `redownloadAttachment` 已存在（`OneDriveFileManager.kt:551-567`） |
 | **手动指定** | 请求 `/children` 并把合格候选（名称、大小、修改时间、PDF 标记）列给用户；用户选定后下载该 item，并记录“手动匹配”绑定 | **现状无此 UI/数据模型**，见 §13 |
 

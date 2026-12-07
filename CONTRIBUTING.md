@@ -56,7 +56,7 @@ bash scripts/license-check.sh --runner gradle
 
 ## 测试要求
 
-- JVM 测试位于 `app/src/test/`（JUnit 4、OkHttp MockWebServer、`sqlite-jdbc` 用于迁移测试）；上面的 Docker 命令、Wrapper 命令和 `check.yml` 跑的都是这一组。规模以实际统计为准：2026-12-06 按仓库主人选定的方案实现 H-42、H-46、H-47 之后的完整门禁是 106 个测试类、883 个用例（`docs/quality-backlog.md`「门禁记录」）；当前数量用 `grep -rho '@Test\b' app/src/test | wc -l` 复核。
+- JVM 测试位于 `app/src/test/`（JUnit 4、OkHttp MockWebServer、`sqlite-jdbc` 用于迁移测试）；上面的 Docker 命令、Wrapper 命令和 `check.yml` 跑的都是这一组。规模以实际统计为准：2026-12-07 实现 H-48 的检查更新之后的完整门禁是 112 个测试类、926 个用例（`docs/quality-backlog.md`「门禁记录」）；当前数量用 `grep -rho '@Test\b' app/src/test | wc -l` 复核。
 - 仪器测试位于 `app/src/androidTest/`，当前有 3 个测试类、9 个 `@Test`：`MigrationInstrumentedTest`、`SecretStoreInstrumentedTest`、`OnboardingSmokeTest`。它们需要宿主机 JDK 17 + Android SDK 35 和一台设备或模拟器，入口是 `./gradlew :app:connectedDebugAndroidTest`；Docker 镜像里没有模拟器，`docker-build.sh` 默认只编译 `:app:assembleDebugAndroidTest`、不执行，两个 CI 工作流也不包含任何 `androidTest` 任务。这 3 个类在仓库里没有任何在设备上执行的记录，也没有设备验证结论。`SecretStoreInstrumentedTest` 会删除目标应用的加密凭据、普通偏好和默认主密钥别名（见该类注释），只能在没有真实 Key 和 OneDrive 登录的测试设备上运行。
 - 没有设备时，设备项需要在 PR 中标注“未覆盖”；不要把 JVM 测试通过写成设备验证通过。
 - 新增行为或修复缺陷必须带对应测试；不得删除测试、添加 `@Ignore`、放宽断言或跳过失败用例来让结果变绿。
@@ -85,6 +85,7 @@ bash scripts/license-check.sh --runner gradle
 
 - **Zotero 只读**：只允许 `GET`；不要新增写端点。保留 `ZoteroReadOnlyHeaderInterceptor`、`ZoteroHostPinInterceptor` 和禁用重定向的设置。
 - **OneDrive 最小权限**：scope 保持 `Files.Read User.Read offline_access`；不要引入 `client_secret`；保留 PKCE、`state` 恒定时间比较与一次性消费。令牌响应里出现这三项以外的任何 scope 都按超范围处理：不保存、不使用（`OneDriveAuthManager.executeTokenRequest`）；经过 OneDrive 客户端的请求只放行 `GET`（`GraphReadOnlyInterceptor`，应用拦截器与网络拦截器各一道），不要为了新增调用点而移除它。
+- **更新检查只读且手动**：`data/updates/` 的 GitHub 客户端只允许 `GET`、锁定 `api.github.com` 并要求 HTTPS、不跟随重定向、不带任何凭据；保留 `GitHubReadOnlyHeaderInterceptor` 与 `GitHubHostPinInterceptor`。不要加自动检查、后台检查、应用内下载或安装（`docs/decisions.md` H-48）；返回的发布信息只当数据读，发布页地址由仓库名和解析通过的版本号拼出。隐私政策源文本 `PRIVACY.md` 改动后，随包副本按“去掉每行开头的标题井号”重新生成（`AppUpdateContractTest` 会比对）。
 - **清单安全项**：不要打开 `allowBackup` / `fullBackupContent`，不要开启明文流量，不要把用户证书加入信任锚，保持 `FileProvider` 非导出且路径受限。清单当前只声明 4 个平台权限（`INTERNET`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC`、`POST_NOTIFICATIONS`，`app/src/main/AndroidManifest.xml:5-8`）；新增 `uses-permission` 前先确认必要，并同步更新 `PRIVACY.md` 与随包副本 `app/src/main/assets/privacy_policy.txt`。
 - **笔记 WebView**：不要启用 JavaScript、文件/内容访问、网络加载；不要放宽 HTML 清洗或 CSP。
 - **日志与崩溃记录**：不得写入 API Key、token、PKCE verifier、`state` 或完整文库内容；新增敏感字段时同步更新 `SecretRedactor` / `CrashSanitizer`。

@@ -220,16 +220,16 @@ adb shell pm path io.github.lionelsy.zoteroreader
 
 | ID | 代码与测试文件（行号以 2026-12-04 工作区为准） |
 |---|---|
-| REG-01 | `MainViewModel.kt:1712-1734`；`ui/pdf/PdfReaderLogic.kt:375-416`；`ui/detail/ItemDetailPane.kt:626-656`；`ui/pdf/PdfViewerScreen.kt:3011-3055`；`AnnotationJumpOwnershipRegressionTest.kt:34-150`；`DetailAnnotationWiringContractTest.kt:38-133` |
-| REG-02 | `MainViewModel.kt:218-341,1713-1719`；`MainScreen.kt:815-822`；`ItemDetailPane.kt:190-204,2431-2497`；`DetailSelectionKeyTest.kt:29-74`；`DetailAnnotationWiringContractTest.kt:136-173` |
-| REG-03 | `ReaderRequestCoordinatorTest.kt:24-110`；`ReaderRequestCancellationTest.kt:32-255`；`MainViewModel.kt:1937-2114,2168-2180`；`PdfViewerScreen.kt:857-874` |
-| REG-04 | `OneDriveFileManager.kt:144-216,3049-3096`；`MainViewModel.kt:2617-2685`；`SettingsScreen.kt:1659-1769`；`LocalMirrorGrantPolicyTest.kt:18-86`；`LocalMirrorConnectionTruthRegressionTest.kt:27-232`；`PdfSwitchLifecycleContractTest.kt:138-179` |
-| REG-05 | `PdfCacheManager.kt:80-184,194-207`；`MainViewModel.kt:3127-3194`；`OfflineTruthTest.kt:49-186`；`OfflineCacheTruthRegressionTest.kt:70-216`；`PdfSwitchLifecycleContractTest.kt:181-203` |
+| REG-01 | `MainViewModel.kt:1731-1753`；`ui/pdf/PdfReaderLogic.kt:375-416`；`ui/detail/ItemDetailPane.kt:626-656`；`ui/pdf/PdfViewerScreen.kt:3011-3055`；`AnnotationJumpOwnershipRegressionTest.kt:34-150`；`DetailAnnotationWiringContractTest.kt:38-133` |
+| REG-02 | `MainViewModel.kt:220-343,1732-1738`；`MainScreen.kt:815-822`；`ItemDetailPane.kt:190-204,2431-2497`；`DetailSelectionKeyTest.kt:29-74`；`DetailAnnotationWiringContractTest.kt:136-173` |
+| REG-03 | `ReaderRequestCoordinatorTest.kt:24-110`；`ReaderRequestCancellationTest.kt:32-255`；`MainViewModel.kt:1956-2133,2187-2199`；`PdfViewerScreen.kt:857-874` |
+| REG-04 | `OneDriveFileManager.kt:144-216,3049-3096`；`MainViewModel.kt:2667-2735`；`SettingsScreen.kt:1668-1778`；`LocalMirrorGrantPolicyTest.kt:18-86`；`LocalMirrorConnectionTruthRegressionTest.kt:27-232`；`PdfSwitchLifecycleContractTest.kt:138-179` |
+| REG-05 | `PdfCacheManager.kt:80-184,194-207`；`MainViewModel.kt:3177-3244`；`OfflineTruthTest.kt:49-186`；`OfflineCacheTruthRegressionTest.kt:70-216`；`PdfSwitchLifecycleContractTest.kt:181-203` |
 | REG-06 | `OneDriveGraphClient.kt:260-450,1059`；`OneDriveFileManager.kt:99,2469`；`AttachmentNameMatcherStrictTest.kt:38-201`；`StemSimilarityRefusalRegressionTest.kt:38-188` |
-| REG-07 | `PdfAccessibilityContractTest.kt:45-384`；`PdfViewerScreen.kt:1520,2128-2441`；`ui/theme/Theme.kt:180`；`MainScreen.kt:423,443,1295-1353` |
+| REG-07 | `PdfAccessibilityContractTest.kt:45-384`；`PdfViewerScreen.kt:1520,2128-2441`；`ui/theme/Theme.kt:180`；`MainScreen.kt:423,443,1299-1357` |
 | REG-08 | `MainScreen.kt:134-242`；`AdaptiveLayoutPolicyTest.kt:28-331`；`PdfSplitPaneStateTest.kt:135-139` |
 | REG-09 | `PdfViewerScreen.kt:303-356,439-473,636-643,881-885,2996-3055`；`PdfSplitPaneStateTest.kt:28-369` |
-| REG-10 | `MainScreen.kt:157-178`；`ItemDetailPane.kt:1029-1070`；`SettingsScreen.kt:3240-3253`；`PdfViewerScreen.kt:1520,2425-2441`；`NoteWebView.kt:102-111,572-573`；`PdfAccessibilityContractTest.kt:306-339`；`AdaptiveLayoutPolicyTest.kt:194-204` |
+| REG-10 | `MainScreen.kt:157-178`；`ItemDetailPane.kt:1029-1070`；`SettingsScreen.kt:3274-3287`；`PdfViewerScreen.kt:1520,2425-2441`；`NoteWebView.kt:102-111,572-573`；`PdfAccessibilityContractTest.kt:306-339`；`AdaptiveLayoutPolicyTest.kt:194-204` |
 | REG-11 | `ConfigBackup.kt`（`planImport`、`ConfigBackupImportStep`）；`ConfigBackupTest.kt`；`ConfigBackupImportStepTest.kt`；`SettingsScreen.kt`（`ConfigBackupCard`）；`MainViewModel.kt`（`inspectConfigBackup`、`applyConfigBackup`）。2026-12-04 体检后这两步改为先确认再清除，原先的行号已失效 |
 
 > 这些文件/行号只用于解释“预期从哪来”，**不构成执行结果**；对应 JVM 测试本轮没有运行（未执行 `./gradlew testDebugUnitTest`），也没有任何真机观察。
@@ -359,7 +359,7 @@ adb shell am kill io.github.lionelsy.zoteroreader
 adb shell am start -W -n io.github.lionelsy.zoteroreader/.MainActivity
 ```
 
-预期：安全回到列表，不崩溃；已写入的 `lastReadPage` 保留（`MainViewModel.kt:1631-1650` 在翻页时写入）。不要假设进程死亡后 PDF 阅读器会自动恢复到原页；当前阅读器状态由 ViewModel 持有，进程死亡后的行为要以实际观察为准。
+预期：安全回到列表，不崩溃；已写入的 `lastReadPage` 保留（`MainViewModel.kt:1650-1669` 在翻页时写入）。不要假设进程死亡后 PDF 阅读器会自动恢复到原页；当前阅读器状态由 ViewModel 持有，进程死亡后的行为要以实际观察为准。
 
 ### 5.7 增补回归执行顺序（手工）
 

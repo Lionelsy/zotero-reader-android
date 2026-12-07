@@ -429,9 +429,9 @@ app/src/main/java/io/github/lionelsy/zoteroreader/ui/sidebar/FirstRunGuideCard.k
 | 输入/状态 | 预期提示（原文） | 恢复 |
 | :--- | :--- | :--- |
 | 不是 `zoterood://oauth/callback` 开头 | 「没有识别到登录链接：请粘贴以 zoterood://oauth/callback 开头的完整地址」（`OneDriveAuthManager.kt`、`MainViewModel.kt`） | 回到浏览器复制正确链接；或改用换浏览器 |
-| 没有进行中的登录 / 已超过 10 分钟 | 「没有进行中的 OneDrive 登录，或已超过 10 分钟。请先点「登录 OneDrive」，再粘贴最新的链接」（`ZoteroOdApp.kt:66-67`） | 先点「登录 OneDrive」发起新会话，再粘贴最新链接 |
-| 超过 10 分钟 TTL | 「本次登录已超过 10 分钟，请重新点击「登录 OneDrive」后再试」（`ZoteroOdApp.kt:68-69`） | 重新登录；不要复用旧链接 |
-| 旧链接/别的会话/state 缺失或不匹配 | 「链接与本次登录不匹配（可能复制了旧的链接）。请重新点击「登录 OneDrive」，完成后立即复制最新地址」（`ZoteroOdApp.kt:70-71`） | 重新登录，复制最新地址；旧链接作废 |
+| 没有进行中的登录 / 已超过 10 分钟 | 「没有进行中的 OneDrive 登录，或已超过 10 分钟。请先点「登录 OneDrive」，再粘贴最新的链接」（`ZoteroOdApp.kt:68-69`） | 先点「登录 OneDrive」发起新会话，再粘贴最新链接 |
+| 超过 10 分钟 TTL | 「本次登录已超过 10 分钟，请重新点击「登录 OneDrive」后再试」（`ZoteroOdApp.kt:70-71`） | 重新登录；不要复用旧链接 |
+| 旧链接/别的会话/state 缺失或不匹配 | 「链接与本次登录不匹配（可能复制了旧的链接）。请重新点击「登录 OneDrive」，完成后立即复制最新地址」（`ZoteroOdApp.kt:72-73`） | 重新登录，复制最新地址；旧链接作废 |
 | 链接里没有 `code` | 「登录结果里没有授权码，请复制完整的链接后重试」（`OneDriveAuthManager.kt`） | 说明浏览器没交出授权码；此失败会消费当前 PKCE 会话，需重新登录；或改用本地 SAF |
 
 安全要求：
