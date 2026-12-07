@@ -630,6 +630,7 @@ fun MainScreen(
         val listPaneContent: @Composable (Modifier, WorkspaceLayout) -> Unit = { paneModifier, workspace ->
             val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
             val appliedSearchQuery by viewModel.appliedSearchQuery.collectAsStateWithLifecycle()
+            val searchMatchedAuthors by viewModel.searchMatchedAuthors.collectAsStateWithLifecycle()
             val sortOrder by viewModel.sortOrder.collectAsStateWithLifecycle()
             // Rows and the filter/search they were loaded for arrive in one value, and the scroll
             // reset below keys on that value: never on the filter alone, which changes before its
@@ -774,6 +775,7 @@ fun MainScreen(
                 itemListState = itemListState,
                 noteListState = noteListState,
                 appliedSearchQuery = appliedSearchQuery,
+                searchMatchedAuthors = searchMatchedAuthors,
                 contentLoaded = listContentLoaded,
                 syncState = syncState,
                 syncStateLoaded = syncStateLoaded,

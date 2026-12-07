@@ -839,6 +839,18 @@ class AppPreferences internal constructor(
         }
 
     /**
+     * True once the one-time full FTS rebuild that fills `item_fts.creatorsText` has run after the
+     * v4 schema upgrade. Written durably after a successful rebuild (or when there is no library
+     * to rebuild, which is the fresh-install case: the first sync indexes creatorsText itself), so
+     * later launches do not repeat it. Clear-all removes it with the library it described.
+     */
+    var ftsCreatorsRebuiltForV4: Boolean
+        get() = generalStore.getBoolean(KEY_FTS_CREATORS_REBUILT_V4, false)
+        set(value) {
+            generalStore.putBooleanDurable(KEY_FTS_CREATORS_REBUILT_V4, value)
+        }
+
+    /**
      * Collection-tree keys the user explicitly collapsed. Persisted (general, non-sensitive
      * prefs) so the sidebar expansion state survives process death; effective expansion is
      * `defaults - collapsed + pinned` (see `CollectionExpansion`).
@@ -993,6 +1005,10 @@ class AppPreferences internal constructor(
             KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH,
             // The list order belongs to the library being deleted; the next one starts default.
             KEY_ITEM_SORT_ORDER,
+            // Likewise the record that says the v4 creator index was already rebuilt: a fresh
+            // library is indexed from scratch by its first sync, and a later upgrade must not be
+            // skipped because the old library's marker survived.
+            KEY_FTS_CREATORS_REBUILT_V4,
             KEY_ONEDRIVE_CLIENT_ID,
             KEY_ONEDRIVE_BASE_PATH,
             KEY_LOCAL_STORAGE_MIRROR_PATH,
@@ -1180,6 +1196,7 @@ class AppPreferences internal constructor(
         private const val KEY_CACHE_LIMIT_BYTES = "cache_limit_bytes"
         private const val KEY_SHOW_AUTO_TAGS = "show_auto_tags"
         private const val KEY_ITEM_SORT_ORDER = "item_sort_order"
+        private const val KEY_FTS_CREATORS_REBUILT_V4 = "fts_creators_rebuilt_v4"
         private const val KEY_PDF_NIGHT_INVERT = "pdf_night_invert"
         private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
         private const val KEY_COLLAPSED_COLLECTION_KEYS = "collapsed_collection_keys"

@@ -570,6 +570,7 @@ class LibraryDatabaseAndQueryStressTest {
                 key = "ITEMA",
                 itemType = "journalArticle",
                 title = "Alpha world",
+                creatorsJson = """[{"creatorType": "author", "firstName": "Seungwoo", "lastName": "Shin"}]""",
                 creatorsSummary = "Author A",
                 publicationTitle = "Venue A",
                 abstractNote = "abstract a"
@@ -578,6 +579,7 @@ class LibraryDatabaseAndQueryStressTest {
                 key = "ITEMB",
                 itemType = "journalArticle",
                 title = "Beta model",
+                creatorsJson = """[{"creatorType": "author", "firstName": "Minsoo", "lastName": "Kim"}]""",
                 creatorsSummary = "Author B",
                 publicationTitle = "Venue B",
                 abstractNote = "abstract b"
@@ -586,6 +588,7 @@ class LibraryDatabaseAndQueryStressTest {
                 key = "ITEMC",
                 itemType = "journalArticle",
                 title = "Gamma",
+                creatorsJson = """[{"creatorType": "author", "firstName": "伟", "lastName": "王"}]""",
                 creatorsSummary = "Author C",
                 publicationTitle = "Venue C",
                 abstractNote = "abstract c"
@@ -632,6 +635,15 @@ class LibraryDatabaseAndQueryStressTest {
         assertTrue(incremental.getValue("ITEMA").title.contains("revised"))
         assertTrue(incremental.getValue("ITEMA").tagsText.contains("tag4"))
         assertTrue(incremental.getValue("ITEMA").notesText.contains("updated marker"))
+        assertEquals(
+            "the full and incremental rebuilds must index the same author spellings",
+            "Seungwoo Shin Shin, Seungwoo",
+            incremental.getValue("ITEMA").creatorsText
+        )
+        assertTrue(
+            "the unspaced Chinese name must be indexed",
+            incremental.getValue("ITEMC").creatorsText.contains("王伟")
+        )
         assertFalse("A trashed item must lose its FTS row", incremental.containsKey("ITEMB"))
         assertTrue(incremental.getValue("ITEMC").notesText.contains("gamma fresh note"))
     }
@@ -809,7 +821,7 @@ class LibraryDatabaseAndQueryStressTest {
     }
 
     @Test
-    fun migration3To4_isRegisteredAndCreatesOnlyThePairTable() {
+    fun migration3To4_addsThePairTableAndRebuildsFtsWithCreatorsText() {
         assertTrue(AppDatabase.ALL_MIGRATIONS.contains(AppDatabase.MIGRATION_3_4))
         assertEquals(3, AppDatabase.MIGRATION_3_4.startVersion)
         assertEquals(4, AppDatabase.MIGRATION_3_4.endVersion)
@@ -833,22 +845,61 @@ class LibraryDatabaseAndQueryStressTest {
 
         AppDatabase.MIGRATION_3_4.migrate(recordingDb)
 
-        assertEquals("MIGRATION_3_4 must execute exactly 1 statement", 1, executedSql.size)
-        val createTable = executedSql.single()
+        assertEquals("MIGRATION_3_4 must execute exactly 4 statements", 4, executedSql.size)
         assertEquals(
             "CREATE TABLE IF NOT EXISTS `bilingual_pairs` (" +
                 "`itemKey` TEXT NOT NULL, " +
                 "`originalAttachmentKey` TEXT, " +
                 "`bilingualAttachmentKey` TEXT, " +
                 "PRIMARY KEY(`itemKey`))",
-            createTable
+            executedSql[0]
+        )
+        assertEquals("DROP TABLE IF EXISTS `item_fts`", executedSql[1])
+        assertTrue(
+            executedSql[2].startsWith("CREATE VIRTUAL TABLE IF NOT EXISTS `item_fts` USING FTS4(")
+        )
+        assertTrue(executedSql[2].contains("`creatorsText` TEXT NOT NULL"))
+        assertTrue(executedSql[2].contains("notindexed=`itemKey`"))
+        assertFalse(executedSql[2].contains("NOT INDEXED"))
+        assertTrue(executedSql[3].startsWith("INSERT INTO `item_fts`"))
+        assertTrue(
+            "the refill must write the new column as an empty string",
+            executedSql[3].contains("`creatorsText`") &&
+                executedSql[3].contains("SELECT i.`key`, i.title, i.creatorsSummary, '', i.publicationTitle")
+        )
+        assertTrue(executedSql[3].contains("WHERE i.deleted = 0 AND i.isTrashed = 0"))
+        assertTrue(
+            "Migration notes backfill must trim each segment exactly like the Kotlin builder",
+            executedSql[3].contains("TRIM(n.title || ' ' || n.plainText)")
+        )
+        assertFalse(
+            "Per-note 16k truncation diverges from buildBoundedFtsNotesText",
+            executedSql[3].contains("SUBSTR(plainText, 1, 16000)")
+        )
+
+        // Exactly one DROP, and it may only target the derived FTS index.
+        val drops = executedSql.filter { it.uppercase().contains("DROP ") }
+        assertEquals(1, drops.size)
+        assertTrue(drops.single().contains("`item_fts`"))
+
+        val protectedTables = listOf(
+            "items", "attachments", "notes", "annotations",
+            "collections", "item_tags", "item_collections", "sync_state"
         )
         for (sql in executedSql) {
             val upper = sql.uppercase()
-            assertFalse("Migration must never drop tables: $sql", upper.contains("DROP "))
-            assertFalse("Migration must never delete rows: $sql", upper.contains("DELETE "))
             assertFalse("Migration must never alter tables: $sql", upper.contains("ALTER "))
-            assertFalse("Migration must never update rows: $sql", upper.startsWith("UPDATE"))
+            assertFalse(
+                "Migration must never delete user rows: $sql",
+                upper.startsWith("DELETE") || (upper.contains("DELETE FROM") && !sql.contains("item_fts"))
+            )
+            assertFalse("Migration must never update user rows: $sql", upper.startsWith("UPDATE"))
+            for (table in protectedTables) {
+                assertFalse(
+                    "Migration must not remove $table: $sql",
+                    upper.contains("DROP TABLE IF EXISTS `$table`")
+                )
+            }
         }
     }
 
@@ -919,6 +970,10 @@ class LibraryDatabaseAndQueryStressTest {
                 "`itemKey` TEXT NOT NULL, `originalAttachmentKey` TEXT, " +
                     "`bilingualAttachmentKey` TEXT, PRIMARY KEY(`itemKey`)"
             )
+        )
+        assertTrue(
+            "4.json must record the creatorsText column of the rebuilt FTS table",
+            json.contains("`creatorsText` TEXT NOT NULL")
         )
 
         // The recorded identity hash must match the hash written by the setup query.
@@ -1208,9 +1263,9 @@ class LibraryDatabaseAndQueryStressTest {
 
         override fun observeItemListRowsByTag(tag: String): Flow<List<ItemListRow>> = flowOf(emptyList())
 
-        override fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemListRow>> = flowOf(emptyList())
+        override fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemSearchListRow>> = flowOf(emptyList())
 
-        override fun searchItemListRowsLike(pattern: String): Flow<List<ItemListRow>> = flowOf(emptyList())
+        override fun searchItemListRowsLike(pattern: String): Flow<List<ItemSearchListRow>> = flowOf(emptyList())
 
         override fun observeAllNoteSummaries(): Flow<List<NoteSummaryRow>> =
             flowOf(
@@ -1425,6 +1480,7 @@ class LibraryDatabaseAndQueryStressTest {
                     key = it.key,
                     title = it.title,
                     creatorsSummary = it.creatorsSummary,
+                    creatorsJson = it.creatorsJson,
                     publicationTitle = it.publicationTitle,
                     abstractNote = it.abstractNote.take(8_000)
                 )
@@ -1457,6 +1513,7 @@ class LibraryDatabaseAndQueryStressTest {
                         key = it.key,
                         title = it.title,
                         creatorsSummary = it.creatorsSummary,
+                        creatorsJson = it.creatorsJson,
                         publicationTitle = it.publicationTitle,
                         abstractNote = it.abstractNote.take(8_000)
                     )

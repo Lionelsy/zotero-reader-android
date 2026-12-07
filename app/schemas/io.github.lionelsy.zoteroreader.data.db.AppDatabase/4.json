@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 4,
-    "identityHash": "e1e5856ee24ae9b9f72ac22876acfb43",
+    "identityHash": "cc613113d5bd914d48d6420613b011a9",
     "entities": [
       {
         "tableName": "collections",
@@ -860,7 +860,7 @@
         },
         "contentSyncTriggers": [],
         "tableName": "item_fts",
-        "createSql": "CREATE VIRTUAL TABLE IF NOT EXISTS `${TABLE_NAME}` USING FTS4(`itemKey` TEXT NOT NULL, `title` TEXT NOT NULL, `creatorsSummary` TEXT NOT NULL, `publicationTitle` TEXT NOT NULL, `abstractNote` TEXT NOT NULL, `tagsText` TEXT NOT NULL, `notesText` TEXT NOT NULL, notindexed=`itemKey`)",
+        "createSql": "CREATE VIRTUAL TABLE IF NOT EXISTS `${TABLE_NAME}` USING FTS4(`itemKey` TEXT NOT NULL, `title` TEXT NOT NULL, `creatorsSummary` TEXT NOT NULL, `creatorsText` TEXT NOT NULL, `publicationTitle` TEXT NOT NULL, `abstractNote` TEXT NOT NULL, `tagsText` TEXT NOT NULL, `notesText` TEXT NOT NULL, notindexed=`itemKey`)",
         "fields": [
           {
             "fieldPath": "itemKey",
@@ -877,6 +877,12 @@
           {
             "fieldPath": "creatorsSummary",
             "columnName": "creatorsSummary",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "creatorsText",
+            "columnName": "creatorsText",
             "affinity": "TEXT",
             "notNull": true
           },
@@ -998,7 +1004,7 @@
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'e1e5856ee24ae9b9f72ac22876acfb43')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'cc613113d5bd914d48d6420613b011a9')"
     ]
   }
 }

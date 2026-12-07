@@ -47,8 +47,12 @@ class QueryListWiringTest {
         assertTrue(
             "a non-empty notes query must go through the full-text DAO query",
             viewModel.contains(
-                "libraryDao.searchNoteSummaries(LibraryQueryHelpers.buildLikePattern(query))"
+                "libraryDao.searchNoteSummaries(LibraryQueryHelpers.buildLikePattern(term))"
             )
+        )
+        assertTrue(
+            "a multi-word notes query must be split into per-word SQL passes",
+            viewModel.contains("LibraryQueryHelpers.splitSearchTerms(query)")
         )
         assertFalse(
             "the old in-memory preview filter must be gone (it silently missed text past 500)",
@@ -59,14 +63,31 @@ class QueryListWiringTest {
     @Test
     fun literatureSearchKeepsTheExistingFtsPlusLikeSemantics() {
         val viewModel = source("ui/MainViewModel.kt")
-        val block = blockBetween(
+        val combined = blockBetween(
             viewModel,
             "    private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {",
             "    private fun formatAttachmentError("
         )
-        assertTrue("title search must keep the FTS branch", block.contains("libraryDao.searchItemListRowsFts(ftsQuery)"))
-        assertTrue("search must keep the LIKE fallback branch", block.contains("libraryDao.searchItemListRowsLike(likePattern)"))
-        assertTrue("both branches must still be merged", block.contains("combine(ftsFlow, likeFlow)"))
+        assertTrue("title search must keep the FTS branch", combined.contains("libraryDao.searchItemListRowsFts(ftsQuery)"))
+        assertTrue("both branches must still be merged", combined.contains("combine(ftsFlow, likeFlow)"))
+        assertTrue(
+            "the LIKE branch must be the word-split fallback",
+            combined.contains("likeRowsForTerms(LibraryQueryHelpers.splitSearchTerms(safeQuery))")
+        )
+
+        val like = blockBetween(
+            viewModel,
+            "    private fun likeRowsForTerms(terms: List<String>): Flow<List<ItemSearchListRow>> {",
+            "    private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {"
+        )
+        assertTrue(
+            "each LIKE word must stay a single-parameter DAO query",
+            like.contains("libraryDao.searchItemListRowsLike(LibraryQueryHelpers.buildLikePattern(term))")
+        )
+        assertTrue(
+            "the per-word results must be intersected by item key",
+            like.contains("LibraryQueryHelpers.intersectByKey(results.toList()) { it.item.key }")
+        )
     }
 
     @Test

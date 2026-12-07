@@ -356,6 +356,31 @@ class AppPreferencesClearTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // The once-only creatorsText rebuild marker
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun ftsCreatorsRebuildMarker_survivesANewProcessAndIsRemovedByClearAll() {
+        val store = InMemoryGeneralPrefsStore()
+        val prefs = AppPreferences.createForTesting(generalStore = store, strings = strings)
+        prefs.ftsCreatorsRebuiltForV4 = true
+
+        assertTrue(
+            "the marker must survive process death, or every launch rebuilds the index",
+            AppPreferences.createForTesting(generalStore = store, strings = strings)
+                .ftsCreatorsRebuiltForV4
+        )
+
+        val result = prefs.clearAllSecrets()
+
+        assertTrue(result.isSuccess)
+        assertFalse(
+            "a cleared library must rebuild creatorsText from its next sync",
+            prefs.ftsCreatorsRebuiltForV4
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Ordinary clear: credentials + UI snapshot wiped, non-sensitive preferences preserved
     // ---------------------------------------------------------------------------------------
 

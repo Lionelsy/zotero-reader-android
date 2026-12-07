@@ -38,6 +38,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
@@ -81,11 +83,13 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -160,6 +164,9 @@ fun ItemListPane(
     // Debounced query used for the breadcrumb and empty-state wording, so the title does not
     // flicker on every keystroke. Defaults to the raw query for callers that do not debounce.
     appliedSearchQuery: String = searchQuery,
+    // Authors a search hit matched that `creatorsSummary` cannot show, keyed by item key (see
+    // `CreatorNames.matchedHiddenAuthor`). Hosts that do not compute it pass nothing.
+    searchMatchedAuthors: Map<String, String> = emptyMap(),
     // False until the projection backing the current view has emitted once (cold-start skeleton).
     contentLoaded: Boolean = true,
     // Persisted sync state for wording such as "first sync" / "last synced"; see SyncCopy.
@@ -175,6 +182,9 @@ fun ItemListPane(
     val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
     val isNotesView = activeFilter is NavigationFilter.AllNotes
+    // The label belongs to a search only: rows from the previous term can still be on screen for
+    // a frame after the query is cleared, so the query gates the map instead of the map alone.
+    val matchedAuthors = if (appliedSearchQuery.isBlank()) emptyMap() else searchMatchedAuthors
     // "Recently Read" is preordered by recency and applyOrder never re-sorts it: a sort menu there
     // would only move the list to its top. Search results are sorted, so the choice comes back.
     val sortChoiceAvailable = offersSortChoice(activeFilter, appliedSearchQuery)
@@ -354,6 +364,7 @@ fun ItemListPane(
                             item = item,
                             manualTags = stableTags,
                             noteCount = noteCountsByItem[item.key] ?: 0,
+                            matchedAuthor = matchedAuthors[item.key],
                             selected = isSelected,
                             onClick = { onItemClick(item) }
                         )
@@ -382,6 +393,9 @@ private fun ListTopBar(
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
+    // Search applies as the user types (debounced); the IME action only needs to dismiss the
+    // keyboard so the results are not covered.
+    val keyboardController = LocalSoftwareKeyboardController.current
     // Hoisted out of the semantics lambda: it is not a composable scope.
     val searchAccessibilityLabel = if (isNotesView) {
         stringResource(R.string.sidebar_list_search_accessibility_notes)
@@ -483,6 +497,10 @@ private fun ListTopBar(
                             value = searchQuery,
                             onValueChange = onSearchQueryChange,
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = { keyboardController?.hide() }
+                            ),
                             textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
                             cursorBrush = SolidColor(colors.primary),
                             modifier = Modifier
@@ -985,6 +1003,7 @@ private fun PaperListCard(
     item: ItemListRow,
     manualTags: List<String>,
     noteCount: Int,
+    matchedAuthor: String?,
     selected: Boolean,
     onClick: () -> Unit
 ) {
@@ -994,6 +1013,9 @@ private fun PaperListCard(
     // Hoisted: the semantics blocks below are not composable scopes.
     val unreadDescription = stringResource(R.string.sidebar_list_item_unread)
     val cachedPdfDescription = stringResource(R.string.sidebar_list_cached_pdf_accessibility)
+    val matchedAuthorLabel = matchedAuthor?.let {
+        stringResource(R.string.sidebar_list_search_matched_author, it)
+    }
 
     val cardBg = if (selected) extended.selectedCardBackground else colors.surface
     val cardBorder = if (selected) extended.selectedCardBorder else extended.hairlineDivider
@@ -1054,15 +1076,17 @@ private fun PaperListCard(
                 )
             }
 
-            // Metadata Line: First Author · Year · Venue/Publication
-            val metaLine = buildMetadataLine(item)
+            // Metadata Line: First Author · Year · Venue/Publication · matched author (search only)
+            val metaLine = buildMetadataLine(item, matchedAuthorLabel)
             if (metaLine.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(5.dp))
                 Text(
                     text = metaLine,
                     style = MaterialTheme.typography.bodySmall.tabular(),
                     color = colors.onSurfaceVariant,
-                    maxLines = 1,
+                    // A second line keeps the matched author visible when the summary and venue
+                    // already fill the first one; without a search it stays a single line.
+                    maxLines = if (matchedAuthorLabel == null) 1 else 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -1478,8 +1502,8 @@ private fun ListSkeleton(modifier: Modifier = Modifier) {
     }
 }
 
-private fun buildMetadataLine(item: ItemListRow): String {
-    val parts = ArrayList<String>(3)
+private fun buildMetadataLine(item: ItemListRow, matchedAuthorLabel: String?): String {
+    val parts = ArrayList<String>(4)
     val shortAuthor = item.creatorsSummary.trim()
     if (shortAuthor.isNotEmpty()) {
         parts.add(shortAuthor)
@@ -1493,6 +1517,10 @@ private fun buildMetadataLine(item: ItemListRow): String {
     val venue = item.publicationTitle.trim()
     if (venue.isNotEmpty()) {
         parts.add(venue)
+    }
+    // The label is passed in built so the format placeholder stays in the string resources.
+    if (!matchedAuthorLabel.isNullOrEmpty()) {
+        parts.add(matchedAuthorLabel)
     }
     return parts.joinToString(" · ")
 }

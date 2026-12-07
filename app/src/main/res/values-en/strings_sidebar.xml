@@ -219,6 +219,7 @@
     <string name="sidebar_list_search_title_notes">Search in notes for \"%1$s\"</string>
     <string name="sidebar_list_search_title_with_filter">Search in the whole library for \"%1$s\" · Current: %2$s</string>
     <string name="sidebar_list_search_title">Search for \"%1$s\"</string>
+    <string name="sidebar_list_search_matched_author">Matched: %1$s</string>
     <string name="sidebar_list_action_back_to_all">Back to all</string>
     <string name="sidebar_list_action_retry">Retry</string>
     <string name="sidebar_list_action_abandon_refetch">Discard re-fetch</string>

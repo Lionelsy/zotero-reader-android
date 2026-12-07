@@ -423,7 +423,7 @@ abstract class LibraryDao {
         SELECT items.`key`, items.itemType, items.title, items.creatorsSummary, items.date,
                items.year, items.publicationTitle, items.dateAdded, items.dateModified,
                items.isRead, items.lastReadAt, items.hasPdfAttachment,
-               items.hasBilingualDualPdf, items.hasCachedPdf
+               items.hasBilingualDualPdf, items.hasCachedPdf, items.creatorsJson
         FROM items
         WHERE items.`key` IN (
             SELECT itemKey FROM item_fts WHERE item_fts MATCH :ftsQuery
@@ -432,18 +432,19 @@ abstract class LibraryDao {
         ORDER BY items.dateModified DESC
         """
     )
-    abstract fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemListRow>>
+    abstract fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemSearchListRow>>
 
     @Query(
         """
         SELECT items.`key`, items.itemType, items.title, items.creatorsSummary, items.date,
                items.year, items.publicationTitle, items.dateAdded, items.dateModified,
                items.isRead, items.lastReadAt, items.hasPdfAttachment,
-               items.hasBilingualDualPdf, items.hasCachedPdf
+               items.hasBilingualDualPdf, items.hasCachedPdf, items.creatorsJson
         FROM items
         WHERE items.deleted = 0 AND items.isTrashed = 0 AND (
             items.title LIKE :pattern OR
             items.creatorsSummary LIKE :pattern OR
+            items.creatorsJson LIKE :pattern OR
             items.abstractNote LIKE :pattern OR
             items.publicationTitle LIKE :pattern OR
             items.citationKey LIKE :pattern OR
@@ -462,7 +463,7 @@ abstract class LibraryDao {
         ORDER BY items.dateModified DESC
         """
     )
-    abstract fun searchItemListRowsLike(pattern: String): Flow<List<ItemListRow>>
+    abstract fun searchItemListRowsLike(pattern: String): Flow<List<ItemSearchListRow>>
 
     @Query(
         """
@@ -938,7 +939,7 @@ abstract class LibraryDao {
     @Query(
         """
         SELECT `key`, title, creatorsSummary, publicationTitle,
-               SUBSTR(abstractNote, 1, 8000) AS abstractNote
+               SUBSTR(abstractNote, 1, 8000) AS abstractNote, creatorsJson
         FROM items
         WHERE deleted = 0 AND isTrashed = 0
         """
@@ -1136,7 +1137,7 @@ abstract class LibraryDao {
     @Query(
         """
         SELECT `key`, title, creatorsSummary, publicationTitle,
-               SUBSTR(abstractNote, 1, 8000) AS abstractNote
+               SUBSTR(abstractNote, 1, 8000) AS abstractNote, creatorsJson
         FROM items
         WHERE deleted = 0 AND isTrashed = 0 AND `key` IN (:itemKeys)
         """
@@ -1488,6 +1489,7 @@ abstract class LibraryDao {
                     itemKey = item.key,
                     title = item.title,
                     creatorsSummary = item.creatorsSummary,
+                    creatorsText = CreatorNames.buildFtsText(item.creatorsJson),
                     publicationTitle = item.publicationTitle,
                     abstractNote = item.abstractNote,
                     tagsText = tagsByItem[item.key].orEmpty().joinToString(" ") { it.tag },

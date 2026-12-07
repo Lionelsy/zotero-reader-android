@@ -17,10 +17,12 @@ import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
 import io.github.lionelsy.zoteroreader.data.db.CollectionItemMembership
 import io.github.lionelsy.zoteroreader.data.db.CollectionWithCount
+import io.github.lionelsy.zoteroreader.data.db.CreatorNames
 import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.db.ItemListMetaRow
+import io.github.lionelsy.zoteroreader.data.db.ItemSearchListRow
 import io.github.lionelsy.zoteroreader.data.db.LastReadAtWriteCoalescer
 import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
@@ -1215,6 +1217,22 @@ class MainViewModel(
     val appliedSearchQuery: StateFlow<String> = debouncedSearchQueryFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
 
+    /** The query [byItemKey] was computed for, so a late emission cannot label another search. */
+    private data class SearchAuthorHits(val query: String, val byItemKey: Map<String, String>)
+
+    private val _searchAuthorHits = MutableStateFlow<SearchAuthorHits?>(null)
+
+    /**
+     * For the rows currently found by search: the author a hit matched that `creatorsSummary`
+     * cannot show ([CreatorNames.matchedHiddenAuthor]), keyed by item key. Empty outside a
+     * search and while the results still belong to the previous term.
+     */
+    val searchMatchedAuthors: StateFlow<Map<String, String>> =
+        combine(_searchAuthorHits, appliedSearchQuery) { hits, query ->
+            hits?.takeIf { it.query == query && it.byItemKey.isNotEmpty() }?.byItemKey
+                ?: emptyMap()
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
     private val _itemsLoaded = MutableStateFlow(false)
     private val _notesLoaded = MutableStateFlow(false)
 
@@ -1327,20 +1345,28 @@ class MainViewModel(
      * Kotlin, which is `SUBSTR(plainText, 1, 500)`, so a keyword after character 500 was silently
      * unreachable. A non-empty query now runs [LibraryDao.searchNoteSummaries], which matches
      * `notes.plainText` (plus note title / parent item title) in SQLite and still selects only the
-     * 500-character preview.
+     * 500-character preview. Multiple whitespace-separated words must all match (one SQL pass per
+     * word, intersected by note key), mirroring the item list.
      */
-    private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> =
+    private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> {
         if (query.isEmpty()) {
-            libraryDao.observeAllNoteSummaries().catch { e ->
+            return libraryDao.observeAllNoteSummaries().catch { e ->
                 SafeCrashRecorder.recordNonFatal("flow_all_notes", e)
                 emit(emptyList())
             }
-        } else {
-            libraryDao.searchNoteSummaries(LibraryQueryHelpers.buildLikePattern(query)).catch { e ->
+        }
+        val terms = LibraryQueryHelpers.splitSearchTerms(query)
+        val searches = terms.map { term ->
+            libraryDao.searchNoteSummaries(LibraryQueryHelpers.buildLikePattern(term)).catch { e ->
                 SafeCrashRecorder.recordNonFatal("flow_note_search", e)
                 emit(emptyList())
             }
         }
+        if (searches.size <= 1) return searches.firstOrNull() ?: flowOf(emptyList())
+        return combine(searches) { results ->
+            LibraryQueryHelpers.intersectByKey(results.toList()) { it.key }
+        }
+    }
 
     /**
      * Cold-start gate for the list area: false until the projection backing the *current* view has
@@ -3813,30 +3839,80 @@ class MainViewModel(
         }
     }
 
+    /** Search rows plus the hidden matched authors that go with them (see [searchMatchedAuthors]). */
+    private data class SearchRowsSnapshot(
+        val rows: List<ItemListRow>,
+        val matchedAuthors: Map<String, String>
+    )
+
+    /**
+     * One LIKE pass per whitespace-separated word, intersected by item key. SQLite still receives
+     * one pattern per call, so the statement keeps a single parameter; the intersection is what
+     * makes every word required while letting the words match different columns (one in the
+     * title, another in an author's name). One word stays exactly one query.
+     */
+    private fun likeRowsForTerms(terms: List<String>): Flow<List<ItemSearchListRow>> {
+        val searches = terms.map { term ->
+            libraryDao.searchItemListRowsLike(LibraryQueryHelpers.buildLikePattern(term)).catch { e ->
+                SafeCrashRecorder.recordNonFatal("search_like", e)
+                emit(emptyList())
+            }
+        }
+        if (searches.size <= 1) return searches.firstOrNull() ?: flowOf(emptyList())
+        return combine(searches) { results ->
+            LibraryQueryHelpers.intersectByKey(results.toList()) { it.item.key }
+        }
+    }
+
+    /**
+     * FTS stays one MATCH query on the full query (its tokenizer already requires every word);
+     * only the LIKE fallback is split. Both projections carry `creatorsJson` so a hit on a second
+     * or third author can be labelled even though `creatorsSummary` hides that name.
+     */
     private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {
         val safeQuery = query.trim().take(200)
         val ftsQuery = LibraryQueryHelpers.buildFtsMatchQuery(safeQuery)
-        val likePattern = LibraryQueryHelpers.buildLikePattern(safeQuery)
-        val likeFlow = libraryDao.searchItemListRowsLike(likePattern).catch { e ->
-            SafeCrashRecorder.recordNonFatal("search_like", e)
-            emit(emptyList())
+        val likeFlow = likeRowsForTerms(LibraryQueryHelpers.splitSearchTerms(safeQuery))
+        val snapshotFlow: Flow<SearchRowsSnapshot> = if (ftsQuery.isBlank()) {
+            likeFlow.map { likeResults -> searchRowsSnapshot(likeResults, emptyList(), safeQuery) }
+        } else {
+            val ftsFlow = libraryDao.searchItemListRowsFts(ftsQuery).catch { e ->
+                SafeCrashRecorder.recordNonFatal("search_fts", e)
+                emit(emptyList())
+            }
+            combine(ftsFlow, likeFlow) { ftsResults, likeResults ->
+                searchRowsSnapshot(likeResults, ftsResults, safeQuery)
+            }
         }
-        if (ftsQuery.isBlank()) return likeFlow
+        return snapshotFlow
+            .catch { e ->
+                SafeCrashRecorder.recordNonFatal("search_combined", e)
+                emit(SearchRowsSnapshot(emptyList(), emptyMap()))
+            }
+            .onEach { snapshot ->
+                _searchAuthorHits.value = SearchAuthorHits(safeQuery, snapshot.matchedAuthors)
+            }
+            .map { it.rows }
+    }
 
-        val ftsFlow = libraryDao.searchItemListRowsFts(ftsQuery).catch { e ->
-            SafeCrashRecorder.recordNonFatal("search_fts", e)
-            emit(emptyList())
-        }
+    /** FTS hits first, then LIKE-only hits, as before; labels are computed over both sets. */
+    private fun searchRowsSnapshot(
+        likeResults: List<ItemSearchListRow>,
+        ftsResults: List<ItemSearchListRow>,
+        query: String
+    ): SearchRowsSnapshot {
+        val merged = LinkedHashMap<String, ItemListRow>(ftsResults.size + likeResults.size)
+        ftsResults.forEach { merged[it.item.key] = it.item }
+        likeResults.forEach { merged.putIfAbsent(it.item.key, it.item) }
 
-        return combine(ftsFlow, likeFlow) { ftsResults, likeResults ->
-            val merged = LinkedHashMap<String, ItemListRow>(ftsResults.size + likeResults.size)
-            ftsResults.forEach { merged[it.key] = it }
-            likeResults.forEach { merged.putIfAbsent(it.key, it) }
-            merged.values.toList()
-        }.catch { e ->
-            SafeCrashRecorder.recordNonFatal("search_combined", e)
-            emit(emptyList())
+        val creatorsJson = HashMap<String, String>(ftsResults.size + likeResults.size)
+        ftsResults.forEach { creatorsJson.putIfAbsent(it.item.key, it.creatorsJson) }
+        likeResults.forEach { creatorsJson.putIfAbsent(it.item.key, it.creatorsJson) }
+        val matchedAuthors = LinkedHashMap<String, String>()
+        for ((key, json) in creatorsJson) {
+            CreatorNames.matchedHiddenAuthor(json, query)?.let { matchedAuthors[key] = it }
         }
+        return SearchRowsSnapshot(merged.values.toList(), matchedAuthors)
     }
 
     private fun formatAttachmentError(error: Throwable): String {

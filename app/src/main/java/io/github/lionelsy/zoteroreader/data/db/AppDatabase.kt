@@ -155,9 +155,17 @@ abstract class AppDatabase : RoomDatabase() {
         /**
          * Strictly non-destructive schema migration v3 -> v4.
          *
-         * Adds the local-only `bilingual_pairs` table that stores a user-specified original <->
-         * translation pair per item. No existing table, index or user-owned column is touched, so
-         * a one-sided choice can be written now and completed later.
+         * - Adds the local-only `bilingual_pairs` table that stores a user-specified original <->
+         *   translation pair per item. A one-sided choice can be written now and completed later.
+         * - Recreates the manually maintained `item_fts` table with the new `creatorsText` column,
+         *   which holds every author's name spellings. FTS4 cannot add a column in place, so the
+         *   table is dropped and refilled from the existing local data exactly like
+         *   [MIGRATION_2_3] does. `creatorsText` starts empty: SQLite cannot parse
+         *   `items.creatorsJson`, so a one-time full rebuild after startup fills it in
+         *   (see `data/db/FtsCreatorsUpgrade.kt`), while the other columns already copied keep
+         *   every current hit working in the meantime.
+         *
+         * `item_fts` is a derived index only: dropping and refilling it loses no user state.
          */
         val MIGRATION_3_4: Migration = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -167,6 +175,33 @@ abstract class AppDatabase : RoomDatabase() {
                         "`originalAttachmentKey` TEXT, " +
                         "`bilingualAttachmentKey` TEXT, " +
                         "PRIMARY KEY(`itemKey`))"
+                )
+                db.execSQL("DROP TABLE IF EXISTS `item_fts`")
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS `item_fts` USING FTS4(" +
+                        "`itemKey` TEXT NOT NULL, `title` TEXT NOT NULL, " +
+                        "`creatorsSummary` TEXT NOT NULL, `creatorsText` TEXT NOT NULL, " +
+                        "`publicationTitle` TEXT NOT NULL, `abstractNote` TEXT NOT NULL, " +
+                        "`tagsText` TEXT NOT NULL, `notesText` TEXT NOT NULL, notindexed=`itemKey`)"
+                )
+                db.execSQL(
+                    "INSERT INTO `item_fts` (" +
+                        "`itemKey`, `title`, `creatorsSummary`, `creatorsText`, " +
+                        "`publicationTitle`, `abstractNote`, `tagsText`, `notesText`) " +
+                        "SELECT i.`key`, i.title, i.creatorsSummary, '', i.publicationTitle, " +
+                        "SUBSTR(i.abstractNote, 1, 8000), " +
+                        // Same deterministic concat order as MIGRATION_2_3 and
+                        // `LibraryDao.buildFtsEntries`: tags by (itemKey, tag), notes by
+                        // (parentItemKey, rowid), the notes text capped at 32,000 chars.
+                        "COALESCE((SELECT group_concat(tag, ' ') FROM " +
+                        "(SELECT itemKey, tag FROM item_tags ORDER BY itemKey, tag) t " +
+                        "WHERE t.itemKey = i.`key`), ''), " +
+                        "SUBSTR(COALESCE((SELECT group_concat(TRIM(n.title || ' ' || n.plainText), ' ') FROM " +
+                        "(SELECT parentItemKey, title, plainText FROM notes " +
+                        "WHERE isDeleted = 0 AND TRIM(title || ' ' || plainText) <> '' " +
+                        "ORDER BY parentItemKey, rowid) n " +
+                        "WHERE n.parentItemKey = i.`key`), ''), 1, 32000) " +
+                        "FROM items i WHERE i.deleted = 0 AND i.isTrashed = 0"
                 )
             }
         }

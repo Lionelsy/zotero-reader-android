@@ -209,6 +209,7 @@
     <string name="sidebar_list_search_title_notes">在笔记中搜索「%1$s」</string>
     <string name="sidebar_list_search_title_with_filter">整个文库搜索「%1$s」 · 当前：%2$s</string>
     <string name="sidebar_list_search_title">搜索「%1$s」</string>
+    <string name="sidebar_list_search_matched_author">命中：%1$s</string>
     <string name="sidebar_list_action_back_to_all">返回全部</string>
     <string name="sidebar_list_action_retry">重试</string>
     <!-- Only on the error of an unfinished "re-fetch everything": drops the reminder of it. -->

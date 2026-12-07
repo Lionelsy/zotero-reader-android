@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.webkit.WebView
 import io.github.lionelsy.zoteroreader.data.db.AppDatabase
+import io.github.lionelsy.zoteroreader.data.db.FtsCreatorsIndexUpgrade
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
 import io.github.lionelsy.zoteroreader.data.onedrive.PdfCacheManager
@@ -179,6 +180,11 @@ class ZoteroOdApplication : Application(), AppDependencies {
         startupScope.launch {
             runCatching { database.openHelper.writableDatabase }
                 .onFailure { SafeCrashRecorder.recordNonFatal("warmup_database", it) }
+            // Only after the database is open (and its schema migration has run) can the derived
+            // index be rebuilt from the creator arrays. `runOnce` keeps it to one background pass
+            // and leaves the marker unset if the rebuild fails, so the next launch retries.
+            runCatching { rebuildCreatorsFtsOnce() }
+                .onFailure { SafeCrashRecorder.recordNonFatal("fts_creators_upgrade", it) }
         }
         startupScope.launch {
             runCatching {
@@ -190,6 +196,22 @@ class ZoteroOdApplication : Application(), AppDependencies {
             }.onFailure { SafeCrashRecorder.recordNonFatal("warmup_services", it) }
         }
         startupScope.launch { ensureWebViewHardening() }
+    }
+
+    /**
+     * Fills `item_fts.creatorsText` once after the v4 upgrade. [FtsCreatorsIndexUpgrade.runOnce]
+     * owns the "already done" decision; this only supplies the real DAO calls and the durable
+     * preference marker. The marker is removed by clear-all, so a later sync of the empty library
+     * gets creatorsText from the incremental path and the next launch marks it done again.
+     */
+    private suspend fun rebuildCreatorsFtsOnce() {
+        val dao = database.libraryDao()
+        FtsCreatorsIndexUpgrade.runOnce(
+            markerRecorded = prefs.ftsCreatorsRebuiltForV4,
+            activeItemCount = { dao.countActiveItems() },
+            rebuild = { dao.rebuildFtsIndex() },
+            recordDone = { prefs.ftsCreatorsRebuiltForV4 = true }
+        )
     }
 
     private val baseOkHttpClient: OkHttpClient by lazy {

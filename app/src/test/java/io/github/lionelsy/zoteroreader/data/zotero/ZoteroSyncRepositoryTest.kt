@@ -18,6 +18,7 @@ import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.db.ItemListMetaRow
 import io.github.lionelsy.zoteroreader.data.db.ItemManualTagRow
 import io.github.lionelsy.zoteroreader.data.db.ItemNoteCountRow
+import io.github.lionelsy.zoteroreader.data.db.ItemSearchListRow
 import io.github.lionelsy.zoteroreader.data.db.ItemTagEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemWithDetails
 import io.github.lionelsy.zoteroreader.data.db.LibraryDao
@@ -346,6 +347,10 @@ class ZoteroSyncRepositoryTest {
         assertEquals("ITEM0001", fts.itemKey)
         assertTrue(fts.tagsText.contains("Speculative Decoding"))
         assertTrue(fts.notesText.contains("动态草稿调度"))
+        // A fresh install writes every author into the new column on its very first sync.
+        assertTrue(fts.creatorsText.contains("Shin, Seungwoo"))
+        assertTrue(fts.creatorsText.contains("Minsoo Kim"))
+        assertTrue(fts.creatorsText.contains("Jaehoon Lee"))
 
         // SyncState & progress verified
         val state = dao.getSyncState()
@@ -3381,9 +3386,9 @@ class ZoteroSyncRepositoryTest {
             )
         }
 
-        override fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemListRow>> = flowOf(emptyList())
+        override fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemSearchListRow>> = flowOf(emptyList())
 
-        override fun searchItemListRowsLike(pattern: String): Flow<List<ItemListRow>> = flowOf(emptyList())
+        override fun searchItemListRowsLike(pattern: String): Flow<List<ItemSearchListRow>> = flowOf(emptyList())
 
         override fun observeAllNoteSummaries(): Flow<List<NoteSummaryRow>> =
             flowOf(notes.values.filter { !it.isDeleted }.map { it.toSummaryRow() })
@@ -3653,6 +3658,7 @@ class ZoteroSyncRepositoryTest {
                         key = it.key,
                         title = it.title,
                         creatorsSummary = it.creatorsSummary,
+                        creatorsJson = it.creatorsJson,
                         publicationTitle = it.publicationTitle,
                         abstractNote = it.abstractNote.take(8_000)
                     )
@@ -3713,6 +3719,7 @@ class ZoteroSyncRepositoryTest {
                         key = it.key,
                         title = it.title,
                         creatorsSummary = it.creatorsSummary,
+                        creatorsJson = it.creatorsJson,
                         publicationTitle = it.publicationTitle,
                         abstractNote = it.abstractNote.take(8_000)
                     )

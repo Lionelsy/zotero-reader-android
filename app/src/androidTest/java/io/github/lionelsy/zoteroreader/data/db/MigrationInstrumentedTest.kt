@@ -35,7 +35,8 @@ import org.junit.runner.RunWith
  *    (`localCachePath`, `remoteETag`, `cachedSizeBytes`, `lastOpenedAt`) survive untouched,
  *  - the manually maintained `item_fts` table is rebuilt/backfilled from pre-existing local data
  *    (tags ordered by `(itemKey, tag)`, notes ordered by `(parentItemKey, rowid)`, deleted notes
- *    and trashed/deleted items excluded, abstract capped at 8,000 chars),
+ *    and trashed/deleted items excluded, abstract capped at 8,000 chars); the new `creatorsText`
+ *    column starts empty because SQLite cannot parse `items.creatorsJson`,
  *  - `item_fts.itemKey` is `notindexed` so key prefixes never match search queries,
  *  - the v2/v3 indices exist after the upgrade,
  *  - the v4 `bilingual_pairs` table exists with the entity's exact nullable-key shape,
@@ -133,13 +134,14 @@ class MigrationInstrumentedTest {
     }
 
     @Test
-    fun v3ToV4_addsThePairTableWithoutTouchingUserState() {
+    fun v3ToV4_addsThePairTableAndRebuildsFtsWithCreatorsText() {
         val dbName = DATABASE_V3_TO_V4
 
         helper.createDatabase(dbName, 3).use { legacyDatabase ->
             seedLegacyV1V2Database(legacyDatabase)
-            // A v3 database already has the FTS row MIGRATION_2_3 backfills; this path must not
-            // touch it, and the ordinary queries below still need it.
+            // A v3 database already has the FTS row MIGRATION_2_3 backfilled. MIGRATION_3_4
+            // recreates the table with creatorsText, so the refill from the same seeded local
+            // data replaces this row (the ordinary queries below still need it).
             legacyDatabase.execSQL(
                 "INSERT INTO item_fts (" +
                     "itemKey, title, creatorsSummary, publicationTitle, abstractNote, " +
@@ -168,6 +170,11 @@ class MigrationInstrumentedTest {
             assertUserOwnedStatePreserved(migrated)
             assertBilingualPairsTable(migrated)
             assertBasicSqlQueries(migrated)
+            assertEquals(
+                "creatorsText is filled by the one-time post-startup rebuild, not by SQL",
+                "",
+                migrated.stringValue("SELECT creatorsText FROM item_fts WHERE itemKey = ?", ITEM_KEY)
+            )
 
             // A one-sided manual choice is valid at v4: the missing side is simply null.
             migrated.execSQL(

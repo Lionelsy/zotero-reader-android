@@ -180,6 +180,9 @@ data class AnnotationEntity(
  * [itemKey] is a random 8-character Zotero key, not document content, so it is declared
  * `notindexed`: prefix queries such as `q*` must not match papers merely because their random
  * key starts with `q`. The key is still stored so the index can be joined back to `items`.
+ *
+ * [creatorsSummary] holds only what the list shows ("First et al." for three or more authors);
+ * [creatorsText] holds every author's name spellings, so a second or third author is searchable.
  */
 @Fts4(notIndexed = ["itemKey"])
 @Entity(tableName = "item_fts")
@@ -187,6 +190,7 @@ data class ItemFtsEntity(
     val itemKey: String,
     val title: String,
     val creatorsSummary: String,
+    val creatorsText: String,
     val publicationTitle: String,
     val abstractNote: String,
     val tagsText: String,

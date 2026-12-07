@@ -62,6 +62,18 @@ data class ItemListRow(
 )
 
 /**
+ * Search-result projection: the ordinary list row plus the raw creator array.
+ *
+ * Only the two search queries select this extra column. The list can then name the author a query
+ * matched even when `creatorsSummary` is only "First et al.", while every ordinary list query keeps
+ * its 14-column, CursorWindow-safe projection.
+ */
+data class ItemSearchListRow(
+    @Embedded val item: ItemListRow,
+    val creatorsJson: String = "[]"
+)
+
+/**
  * CursorWindow-safe projection for note lists.
  * Truncates `plainText` inside SQLite via `SUBSTR(...)` and never selects `htmlContent`,
  * preventing `SQLiteBlobTooBigException` even when legacy >2 MB HTML notes exist in SQLite.
@@ -113,13 +125,17 @@ data class ItemListMetaRow(
 /**
  * Lightweight projection used by [LibraryDao.rebuildFtsIndex] so abstract lengths are
  * capped inside SQLite and unused columns are never materialized.
+ *
+ * [creatorsJson] is the one large column this projection does need: the full author list only
+ * lives there, and the FTS `creatorsText` column indexes all of it.
  */
 data class ItemFtsSourceRow(
     val key: String,
     val title: String,
     val creatorsSummary: String,
     val publicationTitle: String,
-    val abstractNote: String
+    val abstractNote: String,
+    val creatorsJson: String = "[]"
 )
 
 /**
@@ -346,11 +362,19 @@ object LibraryQueryHelpers {
     const val MAX_LIKE_QUERY_LENGTH = 200
 
     /**
+     * Upper bound on the words a LIKE search is split into. Each word is one SQL query whose
+     * results are intersected, so a paste of hundreds of words must not turn into hundreds of
+     * full scans.
+     */
+    const val MAX_LIKE_TERMS = 8
+
+    /**
      * Matches any character outside Unicode letters/digits, matching SQLite FTS4's `simple`
      * tokenizer boundaries while stripping `#`, `*`, `"`, `:`, `(`, `)`, `_`, `-`, `+`, etc.
      */
     private val FTS_UNSAFE_REGEX = Regex("""[^\p{L}\p{N}]+""")
     private val FTS_RESERVED_OPERATORS = setOf("AND", "OR", "NOT", "NEAR")
+    private val QUERY_TERM_SEPARATOR_REGEX = Regex("""\s+""")
 
     /**
      * Returns [rootKey] plus all descendant collection keys (cycle-safe BFS).
@@ -494,5 +518,45 @@ object LibraryQueryHelpers {
             .replace("_", "")
             .take(MAX_LIKE_QUERY_LENGTH)
         return "%$escaped%"
+    }
+
+    /**
+     * Splits a user query into the words a multi-word LIKE search requires.
+     *
+     * Whitespace separates words, so "世界模型 检索" and "adaptive decoding" are both two words.
+     * The words are trimmed, deduplicated case-insensitively and capped at [MAX_LIKE_TERMS];
+     * a blank query (or one that is only whitespace) yields no words and therefore no search.
+     */
+    fun splitSearchTerms(rawQuery: String): List<String> {
+        val bounded = rawQuery.trim().take(MAX_RAW_QUERY_SCAN_CHARS)
+        if (bounded.isEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>()
+        val terms = ArrayList<String>(MAX_LIKE_TERMS)
+        for (part in QUERY_TERM_SEPARATOR_REGEX.split(bounded)) {
+            val cleaned = part.trim()
+            if (cleaned.isEmpty()) continue
+            if (seen.add(cleaned.lowercase())) {
+                terms.add(cleaned)
+                if (terms.size >= MAX_LIKE_TERMS) break
+            }
+        }
+        return terms
+    }
+
+    /**
+     * Keeps the rows whose [key] appears in every one of [lists], preserving the order (and the
+     * first occurrence) of the first list. A multi-word search runs one LIKE query per word and
+     * intersects their results, so every word has to match the same item or note.
+     */
+    fun <T> intersectByKey(lists: List<List<T>>, key: (T) -> String): List<T> {
+        if (lists.isEmpty()) return emptyList()
+        val first = lists.first()
+        if (lists.size == 1) return first.distinctBy(key)
+        val remainingKeys = lists.drop(1).map { rows -> rows.mapTo(HashSet()) { key(it) } }
+        val seen = HashSet<String>(first.size)
+        return first.filter { row ->
+            val rowKey = key(row)
+            seen.add(rowKey) && remainingKeys.all { rowKey in it }
+        }
     }
 }
