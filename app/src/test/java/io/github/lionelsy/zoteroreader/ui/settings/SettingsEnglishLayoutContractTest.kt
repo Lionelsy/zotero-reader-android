@@ -19,6 +19,13 @@ import java.io.File
  *    `maxLines = 1`), which fails if the old shape is restored;
  *  - the measured-width decisions themselves, in [SettingsWidthModelTest], with advance widths
  *    that are representative of Roboto at the app's own text styles.
+ *
+ * The same applies to the Key field keeping its text: the clear runs in a `LaunchedEffect` of the
+ * composable, which this source set cannot compose, so only a device shows the field actually
+ * retaining and dropping its text. [ZoteroKeyInputClearingTest] covers the pure decision; what is
+ * pinned here is the wiring around it — the submit keeps the text while still dropping the
+ * clipboard copy, and the only assignment that empties the field sits behind the Success of the
+ * submission that just ran.
  */
 class SettingsEnglishLayoutContractTest {
 
@@ -206,6 +213,68 @@ class SettingsEnglishLayoutContractTest {
         assertTrue(
             "the backup passphrase is a secret and must stay out of the saved state",
             backupCard.contains("var passphrase by remember { mutableStateOf(\"\") }")
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Key input: kept until the submitted Key verifies
+    // ------------------------------------------------------------------
+
+    @Test
+    fun theSubmittedKeyStaysInTheFieldUntilItsValidationSucceeds() {
+        val submit = blockBetween(
+            "val candidate = zoteroKeyInput.trim()",
+            "enabled = canChangeApiKey,"
+        )
+        assertTrue(
+            "the clipboard copy must still be dropped when the Key is submitted",
+            submit.contains("clearClipboardIfMatches(context, candidate)")
+        )
+        assertFalse(
+            "a rejected Key must stay in the field to be corrected and retried",
+            submit.contains("zoteroKeyInput = \"\"")
+        )
+        assertTrue(
+            "the submit must record that the Key is waiting for its result",
+            submit.contains("keySubmissionPending = true")
+        )
+
+        val clearing = blockBetween(
+            "LaunchedEffect(keyValidationState, keySubmissionPending)",
+            "var clientIdInput by rememberSaveable"
+        )
+        assertTrue(
+            "no result exists before the user submits",
+            clearing.contains("if (!keySubmissionPending) return@LaunchedEffect")
+        )
+        assertTrue(
+            "the clear must follow the tested decision, not a second copy of the rule",
+            clearing.contains("clearsZoteroKeyInputAfter(")
+        )
+        assertFalse(
+            "the Success decision must come from clearsZoteroKeyInputAfter, not a duplicated state check",
+            clearing.contains("is ZoteroKeyValidationUiState.Success")
+        )
+        val clearStart = clearing.indexOf("clearsZoteroKeyInputAfter(keyValidationState) ->")
+        val awaitingStart =
+            clearing.indexOf("keyValidationState is ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation")
+        assertTrue(
+            "the effect must branch on the tested decision",
+            clearStart >= 0 && awaitingStart > clearStart
+        )
+        val clearingBranch = clearing.substring(clearStart, awaitingStart)
+        assertTrue(
+            "only a Success that followed this submission's Validating may clear the field",
+            clearingBranch.contains("keySubmissionValidatingSeen")
+        )
+        assertTrue(
+            "a successful validation empties the field",
+            clearingBranch.contains("zoteroKeyInput = \"\"")
+        )
+        assertEquals(
+            "the field may only be emptied by a success",
+            1,
+            Regex("zoteroKeyInput = \"\"").findAll(clearing).count()
         )
     }
 
