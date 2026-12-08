@@ -265,7 +265,7 @@
     <string name="settings_backup_restoring">Restoring…</string>
     <string name="settings_backup_import_failed">Import failed. Check the password or the file.</string>
     <string name="settings_backup_card_title">Configuration backup (reinstall / new device)</string>
-    <string name="settings_backup_card_subtitle">Encrypts and saves your API key, OneDrive sign-in, preferences, and local reading progress; excludes the library and PDFs</string>
+    <string name="settings_backup_card_subtitle">Encrypts and saves your API key, OneDrive sign-in, and preferences, with optional local reading progress; excludes the library and PDFs</string>
     <string name="settings_backup_card_hint">A normal update keeps app data. You only need to restore from here after uninstalling, installing with a different signature, or using \"Clear all data\".</string>
     <string name="settings_backup_export_action">Export encrypted backup</string>
     <string name="settings_backup_import_action">Import encrypted backup</string>

@@ -20,6 +20,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -3996,17 +3997,28 @@ private fun ConfigBackupCard(
 
                         // Optional since schema version 2. The state is dialog-only: reopening the
                         // dialog starts checked again, and nothing here reaches the preferences.
+                        // The whole row toggles: the label runs over several lines, and a target
+                        // that is only the small box is easy to miss at 200% text.
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = includeProgress,
+                                    enabled = !working,
+                                    role = Role.Checkbox,
+                                    onValueChange = {
+                                        includeProgress = it
+                                        backupError = null
+                                    }
+                                ),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Checkbox(
                                 checked = includeProgress,
-                                onCheckedChange = {
-                                    includeProgress = it
-                                    backupError = null
-                                },
-                                enabled = !working
+                                onCheckedChange = null,
+                                enabled = !working,
+                                modifier = Modifier.padding(horizontal = 12.dp)
                             )
                             Text(
                                 text = stringResource(R.string.settings_backup_export_include_progress),

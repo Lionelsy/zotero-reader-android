@@ -264,7 +264,7 @@
     <string name="settings_backup_restoring">正在恢复…</string>
     <string name="settings_backup_import_failed">导入失败，请检查密码或文件</string>
     <string name="settings_backup_card_title">配置备份（重装 / 换机）</string>
-    <string name="settings_backup_card_subtitle">加密保存 Key、OneDrive 登录、偏好与本地阅读进度；不含文库和 PDF</string>
+    <string name="settings_backup_card_subtitle">加密保存 Key、OneDrive 登录与偏好，可选带上本地阅读进度；不含文库和 PDF</string>
     <string name="settings_backup_card_hint">正常覆盖安装会保留应用数据。只有卸载、换签名安装或「清除全部数据」后，才需要从这里恢复。</string>
     <string name="settings_backup_export_action">导出加密备份</string>
     <string name="settings_backup_import_action">导入加密备份</string>

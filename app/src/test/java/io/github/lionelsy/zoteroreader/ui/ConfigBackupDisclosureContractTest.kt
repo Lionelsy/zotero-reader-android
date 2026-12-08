@@ -17,8 +17,8 @@ import java.io.File
  * lives in `strings_settings.xml` (the shared warning and export inventory) and in
  * [ConfigBackupDisclosureCopy.importEffects] (the import effects sentence), so the wording itself
  * is asserted here through [ResourceFileAppStrings]; the rest pins that both dialogs actually show
- * it, as a warning, that the export dialog's progress choice starts checked and reaches the export,
- * and that the reassuring half-sentence it replaces is gone.
+ * it, as a warning, that the export dialog's progress choice starts checked, toggles from its
+ * whole row and reaches the export, and that the reassuring half-sentence it replaces is gone.
  *
  * Source-level checks are used for the wiring only, because the dialogs are Compose and cannot be
  * rendered on a plain JVM.
@@ -243,6 +243,14 @@ class ConfigBackupDisclosureContractTest {
             "the export dialog shows the progress checkbox with its own copy",
             dialog.contains("checked = includeProgress") &&
                 resourceCall("settings_backup_export_include_progress").containsMatchIn(dialog)
+        )
+        // The label runs over several lines, so the whole row has to toggle, not only the box:
+        // the box itself is given no click handling of its own.
+        assertTrue(
+            "the whole progress row toggles the choice",
+            dialog.contains(".toggleable(") &&
+                dialog.contains("value = includeProgress") &&
+                dialog.contains("onCheckedChange = null")
         )
 
         // The system document picker returns after the dialog closed, so the choice has to be kept
