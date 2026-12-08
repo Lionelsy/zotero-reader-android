@@ -437,7 +437,11 @@ class LibraryDatabaseAndQueryStressTest {
         assertEquals(2, counts.unreadItems)
         assertEquals(2, counts.recentlyReadItems)
         assertEquals(2, counts.cachedItems)
-        assertEquals(4, counts.allNotes)
+        assertEquals(
+            "NOTE3 is deleted and NOTE5's parent is in the trash, so neither counts as an All notes entry",
+            3,
+            counts.allNotes
+        )
     }
 
     @Test
@@ -1109,6 +1113,16 @@ class LibraryDatabaseAndQueryStressTest {
             }
         }
 
+        /**
+         * Mirrors `NOTE_PARENT_NOT_TRASHED_SQL`: a note stays in the cross-item note queries only
+         * while its parent item is neither trashed nor deleted. Standalone notes and notes whose
+         * parent row is missing stay visible.
+         */
+        private fun NoteEntity.hasLiveParent(): Boolean =
+            parentItemKey?.let { parentKey ->
+                items[parentKey]?.let { !it.deleted && !it.isTrashed } ?: true
+            } ?: true
+
         private fun ItemEntity.toListRow(): ItemListRow = ItemListRow(
             key = key,
             itemType = itemType,
@@ -1160,13 +1174,13 @@ class LibraryDatabaseAndQueryStressTest {
         override fun observeCachedItems(): Flow<List<ItemEntity>> = flowOf(emptyList())
 
         override fun observeAllNotes(): Flow<List<NoteEntity>> {
-            val active = notes.values.filter { !it.isDeleted }
+            val active = notes.values.filter { !it.isDeleted && it.hasLiveParent() }
             active.forEach { checkCursorWindowRow(it, "observeAllNotes") }
             return flowOf(active)
         }
 
         override fun observeAllNotesWithItemInfo(): Flow<List<NoteWithItemInfo>> {
-            val active = notes.values.filter { !it.isDeleted }
+            val active = notes.values.filter { !it.isDeleted && it.hasLiveParent() }
             active.forEach { checkCursorWindowRow(it, "observeAllNotesWithItemInfo") }
             return flowOf(active.map { NoteWithItemInfo(it, it.parentItemKey?.let { k -> items[k]?.title }) })
         }
@@ -1203,7 +1217,7 @@ class LibraryDatabaseAndQueryStressTest {
         }
 
         override fun observeAllNotesCount(): Flow<Int> =
-            flowOf(notes.values.count { !it.isDeleted })
+            flowOf(notes.values.count { !it.isDeleted && it.hasLiveParent() })
 
         override suspend fun countActiveItems(): Int =
             items.values.count { !it.deleted && !it.isTrashed }
@@ -1236,7 +1250,7 @@ class LibraryDatabaseAndQueryStressTest {
                     unreadItems = activeItems.count { !it.isRead },
                     recentlyReadItems = minOf(limit, activeItems.count { it.lastReadAt > 0 }),
                     cachedItems = activeItems.count { it.key in cachedItemKeys },
-                    allNotes = notes.values.count { !it.isDeleted }
+                    allNotes = notes.values.count { !it.isDeleted && it.hasLiveParent() }
                 )
             )
         }
@@ -1278,7 +1292,7 @@ class LibraryDatabaseAndQueryStressTest {
 
         override fun observeAllNoteSummaries(): Flow<List<NoteSummaryRow>> =
             flowOf(
-                notes.values.filter { !it.isDeleted }.map { n ->
+                notes.values.filter { !it.isDeleted && it.hasLiveParent() }.map { n ->
                     NoteSummaryRow(
                         key = n.key,
                         parentItemKey = n.parentItemKey,
@@ -1294,7 +1308,7 @@ class LibraryDatabaseAndQueryStressTest {
         override fun searchNoteSummaries(pattern: String): Flow<List<NoteSummaryRow>> {
             val needle = pattern.removePrefix("%").removeSuffix("%")
             return flowOf(
-                notes.values.filter { !it.isDeleted }.filter { n ->
+                notes.values.filter { !it.isDeleted && it.hasLiveParent() }.filter { n ->
                     n.plainText.contains(needle, ignoreCase = true) ||
                         n.title.contains(needle, ignoreCase = true) ||
                         n.parentItemKey?.let { items[it]?.title }

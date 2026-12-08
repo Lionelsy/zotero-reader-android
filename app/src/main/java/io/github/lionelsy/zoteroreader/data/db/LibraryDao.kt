@@ -138,24 +138,10 @@ abstract class LibraryDao {
     )
     abstract fun observeCachedItems(): Flow<List<ItemEntity>>
 
-    @Query(
-        """
-        SELECT * FROM notes
-        WHERE isDeleted = 0
-        ORDER BY dateModified DESC
-        """
-    )
+    @Query(ALL_NOTES_SQL)
     abstract fun observeAllNotes(): Flow<List<NoteEntity>>
 
-    @Query(
-        """
-        SELECT n.*, i.title AS parentItemTitle
-        FROM notes n
-        LEFT JOIN items i ON n.parentItemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
-        WHERE n.isDeleted = 0
-        ORDER BY n.dateModified DESC
-        """
-    )
+    @Query(ALL_NOTES_WITH_ITEM_INFO_SQL)
     abstract fun observeAllNotesWithItemInfo(): Flow<List<NoteWithItemInfo>>
 
     @Query(
@@ -255,7 +241,7 @@ abstract class LibraryDao {
     )
     abstract fun observeCachedItemsCount(): Flow<Int>
 
-    @Query("SELECT COUNT(*) FROM notes WHERE isDeleted = 0")
+    @Query(ALL_NOTES_COUNT_SQL)
     abstract fun observeAllNotesCount(): Flow<Int>
 
     @Query("SELECT COUNT(*) FROM items WHERE deleted = 0 AND isTrashed = 0")
@@ -287,25 +273,7 @@ abstract class LibraryDao {
      * single library invalidation triggers one query instead of five; the scalar subqueries are
      * exactly the legacy count queries.
      */
-    @Query(
-        """
-        SELECT
-            (SELECT COUNT(*) FROM items WHERE deleted = 0 AND isTrashed = 0) AS allItems,
-            (SELECT COUNT(*) FROM items WHERE isRead = 0 AND deleted = 0 AND isTrashed = 0) AS unreadItems,
-            (SELECT COUNT(*) FROM (
-                SELECT 1 FROM items
-                WHERE lastReadAt > 0 AND deleted = 0 AND isTrashed = 0
-                LIMIT :limit
-            )) AS recentlyReadItems,
-            (SELECT COUNT(DISTINCT i.`key`) FROM items i
-                INNER JOIN attachments a ON i.`key` = a.parentItemKey
-                WHERE a.localCachePath IS NOT NULL
-                  AND a.localCachePath != ''
-                  AND a.isDeleted = 0
-                  AND i.deleted = 0 AND i.isTrashed = 0) AS cachedItems,
-            (SELECT COUNT(*) FROM notes WHERE isDeleted = 0) AS allNotes
-        """
-    )
+    @Query(SIDEBAR_COUNTS_SQL)
     abstract fun observeSidebarCounts(limit: Int = 50): Flow<SidebarCountsRow>
 
     /**
@@ -452,21 +420,7 @@ abstract class LibraryDao {
     )
     abstract fun searchItemListRowsLike(pattern: String): Flow<List<ItemSearchListRow>>
 
-    @Query(
-        """
-        SELECT n.`key`,
-               n.parentItemKey,
-               n.title,
-               SUBSTR(n.plainText, 1, 500) AS previewText,
-               n.dateAdded,
-               n.dateModified,
-               i.title AS parentItemTitle
-        FROM notes n
-        LEFT JOIN items i ON n.parentItemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
-        WHERE n.isDeleted = 0
-        ORDER BY n.dateModified DESC
-        """
-    )
+    @Query(ALL_NOTE_SUMMARIES_SQL)
     abstract fun observeAllNoteSummaries(): Flow<List<NoteSummaryRow>>
 
     /**
@@ -1639,10 +1593,107 @@ abstract class LibraryDao {
         private const val MAX_FTS_NOTES_TEXT_PER_ITEM = 32_000
 
         /**
+         * Guard shared by every cross-item note query: a note is visible only while its parent item
+         * is neither in the trash nor marked deleted. Zotero trashing an item flips only
+         * `items.isTrashed`, so the child notes keep `notes.isDeleted = 0`; without this check they
+         * would stay in the All notes list, its search and its sidebar badge while their parent
+         * title turns null. `NOT EXISTS` also keeps standalone notes (`parentItemKey IS NULL`) and
+         * notes whose parent row is missing, which must still show.
+         *
+         * The fragment is embedded in all six statements below so they cannot drift apart. The
+         * single-item queries never reach a trashed item and keep their simpler predicates.
+         */
+        internal const val NOTE_PARENT_NOT_TRASHED_SQL =
+            "NOT EXISTS (SELECT 1 FROM items p WHERE p.`key` = n.parentItemKey AND (p.deleted = 1 OR p.isTrashed = 1))"
+
+        /**
+         * Exact statement behind [observeAllNotes]. Kept as a `const` (referenced by the `@Query`
+         * annotation) so [io.github.lionelsy.zoteroreader.data.db.NoteVisibilitySqlTest] can run
+         * the same SQL on sqlite-jdbc and prove that notes under a trashed or deleted parent are
+         * left out while standalone and orphaned notes stay.
+         */
+        internal const val ALL_NOTES_SQL = """
+            SELECT n.* FROM notes n
+            WHERE n.isDeleted = 0
+              AND ${NOTE_PARENT_NOT_TRASHED_SQL}
+            ORDER BY n.dateModified DESC
+        """
+
+        /**
+         * Exact statement behind [observeAllNotesWithItemInfo]. Same visibility rule as
+         * [ALL_NOTES_SQL]; the `LEFT JOIN` only supplies the parent title of the notes that pass.
+         */
+        internal const val ALL_NOTES_WITH_ITEM_INFO_SQL = """
+            SELECT n.*, i.title AS parentItemTitle
+            FROM notes n
+            LEFT JOIN items i ON n.parentItemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
+            WHERE n.isDeleted = 0
+              AND ${NOTE_PARENT_NOT_TRASHED_SQL}
+            ORDER BY n.dateModified DESC
+        """
+
+        /**
+         * Exact statement behind [observeAllNotesCount]. Same visibility rule as [ALL_NOTES_SQL],
+         * so the count and the list always agree.
+         */
+        internal const val ALL_NOTES_COUNT_SQL = """
+            SELECT COUNT(*) FROM notes n
+            WHERE n.isDeleted = 0
+              AND ${NOTE_PARENT_NOT_TRASHED_SQL}
+        """
+
+        /**
+         * Exact statement behind [observeAllNoteSummaries], the data source of the All notes list.
+         * Same visibility rule as [ALL_NOTES_SQL]; the `LEFT JOIN` only supplies the parent title
+         * of the notes that pass.
+         */
+        internal const val ALL_NOTE_SUMMARIES_SQL = """
+            SELECT n.`key`,
+                   n.parentItemKey,
+                   n.title,
+                   SUBSTR(n.plainText, 1, 500) AS previewText,
+                   n.dateAdded,
+                   n.dateModified,
+                   i.title AS parentItemTitle
+            FROM notes n
+            LEFT JOIN items i ON n.parentItemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
+            WHERE n.isDeleted = 0
+              AND ${NOTE_PARENT_NOT_TRASHED_SQL}
+            ORDER BY n.dateModified DESC
+        """
+
+        /**
+         * Exact statement behind [observeSidebarCounts]. The `allNotes` scalar subquery keeps the
+         * same visibility rule as [ALL_NOTES_COUNT_SQL], so the sidebar badge and the list agree.
+         * Kept as a `const` for the same sqlite-jdbc test as [ALL_NOTES_SQL].
+         */
+        internal const val SIDEBAR_COUNTS_SQL = """
+            SELECT
+                (SELECT COUNT(*) FROM items WHERE deleted = 0 AND isTrashed = 0) AS allItems,
+                (SELECT COUNT(*) FROM items WHERE isRead = 0 AND deleted = 0 AND isTrashed = 0) AS unreadItems,
+                (SELECT COUNT(*) FROM (
+                    SELECT 1 FROM items
+                    WHERE lastReadAt > 0 AND deleted = 0 AND isTrashed = 0
+                    LIMIT :limit
+                )) AS recentlyReadItems,
+                (SELECT COUNT(DISTINCT i.`key`) FROM items i
+                    INNER JOIN attachments a ON i.`key` = a.parentItemKey
+                    WHERE a.localCachePath IS NOT NULL
+                      AND a.localCachePath != ''
+                      AND a.isDeleted = 0
+                      AND i.deleted = 0 AND i.isTrashed = 0) AS cachedItems,
+                (SELECT COUNT(*) FROM notes n
+                    WHERE n.isDeleted = 0
+                      AND ${NOTE_PARENT_NOT_TRASHED_SQL}) AS allNotes
+        """
+
+        /**
          * Exact statement behind [searchNoteSummaries]. Kept as a `const` (referenced by the
          * `@Query` annotation) so [io.github.lionelsy.zoteroreader.data.db.NoteSummarySearchSqlTest] can run
          * the same SQL on sqlite-jdbc and prove that a keyword after the 500-character preview
-         * boundary still matches while the returned preview stays bounded.
+         * boundary still matches while the returned preview stays bounded. The note visibility
+         * rule is the same as [ALL_NOTES_SQL]: a note under a trashed or deleted parent must not
+         * be searchable in the cross-item note list.
          */
         internal const val NOTE_SUMMARY_SEARCH_SQL = """
             SELECT n.`key`,
@@ -1654,11 +1705,13 @@ abstract class LibraryDao {
                    i.title AS parentItemTitle
             FROM notes n
             LEFT JOIN items i ON n.parentItemKey = i.`key` AND i.deleted = 0 AND i.isTrashed = 0
-            WHERE n.isDeleted = 0 AND (
-                n.plainText LIKE :pattern OR
-                n.title LIKE :pattern OR
-                i.title LIKE :pattern
-            )
+            WHERE n.isDeleted = 0
+              AND ${NOTE_PARENT_NOT_TRASHED_SQL}
+              AND (
+                  n.plainText LIKE :pattern OR
+                  n.title LIKE :pattern OR
+                  i.title LIKE :pattern
+              )
             ORDER BY n.dateModified DESC
         """
 
