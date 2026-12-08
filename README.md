@@ -6,7 +6,7 @@
 
 Zotero Reader 是非官方、只读的 Zotero 客户端：从 Zotero 个人库同步书目、笔记和批注，PDF 按需从 OneDrive 或手机本地文件夹读取。应用没有自有服务器，也不运营账号系统；请求直接发往 Zotero、Microsoft 和 GitHub，你用自己的 Zotero API Key 与自建 Azure 应用登录。
 
-> **状态：** 首个版本尚未发布，也没有在真机上系统验证。现在可以从源码构建，或等第一个 Release。
+> **状态：** 当前版本 `1.0.1`，通过 GitHub Releases 分发正式签名 APK，也可从源码自行构建。
 
 ## 功能
 
@@ -22,9 +22,8 @@ Zotero Reader 是非官方、只读的 Zotero 客户端：从 Zotero 个人库�
 
 ## 下载与安装
 
-- 目前没有发布版，需要自己构建 APK，见下文「从源码构建」；构建出的 debug 包可以直接安装。
+- 从 [GitHub Releases](https://github.com/Lionelsy/zotero-reader-android/releases) 下载 `zotero-reader-<版本>.apk`（可对照同页的 `SHA256SUMS.txt` 校验文件完整性），也可以见下文「从源码构建」自行编译。
 - 系统要求：Android 8.0（API 26）及以上。
-- 发布页：<https://github.com/Lionelsy/zotero-reader-android/releases>。第一个 Release 发布后从这里下载。
 
 ## 三步上手
 

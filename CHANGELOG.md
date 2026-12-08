@@ -1,8 +1,10 @@
 # 更新日志
 
-本文件记录用户看得见的变化，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。项目尚未发布，所有变更都记在 [Unreleased] 下；发布时才拆出版本小节。
+本文件记录用户看得见的变化，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。未发布的变化记在 `[Unreleased]` 下，发布时拆出版本小节。
 
 ## [Unreleased]
+
+## [1.0.1] - 2026-12-08
 
 ### 新增
 

@@ -1,6 +1,6 @@
 # Zotero Reader 版本、签名与发布流程
 
-本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 2` / `versionName 1.0.1` 尚未发布，仓库没有 tag 和 GitHub Release，所有设备项都没有真机证据，按“未验证”处理。
+本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 2` / `versionName 1.0.1` 正在收口准备首发；维护者已在真机上安装并确认 debug 包运行正常，正式签名、tag 与 GitHub Release 尚未完成，§9 清单中的单项设备证据仍未逐项归档。
 
 ## 1. 事实基线
 ### 1.1 当前状态
@@ -231,7 +231,7 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 - `release.yml` 没有运行记录：tag 校验、许可打包校验、许可门禁与产物上传都没有在 GitHub Actions 上实际执行过。`check.yml` 有通过记录，但那不代表 `release.yml`。
 - 没有 tag、没有 GitHub Release；仓库当前是私有的。没有用 `gh release create`，也没有用正式 keystore 签过任何包。
 - Docker 下的正式签名路径未打通（§5.3 第 6 条）。演练签名链路只在旧的未签名 release 包上走过一遍；§5.2 的容器命令是模板，未按原样执行过；没有在正式证书、可安装/升级或 16 KB 页设备上验证。
-- 没有真机或模拟器：§9 全部未验证，包括安装、卸载、`install -r`、配置备份往返、阅读进度恢复、应用语言切换、TalkBack、200% 字体、输入法、折叠屏、低内存、API 26–36 与 16 KB 运行时。
+- 维护者已在真机上安装并确认 debug 包可用，但 §9 的逐项清单证据与签名正式包的安装/升级演练尚未按条目归档（含 `install -r`、TalkBack、200% 字体、API 26–36 与 16 KB 页设备运行时）。
 - 可复现性只有一次实测（两次构建字节不同），没有重跑，也没有做清空 Gradle 缓存、禁用 build cache 的 A/B；依赖巡检的 0 命中来自 OSV `querybatch` 的一次记录，复核者没有重跑依赖报告与 POM 抓取，NVD、Android Security Bulletin 与厂商公告未覆盖。
 - F-Droid 与 Google Play 未启动：`fdroid lint`、`fdroid build`、`checkupdates` 没有运行，Play 开发者账号与后台不存在。
 
