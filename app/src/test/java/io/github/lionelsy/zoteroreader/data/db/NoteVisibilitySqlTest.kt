@@ -14,8 +14,9 @@ import java.sql.ResultSet
  *
  * Trashing a paper only flips `items.isTrashed`; its child notes keep `notes.isDeleted = 0`. Every
  * statement that lists, searches or counts notes across the whole library therefore has to look at
- * the parent itself. The fixture holds one note per parent state, plus a standalone note and one
- * whose parent row is missing — both of those must stay visible.
+ * the parent itself. The fixture holds one note per parent state (including a read paper that must
+ * stay visible), plus a standalone note and one whose parent row is missing — both of those must
+ * stay visible.
  */
 class NoteVisibilitySqlTest {
 
@@ -64,6 +65,7 @@ class NoteVisibilitySqlTest {
             setItemTrashed(connection, "ITEM_TRASHED", trashed = false)
 
             val visibleAfterRestore = listOf(
+                "NOTE_READ_PARENT",
                 "NOTE_LIVE",
                 "NOTE_TRASHED",
                 "NOTE_STANDALONE",
@@ -79,18 +81,53 @@ class NoteVisibilitySqlTest {
         }
     }
 
+    @Test
+    fun titleMatchesUseTheSameVisibilityRuleAsThePlainTextMatch() {
+        withDatabase { connection ->
+            seedLibrary(connection)
+
+            assertEquals(
+                "a parent-title match must not reveal a note of a trashed paper",
+                emptyList<String>(),
+                searchNoteKeys(connection, "回收站文献")
+            )
+            assertEquals(
+                "a parent-title match must not reveal a note of a deleted paper",
+                emptyList<String>(),
+                searchNoteKeys(connection, "已删除文献")
+            )
+            assertEquals(
+                "a parent-title match still finds the note of a read paper",
+                listOf("NOTE_READ_PARENT"),
+                searchNoteKeys(connection, "已读文献")
+            )
+            assertEquals(
+                "a note-title match still finds a visible note",
+                listOf("NOTE_LIVE"),
+                searchNoteKeys(connection, "可见笔记标题")
+            )
+            assertEquals(
+                "a note-title match must not reveal a hidden note",
+                emptyList<String>(),
+                searchNoteKeys(connection, "隐藏笔记标题")
+            )
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Fixture
     // -------------------------------------------------------------------------
 
     private fun seedLibrary(connection: Connection) {
         insertItem(connection, "ITEM_LIVE", "正常文献")
+        insertItem(connection, "ITEM_READ", "已读文献", isRead = true)
         insertItem(connection, "ITEM_TRASHED", "回收站文献", isTrashed = true)
         insertItem(connection, "ITEM_DELETED", "已删除文献", deleted = true)
 
         // dateModified also fixes the expected list order (newest first).
-        insertNote(connection, "NOTE_LIVE", "ITEM_LIVE", "2024-01-05")
-        insertNote(connection, "NOTE_TRASHED", "ITEM_TRASHED", "2024-01-04")
+        insertNote(connection, "NOTE_READ_PARENT", "ITEM_READ", "2024-01-06")
+        insertNote(connection, "NOTE_LIVE", "ITEM_LIVE", "2024-01-05", title = "可见笔记标题")
+        insertNote(connection, "NOTE_TRASHED", "ITEM_TRASHED", "2024-01-04", title = "隐藏笔记标题")
         insertNote(connection, "NOTE_DELETED_PARENT", "ITEM_DELETED", "2024-01-03")
         insertNote(connection, "NOTE_STANDALONE", null, "2024-01-02")
         insertNote(connection, "NOTE_ORPHAN", "ITEM_MISSING", "2024-01-01")
@@ -173,15 +210,17 @@ class NoteVisibilitySqlTest {
         key: String,
         title: String,
         deleted: Boolean = false,
-        isTrashed: Boolean = false
+        isTrashed: Boolean = false,
+        isRead: Boolean = false
     ) {
         connection.prepareStatement(
-            "INSERT INTO items (`key`, title, deleted, isTrashed) VALUES (?, ?, ?, ?)"
+            "INSERT INTO items (`key`, title, deleted, isTrashed, isRead) VALUES (?, ?, ?, ?, ?)"
         ).use { statement ->
             statement.setString(1, key)
             statement.setString(2, title)
             statement.setInt(3, if (deleted) 1 else 0)
             statement.setInt(4, if (isTrashed) 1 else 0)
+            statement.setInt(5, if (isRead) 1 else 0)
             statement.executeUpdate()
         }
     }
@@ -190,7 +229,8 @@ class NoteVisibilitySqlTest {
         connection: Connection,
         key: String,
         parentItemKey: String?,
-        dateModified: String
+        dateModified: String,
+        title: String = "笔记 $key"
     ) {
         connection.prepareStatement(
             "INSERT INTO notes (`key`, parentItemKey, title, plainText, dateAdded, dateModified, isDeleted) " +
@@ -198,7 +238,7 @@ class NoteVisibilitySqlTest {
         ).use { statement ->
             statement.setString(1, key)
             statement.setString(2, parentItemKey)
-            statement.setString(3, "笔记 $key")
+            statement.setString(3, title)
             statement.setString(4, "$NOTE_TEXT_MARKER $key")
             statement.setString(5, dateModified)
             statement.setString(6, dateModified)
@@ -223,6 +263,6 @@ class NoteVisibilitySqlTest {
     private companion object {
         const val NOTE_TEXT_MARKER = "共同关键词"
 
-        val VISIBLE_NOTES = listOf("NOTE_LIVE", "NOTE_STANDALONE", "NOTE_ORPHAN")
+        val VISIBLE_NOTES = listOf("NOTE_READ_PARENT", "NOTE_LIVE", "NOTE_STANDALONE", "NOTE_ORPHAN")
     }
 }

@@ -39,6 +39,11 @@ import java.io.File
  * cannot construct the path that launches the sweep. The sweep itself and the
  * `PdfCacheManager.getCacheStats` call that runs it before measuring are exercised on real
  * temporary directories by `OrphanPartSweepTest`.
+ *
+ * The crash recorder's provider is pinned for the same reason: it reads the Application's
+ * Keystore-backed preferences, which cannot be built here. `SafeCrashRecorderTest` exercises the
+ * resolver and the redaction of two values; this file only checks that both stored credentials are
+ * supplied and that the provider does not force the lazy during its own failure path.
  */
 class AttachmentSourceWiringTest {
 
@@ -299,11 +304,20 @@ class AttachmentSourceWiringTest {
     @Test
     fun orphanPartSweepRunsAtStartupAndBeforeCacheStats() {
         val application = source("ZoteroOdApp.kt")
-        val warmUp = blockAfter(application, "private fun warmUpCriticalDependencies() {")
+        // The function, not the next 8000 characters: a slice that ran past its closing brace kept
+        // passing even when the launch was moved out of the warm-up into a function nothing calls.
+        val warmUpStart = application.indexOf("private fun warmUpCriticalDependencies() {")
+        val warmUpEnd = application.indexOf("private suspend fun rebuildCreatorsFtsOnce(", warmUpStart)
+        assertTrue("the warm-up function must exist", warmUpStart >= 0)
+        assertTrue("the warm-up must end before the next function", warmUpEnd > warmUpStart)
+        val warmUp = application.substring(warmUpStart, warmUpEnd)
+        val sweep = warmUp.indexOf("(oneDriveFiles as? OrphanPartSweeper)?.sweepOrphanPartFiles()")
+        val launch = warmUp.lastIndexOf("startupScope.launch {", sweep)
         assertTrue(
             "a process killed mid-download leaves .part files that no other path reclaims",
-            warmUp.contains("(oneDriveFiles as? OrphanPartSweeper)?.sweepOrphanPartFiles()")
+            sweep >= 0
         )
+        assertTrue("the sweep must stay inside the warm-up's own launch", launch >= 0 && launch < sweep)
         assertTrue(
             "a failed sweep must be recorded, not escape the startup scope",
             warmUp.contains("SafeCrashRecorder.recordNonFatal(\"warmup_part_sweep\", it)")
@@ -311,10 +325,37 @@ class AttachmentSourceWiringTest {
 
         val cacheManager = source("data/onedrive/PdfCacheManager.kt")
         val stats = blockAfter(cacheManager, "override suspend fun getCacheStats(): CacheStats")
-        val sweep = stats.indexOf("(fileService as? OrphanPartSweeper)?.sweepOrphanPartFiles()")
+        val sweepInStats = stats.indexOf("(fileService as? OrphanPartSweeper)?.sweepOrphanPartFiles()")
         val scan = stats.indexOf("PdfCacheEvictor.scanCachedFiles(cacheRootDir)")
-        assertTrue("cache statistics must sweep the leftovers", sweep >= 0)
-        assertTrue("the sweep must come before the disk scan", scan > sweep)
+        assertTrue("cache statistics must sweep the leftovers", sweepInStats >= 0)
+        assertTrue("the sweep must come before the disk scan", scan > sweepInStats)
+    }
+
+    @Test
+    fun theCrashRecorderGetsBothStoredSecretsWithoutForcingPreferences() {
+        // AppPreferences can only be built from a real Application context, and its Keystore failure
+        // path records a non-fatal exception while it is constructing. The resolver rule and the
+        // two-secret redaction run for real in SafeCrashRecorderTest; what is pinned here is the
+        // Application wiring that supplies both stored credentials and does not re-enter the lazy.
+        val application = source("ZoteroOdApp.kt")
+        val start = application.indexOf("SafeCrashRecorder.install(this) {")
+        val end = application.indexOf("SafeCrashRecorder.leaveBreadcrumb", start)
+        assertTrue("the crash recorder must be installed at startup", start >= 0)
+        assertTrue("the install block must end before the next startup step", end > start)
+        val provider = application.substring(start, end)
+
+        assertTrue(
+            "the Zotero API Key must be redacted from diagnostics",
+            provider.contains("prefs.zoteroApiKey")
+        )
+        assertTrue(
+            "the OneDrive refresh token must be redacted from diagnostics too",
+            provider.contains("prefs.oneDriveRefreshToken")
+        )
+        assertTrue(
+            "the provider must not force a preferences init that is recording its own failure",
+            provider.contains("prefsDelegate.isInitialized()")
+        )
     }
 
     @Test

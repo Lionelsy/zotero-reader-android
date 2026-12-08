@@ -19,9 +19,11 @@ import java.io.File
  *
  * The same two sources own the OneDrive form's save feedback. `SettingsScreen` is Compose and
  * `MainViewModel` needs an Application and its dependency graph, so the snackbar sequence a save
- * produces can only be observed on a device. What is pinned here instead is the split that makes
- * that sequence single: the screen only forwards the values, and the ViewModel reports one
- * success line after the folder hand-off, whether or not the folder changed.
+ * produces can only be observed on a device. What is pinned here instead is the split: the screen
+ * only forwards the values, the save hands a changed folder to the validated probe and always emits
+ * its own configuration line afterwards. Which sentence that line uses is behavior-tested in
+ * `OneDriveSaveFeedbackTest`; a changed folder's probe reports its own outcome in addition, so such
+ * a save shows two lines — the probe's and this one.
  */
 class LocalMirrorConnectionTruthRegressionTest {
 
@@ -158,6 +160,12 @@ class LocalMirrorConnectionTruthRegressionTest {
         return source.substring(start, end)
     }
 
+    /** Strips comments so a commented-out emit cannot satisfy a code-presence check. */
+    private fun sourceCodeOnly(source: String): String =
+        source
+            .replace(Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL), "")
+            .replace(Regex("//[^\n]*"), "")
+
     @Test
     fun failedProbeNeverPersistsThePathOrEmitsConnected() {
         val viewModel = source("ui/MainViewModel.kt")
@@ -219,7 +227,7 @@ class LocalMirrorConnectionTruthRegressionTest {
     }
 
     @Test
-    fun savingOneDriveConfigReportsSuccessOnceFromTheViewModel() {
+    fun savingOneDriveConfigAddsItsOwnConfigurationLineOnceAfterTheFolderHandOff() {
         val viewModel = source("ui/MainViewModel.kt")
         val save = blockBetween(
             viewModel,
@@ -227,19 +235,25 @@ class LocalMirrorConnectionTruthRegressionTest {
             "    /**\n     * Applies a user-selected local folder."
         )
 
-        val folderChanged = save.indexOf("updateLocalMirrorPath(trimmedMirror)")
+        val folderChanged = save.indexOf("if (trimmedMirror != deps.prefs.localStorageMirrorPath) {")
+        val handOff = save.indexOf("updateLocalMirrorPath(trimmedMirror)")
         val feedback = save.indexOf("emitSnackbar(deps.strings[oneDriveConfigSavedMessage(clientId.isBlank())])")
-        assertTrue("a changed folder still goes through the validated path", folderChanged >= 0)
-        assertTrue("the save reports its result after handing the folder off", feedback > folderChanged)
-        assertFalse(
-            "the success line cannot sit in one branch: every save reports it",
-            Regex("\\belse\\b").containsMatchIn(save)
-        )
-        // updateLocalMirrorPath keeps its own folder outcome; the save adds the config line.
+        assertTrue("a changed folder is detected before the hand-off", folderChanged >= 0)
+        assertTrue("a changed folder still goes through the validated path", handOff > folderChanged)
+        assertTrue("the configuration line follows the folder hand-off", feedback > handOff)
+
+        // Only real code counts: a commented-out emit must not satisfy the check. A changed folder's
+        // probe line belongs to updateLocalMirrorPath and is not repeated here.
+        val code = sourceCodeOnly(save)
         assertEquals(
-            "one save must produce exactly one snackbar",
+            "the save emits exactly one line of its own",
             1,
-            Regex("emitSnackbar\\(").findAll(save).count()
+            Regex("emitSnackbar\\(").findAll(code).count()
+        )
+        assertTrue(code.contains("oneDriveConfigSavedMessage(clientId.isBlank())"))
+        assertFalse(
+            "the folder probe's line belongs to updateLocalMirrorPath",
+            code.contains("viewmodel_local_folder_connected")
         )
 
         val settings = source("ui/settings/SettingsScreen.kt")

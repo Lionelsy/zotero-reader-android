@@ -3469,8 +3469,8 @@ class MainViewModel(
             // through the same validated path, which only persists on a real successful probe.
             updateLocalMirrorPath(trimmedMirror)
         }
-        // Exactly one success line per save. A changed folder reports its own outcome from
-        // updateLocalMirrorPath; the configuration itself is saved either way.
+        // The save's own line, always after the folder hand-off. A changed folder also reports its
+        // probe outcome from updateLocalMirrorPath, so that save shows the probe line plus this one.
         emitSnackbar(deps.strings[oneDriveConfigSavedMessage(clientId.isBlank())])
     }
 

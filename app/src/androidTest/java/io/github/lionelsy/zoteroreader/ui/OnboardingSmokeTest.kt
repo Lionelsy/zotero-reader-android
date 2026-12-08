@@ -1,11 +1,16 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -13,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.lionelsy.zoteroreader.R
@@ -33,6 +39,7 @@ import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCopy
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -132,6 +139,83 @@ class OnboardingSmokeTest {
             .performScrollTo()
             .performClick()
         composeRule.onNodeWithContentDescription("返回").assertIsDisplayed()
+    }
+
+    @Test
+    fun aRejectedKeyStaysInTheFieldAndTheMatchingClipboardCopyIsDropped() {
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        var validation by mutableStateOf<ZoteroKeyValidationUiState>(ZoteroKeyValidationUiState.Idle)
+        composeRule.setContent {
+            ZoteroStudyTheme(darkTheme = false) {
+                SampleSettingsScreen(
+                    onBack = {},
+                    keyValidationState = validation,
+                    onValidateAndSaveZoteroKey = {
+                        validation = ZoteroKeyValidationUiState.Error("rejected by the test")
+                    }
+                )
+            }
+        }
+
+        val key = "device-test-key"
+        clipboard.setPrimaryClip(ClipData.newPlainText("test key", key))
+        // The pasted-callback field and the backup passphrase fields are not composed until
+        // their section/dialog opens, so this is the only password field on the default screen.
+        val keyField = composeRule.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.Password)
+        )
+        keyField.performScrollTo().performClick()
+        keyField.performTextInput(key)
+
+        composeRule.onNodeWithText(text(R.string.settings_zotero_key_verify_action))
+            .performScrollTo()
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("a rejected Key must stay in the field for correction", key, editableText(keyField))
+        val clipboardText = clipboard.primaryClip
+            ?.getItemAt(0)
+            ?.coerceToText(app)
+            ?.toString()
+            .orEmpty()
+        assertFalse("the submitted Key must be dropped from the clipboard", clipboardText == key)
+    }
+
+    @Test
+    fun aSavedKeyEmptiesTheFieldEvenWhenNoValidatingFrameIsObserved() {
+        var validation by mutableStateOf<ZoteroKeyValidationUiState>(ZoteroKeyValidationUiState.Idle)
+        var submitted = ""
+        composeRule.setContent {
+            ZoteroStudyTheme(darkTheme = false) {
+                SampleSettingsScreen(
+                    onBack = {},
+                    keyValidationState = validation,
+                    onValidateAndSaveZoteroKey = { key ->
+                        submitted = key
+                        // The ViewModel writes Validating first, but a fast result may reach the
+                        // screen only as Success. The field must clear without that frame.
+                        validation = verifiedKeyState()
+                    }
+                )
+            }
+        }
+
+        val key = "device-test-key"
+        // The pasted-callback field and the backup passphrase fields are not composed until
+        // their section/dialog opens, so this is the only password field on the default screen.
+        val keyField = composeRule.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.Password)
+        )
+        keyField.performScrollTo().performClick()
+        keyField.performTextInput(key)
+
+        composeRule.onNodeWithText(text(R.string.settings_zotero_key_verify_action))
+            .performScrollTo()
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("the submitted Key must reach the ViewModel", key, submitted)
+        assertEquals("a saved Key must empty the field", "", editableText(keyField))
     }
 
     @Test
@@ -287,7 +371,11 @@ private fun EmptyLibraryPane(onOpenSettings: () -> Unit) {
 
 /** The real settings surface with inert callbacks and a sanitized, unconfigured snapshot. */
 @Composable
-private fun SampleSettingsScreen(onBack: () -> Unit) {
+private fun SampleSettingsScreen(
+    onBack: () -> Unit,
+    keyValidationState: ZoteroKeyValidationUiState = ZoteroKeyValidationUiState.Idle,
+    onValidateAndSaveZoteroKey: (String) -> Unit = {}
+) {
     SettingsScreen(
         settings = AppSettingsSnapshot(
             zoteroUserId = "1000000",
@@ -311,9 +399,9 @@ private fun SampleSettingsScreen(onBack: () -> Unit) {
         syncState = null,
         oneDriveAccount = OneDriveAccountInfo(),
         cacheStats = CacheStats(),
-        keyValidationState = ZoteroKeyValidationUiState.Idle,
+        keyValidationState = keyValidationState,
         onBack = onBack,
-        onValidateAndSaveZoteroKey = {},
+        onValidateAndSaveZoteroKey = onValidateAndSaveZoteroKey,
         onSyncIncremental = {},
         onSyncFull = {},
         onSaveOneDriveConfig = { _, _, _ -> },
@@ -327,6 +415,20 @@ private fun SampleSettingsScreen(onBack: () -> Unit) {
         onCopyFeedback = {}
     )
 }
+
+/** The raw text of a text field; password transforms do not change this value. */
+private fun editableText(node: SemanticsNodeInteraction): String =
+    node.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+
+private fun verifiedKeyState(): ZoteroKeyValidationUiState.Success =
+    ZoteroKeyValidationUiState.Success(
+        userId = "1000000",
+        username = "sample-user",
+        canReadLibrary = true,
+        canReadNotes = true,
+        hasWriteAccess = false,
+        readOnlyVerified = true
+    )
 
 /**
  * Builds a minimal but structurally valid one-page PDF 1.4:

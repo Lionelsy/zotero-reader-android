@@ -150,12 +150,28 @@ object SafeCrashRecorder {
     @Volatile
     private var extraSecretsProvider: (() -> Collection<String>)? = null
 
+    /**
+     * Marks the thread that is already resolving secrets. The app's provider reads the encrypted
+     * preferences, and that layer records a Keystore failure through [recordNonFatal] while it is
+     * being constructed. Asking for the provider again from that record would re-enter it (and an
+     * uninitialized `prefs` lazy) until the stack runs out, so a nested resolution contributes no
+     * secrets instead. The record itself is still written.
+     */
+    private val resolvingExtraSecrets = ThreadLocal<Boolean>()
+
     internal fun setExtraSecretsProvider(provider: (() -> Collection<String>)?) {
         extraSecretsProvider = provider
     }
 
-    private fun currentExtraSecrets(): Collection<String> =
-        runCatching { extraSecretsProvider?.invoke() ?: emptyList() }.getOrDefault(emptyList())
+    private fun currentExtraSecrets(): Collection<String> {
+        if (resolvingExtraSecrets.get() == true) return emptyList()
+        resolvingExtraSecrets.set(true)
+        return try {
+            runCatching { extraSecretsProvider?.invoke() ?: emptyList() }.getOrDefault(emptyList())
+        } finally {
+            resolvingExtraSecrets.set(false)
+        }
+    }
 
     /**
      * Installs the global [Thread.UncaughtExceptionHandler] once. Safe to call repeatedly.

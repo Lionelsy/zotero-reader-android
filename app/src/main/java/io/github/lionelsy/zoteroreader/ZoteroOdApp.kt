@@ -90,9 +90,16 @@ class ZoteroOdApplication : Application(), AppDependencies {
 
     override fun onCreate() {
         // The generic sanitizer cannot know the user's API key, so hand it in as a late-bound
-        // provider; it is only evaluated if a crash is actually recorded.
+        // provider; it is only evaluated if a crash is actually recorded. Never force the lazy:
+        // AppPreferences records a Keystore init failure through recordNonFatal while it is being
+        // constructed, and reading it again on that same thread would start a second init. Until
+        // it is ready there is nothing to redact.
         SafeCrashRecorder.install(this) {
-            listOfNotNull(prefs.zoteroApiKey, prefs.oneDriveRefreshToken)
+            if (prefsDelegate.isInitialized()) {
+                listOfNotNull(prefs.zoteroApiKey, prefs.oneDriveRefreshToken)
+            } else {
+                emptyList()
+            }
         }
         SafeCrashRecorder.leaveBreadcrumb("app_onCreate")
         super.onCreate()
@@ -278,9 +285,11 @@ class ZoteroOdApplication : Application(), AppDependencies {
         AppDatabase.getInstance(this)
     }
 
-    override val prefs: AppPreferences by lazy {
-        AppPreferences(this, strings)
-    }
+    // Named so the crash recorder's provider can ask whether it is safe to read yet without
+    // forcing the initialization that may be recording the failure it is part of.
+    private val prefsDelegate = lazy { AppPreferences(this, strings) }
+
+    override val prefs: AppPreferences by prefsDelegate
 
     // Lazy like the other dependencies: the base Context is only attached after construction.
     // A bare wrapper over Resources, so it reads whatever app language applies at each call.

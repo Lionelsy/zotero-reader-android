@@ -183,12 +183,15 @@ class SafeCrashRecorderTest {
     @Test
     fun recordNonFatal_redactsExtraSecretsAndKeepsExceptionContext() {
         val fakeApiKey = "NON_FATAL_ZOTERO_KEY_2468"
+        val fakeRefreshToken = "NON_FATAL_ONEDRIVE_REFRESH_1357"
         try {
-            SafeCrashRecorder.setExtraSecretsProvider { listOf(fakeApiKey) }
+            SafeCrashRecorder.setExtraSecretsProvider { listOf(fakeApiKey, fakeRefreshToken) }
 
             SafeCrashRecorder.recordNonFatal(
                 tag = "sync",
-                throwable = IllegalStateException("push failed with $fakeApiKey while copying an attachment")
+                throwable = IllegalStateException(
+                    "push failed with $fakeApiKey and $fakeRefreshToken while copying an attachment"
+                )
             )
 
             val latest = SafeCrashRecorder.getRecentNonFatals().last()
@@ -196,8 +199,45 @@ class SafeCrashRecorderTest {
                 "Non-fatal entry must not contain the API key\nEntry:\n$latest",
                 latest.contains(fakeApiKey)
             )
+            assertFalse(
+                "Non-fatal entry must not contain the OneDrive refresh token\nEntry:\n$latest",
+                latest.contains(fakeRefreshToken)
+            )
             assertTrue(latest.contains("java.lang.IllegalStateException"))
             assertTrue(latest.contains("while copying an attachment"))
+        } finally {
+            SafeCrashRecorder.setExtraSecretsProvider(null)
+        }
+    }
+
+    @Test
+    fun recordNonFatal_doesNotReenterItsOwnSecretProvider() {
+        val providerCalls = AtomicInteger(0)
+        val fakeKey = "NESTED_ZOTERO_KEY_8642"
+        try {
+            // Mirrors AppPreferences: while being constructed it records a non-fatal Keystore
+            // failure, and the provider that is reading it is asked for secrets again.
+            SafeCrashRecorder.setExtraSecretsProvider {
+                providerCalls.incrementAndGet()
+                SafeCrashRecorder.recordNonFatal(
+                    tag = "keystore_init_first",
+                    throwable = IllegalStateException("encrypted store failed with $fakeKey")
+                )
+                listOf(fakeKey)
+            }
+
+            SafeCrashRecorder.recordNonFatal(
+                tag = "outer",
+                throwable = IllegalStateException("outer failure with $fakeKey")
+            )
+
+            assertEquals("the provider must be asked once, not recursively", 1, providerCalls.get())
+            val entries = SafeCrashRecorder.getRecentNonFatals()
+            val nested = entries.last { it.contains("[keystore_init_first]") }
+            val outer = entries.last { it.contains("[outer]") }
+            assertTrue("the nested record must still be written", nested.contains("java.lang.IllegalStateException"))
+            assertFalse("the outer record must still be redacted", outer.contains(fakeKey))
+            assertTrue(outer.contains("java.lang.IllegalStateException"))
         } finally {
             SafeCrashRecorder.setExtraSecretsProvider(null)
         }

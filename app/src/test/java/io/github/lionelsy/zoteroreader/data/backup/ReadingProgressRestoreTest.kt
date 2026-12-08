@@ -390,9 +390,16 @@ class ReadingProgressRestoreTest {
 
     @Test
     fun aLibraryReadFailureIsReportedAsFailed_andKeepsEveryRowStaged() = runBlocking {
+        collapsed = setOf("LOCAL_C")
+        pinned = setOf("LOCAL_P")
         store.failReadsWith = IllegalStateException("database unavailable")
+        var groupsApplied = false
 
-        val report = restore.restore(sampleProgress(), backupUserId = "111")
+        val report = restore.restore(
+            progress = sampleProgress(),
+            backupUserId = "111",
+            onGroupsApplied = { _, _ -> groupsApplied = true }
+        )
 
         assertEquals(ReadingProgressRestoreReport.Failed, report)
         assertEquals(emptyList<String>(), store.itemWrites.map { it.k })
@@ -402,6 +409,54 @@ class ReadingProgressRestoreTest {
         val staged = stagedProgress()
         assertEquals(listOf("ITEM_A", "ITEM_B", "ITEM_C"), staged.itemKeys)
         assertEquals(listOf("ATT_A", "ATT_B"), staged.attachmentKeys)
+        assertGroupStateUnchanged(groupsApplied)
+    }
+
+    @Test
+    fun aFailedLibraryWriteIsReportedAsFailed_andLeavesTheGroupStateAlone() = runBlocking {
+        collapsed = setOf("LOCAL_C")
+        pinned = setOf("LOCAL_P")
+        // ITEM_A exists locally and is still unread, so applyRows reaches writeItem.
+        store.items["ITEM_A"] = ReadingProgressItemRow("ITEM_A", isRead = false, lastReadAt = 0L)
+        store.failWritesWith = IllegalStateException("database write failed")
+        var groupsApplied = false
+
+        val report = restore.restore(
+            progress = sampleProgress(),
+            backupUserId = "111",
+            onGroupsApplied = { _, _ -> groupsApplied = true }
+        )
+
+        assertEquals(ReadingProgressRestoreReport.Failed, report)
+        assertEquals("the failed write must be the only row attempted", listOf("ITEM_A"), store.itemWrites.map { it.k })
+        assertGroupStateUnchanged(groupsApplied)
+        assertTrue("the rows staged before the failed write are kept", pendingFile.isFile)
+    }
+
+    @Test
+    fun aFailureWhileRestagingTheRemainingRowsLeavesTheGroupStateAlone() = runBlocking {
+        collapsed = setOf("LOCAL_C")
+        pinned = setOf("LOCAL_P")
+        // Let every item write succeed, then make the second staging write fail: the first staging
+        // succeeded before applyRows, the remaining rows are written back after it.
+        store.items["ITEM_A"] = ReadingProgressItemRow("ITEM_A", isRead = false, lastReadAt = 0L)
+        store.items["ITEM_B"] = ReadingProgressItemRow("ITEM_B", isRead = false, lastReadAt = 0L)
+        store.onItemWrite = {
+            // An empty directory at the temporary file's path makes FileOutputStream fail while
+            // the remaining rows still need staging.
+            tempFile().mkdirs()
+        }
+        var groupsApplied = false
+
+        val report = restore.restore(
+            progress = sampleProgress(),
+            backupUserId = "111",
+            onGroupsApplied = { _, _ -> groupsApplied = true }
+        )
+
+        assertEquals(ReadingProgressRestoreReport.Failed, report)
+        assertEquals("both local rows were written before the restaging", listOf("ITEM_A", "ITEM_B"), store.itemWrites.map { it.k })
+        assertGroupStateUnchanged(groupsApplied)
     }
 
     @Test
@@ -443,6 +498,14 @@ class ReadingProgressRestoreTest {
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
+
+    /** Every failure path must leave the sidebar exactly as the import found it. */
+    private fun assertGroupStateUnchanged(groupsApplied: Boolean) {
+        assertEquals("a failed restore must not change the collapsed groups", setOf("LOCAL_C"), collapsed)
+        assertEquals("a failed restore must not change the pinned groups", setOf("LOCAL_P"), pinned)
+        assertEquals("the preferences must not be saved either", 0, groupSaves)
+        assertFalse("the ViewModel's flows must not publish groups the import did not keep", groupsApplied)
+    }
 
     private fun sampleProgress(
         items: List<ReadingProgressItem> = listOf(
@@ -502,6 +565,12 @@ class ReadingProgressRestoreTest {
         /** When set, the next and every following read fails with it; cleared by the test. */
         var failReadsWith: Throwable? = null
 
+        /** When set, every item or attachment write fails with it; cleared by the test. */
+        var failWritesWith: Throwable? = null
+
+        /** Runs after an item write is recorded, e.g. to make the next staging write fail. */
+        var onItemWrite: (() -> Unit)? = null
+
         override suspend fun itemRows(keys: List<String>): Map<String, ReadingProgressItemRow> {
             failReadsWith?.let { throw it }
             return keys.mapNotNull { key -> items[key]?.let { key to it } }.toMap()
@@ -516,6 +585,8 @@ class ReadingProgressRestoreTest {
             // Record the attempt before enforcing the production guard: a caller that writes an
             // already-read row must show up here even though the fake refuses to overwrite it.
             itemWrites += item
+            failWritesWith?.let { throw it }
+            onItemWrite?.invoke()
             val local = items[item.k] ?: return
             if (local.lastReadAt != 0L) return
             items[item.k] = local.copy(isRead = item.r, lastReadAt = item.t)
@@ -523,6 +594,7 @@ class ReadingProgressRestoreTest {
 
         override suspend fun writeAttachment(attachment: ReadingProgressAttachment) {
             attachmentWrites += attachment
+            failWritesWith?.let { throw it }
             val local = attachments[attachment.k] ?: return
             if (local.lastReadPage != 0) return
             attachments[attachment.k] = local.copy(

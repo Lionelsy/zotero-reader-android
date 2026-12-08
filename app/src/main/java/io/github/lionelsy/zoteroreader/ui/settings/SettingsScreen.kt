@@ -479,34 +479,27 @@ fun SettingsScreen(
     var zoteroKeyInput by remember { mutableStateOf("") }
     // A submitted Key stays in the field until the validation it started reports Success: an
     // error, a pending account switch or a cancelled one leaves it there to be edited and retried.
-    // The flag marks that the user submitted, so a Success that was already on screen when this
-    // screen opened (returning from elsewhere) never wipes text being typed, and a repeated submit
-    // of the same Key clears again although its Success object equals the previous one.
-    // `keySubmissionValidatingSeen` separates this submission's result from the state it started in.
+    // The submission remembers the state it started from, so a Success that was already on screen
+    // when this screen opened (returning from elsewhere) never wipes text being typed, while a
+    // repeated submit of the same Key clears again although its Success object equals the previous
+    // one. The decision itself is `zoteroKeySubmissionStep`; it does not need Compose to observe
+    // the intermediate Validating state, so a validation that succeeds before a frame still clears.
     var keySubmissionPending by remember { mutableStateOf(false) }
-    var keySubmissionValidatingSeen by remember { mutableStateOf(false) }
-    LaunchedEffect(keyValidationState, keySubmissionPending) {
+    var keySubmissionStartedFrom by remember {
+        mutableStateOf<ZoteroKeyValidationUiState?>(null)
+    }
+    LaunchedEffect(keyValidationState, keySubmissionPending, keySubmissionStartedFrom) {
         if (!keySubmissionPending) return@LaunchedEffect
-        when {
-            // The request this submission started is running.
-            keyValidationState is ZoteroKeyValidationUiState.Validating ->
-                keySubmissionValidatingSeen = true
-            // A Success already on screen when the button was pressed is not this submission's
-            // result; only one that followed the Validating above clears the field.
-            clearsZoteroKeyInputAfter(keyValidationState) -> if (keySubmissionValidatingSeen) {
+        when (zoteroKeySubmissionStep(keySubmissionStartedFrom, keyValidationState)) {
+            ZoteroKeySubmissionStep.KeepWaiting -> Unit
+            ZoteroKeySubmissionStep.KeepInput -> {
+                keySubmissionPending = false
+                keySubmissionStartedFrom = null
+            }
+            ZoteroKeySubmissionStep.ClearInput -> {
                 zoteroKeyInput = ""
                 keySubmissionPending = false
-                keySubmissionValidatingSeen = false
-            }
-            // The confirmation dialog asks whether to replace another account; the Key is still
-            // the user's until they answer it.
-            keyValidationState is ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation -> Unit
-            // This attempt ended without a saved Key: keep the text for a retry. A state that was
-            // already on screen when the button was pressed is no result either:
-            // `keySubmissionValidatingSeen` is still false then, so it changes nothing here.
-            else -> if (keySubmissionValidatingSeen) {
-                keySubmissionPending = false
-                keySubmissionValidatingSeen = false
+                keySubmissionStartedFrom = null
             }
         }
     }
@@ -1108,7 +1101,7 @@ fun SettingsScreen(
                                     val candidate = zoteroKeyInput.trim()
                                     if (candidate.isNotEmpty()) {
                                         keySubmissionPending = true
-                                        keySubmissionValidatingSeen = false
+                                        keySubmissionStartedFrom = keyValidationState
                                         onValidateAndSaveZoteroKey(candidate)
                                         // The Key stays in the field until the result comes back, so
                                         // a rejected one can be corrected; the clipboard copy is
