@@ -294,6 +294,9 @@ class PdfCacheManager internal constructor(
     }
 
     override suspend fun getCacheStats(): CacheStats = withContext(ioDispatcher) {
+        // `.part` staging files are invisible to the scan, so a crashed download would otherwise
+        // leave bytes that no statistic and no cache limit ever accounts for. Sweep them first.
+        (fileService as? OrphanPartSweeper)?.sweepOrphanPartFiles()
         val scan = PdfCacheEvictor.scanCachedFiles(cacheRootDir)
         CacheStats(
             totalBytes = scan.totalBytes,

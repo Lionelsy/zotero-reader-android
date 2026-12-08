@@ -11,6 +11,7 @@ import io.github.lionelsy.zoteroreader.data.db.AppDatabase
 import io.github.lionelsy.zoteroreader.data.db.FtsCreatorsIndexUpgrade
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
+import io.github.lionelsy.zoteroreader.data.onedrive.OrphanPartSweeper
 import io.github.lionelsy.zoteroreader.data.onedrive.PdfCacheManager
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.updates.AppUpdateChecker
@@ -200,6 +201,12 @@ class ZoteroOdApplication : Application(), AppDependencies {
                 pdfCache
                 externalOpener
             }.onFailure { SafeCrashRecorder.recordNonFatal("warmup_services", it) }
+        }
+        startupScope.launch {
+            // A process killed mid-download/mid-copy leaves `.part` files the cache scan ignores;
+            // reclaim them now that the manager exists instead of waiting for the next download.
+            runCatching { (oneDriveFiles as? OrphanPartSweeper)?.sweepOrphanPartFiles() }
+                .onFailure { SafeCrashRecorder.recordNonFatal("warmup_part_sweep", it) }
         }
         startupScope.launch { ensureWebViewHardening() }
     }

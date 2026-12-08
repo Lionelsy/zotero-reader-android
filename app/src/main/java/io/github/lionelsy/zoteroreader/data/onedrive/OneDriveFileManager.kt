@@ -418,6 +418,17 @@ interface UnverifiedLocalCopyWiper {
 }
 
 /**
+ * Optional sweep hook for `.part` staging files that a process killed mid-download/mid-copy left
+ * inside `files/pdf_cache/`. The cache scan deliberately ignores `.part` files, so without this
+ * sweep those bytes are neither reported as cache usage nor bounded by the cache limit.
+ * [PdfCacheManager] runs it before measuring, and app startup runs it to reclaim them early.
+ */
+interface OrphanPartSweeper {
+    /** Deletes every orphan `.part` file under the cache root and returns the number removed. */
+    suspend fun sweepOrphanPartFiles(): Int
+}
+
+/**
  * Keeps [OneDriveFileService.downloadStates] honest after a file disappears or a cache operation
  * removes it: a `Cached` entry may only survive while its file is still a readable regular file.
  */
@@ -1090,6 +1101,16 @@ internal object PdfCacheEvictor {
     }
 }
 
+/** Age before a cached `.part` file is treated as an orphan from a dead process. */
+internal const val ORPHAN_PART_MIN_AGE_MS = 10 * 60 * 1000L
+
+/**
+ * Whether a cache file is a `.part` staging file no live operation can own: old enough that any
+ * operation of this process would have finished or been reaped, and not reported as live.
+ */
+internal fun isOrphanPartFile(name: String, ageMillis: Long, live: Boolean): Boolean =
+    !live && ageMillis >= ORPHAN_PART_MIN_AGE_MS && name.endsWith(".part", ignoreCase = true)
+
 /**
  * Dual-mode OneDrive attachment resolver & streaming downloader implementing [OneDriveFileService].
  *
@@ -1123,7 +1144,7 @@ class OneDriveFileManager internal constructor(
      */
     unverifiedCopyDirOverride: File? = null
 ) : OneDriveFileService, DownloadQuiescer, AttachmentResolutionProvenance, PrefetchFileResolver, DownloadStateSynchronizer,
-    CachedDigestMemoInvalidator, UnverifiedLocalCopyWiper {
+    CachedDigestMemoInvalidator, UnverifiedLocalCopyWiper, OrphanPartSweeper {
 
     constructor(
         context: Context,
@@ -1858,13 +1879,43 @@ class OneDriveFileManager internal constructor(
         val now = clock()
         keyDir.listFiles()?.forEach { file ->
             if (!file.isFile) return@forEach
-            if (!file.name.endsWith(".part", ignoreCase = true)) return@forEach
-            if (file.absolutePath in livePaths) return@forEach
+            val live = file.absolutePath in livePaths
             // A freshly created staging file may belong to a download that started after our
             // snapshot; only reap leftovers old enough to be from a dead process.
-            if (now - file.lastModified() < ORPHAN_PART_MIN_AGE_MS) return@forEach
+            if (!isOrphanPartFile(file.name, now - file.lastModified(), live)) return@forEach
             cleanupFileQuietly(file)
         }
+    }
+
+    /**
+     * Reaps every `.part` leftover of a dead process under [cacheRootDir], across all attachment
+     * directories. An attachment with an operation still running is skipped whole: its staging file
+     * is live whatever its age. Anything outside `files/pdf_cache/` is never touched, and a failure
+     * on one directory or file only skips that entry.
+     */
+    override suspend fun sweepOrphanPartFiles(): Int = withContext(ioDispatcher) {
+        val liveKeys = activeOperationsSnapshot().mapTo(HashSet()) { it.attachmentKey }
+        val now = clock()
+        var deleted = 0
+        val entries = runCatching { cacheRootDir.listFiles() }.getOrNull().orEmpty()
+        for (entry in entries) {
+            if (entry.name in liveKeys) continue
+            runCatching {
+                val attachmentDir = OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, entry)
+                if (!attachmentDir.isDirectory) return@runCatching
+                for (candidate in attachmentDir.listFiles().orEmpty()) {
+                    runCatching {
+                        val file = OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, candidate)
+                        if (!file.isFile) return@runCatching
+                        if (!isOrphanPartFile(file.name, now - file.lastModified(), live = false)) {
+                            return@runCatching
+                        }
+                        if (file.delete()) deleted++
+                    }
+                }
+            }
+        }
+        deleted
     }
 
     /**
@@ -3299,9 +3350,6 @@ class OneDriveFileManager internal constructor(
 
         /** Cancellation/clear is polled at this granularity while waiting out a backoff. */
         internal const val RETRY_DELAY_CANCEL_POLL_MS = 500L
-
-        /** Age before a cached `.part` file is treated as an orphan from a dead process. */
-        private const val ORPHAN_PART_MIN_AGE_MS = 10 * 60 * 1000L
 
         /**
          * Resolves the wait for one Graph 429/503 answer.

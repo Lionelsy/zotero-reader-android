@@ -32,6 +32,13 @@ import java.io.File
  *
  * The production `OneDriveFileManager` constructor takes an Android `Context`, so where the
  * still-open copy is staged in production is pinned here as well.
+ *
+ * The orphan-`.part` sweep is pinned here for its startup half: `ZoteroOdApp`'s services are
+ * `by lazy` singletons built from a real `Context`, Keystore-backed preferences and the Room
+ * database, and the warm-up runs in an application-owned `CoroutineScope`, so a plain JVM test
+ * cannot construct the path that launches the sweep. The sweep itself and the
+ * `PdfCacheManager.getCacheStats` call that runs it before measuring are exercised on real
+ * temporary directories by `OrphanPartSweepTest`.
  */
 class AttachmentSourceWiringTest {
 
@@ -287,6 +294,27 @@ class AttachmentSourceWiringTest {
             "the primary open needs its own entry point that surfaces the mismatch",
             manager.contains("suspend fun ensureCachedAttachmentForReader(")
         )
+    }
+
+    @Test
+    fun orphanPartSweepRunsAtStartupAndBeforeCacheStats() {
+        val application = source("ZoteroOdApp.kt")
+        val warmUp = blockAfter(application, "private fun warmUpCriticalDependencies() {")
+        assertTrue(
+            "a process killed mid-download leaves .part files that no other path reclaims",
+            warmUp.contains("(oneDriveFiles as? OrphanPartSweeper)?.sweepOrphanPartFiles()")
+        )
+        assertTrue(
+            "a failed sweep must be recorded, not escape the startup scope",
+            warmUp.contains("SafeCrashRecorder.recordNonFatal(\"warmup_part_sweep\", it)")
+        )
+
+        val cacheManager = source("data/onedrive/PdfCacheManager.kt")
+        val stats = blockAfter(cacheManager, "override suspend fun getCacheStats(): CacheStats")
+        val sweep = stats.indexOf("(fileService as? OrphanPartSweeper)?.sweepOrphanPartFiles()")
+        val scan = stats.indexOf("PdfCacheEvictor.scanCachedFiles(cacheRootDir)")
+        assertTrue("cache statistics must sweep the leftovers", sweep >= 0)
+        assertTrue("the sweep must come before the disk scan", scan > sweep)
     }
 
     @Test
