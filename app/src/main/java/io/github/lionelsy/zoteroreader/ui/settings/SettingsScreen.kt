@@ -396,9 +396,16 @@ fun SettingsScreen(
     onApplyConfigBackup:
         (suspend (ConfigBackupImportPlan, confirmedAccountSwitch: Boolean) -> Result<String>)? = null,
     onCopyFeedback: (String) -> Unit,
+    // Runs an export/import action outside the screen's composition scope, so an Activity rebuild
+    // (the app language, dark mode or font size changing) cannot cancel it after a wipe. Null
+    // keeps the composition scope for previews and hosts that do not wire it.
+    onRunConfigBackupAction: ((suspend () -> Unit) -> Unit)? = null,
     modifier: Modifier = Modifier,
     onToggleSecureScreen: ((Boolean) -> Unit)? = null,
     initialFocus: SettingsFocus = SettingsFocus.NONE,
+    // Called after the requested focus has been applied once. A rebuilt screen receives the same
+    // request from the ViewModel and would otherwise scroll and steal focus a second time.
+    onSettingsFocusConsumed: () -> Unit = {},
     onOpenExternalUrl: ((String) -> Unit)? = null,
     onPasteOneDriveCallback: ((String) -> Unit)? = null,
     // Browser hand-back is asynchronous: while a PKCE session is waiting, a second "sign in" tap
@@ -489,6 +496,7 @@ fun SettingsScreen(
     val selectedAppLanguage = remember(context) { context.appLanguage() }
 
     var lastCrashReport by remember { mutableStateOf<String?>(null) }
+    var crashReportLoaded by remember { mutableStateOf(false) }
     var crashReportExpanded by remember { mutableStateOf(false) }
     var techDetailsExpanded by remember { mutableStateOf(false) }
     var pasteCallbackExpanded by remember { mutableStateOf(false) }
@@ -548,12 +556,17 @@ fun SettingsScreen(
         lastCrashReport = withContext(Dispatchers.IO) {
             SafeCrashRecorder.readLastCrash(context)
         }
+        crashReportLoaded = true
     }
 
     // The first-run guide can open Settings before the Zotero card has ever been composed (the
     // crash banner may sit above it in the LazyColumn). Scroll the card into view first, then
     // focus; if the requester is somehow still unattached, degrade silently instead of crashing.
-    LaunchedEffect(initialFocus, lastCrashReport) {
+    // Wait for the crash report: whether that banner exists decides the item indices. Apply the
+    // request once and consume it, so a rebuilt screen (language, dark mode, font size) keeps its
+    // scroll position instead of jumping to the card and stealing focus again.
+    LaunchedEffect(initialFocus, lastCrashReport, crashReportLoaded) {
+        if (!crashReportLoaded || initialFocus == SettingsFocus.NONE) return@LaunchedEffect
         when (initialFocus) {
             SettingsFocus.ZOTERO_KEY -> {
                 settingsListState.scrollToItem(if (lastCrashReport.isNullOrBlank()) 0 else 1)
@@ -574,6 +587,7 @@ fun SettingsScreen(
             }
             SettingsFocus.NONE -> Unit
         }
+        onSettingsFocusConsumed()
     }
 
     // Android 10+ Scoped Storage compliant read-only folder picker (SAF).
@@ -2374,7 +2388,8 @@ fun SettingsScreen(
                             onExport = onExportConfigBackup,
                             onInspect = onInspectConfigBackup,
                             onApply = onApplyConfigBackup,
-                            onFeedback = onCopyFeedback
+                            onFeedback = onCopyFeedback,
+                            launchAction = onRunConfigBackupAction
                         )
                     }
                 }
@@ -3626,11 +3641,18 @@ private fun ConfigBackupCard(
     onExport: suspend (CharArray, Boolean) -> Result<ByteArray>,
     onInspect: suspend (ByteArray, CharArray) -> Result<ConfigBackupImportPlan>,
     onApply: suspend (ConfigBackupImportPlan, confirmedAccountSwitch: Boolean) -> Result<String>,
-    onFeedback: (String) -> Unit
+    onFeedback: (String) -> Unit,
+    launchAction: ((suspend () -> Unit) -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // An export/import keeps writing the file or the library after the dialog's composition goes
+    // away (the activity rebuilds for a language, dark-mode or font-size change). The host's
+    // launcher runs those actions in the ViewModel scope; without one, the composition scope is
+    // still the fallback for previews.
+    val runAction: ((suspend () -> Unit) -> Unit) =
+        launchAction ?: { block -> scope.launch { block() } }
     val strings = rememberAppStrings()
 
     var mode by remember { mutableStateOf<ConfigBackupMode?>(null) }
@@ -3659,7 +3681,7 @@ private fun ConfigBackupCard(
             pass?.fill('\u0000')
             return@rememberLauncherForActivityResult
         }
-        scope.launch {
+        runAction {
             working = true
             val encrypted = onExport(pass, withProgress)
             pass.fill('\u0000')
@@ -3697,7 +3719,7 @@ private fun ConfigBackupCard(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
+        runAction {
             working = true
             val read = runCatching {
                 withContext(Dispatchers.IO) {
@@ -3885,7 +3907,7 @@ private fun ConfigBackupCard(
             confirmLabel = stringResource(R.string.data_zotero_account_switch_import_confirm_action),
             enabled = enabled,
             onConfirm = {
-                scope.launch { applyImport(accountSwitch, confirmedAccountSwitch = true) }
+                runAction { applyImport(accountSwitch, confirmedAccountSwitch = true) }
             },
             onCancel = {
                 pendingAccountSwitch = null
@@ -4089,7 +4111,7 @@ private fun ConfigBackupCard(
                                 return@Button
                             }
                             val chars = pass.toCharArray()
-                            scope.launch {
+                            runAction {
                                 working = true
                                 workingLabel = strings[R.string.settings_backup_working_checking_import]
                                 backupError = null

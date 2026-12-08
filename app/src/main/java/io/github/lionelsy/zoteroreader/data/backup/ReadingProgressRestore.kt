@@ -153,7 +153,7 @@ internal class ReadingProgressRestore(
      * a staging from being applied to another account.
      */
     fun discardPending() {
-        runCatching { if (pendingFile.exists()) pendingFile.delete() }
+        deletePending()
     }
 
     private fun sameAccount(backupUserId: String?, currentUserId: String?): Boolean =
@@ -232,7 +232,14 @@ internal class ReadingProgressRestore(
     }
 
     private fun deletePending() {
-        runCatching { if (pendingFile.exists()) pendingFile.delete() }
+        deleteQuietly(pendingFile)
+        // A failed or interrupted write can leave the temporary file behind; it belongs to the
+        // staging being deleted and would otherwise linger with nobody to clean it up.
+        pendingFile.parentFile?.let { parent -> deleteQuietly(File(parent, "${pendingFile.name}.tmp")) }
+    }
+
+    private fun deleteQuietly(file: File) {
+        runCatching { if (file.exists()) file.delete() }
     }
 
     @Serializable

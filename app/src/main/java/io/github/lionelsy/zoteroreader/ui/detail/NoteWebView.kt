@@ -280,7 +280,7 @@ fun NoteWebView(
                                 val url = request?.url?.toString().orEmpty()
                                 // Require an explicit user gesture so <meta http-equiv="refresh"> or any
                                 // automated redirect can never silently launch the external browser.
-                                if (request?.hasGesture() == true && isSafeNoteExternalNavigationUrl(url)) {
+                                if (shouldOpenNoteLinkExternally(request?.hasGesture() == true, url)) {
                                     latestOpenUrl.value(url)
                                 }
                                 // Never navigate away inside the note WebView.
@@ -786,6 +786,14 @@ internal fun shouldAllowNoteSubresource(urlString: String?, isForMainFrame: Bool
     }
     return false
 }
+
+/**
+ * The gate for a link tapped inside a note: a real user gesture must have caused the navigation
+ * (an automated `<meta refresh>` cannot), and the URL must pass [isSafeNoteExternalNavigationUrl].
+ * Kept pure so both halves are testable on the JVM; the WebView callback itself needs a device.
+ */
+internal fun shouldOpenNoteLinkExternally(hasGesture: Boolean, rawUrl: String?): Boolean =
+    hasGesture && isSafeNoteExternalNavigationUrl(rawUrl)
 
 /**
  * Validates that a user-tapped link inside a note is a real external `http://` / `https://` URL

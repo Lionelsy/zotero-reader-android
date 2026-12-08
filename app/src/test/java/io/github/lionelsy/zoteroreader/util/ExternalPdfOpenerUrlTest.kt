@@ -76,6 +76,21 @@ class ExternalPdfOpenerUrlTest {
     }
 
     @Test
+    fun emailIntentPlan_isAlwaysSendToWithTheNormalizedMailtoUri() {
+        val plan = ExternalPdfOpener.emailIntentPlan(
+            "  MAILTO:author@example.org?subject=Paper%20request  "
+        )
+
+        assertEquals("android.intent.action.SENDTO", plan?.action)
+        assertEquals("mailto:author@example.org?subject=Paper%20request", plan?.uri)
+        assertNull("a web link is not a mail intent", ExternalPdfOpener.emailIntentPlan("https://example.org/paper"))
+        assertNull(
+            "a smuggled header line never reaches the plan",
+            ExternalPdfOpener.emailIntentPlan("mailto:a%0d%0aBcc:evil@example.org")
+        )
+    }
+
+    @Test
     fun normalizeSafeMailtoUrl_rejectsEmptyMalformedOversizedOrSmuggledLinks() {
         val rejected = listOf(
             "",

@@ -181,6 +181,12 @@ class AccountSwitchWiringContractTest {
                 "onSyncCompleted = { readingProgressRestore.restorePendingAfterSync() }"
             )
         )
+        assertTrue(
+            "the staging is private app state, so it belongs in filesDir, not a cache the OS may clear",
+            application.contains(
+                "pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME)"
+            )
+        )
         val switch = blockBetween(
             application,
             "            onAccountSwitched = {",

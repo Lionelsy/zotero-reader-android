@@ -78,12 +78,12 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
     }
 
     override fun openEmail(context: Context, mailtoUrl: String): Result<Unit> = runCatching {
-        val normalized = normalizeSafeMailtoUrl(mailtoUrl)
+        val plan = emailIntentPlan(mailtoUrl)
             ?: throw IllegalArgumentException(context.getString(R.string.reader_external_url_unsupported))
 
         // ACTION_SENDTO with a mailto: URI is the mail-only contract: a browser or a file manager
         // does not advertise it, and the system chooser lets the user pick between mail apps.
-        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse(normalized)).apply {
+        val intent = Intent(plan.action, Uri.parse(plan.uri)).apply {
             if (context !is Activity) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -211,6 +211,19 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
         }
 
         /**
+         * The mail intent [openEmail] builds: `ACTION_SENDTO` with the normalized `mailto:` URI.
+         * Pure, so a JVM test can prove that a crafted link never reaches another action or an
+         * unnormalized URI; delivering it to a mail app still needs a device.
+         */
+        internal fun emailIntentPlan(mailtoUrl: String): EmailIntentPlan? {
+            val normalized = normalizeSafeMailtoUrl(mailtoUrl) ?: return null
+            return EmailIntentPlan(action = EMAIL_INTENT_ACTION, uri = normalized)
+        }
+
+        /** Same value as [Intent.ACTION_SENDTO], written out so the plan is testable on the JVM. */
+        internal const val EMAIL_INTENT_ACTION = "android.intent.action.SENDTO"
+
+        /**
          * Normalizes a `mailto:` link, or returns null when it is not one or its address part is
          * unusable.
          *
@@ -281,3 +294,9 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
         }
     }
 }
+
+/**
+ * The action and URI of a mail intent, after [ExternalPdfOpener.normalizeSafeMailtoUrl].
+ * Separated from the `Intent` construction so the security-relevant pair is testable on the JVM.
+ */
+internal data class EmailIntentPlan(val action: String, val uri: String)

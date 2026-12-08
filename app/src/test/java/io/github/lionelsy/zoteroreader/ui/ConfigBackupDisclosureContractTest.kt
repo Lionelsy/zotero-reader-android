@@ -275,4 +275,55 @@ class ConfigBackupDisclosureContractTest {
         assertTrue(warning.contains("text = facts,"))
         assertTrue(warning.contains("text = advice,"))
     }
+
+    @Test
+    fun backupActionsRunOutsideTheScreensCompositionScope() {
+        // An import wipes the previous account's library before it writes. The Activity rebuilds
+        // for a language, dark-mode or font-size change, so the coroutine must belong to the
+        // ViewModel; the screen and the ViewModel need Compose/an Application to run, which is why
+        // this wiring is read from the source.
+        val settings = source("ui/settings/SettingsScreen.kt")
+        val signature = blockBetween(
+            settings,
+            "fun SettingsScreen(",
+            "oneDriveSignInPending: Boolean"
+        )
+        assertTrue(
+            "the screen must accept a launcher that outlives its composition",
+            signature.contains("onRunConfigBackupAction: ((suspend () -> Unit) -> Unit)? = null")
+        )
+
+        val card = blockBetween(
+            settings,
+            "private fun ConfigBackupCard(",
+            "private fun defaultBackupFileName(): String {"
+        )
+        assertEquals(
+            "each card action must go through the injected launcher",
+            4,
+            Regex("""\brunAction \{""").findAll(card).count()
+        )
+        assertEquals(
+            "the composition scope may only remain as the preview/host fallback",
+            1,
+            Regex("""\bscope\.launch \{""").findAll(card).count()
+        )
+        assertTrue(card.contains("launchAction ?: { block -> scope.launch { block() } }"))
+
+        val mainScreen = source("ui/MainScreen.kt")
+        assertTrue(
+            "MainScreen must supply the ViewModel-scoped launcher",
+            mainScreen.contains("onRunConfigBackupAction = viewModel::launchConfigBackupAction")
+        )
+        val viewModel = source("ui/MainViewModel.kt")
+        val launch = blockBetween(
+            viewModel,
+            "    fun launchConfigBackupAction(action: suspend () -> Unit) {",
+            "    fun openNote("
+        )
+        assertTrue(
+            "the action must run in the ViewModel scope, not the screen's",
+            launch.contains("viewModelScope.launch { action() }")
+        )
+    }
 }

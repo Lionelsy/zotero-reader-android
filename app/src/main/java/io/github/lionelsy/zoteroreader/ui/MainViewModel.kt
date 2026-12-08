@@ -1325,6 +1325,14 @@ class MainViewModel(
     private val _notesLoaded = MutableStateFlow(false)
 
     /**
+     * The list key each pane last started loading for. A subscriber that reconnects to the same
+     * list (a rotation, a fold, coming back from settings) is not a new query, so it must not put
+     * the pane back behind the skeleton; a real filter/search change is and does.
+     */
+    private var lastItemsQueryKey: ListQueryKey? = null
+    private var lastNotesQueryKey: ListQueryKey? = null
+
+    /**
      * Every emission pairs the rows with the [ListQueryKey] they were loaded for, so the two can
      * never reach the UI apart (see [DisplayedList]).
      */
@@ -1333,6 +1341,12 @@ class MainViewModel(
         debouncedSearchQueryFlow
     ) { filter, query -> ListQueryKey(filter, query) }
         .flatMapLatest { key ->
+            // While the new query runs, the previous list's rows and count must not be shown under
+            // the new filter's title: the gate shows the skeleton until this query has emitted.
+            if (key != lastItemsQueryKey) {
+                lastItemsQueryKey = key
+                _itemsLoaded.value = false
+            }
             listRowsFor(resolveListSource(key.filter, key.query), key.filter, key.query)
                 .catch { e ->
                     SafeCrashRecorder.recordNonFatal("flow_filtered_items", e)
@@ -1421,6 +1435,10 @@ class MainViewModel(
     ) { filter, query -> ListQueryKey(filter, query) }
         .distinctUntilChanged()
         .flatMapLatest { key ->
+            if (key != lastNotesQueryKey) {
+                lastNotesQueryKey = key
+                _notesLoaded.value = false
+            }
             if (key.filter !is NavigationFilter.AllNotes) {
                 flowOf(DisplayedList(key, emptyList<NoteSummaryRow>()))
             } else {
@@ -1976,6 +1994,20 @@ class MainViewModel(
         _showSettings.value = false
         _settingsFocus.value = SettingsFocus.NONE
         _zoteroKeyValidation.value = ZoteroKeyValidationUiState.Idle
+    }
+
+    /** The requested card has been revealed; a rebuilt Settings must not scroll to it again. */
+    fun consumeSettingsFocus() {
+        _settingsFocus.value = SettingsFocus.NONE
+    }
+
+    /**
+     * Runs a config-backup action outside the Settings composition. An import clears the previous
+     * account's local data before it writes, so an Activity rebuild (language, dark mode, font
+     * size) must not cancel the coroutine halfway through.
+     */
+    fun launchConfigBackupAction(action: suspend () -> Unit) {
+        viewModelScope.launch { action() }
     }
 
     fun openNote(note: NoteEntity, parentItemTitle: String?) {

@@ -6,9 +6,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The plain-text fallback rebuilds the WebView at most [MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS] times.
- * The decision is pure so the button's disappearance after the second failed rebuild is testable
- * on the JVM; the actual WebView rebuild and its 48dp touch target still need a device.
+ * The plain-text fallback rebuilds the WebView at most two times. The limit is written out rather
+ * than read from the production constant, so raising the constant fails this test instead of
+ * silently moving the boundary. The decision is pure, which makes the button's disappearance after
+ * the second failed rebuild testable on the JVM; the actual WebView rebuild and its 48dp touch
+ * target still need a device.
  */
 class NotePlainTextFallbackRetryTest {
 
@@ -28,9 +30,9 @@ class NotePlainTextFallbackRetryTest {
 
     @Test
     fun exhaustedRetriesHideTheButton() {
-        val plan = noteWebViewRetryPlan(attemptsUsed = MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS)
+        val plan = noteWebViewRetryPlan(attemptsUsed = 2)
         assertFalse(plan.canRetry)
-        assertEquals(MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS, plan.attemptNumber)
+        assertEquals(2, plan.attemptNumber)
     }
 
     @Test
@@ -38,6 +40,6 @@ class NotePlainTextFallbackRetryTest {
         assertEquals(noteWebViewRetryPlan(0), noteWebViewRetryPlan(-5))
         val excessive = noteWebViewRetryPlan(99)
         assertFalse(excessive.canRetry)
-        assertEquals(MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS, excessive.attemptNumber)
+        assertEquals(2, excessive.attemptNumber)
     }
 }

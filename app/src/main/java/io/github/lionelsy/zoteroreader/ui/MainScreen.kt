@@ -1168,6 +1168,7 @@ fun MainScreen(
                     onInspectConfigBackup = viewModel::inspectConfigBackup,
                     onApplyConfigBackup = viewModel::applyConfigBackup,
                     onCopyFeedback = viewModel::emitSnackbar,
+                    onRunConfigBackupAction = viewModel::launchConfigBackupAction,
                     onToggleSecureScreen = viewModel::setSecureScreenEnabled,
                     onPasteOneDriveCallback = viewModel::completeOneDriveSignInFromPastedUrl,
                     oneDriveSignInPending = oneDriveSignInPending,
@@ -1183,6 +1184,7 @@ fun MainScreen(
                         )
                     },
                     initialFocus = settingsFocus,
+                    onSettingsFocusConsumed = viewModel::consumeSettingsFocus,
                     isSyncing = syncProgress.isRunning || isClearingAllData,
                     modifier = Modifier.fillMaxSize(),
                     updateCheck = updateCheck,

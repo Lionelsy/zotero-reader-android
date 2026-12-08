@@ -31,6 +31,11 @@ import java.io.File
  * that it starts from the preference and writes the pick back. The preference's own round trip is
  * a behavior test (`AppPreferencesSortOrderTest`); this class only pins that the ViewModel uses it
  * in both directions.
+ *
+ * The first-run Settings focus follows the same recreation rule: the request must wait until the
+ * crash banner is known (it shifts the card indices) and be consumed once applied, so a screen
+ * rebuilt for a language, dark-mode or font-size change keeps its scroll position instead of
+ * jumping back to the card.
  */
 class ListScrollResetContractTest {
 
@@ -38,6 +43,14 @@ class ListScrollResetContractTest {
         val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
         assertTrue("missing source file: ${file.absolutePath}", file.exists())
         return file.readText().replace("\r\n", "\n")
+    }
+
+    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
+        val start = source.indexOf(startMarker)
+        assertTrue("missing source marker: $startMarker", start >= 0)
+        val end = source.indexOf(endMarker, start + startMarker.length)
+        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
+        return source.substring(start, end)
     }
 
     private fun occurrences(haystack: String, needle: String): Int {
@@ -149,6 +162,44 @@ class ListScrollResetContractTest {
         val states = mainScreen.indexOf("val itemListState = rememberLazyListState()")
         val anchors = mainScreen.indexOf("val itemScrollAnchor = remember { ListScrollAnchor() }")
         assertTrue("the anchors must be created before the pane lambdas that use them", states in 0 until anchors)
+    }
+
+    @Test
+    fun theFirstRunSettingsFocusWaitsForTheCrashReportAndIsConsumedOnce() {
+        val settings = source("ui/settings/SettingsScreen.kt")
+        assertTrue(
+            "the crash report must be known before the banner-dependent indices are used",
+            settings.contains("var crashReportLoaded by remember { mutableStateOf(false) }") &&
+                settings.contains("crashReportLoaded = true")
+        )
+        val effect = blockBetween(
+            settings,
+            "    LaunchedEffect(initialFocus, lastCrashReport, crashReportLoaded) {",
+            "    // Android 10+ Scoped Storage compliant read-only folder picker (SAF)."
+        )
+        assertTrue(
+            "the focus request must not run before the crash report has loaded",
+            effect.contains("if (!crashReportLoaded || initialFocus == SettingsFocus.NONE) return@LaunchedEffect")
+        )
+        assertTrue(
+            "the applied request must be consumed, or a rebuilt screen would scroll and focus again",
+            effect.contains("onSettingsFocusConsumed()")
+        )
+
+        val mainScreen = source("ui/MainScreen.kt")
+        assertTrue(
+            "the screen must reach the consuming action",
+            mainScreen.contains("onSettingsFocusConsumed = viewModel::consumeSettingsFocus")
+        )
+        val viewModel = source("ui/MainViewModel.kt")
+        val consume = viewModel.substring(
+            viewModel.indexOf("    fun consumeSettingsFocus() {"),
+            viewModel.indexOf("    fun launchConfigBackupAction(")
+        )
+        assertTrue(
+            "consuming means clearing the request",
+            consume.contains("_settingsFocus.value = SettingsFocus.NONE")
+        )
     }
 
     @Test

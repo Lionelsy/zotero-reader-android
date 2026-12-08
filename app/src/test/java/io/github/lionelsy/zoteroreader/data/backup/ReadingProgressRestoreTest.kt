@@ -88,6 +88,23 @@ class ReadingProgressRestoreTest {
     }
 
     @Test
+    fun theGroupUnionKeepsTheLocalEntriesWhenTheBackupBringsItsOwn() = runBlocking {
+        collapsed = setOf("LOCAL_C")
+        pinned = setOf("LOCAL_P")
+
+        restore.restore(
+            progress = sampleProgress(
+                collapsedKeys = listOf("C2"),
+                pinnedKeys = listOf("P2")
+            ),
+            backupUserId = "111"
+        )
+
+        assertEquals("an import adds to the local group state, it does not replace it", setOf("LOCAL_C", "C2"), collapsed)
+        assertEquals(setOf("LOCAL_P", "P2"), pinned)
+    }
+
+    @Test
     fun aMatchingImportWritesTheRowsItFound_andStagesTheRestInAPrivateFile() = runBlocking {
         store.items["ITEM_A"] = ReadingProgressItemRow("ITEM_A", isRead = false, lastReadAt = 0L)
         store.attachments["ATT_A"] = ReadingProgressAttachmentRow("ATT_A", lastReadPage = 0, totalPages = 0)
@@ -156,7 +173,7 @@ class ReadingProgressRestoreTest {
         assertFalse(store.items.getValue("ITEM_A").isRead)
         assertEquals("a local page always wins", 5, store.attachments.getValue("ATT_A").lastReadPage)
         assertEquals(42, store.attachments.getValue("ATT_A").totalPages)
-        assertEquals("matched rows are not written", emptyList<String>(), store.itemWrites.map { it.k })
+        assertEquals("matched rows are not written at all", emptyList<String>(), store.itemWrites.map { it.k })
         assertEquals(emptyList<String>(), store.attachmentWrites.map { it.k })
 
         val staged = stagedProgress()
@@ -261,6 +278,35 @@ class ReadingProgressRestoreTest {
 
         assertEquals(emptyList<String>(), store.itemWrites.map { it.k })
         assertEquals(emptyList<String>(), store.attachmentWrites.map { it.k })
+    }
+
+    @Test
+    fun discardingTheStagingAlsoRemovesAStaleTemporaryFile() = runBlocking {
+        pendingFile.writeText("""{"userId":"111"}""")
+        tempFile().writeText("half a write")
+
+        restore.discardPending()
+
+        assertFalse("the staging is gone", pendingFile.exists())
+        assertFalse("a temporary file left by a failed write goes with it", tempFile().exists())
+    }
+
+    @Test
+    fun aCompletedBackfillAlsoRemovesAStaleTemporaryFile() = runBlocking {
+        restore.restore(
+            progress = sampleProgress(
+                items = listOf(ReadingProgressItem(k = "ITEM_A", r = true, t = 1_000L)),
+                attachments = emptyList()
+            ),
+            backupUserId = "111"
+        )
+        tempFile().writeText("half a write")
+
+        store.items["ITEM_A"] = ReadingProgressItemRow("ITEM_A", isRead = false, lastReadAt = 0L)
+        restore.restorePendingAfterSync()
+
+        assertFalse("everything matched: the staging goes away", pendingFile.exists())
+        assertFalse("and so does a temporary file left behind by an earlier write", tempFile().exists())
     }
 
     @Test
@@ -423,6 +469,8 @@ class ReadingProgressRestoreTest {
     private class FakeStore : ReadingProgressStore {
         val items = LinkedHashMap<String, ReadingProgressItemRow>()
         val attachments = LinkedHashMap<String, ReadingProgressAttachmentRow>()
+
+        /** Every write the restore attempted, including the ones the guards below refuse. */
         val itemWrites = mutableListOf<ReadingProgressItem>()
         val attachmentWrites = mutableListOf<ReadingProgressAttachment>()
 
@@ -440,16 +488,18 @@ class ReadingProgressRestoreTest {
         }
 
         override suspend fun writeItem(item: ReadingProgressItem) {
+            // Record the attempt before enforcing the production guard: a caller that writes an
+            // already-read row must show up here even though the fake refuses to overwrite it.
+            itemWrites += item
             val local = items[item.k] ?: return
             if (local.lastReadAt != 0L) return
-            itemWrites += item
             items[item.k] = local.copy(isRead = item.r, lastReadAt = item.t)
         }
 
         override suspend fun writeAttachment(attachment: ReadingProgressAttachment) {
+            attachmentWrites += attachment
             val local = attachments[attachment.k] ?: return
             if (local.lastReadPage != 0) return
-            attachmentWrites += attachment
             attachments[attachment.k] = local.copy(
                 lastReadPage = attachment.p,
                 totalPages = if (attachment.n > 0) attachment.n else local.totalPages

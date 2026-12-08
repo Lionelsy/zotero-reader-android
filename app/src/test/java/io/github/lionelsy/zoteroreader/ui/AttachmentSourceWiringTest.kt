@@ -29,6 +29,9 @@ import java.io.File
  * - `LocalCopyMismatchActionTest` pins which buttons a folder-only or OneDrive setup sees;
  * - `UnverifiedLocalCopyTest` pins the "仍打开" copy's location, bytes and the absence of any
  *   cache metadata on the manager.
+ *
+ * The production `OneDriveFileManager` constructor takes an Android `Context`, so where the
+ * still-open copy is staged in production is pinned here as well.
  */
 class AttachmentSourceWiringTest {
 
@@ -283,6 +286,29 @@ class AttachmentSourceWiringTest {
         assertTrue(
             "the primary open needs its own entry point that surfaces the mismatch",
             manager.contains("suspend fun ensureCachedAttachmentForReader(")
+        )
+    }
+
+    @Test
+    fun theProductionManagerStagesTheStillOpenCopyInCacheDir_notInThePdfCache() {
+        val manager = source("data/onedrive/OneDriveFileManager.kt")
+        val productionConstructor = blockAfter(
+            manager,
+            "    constructor(\n        context: Context,",
+            maxChars = 1_500
+        )
+
+        assertTrue(
+            "the still-open copy is temporary app cache, so it must live under cacheDir",
+            productionConstructor.contains("(context.applicationContext ?: context).cacheDir")
+        )
+        assertTrue(
+            "the dedicated subdirectory keeps it out of files/pdf_cache and its statistics",
+            productionConstructor.contains("UNVERIFIED_LOCAL_COPY_DIR_NAME")
+        )
+        assertTrue(
+            "the production constructor must pass the override explicitly instead of using the fallback",
+            productionConstructor.contains("unverifiedCopyDirOverride = File(")
         )
     }
 }

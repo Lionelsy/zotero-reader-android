@@ -1695,7 +1695,7 @@ class OneDriveFileManager internal constructor(
         // aborted progress. `ensureCachedAttachment` republishes `Cached` after re-probing the file.
         updateState(safeKey, DownloadState.Idle)
         if (handle != null || operations.isNotEmpty()) {
-            Log.d(TAG, "Cancelled OneDrive download for key=$safeKey")
+            Log.d(TAG, "Cancelled OneDrive download")
         }
     }
 
@@ -2126,7 +2126,7 @@ class OneDriveFileManager internal constructor(
         ) {
             // Typically the copy "重新下载" just repaired. Without a Zotero checksum the local file
             // can never be proven its equal, so it must not displace it on the next ordinary open.
-            Log.w(TAG, "Keeping the OneDrive copy for key=$safeKey; the local file cannot be verified against it")
+            Log.w(TAG, "Keeping the OneDrive copy; the local file cannot be verified against it")
             runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_saf_kept_remote_copy") }
             return null
         }
@@ -2172,7 +2172,7 @@ class OneDriveFileManager internal constructor(
             when (stage) {
                 MirrorStageOutcome.REPLACED -> Unit
                 MirrorStageOutcome.CHECKSUM_MISMATCH -> {
-                    Log.w(TAG, "Local mirror copy for key=$safeKey contradicts Zotero's checksum; not staging it")
+                    Log.w(TAG, "Local mirror copy contradicts Zotero's checksum; not staging it")
                     runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_saf_copy_checksum_mismatch") }
                     throw LocalMirrorCopyMismatchException(strings)
                 }
@@ -2559,12 +2559,12 @@ class OneDriveFileManager internal constructor(
                 ) {
                     true -> return check.file
                     false -> {
-                        Log.w(TAG, "Cached PDF MD5 mismatch for key=$safeKey; invalidating stale copy to re-download")
+                        Log.w(TAG, "Cached PDF MD5 mismatch; invalidating stale copy to re-download")
                         targetedInvalidateCachedFile(safeKey, attachment, check.file, "md5_mismatch")
                     }
                     null -> {
                         // Could not read the file to hash it: skip instead of deleting unverified data.
-                        Log.w(TAG, "Could not verify cached PDF MD5 for key=$safeKey; skipping candidate")
+                        Log.w(TAG, "Could not verify cached PDF MD5; skipping candidate")
                     }
                 }
                 is CachedCandidateCheck.Rejected -> when (check.reason) {
@@ -2852,7 +2852,7 @@ class OneDriveFileManager internal constructor(
             )
             attachmentDir = resolvedAttachmentDir
             if (!resolvedAttachmentDir.exists() && !resolvedAttachmentDir.mkdirs()) {
-                throw IOException("Unable to create PDF cache directory for $safeKey")
+                throw IOException("Unable to create the PDF cache directory")
             }
             // Reap `.part` leftovers from an earlier process death before staging a new file. Runs
             // on the IO dispatcher (never on the caller's main thread) and only inside this key's

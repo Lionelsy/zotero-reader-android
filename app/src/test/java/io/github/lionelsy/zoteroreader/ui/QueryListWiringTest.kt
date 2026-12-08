@@ -52,19 +52,24 @@ class QueryListWiringTest {
             dao.contains("abstract fun searchNoteSummaries(pattern: String): Flow<List<NoteSummaryRow>>")
         )
         val viewModel = source("ui/MainViewModel.kt")
+        val notesSearch = blockBetween(
+            viewModel,
+            "    private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> {",
+            "    /**\n     * Cold-start gate"
+        )
         assertTrue(
             "a non-empty notes query must go through the full-text DAO query",
-            viewModel.contains(
+            notesSearch.contains(
                 "libraryDao.searchNoteSummaries(LibraryQueryHelpers.buildLikePattern(term))"
             )
         )
         assertTrue(
             "a multi-word notes query must be split into per-word SQL passes",
-            viewModel.contains("val split = LibraryQueryHelpers.splitSearchTerms(query)")
+            notesSearch.contains("val split = LibraryQueryHelpers.splitSearchTerms(query)")
         )
         assertTrue(
             "a notes query past the word cap must show no rows instead of one scan per word",
-            viewModel.contains("if (split.exceedsLimit) return flowOf(emptyList())")
+            notesSearch.contains("if (split.exceedsLimit) return flowOf(emptyList())")
         )
         assertFalse(
             "the old in-memory preview filter must be gone (it silently missed text past 500)",
@@ -261,6 +266,10 @@ class QueryListWiringTest {
             "val visibleTags: StateFlow<List<TagWithCount>>"
         )
         assertTrue("collection tree source must coalesce during sync", collections.contains(".coalesceDuringSync(syncRunning)"))
+        assertTrue(
+            "the tree must be built from the live-membership query proven by CollectionItemMembershipSqlTest",
+            collections.contains("libraryDao.observeActiveCollectionItemMemberships()")
+        )
 
         val tags = blockBetween(
             viewModel,
@@ -354,6 +363,35 @@ class QueryListWiringTest {
         assertTrue(
             "the sidebar's view switch must reach selectFilter, which keeps the term",
             sidebar.contains("viewModel.selectFilter(filter)")
+        )
+    }
+
+    @Test
+    fun aChangedListKeyShowsTheSkeletonUntilTheNewRowsArrive() {
+        // The gate itself (`ListLoadGate`) is pure, but `_itemsLoaded`/`_notesLoaded` are private
+        // state of a ViewModel that needs the Application, so what is pinned here is the reset on
+        // a real key change — and that reconnecting to the same list (rotation, coming back from
+        // settings) is not mistaken for one.
+        val viewModel = source("ui/MainViewModel.kt")
+        val items = blockBetween(
+            viewModel,
+            "private val keyedFilteredItems: Flow<Pair<ListQueryKey, RowsSnapshot>>",
+            "    private fun listRowsFor("
+        )
+        assertTrue(
+            "a different filter/search must hide the previous rows behind the skeleton",
+            items.contains("if (key != lastItemsQueryKey) {") &&
+                items.contains("_itemsLoaded.value = false")
+        )
+        val notes = blockBetween(
+            viewModel,
+            "val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?>",
+            "    private fun noteSummariesForQuery("
+        )
+        assertTrue(
+            "the notes pane needs the same reset when its own key changes",
+            notes.contains("if (key != lastNotesQueryKey) {") &&
+                notes.contains("_notesLoaded.value = false")
         )
     }
 }

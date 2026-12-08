@@ -418,20 +418,7 @@ abstract class LibraryDao {
     )
     abstract fun observeItemListRowsByTag(tag: String): Flow<List<ItemListRow>>
 
-    @Query(
-        """
-        SELECT items.`key`, items.itemType, items.title, items.creatorsSummary, items.date,
-               items.year, items.publicationTitle, items.dateAdded, items.dateModified,
-               items.isRead, items.lastReadAt, items.hasPdfAttachment,
-               items.hasBilingualDualPdf, items.hasCachedPdf, items.creatorsJson
-        FROM items
-        WHERE items.`key` IN (
-            SELECT itemKey FROM item_fts WHERE item_fts MATCH :ftsQuery
-        )
-          AND items.deleted = 0 AND items.isTrashed = 0
-        ORDER BY items.dateModified DESC
-        """
-    )
+    @Query(ITEM_LIST_FTS_SEARCH_SQL)
     abstract fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemSearchListRow>>
 
     @Query(
@@ -976,18 +963,12 @@ abstract class LibraryDao {
      * Returns false when nothing was written because a side is missing or no longer a live PDF.
      */
     @Transaction
-    open suspend fun upsertBilingualPairIfAttachmentsLive(pair: BilingualPairEntity): Boolean {
-        val livePdfKeys = getAttachmentsForItem(pair.itemKey)
-            .filter { it.isPdf() }
-            .mapTo(HashSet()) { it.key }
-        val sides = listOfNotNull(
-            pair.originalAttachmentKey?.takeIf { it.isNotBlank() },
-            pair.bilingualAttachmentKey?.takeIf { it.isNotBlank() }
+    open suspend fun upsertBilingualPairIfAttachmentsLive(pair: BilingualPairEntity): Boolean =
+        writeBilingualPairIfAttachmentsLive(
+            pair = pair,
+            attachmentsForItem = { itemKey -> getAttachmentsForItem(itemKey) },
+            write = { livePair -> upsertBilingualPair(livePair) }
         )
-        if (sides.isEmpty() || sides.any { it !in livePdfKeys }) return false
-        upsertBilingualPair(pair)
-        return true
-    }
 
     @Query("DELETE FROM bilingual_pairs WHERE itemKey = :itemKey")
     abstract suspend fun deleteBilingualPair(itemKey: String)
@@ -1682,6 +1663,25 @@ abstract class LibraryDao {
         """
 
         /**
+         * Exact statement behind [searchItemListRowsFts]. Kept as a `const` so
+         * [io.github.lionelsy.zoteroreader.data.db.ItemListFtsSearchSqlTest] can run the same SQL
+         * on sqlite-jdbc and prove that a match on a later author in `creatorsText` returns the
+         * item (with `creatorsJson` for the label) and that deleted/trashed items stay out.
+         */
+        internal const val ITEM_LIST_FTS_SEARCH_SQL = """
+            SELECT items.`key`, items.itemType, items.title, items.creatorsSummary, items.date,
+                   items.year, items.publicationTitle, items.dateAdded, items.dateModified,
+                   items.isRead, items.lastReadAt, items.hasPdfAttachment,
+                   items.hasBilingualDualPdf, items.hasCachedPdf, items.creatorsJson
+            FROM items
+            WHERE items.`key` IN (
+                SELECT itemKey FROM item_fts WHERE item_fts MATCH :ftsQuery
+            )
+              AND items.deleted = 0 AND items.isTrashed = 0
+            ORDER BY items.dateModified DESC
+        """
+
+        /**
          * Exact statement behind [observeActiveCollectionItemMemberships]. Kept as a `const` so
          * [io.github.lionelsy.zoteroreader.data.db.CollectionItemMembershipSqlTest] can run the
          * same SQL on sqlite-jdbc and prove that deleted/trashed items are excluded and each
@@ -1745,4 +1745,27 @@ abstract class LibraryDao {
             WHERE `key` = :attachmentKey AND lastReadPage = 0
         """
     }
+}
+
+/**
+ * The liveness rule behind [LibraryDao.upsertBilingualPairIfAttachmentsLive], with the
+ * transaction's read and write supplied by the caller so a JVM test can exercise the decision
+ * without Room. A pair is written only when it names at least one side and every named side is a
+ * live PDF of the pair's item; an empty pair is refused rather than stored as a row with no sides.
+ */
+internal suspend fun writeBilingualPairIfAttachmentsLive(
+    pair: BilingualPairEntity,
+    attachmentsForItem: suspend (String) -> List<AttachmentEntity>,
+    write: suspend (BilingualPairEntity) -> Unit
+): Boolean {
+    val livePdfKeys = attachmentsForItem(pair.itemKey)
+        .filter { it.isPdf() && !it.isDeleted }
+        .mapTo(HashSet()) { it.key }
+    val sides = listOfNotNull(
+        pair.originalAttachmentKey?.takeIf { it.isNotBlank() },
+        pair.bilingualAttachmentKey?.takeIf { it.isNotBlank() }
+    )
+    if (sides.isEmpty() || sides.any { it !in livePdfKeys }) return false
+    write(pair)
+    return true
 }

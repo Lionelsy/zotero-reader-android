@@ -55,7 +55,9 @@ class LibrarySearchTermsTest {
 
     @Test
     fun splitSearchTerms_keepsAQueryAtTheFtsTokenCap() {
-        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS).map { "w$it" }
+        // The cap is written out rather than read from the production constant: this test pins the
+        // agreed limit, so lowering the constant must fail here instead of moving the boundary.
+        val words = (1..32).map { "w$it" }
         val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
 
         assertEquals(words, split.terms)
@@ -64,7 +66,7 @@ class LibrarySearchTermsTest {
 
     @Test
     fun splitSearchTerms_reportsAQueryPastTheFtsTokenCapWithoutTruncatingIt() {
-        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS + 1).map { "w$it" }
+        val words = (1..33).map { "w$it" }
         val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
 
         // The full list stays available so "too many" is not confused with "no words".
@@ -76,7 +78,7 @@ class LibrarySearchTermsTest {
     fun splitSearchTerms_countsLongWordsPastTheOldTotalLengthBound() {
         // 33 words of 20 characters are more than 200 characters together, so a total-length
         // truncation used to hide the last word and skip the cap entirely.
-        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS + 1).map { "w${it}".padEnd(20, 'x') }
+        val words = (1..33).map { "w${it}".padEnd(20, 'x') }
         val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
 
         assertEquals(words, split.terms)
@@ -85,7 +87,7 @@ class LibrarySearchTermsTest {
 
     @Test
     fun splitSearchTerms_keepsEveryWordBelowTheCapEvenWhenTheQueryIsLong() {
-        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS).map { "w${it}".padEnd(20, 'x') }
+        val words = (1..32).map { "w${it}".padEnd(20, 'x') }
         val split = LibraryQueryHelpers.splitSearchTerms(words.joinToString(" "))
 
         assertEquals(words, split.terms)
@@ -94,7 +96,7 @@ class LibrarySearchTermsTest {
 
     @Test
     fun splitSearchTerms_deduplicatesBeforeCheckingTheCap() {
-        val words = (1..LibraryQueryHelpers.MAX_FTS_TOKENS).map { "w$it" }
+        val words = (1..32).map { "w$it" }
         val withRepeats = words + words.take(10) + words.last().uppercase()
         val split = LibraryQueryHelpers.splitSearchTerms(withRepeats.joinToString(" "))
 

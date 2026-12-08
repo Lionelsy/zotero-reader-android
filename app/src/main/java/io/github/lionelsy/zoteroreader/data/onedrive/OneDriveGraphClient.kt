@@ -718,7 +718,7 @@ class OneDriveGraphClient(
                         // reason to start guessing inside /children (contract §3.2 / E4).
                         return directResult
                     }
-                    runCatching { Log.d(TAG, "Direct path returned 404 for key=$safeKey; falling back to /children") }
+                    runCatching { Log.d(TAG, "Direct path returned 404; falling back to /children") }
                 }
                 is GraphResolveResult.Error -> return directResult
             }

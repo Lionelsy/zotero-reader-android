@@ -343,7 +343,7 @@ class PdfCacheManager internal constructor(
         // cancellation checks refuse the late write.
         (fileService as? DownloadQuiescer)?.let { quiescer ->
             if (!quiescer.awaitDownloadIdle(safeKey)) {
-                Log.w(TAG, "Download for $safeKey did not stop before cache removal; deleting anyway")
+                Log.w(TAG, "Download did not stop before cache removal; deleting anyway")
             }
         }
 
@@ -407,7 +407,7 @@ class PdfCacheManager internal constructor(
                 if (!quiescer.cancelAllDownloadsAndAwait()) {
                     Log.w(
                         TAG,
-                        "Downloads still active before cache clear: ${quiescer.activeOperationKeys()}"
+                        "Downloads still active before cache clear: ${quiescer.activeOperationKeys().size}"
                     )
                 }
             }
