@@ -91,6 +91,22 @@ class ExternalPdfOpenerUrlTest {
     }
 
     @Test
+    fun normalizeSafeMailtoUrl_rejectsEncodedControlCharactersInTheQuery() {
+        // A mail app percent-decodes the whole link before composing headers, so an encoded CR/LF,
+        // tab, NUL or DEL after the recipient (?subject=..., ?body=...) is header injection too.
+        val rejected = listOf(
+            "mailto:author@example.org?subject=Paper%0d%0aBcc:evil@example.org",
+            "mailto:author@example.org?body=line1%0aBcc:evil@example.org",
+            "mailto:author@example.org?subject=tab%09here",
+            "mailto:author@example.org?subject=nul%00here",
+            "mailto:author@example.org?subject=del%7fhere"
+        )
+        for (input in rejected) {
+            assertNull("Expected rejection for: $input", ExternalPdfOpener.normalizeSafeMailtoUrl(input))
+        }
+    }
+
+    @Test
     fun normalizeSafeMailtoUrl_rejectsEmptyMalformedOversizedOrSmuggledLinks() {
         val rejected = listOf(
             "",

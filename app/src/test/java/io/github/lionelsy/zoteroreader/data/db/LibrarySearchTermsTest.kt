@@ -119,6 +119,22 @@ class LibrarySearchTermsTest {
     }
 
     @Test
+    fun intersectByKey_keepsOnlyKeysPresentInEveryList() {
+        // A multi-word search intersects one result list per word. A row found by only some of
+        // the words must not survive: matching any one word would turn the AND into an OR.
+        val lists = listOf(
+            listOf("everywhere", "secondWord", "thirdWord"),
+            listOf("everywhere", "secondWord"),
+            listOf("everywhere", "thirdWord")
+        )
+
+        assertEquals(
+            listOf("everywhere"),
+            LibraryQueryHelpers.intersectByKey(lists) { it }
+        )
+    }
+
+    @Test
     fun intersectByKey_handlesAnEmptyListOrASingleList() {
         assertTrue(LibraryQueryHelpers.intersectByKey(emptyList<List<String>>()) { it }.isEmpty())
         assertTrue(
