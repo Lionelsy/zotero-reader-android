@@ -273,26 +273,22 @@ internal fun assignBilingualPairSide(
 
 /**
  * The pair the files themselves prove: exactly one bilingual PDF and exactly one ordinary PDF.
- * Supplements never occupy a slot and a translated supplement never stands in for the
- * translation. Returns an empty target set when the folder does not prove a pair.
+ * Supplements are dropped before either side is counted, so they never occupy a slot and a
+ * translated supplement never stands in for the translation. Returns an empty target set when the
+ * folder does not prove a pair.
  */
 private fun provenAutomaticBilingualTargets(
     livePdfs: List<AttachmentEntity>
 ): PdfBilingualTargets {
-    val bilinguals = livePdfs.filter { isBilingualPdf(it) }
-    // Drop supplements before counting originals: otherwise a supplement occupies the single
-    // ordinary slot and the pair disappears even though the supplement is never a valid side.
+    // Drop supplements from both sides before counting: a supplement is never a valid side, so it
+    // must neither fill the single ordinary slot nor the single bilingual one.
+    val bilinguals = livePdfs.filter { isBilingualPdf(it) && !isSupplementLikePdfFilename(it.filename) }
     val originals = livePdfs
         .filterNot { isBilingualPdf(it) || isSupplementLikePdfFilename(it.filename) }
     if (bilinguals.size != 1 || originals.size != 1) {
         return PdfBilingualTargets(original = null, bilingual = null)
     }
-    val original = originals.single()
-    val bilingual = bilinguals.single()
-    if (isSupplementLikePdfFilename(bilingual.filename)) {
-        return PdfBilingualTargets(original = null, bilingual = null)
-    }
-    return PdfBilingualTargets(original = original, bilingual = bilingual)
+    return PdfBilingualTargets(original = originals.single(), bilingual = bilinguals.single())
 }
 
 /**
@@ -360,10 +356,10 @@ internal fun resolvePdfCandidates(
  * The two targets behind the 原版 / 双语 capsule.
  *
  * Both sides are non-null only for a *proven* pair: exactly one bilingual PDF and exactly one
- * ordinary (non-bilingual, non-supplement) PDF, with the active attachment being one of them. The
- * reader must never fall back to "the first non-bilingual sibling": with a supplement, a scan or a
- * third edition in the folder that guess would switch to the wrong file and silently transfer the
- * reading page.
+ * ordinary (non-bilingual) PDF, both non-supplement, with the active attachment being one of them.
+ * The reader must never fall back to "the first non-bilingual sibling": with a supplement, a scan
+ * or a third edition in the folder that guess would switch to the wrong file and silently transfer
+ * the reading page.
  */
 internal data class PdfBilingualTargets(
     val original: AttachmentEntity?,
@@ -380,10 +376,9 @@ internal data class PdfBilingualTargets(
  * pairing a guess.
  *
  * A filename that names supplementary material ([isSupplementLikePdfFilename]) is never counted
- * as the ordinary side: with `Paper.pdf`, `Paper_SI.pdf` and `Paper_zh-CN_dual.pdf` the supplement
- * must not make the folder look like two ordinary PDFs and hide the proven pair. Such a file also
- * cannot stand in for either side: a lone supplement next to a bilingual copy must not stand in
- * for the original, and a translated supplement must not stand in for the paper's translation.
+ * as either side: with `Paper.pdf`, `Paper_SI.pdf` and `Paper_zh-CN_dual.pdf` the supplement must
+ * not hide the proven pair, and a lone supplement next to a bilingual copy must not stand in for
+ * the original. A translated supplement must not stand in for the paper's translation either.
  *
  * [manualPair] is the user's stored choice. When it is effective (both sides are live PDFs of the
  * same item and are different files) it overrides the automatic rule; the active attachment must

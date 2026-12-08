@@ -535,6 +535,65 @@ class PdfReaderLogicTest {
     }
 
     @Test
+    fun resolveBilingualTargets_translatedSupplementsDoNotTakeTheBilingualSlot() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val translation = pdfAttachment("TRANS", filename = "Paper_zh-CN_dual.pdf")
+        val translatedSupplements = listOf(
+            pdfAttachment("SUPP_MARK", filename = "Paper_supplement_zh-CN_dual.pdf"),
+            pdfAttachment("SUPP_INFO", filename = "Paper_supporting information_zh-CN_dual.pdf")
+        )
+
+        for (supplement in translatedSupplements) {
+            val files = listOf(original, translation, supplement)
+
+            // The folder proves the same pair whichever of its three PDFs is open.
+            for (current in files) {
+                val pair = resolveBilingualPair(resolvePdfCandidates(current, files))
+                assertEquals("ORIG", pair.original?.key)
+                assertEquals("TRANS", pair.bilingual?.key)
+                assertTrue(pair.canToggle)
+            }
+
+            val candidates = resolvePdfCandidates(original, files)
+            for (current in listOf(original, translation)) {
+                val targets = resolveBilingualTargets(current, candidates)
+                assertEquals("ORIG", targets.original?.key)
+                assertEquals("TRANS", targets.bilingual?.key)
+                assertTrue(
+                    "A translated supplement must not hide the true translation",
+                    targets.canToggle
+                )
+            }
+
+            assertTrue(isProvenBilingualPairSwitch(original, translation, candidates))
+            assertTrue(isProvenBilingualPairSwitch(translation, original, candidates))
+            assertFalse(
+                "A translated supplement must never be paired with the original",
+                isProvenBilingualPairSwitch(original, supplement, candidates)
+            )
+        }
+    }
+
+    @Test
+    fun resolveBilingualTargets_twoBilingualCopies_hasNoPair() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
+        val secondBilingual = pdfAttachment("BI2", filename = "Paper_v2_zh-CN_dual.pdf")
+        val candidates = resolvePdfCandidates(original, listOf(original, bilingual, secondBilingual))
+
+        for (current in listOf(original, bilingual, secondBilingual)) {
+            val targets = resolveBilingualTargets(current, candidates)
+            assertFalse(
+                "Two bilingual copies make it impossible to prove which one is the translation",
+                targets.canToggle
+            )
+        }
+        assertNull(resolveBilingualTargets(original, candidates).original)
+        assertNull(resolveBilingualTargets(original, candidates).bilingual)
+        assertNull(resolveBilingualPair(candidates).bilingual)
+    }
+
+    @Test
     fun buildPdfPickerEntries_listsEveryRealFilenameWithItsOwnState() {
         val original = pdfAttachment("ORIG", filename = "Paper.pdf")
         val bilingual = pdfAttachment("BI", filename = "Paper_zh-CN_dual.pdf")
