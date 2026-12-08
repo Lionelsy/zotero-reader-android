@@ -150,6 +150,13 @@ object SafeCrashRecorder {
     @Volatile
     private var extraSecretsProvider: (() -> Collection<String>)? = null
 
+    internal fun setExtraSecretsProvider(provider: (() -> Collection<String>)?) {
+        extraSecretsProvider = provider
+    }
+
+    private fun currentExtraSecrets(): Collection<String> =
+        runCatching { extraSecretsProvider?.invoke() ?: emptyList() }.getOrDefault(emptyList())
+
     /**
      * Installs the global [Thread.UncaughtExceptionHandler] once. Safe to call repeatedly.
      *
@@ -164,7 +171,7 @@ object SafeCrashRecorder {
         val targetFile = File(appContext.filesDir, CRASH_FILE_NAME)
         installedCrashFile = targetFile
         if (extraSecretsProvider != null) {
-            this.extraSecretsProvider = extraSecretsProvider
+            setExtraSecretsProvider(extraSecretsProvider)
         }
         if (!installed.compareAndSet(false, true)) return
 
@@ -172,10 +179,7 @@ object SafeCrashRecorder {
         val handler = createHandler(
             crashFile = targetFile,
             previousHandler = previous,
-            extraSecretsProvider = {
-                runCatching { this.extraSecretsProvider?.invoke() ?: emptyList() }
-                    .getOrDefault(emptyList())
-            }
+            extraSecretsProvider = { currentExtraSecrets() }
         )
         Thread.setDefaultUncaughtExceptionHandler(handler)
     }
@@ -205,7 +209,7 @@ object SafeCrashRecorder {
     fun recordNonFatal(tag: String, throwable: Throwable) {
         runCatching {
             val safeTag = tag.trim().take(48).ifEmpty { "non_fatal" }
-            val safeMsg = CrashSanitizer.sanitize(throwable.message.orEmpty()).take(180)
+            val safeMsg = CrashSanitizer.sanitize(throwable.message.orEmpty(), currentExtraSecrets()).take(180)
             val entry = "${safeUtcTimestamp()} [$safeTag] ${throwable.javaClass.name}: $safeMsg"
             synchronized(nonFatalLock) {
                 if (recentNonFatals.size >= MAX_NON_FATAL_HISTORY) {

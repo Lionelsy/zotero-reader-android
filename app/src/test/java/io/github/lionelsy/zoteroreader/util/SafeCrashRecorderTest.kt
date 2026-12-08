@@ -181,6 +181,47 @@ class SafeCrashRecorderTest {
     }
 
     @Test
+    fun recordNonFatal_redactsExtraSecretsAndKeepsExceptionContext() {
+        val fakeApiKey = "NON_FATAL_ZOTERO_KEY_2468"
+        try {
+            SafeCrashRecorder.setExtraSecretsProvider { listOf(fakeApiKey) }
+
+            SafeCrashRecorder.recordNonFatal(
+                tag = "sync",
+                throwable = IllegalStateException("push failed with $fakeApiKey while copying an attachment")
+            )
+
+            val latest = SafeCrashRecorder.getRecentNonFatals().last()
+            assertFalse(
+                "Non-fatal entry must not contain the API key\nEntry:\n$latest",
+                latest.contains(fakeApiKey)
+            )
+            assertTrue(latest.contains("java.lang.IllegalStateException"))
+            assertTrue(latest.contains("while copying an attachment"))
+        } finally {
+            SafeCrashRecorder.setExtraSecretsProvider(null)
+        }
+    }
+
+    @Test
+    fun recordNonFatal_stillRecordsWhenSecretProviderThrows() {
+        try {
+            SafeCrashRecorder.setExtraSecretsProvider { throw IllegalStateException("keystore unavailable") }
+
+            SafeCrashRecorder.recordNonFatal(
+                tag = "sync",
+                throwable = IllegalArgumentException("sync failed while reading preferences")
+            )
+
+            val latest = SafeCrashRecorder.getRecentNonFatals().last()
+            assertTrue(latest.contains("java.lang.IllegalArgumentException"))
+            assertTrue(latest.contains("sync failed while reading preferences"))
+        } finally {
+            SafeCrashRecorder.setExtraSecretsProvider(null)
+        }
+    }
+
+    @Test
     fun leaveBreadcrumb_keepsBoundedRingBufferOf20Entries() {
         SafeCrashRecorder.clearBreadcrumbsForTest()
         for (i in 0 until 25) {
