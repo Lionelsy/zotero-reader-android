@@ -400,6 +400,9 @@ fun SettingsScreen(
     // (the app language, dark mode or font size changing) cannot cancel it after a wipe. Null
     // keeps the composition scope for previews and hosts that do not wire it.
     onRunConfigBackupAction: ((suspend () -> Unit) -> Unit)? = null,
+    // True while such an action is running. The card's own busy state is gone after the rebuild
+    // that the action survived, so this is what keeps its buttons from starting a second one.
+    configBackupBusy: Boolean = false,
     modifier: Modifier = Modifier,
     onToggleSecureScreen: ((Boolean) -> Unit)? = null,
     initialFocus: SettingsFocus = SettingsFocus.NONE,
@@ -2384,7 +2387,7 @@ fun SettingsScreen(
                 ) {
                     item(key = "section_config_backup") {
                         ConfigBackupCard(
-                            enabled = !busy,
+                            enabled = !busy && !configBackupBusy,
                             onExport = onExportConfigBackup,
                             onInspect = onInspectConfigBackup,
                             onApply = onApplyConfigBackup,

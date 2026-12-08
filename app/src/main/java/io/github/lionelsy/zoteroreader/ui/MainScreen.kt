@@ -1125,6 +1125,7 @@ fun MainScreen(
             val oneDriveAuthBrowserLabel by viewModel.oneDriveAuthBrowserLabel.collectAsStateWithLifecycle()
             val isClearingAllData by viewModel.isClearingAllData.collectAsStateWithLifecycle()
             val updateCheck by viewModel.updateCheck.collectAsStateWithLifecycle()
+            val configBackupBusy by viewModel.configBackupBusy.collectAsStateWithLifecycle()
 
             // Settings is the third full-screen overlay, so it needs the same boundary as the two
             // readers: TalkBack must not traverse the still-composed workspace behind it, and a
@@ -1169,6 +1170,7 @@ fun MainScreen(
                     onApplyConfigBackup = viewModel::applyConfigBackup,
                     onCopyFeedback = viewModel::emitSnackbar,
                     onRunConfigBackupAction = viewModel::launchConfigBackupAction,
+                    configBackupBusy = configBackupBusy,
                     onToggleSecureScreen = viewModel::setSecureScreenEnabled,
                     onPasteOneDriveCallback = viewModel::completeOneDriveSignInFromPastedUrl,
                     oneDriveSignInPending = oneDriveSignInPending,

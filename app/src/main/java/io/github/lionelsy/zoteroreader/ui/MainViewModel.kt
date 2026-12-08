@@ -83,6 +83,7 @@ import io.github.lionelsy.zoteroreader.ui.pdf.assignBilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationAttachment
 import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
+import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionGate
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
 import io.github.lionelsy.zoteroreader.sync.ClearAllStart
@@ -2001,13 +2002,33 @@ class MainViewModel(
         _settingsFocus.value = SettingsFocus.NONE
     }
 
+    /** True while an action started by [launchConfigBackupAction] is still running. */
+    private val _configBackupBusy = MutableStateFlow(false)
+    val configBackupBusy: StateFlow<Boolean> = _configBackupBusy.asStateFlow()
+
+    private val configBackupActionGate = ConfigBackupActionGate()
+
     /**
      * Runs a config-backup action outside the Settings composition. An import clears the previous
      * account's local data before it writes, so an Activity rebuild (language, dark mode, font
      * size) must not cancel the coroutine halfway through.
+     *
+     * The action then outlives the card's own `working` state, which a rebuild discards. The gate
+     * keeps a second import or export from overlapping the one still running: it refuses the new
+     * action, and [configBackupBusy] lets a rebuilt card keep its actions disabled until the first
+     * one has ended.
      */
     fun launchConfigBackupAction(action: suspend () -> Unit) {
-        viewModelScope.launch { action() }
+        viewModelScope.launch {
+            if (!configBackupActionGate.enter()) return@launch
+            _configBackupBusy.value = true
+            try {
+                action()
+            } finally {
+                configBackupActionGate.leave()
+                _configBackupBusy.value = false
+            }
+        }
     }
 
     fun openNote(note: NoteEntity, parentItemTitle: String?) {

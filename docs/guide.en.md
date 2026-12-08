@@ -86,6 +86,7 @@ In the backup, **automatic tags** are the keywords Zotero extracts from items, s
     - Rows the library has not synced yet cannot take their progress immediately; it waits in the app's private directory and is filled in after one successful sync. Progress comes back only if it was included at export and the backup is imported into the same Zotero account.
     - A version 1 backup carries no reading progress and imports exactly as before.
 - A restored OneDrive sign-in takes effect immediately, without restarting the app; local folder access must be selected again in the system picker.
+- While an import or export is running, a screen rebuilt because the app language, dark mode or font size changed does not cancel it: the task continues in the background, no other import or export can be started until it has ended, and a successful import reports its result as usual. This does not apply when the system kills the process or **Clear all data** starts.
 - A wrong password or corrupted ciphertext produces "The password is wrong or the backup file is corrupted"; a file that is not a backup from this app, is incomplete, or has an invalid header produces a different message.
 - A normal overwrite install with the same signature does not require a backup; you need to restore from one only after uninstalling, installing with a different signature, or using **Clear all data**.
 

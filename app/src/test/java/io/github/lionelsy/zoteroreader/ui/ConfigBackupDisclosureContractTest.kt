@@ -292,6 +292,14 @@ class ConfigBackupDisclosureContractTest {
             "the screen must accept a launcher that outlives its composition",
             signature.contains("onRunConfigBackupAction: ((suspend () -> Unit) -> Unit)? = null")
         )
+        assertTrue(
+            "the screen must learn about an action that survived its rebuild",
+            signature.contains("configBackupBusy: Boolean = false")
+        )
+        assertTrue(
+            "a rebuilt card must not offer a second import or export while the first still runs",
+            settings.contains("enabled = !busy && !configBackupBusy")
+        )
 
         val card = blockBetween(
             settings,
@@ -315,15 +323,30 @@ class ConfigBackupDisclosureContractTest {
             "MainScreen must supply the ViewModel-scoped launcher",
             mainScreen.contains("onRunConfigBackupAction = viewModel::launchConfigBackupAction")
         )
+        assertTrue(
+            "MainScreen must pass the busy flag next to the launcher",
+            mainScreen.contains("val configBackupBusy by viewModel.configBackupBusy.collectAsStateWithLifecycle()") &&
+                mainScreen.contains("configBackupBusy = configBackupBusy")
+        )
         val viewModel = source("ui/MainViewModel.kt")
         val launch = blockBetween(
             viewModel,
-            "    fun launchConfigBackupAction(action: suspend () -> Unit) {",
+            "    /** True while an action started by [launchConfigBackupAction] is still running. */",
             "    fun openNote("
         )
         assertTrue(
             "the action must run in the ViewModel scope, not the screen's",
-            launch.contains("viewModelScope.launch { action() }")
+            launch.contains("viewModelScope.launch {") && launch.contains("action()")
+        )
+        assertTrue(
+            "the action outlives the card's own busy state, so a second one is refused meanwhile",
+            launch.contains("if (!configBackupActionGate.enter()) return@launch")
+        )
+        assertTrue(
+            "the gate and the busy flag are released however the action ends",
+            launch.contains("} finally {") &&
+                launch.contains("configBackupActionGate.leave()") &&
+                launch.contains("_configBackupBusy.value = false")
         )
     }
 }
