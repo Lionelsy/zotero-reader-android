@@ -37,7 +37,7 @@
 | versionName | versionCode | 提交 SHA | tag | 渠道 | 状态 |
 |---|---|---|---|---|---|
 | 1.0.0 | 1 | — | — | 未使用 | 作废（从未发布，不得再分配） |
-| 1.0.1 | 2 | 待记录 | 未创建 | GitHub Releases | 未发布（当前候选） |
+| 1.0.1 | 2 | `d2b5f75167867ff644155178265756610822711d` | `v1.0.1` | GitHub Releases | 候选已签名，Draft Release 准备中 |
 
 本表是发布记录的唯一清单；没有表行、没有 tag、没有签名指纹的版本，不得对外称为“已发布”。打 tag 前工作区必须干净（`git status --porcelain` 为空），否则 tag 指向的提交与构建内容不一致。提交 SHA 列在打 tag 前填 RC_SHA；APK SHA-256 与证书指纹记入 §5.5。发布日期以 GitHub Release 或 tag 的时间为准，不另设列。
 
@@ -113,6 +113,10 @@ docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -w /workspace zotero
 
 ### 5.5 证书与产物记录
 每个正式候选记录：证书 SHA-256 指纹、DN、有效期、alias、`versionName`/`versionCode`、APK SHA-256、构建提交 SHA、构建命令、构建人。演练证书另表记录并标注 `REHEARSAL`，不得混入正式指纹。
+
+| versionName / versionCode | 构建提交 SHA | 证书 DN / alias | 证书 SHA-256 指纹 | 正式签名 APK SHA-256 |
+|---|---|---|---|---|
+| `1.0.1` / `2` | `d2b5f75167867ff644155178265756610822711d` | `CN=lionelsy, O=Zotero Reader` / `zoteroreader`（RSA 4096，v2/v3，有效期 10000 天） | `10fe826f5768c8638fee0b19655e05d61a2acab45c8f7d9e6e091abe115fe9cc` | `63bc0f7281f0fd1b399b06ef61e22a3c5e3f270c0f410778477fa7cfa4b1e00f` |
 
 ## 6. 同签名原位升级
 ### 6.1 条件
