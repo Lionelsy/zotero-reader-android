@@ -405,6 +405,31 @@ class ReadingProgressRestoreTest {
     }
 
     @Test
+    fun aFailedStagingWriteIsReportedAsFailed_andLeavesTheGroupStateAlone() = runBlocking {
+        collapsed = setOf("LOCAL_C")
+        pinned = setOf("LOCAL_P")
+        // A directory on the temporary path makes the staging write fail before any row is
+        // applied; the group state is saved last, so the failure must leave it as it was.
+        assertTrue("the fixture must block the temporary file", tempFile().mkdirs())
+        store.items["ITEM_A"] = ReadingProgressItemRow("ITEM_A", isRead = false, lastReadAt = 0L)
+        var groupsApplied = false
+
+        val report = restore.restore(
+            progress = sampleProgress(),
+            backupUserId = "111",
+            onGroupsApplied = { _, _ -> groupsApplied = true }
+        )
+
+        assertEquals(ReadingProgressRestoreReport.Failed, report)
+        assertEquals("a failed restore must not change the collapsed groups", setOf("LOCAL_C"), collapsed)
+        assertEquals("a failed restore must not change the pinned groups", setOf("LOCAL_P"), pinned)
+        assertEquals("the preferences must not be saved either", 0, groupSaves)
+        assertFalse("the ViewModel's flows must not publish groups the import did not keep", groupsApplied)
+        assertEquals("a failed staging write must not write any row", emptyList<String>(), store.itemWrites.map { it.k })
+        assertEquals(emptyList<String>(), store.attachmentWrites.map { it.k })
+    }
+
+    @Test
     fun aBackfillAfterALibraryFailureLeavesTheStagingForTheNextSync() = runBlocking {
         restore.restore(sampleProgress(), backupUserId = "111")
         val stagedBefore = pendingFile.readText()

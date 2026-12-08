@@ -52,8 +52,10 @@ internal class ReadingProgressGroups(
  * - the progress belongs to the Zotero account that made the backup (`zotero.userId`), never to
  *   whichever account the device has later. Every use compares the two trimmed IDs; a mismatch at
  *   import applies nothing and writes no staging, a mismatch before a backfill drops the staging;
- * - the group state is applied immediately: the local collapsed/pinned sets are unioned with the
- *   backup's, persisted and reported to the caller (the ViewModel's two state flows);
+ * - the group state is applied last, once every row is written or staged, and takes effect
+ *   immediately: the local collapsed/pinned sets are unioned with the backup's, persisted and
+ *   reported to the caller (the ViewModel's two state flows). A failure before that point leaves
+ *   them untouched;
  * - a read mark is written only into a row that exists and still has `lastReadAt == 0`; a row with
  *   a local timestamp keeps it and still counts as matched. A page is written the same way
  *   (`lastReadPage == 0`), and `totalPages` only when the backup has a positive one;
@@ -101,14 +103,18 @@ internal class ReadingProgressRestore(
             if (!sameAccount(backupUserId, currentUserId())) {
                 ReadingProgressRestoreReport.ForeignAccount
             } else {
-                applyGroups(progress, onGroupsApplied)
                 val wanted = wantedRows(backupUserId.orEmpty().trim(), progress)
                 // Stage every row before the library is touched. A write that fails part-way then
                 // still leaves the rows it never reached in the file, and the next sync matches
                 // the already written ones against the library instead of applying them twice.
+                // The groups are applied last, once every row is written or staged: a failure in
+                // either step then leaves them untouched, so no failure leaves the sidebar
+                // changed while the import says the progress was not restored. On success they
+                // still take effect immediately, before the result reaches the screen.
                 writePending(wanted)
                 val remaining = applyRows(wanted)
                 writePending(remaining)
+                applyGroups(progress, onGroupsApplied)
                 ReadingProgressRestoreReport.Applied(
                     pendingItems = remaining.items.size,
                     pendingAttachments = remaining.attachments.size
