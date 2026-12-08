@@ -85,6 +85,7 @@ import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
 import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionGate
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
+import io.github.lionelsy.zoteroreader.ui.settings.oneDriveConfigSavedMessage
 import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
 import io.github.lionelsy.zoteroreader.sync.ClearAllStart
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
@@ -3467,9 +3468,10 @@ class MainViewModel(
             // Saving the form must not bypass the persistable-grant check: route the folder text
             // through the same validated path, which only persists on a real successful probe.
             updateLocalMirrorPath(trimmedMirror)
-        } else {
-            emitSnackbar(deps.strings[R.string.viewmodel_onedrive_path_saved])
         }
+        // Exactly one success line per save. A changed folder reports its own outcome from
+        // updateLocalMirrorPath; the configuration itself is saved either way.
+        emitSnackbar(deps.strings[oneDriveConfigSavedMessage(clientId.isBlank())])
     }
 
     /**

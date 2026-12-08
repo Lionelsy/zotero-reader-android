@@ -100,7 +100,6 @@
     <string name="viewmodel_sync_full_refetch_abandoned">Discarded the unfinished re-fetch. To run it again, use \"%1$s\" in Settings.</string>
 
     <!-- OneDrive and local folder setting results -->
-    <string name="viewmodel_onedrive_path_saved">OneDrive path saved</string>
     <string name="viewmodel_local_folder_disabled">Stopped using the local folder. PDFs will be downloaded from OneDrive.</string>
     <string name="viewmodel_local_folder_connected">Local folder connected. PDFs will be read from the local copy first when opened.</string>
     <string name="viewmodel_action_reselect_folder">Re-select</string>

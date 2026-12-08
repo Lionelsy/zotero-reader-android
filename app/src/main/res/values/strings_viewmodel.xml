@@ -95,7 +95,6 @@
     <string name="viewmodel_sync_full_refetch_abandoned">已放弃未完成的全量重拉；需要时可在设置里点「%1$s」</string>
 
     <!-- OneDrive 与本地文件夹设置结果 -->
-    <string name="viewmodel_onedrive_path_saved">OneDrive 路径配置已保存</string>
     <string name="viewmodel_local_folder_disabled">已取消使用本地文件夹，PDF 将从 OneDrive 下载</string>
     <string name="viewmodel_local_folder_connected">已连接本地文件夹，打开 PDF 时优先从本地读取</string>
     <string name="viewmodel_action_reselect_folder">重新选择</string>

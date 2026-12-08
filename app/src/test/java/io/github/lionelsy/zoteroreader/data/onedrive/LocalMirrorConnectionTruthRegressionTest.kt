@@ -16,6 +16,12 @@ import java.io.File
  * The old bug persisted the picker's URI before/without checking `takePersistableUriPermission`
  * and the real readability probe. These assertions cover all non-connected statuses plus the
  * order of probe -> decision -> persistence in `updateLocalMirrorPath`.
+ *
+ * The same two sources own the OneDrive form's save feedback. `SettingsScreen` is Compose and
+ * `MainViewModel` needs an Application and its dependency graph, so the snackbar sequence a save
+ * produces can only be observed on a device. What is pinned here instead is the split that makes
+ * that sequence single: the screen only forwards the values, and the ViewModel reports one
+ * success line after the folder hand-off, whether or not the folder changed.
  */
 class LocalMirrorConnectionTruthRegressionTest {
 
@@ -210,6 +216,46 @@ class LocalMirrorConnectionTruthRegressionTest {
         assertTrue("a newer pick must invalidate this probe", staleGuard > probe && staleGuard < decision)
         assertTrue("a data wipe must invalidate this probe", clearingGuard > staleGuard && clearingGuard < decision)
         assertTrue("the pure decision comes last", decision > clearingGuard)
+    }
+
+    @Test
+    fun savingOneDriveConfigReportsSuccessOnceFromTheViewModel() {
+        val viewModel = source("ui/MainViewModel.kt")
+        val save = blockBetween(
+            viewModel,
+            "    fun saveOneDriveConfig(clientId: String, basePath: String, localMirrorPath: String) {",
+            "    /**\n     * Applies a user-selected local folder."
+        )
+
+        val folderChanged = save.indexOf("updateLocalMirrorPath(trimmedMirror)")
+        val feedback = save.indexOf("emitSnackbar(deps.strings[oneDriveConfigSavedMessage(clientId.isBlank())])")
+        assertTrue("a changed folder still goes through the validated path", folderChanged >= 0)
+        assertTrue("the save reports its result after handing the folder off", feedback > folderChanged)
+        assertFalse(
+            "the success line cannot sit in one branch: every save reports it",
+            Regex("\\belse\\b").containsMatchIn(save)
+        )
+        // updateLocalMirrorPath keeps its own folder outcome; the save adds the config line.
+        assertEquals(
+            "one save must produce exactly one snackbar",
+            1,
+            Regex("emitSnackbar\\(").findAll(save).count()
+        )
+
+        val settings = source("ui/settings/SettingsScreen.kt")
+        val saveOnClick = blockBetween(
+            settings,
+            "    val saveOneDriveConfig: (Boolean) -> Unit = { requireClientId ->",
+            "    val submitOneDriveSignIn: () -> Unit = {"
+        )
+        assertTrue(
+            "the screen only forwards the save to the ViewModel",
+            saveOnClick.contains("onSaveOneDriveConfig(trimmedId, basePathInput.trim(), localMirrorPath)")
+        )
+        assertFalse(
+            "the screen must not add a second success line of its own",
+            saveOnClick.contains("onCopyFeedback")
+        )
     }
 
     @Test

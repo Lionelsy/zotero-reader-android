@@ -671,15 +671,6 @@ fun SettingsScreen(
                 clientIdTouched = false
                 focusManager.clearFocus()
                 onSaveOneDriveConfig(trimmedId, basePathInput.trim(), localMirrorPath)
-                onCopyFeedback(
-                    appStrings[
-                        if (trimmedId.isEmpty()) {
-                            R.string.settings_onedrive_path_saved_needs_client_id
-                        } else {
-                            R.string.settings_onedrive_config_saved
-                        }
-                    ]
-                )
             }
         }
     }
