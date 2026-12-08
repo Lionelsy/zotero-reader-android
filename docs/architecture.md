@@ -67,6 +67,8 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 搜索范围由 `resolveListSource` 与 `isSearchScopedToView` 决定。全部文献和全部笔记不限定范围；未读、最近阅读、已缓存离线、分组和标签把全库命中与该视图自己的列表求交（`intersectSearchWithView`），只借视图列表判断成员资格，结果仍来自搜索命中并保持去重，`Preordered.NONE` 表示之后的排序选择对交集结果照常生效。视图列表按空查询加载，所以最近阅读只在它自己的范围内匹配。筛选条的「搜整个文库」调用 `searchWholeLibrary`，切到全部文献并保留搜索词，只是一次性动作，不改变之后切换视图的行为。
 
+全部笔记的列表、笔记搜索和侧栏的笔记计数共用 `LibraryDao.NOTE_PARENT_NOT_TRASHED_SQL`：父条目 `isTrashed = 1` 或 `deleted = 1` 时，其子笔记不出现在这些跨条目结果里；独立笔记（`parentItemKey` 为空）和父行缺失的笔记仍然显示。单条目的笔记查询不经过这条条件，父条目恢复后子笔记自然回到列表。
+
 升级重建：`MIGRATION_3_4` 删除并重建 `item_fts`（FTS4 不能原地加列），从现有表回填原有列，`creatorsText` 先留空，其他列的搜索在重建前后都能用。数据库打开后，`ZoteroOdApplication` 在后台调用 `FtsCreatorsIndexUpgrade.runOnce`：没有标记且文库有条目时执行 `rebuildFtsIndex`，成功后写入持久标记；失败不写标记，下次启动重试；空文库直接写标记，首次同步的增量索引会自己填 `creatorsText`。清除全部数据会删掉这个标记。
 
 ### 2.6 并发、生命周期与清除
@@ -102,6 +104,8 @@ SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退�
 传输优先使用 Graph 返回的预签名 `@microsoft.graph.downloadUrl`；该 URL 必须是 HTTPS 公网域名，不能是 IP 字面量、localhost、内网后缀或含内嵌凭据。预签名请求不带 Bearer；过期时回退到带 Bearer 的 `/me/drive/items/{id}/content`。下载按块写 `.part`，可取消，可感知“清除全部数据”；瞬态 I/O 失败整文件重试，每次重试先删 `.part`，不使用 Range 续传。
 
 缓存根目录固定为 `filesDir/pdf_cache`，布局是 `pdf_cache/<附件Key>/<sanitized filename>`。`PdfCacheEvictor` 按 `lastOpenedAt` 从旧到新淘汰，从未打开过的预取文件排在最前；当前阅读的附件通过 `protectedAttachmentKeys` 跳过本轮清理，因此一轮淘汰可能暂时高于上限，但不会删掉正在看的 PDF。默认上限 2 GB，设置页可选 500 MB / 1 GB / 2 GB / 5 GB / 不限。
+
+缓存扫描不认 `.part`，所以进程在下载或 SAF 复制途中被结束时，残留的 `.part` 既不计入统计也不受上限约束。`OneDriveFileManager` 实现 `OrphanPartSweeper`：`ZoteroOdApplication` 在启动时、`PdfCacheManager.getCacheStats` 在测量缓存前调用 `sweepOrphanPartFiles`，删除 `pdf_cache` 下超过 `ORPHAN_PART_MIN_AGE_MS`（10 分钟）且所属附件没有在途操作的 `.part` 文件；`pdf_cache` 以外的目录不动。
 
 集合预取是随界面（`viewModelScope`）运行的前台协程，不是系统调度任务；只配置本地文件夹时走 `ensureLocalMirrorForPrefetch`，单篇失败只记录并继续，整批没有任何可用文件才返回失败。
 
@@ -183,7 +187,7 @@ FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`
 
 本地库**不做应用层加密**：没有 SQLCipher 一类的依赖，依赖 Android 应用沙盒与系统文件级加密；连接打开时执行 `PRAGMA secure_delete = ON`，减少删除后的页残留，但不等于给数据库加密。Zotero Key、OneDrive 令牌和账号资料不在数据库里，而在 Keystore 保护的 `EncryptedSharedPreferences` 中。配置备份是另一条路径：PBKDF2-HMAC-SHA256 + AES-256-GCM 的加密容器，格式版本 2；默认含 Zotero 凭据、OneDrive Client ID/刷新令牌与账号资料、云端路径和四项阅读偏好；导出时勾选「包含本地阅读进度」还会带上条目 key 与已读标记/最后阅读时间、附件 key 与页码/总页数、折叠与固定分组 key（只有标识符、数字和布尔值），不含文库、笔记、批注或 PDF。版本 1 的旧备份仍可导入，未勾选时写出的仍是版本 2、不带 `progress` 段。
 
-阅读进度的恢复由 `ReadingProgressRestore` 负责，它是应用级单例，不随发起导入的界面销毁，也不放进数据库。导入写完配置后调用 `restore`：先比较备份的 `zotero.userId` 与当前账号（两者都 trim，空值不匹配），不一致返回 `ForeignAccount`，不写任何进度，也不写暂存；一致则立刻把备份的折叠/固定分组 key 与本机偏好取并集、保存并发布到界面，再逐行处理条目与附件。写入只发生在本地 `lastReadAt == 0` 或 `lastReadPage == 0` 的行，SQL 的 `WHERE` 会再检查一次；本机已有进度的行保留原值，也算已匹配。文库还没有的行（`getItemsWithReadState` 与 `getAttachmentPageStates` 查不到）写进 `filesDir/imported-reading-progress.json`：文件带备份账号 ID，先写临时文件再改名，不是数据库表，也不在 cacheDir，清除缓存不会删掉它。一次同步成功完成、`COMPLETED` 上报之前，`ZoteroSyncRepository` 通过 `onSyncCompleted` 回调再跑同一段逻辑，只保留仍未匹配的 key，全部匹配后删除文件；账号在导入后改变时直接删除暂存。导入的配置不带 Key 时不会切换账号，进度按当前账号判断。恢复失败只体现在 `ReadingProgressRestoreReport`（导入结果显示「阅读进度没有恢复」），不会让导入或同步失败；「清除全部数据」和换账号确认后的清库也会删除暂存文件。
+阅读进度的恢复由 `ReadingProgressRestore` 负责，它是应用级单例，不随发起导入的界面销毁，也不放进数据库。导入写完配置后调用 `restore`：先比较备份的 `zotero.userId` 与当前账号（两者都 trim，空值不匹配），不一致返回 `ForeignAccount`，不写任何进度，也不写暂存；一致则先写条目与附件的进度，最后才把备份的折叠/固定分组 key 与本机偏好取并集、保存并发布到界面；暂存文件或数据库写入失败时，分组状态保持原样。写入只发生在本地 `lastReadAt == 0` 或 `lastReadPage == 0` 的行，SQL 的 `WHERE` 会再检查一次；本机已有进度的行保留原值，也算已匹配。文库还没有的行（`getItemsWithReadState` 与 `getAttachmentPageStates` 查不到）写进 `filesDir/imported-reading-progress.json`：文件带备份账号 ID，先写临时文件再改名，不是数据库表，也不在 cacheDir，清除缓存不会删掉它。一次同步成功完成、`COMPLETED` 上报之前，`ZoteroSyncRepository` 通过 `onSyncCompleted` 回调再跑同一段逻辑，只保留仍未匹配的 key，全部匹配后删除文件；账号在导入后改变时直接删除暂存。导入的配置不带 Key 时不会切换账号，进度按当前账号判断。恢复失败只体现在 `ReadingProgressRestoreReport`（导入结果显示「阅读进度没有恢复」），不会让导入或同步失败；「清除全部数据」和换账号确认后的清库也会删除暂存文件。
 
 ## 6. 清除全部数据
 
@@ -202,6 +206,7 @@ FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`
 这些是代码层不变量，不等于已经通过安全审计或设备验证。
 
 - **Zotero 只读**：只声明 GET；应用层与网络层两道拦截器都拒绝其他方法；host pin；禁用重定向。Key 不落明文、不写日志。
+- **诊断脱敏**：`SafeCrashRecorder` 的全局崩溃处理器和 `recordNonFatal` 共用同一个晚绑定的额外敏感值提供器（`extraSecretsProvider`，由 `ZoteroOdApplication` 提供 Zotero API Key 与 OneDrive refresh token），所以非致命异常摘要进入内存历史前也会按同一组值脱敏；提供器自身抛错时按空集合继续记录。
 - **OneDrive 只读**：Graph 客户端在应用层和网络层各一道 `GraphReadOnlyInterceptor`，联网前拒绝非 GET；只有令牌端点的 POST 走单独客户端。预签名下载 URL 不带 Bearer，跨源重定向剥离 Authorization，拒绝 HTTPS→HTTP。
 - **OneDrive 最小权限**：登录固定走 `consumers` 端点，界面不显示租户类型，只申请 `Files.Read`、`User.Read`、`offline_access`。待回调的 PKCE 会话 10 分钟有效，PKCE 为 S256 且一次性消费，`state` 用常量时间比较；浏览器回调和“粘贴回调”走同一套校验。换浏览器会重新生成 state 与 PKCE，旧回调作废。要换 Microsoft 账号时不要先退出登录，直接点“重新登录”，界面会用 `prompt=select_account` 强制选择账号。
 - **令牌响应的 scope 白名单**：响应里出现三项之外的任何 scope 就不保存、不使用这组令牌；旧版本留下的过宽授权会在管理器创建时或取令牌前被丢弃。
