@@ -28,6 +28,7 @@ bash docker-build.sh :app:assembleRelease
 
 - JVM 测试在 `app/src/test/`（JUnit 4、OkHttp MockWebServer、`sqlite-jdbc`）；上面的 Docker 命令、Wrapper 命令和 CI 跑的都是这一组。
 - 仪器测试在 `app/src/androidTest/`，需要设备或模拟器：`./gradlew :app:connectedDebugAndroidTest`。Docker 镜像没有模拟器，`docker-build.sh` 只编译 `:app:assembleDebugAndroidTest`，不执行。
+- 宿主机没有 Gradle 时照样能执行：`bash docker-build.sh :app:assembleDebug :app:assembleDebugAndroidTest` 编出 `app-debug.apk` 和 `app-debug-androidTest.apk`，用 `adb install -r` 装上这两个包，再运行 `adb shell am instrument -w io.github.lionelsy.zoteroreader.test/androidx.test.runner.AndroidJUnitRunner`。
 - `SecretStoreInstrumentedTest` 会清空被测应用的 Key、偏好和主密钥别名；只在没有真实 Key 和 OneDrive 登录的测试设备上跑。
 - Docker 容器以 root 运行，`OfflineCacheTruthRegressionTest.unreadableFileIsNotOffline` 的文件权限假设不成立，报告里固定有 1 条 skipped；这不是新增的跳过，非 root 环境才会执行，CI 上的实际结果尚未确认。
 - 没有设备时在 PR 里标注“未覆盖”；不要把 JVM 测试通过写成设备验证通过。
@@ -38,6 +39,8 @@ bash docker-build.sh :app:assembleRelease
 
 - 新增的行为测试测行为，不测源码文本。不要断言某个文件里含有某行代码：改名或重构就会坏，又不证明功能正确。
 - 例外是刻意的静态规则：安全契约（如 `AppUpdateContractTest` 钉住只读与权限边界）和文案扫描（`HardcodedUiTextTest`）可以读源码。文案和字符串资源对齐的规则检查集中在 i18n 目录的现有测试里，不要为每个功能包复制。
+- 仪器界面测试按字符串资源取节点文案（`app.getString(R.string.…)`），和界面一样跟随设备或应用语言。写死某一种语言的字面量，换一种语言就找不到节点。
+- 密码输入框在语义树里只暴露掩码，长度等于真实字符数，读不到原文。要验证被拒绝后仍留在输入框里的内容，不重新输入直接再提交一次，在回调里比对。
 
 ## 界面文案
 

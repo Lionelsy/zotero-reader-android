@@ -219,7 +219,7 @@ FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`
 
 ## 8. 测试与构建
 
-`app/src/test` 是纯 JVM 测试，`app/src/androidTest` 只有三个需要设备的仪器测试类（数据库迁移、密钥存储、入门冒烟）。常用命令：
+`app/src/test` 是纯 JVM 测试，`app/src/androidTest` 有五个需要设备的仪器测试类：`MigrationInstrumentedTest`（数据库迁移）、`SecretStoreInstrumentedTest`（密钥存储）、`OnboardingSmokeTest`（首启引导与设置入口）、`ItemListSortEntryTest` 与 `ItemListSearchUiTest`（文献列表的排序入口与搜索界面）。常用命令：
 
 ```bash
 ./gradlew :app:testDebugUnitTest          # JVM 测试
