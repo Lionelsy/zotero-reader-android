@@ -8,6 +8,8 @@ Zotero Reader 是非官方、只读的 Zotero 客户端：从 Zotero 个人库�
 
 > **状态：** 当前版本 `1.0.1`，通过 GitHub Releases 分发正式签名 APK，也可从源码自行构建。
 
+![展开态三栏视图：左侧是分组与标签，中间是文献列表，右侧是所选文献的详情](docs/screenshots/library-zh.png)
+
 ## 功能
 
 - 只读同步 Zotero 个人文库：条目、多级分组（Zotero 分类）与标签、HTML 笔记、PDF 批注；日常同步只取变化。
@@ -19,6 +21,18 @@ Zotero Reader 是非官方、只读的 Zotero 客户端：从 Zotero 个人库�
 - 视图包括全部文献、未读、最近阅读、已缓存离线、全部笔记；文献搜索覆盖标题、作者、摘要、标签和笔记正文，匹配任意一位作者，输入多个词时每个词都要命中；除全部文献和全部笔记外，搜索默认限于当前视图，可一键搜整个文库。
 - 配置备份：把 Zotero Key、OneDrive 登录和阅读偏好导出为密码加密的 `.zoterood` 文件，重装或换机后导入；可选带上本地阅读进度（已读标记与最后阅读时间、PDF 页码与总页数、折叠与固定的分组）。导入后分组的折叠与固定状态立即与本机已有的合并，已读标记和页码只补到本机还没有进度的条目，文库还没同步到的行在同步成功后补回。
 - 界面默认跟随系统语言显示中文或英文；Android 13 及以上可以在设置里单独选择应用语言（跟随系统 / 简体中文 / English）；隐私政策和开源许可可以离线查看。
+
+## 界面截图
+
+| 阅读器：PDF 与批注分屏对照 | 搜索标题、作者、标签与笔记全文 |
+| :---: | :---: |
+| ![阅读器左侧显示 PDF，右侧列出这篇文献的批注](docs/screenshots/reader-zh.png) | ![搜索 learning 得到的结果列表](docs/screenshots/search-zh.png) |
+
+| 手机：文献列表 | 手机：PDF 阅读 | 首次启动引导 |
+| :---: | :---: | :---: |
+| ![手机单栏的文献列表](docs/screenshots/phone-library-zh.png) | ![手机上的 PDF 阅读](docs/screenshots/phone-reader-zh.png) | ![首次启动时的三条路径引导](docs/screenshots/onboarding-zh.png) |
+
+截图来自 Android 模拟器，文库是公开论文的示例数据。
 
 ## 下载与安装
 

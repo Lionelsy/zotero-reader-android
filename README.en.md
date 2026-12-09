@@ -8,6 +8,8 @@ Zotero Reader is an unofficial, read-only Zotero client: it syncs bibliographic 
 
 > **Status:** Current version `1.0.1`. Signed APKs are distributed through GitHub Releases, or you can build from source.
 
+![Expanded three-pane view: collections and tags on the left, the item list in the middle, the selected item's details on the right](docs/screenshots/library-en.png)
+
 ## Features
 
 - Read-only sync of a personal Zotero library: items, multi-level collections and tags, HTML notes, and PDF annotations; day-to-day sync fetches only changes.
@@ -19,6 +21,18 @@ Zotero Reader is an unofficial, read-only Zotero client: it syncs bibliographic 
 - Views include All items, Unread, Recently read, Cached offline, and All notes; item search covers titles, authors, abstracts, tags, and note text, matches any author, and requires every word you type; except in All items and All notes, search is limited to the current view by default, and one tap searches the whole library.
 - Configuration backup: export the Zotero key, OneDrive sign-in, and reading preferences to a password-encrypted `.zoterood` file, and import it after reinstalling or changing phones; optionally include local reading progress (read marks and last read times, PDF pages and total pages, and collapsed or pinned groups). After import, collapsed and pinned group state is merged with the local state immediately, read marks and pages fill only items and attachments that have no local progress, and rows the library has not synced yet are filled in after a successful sync.
 - The UI follows the system language by default and displays in Chinese or English; on Android 13 and later you can choose the app language separately in Settings (follow system, Simplified Chinese, or English); the privacy policy and open-source licenses can be viewed offline.
+
+## Screenshots
+
+| Reader: PDF with annotations side by side | Search across titles, authors, tags, and note text |
+| :---: | :---: |
+| ![The reader shows the PDF on the left and this item's annotations on the right](docs/screenshots/reader-en.png) | ![The result list for the search "learning"](docs/screenshots/search-en.png) |
+
+| Phone: item list | Phone: PDF reading | First launch |
+| :---: | :---: | :---: |
+| ![The single-column item list on a phone](docs/screenshots/phone-library-en.png) | ![Reading a PDF on a phone](docs/screenshots/phone-reader-en.png) | ![The three-path guide on first launch](docs/screenshots/onboarding-en.png) |
+
+The screenshots were taken on an Android emulator with a sample library of public papers.
 
 ## Download and installation
 
