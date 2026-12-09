@@ -124,12 +124,17 @@ class OnboardingSmokeTest {
             }
         }
 
-        // Entry 1: the list top bar's settings icon.
-        composeRule.onNodeWithContentDescription("设置").performClick()
-        composeRule.onNodeWithContentDescription("返回").assertIsDisplayed()
-        composeRule.onAllNodesWithText("设置")[0].assertIsDisplayed()
+        // The labels come from the resources, so the test follows the device language like the
+        // rest of this file: the app displays whichever of its two languages is configured.
+        val settingsEntry = text(R.string.sidebar_list_action_settings)
+        val back = text(R.string.settings_back_content_description)
 
-        composeRule.onNodeWithContentDescription("返回").performClick()
+        // Entry 1: the list top bar's settings icon.
+        composeRule.onNodeWithContentDescription(settingsEntry).performClick()
+        composeRule.onNodeWithContentDescription(back).assertIsDisplayed()
+        composeRule.onAllNodesWithText(text(R.string.settings_title))[0].assertIsDisplayed()
+
+        composeRule.onNodeWithContentDescription(back).performClick()
         composeRule.onNodeWithText(text(R.string.first_run_path_zotero_title))
             .performScrollTo()
             .assertIsDisplayed()
@@ -138,19 +143,21 @@ class OnboardingSmokeTest {
         composeRule.onNodeWithText(text(R.string.guide_step1_action))
             .performScrollTo()
             .performClick()
-        composeRule.onNodeWithContentDescription("返回").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription(back).assertIsDisplayed()
     }
 
     @Test
     fun aRejectedKeyStaysInTheFieldAndTheMatchingClipboardCopyIsDropped() {
         val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         var validation by mutableStateOf<ZoteroKeyValidationUiState>(ZoteroKeyValidationUiState.Idle)
+        val submittedKeys = mutableListOf<String>()
         composeRule.setContent {
             ZoteroStudyTheme(darkTheme = false) {
                 SampleSettingsScreen(
                     onBack = {},
                     keyValidationState = validation,
-                    onValidateAndSaveZoteroKey = {
+                    onValidateAndSaveZoteroKey = { submitted ->
+                        submittedKeys += submitted
                         validation = ZoteroKeyValidationUiState.Error("rejected by the test")
                     }
                 )
@@ -167,18 +174,33 @@ class OnboardingSmokeTest {
         keyField.performScrollTo().performClick()
         keyField.performTextInput(key)
 
-        composeRule.onNodeWithText(text(R.string.settings_zotero_key_verify_action))
-            .performScrollTo()
-            .performClick()
+        val verify = composeRule.onNodeWithText(text(R.string.settings_zotero_key_verify_action))
+        verify.performScrollTo().performClick()
         composeRule.waitForIdle()
 
-        assertEquals("a rejected Key must stay in the field for correction", key, editableText(keyField))
+        // A password field exposes only its mask, one bullet per character: the rejection must
+        // leave every character of the Key where it can be corrected.
+        assertEquals(
+            "a rejected Key must stay in the field for correction",
+            key.length,
+            editableText(keyField).length
+        )
         val clipboardText = clipboard.primaryClip
             ?.getItemAt(0)
             ?.coerceToText(app)
             ?.toString()
             .orEmpty()
         assertFalse("the submitted Key must be dropped from the clipboard", clipboardText == key)
+
+        // The length alone would also pass for an altered Key, so prove the content: nothing is
+        // typed after the rejection, and a retry must hand over the same Key again.
+        verify.performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            "a retry must submit the Key that stayed in the field",
+            listOf(key, key),
+            submittedKeys
+        )
     }
 
     @Test
@@ -416,7 +438,10 @@ private fun SampleSettingsScreen(
     )
 }
 
-/** The raw text of a text field; password transforms do not change this value. */
+/**
+ * The text a text field shows, as semantics report it. A password transform applies before that,
+ * so this is the mask for a password field: its length is all that can be checked there.
+ */
 private fun editableText(node: SemanticsNodeInteraction): String =
     node.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
 
