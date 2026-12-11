@@ -100,12 +100,9 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
@@ -584,8 +581,18 @@ data class UiSnackbar(
     val actionLabel: String? = null,
     val action: (() -> Unit)? = null,
     /** Stays on screen until dismissed: a result that must be read, not glanced at. */
-    val persistent: Boolean = false
+    val persistent: Boolean = false,
+    /**
+     * A report the user has to see: it goes ahead of other waiting messages and stays until
+     * dismissed. Set it together with [persistent], which is what the timing rule reads.
+     */
+    val mustRead: Boolean = false,
+    /** Messages sharing a topic can be withdrawn together once they are out of date. */
+    val topic: String? = null
 )
+
+/** Topic of the "finishing OneDrive sign-in" message, withdrawn once the sign-in has a result. */
+private const val OAUTH_PROCESSING_TOPIC = "oauth-processing"
 
 /** Longer than this is not read within the short snackbar duration, in any language. */
 const val SNACKBAR_LONG_MESSAGE_CHARACTERS = 120
@@ -1004,8 +1011,14 @@ class MainViewModel(
     private val _cacheStats = MutableStateFlow(CacheStats())
     val cacheStats: StateFlow<CacheStats> = _cacheStats.asStateFlow()
 
-    private val _snackbarMessages = MutableSharedFlow<UiSnackbar>(extraBufferCapacity = 8)
-    val snackbarMessages: SharedFlow<UiSnackbar> = _snackbarMessages.asSharedFlow()
+    // Owned here, not by the screen: messages wait through an Activity recreation or the app being
+    // in the background, and leave only when the screen says it has finished showing them.
+    private val snackbarQueue = SnackbarQueue()
+
+    /** The message to show now (null when none); the screen reports back through [onSnackbarShown]. */
+    val currentSnackbar: Flow<QueuedSnackbar?> = snackbarQueue.current
+
+    fun onSnackbarShown(id: Long) = snackbarQueue.onShown(id)
 
     // -------------------------------------------------------------------------
     // OneDrive sign-in waiting state (browser hand-back is asynchronous)
@@ -1682,9 +1695,15 @@ class MainViewModel(
                         // resurrecting a signed-in UI after the wipe.
                         oauthCallbackEpoch = clearEpoch.get()
                         oauthCallbackStartedWhileClearing = isClearingAllData.value
-                        emitSnackbar(deps.strings[R.string.viewmodel_onedrive_finishing_sign_in])
+                        snackbarQueue.enqueue(
+                            UiSnackbar(
+                                deps.strings[R.string.viewmodel_onedrive_finishing_sign_in],
+                                topic = OAUTH_PROCESSING_TOPIC
+                            )
+                        )
                     }
                     is OAuthCallbackStatus.Success -> {
+                        snackbarQueue.removeTopic(OAUTH_PROCESSING_TOPIC)
                         val stale = consumeOAuthGeneration()
                         if (stale) {
                             application.consumeOAuthCallbackStatus()
@@ -1713,6 +1732,7 @@ class MainViewModel(
                         }
                     }
                     is OAuthCallbackStatus.Failure -> {
+                        snackbarQueue.removeTopic(OAUTH_PROCESSING_TOPIC)
                         val stale = consumeOAuthGeneration()
                         if (stale) {
                             application.consumeOAuthCallbackStatus()
@@ -3284,10 +3304,11 @@ class MainViewModel(
         // (the repository did that before storing the Key): say so instead of a plain "connected",
         // and keep it on screen until dismissed: it is the only report of that clearing.
         if (switchedAccount) {
-            _snackbarMessages.tryEmit(
+            snackbarQueue.enqueue(
                 UiSnackbar(
                     message = ZoteroAccountSwitchCopy.keySavedAfterSwitch(info, statusLabel, deps.strings),
-                    persistent = true
+                    persistent = true,
+                    mustRead = true
                 )
             )
         } else {
@@ -3964,17 +3985,12 @@ class MainViewModel(
 
             else -> {
                 refreshCacheStats()
-                if (outcome.noteRemains) {
-                    // The next launch runs the wipe again, and the user is the only one who can
-                    // keep sign-ins and syncs out of its way until then: the message stays.
-                    _snackbarMessages.tryEmit(
-                        UiSnackbar(
-                            message = deps.strings[R.string.viewmodel_clear_note_remains],
-                            persistent = true
-                        )
-                    )
-                }
-                when {
+                // The next launch runs the wipe again when the note remains, and the user is the
+                // only one who can keep sign-ins and syncs out of its way until then. That warning
+                // is part of the result message itself, so it can neither hide the failure details
+                // behind it nor be dismissed without them.
+                val note = if (outcome.noteRemains) deps.strings[R.string.viewmodel_clear_note_remains] else null
+                val result = when {
                     !outcome.isComplete -> {
                         val problems = buildList {
                             addAll(outcome.failedSteps)
@@ -3982,16 +3998,13 @@ class MainViewModel(
                                 add(deps.strings.format(R.string.viewmodel_clear_problem_credentials, it))
                             }
                         }
-                        emitSnackbar(
-                            deps.strings.format(
-                                R.string.viewmodel_clear_incomplete,
-                                problems.joinToString(deps.strings[R.string.viewmodel_clear_problem_separator])
-                            )
+                        deps.strings.format(
+                            R.string.viewmodel_clear_incomplete,
+                            problems.joinToString(deps.strings[R.string.viewmodel_clear_problem_separator])
                         )
                     }
 
-                    outcome.resumed ->
-                        emitSnackbar(deps.strings[R.string.viewmodel_clear_resumed_complete])
+                    outcome.resumed -> deps.strings[R.string.viewmodel_clear_resumed_complete]
 
                     else -> {
                         val suffix = if (outcome.clearedFiles > 0) {
@@ -4003,8 +4016,19 @@ class MainViewModel(
                         } else {
                             ""
                         }
-                        emitSnackbar(deps.strings.format(R.string.viewmodel_clear_success, suffix))
+                        deps.strings.format(R.string.viewmodel_clear_success, suffix)
                     }
+                }
+                if (!outcome.isComplete || note != null) {
+                    snackbarQueue.enqueue(
+                        UiSnackbar(
+                            message = if (note == null) result else result + "\n\n" + note,
+                            persistent = true,
+                            mustRead = true
+                        )
+                    )
+                } else {
+                    emitSnackbar(result)
                 }
             }
         }
@@ -4019,8 +4043,7 @@ class MainViewModel(
      */
     private fun observeClearAllWipe() {
         viewModelScope.launch(safeCoroutineHandler) {
-            // A message emitted before the UI subscribes is dropped, and nothing here may be lost.
-            _snackbarMessages.subscriptionCount.first { it > 0 }
+            // The queue keeps what is reported before the UI observes it, so there is nothing to wait for.
             application.clearAllData.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
             var wasRunning = application.clearAllData.isRunning.value
             application.clearAllData.isRunning.collect { running ->
@@ -4176,7 +4199,7 @@ class MainViewModel(
     }
 
     fun emitSnackbar(message: String) {
-        _snackbarMessages.tryEmit(UiSnackbar(message))
+        snackbarQueue.enqueue(UiSnackbar(message))
     }
 
     /**
@@ -4194,7 +4217,7 @@ class MainViewModel(
     }
 
     private fun emitSnackbar(message: String, actionLabel: String, action: () -> Unit) {
-        _snackbarMessages.tryEmit(
+        snackbarQueue.enqueue(
             UiSnackbar(message = message, actionLabel = actionLabel, action = action)
         )
     }

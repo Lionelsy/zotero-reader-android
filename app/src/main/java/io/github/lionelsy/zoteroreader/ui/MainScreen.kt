@@ -102,6 +102,7 @@ import io.github.lionelsy.zoteroreader.ui.sidebar.LibrarySidebar
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -551,7 +552,13 @@ fun MainScreen(
     }
 
     LaunchedEffect(viewModel) {
-        viewModel.snackbarMessages.collect { message ->
+        // collectLatest: when the first message changes under a running display (a must-read report
+        // took its place, or it was withdrawn), the display is cancelled and the new one shown. The
+        // queue only drops a message after it was shown to its end, so a recreated screen starts
+        // again from the message that was on screen.
+        viewModel.currentSnackbar.collectLatest { entry ->
+            if (entry == null) return@collectLatest
+            val message = entry.snackbar
             val result = snackbarHostState.showSnackbar(
                 message = message.message,
                 actionLabel = message.actionLabel,
@@ -563,6 +570,7 @@ fun MainScreen(
                     SnackbarTiming.UNTIL_DISMISSED -> SnackbarDuration.Indefinite
                 }
             )
+            viewModel.onSnackbarShown(entry.id)
             if (result == SnackbarResult.ActionPerformed) {
                 message.action?.invoke()
             }
