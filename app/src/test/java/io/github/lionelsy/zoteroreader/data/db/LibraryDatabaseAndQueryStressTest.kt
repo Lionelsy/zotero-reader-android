@@ -118,9 +118,9 @@ class LibraryDatabaseAndQueryStressTest {
     }
 
     @Test
-    fun buildLikePattern_stripsWildcardsNulAndCapsLength() {
+    fun buildLikePattern_escapesWildcardsStripsNulAndCapsLength() {
         assertEquals("%#世界模型%", LibraryQueryHelpers.buildLikePattern("  #世界模型  "))
-        assertEquals("%100abc%", LibraryQueryHelpers.buildLikePattern("100%_a\u0000bc"))
+        assertEquals("%100\\%\\_abc%", LibraryQueryHelpers.buildLikePattern("100%_a\u0000bc"))
 
         val giant = "世界".repeat(30_000)
         val pattern = LibraryQueryHelpers.buildLikePattern(giant)

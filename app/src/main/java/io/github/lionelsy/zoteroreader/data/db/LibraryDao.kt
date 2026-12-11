@@ -178,21 +178,21 @@ abstract class LibraryDao {
         """
         SELECT items.* FROM items
         WHERE items.deleted = 0 AND items.isTrashed = 0 AND (
-            items.title LIKE :pattern OR
-            items.creatorsSummary LIKE :pattern OR
-            items.abstractNote LIKE :pattern OR
-            items.publicationTitle LIKE :pattern OR
-            items.citationKey LIKE :pattern OR
-            items.doi LIKE :pattern OR
+            items.title LIKE :pattern ESCAPE '\' OR
+            items.creatorsSummary LIKE :pattern ESCAPE '\' OR
+            items.abstractNote LIKE :pattern ESCAPE '\' OR
+            items.publicationTitle LIKE :pattern ESCAPE '\' OR
+            items.citationKey LIKE :pattern ESCAPE '\' OR
+            items.doi LIKE :pattern ESCAPE '\' OR
             EXISTS (
                 SELECT 1 FROM item_tags t
-                WHERE t.itemKey = items.`key` AND t.tag LIKE :pattern
+                WHERE t.itemKey = items.`key` AND t.tag LIKE :pattern ESCAPE '\'
             ) OR
             EXISTS (
                 SELECT 1 FROM notes n
                 WHERE n.parentItemKey = items.`key`
                   AND n.isDeleted = 0
-                  AND n.plainText LIKE :pattern
+                  AND n.plainText LIKE :pattern ESCAPE '\'
             )
         )
         ORDER BY items.dateModified DESC
@@ -389,35 +389,11 @@ abstract class LibraryDao {
     @Query(ITEM_LIST_FTS_SEARCH_SQL)
     abstract fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemSearchListRow>>
 
-    @Query(
-        """
-        SELECT items.`key`, items.itemType, items.title, items.creatorsSummary, items.date,
-               items.year, items.publicationTitle, items.dateAdded, items.dateModified,
-               items.isRead, items.lastReadAt, items.hasPdfAttachment,
-               items.hasBilingualDualPdf, items.hasCachedPdf, items.creatorsJson
-        FROM items
-        WHERE items.deleted = 0 AND items.isTrashed = 0 AND (
-            items.title LIKE :pattern OR
-            items.creatorsSummary LIKE :pattern OR
-            items.creatorsJson LIKE :pattern OR
-            items.abstractNote LIKE :pattern OR
-            items.publicationTitle LIKE :pattern OR
-            items.citationKey LIKE :pattern OR
-            items.doi LIKE :pattern OR
-            EXISTS (
-                SELECT 1 FROM item_tags t
-                WHERE t.itemKey = items.`key` AND t.tag LIKE :pattern
-            ) OR
-            EXISTS (
-                SELECT 1 FROM notes n
-                WHERE n.parentItemKey = items.`key`
-                  AND n.isDeleted = 0
-                  AND n.plainText LIKE :pattern
-            )
-        )
-        ORDER BY items.dateModified DESC
-        """
-    )
+    /**
+     * The per-word `LIKE` half of the item search: one pattern, one parameter. The SQL lives in
+     * [ITEM_LIST_LIKE_SEARCH_SQL] so the JVM test can execute the exact statement.
+     */
+    @Query(ITEM_LIST_LIKE_SEARCH_SQL)
     abstract fun searchItemListRowsLike(pattern: String): Flow<List<ItemSearchListRow>>
 
     @Query(ALL_NOTE_SUMMARIES_SQL)
@@ -431,7 +407,9 @@ abstract class LibraryDao {
      * matches the old in-memory filter provided.
      *
      * The SQL lives in [NOTE_SUMMARY_SEARCH_SQL] so the JVM test can execute the exact statement
-     * against a real SQLite engine instead of re-implementing the predicate.
+     * against a real SQLite engine instead of re-implementing the predicate. The pattern is
+     * [LibraryQueryHelpers.buildLikePattern]'s, which escapes `\`, `%` and `_`; every `LIKE` in
+     * the statement carries `ESCAPE '\'` to match.
      */
     @Query(NOTE_SUMMARY_SEARCH_SQL)
     abstract fun searchNoteSummaries(pattern: String): Flow<List<NoteSummaryRow>>
@@ -1694,6 +1672,10 @@ abstract class LibraryDao {
          * boundary still matches while the returned preview stays bounded. The note visibility
          * rule is the same as [ALL_NOTES_SQL]: a note under a trashed or deleted parent must not
          * be searchable in the cross-item note list.
+         *
+         * Every `LIKE` carries `ESCAPE '\'` because the pattern is built by
+         * [LibraryQueryHelpers.buildLikePattern], which escapes `\`, `%` and `_`: a `snake_case`
+         * identifier in a note is matched literally.
          */
         internal const val NOTE_SUMMARY_SEARCH_SQL = """
             SELECT n.`key`,
@@ -1708,9 +1690,9 @@ abstract class LibraryDao {
             WHERE n.isDeleted = 0
               AND ${NOTE_PARENT_NOT_TRASHED_SQL}
               AND (
-                  n.plainText LIKE :pattern OR
-                  n.title LIKE :pattern OR
-                  i.title LIKE :pattern
+                  n.plainText LIKE :pattern ESCAPE '\' OR
+                  n.title LIKE :pattern ESCAPE '\' OR
+                  i.title LIKE :pattern ESCAPE '\'
               )
             ORDER BY n.dateModified DESC
         """
@@ -1731,6 +1713,54 @@ abstract class LibraryDao {
                 SELECT itemKey FROM item_fts WHERE item_fts MATCH :ftsQuery
             )
               AND items.deleted = 0 AND items.isTrashed = 0
+            ORDER BY items.dateModified DESC
+        """
+
+        /**
+         * Exact statement behind [searchItemListRowsLike], the per-word `LIKE` half of the item
+         * search. Kept as a `const` (referenced by the `@Query` annotation) so
+         * [io.github.lionelsy.zoteroreader.data.db.ItemListLikeSearchSqlTest] can run the same SQL
+         * on sqlite-jdbc.
+         *
+         * A creator is matched on `item_fts.creatorsText`, the plain name spellings built by
+         * `CreatorNames.buildFtsText`, never on the `items.creatorsJson` raw text: its
+         * `firstName` and `lastName` keys made `name`, `first` or `last` hit nearly every item.
+         * The subquery is deliberately not correlated. `itemKey` is `notindexed`, so
+         * `EXISTS (... f.itemKey = items.key ...)` would scan the virtual table once per item,
+         * while this `IN (SELECT ...)` scans it once.
+         *
+         * Every `LIKE` carries `ESCAPE '\'`, which is what [LibraryQueryHelpers.buildLikePattern]
+         * escapes `\`, `%` and `_` for: a citation key such as `smith_2020_deep` and a
+         * `snake_case` note are matched literally. A `LIKE` without the clause would look for the
+         * backslashes themselves.
+         */
+        internal const val ITEM_LIST_LIKE_SEARCH_SQL = """
+            SELECT items.`key`, items.itemType, items.title, items.creatorsSummary, items.date,
+                   items.year, items.publicationTitle, items.dateAdded, items.dateModified,
+                   items.isRead, items.lastReadAt, items.hasPdfAttachment,
+                   items.hasBilingualDualPdf, items.hasCachedPdf, items.creatorsJson
+            FROM items
+            WHERE items.deleted = 0 AND items.isTrashed = 0 AND (
+                items.title LIKE :pattern ESCAPE '\' OR
+                items.creatorsSummary LIKE :pattern ESCAPE '\' OR
+                items.`key` IN (
+                    SELECT itemKey FROM item_fts WHERE creatorsText LIKE :pattern ESCAPE '\'
+                ) OR
+                items.abstractNote LIKE :pattern ESCAPE '\' OR
+                items.publicationTitle LIKE :pattern ESCAPE '\' OR
+                items.citationKey LIKE :pattern ESCAPE '\' OR
+                items.doi LIKE :pattern ESCAPE '\' OR
+                EXISTS (
+                    SELECT 1 FROM item_tags t
+                    WHERE t.itemKey = items.`key` AND t.tag LIKE :pattern ESCAPE '\'
+                ) OR
+                EXISTS (
+                    SELECT 1 FROM notes n
+                    WHERE n.parentItemKey = items.`key`
+                      AND n.isDeleted = 0
+                      AND n.plainText LIKE :pattern ESCAPE '\'
+                )
+            )
             ORDER BY items.dateModified DESC
         """
 

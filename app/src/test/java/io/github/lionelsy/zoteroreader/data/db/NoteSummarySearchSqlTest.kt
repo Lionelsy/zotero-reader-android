@@ -14,6 +14,11 @@ import java.sql.DriverManager
  * This is the regression test for the old bug: the notes list used to filter
  * `SUBSTR(plainText, 1, 500)` in Kotlin, so a keyword after character 500 could never match. The
  * SQL must match the *whole* `plainText` while still returning only the bounded preview.
+ *
+ * Notes have no FTS, so this statement is the only way to find a `snake_case` identifier in a
+ * note. `\`, `%` and `_` in a keyword are therefore matched literally: the pattern built by
+ * [LibraryQueryHelpers.buildLikePattern] escapes them, and every `LIKE` in the statement carries
+ * `ESCAPE '\'`. The item-list statement is covered the same way by `ItemListLikeSearchSqlTest`.
  */
 class NoteSummarySearchSqlTest {
 
@@ -102,6 +107,54 @@ class NoteSummarySearchSqlTest {
                 row.previewText
             )
             assertEquals(500, row.previewText.length)
+        }
+    }
+
+    @Test
+    fun anUnderscoreInAKeywordIsMatchedLiterally() {
+        withDatabase { connection ->
+            insertNote(connection, "NOTE_SNAKE", null, "代码", "use snake_case here", "2024-02-01")
+            insertNote(connection, "NOTE_FLAT", null, "正文", "use snakecase here", "2024-03-01")
+
+            assertEquals(listOf("NOTE_SNAKE"), search(connection, "snake_case").map { it.key })
+        }
+    }
+
+    @Test
+    fun aPercentSignAndABackslashAreMatchedLiterally() {
+        withDatabase { connection ->
+            insertNote(connection, "NOTE_SYMBOLS", null, "符号", """reached 100% on a\b""", "2024-02-01")
+            insertNote(connection, "NOTE_PLAIN", null, "正文", "reached 1000 on ab", "2024-03-01")
+
+            assertEquals(listOf("NOTE_SYMBOLS"), search(connection, "100%").map { it.key })
+            assertEquals(listOf("NOTE_SYMBOLS"), search(connection, """a\b""").map { it.key })
+        }
+    }
+
+    @Test
+    fun everySearchedColumnMatchesAnUnderscoreLiterally() {
+        withDatabase { connection ->
+            // One `LIKE` per searched column. For each of them: a note whose text holds `x_y`,
+            // and one whose text holds `xy` instead.
+            insertItem(connection, "ITEM_PARENT", "Journal of x_y")
+            insertItem(connection, "ITEM_FLAT_PARENT", "Journal of xy")
+            insertNote(connection, "NOTE_BODY", null, "标题", "about x_y", "2024-01-01")
+            insertNote(connection, "NOTE_FLAT_BODY", null, "标题", "about xy", "2024-02-01")
+            insertNote(connection, "NOTE_TITLE", null, "x_y explained", "正文", "2024-03-01")
+            insertNote(connection, "NOTE_FLAT_TITLE", null, "xy explained", "正文", "2024-04-01")
+            insertNote(connection, "NOTE_PARENT_TITLE", "ITEM_PARENT", "标题", "正文", "2024-05-01")
+            insertNote(connection, "NOTE_FLAT_PARENT_TITLE", "ITEM_FLAT_PARENT", "标题", "正文", "2024-06-01")
+
+            assertEquals(
+                "each column's `LIKE` must honour the escape, or that column cannot be searched for `_`",
+                setOf("NOTE_BODY", "NOTE_TITLE", "NOTE_PARENT_TITLE"),
+                search(connection, "x_y").map { it.key }.toSet()
+            )
+            assertEquals(
+                "an underscore in the stored text is not dropped to match a plain keyword",
+                setOf("NOTE_FLAT_BODY", "NOTE_FLAT_TITLE", "NOTE_FLAT_PARENT_TITLE"),
+                search(connection, "xy").map { it.key }.toSet()
+            )
         }
     }
 

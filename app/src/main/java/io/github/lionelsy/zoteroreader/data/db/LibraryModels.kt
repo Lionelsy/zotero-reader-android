@@ -534,15 +534,25 @@ object LibraryQueryHelpers {
     }
 
     /**
-     * Builds a bounded SQL LIKE pattern for CJK substring fallback searches.
-     * Caps query length at [MAX_LIKE_QUERY_LENGTH] to avoid SQLite `LIKE or GLOB pattern too complex`.
+     * Builds a bounded SQL `LIKE` pattern for the per-word fallback searches.
+     *
+     * The query is trimmed, stripped of NUL and cut to [MAX_LIKE_QUERY_LENGTH] — the cap that
+     * avoids SQLite `LIKE or GLOB pattern too complex` — and only then are `\`, `%` and `_`
+     * prefixed with the escape character. Escaping after the cut is what keeps an escape and the
+     * character it escapes together; the pattern may therefore be longer than the cap. A wildcard
+     * typed by the user is matched literally, so `smith_2020` finds the citation key
+     * `smith_2020_deep` and not `smith2020x`. Every statement that binds this pattern must carry
+     * `ESCAPE '\'` on its `LIKE`.
      */
     fun buildLikePattern(rawQuery: String): String {
-        val escaped = rawQuery.trim()
+        val bounded = rawQuery.trim()
             .replace("\u0000", "")
-            .replace("%", "")
-            .replace("_", "")
             .take(MAX_LIKE_QUERY_LENGTH)
+        val escaped = StringBuilder(bounded.length)
+        for (ch in bounded) {
+            if (ch == '\\' || ch == '%' || ch == '_') escaped.append('\\')
+            escaped.append(ch)
+        }
         return "%$escaped%"
     }
 
