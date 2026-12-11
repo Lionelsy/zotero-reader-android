@@ -426,7 +426,7 @@ class DownloadProgressCachePerfTest {
     }
 
     @Test
-    fun changedFileFingerprintForcesReverificationAndMd5MismatchInvalidates() = runBlocking {
+    fun changedFileFingerprintForcesReverificationAndMd5MismatchKeepsTheStaleCopy() = runBlocking {
         val key = "MEMO0002"
         val bytes = "%PDF-1.7\noriginal".toByteArray()
         val file = File(File(cacheDir, key).apply { mkdirs() }, "Paper.pdf").apply { writeBytes(bytes) }
@@ -451,7 +451,10 @@ class DownloadProgressCachePerfTest {
 
         assertNull("a changed copy no longer matches the expected MD5", manager.resolveExistingCachedFile(key, attachment))
         assertEquals("a changed fingerprint forces one re-read", 2, manager.md5Memo.hashCount)
-        assertFalse("the mismatching copy is invalidated", file.exists())
+        assertTrue("the mismatching copy is kept until a replacement exists", file.exists())
+        val resolution = manager.resolveCachedResolution(key, attachment)
+        assertTrue("it is offered as the stale copy to fall back to", resolution is CachedResolution.Stale)
+        assertEquals(file.canonicalPath, (resolution as CachedResolution.Stale).file.canonicalPath)
     }
 
     @Test

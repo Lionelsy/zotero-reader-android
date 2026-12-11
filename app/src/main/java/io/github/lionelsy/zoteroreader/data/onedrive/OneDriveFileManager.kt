@@ -10,6 +10,9 @@ import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.CacheNotice
+import io.github.lionelsy.zoteroreader.domain.CacheNoticeKind
+import io.github.lionelsy.zoteroreader.domain.CacheNoticeSource
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
@@ -51,6 +54,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLException
 
 /**
@@ -270,6 +274,47 @@ internal const val SAF_ETAG_PREFIX = "saf:"
  */
 internal fun isRemoteDownloadStamp(remoteETag: String?): Boolean =
     !remoteETag.isNullOrBlank() && !remoteETag.startsWith(SAF_ETAG_PREFIX)
+
+/**
+ * Prefix this file writes into `attachments.remoteETag` for a OneDrive copy that was downloaded and
+ * opened although its MD5 differs from the one Zotero recorded: `odmm:<zoteroMd5>:<fileMd5>`, both
+ * lowercase hex. It is not a Graph eTag (those are quoted, e.g. `"{GUID},3"`), and it still counts
+ * as a OneDrive download for [isRemoteDownloadStamp].
+ */
+internal const val MD5_MISMATCH_ETAG_PREFIX = "odmm:"
+
+/** The two digests recorded when a mismatching OneDrive copy was accepted. */
+internal data class AcceptedMd5Mismatch(val zoteroMd5: String, val fileMd5: String)
+
+internal fun encodeAcceptedMd5Mismatch(zoteroMd5: String, fileMd5: String): String =
+    "$MD5_MISMATCH_ETAG_PREFIX${zoteroMd5.lowercase()}:${fileMd5.lowercase()}"
+
+/** The recorded acceptance in [remoteETag], or `null` for any other (or a malformed) value. */
+internal fun parseAcceptedMd5Mismatch(remoteETag: String?): AcceptedMd5Mismatch? {
+    if (remoteETag == null || !remoteETag.startsWith(MD5_MISMATCH_ETAG_PREFIX)) return null
+    val parts = remoteETag.removePrefix(MD5_MISMATCH_ETAG_PREFIX).split(':')
+    if (parts.size != 2) return null
+    if (!OneDriveFileManager.isValidMd5Hex(parts[0]) || !OneDriveFileManager.isValidMd5Hex(parts[1])) return null
+    return AcceptedMd5Mismatch(parts[0].lowercase(), parts[1].lowercase())
+}
+
+/** The downloaded byte count contradicts the size Graph announced for the file. */
+internal class IncompleteDownloadException(expectedBytes: Long, actualBytes: Long) :
+    IOException("Downloaded $actualBytes bytes but OneDrive announced $expectedBytes")
+
+/** Result of looking for a reusable app-private copy of an attachment. */
+internal sealed interface CachedResolution {
+    /** A copy that may be opened as is. */
+    data class Hit(val file: File) : CachedResolution
+
+    /**
+     * A well-formed copy that contradicts Zotero's MD5 and has no valid acceptance. It is left
+     * untouched on disk; the caller refreshes it and falls back to it only when that fails.
+     */
+    data class Stale(val file: File) : CachedResolution
+
+    data object Miss : CachedResolution
+}
 
 /** Whether a local-folder file may be staged over the app-private copy of an attachment at all. */
 internal enum class MirrorStageDecision {
@@ -1144,7 +1189,7 @@ class OneDriveFileManager internal constructor(
      */
     unverifiedCopyDirOverride: File? = null
 ) : OneDriveFileService, DownloadQuiescer, AttachmentResolutionProvenance, PrefetchFileResolver, DownloadStateSynchronizer,
-    CachedDigestMemoInvalidator, UnverifiedLocalCopyWiper, OrphanPartSweeper {
+    CachedDigestMemoInvalidator, UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource {
 
     constructor(
         context: Context,
@@ -1215,6 +1260,23 @@ class OneDriveFileManager internal constructor(
     private val _downloadWaitNotices = MutableStateFlow<Map<String, DownloadWaitNotice>>(emptyMap())
     val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>> =
         _downloadWaitNotices.asStateFlow()
+
+    private val _cacheNotices = MutableStateFlow<List<CacheNotice>>(emptyList())
+    override val cacheNotices: StateFlow<List<CacheNotice>> = _cacheNotices.asStateFlow()
+    private val nextNoticeId = AtomicLong(1L)
+
+    override fun consumeNotice(id: Long) {
+        _cacheNotices.update { current -> current.filterNot { it.id == id } }
+    }
+
+    private fun postNotice(attachmentKey: String, kind: CacheNoticeKind) {
+        val message = when (kind) {
+            CacheNoticeKind.MD5_MISMATCH_ACCEPTED -> strings[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
+            CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY -> strings[R.string.data_onedrive_file_notice_opened_possibly_stale]
+        }
+        val notice = CacheNotice(nextNoticeId.getAndIncrement(), attachmentKey, kind, message)
+        _cacheNotices.update { current -> current + notice }
+    }
 
     /** Last successful resolution per attachment, for prefetch accounting only. */
     private val resolutionSources = ConcurrentHashMap<String, AttachmentResolutionSource>()
@@ -1355,14 +1417,16 @@ class OneDriveFileManager internal constructor(
                     }
 
                     // Mode 2: Existing local app-private cache in files/pdf_cache/
-                    val cachedFile = try {
-                        resolveExistingCachedFile(safeKey, attachment, operation)
+                    val resolution = try {
+                        resolveCachedResolution(safeKey, attachment, operation)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Throwable) {
-                        null
+                        CachedResolution.Miss
                     }
-                    if (cachedFile != null) {
+
+                    // Publishes a cache file as the resolved copy: open time, DB pointer, state.
+                    suspend fun openCachedFile(cachedFile: File): Result<File> {
                         ensureOperationActive(operation, safeKey)
                         // `0L` tells the store to keep the recorded open time (a prefetch is not a read).
                         val now = if (recordOpen) clock() else 0L
@@ -1401,7 +1465,11 @@ class OneDriveFileManager internal constructor(
                         }
                         updateState(safeKey, DownloadState.Cached(safeKey, cachedFile, size))
                         resolutionSources[safeKey] = AttachmentResolutionSource.CACHE
-                        return@withContext Result.success(cachedFile)
+                        return Result.success(cachedFile)
+                    }
+
+                    if (resolution is CachedResolution.Hit) {
+                        return@withContext openCachedFile(resolution.file)
                     }
 
                     // Mode 2 produced no usable file. If the configured local folder was the
@@ -1412,14 +1480,31 @@ class OneDriveFileManager internal constructor(
                         return@withContext Result.failure(failure)
                     }
 
-                    // Mode 3: On-demand download from OneDrive Graph API
-                    downloadFromOneDriveLocked(
+                    // Mode 3: On-demand download from OneDrive Graph API. A copy that contradicts
+                    // Zotero's MD5 was not deleted above: the download replaces it atomically on
+                    // success, and when the download fails that copy is opened instead.
+                    val downloaded = downloadFromOneDriveLocked(
                         safeKey = safeKey,
                         attachment = attachment,
                         operation = operation,
                         recordOpen = recordOpen,
                         protectedAttachmentKeys = protectedAttachmentKeys
                     )
+                    val staleFile = (resolution as? CachedResolution.Stale)?.file
+                    val failure = downloaded.exceptionOrNull()
+                    if (staleFile != null && failure != null &&
+                        failure !is DownloadCancelledException && failure !is CancellationException &&
+                        !operation.isCancelled && isReadableLocalFile(staleFile)
+                    ) {
+                        val opened = openCachedFile(staleFile)
+                        // A prefetch opens nothing, so it has nobody to tell.
+                        if (opened.isSuccess && recordOpen) {
+                            postNotice(safeKey, CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
+                        }
+                        opened
+                    } else {
+                        downloaded
+                    }
                 }
             }
         } finally {
@@ -2565,19 +2650,38 @@ class OneDriveFileManager internal constructor(
      * candidates that do match are kept and reused, and `lastReadPage`/`totalPages` are never
      * modified. Mirror files never reach this method. A blank `attachment.filename` has no name
      * basis, so no cached file is auto-reused.
+     *
+     * A copy whose MD5 contradicts Zotero's is never deleted here and is not returned: it is not a
+     * hit, unless its mismatch was accepted earlier (see [parseAcceptedMd5Mismatch]). Callers that
+     * can refresh it use [resolveCachedResolution] to get at the copy.
      */
     internal suspend fun resolveExistingCachedFile(
         safeKey: String,
         attachment: AttachmentEntity,
         operation: ActiveOperation? = null
-    ): File? {
+    ): File? =
+        (resolveCachedResolution(safeKey, attachment, operation) as? CachedResolution.Hit)?.file
+
+    /**
+     * [resolveExistingCachedFile] with the "stale" outcome kept: the first usable copy whose MD5
+     * contradicts Zotero's and whose mismatch was never accepted. It is left on disk with its
+     * cache metadata, so a failed refresh can still open it. A later candidate that matches wins.
+     *
+     * An accepted mismatch is honoured only while Zotero's MD5 is the one recorded at acceptance
+     * and the file still hashes to the digest recorded at acceptance.
+     */
+    internal suspend fun resolveCachedResolution(
+        safeKey: String,
+        attachment: AttachmentEntity,
+        operation: ActiveOperation? = null
+    ): CachedResolution {
         ensureOperationActive(operation, safeKey)
         val expectedName = attachment.filename.trim()
         if (expectedName.isEmpty()) {
             // No name basis: a cached file may be a legacy fallback for another document.
-            return null
+            return CachedResolution.Miss
         }
-        if (!cacheRootDir.exists()) return null
+        if (!cacheRootDir.exists()) return CachedResolution.Miss
 
         val expectedLocalName = OneDrivePathEncoder.sanitizeLocalFilename(
             filename = expectedName,
@@ -2586,6 +2690,9 @@ class OneDriveFileManager internal constructor(
         )
         val dbRow = runCatching { metadataStore.getAttachmentByKey(safeKey) }.getOrNull()
         val expectedMd5 = firstValidMd5Hex(dbRow?.md5, attachment.md5)
+        val acceptedMismatch = parseAcceptedMd5Mismatch(dbRow?.remoteETag ?: attachment.remoteETag)
+            ?.takeIf { expectedMd5 != null && it.zoteroMd5.equals(expectedMd5, ignoreCase = true) }
+        var staleCandidate: File? = null
 
         // DB-recorded path -> attachment-supplied path -> deterministic default path.
         val candidatePaths = ArrayList<String>(3)
@@ -2605,17 +2712,21 @@ class OneDriveFileManager internal constructor(
             // One shared name/path/key-directory verification for every cache hit (also used by
             // the offline-badge probe), so the reader and the badge cannot disagree.
             when (val check = inspectCachedCandidate(attachment, cacheRootDir, rawPath)) {
-                is CachedCandidateCheck.Usable -> when (
-                    cachedFileMatchesExpectedMd5(check.file, expectedMd5, operation, safeKey)
-                ) {
-                    true -> return check.file
-                    false -> {
-                        Log.w(TAG, "Cached PDF MD5 mismatch; invalidating stale copy to re-download")
-                        targetedInvalidateCachedFile(safeKey, attachment, check.file, "md5_mismatch")
-                    }
-                    null -> {
-                        // Could not read the file to hash it: skip instead of deleting unverified data.
-                        Log.w(TAG, "Could not verify cached PDF MD5; skipping candidate")
+                is CachedCandidateCheck.Usable -> {
+                    val actualMd5 = if (expectedMd5 == null) null else cachedFileMd5(check.file, operation, safeKey)
+                    when {
+                        expectedMd5 == null -> return CachedResolution.Hit(check.file)
+                        // Could not read the file to hash it: skip instead of judging unverified data.
+                        actualMd5 == null -> Log.w(TAG, "Could not verify cached PDF MD5; skipping candidate")
+                        actualMd5.equals(expectedMd5, ignoreCase = true) -> return CachedResolution.Hit(check.file)
+                        acceptedMismatch != null && acceptedMismatch.fileMd5.equals(actualMd5, ignoreCase = true) ->
+                            return CachedResolution.Hit(check.file)
+                        else -> {
+                            // The copy is kept: deleting it before a replacement exists would leave
+                            // nothing to open when the download fails.
+                            Log.w(TAG, "Cached PDF MD5 mismatch; keeping the copy and trying to refresh it")
+                            if (staleCandidate == null) staleCandidate = check.file
+                        }
                     }
                 }
                 is CachedCandidateCheck.Rejected -> when (check.reason) {
@@ -2638,7 +2749,7 @@ class OneDriveFileManager internal constructor(
             }
         }
 
-        return null
+        return staleCandidate?.let { CachedResolution.Stale(it) } ?: CachedResolution.Miss
     }
 
     /**
@@ -2730,18 +2841,25 @@ class OneDriveFileManager internal constructor(
         safeKey: String? = null
     ): Boolean? {
         if (expectedMd5 == null) return true
+        return cachedFileMd5(file, operation, safeKey)?.equals(expectedMd5, ignoreCase = true)
+    }
+
+    /** The file's MD5 (memoized per unchanged fingerprint, read off the main thread), or `null`. */
+    private suspend fun cachedFileMd5(
+        file: File,
+        operation: ActiveOperation? = null,
+        safeKey: String? = null
+    ): String? {
         val canonicalPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
         val sizeBytes = file.length()
         val lastModified = file.lastModified()
-        md5Memo.cachedMd5(canonicalPath, sizeBytes, lastModified)?.let { cached ->
-            return cached.equals(expectedMd5, ignoreCase = true)
-        }
+        md5Memo.cachedMd5(canonicalPath, sizeBytes, lastModified)?.let { return it }
         val actual = computeFileMd5OffMain(file, operation, safeKey) ?: return null
         // Only remember the digest for the fingerprint it was actually read under.
         if (file.length() == sizeBytes && file.lastModified() == lastModified) {
             md5Memo.recordVerification(canonicalPath, sizeBytes, lastModified, actual)
         }
-        return actual.equals(expectedMd5, ignoreCase = true)
+        return actual
     }
 
     /** Full-file MD5 read on [ioDispatcher], cancellable between chunks; `null` on read failure. */
@@ -3033,6 +3151,11 @@ class OneDriveFileManager internal constructor(
                 attempt++
                 try {
                     bytesDownloaded = runDownloadAttempt().getOrElse { return Result.failure(it) }
+                    // A truncated body is not a file: replay the whole download instead of
+                    // committing bytes Graph never announced. Unknown size (<= 0) is not checked.
+                    if (driveItem.size > 0L && bytesDownloaded != driveItem.size) {
+                        throw IncompleteDownloadException(driveItem.size, bytesDownloaded)
+                    }
                     break
                 } catch (ce: CancellationException) {
                     throw ce
@@ -3069,9 +3192,14 @@ class OneDriveFileManager internal constructor(
                 throw IOException("Downloaded file is empty")
             }
 
-            val previousPath = runCatching { metadataStore.getAttachmentByKey(safeKey)?.localCachePath }
-                .getOrNull()
-                ?: attachment.localCachePath
+            val previousRow = runCatching { metadataStore.getAttachmentByKey(safeKey) }.getOrNull()
+            val previousPath = previousRow?.localCachePath ?: attachment.localCachePath
+
+            // Judge the staged bytes against Zotero's MD5 before they replace anything. A mismatch
+            // never blocks the open; it is recorded so the copy is not downloaded again.
+            val zoteroMd5 = firstValidMd5Hex(previousRow?.md5, attachment.md5)
+            val partMd5 = if (zoteroMd5 == null) null else computeFileMd5OffMain(tempPartFile, operation, safeKey)
+            val acceptedMismatch = partMd5 != null && zoteroMd5 != null && !partMd5.equals(zoteroMd5, ignoreCase = true)
 
             atomicMoveFile(tempPartFile, targetFile)
             partFile = null
@@ -3119,7 +3247,11 @@ class OneDriveFileManager internal constructor(
             metadataStore.updateAttachmentCache(
                 attachmentKey = safeKey,
                 localCachePath = targetFile.absolutePath,
-                remoteETag = driveItem.eTag,
+                remoteETag = if (acceptedMismatch) {
+                    encodeAcceptedMd5Mismatch(zoteroMd5!!, partMd5!!)
+                } else {
+                    driveItem.eTag
+                },
                 cachedSizeBytes = finalSize,
                 lastOpenedAt = now
             )
@@ -3164,6 +3296,10 @@ class OneDriveFileManager internal constructor(
             }
             resolutionSources[safeKey] = AttachmentResolutionSource.DOWNLOAD
             updateState(safeKey, DownloadState.Cached(safeKey, targetFile, targetFile.length()))
+            if (acceptedMismatch) {
+                Log.w(TAG, "Downloaded PDF MD5 differs from Zotero's record; accepting it")
+                postNotice(safeKey, CacheNoticeKind.MD5_MISMATCH_ACCEPTED)
+            }
             Result.success(targetFile)
         } catch (cancelled: DownloadCancelledException) {
             cleanupFileQuietly(partFile)

@@ -489,6 +489,39 @@ interface OneDriveFileService {
     fun cancelDownload(attachmentKey: String)
 }
 
+/** Why a [CacheNotice] was raised. */
+enum class CacheNoticeKind {
+    /**
+     * The OneDrive copy was downloaded and opened although its checksum differs from the one Zotero
+     * recorded. The mismatch is remembered, so later opens neither re-download nor repeat this.
+     */
+    MD5_MISMATCH_ACCEPTED,
+
+    /** A refresh of a copy that contradicts Zotero's checksum failed, so the old copy was opened. */
+    OPENED_POSSIBLY_STALE_COPY
+}
+
+/**
+ * One pending message about how an attachment was opened. It stays in
+ * [CacheNoticeSource.cacheNotices] until [CacheNoticeSource.consumeNotice] removes it.
+ * [message] is already localized.
+ */
+data class CacheNotice(
+    val id: Long,
+    val attachmentKey: String,
+    val kind: CacheNoticeKind,
+    val message: String
+)
+
+/** Observable queue of [CacheNotice]s. Implemented by the OneDrive file manager. */
+interface CacheNoticeSource {
+    /** Pending notices, oldest first. A notice is never dropped before it is consumed. */
+    val cacheNotices: StateFlow<List<CacheNotice>>
+
+    /** Removes the notice with [id]; unknown ids are ignored. */
+    fun consumeNotice(id: Long)
+}
+
 // -----------------------------------------------------------------------------
 // Local PDF Cache Management Contracts
 // -----------------------------------------------------------------------------

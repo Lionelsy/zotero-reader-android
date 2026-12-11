@@ -163,7 +163,9 @@ SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退�
 - 名称核对用 `isCacheNameCompatible` 和 `AttachmentNameMatcher.rankForCache`，接受 R1/R2/R3/R4；R4 只为兼容旧版本已经下载的 `Paper_v2.pdf` 一类文件，不会放宽新下载的选择。`<KEY>.pdf` 这种 key 回退名不算名称依据。
 - 名称通过后才核对 Zotero 提供的 MD5；没有有效 MD5 时跳过这一项，但错名文件仍不得复用。
 
-名称或 MD5 不符时只定向失效那一个文件：删除它、清该附件的缓存列、刷新父条目的离线标记；同目录其他仍匹配的文件、`lastReadPage` 和 `totalPages` 都保留，绝不递归删除整个附件目录。候选在 `pdf_cache` 内、但不在本附件 key 目录时只清缓存列，不删除文件；候选本身不在 `pdf_cache` 内（以及不可读、隐藏或 `.part`）时直接跳过。
+名称不符时只定向失效那一个文件：删除它、清该附件的缓存列、刷新父条目的离线标记；同目录其他仍匹配的文件、`lastReadPage` 和 `totalPages` 都保留，绝不递归删除整个附件目录。候选在 `pdf_cache` 内、但不在本附件 key 目录时只清缓存列，不删除文件；候选本身不在 `pdf_cache` 内（以及不可读、隐藏或 `.part`）时直接跳过。
+
+MD5 不符时不删除文件。这份副本作为“可能过期的副本”留在原处，连同它的缓存列，随后先尝试从 OneDrive 下载：下载成功就用新文件原子替换；下载失败（离线、未登录、令牌失效、服务器错误）就打开旧副本，并产生一条 `OPENED_POSSIBLY_STALE_COPY` 提示；用户取消下载则不打开、也不删旧副本。下载提交前先核对字节数（Graph 给出的 `size` 已知时必须相等，不等按瞬态失败整份重试）；再在 `.part` 上算 MD5，与 Zotero 记录不一致时仍然提交并打开，同时把 `odmm:<Zotero 的 MD5>:<文件的 MD5>` 写进 `remoteETag`，并产生一条 `MD5_MISMATCH_ACCEPTED` 提示。这条记录只在 Zotero 的 MD5 没变、文件算出的 MD5 仍是记录里的那个值时有效，有效期间打开和预取都不再作废、不再重新下载，也不再重复提示；任一项变了，就按上一段重新尝试下载。`odmm:` 和 `saf:` 一样不是 Graph eTag，但它仍表示这份文件来自 OneDrive。提示由 `OneDriveFileManager.cacheNotices` 提供，调用 `consumeNotice` 之前一直保留。预取不算打开，不产生 `OPENED_POSSIBLY_STALE_COPY`。
 
 精确路径命中时，本地落盘名使用 OneDrive 返回的 `driveItem.name`，可能与 Zotero 文件名只有大小写差异。下次复用按 R2 接受这种差异，不得因为“名称必须逐字相等”判为错件。缓存复用命中后，如果数据库记录的路径与命中的文件不同，会把实际的 `localCachePath` 补写回附件行并刷新离线标记。
 
