@@ -1079,16 +1079,12 @@ fun SettingsScreen(
                                 )
                             }
                             Spacer(modifier = Modifier.height(4.dp))
-                            Text(
+                            SettingsSyncProgressLine(
                                 text = SyncCopy.progressLine(
                                     progress = syncProgress,
                                     hasSyncedBefore = (syncState?.lastSyncTimestamp ?: 0L) > 0L,
                                     strings = appStrings
-                                ),
-                                style = MaterialTheme.typography.labelSmall.tabular(),
-                                color = colors.primary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                                )
                             )
                         }
 
@@ -4197,6 +4193,23 @@ internal fun BackupErrorText(message: String) {
         text = message,
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.error,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+    )
+}
+
+/**
+ * The progress sentence of the Zotero card while a sync runs. It is the same sentence as the list's
+ * sync strip, but the strip is not on screen while Settings is, so this copy is a polite live
+ * region of its own: TalkBack re-reads each new stage without the user finding the line again.
+ */
+@Composable
+internal fun SettingsSyncProgressLine(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall.tabular(),
+        color = MaterialTheme.colorScheme.primary,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
     )
 }
