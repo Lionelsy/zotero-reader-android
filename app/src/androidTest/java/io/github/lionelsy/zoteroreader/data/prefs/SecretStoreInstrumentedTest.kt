@@ -40,13 +40,17 @@ import javax.crypto.SecretKey
  *     unreadable through the same instance and through the published settings snapshot.
  *  2. After a **degraded init** (Keystore cannot open the encrypted container), the container
  *     that survived on disk is destroyed, and `clearAllSecrets()` still reports a successful
- *     wipe (`diskContainerDeleted == true`).
+ *     wipe, without claiming a second destruction.
  *  3. Re-creating [AppPreferences] after the wipe exposes no secrets, no account identifiers and
  *     no stale OneDrive scope state, while the wiped container itself stays readable.
  *  4. A **runtime decryption failure** (corrupted ciphertext entry) downgrades the store to
  *     memory-only, and `clearAllSecrets()` destroys the now-untrustworthy disk container.
  *  5. A corrupted ciphertext entry found at **init** is recognised as confirmed corruption on
  *     this device: the container is rebuilt at once instead of being retried first.
+ *  6. A sign-out the **disk refuses** makes the store give up on the disk and destroy the
+ *     container's master key, and the next launch finds neither the session nor the Zotero Key.
+ *  7. The record of a container destruction an earlier process did **not finish** is acted on
+ *     before the next launch opens anything: the container is destroyed, not read.
  *
  * Implementation boundaries (see also [installIncompatibleMasterKey] and
  * [corruptStoredCiphertext]):
@@ -60,6 +64,11 @@ import javax.crypto.SecretKey
  *    Keystore master key is removed, so deleting the alias mid-test does *not* simulate a runtime
  *    failure. The runtime test corrupts an encrypted entry instead, which is the runtime failure
  *    the production wrapper is written for.
+ *  - For the same reason no test makes a *removal* fail through the Keystore: in
+ *    security-crypto 1.1.0-alpha06 `Editor.remove` only encrypts the key name, with a data key the
+ *    open instance holds in memory, and never goes back to the Keystore. What a removal can really
+ *    be refused by is the disk, so test 6 makes the `shared_prefs` directory unwritable and gets
+ *    the `commit()` that reports failure.
  *
  * These tests deliberately delete the process-wide default master key between cases. Run this
  * class in its own instrumentation process (or in isolation); other tests that rely on the
@@ -194,15 +203,14 @@ class SecretStoreInstrumentedTest {
         degraded.zoteroApiKey = "memory-only-api-key"
         assertEquals("memory-only-api-key", degraded.zoteroApiKey)
 
-        // The degraded init already destroyed the unreadable container. Clear-all must still run
-        // the destruction path for a store created with hasDetachedDiskContainer=true and report
-        // it, so the post-clear invariant is asserted on the wipe result, not only on the file.
+        // The degraded init already destroyed the unreadable container, so clear-all has nothing
+        // left to destroy and does not claim a second deletion.
         val result = degraded.clearAllSecrets()
 
         assertTrue(result.isSuccess)
         assertTrue(result.memoryCleared)
         assertTrue(result.diskCleared)
-        assertTrue("clear-all must report the container deletion", result.diskContainerDeleted)
+        assertFalse("nothing was left to destroy", result.diskContainerDeleted)
         assertNull(result.failure)
         assertNull("the memory-only secret must be wiped", degraded.zoteroApiKey)
         assertEquals(result, degraded.lastSecretWipeResult)
@@ -341,7 +349,98 @@ class SecretStoreInstrumentedTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // 6. A sign-out the disk refuses: the store gives up, the master key goes, nothing comes back
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun aSignOutTheDiskRefuses_destroysTheMasterKey_andTheNextLaunchFindsNothing() {
+        val prefs = newPreferences()
+        assertTrue(
+            "the real EncryptedSharedPreferences container must be active on this device",
+            prefs.isSecureStorageAvailable
+        )
+        prefs.zoteroApiKey = API_KEY
+        prefs.oneDriveAccessToken = ACCESS_TOKEN
+        prefs.oneDriveRefreshToken = REFRESH_TOKEN
+        flushEncryptedContainer()
+        assertTrue("precondition: the credential is on disk", encryptedContainerExists())
+
+        val sharedPrefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
+        assertTrue("precondition: the directory is writable to begin with", sharedPrefsDir.setWritable(false, false))
+        val removal = try {
+            prefs.signOutOneDriveSession()
+        } finally {
+            sharedPrefsDir.setWritable(true, true)
+        }
+
+        assertEquals(
+            "a removal the disk refused is not left in this process",
+            CredentialRemoval.SAVED_CREDENTIALS_CLEARED,
+            removal
+        )
+        assertFalse("the store gave up on the disk", prefs.isSecureStorageAvailable)
+        assertNull(prefs.oneDriveRefreshToken)
+        assertNull("the Zotero Key went with the container", prefs.zoteroApiKey)
+        assertNotNull("the reason is on the error surface", prefs.secureStorageError)
+        assertFalse(
+            "the master key is gone: whatever is left on disk cannot be decrypted",
+            masterKeyAliasExists()
+        )
+        assertFalse(prefs.savedSecretsMaySurviveWipe)
+
+        val nextLaunch = newPreferences()
+
+        assertNull("the signed-out session must not come back", nextLaunch.oneDriveRefreshToken)
+        assertNull("the container went as a whole", nextLaunch.zoteroApiKey)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 7. A recorded wipe is finished before the next launch opens anything
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun aRecordedWipe_isFinishedBeforeTheNextLaunchOpensTheContainer() {
+        val prefs = newPreferences()
+        assertTrue(prefs.isSecureStorageAvailable)
+        prefs.zoteroApiKey = API_KEY
+        prefs.oneDriveRefreshToken = REFRESH_TOKEN
+        flushEncryptedContainer()
+
+        // What a process leaves behind when it decided to destroy the container and then died, or
+        // could not get the master key deleted, before finishing.
+        assertTrue(
+            "precondition: the record is on disk",
+            generalPrefs().edit().putBoolean(PendingContainerWipe.KEY, true).commit()
+        )
+        assertTrue("precondition: the container is still on disk and readable", encryptedContainerExists())
+
+        val nextLaunch = newPreferences()
+
+        assertNull(
+            "the container is destroyed, not opened: the session is not read back",
+            nextLaunch.oneDriveRefreshToken
+        )
+        assertNull("nor is anything else that was in it", nextLaunch.zoteroApiKey)
+        // The store that then opens writes its own keysets into a new file, so the file being back
+        // says nothing; what was in the old one is gone.
+        assertFalse(
+            "the record goes once the container is gone",
+            generalPrefs().getBoolean(PendingContainerWipe.KEY, true)
+        )
+        assertTrue(
+            "with nothing left to destroy, the store starts over on the disk",
+            nextLaunch.isSecureStorageAvailable
+        )
+        nextLaunch.oneDriveRefreshToken = "signed-in-later"
+        assertEquals("signed-in-later", newPreferences().oneDriveRefreshToken)
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Helpers
+    // ---------------------------------------------------------------------------------------
+
+    private fun generalPrefs(): SharedPreferences =
+        context.getSharedPreferences(AppPreferences.GENERAL_PREFS_NAME, Context.MODE_PRIVATE)
     // ---------------------------------------------------------------------------------------
 
     private fun newPreferences(): AppPreferences = AppPreferences(context, ResourceAppStrings(context.resources))
