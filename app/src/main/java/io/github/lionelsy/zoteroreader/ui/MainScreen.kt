@@ -45,10 +45,8 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Snackbar
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -102,7 +100,6 @@ import io.github.lionelsy.zoteroreader.ui.sidebar.LibrarySidebar
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -551,31 +548,13 @@ fun MainScreen(
         lastDetailItemKey = key
     }
 
-    LaunchedEffect(viewModel) {
-        // collectLatest: when the first message changes under a running display (a must-read report
-        // took its place, or it was withdrawn), the display is cancelled and the new one shown. The
-        // queue only drops a message after it was shown to its end, so a recreated screen starts
-        // again from the message that was on screen.
-        viewModel.currentSnackbar.collectLatest { entry ->
-            if (entry == null) return@collectLatest
-            val message = entry.snackbar
-            val result = snackbarHostState.showSnackbar(
-                message = message.message,
-                actionLabel = message.actionLabel,
-                // A message that stays until dismissed needs the dismiss button to go away at all.
-                withDismissAction = message.actionLabel != null || message.persistent,
-                duration = when (snackbarTiming(message)) {
-                    SnackbarTiming.SHORT -> SnackbarDuration.Short
-                    SnackbarTiming.LONG -> SnackbarDuration.Long
-                    SnackbarTiming.UNTIL_DISMISSED -> SnackbarDuration.Indefinite
-                }
-            )
-            viewModel.onSnackbarShown(entry.id)
-            if (result == SnackbarResult.ActionPerformed) {
-                message.action?.invoke()
-            }
-        }
-    }
+    // Only the time on screen counts: a message shown when the app goes to the background is
+    // shown again from the start on return, instead of timing out unseen.
+    SnackbarQueueDisplay(
+        current = viewModel.currentSnackbar,
+        hostState = snackbarHostState,
+        onShown = viewModel::onSnackbarShown
+    )
 
     val isExpandedScreen = windowWidthSizeClass == WindowWidthSizeClass.Expanded
     val isMediumScreen = windowWidthSizeClass == WindowWidthSizeClass.Medium
