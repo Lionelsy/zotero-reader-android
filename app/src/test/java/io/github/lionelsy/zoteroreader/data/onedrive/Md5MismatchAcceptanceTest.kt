@@ -4,9 +4,14 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.CacheNoticeKind
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -206,6 +211,44 @@ class Md5MismatchAcceptanceTest {
         assertTrue(fileManager.ensureCachedAttachment(currentRow()).isSuccess)
         assertEquals(2, fileManager.cacheNotices.value.size)
         assertTrue(fileManager.cacheNotices.value.all { it.kind == CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY })
+    }
+
+    @Test
+    fun aCancelledRefreshNeitherOpensNorDeletesTheOldCopy() = runBlocking {
+        val file = seedStaleCopy(md5Of(zoteroBytes))
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "id": "drive-item-md5",
+                  "name": "Paper.pdf",
+                  "size": ${remoteBytes.size},
+                  "eTag": "\"etag-graph\"",
+                  "@microsoft.graph.downloadUrl": "${server.url("/download/stalled")}"
+                }
+                """.trimIndent()
+            )
+        )
+        // The download request connects but the server never answers: only cancelling the call
+        // releases the client.
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+
+        var result: Result<File>? = null
+        val job = launch(Dispatchers.IO) { result = fileManager.ensureCachedAttachment(currentRow()) }
+        withTimeout(3_000L) {
+            while (server.requestCount < 2) delay(20)
+        }
+        delay(200L)
+        fileManager.cancelDownload(key)
+        withTimeout(2_500L) { job.join() }
+
+        assertTrue("the cancelled refresh opens nothing", result?.isFailure == true)
+        assertArrayEquals(oldBytes, file.readBytes())
+        assertEquals(file.absolutePath, currentRow().localCachePath)
+        assertEquals("\"etag-old\"", currentRow().remoteETag)
+        assertEquals("nothing is said about a copy that was not opened", 0, fileManager.cacheNotices.value.size)
+        val partial = File(cacheDir, key).walkTopDown().filter { it.name.endsWith(".part") }.toList()
+        assertTrue("no partial download is left behind: $partial", partial.isEmpty())
     }
 
     @Test

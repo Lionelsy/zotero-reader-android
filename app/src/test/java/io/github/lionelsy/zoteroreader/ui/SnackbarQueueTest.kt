@@ -101,6 +101,29 @@ class SnackbarQueueTest {
     }
 
     @Test
+    fun onlyAMessageThatMatchesTheLastOneInEveryWayIsLeftOut() {
+        fun queued(vararg messages: UiSnackbar): Int {
+            val queue = SnackbarQueue()
+            messages.forEach(queue::enqueue)
+            return queue.entries.value.size
+        }
+        val retry = { }
+        val withRetry = UiSnackbar("not synced", actionLabel = "Retry", action = retry)
+
+        assertEquals("the same message again", 1, queued(withRetry, withRetry))
+        assertEquals(
+            "same text and label, another action",
+            2,
+            queued(withRetry, UiSnackbar("not synced", actionLabel = "Retry", action = { }))
+        )
+        assertEquals("same text, another label", 2, queued(withRetry, UiSnackbar("not synced", actionLabel = "Open")))
+        assertEquals("same text without the action", 2, queued(withRetry, UiSnackbar("not synced")))
+        assertEquals("same text that stays until dismissed", 2, queued(UiSnackbar("a"), UiSnackbar("a", persistent = true)))
+        assertEquals("same text as a report", 2, queued(UiSnackbar("a"), report("a")))
+        assertEquals("another text", 2, queued(UiSnackbar("a"), UiSnackbar("b")))
+    }
+
+    @Test
     fun overTheCapacityTheOldestTransientMessagesGoFirstAndNothingMustReadIsLost() {
         val queue = SnackbarQueue(capacity = 5)
         queue.enqueue(UiSnackbar("first"))
