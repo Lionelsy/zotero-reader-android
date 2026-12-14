@@ -2068,7 +2068,11 @@ private fun AbstractSectionCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(onClick = onToggleExpand)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    // This card draws its own title instead of going through
+                    // SectionTitleWithCount, so without the annotation TalkBack's "navigate by
+                    // heading" skips the abstract section.
+                    .semantics { heading() },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
