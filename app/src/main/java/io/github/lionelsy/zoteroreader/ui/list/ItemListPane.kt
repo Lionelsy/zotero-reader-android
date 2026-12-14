@@ -487,7 +487,12 @@ private fun ListTopBar(
                         modifier = Modifier.size(17.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Box(modifier = Modifier.weight(1f)) {
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        // The hint may wrap, so keep the one-line field centered in the taller
+                        // box instead of leaving it at the top.
+                        contentAlignment = Alignment.CenterStart
+                    ) {
                         if (searchQuery.isEmpty()) {
                             Text(
                                 text = if (isNotesView) {
@@ -497,7 +502,11 @@ private fun ListTopBar(
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant,
-                                maxLines = 1,
+                                // Wraps instead of being cut off: at 200% text the whole hint no
+                                // longer fits beside the 48dp actions, and the shortened string is
+                                // meant to be read whole. Three lines is the most the narrowest
+                                // list pane (308dp two-pane, 348dp three-pane) needs.
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }

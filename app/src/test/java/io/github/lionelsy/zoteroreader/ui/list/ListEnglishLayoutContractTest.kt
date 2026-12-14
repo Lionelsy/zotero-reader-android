@@ -7,9 +7,13 @@ import java.io.File
 /**
  * JVM checks for device checklist UI-43 #1/#2.
  *
- * #1 (the search placeholder must not squeeze the input) is already the shape the checklist asks
- * for: the placeholder is a one-line, ellipsized sibling inside the weighted search box, and the
- * text field fills the same box. The assertions below keep it from regressing.
+ * #1 (the search placeholder must not squeeze the input): the placeholder is an ellipsized sibling
+ * inside the weighted search box, and the text field fills the same box. The assertions below keep
+ * that shape (the width contract) from regressing; the placeholder's line count is deliberately not
+ * pinned here, because it has to grow with the font scale for the hint to stay whole. The rendered
+ * behaviour is checked on a device by the instrumented
+ * `ListAccessibilityUiTest.theSearchHintIsNotTruncatedAtTwoHundredPercentText`, which lays the pane
+ * out at 200% text and reads the text layout's overflow flag.
  *
  * #2 (the empty state must scroll) is the defect: the centred Column was clipped at the top and
  * bottom with 200% text in landscape, because it had no scroll container.
@@ -19,11 +23,10 @@ class ListEnglishLayoutContractTest {
     @Test
     fun theSearchPlaceholderStaysInsideTheWeightedSearchBox() {
         val bar = blockBetween("private fun ListTopBar(", "private fun FilterContextBar(")
-        assertTrue("the placeholder must stay on one line", bar.contains("maxLines = 1"))
         assertTrue("an overflowing placeholder must ellipsize", bar.contains("overflow = TextOverflow.Ellipsis"))
         assertTrue(
             "the search box must keep the remaining width instead of an intrinsic width",
-            bar.contains("Box(modifier = Modifier.weight(1f))")
+            bar.contains("modifier = Modifier.weight(1f)")
         )
         assertTrue(
             "the text field and the placeholder share that box",
