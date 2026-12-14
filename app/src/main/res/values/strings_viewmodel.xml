@@ -104,7 +104,7 @@
     <string name="viewmodel_onedrive_signed_out_storage_cleared">已退出 OneDrive 账号。安全存储当时出错，这次删除没能保存，应用已改为只用内存：已保存的凭据（包括 Zotero Key）需要重新输入。详情见设置页「阅读、缓存与安全」的存储诊断</string>
     <string name="viewmodel_onedrive_signed_out_storage_left_behind">已退出 OneDrive 账号。安全存储当时出错，这次删除没能保存，应用已改为只用内存，已保存的凭据（包括 Zotero Key）需要重新输入。磁盘上的旧凭据还没能彻底清除，已退出的登录可能再次出现：请执行「清除全部数据」把它删掉；%1$s。详情见设置页「阅读、缓存与安全」的存储诊断</string>
     <string name="viewmodel_onedrive_sign_out_retry_promised">下次启动时应用也会先再试一次</string>
-    <string name="viewmodel_onedrive_signed_out_storage_left_unrecorded">已退出 OneDrive 账号。安全存储当时出错，这次删除没能保存，应用已改为只用内存，已保存的凭据（包括 Zotero Key）需要重新输入。磁盘上的旧凭据还没能彻底清除，应用也没能记下这件事，%1$s，已退出的登录很可能再次出现：请执行「清除全部数据」把它删掉。详情见设置页「阅读、缓存与安全」的存储诊断</string>
+    <string name="viewmodel_onedrive_signed_out_storage_left_unrecorded">已退出 OneDrive 账号。安全存储出错，这次删除没能保存，已保存的凭据（包括 Zotero Key）需要重新输入。旧凭据可能还在磁盘上，应用也没能记下这件事，%1$s：可执行「清除全部数据」删除它们</string>
     <string name="viewmodel_onedrive_sign_out_retry_not_promised">下次启动不一定会自动再试</string>
 
     <!-- 导入配置的前置条件 -->

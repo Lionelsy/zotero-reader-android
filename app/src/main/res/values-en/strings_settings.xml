@@ -23,9 +23,9 @@
     <string name="settings_secret_container_delete_failed_note">; destroying the on-disk encrypted credential container failed and will be retried at the next launch or when all data is cleared</string>
     <string name="settings_secret_container_delete_failed_unrecorded_note">; destroying the on-disk encrypted credential container failed, and the app couldn\'t record that either; it may not be retried automatically at the next launch</string>
     <string name="settings_secret_unavailable_init">Android Keystore unavailable (%1$s); credentials are held in memory only%2$s</string>
-    <string name="settings_secret_temporarily_unavailable">Android Keystore is temporarily unavailable (%1$s); newly saved credentials are held in memory and will be written back when it recovers</string>
+    <string name="settings_secret_temporarily_unavailable">Android Keystore is temporarily unavailable (%1$s); saved credentials cannot be read during the outage and the Zotero Key shows as not configured; newly saved credentials are held in memory and will be written back when it recovers</string>
     <string name="settings_secret_removal_forced_wipe">The secure store failed (%1$s) and could not save this removal; the app now keeps credentials in memory only, and saved credentials must be entered again</string>
-    <string name="settings_secret_pending_wipe_failed">The on-disk encrypted credential container could not be destroyed at launch, so this run does not open it, lest the sign-out come back; saved credentials cannot be read in this run and are held in memory only%1$s</string>
+    <string name="settings_secret_pending_wipe_failed">The on-disk encrypted credential container could not be destroyed at launch, so this run does not open it, lest the sign-out come back; saved credentials cannot be read in this run and must be entered again%1$s</string>
     <string name="settings_secret_pending_wipe_record_stuck">The encrypted credential container an earlier run could not destroy is destroyed now, but the app could not record that on disk. So that nothing saved in the meantime is deleted by mistake, this run keeps credentials in memory only and deals with the record first at the next launch</string>
 
     <string name="settings_sync_last_synced">Last sync: %1$s</string>
