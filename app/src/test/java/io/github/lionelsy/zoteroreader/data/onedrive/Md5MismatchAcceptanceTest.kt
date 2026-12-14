@@ -307,6 +307,22 @@ class Md5MismatchAcceptanceTest {
     }
 
     @Test
+    fun aDownloadLongerThanAnnouncedIsNotCommittedEither() = runBlocking {
+        registerAttachment(md5Of(zoteroBytes))
+        // Graph announces fewer bytes than arrive: this is not the file that was described, on
+        // both attempts.
+        enqueueDownload(remoteBytes, announcedSize = remoteBytes.size - 10L)
+        enqueueDownload(remoteBytes, announcedSize = remoteBytes.size - 10L, withLookup = false)
+
+        val result = fileManager.ensureCachedAttachment(currentRow())
+        assertTrue(result.isFailure)
+        assertNull(currentRow().localCachePath)
+        val leftovers = File(cacheDir, key).listFiles().orEmpty()
+        assertTrue("no committed file and no .part leftover: ${leftovers.toList()}", leftovers.isEmpty())
+        assertTrue(fileManager.cacheNotices.value.isEmpty())
+    }
+
+    @Test
     fun truncatedDownloadStillOpensTheOldCopy() = runBlocking {
         val file = seedStaleCopy(md5Of(zoteroBytes))
         enqueueDownload(remoteBytes, announcedSize = remoteBytes.size + 500L)
