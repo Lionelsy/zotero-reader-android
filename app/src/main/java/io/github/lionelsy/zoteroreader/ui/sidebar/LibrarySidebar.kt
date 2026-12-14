@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -67,6 +68,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -450,7 +454,7 @@ private fun SidebarHeader(
         if (showCollapseButton) {
             IconButton(
                 onClick = onCollapseSidebar,
-                modifier = Modifier.size(40.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.ViewSidebar,
@@ -472,7 +476,8 @@ private fun SidebarSectionLabel(
         text = title,
         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier
+        // Section labels are the sidebar's navigation headings: TalkBack can jump between them.
+        modifier = modifier.semantics { heading() }
     )
 }
 
@@ -495,7 +500,9 @@ private fun QuickViewRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(containerColor)
-            .clickable(onClick = onClick)
+            // A tab, not a button: the row is one of several mutually exclusive views and TalkBack
+            // must read "selected" for the active one.
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -553,7 +560,9 @@ private fun CollectionTreeRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(containerColor)
-            .clickable(onClick = onSelect)
+            // The row is the collection's tab; the chevron and the prefetch button inside it stay
+            // separately clickable and keep their own nodes.
+            .selectable(selected = selected, role = Role.Tab, onClick = onSelect)
             .padding(start = 6.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -638,10 +647,10 @@ private fun CollectionTreeRow(
             )
         }
 
-        // Offline prefetch button for the collection (generous 38dp hit target)
+        // Offline prefetch button for the collection (48dp minimum touch target)
         Box(
             modifier = Modifier
-                .size(38.dp)
+                .size(48.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .clickable(onClick = onPrefetchClick),
             contentAlignment = Alignment.Center
@@ -704,11 +713,12 @@ private fun TagModeSegment(
     val colors = MaterialTheme.colorScheme
     Box(
         modifier = Modifier
-            // 40dp keeps the dense segmented control above the 36dp minimum touch target.
-            .heightIn(min = 40.dp)
+            // A 48dp segment keeps the control at the minimum touch target while the label stays
+            // labelSmall. Two mutually exclusive modes: a radio group to TalkBack.
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(if (selected) colors.surface else Color.Transparent)
-            .clickable(onClick = onClick)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -732,7 +742,7 @@ private fun TagFilterInput(
     val extended = ZoteroStudyTheme.extendedColors
 
     Surface(
-        modifier = modifier.heightIn(min = 38.dp),
+        modifier = modifier.heightIn(min = 48.dp),
         shape = RoundedCornerShape(9.dp),
         color = colors.surface,
         border = BorderStroke(1.dp, extended.hairlineDivider)
@@ -774,8 +784,8 @@ private fun TagFilterInput(
             if (query.isNotEmpty()) {
                 Box(
                     modifier = Modifier
-                        // 40dp touch target instead of the previous 34dp icon box.
-                        .size(40.dp)
+                        // 48dp touch target instead of the previous 40dp icon box.
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable { onQueryChange("") },
                     contentAlignment = Alignment.Center
@@ -804,10 +814,12 @@ private fun TagBrowserRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 38.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(containerColor)
-            .clickable(onClick = onClick)
+            // One tag view at a time, so the active tag is a selected tab; the name and the count
+            // stay merged into this row's single announcement.
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

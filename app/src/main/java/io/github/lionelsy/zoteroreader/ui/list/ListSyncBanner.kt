@@ -10,6 +10,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -104,7 +107,11 @@ internal fun ListSyncStrip(
             color = colors.primary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+            // The line changes as the sync advances; making it a polite live region lets TalkBack
+            // announce the new stage without the user swiping back to the strip.
+            modifier = Modifier
+                .padding(horizontal = 14.dp, vertical = 5.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite }
         )
     }
 }

@@ -1,0 +1,241 @@
+package io.github.lionelsy.zoteroreader.ui.sidebar
+
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ZoteroOdApplication
+import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
+import io.github.lionelsy.zoteroreader.data.db.TagWithCount
+import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.ui.CollectionTreeNode
+import io.github.lionelsy.zoteroreader.ui.NavigationFilter
+import io.github.lionelsy.zoteroreader.ui.SidebarCounts
+import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Instrumented checks for what TalkBack can say about the sidebar.
+ *
+ * The rows used to be plain `clickable` surfaces whose only selected cue was a background tint and
+ * a bolder label, so a screen-reader user could not tell which view, collection or tag was active.
+ * These tests pin the semantics the eye cannot replace:
+ *
+ * - the active row of every selectable group reports "selected", the other rows do not;
+ * - the section labels carry heading semantics, so "navigate by heading" reaches them;
+ * - the interactive targets that used to be 38–40dp measure at least the 48dp minimum.
+ *
+ * The host's selection rules themselves are not re-tested here; each case renders the sidebar with
+ * one active [NavigationFilter] and asks what the merged row node reports.
+ */
+@RunWith(AndroidJUnit4::class)
+class SidebarAccessibilityUiTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val app: ZoteroOdApplication =
+        ApplicationProvider.getApplicationContext<ZoteroOdApplication>()
+
+    private fun text(resId: Int): String = app.getString(resId)
+
+    /**
+     * The tag section is the last one in the sidebar's lazy list. On a short window its rows are
+     * not composed until the list scrolls, so bring the node [matcher] names into view first; on a
+     * tall window it is found right away and nothing scrolls.
+     */
+    private fun reveal(matcher: SemanticsMatcher) {
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(matcher)
+    }
+
+    @Test
+    fun theActiveQuickViewRowIsSelectedAndTheOthersAreNot() {
+        composeRule.setContent { Sidebar(activeFilter = NavigationFilter.AllItems) }
+
+        composeRule
+            .onNodeWithText(text(R.string.sidebar_library_nav_all_items))
+            .assertIsSelected()
+        composeRule
+            .onNodeWithText(text(R.string.sidebar_library_nav_unread))
+            .assertIsNotSelected()
+    }
+
+    @Test
+    fun theActiveCollectionRowIsSelectedAndTheOthersAreNot() {
+        composeRule.setContent {
+            Sidebar(
+                activeFilter = NavigationFilter.Collection("COLLECTION_1", "机器学习"),
+                collections = listOf(
+                    collectionNode(key = "COLLECTION_1", name = "机器学习"),
+                    collectionNode(key = "COLLECTION_2", name = "深度学习")
+                )
+            )
+        }
+
+        composeRule.onNodeWithText("机器学习").assertIsSelected()
+        composeRule.onNodeWithText("深度学习").assertIsNotSelected()
+    }
+
+    @Test
+    fun theActiveTagRowIsSelectedAndTheOthersAreNot() {
+        composeRule.setContent {
+            Sidebar(
+                activeFilter = NavigationFilter.Tag("attention"),
+                tags = listOf(
+                    TagWithCount(tag = "attention", isAutomatic = false, itemCount = 3),
+                    TagWithCount(tag = "transformer", isAutomatic = false, itemCount = 1)
+                )
+            )
+        }
+
+        reveal(hasText("attention"))
+
+        // `selectable` merges the row into one node: the name and the count must both be in it.
+        composeRule.onNode(hasText("attention") and hasText("3")).assertIsSelected()
+        composeRule.onNodeWithText("transformer").assertIsNotSelected()
+    }
+
+    @Test
+    fun theActiveTagModeSegmentIsSelectedAndTheOtherIsNot() {
+        composeRule.setContent {
+            Sidebar(activeFilter = NavigationFilter.AllItems, showAutoTags = false)
+        }
+
+        reveal(hasText(text(R.string.sidebar_library_tag_mode_manual)))
+
+        composeRule
+            .onNodeWithText(text(R.string.sidebar_library_tag_mode_manual))
+            .assertIsSelected()
+        composeRule
+            .onNodeWithText(text(R.string.sidebar_library_tag_mode_manual_and_automatic))
+            .assertIsNotSelected()
+    }
+
+    @Test
+    fun theSectionLabelsAreHeadings() {
+        composeRule.setContent { Sidebar(activeFilter = NavigationFilter.AllItems) }
+
+        composeRule
+            .onNodeWithText(text(R.string.sidebar_library_section_views_title))
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+    }
+
+    @Test
+    fun theCollapseButtonClearsTheMinimumTouchTarget() {
+        composeRule.setContent {
+            Sidebar(
+                activeFilter = NavigationFilter.AllItems,
+                showCollapseButton = true
+            )
+        }
+
+        composeRule
+            .onNodeWithContentDescription(text(R.string.sidebar_library_action_collapse_sidebar))
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+    }
+
+    @Test
+    fun theTagModeSegmentAndTagRowClearTheMinimumTouchTarget() {
+        composeRule.setContent {
+            Sidebar(
+                activeFilter = NavigationFilter.AllItems,
+                tags = listOf(TagWithCount(tag = "attention", isAutomatic = false, itemCount = 3))
+            )
+        }
+
+        reveal(hasText("attention"))
+
+        composeRule
+            .onNodeWithText(text(R.string.sidebar_library_tag_mode_manual))
+            .assertHeightIsAtLeast(48.dp)
+        composeRule
+            .onNodeWithText("attention")
+            .assertHeightIsAtLeast(48.dp)
+    }
+
+    @Test
+    fun thePrefetchAndClearTagSearchButtonsClearTheMinimumTouchTarget() {
+        composeRule.setContent {
+            Sidebar(
+                activeFilter = NavigationFilter.AllItems,
+                collections = listOf(collectionNode(key = "COLLECTION_1", name = "机器学习")),
+                tagFilterQuery = "att"
+            )
+        }
+
+        composeRule
+            .onNodeWithContentDescription(text(R.string.sidebar_library_action_prefetch_collection_pdf))
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+
+        // The clear button only exists while the tag filter is not empty; it sits at the end of
+        // the sidebar's lazy list.
+        reveal(hasContentDescription(text(R.string.sidebar_library_action_clear_tag_search)))
+        composeRule
+            .onNodeWithContentDescription(text(R.string.sidebar_library_action_clear_tag_search))
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+    }
+}
+
+private fun collectionNode(key: String, name: String): CollectionTreeNode = CollectionTreeNode(
+    collection = CollectionEntity(key = key, name = name),
+    directItemCount = 0,
+    recursiveItemCount = 5,
+    depth = 0,
+    hasChildren = false,
+    isExpanded = false
+)
+
+/** The production sidebar with inert callbacks; each test varies only the selection it asks about. */
+@Composable
+private fun Sidebar(
+    activeFilter: NavigationFilter,
+    collections: List<CollectionTreeNode> = emptyList(),
+    tags: List<TagWithCount> = emptyList(),
+    showAutoTags: Boolean = false,
+    showCollapseButton: Boolean = false,
+    tagFilterQuery: String = ""
+) {
+    ZoteroStudyTheme(darkTheme = false) {
+        LibrarySidebar(
+            activeFilter = activeFilter,
+            counts = SidebarCounts(allItems = 12, unread = 3, recentlyRead = 2, cached = 1, allNotes = 4),
+            collections = collections,
+            tags = tags,
+            showAutoTags = showAutoTags,
+            tagFilterQuery = tagFilterQuery,
+            hasZoteroConfigured = true,
+            syncProgress = SyncProgress(),
+            syncState = null,
+            prefetchState = null,
+            showCollapseButton = showCollapseButton,
+            onCollapseSidebar = {},
+            onSelectFilter = {},
+            onToggleCollectionExpand = {},
+            onPrefetchCollection = { _, _ -> },
+            onCancelPrefetch = {},
+            onToggleShowAutoTags = {},
+            onTagFilterQueryChange = {},
+            onOpenSettings = {}
+        )
+    }
+}

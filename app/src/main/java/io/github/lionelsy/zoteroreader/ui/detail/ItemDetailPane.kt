@@ -91,6 +91,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -869,7 +870,7 @@ private fun DetailTopBar(
         if (showBackButton) {
             IconButton(
                 onClick = onBack,
-                modifier = Modifier.size(44.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -1740,7 +1741,7 @@ private fun PdfAttachmentCard(
                 Box {
                     IconButton(
                         onClick = { menuExpanded = true },
-                        modifier = Modifier.size(44.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
@@ -2571,7 +2572,7 @@ private fun DetailSectionHeader(
 }
 
 @Composable
-private fun SectionTitleWithCount(title: String, count: Int) {
+internal fun SectionTitleWithCount(title: String, count: Int) {
     val colors = MaterialTheme.colorScheme
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -2580,7 +2581,10 @@ private fun SectionTitleWithCount(title: String, count: Int) {
         Text(
             text = title,
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = colors.onBackground
+            color = colors.onBackground,
+            // Every section header (inline and stacked alike) renders its title here, so this one
+            // heading annotation makes TalkBack's "navigate by heading" reach all of them.
+            modifier = Modifier.semantics { heading() }
         )
         Surface(
             shape = CircleShape,
@@ -2836,7 +2840,7 @@ private fun DetailUnavailablePane(
         if (showBackButton) {
             IconButton(
                 onClick = onBack,
-                modifier = Modifier.size(44.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,

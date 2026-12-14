@@ -19,6 +19,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -93,7 +96,10 @@ internal fun AppUpdateCardContent(
             Text(
                 text = status,
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (state is UpdateCheckUiState.Available) colors.primary else colors.onSurface
+                color = if (state is UpdateCheckUiState.Available) colors.primary else colors.onSurface,
+                // The result replaces the sentence in place; a blind user must hear it without
+                // finding the line again. Polite: it never interrupts the button that was pressed.
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
             )
             Spacer(modifier = Modifier.height(12.dp))
         }

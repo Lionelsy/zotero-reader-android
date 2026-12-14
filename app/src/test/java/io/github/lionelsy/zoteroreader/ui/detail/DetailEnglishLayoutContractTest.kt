@@ -85,7 +85,7 @@ class DetailEnglishLayoutContractTest {
     fun theHeaderDecisionMeasuresEveryPartAtTheCurrentFontScale() {
         val header = blockBetween(
             HEADER_START,
-            "@Composable\nprivate fun SectionTitleWithCount("
+            "@Composable\ninternal fun SectionTitleWithCount("
         )
         assertTrue(
             "the header must measure its parts, not decide from the width alone",
@@ -109,7 +109,7 @@ class DetailEnglishLayoutContractTest {
     fun aStackedSubtitleIsShownInFull() {
         val header = blockBetween(
             HEADER_START,
-            "@Composable\nprivate fun SectionTitleWithCount("
+            "@Composable\ninternal fun SectionTitleWithCount("
         )
         assertFalse(
             "the stacked subtitle must not be capped at two lines: at 200% text the English " +

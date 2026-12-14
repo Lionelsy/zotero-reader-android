@@ -118,9 +118,12 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error as semanticsError
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.password
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -3068,7 +3071,7 @@ private suspend fun readPackagedAsset(context: Context, assetPath: String): Resu
     }
 
 @Composable
-private fun SettingsCard(
+internal fun SettingsCard(
     icon: ImageVector,
     title: String,
     subtitle: String,
@@ -3109,7 +3112,10 @@ private fun SettingsCard(
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleMedium,
-                        color = colors.onSurface
+                        color = colors.onSurface,
+                        // One heading per settings card: TalkBack can jump between cards instead of
+                        // swiping through every control of the page-long list.
+                        modifier = Modifier.semantics { heading() }
                     )
                     Text(
                         text = subtitle,
@@ -4097,11 +4103,7 @@ private fun ConfigBackupCard(
                     }
 
                     backupError?.let {
-                        Text(
-                            text = it,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.error
-                        )
+                        BackupErrorText(it)
                     }
                 }
             },
@@ -4182,6 +4184,21 @@ private fun ConfigBackupCard(
             }
         )
     }
+}
+
+/**
+ * The failure line of the config-backup dialog. It changes while the dialog stays open (a wrong
+ * passphrase, an unreadable file), so it is a polite live region: TalkBack re-reads it without the
+ * user having to swipe back to the line.
+ */
+@Composable
+internal fun BackupErrorText(message: String) {
+    Text(
+        text = message,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.error,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+    )
 }
 
 /**

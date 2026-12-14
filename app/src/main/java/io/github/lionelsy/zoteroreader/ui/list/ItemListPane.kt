@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -356,7 +357,10 @@ fun ItemListPane(
                         items = uniqueItems,
                         key = { "item_${it.key}" }
                     ) { item ->
-                        val isSelected = showSelectionIndicator && selectedItemKey == item.key
+                        // `null` when this host has no selection to show (the single-pane phone
+                        // list): the card then stays a plain clickable instead of telling
+                        // TalkBack "not selected" for every row.
+                        val isSelected = if (showSelectionIndicator) selectedItemKey == item.key else null
                         // Cache on the looked-up value, never on the whole 1.5k/10k-entry map:
                         // `remember` compares keys with `==`, so a Map key would deep-compare the
                         // entire map for every visible card on every recomposition. Reusing the
@@ -443,7 +447,7 @@ private fun ListTopBar(
             if (showDrawerMenuButton || showExpandSidebarButton) {
                 IconButton(
                     onClick = onOpenDrawerOrSidebar,
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = if (showExpandSidebarButton) Icons.Rounded.ViewSidebar else Icons.Rounded.Menu,
@@ -463,9 +467,9 @@ private fun ListTopBar(
             Surface(
                 modifier = Modifier
                     .weight(1f)
-                    // bodyMedium's line height doubles at 200% font scale; a fixed 40dp capsule
-                    // would clip it, so 40dp stays only as the minimum touch height.
-                    .heightIn(min = 40.dp),
+                    // bodyMedium's line height doubles at 200% font scale; a fixed 48dp capsule
+                    // would clip it, so 48dp stays only as the minimum touch height.
+                    .heightIn(min = 48.dp),
                 shape = RoundedCornerShape(24.dp),
                 color = colors.surfaceVariant.copy(alpha = 0.72f),
                 border = BorderStroke(1.dp, extended.hairlineDivider)
@@ -542,7 +546,7 @@ private fun ListTopBar(
                 IconButton(
                     onClick = onSyncClick,
                     enabled = !isSyncing,
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Sync,
@@ -562,7 +566,7 @@ private fun ListTopBar(
                 Box {
                     IconButton(
                         onClick = { compactOverflowExpanded = true },
-                        modifier = Modifier.size(40.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
@@ -640,7 +644,7 @@ private fun ListTopBar(
                     Box {
                         IconButton(
                             onClick = { sortMenuExpanded = true },
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.Sort,
@@ -687,7 +691,7 @@ private fun ListTopBar(
                 IconButton(
                     onClick = onSyncClick,
                     enabled = !isSyncing,
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Sync,
@@ -706,7 +710,7 @@ private fun ListTopBar(
                 // Settings Button
                 IconButton(
                     onClick = onOpenSettings,
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Settings,
@@ -1033,7 +1037,9 @@ private fun PaperListCard(
     manualTags: List<String>,
     noteCount: Int,
     matchedAuthor: String?,
-    selected: Boolean,
+    // Whether this card is the one open in the detail pane. Null in a host that highlights
+    // nothing (the single-pane list), which is what keeps the card free of a selection state.
+    selected: Boolean?,
     onClick: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1046,14 +1052,25 @@ private fun PaperListCard(
         stringResource(R.string.sidebar_list_search_matched_author, it)
     }
 
-    val cardBg = if (selected) extended.selectedCardBackground else colors.surface
-    val cardBorder = if (selected) extended.selectedCardBorder else extended.hairlineDivider
+    val isOpen = selected == true
+    val cardBg = if (isOpen) extended.selectedCardBackground else colors.surface
+    val cardBorder = if (isOpen) extended.selectedCardBorder else extended.hairlineDivider
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
+            // A master-detail list item, not a tab: `selected` alone is what TalkBack needs to say
+            // "selected" for the card that is open in the detail pane. A host that highlights
+            // nothing gets a plain clickable instead: `selectable(selected = false)` would make
+            // TalkBack read "not selected" on every card of the phone list.
+            .then(
+                if (selected != null) {
+                    Modifier.selectable(selected = selected, onClick = onClick)
+                } else {
+                    Modifier.clickable(onClick = onClick)
+                }
+            ),
         shape = RoundedCornerShape(12.dp),
         color = cardBg,
         border = BorderStroke(1.dp, cardBorder),
@@ -1064,7 +1081,7 @@ private fun PaperListCard(
                 .fillMaxWidth()
                 .drawWithContent {
                     drawContent()
-                    if (selected) {
+                    if (isOpen) {
                         // Left 3dp Academic Navy indicator bar for selected state (zero Intrinsic measurement)
                         drawRect(
                             color = colors.primary,
