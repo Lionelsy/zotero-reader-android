@@ -284,4 +284,20 @@ class SecretStoreTransientFailureTest {
         assertEquals("AFTER", h.disk.disk["onedrive_access_token"])
         assertEquals(0, h.deleteAttempts)
     }
+
+    @Test
+    fun aWipeOfTheStoreItselfDropsWhatWasParked() {
+        // `clearAllSecrets` removes every key first, and that already replays the parked writes.
+        // The store's own wipe has to stand on its own as well.
+        val h = Harness(strings)
+        h.disk.failure = ::transientFailure
+        h.prefs.zoteroApiKey = "PARKED"
+        h.disk.failure = null
+
+        assertTrue(h.store.wipeAllSecrets().isSuccess)
+
+        h.prefs.oneDriveAccessToken = "AFTER"
+        assertFalse("the parked value must not come back after the wipe", h.disk.disk.containsKey("zotero_api_key"))
+        assertEquals("AFTER", h.disk.disk["onedrive_access_token"])
+    }
 }
