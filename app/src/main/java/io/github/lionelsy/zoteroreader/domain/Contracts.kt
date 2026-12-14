@@ -426,13 +426,13 @@ interface OneDriveAuthService {
 
     /**
      * [signOut] for the user's own sign-out, the button in Settings. It ends the session the same
-     * way and also makes sure that session cannot be read back by a later launch: when the secure
-     * store cannot write the removal to the disk, the store gives up on the disk (every saved
-     * credential with it), and the result says which of that happened.
+     * way and also does what it can to keep that session from being read back by a later launch:
+     * when the secure store cannot write the removal to the disk, the store gives up on the disk
+     * (every saved credential with it), and the result says whether a later launch could still
+     * read the session back.
      *
      * The default implementation below is a placeholder: it only calls [signOut] and reports
-     * [OneDriveSignOut.SIGNED_OUT], so it does none of the above. Implementations that offer this
-     * contract must override it.
+     * [OneDriveSignOut.SIGNED_OUT]. Implementations that offer this contract must override it.
      *
      * Every other way a session ends goes through [signOut] instead: a token that expired or was
      * revoked, a changed application ID, clearing all data, an imported configuration. None of them
