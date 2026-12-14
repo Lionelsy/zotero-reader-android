@@ -54,14 +54,16 @@ class OneDriveAuthException(
  *
  * Security guarantees:
  * - All tokens, PKCE verifiers, CSRF states, and PKCE timestamps are stored exclusively in
- *   [AppPreferences] hardware-backed EncryptedSharedPreferences (memory-only fallback if Keystore fails).
+ *   [AppPreferences] Android Keystore-backed EncryptedSharedPreferences (memory-only fallback if Keystore fails).
  * - Sensitive material (`code`, `code_verifier`, `state`, `access_token`, `refresh_token`,
  *   `Authorization` header, raw callback query, raw token JSON) is NEVER written to logs or
  *   retained in exception causes.
  * - `/token` requests use a dedicated derived [OkHttpClient] with `followRedirects(false)`,
- *   `followSslRedirects(false)`, and `retryOnConnectionFailure(false)` so non-idempotent POST
- *   bodies (`code_verifier`, `refresh_token`) are never forwarded across 307/308 redirects or
- *   replayed automatically.
+ *   `followSslRedirects(false)`, and `retryOnConnectionFailure(false)`, so the app never
+ *   forwards non-idempotent POST bodies (`code_verifier`, `refresh_token`) across 307/308
+ *   redirects and never replays them on its own. OkHttp 4.12.0 still resends the request once
+ *   by itself for a 503 with `Retry-After: 0` or a 421 on a coalesced connection; those two
+ *   cases are outside these switches and are stated in the privacy policy.
  * - CSRF `state` verification, 10-minute session TTL check, and one-time PKCE consumption execute
  *   atomically inside a synchronized critical section: mismatched callbacks NEVER clear an active
  *   sign-in session, and concurrent duplicate callbacks exchange the code at most once.

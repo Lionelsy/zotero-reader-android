@@ -989,7 +989,9 @@ private class SharedPrefsGeneralStore(
  * - Sensitive secrets (`zoteroApiKey`, `oneDriveAccessToken`, `oneDriveRefreshToken`,
  *   `oneDriveTokenExpiresAt`, `oneDrivePkceCodeVerifier`, `oneDriveOAuthState`,
  *   `oneDriveOAuthStateCreatedAt`, account email/display name) are stored EXCLUSIVELY in
- *   hardware-backed Android Keystore [EncryptedSharedPreferences] (AES256_SIV + AES256_GCM).
+ *   Android Keystore-backed [EncryptedSharedPreferences] (AES256_SIV + AES256_GCM). The master
+ *   key resides in secure hardware only when the device provides it, which is what
+ *   [SecretStore.isInsideSecureHardware] reports.
  *   They are NEVER downgraded to plaintext SharedPreferences. If Keystore initialization or
  *   runtime decryption fails in a way that proves the container is lost (see
  *   [SecretFailureClassifier]), secrets stay in volatile memory only and
