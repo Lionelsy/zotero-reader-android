@@ -1014,6 +1014,50 @@ class OAuthSessionLifecycleTest {
     }
 
     @Test
+    fun lateAuthorizationCodeResponse_afterTheUsersSignOut_isDiscardedWithoutSigningIn() = runBlocking {
+        val tokenArrived = CountDownLatch(1)
+        val releaseToken = CountDownLatch(1)
+        server.dispatcher = GatedTokenDispatcher(
+            tokenBody = """{"token_type":"Bearer","expires_in":3600,"access_token":"late-access","refresh_token":"late-refresh"}""",
+            profileBody = """{"displayName":"Late Profile","mail":"late@example.com"}""",
+            tokenArrived = tokenArrived,
+            releaseToken = releaseToken
+        )
+
+        authManager.buildAuthorizeUrl("client-signout").getOrThrow()
+        val state = prefs.oneDriveOAuthState!!
+
+        try {
+            val pending = async(Dispatchers.IO) {
+                authManager.handleAuthCallbackUrl("zoterood://oauth/callback?code=late-code&state=$state")
+            }
+            assertTrue("Token exchange was not sent", tokenArrived.await(10, TimeUnit.SECONDS))
+
+            // The user signs out for good while the exchange is on the wire. The exchange holds no
+            // lock here (refreshMutex is taken only to commit), so the sign-out ends the session and
+            // advances sessionGeneration before the token response is let through.
+            assertEquals(OneDriveSignOut.SIGNED_OUT, authManager.signOutForGood())
+            releaseToken.countDown()
+
+            val result = pending.await()
+            assertTrue(result.isFailure)
+            val err = result.exceptionOrNull() as? OneDriveAuthException
+            assertNotNull(err)
+            assertEquals("session_invalidated", err!!.oauthError)
+            assertTrue(err.requiresReauth)
+
+            assertNull("Late exchange must not write an access token", prefs.oneDriveAccessToken)
+            assertNull("Late exchange must not write a refresh token", prefs.oneDriveRefreshToken)
+            assertEquals(0L, prefs.oneDriveTokenExpiresAt)
+            assertNull("Late exchange must not write profile display name", prefs.oneDriveAccountDisplayName)
+            assertNull("Late exchange must not write profile email", prefs.oneDriveAccountEmail)
+            assertFalse(authManager.accountState.value.isSignedIn)
+        } finally {
+            releaseToken.countDown()
+        }
+    }
+
+    @Test
     fun lateRefreshResponse_afterClientIdChange_isDiscardedWithoutRevivingSession() = runBlocking {
         prefs.oneDriveClientId = "client-old"
         prefs.oneDriveAccessToken = "old-access"
@@ -1664,7 +1708,7 @@ class OAuthSessionLifecycleTest {
     }
 
     @Test
-    fun aRefreshResponseThatArrivesAfterTheUsersSignOut_isDiscardedWithoutRevivingTheSession() = runBlocking {
+    fun signOutForGood_waitsForAnInFlightRefresh_thenRemovesTheTokensThatRefreshWrote() = runBlocking {
         val store = RecordingSecretStore(strings)
         val (preferences, manager) = managerOver(store)
         signInLocally(preferences)
@@ -1683,13 +1727,24 @@ class OAuthSessionLifecycleTest {
             val pending = async(Dispatchers.IO) { manager.forceRefreshAccessToken() }
             assertTrue("Refresh request was not sent", tokenArrived.await(10, TimeUnit.SECONDS))
 
-            assertEquals(OneDriveSignOut.SIGNED_OUT, manager.signOutForGood())
+            // A refresh holds refreshMutex from the token request through the commit, and ending the
+            // session waits on that same mutex. Released here, the refresh lands and commits its
+            // rotated tokens; the sign-out runs afterwards and removes what the refresh wrote. So
+            // nothing here is a discarded late response: the refresh had already finished.
             releaseToken.countDown()
+            assertEquals(OneDriveSignOut.SIGNED_OUT, manager.signOutForGood())
 
             val result = pending.await()
-            assertTrue(result.isFailure)
-            assertNull("A late refresh must not write an access token", preferences.oneDriveAccessToken)
-            assertNull("A late refresh must not write a refresh token", preferences.oneDriveRefreshToken)
+            assertTrue(
+                "the refresh completes while the sign-out waits for the mutex: ${result.exceptionOrNull()}",
+                result.isSuccess
+            )
+            assertEquals("late-refreshed-access", result.getOrThrow())
+
+            assertNull("The sign-out removes the access token the refresh wrote", preferences.oneDriveAccessToken)
+            assertNull("The sign-out removes the refresh token the refresh wrote", preferences.oneDriveRefreshToken)
+            assertEquals(0L, preferences.oneDriveTokenExpiresAt)
+            assertEquals(OneDriveScopeStatus.UNVERIFIED, preferences.oneDriveScopeStatus)
             assertFalse(manager.accountState.value.isSignedIn)
         } finally {
             releaseToken.countDown()
@@ -1749,9 +1804,10 @@ class OAuthSessionLifecycleTest {
 }
 
 /**
- * MockWebServer dispatcher that holds the `/token` response until the test has changed the
- * configured Client ID, while answering `/v1.0/me` immediately. This makes the late-response
- * race deterministic instead of timing-based.
+ * MockWebServer dispatcher that holds the `/token` response until the test counts down
+ * [releaseToken], while answering `/v1.0/me` immediately. Tests use the latch to run something
+ * else (a Client ID change, a sign-out) while the exchange is still on the wire, so the ordering
+ * of the late response against that change is deterministic instead of timing-based.
  */
 private class GatedTokenDispatcher(
     private val tokenBody: String,
