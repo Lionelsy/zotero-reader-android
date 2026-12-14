@@ -112,8 +112,10 @@ class SnackbarQueueTest {
 
         assertEquals("the same message again", 1, queued(withRetry, withRetry))
         assertEquals(
-            "same text and label, another action",
-            2,
+            // The callback itself is not part of the identity: every emission builds a new lambda,
+            // so comparing them would leave out nothing. The user sees the same line either way.
+            "the same text and label, another callback",
+            1,
             queued(withRetry, UiSnackbar("not synced", actionLabel = "Retry", action = { }))
         )
         assertEquals("same text, another label", 2, queued(withRetry, UiSnackbar("not synced", actionLabel = "Open")))
