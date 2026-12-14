@@ -113,7 +113,7 @@ class SecretStoreTransientFailureTest {
         /** A launch that fell back to memory while an encrypted container may still be on disk. */
         detachedContainer: Boolean = false,
         /** What the regular preferences say about the record that has the next launch retry. */
-        record: WipeRecord = WipeRecord.SETTLED,
+        var record: WipeRecord = WipeRecord.SETTLED,
         generalStore: GeneralPrefsStore = InMemoryGeneralPrefsStore(),
         /** The real record-keeping around the destruction, as production wires it. */
         wipe: PendingContainerWipe? = null
@@ -810,5 +810,64 @@ class SecretStoreTransientFailureTest {
 
         assertEquals(0, h.deleteAttempts)
         assertTrue(general.getBoolean(PendingContainerWipe.KEY))
+    }
+
+    @Test
+    fun aRuntimeCorruptionFoundByASnapshotSkippedKeyRefreshesTheSettingsSnapshot() {
+        // Settings renders settingsFlow, which the setters refresh. A getter that finds the
+        // container corrupt (PKCE state is not one of the keys the snapshot probes) degrades the
+        // store without going through a setter, and the snapshot used to stay as it was: encrypted
+        // storage available, no error.
+        val h = Harness(strings)
+        assertTrue(h.prefs.settingsFlow.value.isSecureStorageAvailable)
+
+        h.disk.failure = { SecurityException("Could not decrypt", AEADBadTagException("tag")) }
+        assertNull(h.prefs.oneDrivePkceCodeVerifier)
+
+        val snapshot = h.prefs.settingsFlow.value
+        assertFalse("the degraded store must not keep showing as available", snapshot.isSecureStorageAvailable)
+        assertTrue(
+            snapshot.secureStorageError.orEmpty()
+                .contains(strings.format(R.string.settings_secret_runtime_fallback, "SecurityException"))
+        )
+    }
+
+    @Test
+    fun onlyTheLatestDestructionAttemptIsDescribedInTheStatus() {
+        // The first destruction could not leave a record, so it says nothing will retry. The second
+        // one was recorded but still could not delete the master key, so it promises a retry. Both
+        // notes in the same status would contradict each other.
+        val h = Harness(strings, keyDeletionSucceeds = false, record = WipeRecord.UNRECORDED)
+        h.disk.failure = ::transientFailure
+
+        assertEquals(CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED, h.prefs.signOutOneDriveSession())
+        assertTrue(h.prefs.secureStorageError.orEmpty().contains(noRetryPromisedNote()))
+
+        h.record = WipeRecord.SETTLED
+        h.prefs.oneDriveAccessToken = "SIGNED-IN-AGAIN"
+        assertEquals(CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND, h.prefs.signOutOneDriveSession())
+
+        val status = h.prefs.secureStorageError.orEmpty()
+        assertTrue(status.contains(retryPromisedNote()))
+        assertFalse(
+            "the earlier attempt's note must not stand beside the one that replaced it",
+            status.contains(noRetryPromisedNote())
+        )
+    }
+
+    @Test
+    fun aLaunchThatOnlyHoldsSecretsInMemoryDeletesTheSignedOutTokenThere() {
+        // A launch whose Keystore never opened keeps the session in the in-memory store. Signing
+        // out must delete it there; reporting that nothing persisted is not enough.
+        val memory = InMemorySecretStore(strings)
+        memory.putString(refreshToken, "REFRESH")
+        val store = ResilientSecretStore(delegate = memory)
+        val prefs = AppPreferences.createForTesting(secretStore = store, strings = strings)
+
+        val removal = prefs.signOutOneDriveSession()
+
+        assertEquals(CredentialRemoval.NOTHING_PERSISTED, removal)
+        assertNull("the token must be deleted from the store the launch reads", store.getString(refreshToken))
+        assertNull(prefs.oneDriveRefreshToken)
     }
 }

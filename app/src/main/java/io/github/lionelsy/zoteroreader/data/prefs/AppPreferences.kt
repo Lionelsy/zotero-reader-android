@@ -82,7 +82,10 @@ data class SecretWipeResult(
     val memoryCleared: Boolean,
     /** No recoverable credential copy remains on disk (container emptied or physically deleted). */
     val diskCleared: Boolean,
-    /** True when the encrypted disk container was physically deleted (memory-only downgrade). */
+    /**
+     * True when the encrypted disk container was destroyed (memory-only downgrade): its master key
+     * is deleted, so whatever files are left on it cannot be read.
+     */
     val diskContainerDeleted: Boolean = false,
     /** Sanitized failure description; null when everything succeeded. Never contains secret values. */
     val failure: String? = null,
@@ -157,8 +160,8 @@ internal enum class WipeRecord {
  *
  * Only [keyDeleted] decides whether a saved credential can still come back: without the master key
  * whatever ciphertext is left cannot be decrypted, so a container file that refuses to go is a
- * leftover to clean up, not a risk. A missing key with the file gone is the other way round: a
- * writer that is still holding the old key in memory can put the file back, readable.
+ * leftover to clean up, not a risk. The other way round — the file gone but the key not deleted —
+ * is the one to watch: a writer that still holds the old key can put the file back, readable.
  */
 internal data class ContainerDestruction(
     /** No container file is left on disk. */
@@ -245,8 +248,8 @@ interface SecretStore {
 
     /**
      * False only while [savedSecretsMaySurviveWipe] and the disk refused the record that has the
-     * next launch destroy the container: then nothing retries by itself, and only "Clear all data"
-     * does.
+     * next launch destroy the container: then nothing retries by itself, and only the next sign-out
+     * or "Clear all data" tries the destruction again.
      */
     val wipeRetryIsRecorded: Boolean
         get() = true
@@ -450,6 +453,21 @@ internal class ResilientSecretStore(
     @Volatile
     private var lastWipeFailure: String? = null
 
+    /**
+     * The note of the latest attempt to destroy the container. A later attempt replaces it: two
+     * attempts in one run can disagree about whether anything retries, and both at once contradict
+     * each other.
+     */
+    @Volatile
+    private var lastContainerNote: String? = null
+
+    /**
+     * Called after this store has given up on the disk, so that whoever displays its state can
+     * re-read it. Null when no owner has attached: the store is usable on its own.
+     */
+    @Volatile
+    internal var onDowngradedToMemory: (() -> Unit)? = null
+
     @Volatile
     override var savedSecretsMaySurviveWipe: Boolean = unfinishedDestruction?.secretsGone == false
         private set
@@ -496,7 +514,8 @@ internal class ResilientSecretStore(
             val messages = listOfNotNull(
                 gaveUp,
                 temporarilyUnavailable,
-                lastWipeFailure
+                lastWipeFailure,
+                lastContainerNote
             )
             if (messages.isNotEmpty()) return messages.joinToString(strings[R.string.settings_secret_error_separator])
             return delegate.runtimeFailureError
@@ -592,7 +611,9 @@ internal class ResilientSecretStore(
             noteContainerSurvived()
         }
         when {
-            // Judged by the state after the call, not by what the removal alone returned.
+            // Judged by the store's state around the call, not by what the removal alone returned:
+            // this first branch needs what a later launch could read before it, the others what is
+            // left after.
             !wasPersisting && !wasSurviving -> CredentialRemoval.NOTHING_PERSISTED
             // The container survived. A later launch destroys it before it opens anything, but only
             // when the disk took the record that says so; without it the session is simply back.
@@ -617,6 +638,7 @@ internal class ResilientSecretStore(
         pending.clear()
         // Reflect only the latest wipe attempt in the error surface.
         lastWipeFailure = null
+        lastContainerNote = null
 
         var delegateCleared = true
         var delegateError: String? = null
@@ -682,7 +704,9 @@ internal class ResilientSecretStore(
             failure = failure,
             diagnostic = remediatedDiagnostic
         )
-        lastWipeFailure = failure ?: remediatedDiagnostic
+        // The two kinds are kept apart so that each shows only what its latest attempt said.
+        lastWipeFailure = if (failure == null) remediatedDiagnostic else delegateError
+        lastContainerNote = deletionError
         result
     }
 
@@ -785,14 +809,15 @@ internal class ResilientSecretStore(
         if (outcome.secretsGone) {
             diskContainerDeleted = true
             lastWipeFailure = null
+            lastContainerNote = null
         }
         return outcome.secretsGone
     }
 
     /**
      * The note for a container that survived its destruction. It promises a retry at the next
-     * launch or on clear-all only while the record of the wipe is on the disk: without it,
-     * clear-all is the only thing that tries again.
+     * launch or on clear-all only while the record of the wipe is on the disk: without it, only a
+     * sign-out or clear-all tries again.
      */
     private fun containerSurvivedNote(): String =
         if (wipeRetryIsRecorded) {
@@ -802,7 +827,8 @@ internal class ResilientSecretStore(
         }
 
     private fun noteContainerSurvived() {
-        lastWipeFailure = appendFailure(lastWipeFailure, containerSurvivedNote())
+        // Replaced, not appended: the later attempt is the one that says what is left to do.
+        lastContainerNote = containerSurvivedNote()
     }
 
     private fun appendFailure(existing: String?, addition: String): String =
@@ -850,6 +876,11 @@ internal class ResilientSecretStore(
                 }
             )
         }
+        // The state Settings shows was read before this; without this it would go on saying the
+        // encrypted store is in use. Guarded by the lock, but the monitor is reentrant and the
+        // reads it triggers take the memory fallback, so nothing is attempted again here. A refresh
+        // that fails must not turn the downgrade itself into a thrown error.
+        runCatching { onDowngradedToMemory?.invoke() }
     }
 
     companion object {
@@ -1056,6 +1087,14 @@ class AppPreferences internal constructor(
 
     private val _settingsFlow = MutableStateFlow(readSnapshot())
     val settingsFlow: StateFlow<AppSettingsSnapshot> = _settingsFlow.asStateFlow()
+
+    init {
+        // A runtime downgrade usually happens inside a getter, which does not emit by itself:
+        // without this Settings would keep showing the encrypted store as in use. Registered only
+        // after [_settingsFlow] exists: a downgrade while the first snapshot is being read is
+        // already reflected in that snapshot, which is built after the reads.
+        (activeSecretStore as? ResilientSecretStore)?.onDowngradedToMemory = ::emitSnapshot
+    }
 
     // -------------------------------------------------------------------------
     // Sensitive Credentials (EncryptedSharedPreferences / Memory-Only Fallback)
@@ -1395,10 +1434,12 @@ class AppPreferences internal constructor(
     }
 
     /**
-     * The user's own sign-out: nothing of the session may come back with a later launch. The
-     * tokens and the account identity go through [SecretStore.removeCredentials]; the expiry and
-     * the sign-in bookkeeping are ordinary removals, which may be parked, because losing them with
-     * the process costs nothing. [CredentialRemoval] says what came of it.
+     * The user's own sign-out: the session must not be left in this process alone. When the disk
+     * refuses the removal, the store gives up on the container instead of keeping the removal for
+     * itself, and [CredentialRemoval] says whether a later launch could still read the session
+     * back. The tokens and the account identity go through [SecretStore.removeCredentials]; the
+     * expiry and the sign-in bookkeeping are ordinary removals, which may be parked, because
+     * losing them with the process costs nothing.
      */
     fun signOutOneDriveSession(): CredentialRemoval {
         val removal = activeSecretStore.removeCredentials(
