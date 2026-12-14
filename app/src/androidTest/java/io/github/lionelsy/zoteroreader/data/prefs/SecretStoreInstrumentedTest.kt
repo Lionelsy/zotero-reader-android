@@ -51,6 +51,13 @@ import javax.crypto.SecretKey
  *     container's master key, and the next launch finds neither the session nor the Zotero Key.
  *  7. The record of a container destruction an earlier process did **not finish** is acted on
  *     before the next launch opens anything: the container is destroyed, not read.
+ *  8. A recorded wipe that **cannot be finished** keeps that launch off the disk: the deleted
+ *     session is not read back, and the launch after it finishes the wipe and starts over.
+ *  9. A degraded launch that could **not destroy** the container it left behind destroys it
+ *     when the user signs out, or when all data is cleared.
+ * 10. A record of a destruction that the disk **refuses to drop** keeps the launches after it off
+ *     the disk: nothing is saved where the record would have it destroyed, and once the disk
+ *     takes the write the store starts over.
  *
  * Implementation boundaries (see also [installIncompatibleMasterKey] and
  * [corruptStoredCiphertext]):
@@ -68,7 +75,10 @@ import javax.crypto.SecretKey
  *    security-crypto 1.1.0-alpha06 `Editor.remove` only encrypts the key name, with a data key the
  *    open instance holds in memory, and never goes back to the Keystore. What a removal can really
  *    be refused by is the disk, so test 6 makes the `shared_prefs` directory unwritable and gets
- *    the `commit()` that reports failure.
+ *    the `commit()` that reports failure. A master key that survives its deletion cannot be
+ *    produced either; tests 8 and 9 stand in for the destruction through the constructor that
+ *    takes one, and say so in each assertion. Test 10 needs no stand-in: with the directory
+ *    unwritable the real destruction gets the master key deleted, and only its record is refused.
  *
  * These tests deliberately delete the process-wide default master key between cases. Run this
  * class in its own instrumentation process (or in isolation); other tests that rely on the
@@ -99,6 +109,8 @@ class SecretStoreInstrumentedTest {
 
     @After
     fun removePersistentArtifacts() {
+        // In case a test died with the directory unwritable: every later test writes there.
+        File(context.applicationInfo.dataDir, "shared_prefs").setWritable(true, true)
         deletePreferencesFiles()
         deleteMasterKeyAlias()
     }
@@ -366,8 +378,16 @@ class SecretStoreInstrumentedTest {
         assertTrue("precondition: the credential is on disk", encryptedContainerExists())
 
         val sharedPrefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
-        assertTrue("precondition: the directory is writable to begin with", sharedPrefsDir.setWritable(false, false))
+        assertTrue(
+            "precondition: the disk takes a write to begin with",
+            generalPrefs().edit().putBoolean("probe", true).commit()
+        )
+        assertTrue(sharedPrefsDir.setWritable(false, false))
         val removal = try {
+            assertFalse(
+                "precondition: the disk now refuses writes",
+                generalPrefs().edit().putBoolean("probe", false).commit()
+            )
             prefs.signOutOneDriveSession()
         } finally {
             sharedPrefsDir.setWritable(true, true)
@@ -436,14 +456,213 @@ class SecretStoreInstrumentedTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // 8. A recorded wipe that cannot be finished keeps the launch off the disk
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun aRecordedWipeThatCannotBeFinished_keepsTheLaunchOffTheDisk() {
+        val prefs = newPreferences()
+        assertTrue(prefs.isSecureStorageAvailable)
+        prefs.zoteroApiKey = API_KEY
+        prefs.oneDriveRefreshToken = REFRESH_TOKEN
+        flushEncryptedContainer()
+        assertTrue(
+            "precondition: the record is on disk",
+            generalPrefs().edit().putBoolean(PendingContainerWipe.KEY, true).commit()
+        )
+
+        // A master key that survives its deletion cannot be produced on a real Keystore, so the
+        // destruction achieves nothing here, until the test lets it. Opening the container now
+        // would read the session back.
+        var destructionAchievesNothing = true
+        val launch = newPreferences(
+            standIn = { context ->
+                if (destructionAchievesNothing) ContainerDestruction(filesGone = false, keyDeleted = false)
+                else destroyContainerForReal(context)
+            }
+        )
+
+        assertFalse(
+            "a launch that could not finish the wipe must not open the container",
+            launch.isSecureStorageAvailable
+        )
+        assertNull("the session the user signed out of is not read back", launch.oneDriveRefreshToken)
+        assertNull("nor is anything else that was in the container", launch.zoteroApiKey)
+        assertTrue(
+            "the reason is on the error surface: ${launch.secureStorageError}",
+            launch.secureStorageError.orEmpty()
+                .contains(context.getString(R.string.settings_secret_pending_wipe_failed))
+        )
+        assertTrue("the record stays for the next launch", generalPrefs().getBoolean(PendingContainerWipe.KEY, false))
+        assertTrue("the container is untouched, so the next launch still has something to finish", encryptedContainerExists())
+
+        // The container the launch could not destroy is the one holding the session. Signing out
+        // destroys it as soon as the destruction can achieve anything, and that is a loss.
+        destructionAchievesNothing = false
+
+        assertEquals(
+            "the launch knew the container was still there",
+            CredentialRemoval.SAVED_CREDENTIALS_CLEARED,
+            launch.signOutOneDriveSession()
+        )
+
+        assertFalse("the container is gone", encryptedContainerExists())
+        assertFalse("and so is the master key", masterKeyAliasExists())
+        assertFalse("the record goes with it", generalPrefs().getBoolean(PendingContainerWipe.KEY, true))
+        assertTrue(
+            "the reason text now says so: ${launch.secureStorageError}",
+            launch.secureStorageError.orEmpty()
+                .contains(context.getString(R.string.settings_secret_container_deleted_note))
+        )
+
+        val next = newPreferences()
+
+        assertTrue("with nothing left to destroy, the store starts over on the disk", next.isSecureStorageAvailable)
+        assertNull(next.oneDriveRefreshToken)
+        assertNull(next.zoteroApiKey)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 9. A degraded launch that could not destroy its container destroys it on sign-out
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun aDegradedLaunchThatCouldNotDestroyItsContainer_destroysItWhenTheUserSignsOut() {
+        val healthy = newPreferences()
+        healthy.oneDriveRefreshToken = REFRESH_TOKEN
+        flushEncryptedContainer()
+        // Every further attempt to open the container fails, as with a Keystore that can no longer
+        // serve the master key ...
+        installIncompatibleMasterKey()
+        // ... and the destruction that launch attempts gets rid of nothing, until the test lets it.
+        var destructionAchievesNothing = true
+        val degraded = newPreferences(
+            standIn = { context ->
+                if (destructionAchievesNothing) ContainerDestruction(filesGone = false, keyDeleted = false)
+                else destroyContainerForReal(context)
+            }
+        )
+        assertFalse(degraded.isSecureStorageAvailable)
+        assertTrue("precondition: the container is still on disk", encryptedContainerExists())
+
+        val removal = degraded.signOutOneDriveSession()
+
+        assertEquals(
+            "the session is still in the container the launch could not destroy",
+            CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND,
+            removal
+        )
+        assertTrue(degraded.savedSecretsMaySurviveWipe)
+
+        destructionAchievesNothing = false
+        assertTrue("clearing all data retries the destruction", degraded.clearAllSecrets().isSuccess)
+        assertFalse(degraded.savedSecretsMaySurviveWipe)
+        assertFalse("the container is gone", encryptedContainerExists())
+        assertFalse("and so is the master key", masterKeyAliasExists())
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 10. A record the disk refuses to drop keeps every launch off the disk until it does
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun aRecordTheDiskRefusesToDrop_keepsTheLaunchesAfterItOffTheDisk() {
+        val prefs = newPreferences()
+        assertTrue(prefs.isSecureStorageAvailable)
+        prefs.zoteroApiKey = API_KEY
+        prefs.oneDriveRefreshToken = REFRESH_TOKEN
+        flushEncryptedContainer()
+        assertTrue(
+            "precondition: the record is on disk",
+            generalPrefs().edit().putBoolean(PendingContainerWipe.KEY, true).commit()
+        )
+
+        // The destruction succeeds and the write that drops its record does not. A launch that
+        // opened a container now would have the next one destroy everything saved into it.
+        val sharedPrefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
+        assertTrue(
+            "precondition: the disk takes a write to begin with",
+            generalPrefs().edit().putBoolean("probe", true).commit()
+        )
+        assertTrue(sharedPrefsDir.setWritable(false, false))
+        val launch = try {
+            assertFalse(
+                "precondition: the disk now refuses writes",
+                generalPrefs().edit().putBoolean("probe", false).commit()
+            )
+            newPreferences()
+        } finally {
+            sharedPrefsDir.setWritable(true, true)
+        }
+
+        assertFalse(
+            "nothing may be saved while the disk still asks for a destruction",
+            launch.isSecureStorageAvailable
+        )
+        assertNull("the session that was in the container is not read back", launch.oneDriveRefreshToken)
+        assertNull("nor is anything else that was in it", launch.zoteroApiKey)
+        assertFalse(
+            "the master key is gone, so nothing of the old container can be read",
+            masterKeyAliasExists()
+        )
+        assertTrue(
+            "the reason is on the error surface: ${launch.secureStorageError}",
+            launch.secureStorageError.orEmpty()
+                .contains(context.getString(R.string.settings_secret_pending_wipe_record_stuck))
+        )
+        assertTrue(
+            "the file on disk still carries the record",
+            generalPrefsFile().readText().contains("""name="${PendingContainerWipe.KEY}" value="true"""")
+        )
+
+        // What a new process reads is the record in the file, not the value this process keeps in
+        // memory (the refused write changed only that one).
+        assertTrue(generalPrefs().edit().putBoolean(PendingContainerWipe.KEY, true).commit())
+        val next = newPreferences()
+
+        assertTrue("with the record dropped, the store starts over on the disk", next.isSecureStorageAvailable)
+        assertNull(next.oneDriveRefreshToken)
+        assertNull(next.zoteroApiKey)
+        assertFalse(
+            "the record goes once the disk takes the write",
+            generalPrefs().getBoolean(PendingContainerWipe.KEY, true)
+        )
+        next.oneDriveRefreshToken = "signed-in-later"
+        assertEquals(
+            "a later launch does not destroy the container again",
+            "signed-in-later",
+            newPreferences().oneDriveRefreshToken
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------------
 
     private fun generalPrefs(): SharedPreferences =
         context.getSharedPreferences(AppPreferences.GENERAL_PREFS_NAME, Context.MODE_PRIVATE)
-    // ---------------------------------------------------------------------------------------
+
+    /** The regular preferences as a new process reads them; the in-memory value can differ after a refused write. */
+    private fun generalPrefsFile(): File = File(
+        context.applicationInfo.dataDir,
+        "shared_prefs/${AppPreferences.GENERAL_PREFS_NAME}.xml"
+    )
 
     private fun newPreferences(): AppPreferences = AppPreferences(context, ResourceAppStrings(context.resources))
+
+    /** Preferences whose encrypted container is destroyed by [standIn] instead of the real thing. */
+    private fun newPreferences(standIn: (Context) -> ContainerDestruction): AppPreferences =
+        AppPreferences(context, ResourceAppStrings(context.resources), standIn)
+
+    /** What the production destruction does, with this class's own helpers. */
+    private fun destroyContainerForReal(context: Context): ContainerDestruction {
+        context.deleteSharedPreferences(AppPreferences.SECRET_PREFS_NAME)
+        secretContainerFile().delete()
+        secretContainerBackupFile().delete()
+        val filesGone = !encryptedContainerExists()
+        deleteMasterKeyAlias()
+        return ContainerDestruction(filesGone = filesGone, keyDeleted = !masterKeyAliasExists())
+    }
 
     private fun secretContainerFile(): File = File(
         context.applicationInfo.dataDir,
