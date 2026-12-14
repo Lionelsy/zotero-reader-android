@@ -112,14 +112,16 @@ enum class CredentialRemoval {
     /** The removal is on the disk, and the store goes on persisting. */
     PERSISTED,
     /**
-     * The store was not persisting, and this removal changed nothing that was readable: either
-     * no container was left, or one of an earlier launch was still there and this call destroyed
-     * it (see [SecretStore.savedSecretsMaySurviveWipe]). That one was not this launch's to read.
+     * The store was not persisting and nothing readable was left behind by an earlier launch
+     * (see [SecretStore.savedSecretsMaySurviveWipe]), so this removal changed nothing that a later
+     * launch could have read.
      */
     NOTHING_PERSISTED,
     /**
-     * The removal could not be written. The store gave up on the disk and destroyed the container,
-     * so every saved credential is gone.
+     * Every saved credential is gone and has to be entered again. Either the removal could not be
+     * written and the store gave up on the disk and destroyed the container, or the store was
+     * already memory-only and this call destroyed a container of an earlier launch that could
+     * still be read. What was on it was not this launch's to read, and it is gone now.
      */
     SAVED_CREDENTIALS_CLEARED,
     /**
@@ -457,8 +459,10 @@ internal class ResilientSecretStore(
     override var wipeRetryIsRecorded: Boolean = unfinishedDestruction?.record != WipeRecord.UNRECORDED
         private set
 
-    // Not read from [unfinishedDestruction]: "Clear all data" in a launch that stayed off the disk
-    // goes through the destruction again, and that is what gives a stuck record another chance.
+    // Not read from [unfinishedDestruction]: as far as this store is concerned a launch that stayed
+    // off the disk has destroyed nothing, and "Clear all data" in it must still try while a
+    // container can be read. A record that stayed although its container is gone is left to the
+    // next launch: nothing is at stake until then.
     @Volatile
     private var diskContainerDeleted: Boolean = false
 
