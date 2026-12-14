@@ -97,6 +97,12 @@ object SecretFailureClassifier {
  * failure is retried with bounded waits and nothing is deleted in between. Only the failure path
  * pays the wait, and the total is capped at about 1.5 s because the secret store is created inside
  * a `lazy` that the UI thread may be blocked on.
+ *
+ * A launch that first has to finish a recorded container destruction
+ * ([PendingContainerWipe.finishBeforeOpening]) runs a second round of these waits before the store
+ * is created, about 3 s in all. That only happens while such a destruction keeps failing, and the
+ * app warms its preferences up on a background thread at startup, so the UI thread waits for what
+ * is left of it at most.
  */
 internal object SecretInitRetry {
     val DEFAULT_DELAYS_MS: List<Long> = listOf(150L, 400L, 1000L)

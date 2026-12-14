@@ -17,7 +17,8 @@ import javax.crypto.AEADBadTagException
 /**
  * Runtime behaviour of the resilient secret store: a possibly transient failure must never destroy
  * the container or switch the process to memory-only; a confirmed-corrupt one still does; a
- * credential the user deleted is on the disk afterwards, or nothing saved is.
+ * credential the user deleted is gone from the disk afterwards, or the store has given up on the
+ * disk and the result says whether the old credentials may still come back.
  */
 class SecretStoreTransientFailureTest {
 
@@ -111,28 +112,39 @@ class SecretStoreTransientFailureTest {
         fileDeletionSucceeds: Boolean = keyDeletionSucceeds,
         /** A launch that fell back to memory while an encrypted container may still be on disk. */
         detachedContainer: Boolean = false,
-        generalStore: GeneralPrefsStore = InMemoryGeneralPrefsStore()
+        /** What the regular preferences say about the record that has the next launch retry. */
+        record: WipeRecord = WipeRecord.SETTLED,
+        generalStore: GeneralPrefsStore = InMemoryGeneralPrefsStore(),
+        /** The real record-keeping around the destruction, as production wires it. */
+        wipe: PendingContainerWipe? = null
     ) {
         val disk = FlakyDiskStore(strings)
         var deleteAttempts = 0
         var keyDeletionSucceeds = keyDeletionSucceeds
+
+        /** The destruction itself blows up, before anyone can tell what it achieved. */
+        var deleterThrows = false
+        private val destroy: () -> ContainerDestruction = {
+            deleteAttempts++
+            if (deleterThrows) throw IOException("deleteSharedPreferences failed")
+            // Stands in for removing the container's master key: nothing written on it can be
+            // decrypted afterwards. `this.` matters: the bare name is the constructor parameter,
+            // frozen at launch.
+            if (this.keyDeletionSucceeds) {
+                disk.disk.clear()
+                disk.diskLongs.clear()
+            }
+            ContainerDestruction(
+                filesGone = this.keyDeletionSucceeds && fileDeletionSucceeds,
+                keyDeleted = this.keyDeletionSucceeds,
+                record = record
+            )
+        }
         val store = ResilientSecretStore(
             delegate = if (detachedContainer) InMemorySecretStore(strings) else disk,
-            deleteDiskContainer = {
-                deleteAttempts++
-                // Stands in for removing the container's master key: nothing written on it can be
-                // decrypted afterwards. `this.` matters: the bare name is the constructor parameter,
-                // frozen at launch.
-                if (this.keyDeletionSucceeds) {
-                    disk.disk.clear()
-                    disk.diskLongs.clear()
-                }
-                ContainerDestruction(
-                    filesGone = this.keyDeletionSucceeds && fileDeletionSucceeds,
-                    keyDeleted = this.keyDeletionSucceeds
-                )
-            },
-            hasDetachedDiskContainer = detachedContainer
+            deleteDiskContainer = wipe?.let { { it.recorded(destroy) } } ?: destroy,
+            // What the launch that fell back to memory left behind: a container that can still be read.
+            unfinishedDestruction = if (detachedContainer) ContainerDestruction(filesGone = false, keyDeleted = false) else null
         )
         val prefs = AppPreferences.createForTesting(
             secretStore = store,
@@ -146,8 +158,11 @@ class SecretStoreTransientFailureTest {
     private fun forcedWipeMessage(appStrings: AppStrings = strings): String =
         appStrings.format(R.string.settings_secret_removal_forced_wipe, "ProviderException")
 
-    private fun forcedWipeLeftBehindMessage(appStrings: AppStrings = strings): String =
-        appStrings.format(R.string.settings_secret_removal_forced_wipe_left_behind, "ProviderException")
+    private fun retryPromisedNote(appStrings: AppStrings = strings): String =
+        appStrings[R.string.settings_secret_container_destroy_failed_retry]
+
+    private fun noRetryPromisedNote(appStrings: AppStrings = strings): String =
+        appStrings[R.string.settings_secret_container_destroy_failed_unrecorded]
 
     private fun commitRefusedMessage(appStrings: AppStrings = strings): String =
         appStrings.format(R.string.settings_secret_removal_forced_wipe, "IOException")
@@ -472,17 +487,21 @@ class SecretStoreTransientFailureTest {
     }
 
     @Test
-    fun signingOutWhileALaunchLeftAContainerBehindDestroysIt() {
+    fun signingOutWhileALaunchLeftAContainerBehindDestroysIt_andSaysTheSavedCredentialsAreGone() {
         // The launch fell back to memory and could not delete the container. The session in that
-        // container is the one the user is signing out of.
+        // container is the one the user is signing out of, and the Zotero Key in it would have been
+        // back with the next launch. Destroying it now is a loss the user has to hear about.
         val h = Harness(strings, detachedContainer = true)
         h.disk.disk[refreshToken] = "REFRESH"
+        h.disk.disk["zotero_api_key"] = "SAVED-KEY"
+        assertTrue(h.store.savedSecretsMaySurviveWipe)
 
         val removal = h.prefs.signOutOneDriveSession()
 
-        assertEquals("nothing was persisted in this launch; the container is simply gone now", CredentialRemoval.NOTHING_PERSISTED, removal)
+        assertEquals(CredentialRemoval.SAVED_CREDENTIALS_CLEARED, removal)
         assertEquals(1, h.deleteAttempts)
-        assertFalse("nothing of the detached container survives", h.disk.disk.containsKey(refreshToken))
+        assertTrue("nothing of the detached container survives", h.disk.disk.isEmpty())
+        assertFalse(h.store.savedSecretsMaySurviveWipe)
     }
 
     @Test
@@ -508,9 +527,9 @@ class SecretStoreTransientFailureTest {
         assertEquals(CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND, removal)
         assertTrue("the credential may still be on disk", h.store.savedSecretsMaySurviveWipe)
         val status = h.prefs.secureStorageError.orEmpty()
-        assertTrue(status.contains(forcedWipeLeftBehindMessage()))
-        assertFalse("nothing has to be entered again while the old credentials can still come back", status.contains(forcedWipeMessage()))
-        assertTrue(status.contains(strings[R.string.settings_secret_container_destroy_failed_retry]))
+        assertTrue("the Zotero Key cannot be read in this run, so it has to be entered again", status.contains(forcedWipeMessage()))
+        assertTrue(status.contains(retryPromisedNote()))
+        assertFalse(status.contains(noRetryPromisedNote()))
         assertEquals(1, h.deleteAttempts)
 
         h.keyDeletionSucceeds = true
@@ -519,10 +538,57 @@ class SecretStoreTransientFailureTest {
         assertFalse(h.store.savedSecretsMaySurviveWipe)
         val after = h.prefs.secureStorageError.orEmpty()
         assertTrue("now the saved credentials are really gone", after.contains(forcedWipeMessage()))
-        // The other wording is a prefix of this one, so look at the status as a whole.
-        assertFalse(
-            after.split(strings[R.string.settings_secret_error_separator]).contains(forcedWipeLeftBehindMessage())
-        )
+        assertFalse("and nothing is left to retry", after.contains(retryPromisedNote()))
+    }
+
+    @Test
+    fun aSurvivingContainerWhoseRecordCouldNotBeWritten_isReportedAsOneNothingWillRetry() {
+        // Nothing makes the next launch destroy it. The removal must not be reported as one whose
+        // session will be dealt with, and the status must not say the next launch will.
+        val h = Harness(strings, keyDeletionSucceeds = false, record = WipeRecord.UNRECORDED)
+        h.disk.disk[refreshToken] = "REFRESH"
+        h.disk.failure = ::transientFailure
+
+        val removal = h.prefs.signOutOneDriveSession()
+
+        assertEquals(CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED, removal)
+        assertFalse(h.prefs.wipeRetryIsRecorded)
+        val status = h.prefs.secureStorageError.orEmpty()
+        assertFalse(status.contains(retryPromisedNote()))
+        assertTrue(status.endsWith(noRetryPromisedNote()))
+    }
+
+    @Test
+    fun aContainerWhoseDestructionThrew_isTreatedAsReadableAndUnrecorded() {
+        // Nothing is known about such an attempt: not whether the container can be read, not
+        // whether a record of it exists. Neither may be assumed in the app's favour.
+        val h = Harness(strings)
+        h.deleterThrows = true
+        h.disk.disk[refreshToken] = "REFRESH"
+        h.disk.failure = ::transientFailure
+
+        val removal = h.prefs.signOutOneDriveSession()
+
+        assertEquals(CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED, removal)
+        assertTrue(h.store.savedSecretsMaySurviveWipe)
+        assertFalse(h.store.wipeRetryIsRecorded)
+        assertTrue(h.prefs.secureStorageError.orEmpty().endsWith(noRetryPromisedNote()))
+    }
+
+    @Test
+    fun aRecordThatWouldNotGo_isStuckOnlyWhileTheContainerIsGone() {
+        // The disk refused to drop the record after a destruction that succeeded. Nothing can be
+        // read back, so this is not a credential that survives; the record itself is a launch's
+        // problem, and the store must not report the session as one that may come back.
+        val h = Harness(strings, record = WipeRecord.STALE)
+        h.disk.disk[refreshToken] = "REFRESH"
+        h.disk.refusesCredentialCommits = true
+
+        val removal = h.prefs.signOutOneDriveSession()
+
+        assertEquals(CredentialRemoval.SAVED_CREDENTIALS_CLEARED, removal)
+        assertFalse(h.store.savedSecretsMaySurviveWipe)
+        assertTrue(h.store.wipeRetryIsRecorded)
     }
 
     @Test
@@ -538,7 +604,11 @@ class SecretStoreTransientFailureTest {
         assertEquals("each sign-out tries the destruction again", 2, h.deleteAttempts)
 
         h.keyDeletionSucceeds = true
-        assertEquals(CredentialRemoval.NOTHING_PERSISTED, h.prefs.signOutOneDriveSession())
+        assertEquals(
+            "the sign-out that finally destroys the container is the one that cost the saved credentials",
+            CredentialRemoval.SAVED_CREDENTIALS_CLEARED,
+            h.prefs.signOutOneDriveSession()
+        )
         assertEquals("and the one that succeeds is the last", 3, h.deleteAttempts)
 
         assertEquals(CredentialRemoval.NOTHING_PERSISTED, h.prefs.signOutOneDriveSession())
@@ -689,9 +759,48 @@ class SecretStoreTransientFailureTest {
     }
 
     @Test
-    fun clearAllKeepsTheRecordOfADestructionItCouldNotFinish() {
-        // The next launch needs it to destroy the container before it opens anything. It is not
-        // an account identifier, so clearing all data leaves it alone.
+    fun clearingAllDataLeavesTheRecordOfADestructionItCannotFinish() {
+        // The launch stayed off the disk because of the record, and is memory-only. The next launch
+        // needs the record to destroy the container before it opens anything; it is not an account
+        // identifier, so only a destruction that succeeds may remove it, and this one does not.
+        val general = InMemoryGeneralPrefsStore()
+        val wipe = PendingContainerWipe(general, sleep = {})
+        general.putBooleanDurable(PendingContainerWipe.KEY, true)
+        val h = Harness(
+            strings,
+            keyDeletionSucceeds = false,
+            detachedContainer = true,
+            generalStore = general,
+            wipe = wipe
+        )
+        h.disk.disk["zotero_api_key"] = "SAVED-KEY"
+
+        val result = h.prefs.clearAllSecrets()
+
+        assertFalse("the container is still readable", result.isSuccess)
+        assertEquals(1, h.deleteAttempts)
+        assertTrue("the next launch tries again", general.getBoolean(PendingContainerWipe.KEY))
+    }
+
+    @Test
+    fun clearingAllDataDropsTheRecordOnceTheContainerIsDestroyed() {
+        val general = InMemoryGeneralPrefsStore()
+        val wipe = PendingContainerWipe(general, sleep = {})
+        general.putBooleanDurable(PendingContainerWipe.KEY, true)
+        val h = Harness(strings, detachedContainer = true, generalStore = general, wipe = wipe)
+        h.disk.disk["zotero_api_key"] = "SAVED-KEY"
+
+        assertTrue(h.prefs.clearAllSecrets().isSuccess)
+
+        assertTrue("nothing of the container survives", h.disk.disk.isEmpty())
+        assertFalse("nothing is left to finish, so no launch has to try again", general.getBoolean(PendingContainerWipe.KEY))
+    }
+
+    @Test
+    fun clearAllOfAHealthyStoreDoesNotTouchTheRecord() {
+        // The store is open and persisting, so clear-all has no container to destroy. Whatever it
+        // does to the regular preferences must not reach the record: that is for launches that
+        // could not open the store, and for the destruction alone to remove.
         val general = InMemoryGeneralPrefsStore()
         general.putBooleanDurable(PendingContainerWipe.KEY, true)
         val h = Harness(strings, generalStore = general)
@@ -699,6 +808,7 @@ class SecretStoreTransientFailureTest {
 
         assertTrue(h.prefs.clearAllSecrets().isSuccess)
 
+        assertEquals(0, h.deleteAttempts)
         assertTrue(general.getBoolean(PendingContainerWipe.KEY))
     }
 }

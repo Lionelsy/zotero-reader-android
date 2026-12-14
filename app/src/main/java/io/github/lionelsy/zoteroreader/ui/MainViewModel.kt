@@ -857,20 +857,31 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
  * the button in Settings is a deletion the user asked for, and only that one may cost the saved
  * credentials when the secure store cannot write it. The plain confirmation is the whole truth
  * only while the store kept persisting. When it had to give that up, the Zotero Key will be asked
- * for again, and the notice stays on screen until it is dismissed, ahead of whatever else is
- * waiting: it is the only place that says so, and the storage diagnostics in Settings do not
- * survive a restart.
+ * for again, the sign-out may even come back with the next launch, and the notice stays on screen
+ * until it is dismissed, ahead of whatever else is waiting: it is the only place that says so at
+ * the moment, and the storage diagnostics in Settings do not survive a restart.
  */
 internal suspend fun signOutOneDriveFromSettings(
     auth: OneDriveAuthService,
     strings: AppStrings
 ): UiSnackbar {
-    val message = when (auth.signOutForGood()) {
+    val outcome = auth.signOutForGood()
+    val template = when (outcome) {
         OneDriveSignOut.SIGNED_OUT -> return UiSnackbar(strings[R.string.viewmodel_onedrive_signed_out])
         OneDriveSignOut.SAVED_CREDENTIALS_CLEARED -> R.string.viewmodel_onedrive_signed_out_storage_cleared
         OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND -> R.string.viewmodel_onedrive_signed_out_storage_left_behind
+        OneDriveSignOut.SAVED_CREDENTIALS_LEFT_UNRECORDED ->
+            R.string.viewmodel_onedrive_signed_out_storage_left_unrecorded
     }
-    return UiSnackbar(message = strings[message], persistent = true, mustRead = true)
+    // The last two differ only in what the next launch will do, which is whether the disk took the
+    // record of the wipe. A retry is promised only while that is known to be on the disk.
+    val retry = when (outcome) {
+        OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND -> R.string.viewmodel_onedrive_sign_out_retry_promised
+        OneDriveSignOut.SAVED_CREDENTIALS_LEFT_UNRECORDED -> R.string.viewmodel_onedrive_sign_out_retry_not_promised
+        else -> null
+    }
+    val message = if (retry != null) strings.format(template, strings[retry]) else strings[template]
+    return UiSnackbar(message = message, persistent = true, mustRead = true)
 }
 
 /**

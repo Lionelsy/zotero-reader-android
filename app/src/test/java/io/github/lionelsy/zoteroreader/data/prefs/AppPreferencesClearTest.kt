@@ -33,14 +33,14 @@ import java.util.concurrent.atomic.AtomicInteger
  *    [SecretWipeResult.diagnostic] / [AppPreferences.lastSecretWipeFailure].
  *  - The degraded-init construction from `initStores`' second catch
  *    (`AppPreferences.kt:1167-1199`: `ResilientSecretStore(InMemorySecretStore(),
- *    deleteDiskContainer, hasDetachedDiskContainer = true)`) must still delete the leftover
+ *    deleteDiskContainer, unfinishedDestruction = <a container that survived>)`) must still delete the leftover
  *    container on the next clear.
  *
  * [AppPreferences.createForTesting] deliberately passes `deleteDiskContainer = null`, so the
  * deletion callback cannot be observed through the public factory. These tests instantiate the
  * real (file-private) `ResilientSecretStore` through reflection *only* to inject a recording
  * deleter; every assertion still runs against the production implementation, and the primary
- * constructor signature (`SecretStore, Function0<ContainerDestruction>, boolean`) is the one emitted for
+ * constructor signature (`SecretStore, Function0<ContainerDestruction>, ContainerDestruction`) is the one emitted for
  * `AppPreferences.kt:255-267`.
  */
 class AppPreferencesClearTest {
@@ -63,12 +63,13 @@ class AppPreferencesClearTest {
     private fun newResilientSecretStore(
         delegate: SecretStore,
         deleteDiskContainer: (() -> ContainerDestruction)?,
-        hasDetachedDiskContainer: Boolean
+        /** What the launch that fell back to memory left behind, or null for an open store. */
+        unfinishedDestruction: ContainerDestruction?
     ): SecretStore {
         val type = Class.forName("io.github.lionelsy.zoteroreader.data.prefs.ResilientSecretStore")
         val constructor = type.declaredConstructors.single { it.parameterCount == 3 }
         constructor.isAccessible = true
-        return constructor.newInstance(delegate, deleteDiskContainer, hasDetachedDiskContainer) as SecretStore
+        return constructor.newInstance(delegate, deleteDiskContainer, unfinishedDestruction) as SecretStore
     }
 
     /**
@@ -136,7 +137,7 @@ class AppPreferencesClearTest {
                 deletionAttempts.incrementAndGet()
                 if (deletionSucceeds) destroyed() else notDestroyed()
             },
-            hasDetachedDiskContainer = false
+            unfinishedDestruction = null
         )
         val prefs = AppPreferences.createForTesting(secretStore = resilient, strings = strings)
 
@@ -147,11 +148,11 @@ class AppPreferencesClearTest {
         assertNotNull(prefs.secureStorageError)
         assertTrue(
             "a failed container deletion must reach the settings error surface",
-            prefs.secureStorageError.orEmpty().contains(strings[R.string.settings_secret_container_destroy_failed])
+            prefs.secureStorageError.orEmpty().contains(strings[R.string.settings_secret_container_destroy_failed_retry])
         )
         assertTrue(
             prefs.settingsFlow.value.secureStorageError.orEmpty()
-                .contains(strings[R.string.settings_secret_container_destroy_failed])
+                .contains(strings[R.string.settings_secret_container_destroy_failed_retry])
         )
 
         prefs.zoteroApiKey = "MEMORY-ONLY-KEY"
@@ -186,7 +187,7 @@ class AppPreferencesClearTest {
                 deletionAttempts.incrementAndGet()
                 notDestroyed()
             },
-            hasDetachedDiskContainer = false
+            unfinishedDestruction = null
         )
         val prefs = AppPreferences.createForTesting(secretStore = resilient, strings = strings)
         prefs.zoteroApiKey = "MEMORY-ONLY-KEY"
@@ -199,12 +200,12 @@ class AppPreferencesClearTest {
         assertFalse(result.diskCleared)
         assertFalse(result.diskContainerDeleted)
         assertNotNull(result.failure)
-        assertTrue(result.failure.orEmpty().contains(strings[R.string.settings_secret_container_destroy_failed]))
+        assertTrue(result.failure.orEmpty().contains(strings[R.string.settings_secret_container_destroy_failed_retry]))
         assertEquals(result.failure, prefs.lastSecretWipeFailure)
         assertEquals("the failure must be kept as the last wipe result", result, prefs.lastSecretWipeResult)
         assertTrue(
             prefs.settingsFlow.value.secureStorageError.orEmpty()
-                .contains(strings[R.string.settings_secret_container_destroy_failed])
+                .contains(strings[R.string.settings_secret_container_destroy_failed_retry])
         )
         assertNull("memory is still cleared even when the disk container survives", prefs.zoteroApiKey)
     }
@@ -222,7 +223,7 @@ class AppPreferencesClearTest {
                 deletionAttempts.incrementAndGet()
                 destroyed()
             },
-            hasDetachedDiskContainer = true
+            unfinishedDestruction = notDestroyed()
         )
         val prefs = AppPreferences(
             secretStore = resilient,
@@ -254,7 +255,7 @@ class AppPreferencesClearTest {
         val resilient = newResilientSecretStore(
             delegate = InMemorySecretStore(strings),
             deleteDiskContainer = { notDestroyed() },
-            hasDetachedDiskContainer = true
+            unfinishedDestruction = notDestroyed()
         )
         val prefs = AppPreferences(
             secretStore = resilient,
@@ -271,12 +272,12 @@ class AppPreferencesClearTest {
         assertFalse(result.isSuccess)
         assertFalse(result.diskCleared)
         assertNotNull(result.failure)
-        assertTrue(result.failure.orEmpty().contains(strings[R.string.settings_secret_container_destroy_failed]))
+        assertTrue(result.failure.orEmpty().contains(strings[R.string.settings_secret_container_destroy_failed_retry]))
         assertEquals(result.failure, prefs.lastSecretWipeFailure)
         assertEquals("the failure must be kept as the last wipe result", result, prefs.lastSecretWipeResult)
         assertTrue(
             prefs.settingsFlow.value.secureStorageError.orEmpty()
-                .contains(strings[R.string.settings_secret_container_destroy_failed])
+                .contains(strings[R.string.settings_secret_container_destroy_failed_retry])
         )
     }
 
@@ -294,7 +295,7 @@ class AppPreferencesClearTest {
                 deletionAttempts.incrementAndGet()
                 destroyed()
             },
-            hasDetachedDiskContainer = false
+            unfinishedDestruction = null
         )
         val prefs = AppPreferences.createForTesting(secretStore = resilient, strings = strings)
         prefs.zoteroApiKey = "KEY-ON-DISK"

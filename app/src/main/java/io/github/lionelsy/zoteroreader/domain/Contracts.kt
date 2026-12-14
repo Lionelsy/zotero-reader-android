@@ -311,7 +311,11 @@ data class OneDriveAccountInfo(
 
 /** What came of the user's own sign-out, see [OneDriveAuthService.signOutForGood]. */
 enum class OneDriveSignOut {
-    /** The session is gone from the secure store, which goes on persisting. */
+    /**
+     * The session is gone from the store in use, and no saved credential has to be entered again
+     * because of this sign-out. The store may or may not go on persisting: a launch that is already
+     * memory-only reports a sign-out too.
+     */
     SIGNED_OUT,
 
     /**
@@ -325,7 +329,15 @@ enum class OneDriveSignOut {
      * launch destroys it before it opens anything; until that succeeds, the deleted session may
      * still be read back.
      */
-    SAVED_CREDENTIALS_LEFT_BEHIND
+    SAVED_CREDENTIALS_LEFT_BEHIND,
+
+    /**
+     * The store gave up on the disk, the container on it could not be destroyed, and the disk
+     * refused the record that has later launches destroy it. Nothing retries by itself: a later
+     * launch opens the container and reads the deleted session back, unless all data is cleared
+     * first.
+     */
+    SAVED_CREDENTIALS_LEFT_UNRECORDED
 }
 
 /**

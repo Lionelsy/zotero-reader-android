@@ -102,7 +102,10 @@
     <string name="viewmodel_onedrive_client_id_required">请先填写 Azure 应用 ID</string>
     <string name="viewmodel_onedrive_signed_out">已退出 OneDrive 账号</string>
     <string name="viewmodel_onedrive_signed_out_storage_cleared">已退出 OneDrive 账号。安全存储当时出错，这次删除没能保存，应用已改为只用内存：已保存的凭据（包括 Zotero Key）需要重新输入。详情见设置页「阅读、缓存与安全」的存储诊断</string>
-    <string name="viewmodel_onedrive_signed_out_storage_left_behind">已退出 OneDrive 账号。安全存储当时出错，这次删除没能保存，磁盘上已保存的凭据也还没能彻底清除：下次启动时应用会先再试一次。如果之后 OneDrive 仍显示为已登录，请执行「清除全部数据」。详情见设置页「阅读、缓存与安全」的存储诊断</string>
+    <string name="viewmodel_onedrive_signed_out_storage_left_behind">已退出 OneDrive 账号。安全存储当时出错，这次删除没能保存，应用已改为只用内存，已保存的凭据（包括 Zotero Key）需要重新输入。磁盘上的旧凭据还没能彻底清除，已退出的登录可能再次出现：请执行「清除全部数据」把它删掉；%1$s。详情见设置页「阅读、缓存与安全」的存储诊断</string>
+    <string name="viewmodel_onedrive_sign_out_retry_promised">下次启动时应用也会先再试一次</string>
+    <string name="viewmodel_onedrive_signed_out_storage_left_unrecorded">已退出 OneDrive 账号。安全存储当时出错，这次删除没能保存，应用已改为只用内存，已保存的凭据（包括 Zotero Key）需要重新输入。磁盘上的旧凭据还没能彻底清除，应用也没能记下这件事，%1$s，已退出的登录很可能再次出现：请执行「清除全部数据」把它删掉。详情见设置页「阅读、缓存与安全」的存储诊断</string>
+    <string name="viewmodel_onedrive_sign_out_retry_not_promised">下次启动不一定会自动再试</string>
 
     <!-- 导入配置的前置条件 -->
     <string name="viewmodel_config_import_blocked_sync">同步进行中，完成后再导入配置</string>

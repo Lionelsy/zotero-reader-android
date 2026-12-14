@@ -855,6 +855,8 @@ class OneDriveAuthManager(
                             CredentialRemoval.SAVED_CREDENTIALS_CLEARED -> OneDriveSignOut.SAVED_CREDENTIALS_CLEARED
                             CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND ->
                                 OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND
+                            CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED ->
+                                OneDriveSignOut.SAVED_CREDENTIALS_LEFT_UNRECORDED
                         }
                     }
                 }
@@ -871,7 +873,12 @@ class OneDriveAuthManager(
                 }
                 _accountState.value = OneDriveAccountInfo(isSignedIn = false)
                 when {
-                    prefs.savedSecretsMaySurviveWipe -> OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND
+                    // Read after the failure, the way the removal's own result is judged by the
+                    // state it left: whether a container can still be read, and whether a later
+                    // launch is told to destroy it.
+                    prefs.savedSecretsMaySurviveWipe && prefs.wipeRetryIsRecorded ->
+                        OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND
+                    prefs.savedSecretsMaySurviveWipe -> OneDriveSignOut.SAVED_CREDENTIALS_LEFT_UNRECORDED
                     wasPersisting && !prefs.isSecureStorageAvailable -> OneDriveSignOut.SAVED_CREDENTIALS_CLEARED
                     else -> OneDriveSignOut.SIGNED_OUT
                 }

@@ -25,6 +25,9 @@ class PendingContainerWipeTest {
         private val queued = HashMap<String, Boolean>()
         var refusesDurableWrites = false
 
+        /** Refuses only the write that drops the record; a real `commit()` leaves the old file then. */
+        var refusesClearingTheRecord = false
+
         fun nextLaunch(): QueueingGeneralStore =
             QueueingGeneralStore().also { next -> next.disk.putAll(disk) }
 
@@ -36,7 +39,13 @@ class PendingContainerWipeTest {
         }
 
         override fun putBooleanDurable(key: String, value: Boolean): Boolean {
-            if (refusesDurableWrites) return false
+            val clearingIsRefused = refusesClearingTheRecord && key == PendingContainerWipe.KEY && !value
+            if (refusesDurableWrites || clearingIsRefused) {
+                // The way a write that did not reach the disk leaves things: this process already
+                // sees the new value, the file on disk keeps the old one.
+                queued[key] = value
+                return false
+            }
             disk[key] = value
             queued.remove(key)
             return true
@@ -93,6 +102,8 @@ class PendingContainerWipeTest {
         val outcome = wipe.recorded { ContainerDestruction(filesGone = false, keyDeleted = true) }
 
         assertTrue(outcome.secretsGone)
+        assertEquals(WipeRecord.SETTLED, outcome.record)
+        assertTrue(outcome.finished)
         assertFalse(
             "nothing can be read back any more, so no later launch has to try again",
             general.nextLaunch().getBoolean(PendingContainerWipe.KEY, true)
@@ -112,12 +123,41 @@ class PendingContainerWipeTest {
         }
 
         assertFalse(outcome.secretsGone)
+        assertEquals("the next launch knows to try again", WipeRecord.SETTLED, outcome.record)
         assertTrue(general.nextLaunch().getBoolean(PendingContainerWipe.KEY))
     }
 
     @Test
+    fun aRecordThatCouldNotBeWrittenEitherTime_isReportedAsNotOnTheDisk() {
+        // The one state nothing gets out of by itself: the container can still be read, and no
+        // launch knows it has to destroy it. Whoever shows the status must not promise a retry.
+        val general = QueueingGeneralStore().apply { refusesDurableWrites = true }
+        val wipe = PendingContainerWipe(general, sleep = {})
+
+        val outcome = wipe.recorded { ContainerDestruction(filesGone = true, keyDeleted = false) }
+
+        assertFalse(outcome.secretsGone)
+        assertEquals(WipeRecord.UNRECORDED, outcome.record)
+        assertFalse(outcome.finished)
+        assertFalse(general.nextLaunch().getBoolean(PendingContainerWipe.KEY))
+    }
+
+    @Test
+    fun anAttemptThatThrowsWhileTheRecordIsRefused_isReportedAsNotOnTheDiskToo() {
+        // The record must be right even for an attempt that did not get to its end: a launch that
+        // is told "recorded" would promise a retry that never comes.
+        val general = QueueingGeneralStore().apply { refusesDurableWrites = true }
+        val wipe = PendingContainerWipe(general, sleep = {})
+
+        val outcome = wipe.recorded { throw IOException("deleteSharedPreferences failed") }
+
+        assertFalse(outcome.secretsGone)
+        assertEquals(WipeRecord.UNRECORDED, outcome.record)
+    }
+
+    @Test
     fun aRecordedWipeIsFinishedBeforeTheLaunchOpensAnything() {
-        val (_, wipe) = launchWithAPendingWipe()
+        val (general, wipe) = launchWithAPendingWipe()
         var attempts = 0
 
         val unfinished = wipe.finishBeforeOpening {
@@ -128,6 +168,7 @@ class PendingContainerWipeTest {
         assertNull("the launch may open the store", unfinished)
         assertEquals(1, attempts)
         assertFalse("a finished wipe is not done again", wipe.isRecorded)
+        assertFalse("and the next launch does not find a record either", general.nextLaunch().getBoolean(PendingContainerWipe.KEY, true))
     }
 
     @Test
@@ -147,6 +188,7 @@ class PendingContainerWipeTest {
         assertNull(unfinished)
         assertEquals(3, attempts)
         assertEquals(listOf(150L, 400L), waits)
+        assertFalse("the record goes with the wipe it finished", general.nextLaunch().getBoolean(PendingContainerWipe.KEY, true))
     }
 
     @Test
@@ -164,9 +206,62 @@ class PendingContainerWipeTest {
 
         assertNotNull(unfinished)
         assertFalse(unfinished!!.secretsGone)
+        assertEquals("the record of it is on the disk, so the next launch tries again", WipeRecord.SETTLED, unfinished.record)
         assertEquals("one attempt and one after each wait, then the launch gives up for now", 4, attempts)
         assertEquals(listOf(150L, 400L, 1000L), waits)
         assertTrue("the next launch tries again", general.nextLaunch().getBoolean(PendingContainerWipe.KEY))
+    }
+
+    @Test
+    fun aRecordThatCouldNotBeClearedKeepsTheLaunchOffTheDisk() {
+        // The container is gone, but the disk still says it has to be destroyed. A launch that
+        // opened a container now would have the next one delete everything saved into it.
+        val waits = mutableListOf<Long>()
+        val (general, wipe) = launchWithAPendingWipe(sleep = { waits += it })
+        general.refusesClearingTheRecord = true
+        var attempts = 0
+
+        val unfinished = wipe.finishBeforeOpening {
+            attempts++
+            ContainerDestruction(filesGone = true, keyDeleted = true)
+        }
+
+        assertNotNull("the launch must not open a container while the disk still asks for a destruction", unfinished)
+        assertTrue(unfinished!!.secretsGone)
+        assertEquals(WipeRecord.STALE, unfinished.record)
+        assertFalse(unfinished.finished)
+        assertEquals("clearing the record is tried again after each wait", 4, attempts)
+        assertEquals(listOf(150L, 400L, 1000L), waits)
+        assertTrue("the next launch finds the record and tries again", general.nextLaunch().getBoolean(PendingContainerWipe.KEY))
+        assertFalse(
+            "which this process cannot see: the value in memory is the one the disk refused",
+            wipe.isRecorded
+        )
+    }
+
+    @Test
+    fun onceTheDiskTakesTheWriteAgain_aNewLaunchClearsTheRecordAndProceeds() {
+        val (general, wipe) = launchWithAPendingWipe(sleep = {})
+        general.refusesClearingTheRecord = true
+        assertNotNull(wipe.finishBeforeOpening { ContainerDestruction(filesGone = true, keyDeleted = true) })
+
+        // The launch that could not clear the record has made up its mind and stays off the disk;
+        // this process even believes the record is gone, because the refused write changed only
+        // what is in memory. What matters is the next process, which reads the file.
+        assertNull(
+            "this process sees the value the disk refused, and has nothing left to do",
+            wipe.finishBeforeOpening { throw AssertionError("the record is not there as far as this process knows") }
+        )
+        val nextProcess = general.nextLaunch()
+        assertTrue("the file still carries the record", nextProcess.getBoolean(PendingContainerWipe.KEY))
+
+        val nextLaunch = PendingContainerWipe(nextProcess, sleep = {})
+
+        assertNull(
+            "nothing is left to destroy, and the disk takes the write",
+            nextLaunch.finishBeforeOpening { ContainerDestruction(filesGone = true, keyDeleted = true) }
+        )
+        assertFalse("so the launch after that finds no record", nextProcess.nextLaunch().getBoolean(PendingContainerWipe.KEY, true))
     }
 
     @Test
