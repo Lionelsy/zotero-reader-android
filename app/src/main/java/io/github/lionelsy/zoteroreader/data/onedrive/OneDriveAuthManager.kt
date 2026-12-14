@@ -69,12 +69,17 @@ class OneDriveAuthException(
  *   `handleAuthCallbackUrl` validation/exchange path and the same atomic one-time consumption, so
  *   it cannot be used to bypass state/TTL checks.
  * - Tokens, refresh token, profile and pending PKCE state are bound to the Azure application
- *   (client) ID that issued them. When the configured ID changes, that material is cleared before
- *   it can be used; re-saving the same ID keeps the session. Exchanges and refreshes capture a
+ *   (client) ID that issued them. Within one process, when the configured ID changes, that
+ *   material is cleared before it can be used; re-saving the same ID keeps the session.
+ *   The binding lives in memory only: startup takes whatever session material is stored to belong
+ *   to the ID configured then, so a change saved before the previous process ended is not detected
+ *   by the next launch, which can still use an unexpired access token and pass the pre-check for
+ *   a pending callback still within its TTL, under the new ID. Exchanges and refreshes capture a
  *   session generation before their network call and discard the result if the generation moved
  *   (clear-all/sign-out, cancel, new authorization attempt) or the Client ID changed meanwhile.
- *   The one exception is [adoptRestoredSession]: credentials an imported backup just wrote are
- *   adopted under the backup's Client ID, so the restored sign-in is usable in the same process.
+ *   The one exception to that invalidation is [adoptRestoredSession]: credentials an imported
+ *   backup just wrote are adopted under the backup's Client ID, so the restored sign-in is usable
+ *   in the same process.
  * - A token response whose `scope` reports anything beyond the three requested read-only scopes
  *   (`Files.Read`, `User.Read`, `offline_access`) is a broader grant: any write permission,
  *   `Files.ReadWrite*`, `Sites.*`, `*.All`, or any other permission the app did not ask for. Such a

@@ -856,10 +856,12 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
  * This goes through [OneDriveAuthService.signOutForGood], never through plain `signOut()`: only
  * the button in Settings is a deletion the user asked for, and only that one may cost the saved
  * credentials when the secure store cannot write it. The plain confirmation is the whole truth
- * only while the store kept persisting. When it had to give that up, the Zotero Key will be asked
- * for again, the sign-out may even come back with the next launch, and the notice stays on screen
- * until it is dismissed, ahead of whatever else is waiting: it is the only place that says so at
- * the moment, and the storage diagnostics in Settings do not survive a restart.
+ * while the store kept persisting, and when it was not persisting and nothing readable was left
+ * behind by an earlier launch: then this sign-out changed nothing a later launch could read.
+ * When it had to give that up, the Zotero Key will be asked for again, the sign-out may even come
+ * back with the next launch, and the notice stays on screen until it is dismissed, ahead of
+ * whatever else is waiting: it is the only place that says so at the moment, and the storage
+ * diagnostics in Settings do not survive a restart.
  */
 internal suspend fun signOutOneDriveFromSettings(
     auth: OneDriveAuthService,

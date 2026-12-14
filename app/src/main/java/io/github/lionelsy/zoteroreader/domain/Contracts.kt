@@ -319,8 +319,10 @@ enum class OneDriveSignOut {
     SIGNED_OUT,
 
     /**
-     * The secure store could not write the removal and gave up on the disk: every saved credential
-     * is gone with it and has to be entered again.
+     * Every saved credential is gone and has to be entered again. Either the secure store could
+     * not write the removal and gave up on the disk, destroying the container with every saved
+     * credential on it, or the store was already memory-only and this sign-out destroyed a
+     * container an earlier launch left behind that could still be read.
      */
     SAVED_CREDENTIALS_CLEARED,
 
@@ -427,6 +429,10 @@ interface OneDriveAuthService {
      * way and also makes sure that session cannot be read back by a later launch: when the secure
      * store cannot write the removal to the disk, the store gives up on the disk (every saved
      * credential with it), and the result says which of that happened.
+     *
+     * The default implementation below is a placeholder: it only calls [signOut] and reports
+     * [OneDriveSignOut.SIGNED_OUT], so it does none of the above. Implementations that offer this
+     * contract must override it.
      *
      * Every other way a session ends goes through [signOut] instead: a token that expired or was
      * revoked, a changed application ID, clearing all data, an imported configuration. None of them

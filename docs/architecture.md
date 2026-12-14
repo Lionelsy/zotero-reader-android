@@ -212,7 +212,7 @@ FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`
 - **OneDrive 只读**：Graph 客户端在应用层和网络层各一道 `GraphReadOnlyInterceptor`，联网前拒绝非 GET；只有令牌端点的 POST 走单独客户端。预签名下载 URL 不带 Bearer，跨源重定向剥离 Authorization，拒绝 HTTPS→HTTP。
 - **OneDrive 最小权限**：登录固定走 `consumers` 端点，界面不显示租户类型，只申请 `Files.Read`、`User.Read`、`offline_access`。待回调的 PKCE 会话 10 分钟有效，PKCE 为 S256 且一次性消费，`state` 用常量时间比较；浏览器回调和“粘贴回调”走同一套校验。换浏览器会重新生成 state 与 PKCE，旧回调作废。要换 Microsoft 账号时不要先退出登录，直接点“重新登录”，界面会用 `prompt=select_account` 强制选择账号。
 - **令牌响应的 scope 白名单**：响应里出现三项之外的任何 scope 就不保存、不使用这组令牌；旧版本留下的过宽授权会在管理器创建时或取令牌前被丢弃。
-- **OneDrive Client ID 变更**：忽略大小写和首尾空白后 ID 不同时，清除 access token、refresh token、账号资料、scope 状态和待回调 PKCE，并让在途兑换/刷新结果作废；只改大小写不失效。只点“保存路径”时失效是惰性的，要等下一次取令牌、回调或登录才发生；改回旧 ID 不会恢复已删除的令牌。
+- **OneDrive Client ID 变更**：忽略大小写和首尾空白后 ID 不同时，清除 access token、refresh token、账号资料、scope 状态和待回调 PKCE，并让在途兑换/刷新结果作废；只改大小写不失效。只点“保存路径”时失效是惰性的，要等下一次取令牌、回调或登录才发生；改回旧 ID 不会恢复已删除的令牌。这个绑定只记在进程内存里，启动时把磁盘上现有的会话材料直接当成当前配置的 ID 签发的：如果保存新 ID 后、在下一次取令牌、回调或登录之前进程就结束，下次启动不会发现 ID 变过，未过期的 access token 仍会被使用，10 分钟内的待回调 PKCE 也仍会被预检接受。
 - **更新检查匿名且只读**：只声明一个 GitHub GET，应用拦截器拒绝非 GET 并去掉 `Authorization` 与 `Cookie`，网络拦截器锁定 `api.github.com`、要求 HTTPS、禁重定向和自动重试。结果只用于在浏览器打开发布页；没有 `REQUEST_INSTALL_PACKAGES`，也不在应用内下载或安装。
 - **本地路径不越界**：附件 key 和远端文件名有白名单校验，所有本地目标经 `ensureWithinDirectory` 规范化；只删除 `pdf_cache` 内的文件。普通目录和 SAF 镜像都只读，不在用户授权目录内创建、改名或删除文件。
 - **外部打开只读**：非导出 `FileProvider`，只加 `FLAG_GRANT_READ_URI_PERMISSION`。笔记 WebView 关闭 JavaScript、文件/内容访问、DOM 存储和网络加载，HTML 清洗并施加 CSP；子资源请求被拦截。
