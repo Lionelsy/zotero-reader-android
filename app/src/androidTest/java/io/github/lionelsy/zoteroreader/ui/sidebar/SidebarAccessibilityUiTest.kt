@@ -153,6 +153,23 @@ class SidebarAccessibilityUiTest {
     }
 
     @Test
+    fun theCollectionExpandChevronClearsTheMinimumTouchTarget() {
+        composeRule.setContent {
+            Sidebar(
+                activeFilter = NavigationFilter.AllItems,
+                collections = listOf(
+                    collectionNode("C1", "Machine learning").copy(hasChildren = true)
+                )
+            )
+        }
+
+        composeRule
+            .onNodeWithContentDescription(text(R.string.sidebar_library_action_expand_subcollections))
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+    }
+
+    @Test
     fun theTagModeSegmentAndTagRowClearTheMinimumTouchTarget() {
         composeRule.setContent {
             Sidebar(

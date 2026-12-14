@@ -1,6 +1,8 @@
 package io.github.lionelsy.zoteroreader.ui.list
 
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -9,6 +11,7 @@ import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -129,6 +132,37 @@ class ListAccessibilityUiTest {
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
     }
+
+    @Test
+    fun theSyncActionClearsTheMinimumTouchTarget() {
+        composeRule.setContent { ListPane() }
+
+        composeRule
+            .onNodeWithContentDescription(text(R.string.sidebar_list_action_sync))
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+    }
+
+    @Test
+    fun theFoldedSyncAndOverflowActionsClearTheMinimumTouchTarget() {
+        // Under 360dp, with a menu or an expand button, sort and settings share one action.
+        composeRule.setContent {
+            ListPane(showExpandSidebarButton = true, modifier = Modifier.width(340.dp))
+        }
+
+        val overflow = listOf(
+            R.string.sidebar_list_action_sort_and_settings,
+            R.string.sidebar_list_action_settings_compact
+        ).map(::text).first {
+            composeRule.onAllNodesWithContentDescription(it).fetchSemanticsNodes().isNotEmpty()
+        }
+        for (description in listOf(text(R.string.sidebar_list_action_sync_compact), overflow)) {
+            composeRule
+                .onNodeWithContentDescription(description)
+                .assertWidthIsAtLeast(48.dp)
+                .assertHeightIsAtLeast(48.dp)
+        }
+    }
 }
 
 private fun item(key: String, title: String): ItemListRow = ItemListRow(
@@ -159,11 +193,13 @@ private fun ListPane(
     showSelectionIndicator: Boolean = false,
     showExpandSidebarButton: Boolean = false,
     activeFilter: NavigationFilter = NavigationFilter.AllItems,
+    modifier: Modifier = Modifier,
     onItemClick: (ItemListRow) -> Unit = {},
     onNoteClick: (NoteSummaryRow) -> Unit = {}
 ) {
     ZoteroStudyTheme(darkTheme = false) {
         ItemListPane(
+            modifier = modifier,
             activeFilter = activeFilter,
             searchQuery = "",
             sortOrder = ItemSortOrder.DATE_ADDED_DESC,
