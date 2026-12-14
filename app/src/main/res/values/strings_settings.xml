@@ -20,7 +20,7 @@
     <string name="settings_secret_container_delete_failed_note">，磁盘加密凭据容器销毁失败，下次启动或清除全部数据时会重试</string>
     <string name="settings_secret_container_delete_failed_unrecorded_note">，磁盘加密凭据容器销毁失败，应用也没能记下这件事，下次启动不一定能自动重试</string>
     <string name="settings_secret_unavailable_init">Android Keystore 不可用（%1$s），凭据仅暂存于内存%2$s</string>
-    <string name="settings_secret_temporarily_unavailable">Android Keystore 暂时不可用（%1$s），这期间读不到已保存的凭据，Zotero Key 会显示为未配置；新保存的凭据先暂存于内存，恢复后会自动写回</string>
+    <string name="settings_secret_temporarily_unavailable">Android Keystore 暂时不可用（%1$s），之前保存的凭据这期间可能读不到，读不到 Zotero Key 时会显示为未配置；新保存的凭据先暂存于内存，恢复后会自动写回</string>
     <string name="settings_secret_removal_forced_wipe">安全存储当时出错（%1$s），无法保存这次删除；已改为只用内存，已保存的凭据需要重新输入</string>
     <string name="settings_secret_pending_wipe_failed">启动时没能销毁磁盘上的加密凭据容器，所以这次启动不读取它，以免之前退出的登录回来；已保存的凭据这次读不到，需要重新输入%1$s</string>
     <string name="settings_secret_pending_wipe_record_stuck">上次没删干净的加密凭据容器已经销毁，但应用没能把这个结果记到磁盘上。为了不误删之后新保存的凭据，这次启动只用内存，下次启动时会先处理这条记录</string>
