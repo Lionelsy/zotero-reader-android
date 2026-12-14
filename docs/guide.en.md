@@ -116,7 +116,7 @@ In the backup, **automatic tags** are the keywords Zotero extracts from items, s
 
 ## Lists and sorting
 
-- The item list can be sorted by **Recently added**, **Publication year**, or **Title A–Z**. The choice is saved and still applies after you restart the app.
+- The item list can be sorted by **Recently added**, **Publication year**, or **Title A–Z**. The choice is saved and still applies after you restart the app. With **Title A–Z**, Chinese titles come first in pinyin order, followed by Latin titles.
 - **Recently read** is ordered by when you last read each item, and sorting cannot change that order; without a search term, this view does not show a sort option. Once you enter a search term, the search results can be sorted as usual.
 
 ## Search
