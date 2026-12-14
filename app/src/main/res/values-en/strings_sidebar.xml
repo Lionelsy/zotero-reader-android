@@ -203,8 +203,8 @@
     <string name="sidebar_list_action_expand_sidebar">Expand sidebar</string>
     <string name="sidebar_list_action_open_menu">Open menu</string>
     <string name="sidebar_list_search_hint_notes">Search notes…</string>
-    <!-- Shortened so that it still reads whole on common phones after the top-bar actions grew to 48dp;
-         the content description below keeps the full scope for screen readers. -->
+    <!-- Shortened after the top-bar actions grew to 48dp; it is still cut off at 360dp and at
+         200% font size. The content description below keeps the full scope for screen readers. -->
     <string name="sidebar_list_search_hint_items">Search titles, authors…</string>
     <string name="sidebar_list_search_accessibility_notes">Search notes</string>
     <string name="sidebar_list_search_accessibility_items">Search titles, authors, tags</string>
