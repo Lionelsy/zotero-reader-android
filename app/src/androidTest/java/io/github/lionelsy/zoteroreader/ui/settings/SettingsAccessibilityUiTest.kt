@@ -98,4 +98,26 @@ class SettingsAccessibilityUiTest {
                 )
             )
     }
+
+    @Test
+    fun theRunningSyncLineIsAPoliteLiveRegion() {
+        // The list's sync strip is off screen while Settings is open, so this copy of the same
+        // sentence has to announce the stage changes the user started from this screen.
+        val line = text(R.string.sidebar_sync_copy_rebuilding_index)
+
+        composeRule.setContent {
+            ZoteroStudyTheme(darkTheme = false) {
+                SettingsSyncProgressLine(text = line)
+            }
+        }
+
+        composeRule
+            .onNodeWithText(line)
+            .assert(
+                SemanticsMatcher.expectValue(
+                    SemanticsProperties.LiveRegion,
+                    LiveRegionMode.Polite
+                )
+            )
+    }
 }
