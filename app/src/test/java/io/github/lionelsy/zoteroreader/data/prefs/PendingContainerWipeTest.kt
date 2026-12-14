@@ -28,6 +28,9 @@ class PendingContainerWipeTest {
         /** Refuses only the write that drops the record; a real `commit()` leaves the old file then. */
         var refusesClearingTheRecord = false
 
+        /** The write itself blows up, before there is any saying whether it reached the disk. */
+        var durableWritesThrow = false
+
         fun nextLaunch(): QueueingGeneralStore =
             QueueingGeneralStore().also { next -> next.disk.putAll(disk) }
 
@@ -39,6 +42,7 @@ class PendingContainerWipeTest {
         }
 
         override fun putBooleanDurable(key: String, value: Boolean): Boolean {
+            if (durableWritesThrow) throw IllegalStateException("general preferences are broken")
             val clearingIsRefused = refusesClearingTheRecord && key == PendingContainerWipe.KEY && !value
             if (refusesDurableWrites || clearingIsRefused) {
                 // The way a write that did not reach the disk leaves things: this process already
@@ -262,6 +266,21 @@ class PendingContainerWipeTest {
             nextLaunch.finishBeforeOpening { ContainerDestruction(filesGone = true, keyDeleted = true) }
         )
         assertFalse("so the launch after that finds no record", nextProcess.nextLaunch().getBoolean(PendingContainerWipe.KEY, true))
+    }
+
+    @Test
+    fun anAttemptWhoseRecordKeepingBlowsUp_keepsTheLaunchOffTheDisk() {
+        // Nothing is known about such an attempt: not whether the container can be read, not
+        // whether a record of it exists. None of it may be taken for destroyed.
+        val general = QueueingGeneralStore()
+        general.putBooleanDurable(PendingContainerWipe.KEY, true)
+        general.durableWritesThrow = true
+        val wipe = PendingContainerWipe(general, delaysMs = listOf(150L), sleep = {})
+
+        val unfinished = wipe.finishBeforeOpening { ContainerDestruction(filesGone = true, keyDeleted = true) }
+
+        assertNotNull("a launch that could not even record the attempt must not open the container", unfinished)
+        assertFalse(unfinished!!.secretsGone)
     }
 
     @Test
