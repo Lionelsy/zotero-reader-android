@@ -488,10 +488,14 @@ class SecretStoreInstrumentedTest {
         )
         assertNull("the session the user signed out of is not read back", launch.oneDriveRefreshToken)
         assertNull("nor is anything else that was in the container", launch.zoteroApiKey)
+        val launchText = context.getString(R.string.settings_secret_pending_wipe_failed).substringBefore("%1\$s")
         assertTrue(
             "the reason is on the error surface: ${launch.secureStorageError}",
-            launch.secureStorageError.orEmpty()
-                .contains(context.getString(R.string.settings_secret_pending_wipe_failed))
+            launch.secureStorageError.orEmpty().contains(launchText)
+        )
+        assertTrue(
+            "and it says the next launch retries",
+            launch.secureStorageError.orEmpty().contains(context.getString(R.string.settings_secret_container_delete_failed_note))
         )
         assertTrue("the record stays for the next launch", generalPrefs().getBoolean(PendingContainerWipe.KEY, false))
         assertTrue("the container is untouched, so the next launch still has something to finish", encryptedContainerExists())
@@ -535,6 +539,8 @@ class SecretStoreInstrumentedTest {
         // serve the master key ...
         installIncompatibleMasterKey()
         // ... and the destruction that launch attempts gets rid of nothing, until the test lets it.
+        // (The retry before it has already removed the file; the master key is what is left, and
+        // with it whatever ciphertext a failed removal or a stale writer puts back.)
         var destructionAchievesNothing = true
         val degraded = newPreferences(
             standIn = { context ->
@@ -543,7 +549,8 @@ class SecretStoreInstrumentedTest {
             }
         )
         assertFalse(degraded.isSecureStorageAvailable)
-        assertTrue("precondition: the container is still on disk", encryptedContainerExists())
+        assertTrue("precondition: the master key survived, so the container can still be read", masterKeyAliasExists())
+        assertTrue("precondition: the launch knows it left a readable container behind", degraded.savedSecretsMaySurviveWipe)
 
         val removal = degraded.signOutOneDriveSession()
 
