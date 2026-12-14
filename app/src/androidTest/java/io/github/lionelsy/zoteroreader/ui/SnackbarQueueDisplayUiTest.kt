@@ -47,9 +47,16 @@ class SnackbarQueueDisplayUiTest {
         show(queue)
         composeRule.onNodeWithText("Saved").assertIsDisplayed()
 
-        // The app goes to the background for longer than the message's time on screen.
+        // The app goes to the background for longer than the message's time on screen. Time in a
+        // composition runs on the test clock, which only moves when it is told to: sleeping here
+        // would leave the snackbar's timeout untouched and prove nothing.
         composeRule.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
-        Thread.sleep(6_000)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Saved").assertDoesNotExist()
+        composeRule.mainClock.autoAdvance = false
+        composeRule.mainClock.advanceTimeBy(60_000)
+        composeRule.mainClock.autoAdvance = true
+        composeRule.waitForIdle()
         assertEquals(
             "nothing was shown to its end, so the message is still first in the queue",
             1,
