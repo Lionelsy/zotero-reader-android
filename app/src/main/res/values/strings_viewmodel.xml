@@ -101,6 +101,7 @@
     <string name="viewmodel_local_folder_disabled_cleared">已取消使用本地文件夹，PDF 将从 OneDrive 下载</string>
     <string name="viewmodel_onedrive_client_id_required">请先填写 Azure 应用 ID</string>
     <string name="viewmodel_onedrive_signed_out">已退出 OneDrive 账号</string>
+    <string name="viewmodel_onedrive_signed_out_storage_cleared">已退出 OneDrive 账号。安全存储当时不可用，这次删除无法保存：应用已改为只用内存，已保存的凭据（包括 Zotero Key）需要重新输入。详情见设置页「阅读、缓存与安全」的存储诊断</string>
 
     <!-- 导入配置的前置条件 -->
     <string name="viewmodel_config_import_blocked_sync">同步进行中，完成后再导入配置</string>

@@ -849,6 +849,28 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
 }
 
 /**
+ * Signs out of OneDrive and says what that amounted to. The plain confirmation is the whole truth
+ * only while the secure store kept persisting. When it had to give that up during this sign-out
+ * (the disk refused the removal, so the container was destroyed and every saved credential went
+ * with it), the Zotero Key will be asked for again, and the user is told so now: the storage
+ * diagnostics that explain it do not survive a restart. [isPersistent] is read before and after
+ * [signOut], so a store that was already memory-only is not blamed on this sign-out.
+ */
+internal suspend fun signOutReportingStorageLoss(
+    isPersistent: () -> Boolean,
+    signOut: suspend () -> Unit,
+    strings: AppStrings
+): String {
+    val wasPersistent = isPersistent()
+    signOut()
+    return if (wasPersistent && !isPersistent()) {
+        strings[R.string.viewmodel_onedrive_signed_out_storage_cleared]
+    } else {
+        strings[R.string.viewmodel_onedrive_signed_out]
+    }
+}
+
+/**
  * Where [MainViewModel.openExternalUrl] sends one address, decided before any Intent is built.
  *
  * A note's `mailto:` link must keep its scheme: prefixing it with `https://` produced
@@ -3602,8 +3624,13 @@ class MainViewModel(
         if (rejectWhileClearing()) return
         endOneDriveSignInPending()
         viewModelScope.launch(safeCoroutineHandler) {
-            deps.oneDriveAuth.signOut()
-            emitSnackbar(deps.strings[R.string.viewmodel_onedrive_signed_out])
+            emitSnackbar(
+                signOutReportingStorageLoss(
+                    isPersistent = { deps.prefs.isSecureStorageAvailable },
+                    signOut = { deps.oneDriveAuth.signOut() },
+                    strings = deps.strings
+                )
+            )
         }
     }
 
