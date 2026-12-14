@@ -1607,6 +1607,34 @@ class OAuthSessionLifecycleTest {
         assertFalse(manager.accountState.value.isSignedIn)
     }
 
+    /** A launch that fell back to memory while a container that can still be read was left behind. */
+    private fun storeOfALaunchThatLeftAContainerBehind(): ResilientSecretStore = ResilientSecretStore(
+        delegate = InMemorySecretStore(strings),
+        deleteDiskContainer = { ContainerDestruction(filesGone = true, keyDeleted = true) },
+        unfinishedDestruction = ContainerDestruction(filesGone = false, keyDeleted = false)
+    )
+
+    @Test
+    fun signOutForGood_stillSaysTheSavedCredentialsAreGone_whenThisSignOutDestroyedALeftOverContainer() = runBlocking {
+        // The launch was memory-only to begin with, so the store's own way of telling this
+        // outcome apart (it stopped persisting in this call) does not apply. And the bookkeeping
+        // after the removal throws, so the outcome is taken from what was known before it.
+        val general = BrokenGeneralStore()
+        val (preferences, manager) = managerOver(
+            store = storeOfALaunchThatLeftAContainerBehind(),
+            generalStore = general
+        )
+        signInLocally(preferences)
+        general.broken = true
+
+        val outcome = manager.signOutForGood()
+
+        assertTrue("something after the removal did throw", general.refused > 0)
+        assertEquals("the Zotero Key in that container is gone too", OneDriveSignOut.SAVED_CREDENTIALS_CLEARED, outcome)
+        assertFalse(preferences.savedSecretsMaySurviveWipe)
+        assertFalse(manager.accountState.value.isSignedIn)
+    }
+
     @Test
     fun signOutForGood_onAStoreThatOnlyEverHeldMemory_isReportedAsASignOut() = runBlocking {
         // Nothing a later launch could have read changed, so this is not blamed on the sign-out.

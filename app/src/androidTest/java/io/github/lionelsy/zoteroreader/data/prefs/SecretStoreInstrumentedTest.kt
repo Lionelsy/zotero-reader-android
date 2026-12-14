@@ -538,13 +538,13 @@ class SecretStoreInstrumentedTest {
         // Every further attempt to open the container fails, as with a Keystore that can no longer
         // serve the master key ...
         installIncompatibleMasterKey()
-        // ... and the destruction that launch attempts gets rid of nothing, until the test lets it.
-        // (The retry before it has already removed the file; the master key is what is left, and
-        // with it whatever ciphertext a failed removal or a stale writer puts back.)
+        // ... and the destruction that launch attempts does not get the master key deleted, until
+        // the test lets it. The retry before it has already removed the file; the master key is
+        // what is left, and with it whatever ciphertext a failed removal or a stale writer puts back.
         var destructionAchievesNothing = true
         val degraded = newPreferences(
             standIn = { context ->
-                if (destructionAchievesNothing) ContainerDestruction(filesGone = false, keyDeleted = false)
+                if (destructionAchievesNothing) ContainerDestruction(filesGone = true, keyDeleted = false)
                 else destroyContainerForReal(context)
             }
         )

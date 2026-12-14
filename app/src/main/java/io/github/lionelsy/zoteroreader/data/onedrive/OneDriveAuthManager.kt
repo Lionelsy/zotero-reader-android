@@ -838,6 +838,9 @@ class OneDriveAuthManager(
      */
     private suspend fun endSession(removalForGood: Boolean): OneDriveSignOut {
         var wasPersisting = prefs.isSecureStorageAvailable
+        // Whether a container of an earlier launch can still be read before this sign-out. One that
+        // this sign-out destroys is a loss the outcome has to name, whatever else goes wrong.
+        var wasSurviving = prefs.savedSecretsMaySurviveWipe
         val outcome = withContext(ioDispatcher) {
             try {
                 refreshMutex.withLock {
@@ -845,6 +848,7 @@ class OneDriveAuthManager(
                         // Read under the lock, so that it is this sign-out's "before" and not
                         // whatever another path did to the store while this one waited for it.
                         wasPersisting = prefs.isSecureStorageAvailable
+                        wasSurviving = prefs.savedSecretsMaySurviveWipe
                         val removal = if (removalForGood) signOutLocked() else {
                             endSessionLocked()
                             CredentialRemoval.PERSISTED
@@ -879,7 +883,10 @@ class OneDriveAuthManager(
                     prefs.savedSecretsMaySurviveWipe && prefs.wipeRetryIsRecorded ->
                         OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND
                     prefs.savedSecretsMaySurviveWipe -> OneDriveSignOut.SAVED_CREDENTIALS_LEFT_UNRECORDED
-                    wasPersisting && !prefs.isSecureStorageAvailable -> OneDriveSignOut.SAVED_CREDENTIALS_CLEARED
+                    // The store gave up here, or a container that could still be read until this
+                    // sign-out destroyed it: the saved credentials are gone either way.
+                    wasSurviving || wasPersisting && !prefs.isSecureStorageAvailable ->
+                        OneDriveSignOut.SAVED_CREDENTIALS_CLEARED
                     else -> OneDriveSignOut.SIGNED_OUT
                 }
             }
