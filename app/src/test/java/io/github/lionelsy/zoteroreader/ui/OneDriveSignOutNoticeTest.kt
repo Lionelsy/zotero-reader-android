@@ -114,7 +114,7 @@ class OneDriveSignOutNoticeTest {
 
             assertEquals("one notice per outcome", plain != notice.message, mustStay)
             assertEquals(notice.message, notice.persistent, mustStay)
-            assertEquals("a report goes ahead of whatever else is waiting", notice.message, notice.mustRead, mustStay)
+            assertEquals(notice.message, notice.mustRead, mustStay)
         }
     }
 
