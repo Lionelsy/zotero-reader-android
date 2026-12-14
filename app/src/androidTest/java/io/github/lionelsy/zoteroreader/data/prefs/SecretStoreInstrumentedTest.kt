@@ -44,7 +44,8 @@ import javax.crypto.SecretKey
  *  3. Re-creating [AppPreferences] after the wipe exposes no secrets, no account identifiers and
  *     no stale OneDrive scope state, while the wiped container itself stays readable.
  *  4. A **runtime decryption failure** (corrupted ciphertext entry) downgrades the store to
- *     memory-only, and `clearAllSecrets()` destroys the now-untrustworthy disk container.
+ *     memory-only and destroys the now-untrustworthy disk container as part of the downgrade;
+ *     `clearAllSecrets()` reports the completed wipe without a second destruction.
  *  5. A corrupted ciphertext entry found at **init** is recognised as confirmed corruption on
  *     this device: the container is rebuilt at once instead of being retried first.
  *  6. A sign-out the **disk refuses** makes the store give up on the disk and destroy the
@@ -53,8 +54,9 @@ import javax.crypto.SecretKey
  *     before the next launch opens anything: the container is destroyed, not read.
  *  8. A recorded wipe that **cannot be finished** keeps that launch off the disk: the deleted
  *     session is not read back, and the launch after it finishes the wipe and starts over.
- *  9. A degraded launch that could **not destroy** the container it left behind destroys it
- *     when the user signs out, or when all data is cleared.
+ *  9. A degraded launch that could **not destroy** the container it left behind reports the
+ *     deleted session as left behind on sign-out, and destroys the container when all data is
+ *     cleared.
  * 10. A record of a destruction that the disk **refuses to drop** keeps the launches after it off
  *     the disk: nothing is saved where the record would have it destroyed, and once the disk
  *     takes the write the store starts over.
@@ -77,8 +79,9 @@ import javax.crypto.SecretKey
  *    be refused by is the disk, so test 6 makes the `shared_prefs` directory unwritable and gets
  *    the `commit()` that reports failure. A master key that survives its deletion cannot be
  *    produced either; tests 8 and 9 stand in for the destruction through the constructor that
- *    takes one, and say so in each assertion. Test 10 needs no stand-in: with the directory
- *    unwritable the real destruction gets the master key deleted, and only its record is refused.
+ *    takes one, and document the stand-in where they use it. Test 10 needs no stand-in: with the
+ *    directory unwritable the real destruction gets the master key deleted, and only its record is
+ *    refused.
  *
  * These tests deliberately delete the process-wide default master key between cases. Run this
  * class in its own instrumentation process (or in isolation); other tests that rely on the
@@ -274,7 +277,7 @@ class SecretStoreInstrumentedTest {
     }
 
     // ---------------------------------------------------------------------------------------
-    // 4. Runtime decryption failure: downgrade, then the container must not survive clear-all
+    // 4. Runtime decryption failure: the downgrade destroys the container; clear-all still succeeds
     // ---------------------------------------------------------------------------------------
 
     @Test
@@ -527,11 +530,12 @@ class SecretStoreInstrumentedTest {
     }
 
     // ---------------------------------------------------------------------------------------
-    // 9. A degraded launch that could not destroy its container destroys it on sign-out
+    // 9. A degraded launch that could not destroy its container leaves the session behind on
+    //    sign-out; clear-all destroys it
     // ---------------------------------------------------------------------------------------
 
     @Test
-    fun aDegradedLaunchThatCouldNotDestroyItsContainer_destroysItWhenTheUserSignsOut() {
+    fun aDegradedLaunchThatCouldNotDestroyItsContainer_destroysItWhenAllDataIsCleared() {
         val healthy = newPreferences()
         healthy.oneDriveRefreshToken = REFRESH_TOKEN
         flushEncryptedContainer()

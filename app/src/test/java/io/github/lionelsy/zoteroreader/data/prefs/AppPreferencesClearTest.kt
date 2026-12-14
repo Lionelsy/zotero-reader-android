@@ -1,5 +1,6 @@
 package io.github.lionelsy.zoteroreader.data.prefs
 
+import android.content.SharedPreferences
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -9,7 +10,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 import java.security.GeneralSecurityException
 import javax.crypto.AEADBadTagException
 import java.util.concurrent.atomic.AtomicInteger
@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *    `delegate.clearAll()` and then destroys the on-disk container when the app is (or became)
  *    memory-only. Before the fix, a Keystore failure meant the ciphertext container stayed on disk
  *    while the UI reported the credentials as cleared.
- *  - `destroyDiskContainerSafely()` / `activateFallback()` (`AppPreferences.kt:435-472`) must make a
+ *  - `destroyDiskContainerSafely()` / `degradeToMemory()` must make a
  *    failed container deletion visible through [SecretWipeResult.failure],
  *    [AppPreferences.lastSecretWipeFailure] and the `secureStorageError` surfaced in
  *    `settingsFlow`. A failed encrypted commit that is remediated by deleting the container is not
@@ -37,11 +37,11 @@ import java.util.concurrent.atomic.AtomicInteger
  *    container on the next clear.
  *
  * [AppPreferences.createForTesting] deliberately passes `deleteDiskContainer = null`, so the
- * deletion callback cannot be observed through the public factory. These tests instantiate the
- * real (file-private) `ResilientSecretStore` through reflection *only* to inject a recording
- * deleter; every assertion still runs against the production implementation, and the primary
- * constructor signature (`SecretStore, Function0<ContainerDestruction>, ContainerDestruction`) is the one emitted for
- * `AppPreferences.kt:255-267`.
+ * deletion callback cannot be observed through the public factory, and it accepts only the
+ * [GeneralPrefsStore] interface. These tests therefore instantiate the real (file-private)
+ * `ResilientSecretStore` through reflection to inject a recording deleter, and the real
+ * (file-private) `SharedPrefsGeneralStore` to observe its durable write; every assertion still
+ * runs against the production implementation.
  */
 class AppPreferencesClearTest {
 
@@ -58,7 +58,7 @@ class AppPreferencesClearTest {
     /**
      * Instantiates the production `ResilientSecretStore` with a controllable container deleter.
      * `AppPreferences` recognises the real class and uses it directly instead of wrapping it in a
-     * second resilient layer (see the `when` at `AppPreferences.kt:573-577`).
+     * second resilient layer (see the store-selection `when` in `AppPreferences`).
      */
     private fun newResilientSecretStore(
         delegate: SecretStore,
@@ -70,6 +70,17 @@ class AppPreferencesClearTest {
         val constructor = type.declaredConstructors.single { it.parameterCount == 3 }
         constructor.isAccessible = true
         return constructor.newInstance(delegate, deleteDiskContainer, unfinishedDestruction) as SecretStore
+    }
+
+    /**
+     * Instantiates the production `SharedPrefsGeneralStore` over [prefs]. The class is file-private,
+     * so a JVM test can reach the real durable write only through reflection.
+     */
+    private fun newSharedPrefsGeneralStore(prefs: SharedPreferences): GeneralPrefsStore {
+        val type = Class.forName("io.github.lionelsy.zoteroreader.data.prefs.SharedPrefsGeneralStore")
+        val constructor = type.declaredConstructors.single { it.parameterCount == 1 }
+        constructor.isAccessible = true
+        return constructor.newInstance(prefs) as GeneralPrefsStore
     }
 
     /**
@@ -119,6 +130,114 @@ class AppPreferencesClearTest {
             if (failOnClear) throw GeneralSecurityException("encrypted commit failed")
             values.clear()
             longs.clear()
+        }
+    }
+
+    /**
+     * [SharedPreferences] that records how a write was asked to reach the disk: [commitCount]
+     * counts synchronous writes, [applyCount] the queued ones. A queued write is not readable
+     * here, like the real one until the process flushes it.
+     */
+    private class RecordingSharedPreferences : SharedPreferences {
+        private val values = HashMap<String, Any?>()
+
+        /** What a `commit()` answers; false models a disk that cannot be written. */
+        var commitAnswer = true
+
+        var commitCount = 0
+            private set
+
+        var applyCount = 0
+            private set
+
+        override fun getAll(): MutableMap<String, *> = HashMap(values)
+
+        override fun getString(key: String, defValue: String?): String? =
+            values[key] as? String ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? =
+            (values[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String, defValue: Int): Int = values[key] as? Int ?: defValue
+
+        override fun getLong(key: String, defValue: Long): Long = values[key] as? Long ?: defValue
+
+        override fun getFloat(key: String, defValue: Float): Float = values[key] as? Float ?: defValue
+
+        override fun getBoolean(key: String, defValue: Boolean): Boolean =
+            values[key] as? Boolean ?: defValue
+
+        override fun contains(key: String): Boolean = values.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = RecordingEditor()
+
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+
+        private inner class RecordingEditor : SharedPreferences.Editor {
+            private val puts = HashMap<String, Any?>()
+            private val removals = HashSet<String>()
+
+            override fun putString(key: String, value: String?): SharedPreferences.Editor {
+                puts[key] = value
+                return this
+            }
+
+            override fun putStringSet(
+                key: String,
+                values: MutableSet<String>?
+            ): SharedPreferences.Editor {
+                puts[key] = values
+                return this
+            }
+
+            override fun putInt(key: String, value: Int): SharedPreferences.Editor {
+                puts[key] = value
+                return this
+            }
+
+            override fun putLong(key: String, value: Long): SharedPreferences.Editor {
+                puts[key] = value
+                return this
+            }
+
+            override fun putFloat(key: String, value: Float): SharedPreferences.Editor {
+                puts[key] = value
+                return this
+            }
+
+            override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor {
+                puts[key] = value
+                return this
+            }
+
+            override fun remove(key: String): SharedPreferences.Editor {
+                removals += key
+                return this
+            }
+
+            override fun clear(): SharedPreferences.Editor {
+                removals += this@RecordingSharedPreferences.values.keys
+                return this
+            }
+
+            override fun commit(): Boolean {
+                commitCount++
+                if (!commitAnswer) return false
+                this@RecordingSharedPreferences.values.keys.removeAll(removals)
+                this@RecordingSharedPreferences.values.putAll(puts)
+                return true
+            }
+
+            override fun apply() {
+                applyCount++
+            }
         }
     }
 
@@ -356,14 +475,28 @@ class AppPreferencesClearTest {
             durableWrites
         )
 
-        // The real store answers with what the synchronous write reported, not with a constant.
-        val source = File("src/main/java/io/github/lionelsy/zoteroreader/data/prefs/AppPreferences.kt")
-            .readText()
-        val real = source.substring(source.indexOf("private class SharedPrefsGeneralStore("))
-        val durable = real.substring(real.indexOf("override fun putBooleanDurable("))
-        // The whole override: its expression body stands on the next line.
-        val body = durable.substring(0, durable.indexOf("\n\n"))
-        assertTrue("on disk before the setter returns: $body", body.contains(".commit()"))
+        // The real store must commit the write before returning: the recording
+        // SharedPreferences tells the synchronous write apart from the queued one.
+        val recordingPrefs = RecordingSharedPreferences()
+        val realStore = newSharedPrefsGeneralStore(recordingPrefs)
+        val key = "zotero_last_sync_failure_was_full_refetch"
+
+        assertTrue(realStore.putBooleanDurable(key, true))
+        assertEquals(
+            "the durable write must be on disk before it returns",
+            1,
+            recordingPrefs.commitCount
+        )
+        assertEquals("a queued write would not be on disk", 0, recordingPrefs.applyCount)
+        assertTrue(recordingPrefs.getBoolean(key, false))
+
+        recordingPrefs.commitAnswer = false
+        assertFalse(
+            "the store must report what the commit reported, not a constant",
+            realStore.putBooleanDurable(key, false)
+        )
+        assertEquals(2, recordingPrefs.commitCount)
+        assertEquals(0, recordingPrefs.applyCount)
     }
 
     // ---------------------------------------------------------------------------------------
