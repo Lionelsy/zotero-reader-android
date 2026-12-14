@@ -201,5 +201,13 @@ class SnackbarQueueTest {
         queue.removeTopic("oauth")
         assertEquals(listOf("other"), queue.texts())
         assertEquals("other", queue.current.first()?.snackbar?.message)
+
+        // A topic that waits behind other messages goes without taking anything else with it.
+        val waiting = SnackbarQueue()
+        waiting.enqueue(UiSnackbar("first"))
+        waiting.enqueue(UiSnackbar("finishing sign-in", topic = "oauth"))
+        waiting.enqueue(UiSnackbar("last"))
+        waiting.removeTopic("oauth")
+        assertEquals(listOf("first", "last"), waiting.texts())
     }
 }
