@@ -63,6 +63,44 @@ class SecretFailureClassifierTest {
     }
 
     @Test
+    fun aValueTheOpenContainerRefusesToDecryptIsConfirmedCorruption() {
+        // Exactly what an API 35 emulator threw for a corrupted entry with
+        // security-crypto 1.1.0-alpha06: Tink's wrapper drops the bad tag and its cause, so the
+        // AEADBadTagException row of the table never gets a chance on a device.
+        val tinkRefusal = GeneralSecurityException("decryption failed")
+        assertEquals(
+            corrupt,
+            SecretFailureClassifier.classify(
+                SecurityException("Could not decrypt value. decryption failed", tinkRefusal)
+            )
+        )
+        // Either line on its own is proof as well, so a wording change in one library is not enough
+        // to turn a corrupt container into a "temporarily unavailable" one.
+        assertEquals(corrupt, SecretFailureClassifier.classify(SecurityException("Could not decrypt value. decryption failed")))
+        assertEquals(corrupt, SecretFailureClassifier.classify(SecurityException("Could not decrypt key. decryption failed")))
+        assertEquals(corrupt, SecretFailureClassifier.classify(tinkRefusal))
+        assertEquals(
+            corrupt,
+            SecretFailureClassifier.classify(
+                RuntimeException("wrap", SecurityException("Could not decrypt value. decryption failed"))
+            )
+        )
+    }
+
+    @Test
+    fun otherSecurityExceptionsStayPossiblyTransient() {
+        listOf(
+            SecurityException(),
+            SecurityException("keystore daemon not responding"),
+            SecurityException("wrap", KeyStoreException("could not begin operation")),
+            GeneralSecurityException("decryption failed because the daemon was busy"),
+            IOException("Could not decrypt value. decryption failed")
+        ).forEach { error ->
+            assertEquals("$error", transient, SecretFailureClassifier.classify(error))
+        }
+    }
+
+    @Test
     fun everythingElseIsPossiblyTransient() {
         listOf(
             KeyStoreException("daemon died"),

@@ -20,6 +20,9 @@ enum class SecretFailureKind {
  * | Link in the cause chain                                                         | Result            |
  * |---------------------------------------------------------------------------------|-------------------|
  * | `javax.crypto.AEADBadTagException` (ciphertext does not authenticate)           | CONFIRMED_CORRUPT |
+ * | The open container refuses to decrypt: `SecurityException` "Could not decrypt   | CONFIRMED_CORRUPT |
+ * | key." / "Could not decrypt value.", or the `GeneralSecurityException`           |                   |
+ * | "decryption failed" it wraps (see [SecretFailureClassifier])                    |                   |
  * | Tink (shaded) `InvalidProtocolBufferException` (keyset/value is garbage)        | CONFIRMED_CORRUPT |
  * | `android.security.keystore.KeyPermanentlyInvalidatedException`                  | CONFIRMED_CORRUPT |
  * | `java.security.UnrecoverableKeyException`                                       | CONFIRMED_CORRUPT |
@@ -42,6 +45,12 @@ object SecretFailureClassifier {
     private const val TINK_PROTOBUF_SIMPLE_NAME = "InvalidProtocolBufferException"
     private const val MASTER_KEY_MISSING_MESSAGE = "cannot load the key"
 
+    /** What `EncryptedSharedPreferences` reports when it cannot decrypt a key or a value. */
+    private val CONTAINER_REFUSED_DECRYPT_PREFIXES = listOf("Could not decrypt key.", "Could not decrypt value.")
+
+    /** What Tink's AEAD wrapper reports instead of the underlying bad tag. */
+    private const val TINK_DECRYPTION_REFUSED = "decryption failed"
+
     fun classify(error: Throwable): SecretFailureKind {
         var current: Throwable? = error
         var depth = 0
@@ -60,8 +69,26 @@ object SecretFailureClassifier {
             if (type.name in CORRUPT_CLASS_NAMES || type.simpleName == TINK_PROTOBUF_SIMPLE_NAME) return true
             type = type.superclass
         }
+        if (refusedToDecrypt(error)) return true
         return error is java.security.GeneralSecurityException &&
             error.message?.contains(MASTER_KEY_MISSING_MESSAGE, ignoreCase = true) == true
+    }
+
+    /**
+     * A key or value the open container could not authenticate. Tink's AEAD wrapper hides the
+     * bad tag behind a plain "decryption failed" and drops the cause, so on a device the
+     * `AEADBadTagException` row of the table above never shows up (chains recorded on an API 35
+     * emulator with security-crypto 1.1.0-alpha06); `EncryptedSharedPreferences` then puts its own
+     * line in front. Either line alone is proof: decrypting a value runs on keys that are already
+     * unwrapped in memory, so nothing about it passes on a second try.
+     */
+    private fun refusedToDecrypt(error: Throwable): Boolean {
+        val message = error.message?.trim() ?: return false
+        return when (error) {
+            is SecurityException -> CONTAINER_REFUSED_DECRYPT_PREFIXES.any { message.startsWith(it) }
+            is java.security.GeneralSecurityException -> message.equals(TINK_DECRYPTION_REFUSED, ignoreCase = true)
+            else -> false
+        }
     }
 }
 

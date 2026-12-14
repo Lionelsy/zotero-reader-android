@@ -10,6 +10,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceAppStrings
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
+import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -44,6 +45,8 @@ import javax.crypto.SecretKey
  *     no stale OneDrive scope state, while the wiped container itself stays readable.
  *  4. A **runtime decryption failure** (corrupted ciphertext entry) downgrades the store to
  *     memory-only, and `clearAllSecrets()` destroys the now-untrustworthy disk container.
+ *  5. A corrupted ciphertext entry found at **init** is recognised as confirmed corruption on
+ *     this device: the container is rebuilt at once instead of being retried first.
  *
  * Implementation boundaries (see also [installIncompatibleMasterKey] and
  * [corruptStoredCiphertext]):
@@ -299,6 +302,42 @@ class SecretStoreInstrumentedTest {
         assertNull(prefs.oneDriveAccessToken)
         assertFalse("no container may remain after the wipe", encryptedContainerExists())
         assertFalse("the master key must be gone as well", masterKeyAliasExists())
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 5. Corrupted ciphertext found at init: confirmed corruption is not retried
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun corruptedEntryAtInit_isRebuiltWithoutRetrying() {
+        val healthy = newPreferences()
+        assertTrue(healthy.isSecureStorageAvailable)
+        healthy.oneDriveAccessToken = ACCESS_TOKEN
+        flushEncryptedContainer()
+
+        val rawPrefs = context.getSharedPreferences(
+            AppPreferences.SECRET_PREFS_NAME,
+            Context.MODE_PRIVATE
+        )
+        val encryptedEntries = rawPrefs.all.keys.filterNot { it.startsWith("__androidx_security_crypto_") }
+        assertEquals("precondition: exactly one encrypted credential entry", 1, encryptedEntries.size)
+        corruptStoredCiphertext(rawPrefs, encryptedEntries.single())
+
+        val rebuilt = newPreferences()
+
+        assertTrue("the rebuilt container is usable again", rebuilt.isSecureStorageAvailable)
+        assertNull("the corrupted credential is gone, not surfaced", rebuilt.oneDriveAccessToken)
+        // The exception this device really throws is the one SecretFailureClassifier has to
+        // recognise; a retry would mean it was taken for a transient failure.
+        val recent = SafeCrashRecorder.getRecentNonFatals()
+        assertTrue(
+            "the corrupt read must be recorded as the init failure: $recent",
+            recent.any { it.contains("[keystore_init_first]") && it.contains("Could not decrypt") }
+        )
+        assertTrue(
+            "a confirmed-corrupt container is rebuilt at once, not retried: $recent",
+            recent.none { it.contains("[keystore_init_retry]") && it.contains("Could not decrypt") }
+        )
     }
 
     // ---------------------------------------------------------------------------------------
