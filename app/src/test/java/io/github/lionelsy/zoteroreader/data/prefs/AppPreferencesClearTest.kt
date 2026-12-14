@@ -11,6 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.security.GeneralSecurityException
+import javax.crypto.AEADBadTagException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -66,6 +67,11 @@ class AppPreferencesClearTest {
         return constructor.newInstance(delegate, deleteDiskContainer, hasDetachedDiskContainer) as SecretStore
     }
 
+    /**
+     * [failOnRead] throws a confirmed-corrupt failure ([AEADBadTagException]); a possibly
+     * transient one would deliberately not destroy the container (see
+     * [SecretStoreTransientFailureTest]).
+     */
     private class RecordingSecretStore(
         override val strings: AppStrings,
         private val failOnRead: Boolean = false,
@@ -79,7 +85,7 @@ class AppPreferencesClearTest {
             private set
 
         override fun getString(key: String): String? {
-            if (failOnRead) throw GeneralSecurityException("keystore key invalidated")
+            if (failOnRead) throw AEADBadTagException("keystore key invalidated")
             return values[key]
         }
 
@@ -88,7 +94,7 @@ class AppPreferencesClearTest {
         }
 
         override fun getLong(key: String, defaultValue: Long): Long {
-            if (failOnRead) throw GeneralSecurityException("keystore key invalidated")
+            if (failOnRead) throw AEADBadTagException("keystore key invalidated")
             return longs[key] ?: defaultValue
         }
 

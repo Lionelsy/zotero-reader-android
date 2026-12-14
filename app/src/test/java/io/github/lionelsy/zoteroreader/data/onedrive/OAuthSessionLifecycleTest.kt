@@ -40,7 +40,7 @@ import org.junit.Test
 import java.io.IOException
 import java.net.InetAddress
 import java.net.UnknownHostException
-import java.security.GeneralSecurityException
+import javax.crypto.AEADBadTagException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
@@ -1108,16 +1108,18 @@ class OAuthSessionLifecycleTest {
     @Test
     fun appPreferences_keystoreRuntimeFailureFallsBackToMemoryOnly_withoutWritingPlaintext() {
         val generalStore = InMemoryGeneralPrefsStore()
+        // Throw a confirmed-corrupt failure (AEADBadTagException): a plain GeneralSecurityException
+        // is treated as possibly transient and deliberately does not switch to memory-only.
         val throwingStore = object : SecretStore {
             override val strings = this@OAuthSessionLifecycleTest.strings
             override val isHardwareBackedPersistent: Boolean = true
             override val isInsideSecureHardware: Boolean = true
-            override fun getString(key: String): String? = throw GeneralSecurityException("Keystore key invalidated")
-            override fun putString(key: String, value: String?) = throw GeneralSecurityException("Encrypt failed")
-            override fun getLong(key: String, defaultValue: Long): Long = throw GeneralSecurityException("Decrypt failed")
-            override fun putLong(key: String, value: Long) = throw GeneralSecurityException("Encrypt failed")
-            override fun removeKeys(vararg keys: String) = throw GeneralSecurityException("Remove failed")
-            override fun clearAll() = throw GeneralSecurityException("Clear failed")
+            override fun getString(key: String): String? = throw AEADBadTagException("Keystore key invalidated")
+            override fun putString(key: String, value: String?) = throw AEADBadTagException("Encrypt failed")
+            override fun getLong(key: String, defaultValue: Long): Long = throw AEADBadTagException("Decrypt failed")
+            override fun putLong(key: String, value: Long) = throw AEADBadTagException("Encrypt failed")
+            override fun removeKeys(vararg keys: String) = throw AEADBadTagException("Remove failed")
+            override fun clearAll() = throw AEADBadTagException("Clear failed")
         }
 
         // Constructor calls readSnapshot() immediately -> must NOT crash.

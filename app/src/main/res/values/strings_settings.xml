@@ -19,6 +19,8 @@
     <string name="settings_secret_container_deleted_note">，磁盘加密凭据容器已销毁</string>
     <string name="settings_secret_container_delete_failed_note">，磁盘加密凭据容器销毁失败，将在清除全部数据时重试</string>
     <string name="settings_secret_unavailable_init">Android Keystore 不可用（%1$s），凭据仅暂存于内存%2$s</string>
+    <string name="settings_secret_temporarily_unavailable">Android Keystore 暂时不可用（%1$s），新保存的凭据先暂存于内存，恢复后会自动写回</string>
+    <string name="settings_secret_removal_pending">凭据的删除尚未写入磁盘，将在存储恢复后重试，也可执行“清除全部数据”</string>
 
     <!-- 设置页页脚的「上次同步」行（UiCopy.relativeTimeLabel）。 -->
     <string name="settings_sync_last_synced">上次同步：%1$s</string>

@@ -255,13 +255,24 @@ private class EncryptedPrefsSecretStore(
 /**
  * Runtime-resilient wrapper around any [SecretStore].
  *
- * If Android Keystore / Tink throws a runtime cryptographic exception (e.g., invalidated key,
- * corrupted ciphertext entry, or vendor Keystore glitch during `readSnapshot()`), this wrapper
- * catches it without crashing the main thread, records a sanitized non-fatal diagnostic,
- * permanently switches this process to volatile [InMemorySecretStore] (NEVER plaintext disk),
- * and destroys the encrypted container on disk so stale ciphertext cannot outlive the downgrade.
+ * Failures are told apart by [SecretFailureClassifier]:
+ *
+ * - **Confirmed corrupt** (bad tag, invalidated or missing master key, garbage keyset): catches it
+ *   without crashing the main thread, records a sanitized non-fatal diagnostic, permanently
+ *   switches this process to volatile [InMemorySecretStore] (NEVER plaintext disk), and destroys
+ *   the encrypted container on disk so stale ciphertext cannot outlive the downgrade.
+ * - **Possibly transient** (everything else): the disk container and master key are never
+ *   destroyed by such an error, however often it repeats. The operation is retried once at once
+ *   (no waiting, this may run on the main thread). If it still fails, reads return null, writes
+ *   and removals are parked in [pending] (visible to later reads in this process) and replayed
+ *   in order by the next operation that reaches the store. A container that is really broken is
+ *   found by the probe of the next cold start.
+ *
+ * Deleting stays strict: a removal that could not reach the disk is recorded in
+ * [lastWipeFailure], and an explicit wipe ([wipeAllSecrets]) that cannot clear the store destroys
+ * the whole container.
  */
-private class ResilientSecretStore(
+internal class ResilientSecretStore(
     private val delegate: SecretStore,
     /**
      * Physically deletes the encrypted SharedPreferences container (and its Keystore master key).
@@ -279,14 +290,40 @@ private class ResilientSecretStore(
 
     override val strings: AppStrings get() = delegate.strings
 
+    /** Guards [pending] and every sequence of delegate calls, so replay never races a wipe. */
+    private val lock = Any()
+
+    /** Writes and removals the disk store could not take yet, newest operation per key. */
+    private val pending = LinkedHashMap<String, PendingOp>()
+
+    private sealed interface PendingOp {
+        data class PutString(val value: String?) : PendingOp
+        data class PutLong(val value: Long) : PendingOp
+        object Remove : PendingOp
+    }
+
+    private sealed interface Attempt<out T> {
+        data class Ok<T>(val value: T) : Attempt<T>
+        object Transient : Attempt<Nothing>
+        object Degraded : Attempt<Nothing>
+    }
+
     @Volatile
     private var fallbackActive: Boolean = false
+
+    /** Set while the disk store is failing transiently; cleared once every parked op was replayed. */
+    @Volatile
+    private var transientError: String? = null
 
     @Volatile
     private var lastRuntimeError: String? = null
 
     @Volatile
     private var lastWipeFailure: String? = null
+
+    /** True while a removal the user asked for has not reached the disk store yet. */
+    @Volatile
+    private var removalPending: Boolean = false
 
     @Volatile
     private var diskContainerDeleted: Boolean = false
@@ -302,68 +339,73 @@ private class ResilientSecretStore(
 
     override val runtimeFailureError: String?
         get() {
-            val messages = listOfNotNull(lastRuntimeError, lastWipeFailure)
+            val temporarilyUnavailable = if (fallbackActive) null else transientError
+            val removalNote = if (removalPending) strings[R.string.settings_secret_removal_pending] else null
+            val messages = listOfNotNull(
+                lastRuntimeError,
+                temporarilyUnavailable,
+                lastWipeFailure,
+                removalNote
+            )
             if (messages.isNotEmpty()) return messages.joinToString(strings[R.string.settings_secret_error_separator])
             return delegate.runtimeFailureError
         }
 
-    override fun getString(key: String): String? {
+    override fun getString(key: String): String? = synchronized(lock) {
+        replayPending()
         if (fallbackActive) return memoryFallback.getString(key)
-        return try {
-            delegate.getString(key)
-        } catch (t: Throwable) {
-            activateFallback(t)
-            memoryFallback.getString(key)
+        when (val op = pending[key]) {
+            is PendingOp.PutString -> return op.value
+            null -> Unit
+            else -> return null
+        }
+        when (val attempt = attempt { delegate.getString(key) }) {
+            is Attempt.Ok -> attempt.value
+            Attempt.Transient -> null
+            Attempt.Degraded -> memoryFallback.getString(key)
         }
     }
 
-    override fun putString(key: String, value: String?) {
+    override fun putString(key: String, value: String?): Unit = synchronized(lock) {
         if (fallbackActive) {
             memoryFallback.putString(key, value)
             return
         }
-        try {
-            delegate.putString(key, value)
-        } catch (t: Throwable) {
-            activateFallback(t)
-            memoryFallback.putString(key, value)
-        }
+        pending[key] = PendingOp.PutString(value)
+        replayPending()
     }
 
-    override fun getLong(key: String, defaultValue: Long): Long {
+    override fun getLong(key: String, defaultValue: Long): Long = synchronized(lock) {
+        replayPending()
         if (fallbackActive) return memoryFallback.getLong(key, defaultValue)
-        return try {
-            delegate.getLong(key, defaultValue)
-        } catch (t: Throwable) {
-            activateFallback(t)
-            memoryFallback.getLong(key, defaultValue)
+        when (val op = pending[key]) {
+            is PendingOp.PutLong -> return op.value
+            null -> Unit
+            else -> return defaultValue
+        }
+        when (val attempt = attempt { delegate.getLong(key, defaultValue) }) {
+            is Attempt.Ok -> attempt.value
+            Attempt.Transient -> defaultValue
+            Attempt.Degraded -> memoryFallback.getLong(key, defaultValue)
         }
     }
 
-    override fun putLong(key: String, value: Long) {
+    override fun putLong(key: String, value: Long): Unit = synchronized(lock) {
         if (fallbackActive) {
             memoryFallback.putLong(key, value)
             return
         }
-        try {
-            delegate.putLong(key, value)
-        } catch (t: Throwable) {
-            activateFallback(t)
-            memoryFallback.putLong(key, value)
-        }
+        pending[key] = PendingOp.PutLong(value)
+        replayPending()
     }
 
-    override fun removeKeys(vararg keys: String) {
+    override fun removeKeys(vararg keys: String): Unit = synchronized(lock) {
         if (fallbackActive) {
             memoryFallback.removeKeys(*keys)
             return
         }
-        try {
-            delegate.removeKeys(*keys)
-        } catch (t: Throwable) {
-            activateFallback(t)
-            memoryFallback.removeKeys(*keys)
-        }
+        keys.forEach { pending[it] = PendingOp.Remove }
+        replayPending()
     }
 
     override fun clearAll() {
@@ -372,8 +414,11 @@ private class ResilientSecretStore(
         wipeAllSecrets()
     }
 
-    override fun wipeAllSecrets(): SecretWipeResult {
+    override fun wipeAllSecrets(): SecretWipeResult = synchronized(lock) {
         memoryFallback.clearAll()
+        // Parked values are credentials too: they must not be replayed after the wipe.
+        pending.clear()
+        removalPending = false
         // Reflect only the latest wipe attempt in the error surface.
         lastWipeFailure = null
 
@@ -384,14 +429,15 @@ private class ResilientSecretStore(
             // activated. Skipping it would leave ciphertext on disk while the UI reports the
             // credentials as cleared.
             delegate.clearAll()
+            transientError = null
         } catch (t: Throwable) {
             delegateCleared = false
             delegateError = strings.format(R.string.settings_secret_delegate_clear_failed, t.javaClass.simpleName)
             SafeCrashRecorder.recordNonFatal("encrypted_prefs_clear_all", t)
             if (!fallbackActive) {
-                // A store that cannot be cleared is no longer trustworthy; switch to memory and
-                // destroy the disk container below.
-                activateFallback(t)
+                // An explicit wipe that cannot reach the disk must not report success, whatever
+                // the cause: switch to memory and destroy the disk container below.
+                degradeToMemory(t)
             }
         }
 
@@ -440,7 +486,96 @@ private class ResilientSecretStore(
             diagnostic = remediatedDiagnostic
         )
         lastWipeFailure = failure ?: remediatedDiagnostic
-        return result
+        result
+    }
+
+    /**
+     * Runs one delegate operation with one immediate retry (no sleeping). A confirmed-corrupt
+     * failure degrades the store; a transient one is recorded and reported to the caller.
+     */
+    private fun <T> attempt(op: () -> T): Attempt<T> {
+        var failure: Throwable
+        try {
+            return Attempt.Ok(op()).also { if (pending.isEmpty()) transientError = null }
+        } catch (t: Throwable) {
+            failure = t
+        }
+        if (SecretFailureClassifier.classify(failure) == SecretFailureKind.POSSIBLY_TRANSIENT) {
+            try {
+                return Attempt.Ok(op()).also { if (pending.isEmpty()) transientError = null }
+            } catch (t: Throwable) {
+                failure = t
+            }
+        }
+        return if (SecretFailureClassifier.classify(failure) == SecretFailureKind.CONFIRMED_CORRUPT) {
+            degradeToMemory(failure)
+            Attempt.Degraded
+        } else {
+            noteTransientFailure(failure)
+            Attempt.Transient
+        }
+    }
+
+    /**
+     * Replays parked writes and removals in order. Stops at the first one the disk store still
+     * refuses; a confirmed-corrupt failure moves everything left into memory instead.
+     */
+    private fun replayPending() {
+        if (pending.isEmpty() || fallbackActive) return
+        val iterator = pending.entries.iterator()
+        while (iterator.hasNext()) {
+            val (key, op) = iterator.next()
+            when (attempt { applyToDelegate(key, op) }) {
+                is Attempt.Ok -> iterator.remove()
+                Attempt.Transient -> {
+                    refreshRemovalNote()
+                    return
+                }
+                Attempt.Degraded -> return
+            }
+        }
+        transientError = null
+        refreshRemovalNote()
+    }
+
+    private fun applyToDelegate(key: String, op: PendingOp) {
+        when (op) {
+            is PendingOp.PutString -> delegate.putString(key, op.value)
+            is PendingOp.PutLong -> delegate.putLong(key, op.value)
+            PendingOp.Remove -> delegate.removeKeys(key)
+        }
+    }
+
+    private fun applyToMemory(key: String, op: PendingOp) {
+        when (op) {
+            is PendingOp.PutString -> memoryFallback.putString(key, op.value)
+            is PendingOp.PutLong -> memoryFallback.putLong(key, op.value)
+            PendingOp.Remove -> memoryFallback.removeKeys(key)
+        }
+    }
+
+    private fun isRemoval(op: PendingOp): Boolean =
+        op == PendingOp.Remove || (op is PendingOp.PutString && op.value == null)
+
+    /**
+     * A removal still waiting for the disk store means a credential the user deleted may still be
+     * on disk: the status keeps saying so until it has been replayed. It is tracked on its own
+     * rather than edited into [lastWipeFailure] as text: the English note contains the English
+     * separator, so cutting it back out of the joined text never matched.
+     */
+    private fun refreshRemovalNote() {
+        removalPending = pending.values.any { isRemoval(it) }
+    }
+
+    private fun noteTransientFailure(error: Throwable) {
+        SafeCrashRecorder.recordNonFatal("encrypted_prefs_transient", error)
+        transientError = strings.format(
+            R.string.settings_secret_temporarily_unavailable,
+            error.javaClass.simpleName.ifBlank { "SecurityException" }
+        )
+        runCatching {
+            Log.w(TAG, "Encrypted secret store transient failure (${error.javaClass.simpleName}); keeping container, retrying later")
+        }
     }
 
     private fun destroyDiskContainerSafely(): Boolean {
@@ -466,8 +601,13 @@ private class ResilientSecretStore(
             addition
         )
 
-    private fun activateFallback(error: Throwable) {
+    private fun degradeToMemory(error: Throwable) {
         fallbackActive = true
+        transientError = null
+        // Whatever was parked belongs to the user's current state; it survives in memory only.
+        pending.forEach { (key, op) -> applyToMemory(key, op) }
+        pending.clear()
+        removalPending = false
         val typeName = error.javaClass.simpleName.ifBlank { "SecurityException" }
         if (lastRuntimeError == null) {
             lastRuntimeError = strings.format(R.string.settings_secret_runtime_fallback, typeName)
@@ -594,9 +734,11 @@ private class SharedPrefsGeneralStore(
  *   `oneDriveOAuthStateCreatedAt`, account email/display name) are stored EXCLUSIVELY in
  *   hardware-backed Android Keystore [EncryptedSharedPreferences] (AES256_SIV + AES256_GCM).
  *   They are NEVER downgraded to plaintext SharedPreferences. If Keystore initialization or
- *   runtime decryption fails, secrets stay in volatile memory only and
+ *   runtime decryption fails in a way that proves the container is lost (see
+ *   [SecretFailureClassifier]), secrets stay in volatile memory only and
  *   [isSecureStorageAvailable] becomes `false`; the encrypted container on disk is destroyed so
- *   stale ciphertext cannot outlive the downgrade.
+ *   stale ciphertext cannot outlive the downgrade. A possibly transient failure is retried
+ *   instead and never destroys the container.
  * - Non-sensitive preferences (`zoteroUserId`, `zoteroUsername`, `oneDriveClientId`,
  *   `oneDriveBasePath`, `localStorageMirrorPath`, `oneDriveScopeStatus`, `itemSortOrder`,
  *   `cacheLimitBytes`, `showAutoTags`, `pdfNightInvert`, `screenProtectionEnabled`) live in a
@@ -1223,7 +1365,13 @@ class AppPreferences internal constructor(
             val deleteDiskContainer: () -> Boolean = { destroyEncryptedContainer(appContext) }
 
             return try {
-                val (encrypted, hwStatus) = createEncryptedSharedPreferences(appContext)
+                // A possibly transient failure is retried (bounded, nothing deleted) before the
+                // container is treated as lost; confirmed corruption goes straight to the rebuild.
+                val (encrypted, hwStatus) = SecretInitRetry.run(
+                    onRetry = { retryError ->
+                        SafeCrashRecorder.recordNonFatal("keystore_init_retry", retryError)
+                    }
+                ) { createEncryptedSharedPreferences(appContext) }
                 StoreInitResult(
                     secretStore = ResilientSecretStore(
                         delegate = EncryptedPrefsSecretStore(
@@ -1242,7 +1390,7 @@ class AppPreferences internal constructor(
                 runCatching {
                     Log.w(
                         TAG,
-                        "EncryptedSharedPreferences init failed (${firstError.javaClass.simpleName}); retrying once after clearing corrupted store"
+                        "EncryptedSharedPreferences init failed (${firstError.javaClass.simpleName}); retrying once after clearing the store"
                     )
                 }
                 try {
