@@ -17,7 +17,8 @@ import org.junit.Test
  * What the user is told after signing out of OneDrive in Settings. The confirmation is the whole
  * truth only while the secure store kept persisting. When the store had to give that up, the Zotero
  * Key will be asked for again, and when the container survived, the deleted session may even come
- * back: both are said here, and the notice stays until it is dismissed.
+ * back: both are said here, and the notice stays until it is dismissed and goes ahead of whatever
+ * else is waiting in the queue.
  */
 class OneDriveSignOutNoticeTest {
 
@@ -46,6 +47,7 @@ class OneDriveSignOutNoticeTest {
 
         assertEquals(strings[R.string.viewmodel_onedrive_signed_out], notice.message)
         assertFalse(notice.persistent)
+        assertFalse(notice.mustRead)
         assertEquals(SnackbarTiming.SHORT, snackbarTiming(notice))
     }
 
@@ -56,6 +58,7 @@ class OneDriveSignOutNoticeTest {
         assertEquals(strings[R.string.viewmodel_onedrive_signed_out_storage_cleared], notice.message)
         assertTrue("it names the consequence: the Zotero Key is asked for again", notice.message.contains("Zotero Key"))
         assertTrue(notice.persistent)
+        assertTrue("a report: it does not wait behind other messages", notice.mustRead)
         assertEquals(SnackbarTiming.UNTIL_DISMISSED, snackbarTiming(notice))
     }
 
@@ -67,6 +70,7 @@ class OneDriveSignOutNoticeTest {
         assertFalse("nothing has to be entered again while the old credentials can still be read", notice.message.contains("Zotero Key"))
         assertTrue("it names the way out", notice.message.contains(strings[R.string.settings_clear_all_action]))
         assertTrue(notice.persistent)
+        assertTrue(notice.mustRead)
         assertEquals(SnackbarTiming.UNTIL_DISMISSED, snackbarTiming(notice))
     }
 

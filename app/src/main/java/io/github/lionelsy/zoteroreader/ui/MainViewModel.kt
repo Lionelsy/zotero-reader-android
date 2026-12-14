@@ -857,8 +857,9 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
  * the button in Settings is a deletion the user asked for, and only that one may cost the saved
  * credentials when the secure store cannot write it. The plain confirmation is the whole truth
  * only while the store kept persisting. When it had to give that up, the Zotero Key will be asked
- * for again, and the notice stays on screen until it is dismissed: it is the only place that says
- * so, and the storage diagnostics in Settings do not survive a restart.
+ * for again, and the notice stays on screen until it is dismissed, ahead of whatever else is
+ * waiting: it is the only place that says so, and the storage diagnostics in Settings do not
+ * survive a restart.
  */
 internal suspend fun signOutOneDriveFromSettings(
     auth: OneDriveAuthService,
@@ -869,7 +870,7 @@ internal suspend fun signOutOneDriveFromSettings(
         OneDriveSignOut.SAVED_CREDENTIALS_CLEARED -> R.string.viewmodel_onedrive_signed_out_storage_cleared
         OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND -> R.string.viewmodel_onedrive_signed_out_storage_left_behind
     }
-    return UiSnackbar(message = strings[message], persistent = true)
+    return UiSnackbar(message = strings[message], persistent = true, mustRead = true)
 }
 
 /**
@@ -3626,7 +3627,7 @@ class MainViewModel(
         if (rejectWhileClearing()) return
         endOneDriveSignInPending()
         viewModelScope.launch(safeCoroutineHandler) {
-            _snackbarMessages.tryEmit(signOutOneDriveFromSettings(deps.oneDriveAuth, deps.strings))
+            snackbarQueue.enqueue(signOutOneDriveFromSettings(deps.oneDriveAuth, deps.strings))
         }
     }
 

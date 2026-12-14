@@ -29,8 +29,8 @@ class OneDriveSignOutWiringContractTest {
         val body = viewModel.substring(start, end)
 
         assertTrue(
-            "the sign-out must go through the function that asks for the removal for good",
-            body.contains("signOutOneDriveFromSettings(deps.oneDriveAuth, deps.strings)")
+            "the sign-out must go through the function that asks for the removal for good, and its notice must be queued",
+            body.contains("snackbarQueue.enqueue(signOutOneDriveFromSettings(deps.oneDriveAuth, deps.strings))")
         )
         assertFalse(
             "a plain signOut() here would let the deleted session come back without a word",
