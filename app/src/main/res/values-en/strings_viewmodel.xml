@@ -106,7 +106,8 @@
     <string name="viewmodel_local_folder_disabled_cleared">Stopped using the local folder. PDFs will be downloaded from OneDrive.</string>
     <string name="viewmodel_onedrive_client_id_required">Enter your Azure app ID first.</string>
     <string name="viewmodel_onedrive_signed_out">Signed out of OneDrive</string>
-    <string name="viewmodel_onedrive_signed_out_storage_cleared">Signed out of OneDrive. The secure store was unavailable, so the removal could not be saved: the app now keeps credentials in memory only, and saved credentials (including the Zotero Key) must be entered again. Details: Settings, Reading, cache, and security, Storage diagnostics</string>
+    <string name="viewmodel_onedrive_signed_out_storage_cleared">Signed out of OneDrive. The secure store failed and could not save the removal, so the app now keeps credentials in memory only: saved credentials (including the Zotero Key) must be entered again. Details: Settings → Reading, cache, and security → Storage diagnostics</string>
+    <string name="viewmodel_onedrive_signed_out_storage_left_behind">Signed out of OneDrive. The secure store failed and could not save the removal, and the saved credentials on disk could not be fully destroyed either: the app will try again first thing at the next launch. If OneDrive still shows as signed in after that, use \"Clear all data\". Details: Settings → Reading, cache, and security → Storage diagnostics</string>
 
     <!-- Prerequisites for importing a configuration -->
     <string name="viewmodel_config_import_blocked_sync">A sync is in progress. Import a configuration after it finishes.</string>

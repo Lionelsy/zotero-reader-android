@@ -62,6 +62,8 @@ import io.github.lionelsy.zoteroreader.domain.CacheStats
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
+import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
@@ -849,25 +851,25 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
 }
 
 /**
- * Signs out of OneDrive and says what that amounted to. The plain confirmation is the whole truth
- * only while the secure store kept persisting. When it had to give that up during this sign-out
- * (the disk refused the removal, so the container was destroyed and every saved credential went
- * with it), the Zotero Key will be asked for again, and the user is told so now: the storage
- * diagnostics that explain it do not survive a restart. [isPersistent] is read before and after
- * [signOut], so a store that was already memory-only is not blamed on this sign-out.
+ * The user's own sign-out of OneDrive, and what to tell them about it.
+ *
+ * This goes through [OneDriveAuthService.signOutForGood], never through plain `signOut()`: only
+ * the button in Settings is a deletion the user asked for, and only that one may cost the saved
+ * credentials when the secure store cannot write it. The plain confirmation is the whole truth
+ * only while the store kept persisting. When it had to give that up, the Zotero Key will be asked
+ * for again, and the notice stays on screen until it is dismissed: it is the only place that says
+ * so, and the storage diagnostics in Settings do not survive a restart.
  */
-internal suspend fun signOutReportingStorageLoss(
-    isPersistent: () -> Boolean,
-    signOut: suspend () -> Unit,
+internal suspend fun signOutOneDriveFromSettings(
+    auth: OneDriveAuthService,
     strings: AppStrings
-): String {
-    val wasPersistent = isPersistent()
-    signOut()
-    return if (wasPersistent && !isPersistent()) {
-        strings[R.string.viewmodel_onedrive_signed_out_storage_cleared]
-    } else {
-        strings[R.string.viewmodel_onedrive_signed_out]
+): UiSnackbar {
+    val message = when (auth.signOutForGood()) {
+        OneDriveSignOut.SIGNED_OUT -> return UiSnackbar(strings[R.string.viewmodel_onedrive_signed_out])
+        OneDriveSignOut.SAVED_CREDENTIALS_CLEARED -> R.string.viewmodel_onedrive_signed_out_storage_cleared
+        OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND -> R.string.viewmodel_onedrive_signed_out_storage_left_behind
     }
+    return UiSnackbar(message = strings[message], persistent = true)
 }
 
 /**
@@ -3624,13 +3626,7 @@ class MainViewModel(
         if (rejectWhileClearing()) return
         endOneDriveSignInPending()
         viewModelScope.launch(safeCoroutineHandler) {
-            emitSnackbar(
-                signOutReportingStorageLoss(
-                    isPersistent = { deps.prefs.isSecureStorageAvailable },
-                    signOut = { deps.oneDriveAuth.signOut() },
-                    strings = deps.strings
-                )
-            )
+            _snackbarMessages.tryEmit(signOutOneDriveFromSettings(deps.oneDriveAuth, deps.strings))
         }
     }
 
