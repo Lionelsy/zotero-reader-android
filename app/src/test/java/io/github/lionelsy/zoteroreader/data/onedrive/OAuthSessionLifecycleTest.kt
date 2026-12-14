@@ -7,10 +7,17 @@ import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupPayload
 import io.github.lionelsy.zoteroreader.data.backup.OneDriveConfigBackup
 import io.github.lionelsy.zoteroreader.data.backup.ZoteroConfigBackup
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.ContainerDestruction
+import io.github.lionelsy.zoteroreader.data.prefs.CredentialRemoval
+import io.github.lionelsy.zoteroreader.data.prefs.GeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.InMemorySecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.ResilientSecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.prefs.SecretStore
+import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
+import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.util.SecretRedactor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -1363,6 +1370,173 @@ class OAuthSessionLifecycleTest {
         assertEquals("queued-refresh", prefs.oneDriveRefreshToken)
         assertEquals(1, server.requestCount)
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // How a session ends: the app's own ways only park the removal; the Settings button is the one
+    // deletion the user asked for, and the only one that may cost the saved credentials.
+    // ---------------------------------------------------------------------------------------------
+
+    private fun managerOver(
+        store: SecretStore,
+        generalStore: GeneralPrefsStore = InMemoryGeneralPrefsStore()
+    ): Pair<AppPreferences, OneDriveAuthManager> {
+        val preferences = AppPreferences.createForTesting(
+            secretStore = store,
+            generalStore = generalStore,
+            strings = strings
+        )
+        val manager = OneDriveAuthManager(
+            prefs = preferences,
+            okHttpClient = OkHttpClient.Builder().build(),
+            tokenEndpoint = server.url("/consumers/oauth2/v2.0/token").toString(),
+            graphMeEndpoint = server.url("/v1.0/me").toString(),
+            strings = strings
+        )
+        return preferences to manager
+    }
+
+    private fun signInLocally(preferences: AppPreferences) {
+        preferences.oneDriveClientId = "client-scope"
+        preferences.oneDriveAccessToken = "access"
+        preferences.oneDriveRefreshToken = "refresh"
+        preferences.oneDriveAccountEmail = "user@example.com"
+        preferences.oneDriveAccountDisplayName = "User"
+    }
+
+    /** The real wrapper around a disk store whose write-through removal reports failure. */
+    private fun storeRefusingTheRemoval(keyDeletionSucceeds: Boolean): ResilientSecretStore {
+        val delegate = RecordingSecretStore(strings).apply { refusesWriteThroughRemovals = true }
+        return ResilientSecretStore(
+            delegate = delegate,
+            deleteDiskContainer = {
+                ContainerDestruction(filesGone = true, keyDeleted = keyDeletionSucceeds)
+            }
+        )
+    }
+
+    @Test
+    fun signOut_onlyParksTheRemoval_becauseASessionAlsoEndsWithoutTheUser() = runBlocking {
+        val store = RecordingSecretStore(strings)
+        val (preferences, manager) = managerOver(store)
+        signInLocally(preferences)
+
+        manager.signOut()
+
+        assertFalse(manager.accountState.value.isSignedIn)
+        assertTrue(
+            "clear-all, an imported configuration and a late OAuth result all end the session through signOut: none of them is the user deleting a credential",
+            store.removedForGood.isEmpty()
+        )
+        assertTrue(store.parked.contains("onedrive_refresh_token"))
+    }
+
+    @Test
+    fun aChangedClientId_endsTheOldSessionWithoutRemovingForGood() = runBlocking {
+        val store = RecordingSecretStore(strings)
+        val (preferences, manager) = managerOver(store)
+        signInLocally(preferences)
+
+        manager.buildAuthorizeIntent("another-app").getOrThrow()
+
+        assertTrue("the old app's session is replaced, not deleted by the user", store.removedForGood.isEmpty())
+        assertTrue(store.parked.contains("onedrive_refresh_token"))
+    }
+
+    @Test
+    fun signOutForGood_removesTheCredentialsForGood_andIsReportedAsASignOut() = runBlocking {
+        val store = RecordingSecretStore(strings)
+        val (preferences, manager) = managerOver(store)
+        signInLocally(preferences)
+
+        val outcome = manager.signOutForGood()
+
+        assertEquals(OneDriveSignOut.SIGNED_OUT, outcome)
+        assertEquals(
+            "tokens and account identity are what must not come back",
+            setOf(
+                "onedrive_access_token",
+                "onedrive_refresh_token",
+                "onedrive_account_email",
+                "onedrive_account_display_name"
+            ),
+            store.removedForGood.toSet()
+        )
+        assertFalse(manager.accountState.value.isSignedIn)
+        assertNull(preferences.oneDriveAccessToken)
+        assertNull(preferences.oneDriveRefreshToken)
+        assertTrue(preferences.isSecureStorageAvailable)
+    }
+
+    @Test
+    fun signOutForGood_saysWhenTheSavedCredentialsAreGone() = runBlocking {
+        val (preferences, manager) = managerOver(storeRefusingTheRemoval(keyDeletionSucceeds = true))
+        signInLocally(preferences)
+
+        val outcome = manager.signOutForGood()
+
+        assertEquals(OneDriveSignOut.SAVED_CREDENTIALS_CLEARED, outcome)
+        assertFalse("the user is told, and the store really did stop persisting", preferences.isSecureStorageAvailable)
+        assertFalse(manager.accountState.value.isSignedIn)
+    }
+
+    @Test
+    fun signOutForGood_saysWhenTheDeletedSessionMayStillComeBack() = runBlocking {
+        val (preferences, manager) = managerOver(storeRefusingTheRemoval(keyDeletionSucceeds = false))
+        signInLocally(preferences)
+
+        val outcome = manager.signOutForGood()
+
+        assertEquals(OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND, outcome)
+        assertTrue(preferences.savedSecretsMaySurviveWipe)
+        assertFalse(manager.accountState.value.isSignedIn)
+    }
+
+    @Test
+    fun signOutForGood_endsTheSessionEvenWhenSomethingAfterTheRemovalThrows() = runBlocking {
+        // The credentials are gone from the store by then; the failure is in bookkeeping. The
+        // sign-out must still end the session, and must still say what came of the removal.
+        val store = RecordingSecretStore(strings)
+        val general = BrokenGeneralStore()
+        val (preferences, manager) = managerOver(store, generalStore = general)
+        signInLocally(preferences)
+        general.broken = true
+
+        val outcome = manager.signOutForGood()
+
+        assertEquals(OneDriveSignOut.SIGNED_OUT, outcome)
+        assertFalse(manager.accountState.value.isSignedIn)
+        assertTrue(store.removedForGood.contains("onedrive_refresh_token"))
+    }
+
+    @Test
+    fun signOutForGood_stillSaysTheSavedCredentialsAreGone_whenSomethingAfterwardsThrows() = runBlocking {
+        val general = BrokenGeneralStore()
+        val (preferences, manager) = managerOver(
+            store = storeRefusingTheRemoval(keyDeletionSucceeds = true),
+            generalStore = general
+        )
+        signInLocally(preferences)
+        general.broken = true
+
+        val outcome = manager.signOutForGood()
+
+        assertEquals(OneDriveSignOut.SAVED_CREDENTIALS_CLEARED, outcome)
+        assertFalse(manager.accountState.value.isSignedIn)
+    }
+
+    @Test
+    fun signOutForGood_runsTheStorageWorkOffTheCallersThread() = runBlocking {
+        // The Settings button calls it from the main dispatcher; the removal waits for the disk.
+        val store = RecordingSecretStore(strings)
+        val (preferences, manager) = managerOver(store)
+        signInLocally(preferences)
+        manager.ioDispatcher = Dispatchers.Default
+
+        manager.signOutForGood()
+
+        assertNotNull("the removal did reach the store", store.threadOfLastRemoval)
+        assertNotEquals(Thread.currentThread(), store.threadOfLastRemoval)
+    }
 }
 
 /**
@@ -1415,6 +1589,59 @@ private class ScriptedAuthDispatcher(
             }
             else -> MockResponse().setResponseCode(404).setBody("{}")
         }
+    }}
+
+/**
+ * In-memory secret store that remembers which way a removal went, and can refuse the write-through
+ * one the way a disk that cannot take the removal does.
+ */
+private class RecordingSecretStore(
+    strings: AppStrings,
+    private val persistent: Boolean = true
+) : SecretStore {
+    private val base = InMemorySecretStore(strings)
+    val removedForGood = mutableListOf<String>()
+    val parked = mutableListOf<String>()
+
+    /** Makes the write-through removal report failure, like a `commit()` that did not reach the disk. */
+    var refusesWriteThroughRemovals = false
+    var threadOfLastRemoval: Thread? = null
+
+    override val strings get() = base.strings
+    override val isHardwareBackedPersistent get() = persistent
+
+    override fun getString(key: String): String? = base.getString(key)
+    override fun putString(key: String, value: String?) = base.putString(key, value)
+    override fun getLong(key: String, defaultValue: Long): Long = base.getLong(key, defaultValue)
+    override fun putLong(key: String, value: Long) = base.putLong(key, value)
+
+    override fun removeKeys(vararg keys: String) {
+        keys.forEach { parked += it }
+        base.removeKeys(*keys)
     }
+
+    override fun removeCredentials(vararg keys: String): CredentialRemoval {
+        threadOfLastRemoval = Thread.currentThread()
+        keys.forEach { removedForGood += it }
+        if (refusesWriteThroughRemovals) throw IOException("EncryptedSharedPreferences removal commit returned false")
+        base.removeKeys(*keys)
+        return CredentialRemoval.PERSISTED
+    }
+
+    override fun clearAll() = base.clearAll()
 }
 
+/** Regular preferences that fail as soon as anything is removed from them once [broken] is set. */
+private class BrokenGeneralStore : GeneralPrefsStore {
+    var broken = false
+
+    override fun getString(key: String): String? = null
+    override fun putString(key: String, value: String?) = Unit
+    override fun getLong(key: String, defaultValue: Long): Long = defaultValue
+    override fun putLong(key: String, value: Long) = Unit
+    override fun getBoolean(key: String, defaultValue: Boolean): Boolean = defaultValue
+    override fun putBoolean(key: String, value: Boolean) = Unit
+    override fun removeKeys(vararg keys: String) {
+        if (broken) throw IllegalStateException("general preferences are broken")
+    }
+}

@@ -309,6 +309,25 @@ data class OneDriveAccountInfo(
     val expiresAtMillis: Long = 0L
 )
 
+/** What came of the user's own sign-out, see [OneDriveAuthService.signOutForGood]. */
+enum class OneDriveSignOut {
+    /** The session is gone from the secure store, which goes on persisting. */
+    SIGNED_OUT,
+
+    /**
+     * The secure store could not write the removal and gave up on the disk: every saved credential
+     * is gone with it and has to be entered again.
+     */
+    SAVED_CREDENTIALS_CLEARED,
+
+    /**
+     * The store gave up on the disk, but the container on it could not be destroyed. Each later
+     * launch destroys it before it opens anything; until that succeeds, the deleted session may
+     * still be read back.
+     */
+    SAVED_CREDENTIALS_LEFT_BEHIND
+}
+
 /**
  * Why an incoming `zoterood://oauth/callback` link was NOT accepted for an active sign-in.
  * Pure classification: never carries URL fragments, `code`, or `state` values, so it is safe
@@ -390,6 +409,21 @@ interface OneDriveAuthService {
      * a response that arrives after this call cannot write credentials back.
      */
     suspend fun signOut()
+
+    /**
+     * [signOut] for the user's own sign-out, the button in Settings. It ends the session the same
+     * way and also makes sure that session cannot be read back by a later launch: when the secure
+     * store cannot write the removal to the disk, the store gives up on the disk (every saved
+     * credential with it), and the result says which of that happened.
+     *
+     * Every other way a session ends goes through [signOut] instead: a token that expired or was
+     * revoked, a changed application ID, clearing all data, an imported configuration. None of them
+     * is worth the Zotero Key, and none of them is a deletion the user asked for.
+     */
+    suspend fun signOutForGood(): OneDriveSignOut {
+        signOut()
+        return OneDriveSignOut.SIGNED_OUT
+    }
 
     /**
      * Adopts a OneDrive session that was restored outside this manager (an imported encrypted

@@ -40,12 +40,16 @@ import java.util.concurrent.atomic.AtomicInteger
  * deletion callback cannot be observed through the public factory. These tests instantiate the
  * real (file-private) `ResilientSecretStore` through reflection *only* to inject a recording
  * deleter; every assertion still runs against the production implementation, and the primary
- * constructor signature (`SecretStore, Function0<Boolean>, boolean`) is the one emitted for
+ * constructor signature (`SecretStore, Function0<ContainerDestruction>, boolean`) is the one emitted for
  * `AppPreferences.kt:255-267`.
  */
 class AppPreferencesClearTest {
 
     private val strings = ResourceFileAppStrings()
+
+    /** A destruction that got rid of the files and of the master key, and one that got rid of neither. */
+    private fun destroyed() = ContainerDestruction(filesGone = true, keyDeleted = true)
+    private fun notDestroyed() = ContainerDestruction(filesGone = false, keyDeleted = false)
 
     // ---------------------------------------------------------------------------------------
     // Helpers
@@ -58,7 +62,7 @@ class AppPreferencesClearTest {
      */
     private fun newResilientSecretStore(
         delegate: SecretStore,
-        deleteDiskContainer: (() -> Boolean)?,
+        deleteDiskContainer: (() -> ContainerDestruction)?,
         hasDetachedDiskContainer: Boolean
     ): SecretStore {
         val type = Class.forName("io.github.lionelsy.zoteroreader.data.prefs.ResilientSecretStore")
@@ -130,7 +134,7 @@ class AppPreferencesClearTest {
             delegate = delegate,
             deleteDiskContainer = {
                 deletionAttempts.incrementAndGet()
-                deletionSucceeds
+                if (deletionSucceeds) destroyed() else notDestroyed()
             },
             hasDetachedDiskContainer = false
         )
@@ -180,7 +184,7 @@ class AppPreferencesClearTest {
             delegate = delegate,
             deleteDiskContainer = {
                 deletionAttempts.incrementAndGet()
-                false
+                notDestroyed()
             },
             hasDetachedDiskContainer = false
         )
@@ -216,7 +220,7 @@ class AppPreferencesClearTest {
             delegate = InMemorySecretStore(strings),
             deleteDiskContainer = {
                 deletionAttempts.incrementAndGet()
-                true
+                destroyed()
             },
             hasDetachedDiskContainer = true
         )
@@ -249,7 +253,7 @@ class AppPreferencesClearTest {
     fun degradedInitDeletionFailure_isVisibleInResultAndSettings() {
         val resilient = newResilientSecretStore(
             delegate = InMemorySecretStore(strings),
-            deleteDiskContainer = { false },
+            deleteDiskContainer = { notDestroyed() },
             hasDetachedDiskContainer = true
         )
         val prefs = AppPreferences(
@@ -288,7 +292,7 @@ class AppPreferencesClearTest {
             delegate = delegate,
             deleteDiskContainer = {
                 deletionAttempts.incrementAndGet()
-                true
+                destroyed()
             },
             hasDetachedDiskContainer = false
         )

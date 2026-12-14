@@ -126,7 +126,7 @@ internal object SecretInitRetry {
         }
     }
 
-    private fun sleepKeepingInterrupt(millis: Long) {
+    fun sleepKeepingInterrupt(millis: Long) {
         try {
             Thread.sleep(millis)
         } catch (ignored: InterruptedException) {

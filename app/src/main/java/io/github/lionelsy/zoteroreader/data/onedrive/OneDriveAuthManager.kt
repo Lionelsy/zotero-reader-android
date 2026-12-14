@@ -6,12 +6,14 @@ import android.util.Log
 import androidx.browser.customtabs.CustomTabsIntent
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.CredentialRemoval
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.SafeUserMessageException
 import kotlinx.coroutines.CancellationException
@@ -699,7 +701,7 @@ class OneDriveAuthManager(
                                 )
                             )
                         }
-                        synchronized(pkceLock) { clearSessionLocked() }
+                        synchronized(pkceLock) { endSessionLocked() }
                         return@withLock Result.failure(
                             OneDriveAuthException(
                                 message = strings[R.string.data_onedrive_auth_one_drive_session_expired_open_settings],
@@ -777,7 +779,7 @@ class OneDriveAuthManager(
                                     if (sessionGeneration == refreshGeneration &&
                                         clientIdsMatch(effectiveClientIdLocked(), clientId)
                                     ) {
-                                        clearSessionLocked()
+                                        endSessionLocked()
                                         true
                                     } else {
                                         false
@@ -822,26 +824,61 @@ class OneDriveAuthManager(
     }
 
     override suspend fun signOut() {
-        try {
-            refreshMutex.withLock {
+        endSession(removalForGood = false)
+    }
+
+    override suspend fun signOutForGood(): OneDriveSignOut = endSession(removalForGood = true)
+
+    /**
+     * Ends the session under both locks, off the caller's thread because the removal waits for the
+     * disk. [removalForGood] is the user's own sign-out; every other caller ends the session the
+     * ordinary way (see [signOutForGood]). The outcome is taken from what the removal returned and,
+     * if something after it threw, from the state of the store: a result nobody reports would let
+     * the user believe a session gone that a later launch reads back.
+     */
+    private suspend fun endSession(removalForGood: Boolean): OneDriveSignOut {
+        var wasPersisting = prefs.isSecureStorageAvailable
+        val outcome = withContext(ioDispatcher) {
+            try {
+                refreshMutex.withLock {
+                    synchronized(pkceLock) {
+                        // Read under the lock, so that it is this sign-out's "before" and not
+                        // whatever another path did to the store while this one waited for it.
+                        wasPersisting = prefs.isSecureStorageAvailable
+                        val removal = if (removalForGood) signOutLocked() else {
+                            endSessionLocked()
+                            CredentialRemoval.PERSISTED
+                        }
+                        when (removal) {
+                            CredentialRemoval.PERSISTED, CredentialRemoval.NOTHING_PERSISTED ->
+                                OneDriveSignOut.SIGNED_OUT
+                            CredentialRemoval.SAVED_CREDENTIALS_CLEARED -> OneDriveSignOut.SAVED_CREDENTIALS_CLEARED
+                            CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND ->
+                                OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                SafeCrashRecorder.recordNonFatal("onedrive_sign_out", t)
+                // Even if clearing storage failed, invalidate in-flight exchange/refresh writes so a
+                // late response cannot be mistaken for a live session.
                 synchronized(pkceLock) {
-                    clearSessionLocked()
+                    sessionGeneration++
+                    boundClientId = effectiveClientIdLocked()
+                    clientIdBindingKnown = true
+                }
+                _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+                when {
+                    prefs.savedSecretsMaySurviveWipe -> OneDriveSignOut.SAVED_CREDENTIALS_LEFT_BEHIND
+                    wasPersisting && !prefs.isSecureStorageAvailable -> OneDriveSignOut.SAVED_CREDENTIALS_CLEARED
+                    else -> OneDriveSignOut.SIGNED_OUT
                 }
             }
-            runCatching { Log.i(TAG, "OneDrive session signed out") }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            SafeCrashRecorder.recordNonFatal("onedrive_sign_out", t)
-            // Even if clearing storage failed, invalidate in-flight exchange/refresh writes so a
-            // late response cannot be mistaken for a live session.
-            synchronized(pkceLock) {
-                sessionGeneration++
-                boundClientId = effectiveClientIdLocked()
-                clientIdBindingKnown = true
-            }
-            _accountState.value = OneDriveAccountInfo(isSignedIn = false)
         }
+        runCatching { Log.i(TAG, "OneDrive session signed out") }
+        return outcome
     }
 
     /**
@@ -916,21 +953,32 @@ class OneDriveAuthManager(
             prefs.oneDriveOAuthStateCreatedAt > 0L
 
     /**
+     * Ends the session the way the app does it on its own; [signOutLocked] is the user's way.
      * Wipes tokens, refresh token, profile, expiry/scope status and pending PKCE state, and
      * advances [sessionGeneration]. Caller must hold [pkceLock].
-     *
-     * The generation bump happens in `finally` so even a storage failure invalidates in-flight
-     * exchange/refresh results instead of letting them write back later.
      */
-    private fun clearSessionLocked() {
-        try {
-            prefs.clearOneDriveSession()
-        } finally {
-            sessionGeneration++
-            boundClientId = effectiveClientIdLocked()
-            clientIdBindingKnown = true
-            _accountState.value = OneDriveAccountInfo(isSignedIn = false)
-        }
+    private fun endSessionLocked() {
+        endingSession { prefs.clearOneDriveSession() }
+    }
+
+    /**
+     * Ends the session at the user's request. The credentials are removed so that a later launch
+     * cannot read them back, see [AppPreferences.signOutOneDriveSession]; what that came to is
+     * returned. Caller must hold [pkceLock].
+     */
+    private fun signOutLocked(): CredentialRemoval = endingSession { prefs.signOutOneDriveSession() }
+
+    /**
+     * The part both ways share. The generation bump happens in `finally` so even a storage failure
+     * invalidates in-flight exchange/refresh results instead of letting them write back later.
+     */
+    private inline fun <T> endingSession(end: () -> T): T = try {
+        end()
+    } finally {
+        sessionGeneration++
+        boundClientId = effectiveClientIdLocked()
+        clientIdBindingKnown = true
+        _accountState.value = OneDriveAccountInfo(isSignedIn = false)
     }
 
     /**
@@ -949,7 +997,7 @@ class OneDriveAuthManager(
         if (!hasTokens || prefs.oneDriveScopeStatus != OneDriveScopeStatus.WRITE_DETECTED) {
             return false
         }
-        clearSessionLocked()
+        endSessionLocked()
         runCatching {
             Log.w(TAG, "OneDrive session dropped: stored grant exceeds the requested read-only scopes")
         }
@@ -980,7 +1028,7 @@ class OneDriveAuthManager(
             clientIdBindingKnown = true
             return false
         }
-        clearSessionLocked()
+        endSessionLocked()
         return true
     }
 
@@ -1006,7 +1054,7 @@ class OneDriveAuthManager(
             else -> false
         }
         if (changed) {
-            clearSessionLocked()
+            endSessionLocked()
         }
         prefs.oneDriveClientId = requestedClientId
         boundClientId = requestedClientId
