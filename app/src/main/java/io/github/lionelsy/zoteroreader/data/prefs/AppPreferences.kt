@@ -138,6 +138,19 @@ interface SecretStore {
     fun getLong(key: String, defaultValue: Long = 0L): Long
     fun putLong(key: String, value: Long)
     fun removeKeys(vararg keys: String)
+
+    /**
+     * Deletes credentials the user asked to get rid of, such as signing out of OneDrive. It is
+     * [removeKeys] with one extra promise: the deletion must not stay in this process only.
+     * [ResilientSecretStore] keeps a removal the disk refuses parked like any other operation,
+     * which is right for bookkeeping that may be lost with the process and wrong for a credential
+     * the user believes deleted, so it destroys the container instead. Stores that cannot fail
+     * that way delete the keys as usual.
+     */
+    fun removeCredentials(vararg keys: String) {
+        removeKeys(*keys)
+    }
+
     fun clearAll()
 
     /**
@@ -268,9 +281,11 @@ private class EncryptedPrefsSecretStore(
  *   in order by the next operation that reaches the store. A container that is really broken is
  *   found by the probe of the next cold start.
  *
- * Deleting stays strict: a removal that could not reach the disk is recorded in
- * [lastWipeFailure], and an explicit wipe ([wipeAllSecrets]) that cannot clear the store destroys
- * the whole container.
+ * Deleting stays strict. A credential the user removed ([removeCredentials]) that the disk still
+ * refuses after its retry is not left in this process: the removal would die with it and the next
+ * launch would read the credential again. The store is degraded to memory and the container
+ * destroyed, the other saved credentials with it. An explicit wipe ([wipeAllSecrets]) that cannot
+ * clear the store destroys the whole container for the same reason.
  */
 internal class ResilientSecretStore(
     private val delegate: SecretStore,
@@ -304,7 +319,7 @@ internal class ResilientSecretStore(
 
     private sealed interface Attempt<out T> {
         data class Ok<T>(val value: T) : Attempt<T>
-        object Transient : Attempt<Nothing>
+        class Transient(val error: Throwable) : Attempt<Nothing>
         object Degraded : Attempt<Nothing>
     }
 
@@ -321,10 +336,6 @@ internal class ResilientSecretStore(
     @Volatile
     private var lastWipeFailure: String? = null
 
-    /** True while a removal the user asked for has not reached the disk store yet. */
-    @Volatile
-    private var removalPending: Boolean = false
-
     @Volatile
     private var diskContainerDeleted: Boolean = false
 
@@ -340,12 +351,10 @@ internal class ResilientSecretStore(
     override val runtimeFailureError: String?
         get() {
             val temporarilyUnavailable = if (fallbackActive) null else transientError
-            val removalNote = if (removalPending) strings[R.string.settings_secret_removal_pending] else null
             val messages = listOfNotNull(
                 lastRuntimeError,
                 temporarilyUnavailable,
-                lastWipeFailure,
-                removalNote
+                lastWipeFailure
             )
             if (messages.isNotEmpty()) return messages.joinToString(strings[R.string.settings_secret_error_separator])
             return delegate.runtimeFailureError
@@ -361,7 +370,7 @@ internal class ResilientSecretStore(
         }
         when (val attempt = attempt { delegate.getString(key) }) {
             is Attempt.Ok -> attempt.value
-            Attempt.Transient -> null
+            is Attempt.Transient -> null
             Attempt.Degraded -> memoryFallback.getString(key)
         }
     }
@@ -385,7 +394,7 @@ internal class ResilientSecretStore(
         }
         when (val attempt = attempt { delegate.getLong(key, defaultValue) }) {
             is Attempt.Ok -> attempt.value
-            Attempt.Transient -> defaultValue
+            is Attempt.Transient -> defaultValue
             Attempt.Degraded -> memoryFallback.getLong(key, defaultValue)
         }
     }
@@ -408,6 +417,29 @@ internal class ResilientSecretStore(
         replayPending()
     }
 
+    override fun removeCredentials(vararg keys: String): Unit = synchronized(lock) {
+        if (fallbackActive) {
+            memoryFallback.removeKeys(*keys)
+        } else {
+            keys.forEach { pending[it] = PendingOp.Remove }
+            val refusal = replayPending()
+            // A removal still parked did not reach the disk. Left there it would die with this
+            // process, and the next launch would read the credential again. Something the user
+            // deleted must not come back: stop persisting anything, and destroy what is persisted.
+            if (refusal != null && keys.any { pending[it] == PendingOp.Remove }) {
+                degradeToMemory(refusal, removalForcedIt = true)
+            }
+        }
+        // A launch that fell back to memory may have failed to delete the container on disk, and
+        // the session being signed out of is the one in it. The deletion is tried again here.
+        if (hasDetachedDiskContainer && !destroyDiskContainerSafely()) {
+            lastWipeFailure = appendFailure(
+                lastWipeFailure,
+                strings[R.string.settings_secret_container_destroy_failed_retry]
+            )
+        }
+    }
+
     override fun clearAll() {
         // Never return early when fallback is active: the encrypted container may still be on
         // disk and must be destroyed, and a failed attempt must be recorded (see wipeAllSecrets).
@@ -418,7 +450,6 @@ internal class ResilientSecretStore(
         memoryFallback.clearAll()
         // Parked values are credentials too: they must not be replayed after the wipe.
         pending.clear()
-        removalPending = false
         // Reflect only the latest wipe attempt in the error surface.
         lastWipeFailure = null
 
@@ -512,30 +543,28 @@ internal class ResilientSecretStore(
             Attempt.Degraded
         } else {
             noteTransientFailure(failure)
-            Attempt.Transient
+            Attempt.Transient(failure)
         }
     }
 
     /**
      * Replays parked writes and removals in order. Stops at the first one the disk store still
-     * refuses; a confirmed-corrupt failure moves everything left into memory instead.
+     * refuses and returns its error (null when nothing is left or the store was degraded); a
+     * confirmed-corrupt failure moves everything left into memory instead.
      */
-    private fun replayPending() {
-        if (pending.isEmpty() || fallbackActive) return
+    private fun replayPending(): Throwable? {
+        if (pending.isEmpty() || fallbackActive) return null
         val iterator = pending.entries.iterator()
         while (iterator.hasNext()) {
             val (key, op) = iterator.next()
-            when (attempt { applyToDelegate(key, op) }) {
+            when (val outcome = attempt { applyToDelegate(key, op) }) {
                 is Attempt.Ok -> iterator.remove()
-                Attempt.Transient -> {
-                    refreshRemovalNote()
-                    return
-                }
-                Attempt.Degraded -> return
+                is Attempt.Transient -> return outcome.error
+                Attempt.Degraded -> return null
             }
         }
         transientError = null
-        refreshRemovalNote()
+        return null
     }
 
     private fun applyToDelegate(key: String, op: PendingOp) {
@@ -552,19 +581,6 @@ internal class ResilientSecretStore(
             is PendingOp.PutLong -> memoryFallback.putLong(key, op.value)
             PendingOp.Remove -> memoryFallback.removeKeys(key)
         }
-    }
-
-    private fun isRemoval(op: PendingOp): Boolean =
-        op == PendingOp.Remove || (op is PendingOp.PutString && op.value == null)
-
-    /**
-     * A removal still waiting for the disk store means a credential the user deleted may still be
-     * on disk: the status keeps saying so until it has been replayed. It is tracked on its own
-     * rather than edited into [lastWipeFailure] as text: the English note contains the English
-     * separator, so cutting it back out of the joined text never matched.
-     */
-    private fun refreshRemovalNote() {
-        removalPending = pending.values.any { isRemoval(it) }
     }
 
     private fun noteTransientFailure(error: Throwable) {
@@ -601,18 +617,29 @@ internal class ResilientSecretStore(
             addition
         )
 
-    private fun degradeToMemory(error: Throwable) {
+    /**
+     * Gives up on the disk for the rest of this process. [removalForcedIt] tells whether a
+     * credential the user deleted is the reason; the status then says so instead of blaming a
+     * runtime error, and the non-fatal record can be told apart from a corruption downgrade.
+     */
+    private fun degradeToMemory(error: Throwable, removalForcedIt: Boolean = false) {
         fallbackActive = true
         transientError = null
         // Whatever was parked belongs to the user's current state; it survives in memory only.
         pending.forEach { (key, op) -> applyToMemory(key, op) }
         pending.clear()
-        removalPending = false
         val typeName = error.javaClass.simpleName.ifBlank { "SecurityException" }
         if (lastRuntimeError == null) {
-            lastRuntimeError = strings.format(R.string.settings_secret_runtime_fallback, typeName)
+            lastRuntimeError = if (removalForcedIt) {
+                strings.format(R.string.settings_secret_removal_forced_wipe, typeName)
+            } else {
+                strings.format(R.string.settings_secret_runtime_fallback, typeName)
+            }
         }
-        SafeCrashRecorder.recordNonFatal("encrypted_prefs", error)
+        SafeCrashRecorder.recordNonFatal(
+            if (removalForcedIt) "encrypted_prefs_removal_wipe" else "encrypted_prefs",
+            error
+        )
         // Once decryption/encryption is no longer trustworthy, ciphertext must not outlive the
         // downgrade: otherwise credentials the UI reports as cleared stay recoverable on disk.
         if (!destroyDiskContainerSafely()) {
@@ -622,7 +649,14 @@ internal class ResilientSecretStore(
             )
         }
         runCatching {
-            Log.w(TAG, "Encrypted secret store runtime failure ($typeName); switched to memory-only fallback")
+            Log.w(
+                TAG,
+                if (removalForcedIt) {
+                    "Encrypted secret store refused a removed credential ($typeName); switched to memory-only"
+                } else {
+                    "Encrypted secret store runtime failure ($typeName); switched to memory-only fallback"
+                }
+            )
         }
     }
 
@@ -1092,7 +1126,7 @@ class AppPreferences internal constructor(
     }
 
     fun clearZoteroCredentials() {
-        activeSecretStore.removeKeys(SECRET_ZOTERO_API_KEY)
+        activeSecretStore.removeCredentials(SECRET_ZOTERO_API_KEY)
         generalStore.removeKeys(
             KEY_ZOTERO_USER_ID,
             KEY_ZOTERO_USERNAME,
@@ -1101,8 +1135,9 @@ class AppPreferences internal constructor(
         emitSnapshot()
     }
 
+    /** The user's own sign-out: nothing of the session may come back with a later launch. */
     fun clearOneDriveSession() {
-        activeSecretStore.removeKeys(
+        activeSecretStore.removeCredentials(
             SECRET_ONEDRIVE_ACCESS_TOKEN,
             SECRET_ONEDRIVE_REFRESH_TOKEN,
             SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,

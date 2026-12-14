@@ -23,7 +23,7 @@
     <string name="settings_secret_container_delete_failed_note">; destroying the on-disk encrypted credential container failed and will be retried when all data is cleared</string>
     <string name="settings_secret_unavailable_init">Android Keystore unavailable (%1$s); credentials are held in memory only%2$s</string>
     <string name="settings_secret_temporarily_unavailable">Android Keystore is temporarily unavailable (%1$s); newly saved credentials are held in memory and will be written back when it recovers</string>
-    <string name="settings_secret_removal_pending">A credential removal has not reached the disk yet; it will be retried when storage recovers, or run Clear all data</string>
+    <string name="settings_secret_removal_forced_wipe">Android Keystore is temporarily unavailable (%1$s), so the credential you removed could not be saved; the app now keeps credentials in memory only and saved credentials must be entered again</string>
 
     <string name="settings_sync_last_synced">Last sync: %1$s</string>
 
