@@ -3,6 +3,8 @@ package io.github.lionelsy.zoteroreader.ui.list
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
+import java.text.Collator
+import java.util.Locale
 
 /**
  * ORDER BY already guaranteed by the source SQL query. The cursor row stream keeps the SQL
@@ -144,20 +146,52 @@ internal fun applyOrder(snapshot: RowsSnapshot, sortOrder: ItemSortOrder): List<
 }
 
 /**
- * Stable in-memory ordering. Kept byte-for-byte equivalent to the previous private helper in
- * `MainViewModel` (TITLE_ASC = lowercase title ascending, YEAR_DESC = year descending with
- * dateAdded descending as tie-breaker, unknown years last).
+ * Stable in-memory ordering. `DATE_ADDED_DESC` and `YEAR_DESC` are unchanged from the previous
+ * private helper in `MainViewModel` (YEAR_DESC = year descending with dateAdded descending as
+ * tie-breaker, unknown years last). `TITLE_ASC` follows the Chinese [Collator] instead of the
+ * code point order of the lowercased title, see [sortItemsByTitle].
+ *
+ * [titleCollator] is a parameter so that a test can hand in a collator it observes. Production
+ * callers leave it out, and every sort then makes its own.
  */
-internal fun sortItems(items: List<ItemListRow>, sortOrder: ItemSortOrder): List<ItemListRow> {
+internal fun sortItems(
+    items: List<ItemListRow>,
+    sortOrder: ItemSortOrder,
+    titleCollator: Collator = newTitleCollator()
+): List<ItemListRow> {
     return when (sortOrder) {
         ItemSortOrder.DATE_ADDED_DESC -> items.sortedByDescending { it.dateAdded }
         ItemSortOrder.YEAR_DESC -> items.sortedWith(
             compareByDescending<ItemListRow> { extractSortableYear(it.year, it.date) }
                 .thenByDescending { it.dateAdded }
         )
-        ItemSortOrder.TITLE_ASC -> items.sortedBy { it.title.lowercase() }
+        ItemSortOrder.TITLE_ASC -> sortItemsByTitle(items, titleCollator)
     }
 }
+
+/**
+ * The [Collator] behind `TITLE_ASC`: the Chinese rules whatever the interface language, so that
+ * Chinese titles follow their pinyin reading. Secondary strength ignores case and keeps accents.
+ *
+ * A `Collator` is not thread-safe and cheap to create, so every sort makes its own rather than
+ * sharing one.
+ */
+private fun newTitleCollator(): Collator =
+    Collator.getInstance(Locale.SIMPLIFIED_CHINESE).apply { strength = Collator.SECONDARY }
+
+/**
+ * Orders [items] by title under [collator]: one [CollationKey] per row, then a stable sort on the
+ * keys, so that no key is computed inside the comparator. Rows with equal keys keep their
+ * incoming order.
+ *
+ * Which of a Chinese and a Latin title comes first is not decided here: it is the [collator]'s
+ * script order, and that order is not the same in every collation implementation. It is pinned on
+ * the device by `ListOrderingInstrumentedTest`, not on the JVM.
+ */
+internal fun sortItemsByTitle(items: List<ItemListRow>, collator: Collator): List<ItemListRow> =
+    items.map { it to collator.getCollationKey(it.title) }
+        .sortedBy { it.second }
+        .map { it.first }
 
 /**
  * Extracts a publication year from the `year` column, falling back to the `date` string.

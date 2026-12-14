@@ -13,6 +13,10 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.text.CollationKey
+import java.text.Collator
+import java.util.Locale
+import java.util.Random
 
 class ListOrderingTest {
 
@@ -75,6 +79,98 @@ class ListOrderingTest {
             listOf("Apple", "banana", "cherry"),
             sortItems(listOf(banana, apple, cherry), ItemSortOrder.TITLE_ASC).keys()
         )
+    }
+
+    @Test
+    fun sortItems_titleAsc_sortsAnAccentedLetterWithItsBaseLetter() {
+        val rows = listOf(
+            row("ZEBRA", title = "Zebra"),
+            row("ACUTE", title = "éclair"),
+            row("EDAM", title = "edam"),
+            row("ECLAIR", title = "Eclair")
+        )
+
+        // "é" sorts as an "e" with an accent: right after the plain spelling, before "edam", and
+        // no longer behind every unaccented letter as its code point would put it.
+        assertEquals(
+            listOf("ECLAIR", "ACUTE", "EDAM", "ZEBRA"),
+            sortItems(rows, ItemSortOrder.TITLE_ASC).keys()
+        )
+    }
+
+    @Test
+    fun sortItems_titleAsc_isStableForEqualTitles() {
+        val rows = listOf(
+            row("INTRO_2", title = "Introduction"),
+            row("BANANA", title = "banana"),
+            row("APPLE_3", title = "APPLE"),
+            row("INTRO_1", title = "Introduction"),
+            row("APPLE_1", title = "apple"),
+            row("APPLE_2", title = "Apple")
+        )
+
+        // Case variants and identical titles share one key, so they keep their incoming order.
+        val sorted = sortItems(rows, ItemSortOrder.TITLE_ASC)
+        assertEquals(
+            listOf("APPLE_3", "APPLE_1", "APPLE_2", "BANANA", "INTRO_2", "INTRO_1"),
+            sorted.keys()
+        )
+        assertEquals(
+            listOf("APPLE_2", "APPLE_1", "APPLE_3", "BANANA", "INTRO_1", "INTRO_2"),
+            sortItems(rows.reversed(), ItemSortOrder.TITLE_ASC).keys()
+        )
+
+        // The list is sorted again on every emission: the same rows give the same order, and an
+        // already sorted list is left as it is.
+        repeat(20) {
+            assertEquals(sorted.keys(), sortItems(rows, ItemSortOrder.TITLE_ASC).keys())
+        }
+        assertEquals(sorted.keys(), sortItems(sorted, ItemSortOrder.TITLE_ASC).keys())
+    }
+
+    @Test
+    fun sortItems_titleAsc_keepsTheFormerOrderForTitlesOfAsciiLettersAndDigits() {
+        // The former TITLE_ASC sorted the lowercased titles by code point. Titles made of ASCII
+        // letters and digits keep that order; it only changes with accents, punctuation and
+        // non-Latin scripts.
+        val random = Random(20261211L)
+        val alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+        val former = compareBy<ItemListRow> { it.title.lowercase() }
+
+        fun title(): String = buildString {
+            repeat(1 + random.nextInt(10)) {
+                val letter = alphabet[random.nextInt(alphabet.length)]
+                append(if (random.nextBoolean()) letter.uppercaseChar() else letter)
+            }
+        }
+
+        repeat(50) { round ->
+            val rows = (0 until 300).map { row("K$it", title = title()) }
+            assertEquals(
+                "round $round",
+                rows.sortedWith(former).keys(),
+                sortItems(rows, ItemSortOrder.TITLE_ASC).keys()
+            )
+        }
+    }
+
+    @Test
+    fun sortItems_titleAsc_computesOneCollationKeyPerRow() {
+        val delegate = Collator.getInstance(Locale.SIMPLIFIED_CHINESE).apply {
+            strength = Collator.SECONDARY
+        }
+        val counting = CountingCollator(delegate)
+        val rows = (0 until 1_000).map { row("K$it", title = "Paper ${it % 89} ${'a' + it % 26}") }
+
+        // Through `sortItems`, the entry point the list uses: wiring the title sort to a comparator
+        // that compares titles would give the same order and go unnoticed by the order tests.
+        val sorted = sortItems(rows, ItemSortOrder.TITLE_ASC, counting)
+
+        assertEquals(sortItems(rows, ItemSortOrder.TITLE_ASC).keys(), sorted.keys())
+        // Sorting 1,000 rows takes thousands of comparisons. A key computed inside the comparator
+        // would show up as thousands of keys; one per row is 1,000.
+        assertEquals(rows.size, counting.keysRequested)
+        assertEquals(0, counting.directCompares)
     }
 
     @Test
@@ -259,4 +355,28 @@ class ListOrderingTest {
             ordered(ListSource.SEARCH, ItemSortOrder.TITLE_ASC).keys()
         )
     }
+}
+
+/**
+ * A real [Collator] that counts how often it is asked for a key or for a direct comparison.
+ */
+private class CountingCollator(private val delegate: Collator) : Collator() {
+    var keysRequested = 0
+        private set
+    var directCompares = 0
+        private set
+
+    override fun compare(source: String?, target: String?): Int {
+        directCompares++
+        return delegate.compare(source, target)
+    }
+
+    override fun getCollationKey(source: String?): CollationKey {
+        keysRequested++
+        return delegate.getCollationKey(source)
+    }
+
+    override fun equals(other: Any?): Boolean = delegate == other
+
+    override fun hashCode(): Int = delegate.hashCode()
 }
