@@ -395,7 +395,10 @@ private class EncryptedPrefsSecretStore(
  *   (no waiting, this may run on the main thread). If it still fails, reads return null, writes
  *   and removals are parked in [pending] (visible to later reads in this process) and replayed
  *   in order by the next operation that reaches the store. A container that is really broken is
- *   found by the probe of the next cold start.
+ *   found by the probe of the next cold start. A failure counts only when the delegate throws:
+ *   the production store queues an ordinary write or removal with `apply()`, which reports no
+ *   refused disk write, so a plain save the disk refuses is neither parked nor announced (the
+ *   privacy policy states the same limitation); the branch is entered by a failing read.
  *
  * Deleting stays strict, but only for a credential the user removed ([removeCredentials]): that
  * removal goes straight to the disk store and is written through. If the disk still refuses it
