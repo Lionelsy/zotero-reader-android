@@ -1,11 +1,15 @@
 package io.github.lionelsy.zoteroreader.ui.list
 
+import android.content.Context
+import android.content.res.Configuration
+import android.os.LocaleList
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.SemanticsActions
@@ -40,6 +44,7 @@ import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -67,6 +72,20 @@ class ListAccessibilityUiTest {
         ApplicationProvider.getApplicationContext<ZoteroOdApplication>()
 
     private fun text(resId: Int): String = app.getString(resId)
+
+    /**
+     * The hint's line counts below are the English layout's. The Chinese hint is shorter and wraps
+     * to fewer lines at the same widths, so the tap tests pin the hint to `values-en` instead of
+     * letting the device locale decide how many lines the regression has to tap.
+     */
+    private val englishContext: Context by lazy {
+        val configuration = Configuration(app.resources.configuration).apply {
+            setLocales(LocaleList(Locale.ENGLISH))
+        }
+        app.createConfigurationContext(configuration)
+    }
+
+    private fun englishText(resId: Int): String = englishContext.getString(resId)
 
     @Test
     fun theSelectedPaperCardIsSelectedAndTheOtherIsNot() {
@@ -237,6 +256,7 @@ class ListAccessibilityUiTest {
             focusManager = LocalFocusManager.current
             val density = LocalDensity.current
             CompositionLocalProvider(
+                LocalContext provides englishContext,
                 LocalDensity provides Density(density.density, fontScale = fontScale)
             ) {
                 ListPane(
@@ -255,7 +275,7 @@ class ListAccessibilityUiTest {
      */
     private fun assertFirstAndLastHintLinesFocusTheSearchField(expectedLines: Int) {
         val hint = composeRule.onNodeWithText(
-            text(R.string.sidebar_list_search_hint_items),
+            englishText(R.string.sidebar_list_search_hint_items),
             useUnmergedTree = true
         )
         val layouts = mutableListOf<TextLayoutResult>()
