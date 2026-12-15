@@ -1,10 +1,14 @@
 package io.github.lionelsy.zoteroreader.ui.detail
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -18,6 +22,7 @@ import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.ui.DetailLookup
 import io.github.lionelsy.zoteroreader.ui.ItemDetailsState
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -42,6 +47,8 @@ class DetailTouchTargetUiTest {
 
     @Test
     fun theBackActionOfTheUnavailablePaneClearsTheMinimumTouchTarget() {
+        val lookup = mutableStateOf<DetailLookup<*, *>>(DetailLookup.Loading("ITEM_1"))
+        var retryClicks = 0
         composeRule.setContent {
             ZoteroStudyTheme(darkTheme = false) {
                 ItemDetailPane(
@@ -62,13 +69,54 @@ class DetailTouchTargetUiTest {
                     onOpenNoteFullScreen = { _, _ -> },
                     onLoadNoteContent = { null },
                     selectedItemKey = "ITEM_1",
-                    detailLookup = DetailLookup.Missing("ITEM_1")
+                    detailLookup = lookup.value,
+                    onRetryDetails = { retryClicks++ }
                 )
             }
         }
 
+        val loadingTitle = app.getString(R.string.reader_item_detail_loading_title)
+        val loadingSubtitle = app.getString(R.string.reader_item_detail_loading_subtitle)
+        val missingTitle = app.getString(R.string.reader_item_detail_missing_title)
+        val missingSubtitle = app.getString(R.string.reader_item_detail_missing_subtitle)
+        val failedTitle = app.getString(R.string.reader_item_detail_failed_title)
+        val failedSubtitle = app.getString(R.string.reader_item_detail_failed_subtitle)
+        val retryLabel = app.getString(R.string.reader_item_detail_retry)
+        val backDescription = app.getString(R.string.reader_item_detail_back_to_list)
+
+        // LOADING: the targeted loading pane stays until the lookup ends for this key.
+        composeRule.onNodeWithText(loadingTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(loadingSubtitle).assertIsDisplayed()
+        composeRule.onNodeWithText(missingTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(failedTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(retryLabel).assertDoesNotExist()
+
+        // MISSING: terminal explanation without a retry action; the back action keeps 48dp.
+        composeRule.runOnIdle { lookup.value = DetailLookup.Missing("ITEM_1") }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(missingTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(missingSubtitle).assertIsDisplayed()
+        composeRule.onNodeWithText(loadingTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(failedTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(retryLabel).assertDoesNotExist()
         composeRule
-            .onNodeWithContentDescription(app.getString(R.string.reader_item_detail_back_to_list))
+            .onNodeWithContentDescription(backDescription)
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+
+        // FAILED: terminal explanation with a retry action that reaches the host callback.
+        composeRule.runOnIdle { lookup.value = DetailLookup.Failed("ITEM_1") }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(failedTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(failedSubtitle).assertIsDisplayed()
+        composeRule.onNodeWithText(loadingTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(missingTitle).assertDoesNotExist()
+        composeRule.onNodeWithText(retryLabel).performClick()
+        composeRule.runOnIdle {
+            assertEquals("retry must invoke the host callback once", 1, retryClicks)
+        }
+        composeRule
+            .onNodeWithContentDescription(backDescription)
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
     }

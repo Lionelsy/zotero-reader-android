@@ -2,179 +2,283 @@ package io.github.lionelsy.zoteroreader.ui
 
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
+import io.github.lionelsy.zoteroreader.data.db.ItemEntity
+import io.github.lionelsy.zoteroreader.ui.detail.annotationCardTarget
+import io.github.lionelsy.zoteroreader.ui.pdf.AnnotationJumpTarget
+import io.github.lionelsy.zoteroreader.ui.pdf.AnnotationTapAction
+import io.github.lionelsy.zoteroreader.ui.pdf.annotationTapAction
+import io.github.lionelsy.zoteroreader.ui.pdf.planPdfAttachmentSwitch
+import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationJumpTarget
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
- * Source-level contract tests for the two data-correctness fixes that cannot be exercised on a
- * plain JVM (they depend on Room flows / Compose callbacks):
+ * Behaviour tests for the two data-correctness fixes that drive the detail pane and split reader:
  *
- * 1. An annotation card may only open the PDF named by `parentAttachmentKey`. The detail action
- *    must not fall back to `pdfAttachments.firstOrNull()` / `primaryPdf`, and the split pane must
- *    route cross-attachment taps through the switch callback with the annotation's exact page.
- * 2. Detail rendering and every detail action must be gated by the currently selected key, so the
+ * 1. An annotation card or detail action may only open the PDF named by `parentAttachmentKey`.
+ *    The detail action must not fall back to another/first PDF, a missing parent keeps "定位"
+ *    disabled with the unavailable reason, and the split pane routes cross-attachment taps through
+ *    the switch callback with the annotation's exact page.
+ * 2. Detail rendering and every detail action are gated by the currently selected key, so the
  *    previously cached core cannot be shown or acted on while the new key's query is in flight.
  *
- * The pure halves of both policies are covered by [io.github.lionelsy.zoteroreader.ui.pdf.AnnotationJumpPolicyTest]
- * and [DetailSelectionKeyTest]; these assertions fail if the wiring that consumes them is removed.
+ * The pure halves live in production as testable Kotlin functions:
+ * [resolveDetailAnnotationOpen], [annotationCardTarget], [annotationTapAction],
+ * [planPdfAttachmentSwitch], [detailActionGate] and [detailPaneState].
  */
 class DetailAnnotationWiringContractTest {
 
     private val strings = ResourceFileAppStrings()
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue(
-            "source must be readable from the unit-test working dir: ${file.absolutePath}",
-            file.exists()
-        )
-        return file.readText().replace("\r\n", "\n")
-    }
+    private data class FakeCore(
+        val itemKey: String,
+        val attachments: List<AttachmentEntity> = emptyList()
+    )
 
-    private fun blockAfter(source: String, marker: String, maxChars: Int = 2_500): String {
-        val start = source.indexOf(marker)
-        assertTrue("missing source marker: $marker", start >= 0)
-        return source.substring(start, minOf(source.length, start + maxChars))
-    }
+    private fun pdf(
+        key: String,
+        filename: String = "$key.pdf",
+        deleted: Boolean = false
+    ): AttachmentEntity = AttachmentEntity(
+        key = key,
+        filename = filename,
+        contentType = "application/pdf",
+        isDeleted = deleted
+    )
+
+    private fun core(key: String): ItemCoreDetails = ItemCoreDetails(
+        item = ItemEntity(key = key, itemType = "journalArticle", title = "Paper $key"),
+        attachments = emptyList(),
+        tags = emptyList(),
+        collections = emptyList()
+    )
 
     @Test
     fun detailAnnotationActionNeverFallsBackToAnotherPdf() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val openBlock = blockAfter(viewModel, "fun openAnnotationInPdf(", maxChars = 3_000)
+        val first = pdf("FIRST")
+        val owner = pdf("OWNER")
+        val core = FakeCore("ITEM_A", listOf(first, owner))
+        val lookup = DetailLookup.Ready("ITEM_A", core, emptyList<String>())
 
-        assertTrue(
-            "the annotation's own attachment must be resolved by key",
-            openBlock.contains("resolveAnnotationAttachment(annotation.parentAttachmentKey, pdfAttachments)")
+        val result = resolveDetailAnnotationOpen(
+            selectedItemKey = "ITEM_A",
+            detailLookup = lookup,
+            annotation = AnnotationEntity(key = "ANN", parentAttachmentKey = "OWNER"),
+            pageIndex = 4,
+            coreItemKey = FakeCore::itemKey,
+            corePdfAttachments = FakeCore::attachments
         )
-        assertFalse(
-            "no 'first PDF' fallback may remain in the annotation action",
-            openBlock.contains("?: pdfAttachments.firstOrNull")
+        assertTrue("expected an open decision, was $result", result is DetailAnnotationOpenResult.Open)
+        val open = result as DetailAnnotationOpenResult.Open<FakeCore>
+        assertEquals(
+            "the annotation's own attachment must be resolved by key, never the first PDF",
+            owner,
+            open.attachment
         )
-        assertFalse(
-            "no bare firstOrNull() fallback may remain in the annotation action",
-            openBlock.contains("pdfAttachments.firstOrNull()")
+        assertEquals(4, open.pageIndex)
+        assertEquals(listOf(first, owner), open.allPdfAttachments)
+
+        val missing = resolveDetailAnnotationOpen(
+            selectedItemKey = "ITEM_A",
+            detailLookup = lookup,
+            annotation = AnnotationEntity(key = "ANN2", parentAttachmentKey = "GONE"),
+            pageIndex = 4,
+            coreItemKey = FakeCore::itemKey,
+            corePdfAttachments = FakeCore::attachments
         )
-        assertTrue(
-            "a missing parent must be reported as unavailable",
-            openBlock.contains("deps.strings[R.string.viewmodel_annotation_attachment_unavailable]")
+        assertEquals(
+            "a missing parent must be reported as unavailable instead of opening another PDF",
+            DetailAnnotationOpenResult.Refused(R.string.viewmodel_annotation_attachment_unavailable),
+            missing
         )
-        assertTrue(
+        assertEquals(
             "the unavailable copy is fixed so UI tests and users see the same sentence",
-            openBlock.contains("emitSnackbar(deps.strings[R.string.viewmodel_annotation_attachment_unavailable])")
+            "批注所属 PDF 不可用",
+            strings[R.string.viewmodel_annotation_attachment_unavailable]
         )
     }
 
     @Test
     fun detailAnnotationCardDisablesLocateWhenTheParentAttachmentIsGone() {
-        val pane = source("ui/detail/ItemDetailPane.kt")
-        val cardBlock = blockAfter(pane, "key = { \"ann_\${it.key}\" }", maxChars = 3_500)
+        val first = pdf("FIRST")
+        val owner = pdf("OWNER")
+        val attachments = listOf(first, owner)
 
-        assertTrue(
-            "the card must resolve the exact owning attachment",
-            cardBlock.contains("pdfAttachments.firstOrNull { it.key == annotation.parentAttachmentKey }")
+        val resolved = annotationCardTarget(
+            AnnotationEntity(key = "ANN", parentAttachmentKey = "OWNER"),
+            attachments,
+            targetPageIndex = 7
         )
-        assertFalse(
-            "the old primaryPdf fallback must stay deleted",
-            cardBlock.contains("?: primaryPdf")
+        assertEquals("the card resolves the exact owning attachment", owner, resolved.attachment)
+        assertTrue("a present parent is locatable at the annotation page", resolved.canOpen)
+        assertEquals(7, resolved.targetPageIndex)
+        assertNull("a present parent must not show the unavailable reason", resolved.unavailableReasonRes)
+
+        val gone = annotationCardTarget(
+            AnnotationEntity(key = "ANN2", parentAttachmentKey = "GONE"),
+            attachments,
+            targetPageIndex = 7
         )
-        assertTrue(
-            "the card must show the unavailable reason",
-            cardBlock.contains("R.string.reader_item_detail_annotation_pdf_unavailable") &&
-                strings[R.string.reader_item_detail_annotation_pdf_unavailable] == "批注所属 PDF 不可用"
+        assertNull("a missing parent must not fall back to another PDF", gone.attachment)
+        assertFalse("a missing parent disables 定位", gone.canOpen)
+        assertEquals(
+            R.string.reader_item_detail_annotation_pdf_unavailable,
+            gone.unavailableReasonRes
         )
-        assertTrue(
-            "the unavailable reason is only attached when the parent is missing",
-            cardBlock.contains("unavailableReason = if (annotationPdf == null)")
+        assertEquals(
+            "批注所属 PDF 不可用",
+            strings[R.string.reader_item_detail_annotation_pdf_unavailable]
         )
+
+        val noPage = annotationCardTarget(
+            AnnotationEntity(key = "ANN3", parentAttachmentKey = "OWNER"),
+            attachments,
+            targetPageIndex = null
+        )
+        assertFalse("an annotation without a page cannot be located", noPage.canOpen)
+        assertNull(noPage.unavailableReasonRes)
     }
 
     @Test
     fun splitPaneRoutesCrossAttachmentAnnotationTapsThroughSwitch() {
-        val viewer = source("ui/pdf/PdfViewerScreen.kt")
+        val current = pdf("CURRENT")
+        val first = pdf("FIRST")
+        val supplement = pdf("SUPP", filename = "paper_supplement.pdf")
+        val candidates = listOf(current, first, supplement)
 
-        assertTrue(
-            "split-pane cards must use the ownership-aware jump policy",
-            viewer.contains("resolveAnnotationJumpTarget(")
+        val same = resolveAnnotationJumpTarget("CURRENT", 12, "CURRENT", candidates)
+        assertEquals(
+            "a same-document tap jumps the current renderer to the annotation page",
+            AnnotationTapAction.JumpToPage(12),
+            annotationTapAction(same, candidates)
         )
-        assertTrue(
-            "cross-attachment taps must open the owning PDF with the annotation page",
-            viewer.contains("is AnnotationJumpTarget.OtherAttachment ->")
+
+        val other = resolveAnnotationJumpTarget("SUPP", 37, "CURRENT", candidates)
+        assertEquals(
+            "a cross-attachment tap opens the owning attachment at the annotation's exact page",
+            AnnotationTapAction.OpenOtherAttachment(supplement, 37),
+            annotationTapAction(other, candidates)
         )
-        assertTrue(
-            "the owning attachment is forwarded to the switch callback",
-            viewer.contains("onOpenAnnotationAttachment(it, jump.pageIndex)")
+
+        val missing = resolveAnnotationJumpTarget("GONE", 3, "CURRENT", candidates)
+        assertEquals(
+            "a missing parent attachment ignores the tap",
+            AnnotationTapAction.Ignore,
+            annotationTapAction(missing, candidates)
         )
-        assertTrue(
-            "the split pane must receive the ownership-aware card callback",
-            viewer.contains("onOpenAnnotationAttachment = ::openAnnotationAttachment")
-        )
-        assertTrue(
-            "the split pane receives the sibling PDF list for ownership resolution",
-            viewer.contains("siblingPdfAttachments = pdfCandidates")
-        )
-        assertFalse(
-            "the old behaviour handed every annotation page to the current renderer",
-            viewer.contains("targetPageIndex?.let(onJumpToPageIndex)")
+
+        assertEquals(
+            "a stale candidate list cannot resolve the owning attachment",
+            AnnotationTapAction.Ignore,
+            annotationTapAction(AnnotationJumpTarget.OtherAttachment("SUPP", 37), listOf(current))
         )
     }
 
     @Test
     fun switchWritesSourcePageFromTheLiveSessionNotTheAnnotationPage() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val switchBlock = blockAfter(viewModel, "fun switchPdfAttachmentInReader(", maxChars = 6_000)
+        val source = AttachmentEntity(
+            key = "SOURCE",
+            filename = "source.pdf",
+            contentType = "application/pdf",
+            lastReadPage = 12
+        )
 
-        assertTrue(
+        val plan = planPdfAttachmentSwitch(source, targetPageIndex = 37)
+        assertEquals(
             "the previous attachment's saved page must come from the live session",
-            switchBlock.contains("val sourcePageIndex = prevAttachment.lastReadPage.coerceAtLeast(0)")
+            12,
+            plan.sourcePageIndex
         )
-        assertTrue(
-            "the callback argument is the target page and opens the target attachment there",
-            switchBlock.contains(
-                "commitSwitchedPdfSession(request, currentSession, latestTarget, validCachedFile, targetPageIndex)"
-            )
+        assertEquals(
+            "the target opens at the callback's target page",
+            37,
+            plan.targetInitialPage
         )
+
+        val clamped = planPdfAttachmentSwitch(
+            source.copy(lastReadPage = -4),
+            targetPageIndex = -2
+        )
+        assertEquals(0, clamped.sourcePageIndex)
+        assertEquals(0, clamped.targetInitialPage)
     }
 
     @Test
     fun detailPaneAndActionsAreGatedByTheSelectedItemKey() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val mainScreen = source("ui/MainScreen.kt")
-        val pane = source("ui/detail/ItemDetailPane.kt")
+        assertEquals(
+            DetailActionGate.Rejected(R.string.viewmodel_detail_selection_loading),
+            detailActionGate("ITEM_A", "ITEM_B")
+        )
+        assertEquals(
+            DetailActionGate.Rejected(R.string.viewmodel_detail_selection_loading),
+            detailActionGate("ITEM_A", null)
+        )
+        assertEquals(DetailActionGate.Proceed, detailActionGate("ITEM_A", "ITEM_A"))
 
-        assertTrue(
-            "toggling read status must reject the previous selection",
-            viewModel.contains("isDetailKeyCurrent(item.key, _selectedItemKey.value)")
+        val staleAnnotation = resolveDetailAnnotationOpen(
+            selectedItemKey = "ITEM_B",
+            detailLookup = DetailLookup.Ready("ITEM_A", FakeCore("ITEM_A"), emptyList<String>()),
+            annotation = AnnotationEntity(key = "ANN", parentAttachmentKey = "ATT"),
+            pageIndex = 1,
+            coreItemKey = FakeCore::itemKey,
+            corePdfAttachments = FakeCore::attachments
         )
-        assertTrue(
-            "external PDF opening must reject an attachment of the previous selection",
-            viewModel.contains("isDetailKeyCurrent(attachment.parentItemKey, _selectedItemKey.value)")
+        assertEquals(
+            "an annotation jump for the previous selection is rejected with the loading copy",
+            DetailAnnotationOpenResult.Refused(R.string.viewmodel_detail_selection_loading),
+            staleAnnotation
         )
-        assertTrue(
-            "annotation jumps must verify the loaded core still belongs to the selected key",
-            viewModel.contains("isDetailKeyCurrent(core.item.key, selectedKey)")
+
+        val detailsA = ItemDetailsState(core = core("ITEM_A"), noteSummaries = emptyList())
+        val detailsB = ItemDetailsState(core = core("ITEM_B"), noteSummaries = emptyList())
+        val staleWithLoading = detailPaneState(
+            selectedItemKey = "ITEM_B",
+            detailsKey = detailsA.core.item.key,
+            details = detailsA,
+            lookup = DetailLookup.Loading("ITEM_B")
         )
-        assertTrue(
-            "MainScreen must gate the aggregate before handing it to the pane",
-            mainScreen.contains("valueForSelectedItem(")
+        assertEquals(
+            "the previous aggregate must not render while the new key is loading",
+            DetailPaneState.Loading,
+            staleWithLoading
         )
-        assertTrue(
-            "MainScreen must pass the selected key so the pane can show a targeted loading state",
-            mainScreen.contains("selectedItemKey = selectedItemKey,")
+        val staleWithOldLookup = detailPaneState(
+            selectedItemKey = "ITEM_B",
+            detailsKey = detailsA.core.item.key,
+            details = detailsA,
+            lookup = DetailLookup.Ready("ITEM_A", detailsA.core, emptyList())
         )
-        assertTrue(
-            "the pane must re-check the key instead of trusting the host alone",
-            pane.contains("val currentDetails = valueForSelectedItem(")
+        assertEquals(DetailPaneState.Loading, staleWithOldLookup)
+
+        val loadedB = detailPaneState(
+            selectedItemKey = "ITEM_B",
+            detailsKey = detailsB.core.item.key,
+            details = detailsB,
+            lookup = DetailLookup.Ready("ITEM_B", detailsB.core, emptyList())
         )
-        assertTrue(
-            "the pane needs a distinct targeted loading state",
-            pane.contains("DetailLoadingPane(")
+        assertEquals(DetailPaneState.Loaded(detailsB), loadedB)
+        assertEquals(
+            DetailPaneState.Empty,
+            detailPaneState(null, detailsA.core.item.key, detailsA, DetailLookup.Loading(null))
         )
-        assertTrue(
-            "the loading copy must not reuse the no-selection empty state",
-            pane.contains("R.string.reader_item_detail_loading_title") &&
-                strings[R.string.reader_item_detail_loading_title] == "正在加载所选文献…"
+        assertEquals(
+            DetailPaneState.Missing,
+            detailPaneState("ITEM_B", detailsA.core.item.key, detailsA, DetailLookup.Missing("ITEM_B"))
+        )
+        assertEquals(
+            DetailPaneState.Failed,
+            detailPaneState("ITEM_B", detailsA.core.item.key, detailsA, DetailLookup.Failed("ITEM_B"))
+        )
+        assertEquals(
+            "the targeted loading state has its own copy",
+            "正在加载所选文献…",
+            strings[R.string.reader_item_detail_loading_title]
         )
     }
 }

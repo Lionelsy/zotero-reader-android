@@ -81,6 +81,7 @@ import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairAssignOutcome
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.assignBilingualPairSide
+import io.github.lionelsy.zoteroreader.ui.pdf.planPdfAttachmentSwitch
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationAttachment
 import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
@@ -362,6 +363,47 @@ internal fun <CORE, NOTES> Flow<String?>.detailLookups(
     }
 }
 
+/**
+ * Drives the pure part of the selected item's detail lookup: the selected key and retry count are
+ * combined and handed to [detailLookups]. The ViewModel keeps only the dispatcher, retryWhen and
+ * stateIn wiring and the crash reporting around it.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal class SelectedDetailLookupController<CORE, NOTES>(
+    private val selectedItemKey: StateFlow<String?>,
+    private val core: (String) -> Flow<CORE?>,
+    private val notes: (String) -> Flow<NOTES>,
+    private val emptyNotes: () -> NOTES,
+    private val onCoreFailure: (Throwable) -> Unit,
+    private val onNotesFailure: (Throwable) -> Unit,
+    private val onLookupFailure: (Throwable) -> Unit
+) {
+    private val mutableRetryCount = MutableStateFlow(0L)
+    val retryCount: StateFlow<Long> = mutableRetryCount
+
+    fun lookupFlow(): Flow<DetailLookup<CORE, NOTES>> =
+        combine(selectedItemKey, mutableRetryCount) { key, _ -> key }
+            .detailLookups(
+                core = core,
+                notes = notes,
+                emptyNotes = emptyNotes,
+                onCoreFailure = onCoreFailure,
+                onNotesFailure = onNotesFailure,
+                onLookupFailure = onLookupFailure
+            )
+
+    /** Runs the lookup for the selected key again. */
+    fun retry() {
+        mutableRetryCount.value = mutableRetryCount.value + 1L
+    }
+
+    /** Waits until the selection changes or another retry runs after the failed attempt. */
+    suspend fun awaitNextAttempt(afterKey: String?, afterAttempt: Long) {
+        combine(selectedItemKey, mutableRetryCount) { key, attempt -> key to attempt }
+            .first { (key, attempt) -> key != afterKey || attempt != afterAttempt }
+    }
+}
+
 /** What the detail pane shows for a selection whose aggregate is not on screen. */
 internal enum class DetailPlaceholder { EMPTY, LOADING, MISSING, FAILED }
 
@@ -403,6 +445,165 @@ internal fun isDetailKeyCurrent(detailsItemKey: String?, selectedItemKey: String
  */
 internal fun <T> valueForSelectedItem(selectedItemKey: String?, valueKey: String?, value: T?): T? =
     value?.takeIf { isDetailKeyCurrent(valueKey, selectedItemKey) }
+
+/** Outcome of the selection gate that guards every detail action. */
+internal sealed interface DetailActionGate {
+    data object Proceed : DetailActionGate
+    data class Rejected(val messageRes: Int) : DetailActionGate
+}
+
+/**
+ * Single selection gate for every detail action: the action may only run while the key captured
+ * by its card is still the selected one. Every rejection explains itself with the same copy.
+ */
+internal fun detailActionGate(targetKey: String?, selectedKey: String?): DetailActionGate =
+    if (isDetailKeyCurrent(targetKey, selectedKey)) {
+        DetailActionGate.Proceed
+    } else {
+        DetailActionGate.Rejected(R.string.viewmodel_detail_selection_loading)
+    }
+
+/** Returns whether the action may run, reporting the shared rejection copy when it may not. */
+internal fun detailActionGateAllows(
+    targetKey: String?,
+    selectedKey: String?,
+    onRejected: (Int) -> Unit
+): Boolean = when (val gate = detailActionGate(targetKey, selectedKey)) {
+    DetailActionGate.Proceed -> true
+    is DetailActionGate.Rejected -> {
+        onRejected(gate.messageRes)
+        false
+    }
+}
+
+/** Runs [action] only when [targetKey] is current; otherwise reports the shared rejection copy. */
+internal fun runGatedDetailAction(
+    targetKey: String?,
+    selectedKey: String?,
+    onRejected: (Int) -> Unit,
+    action: () -> Unit
+): Boolean {
+    if (!detailActionGateAllows(targetKey, selectedKey, onRejected)) return false
+    action()
+    return true
+}
+
+/** A ready aggregate whose core still belongs to the selected key. */
+internal data class ReadySelectedDetail<CORE>(val core: CORE, val key: String)
+
+/**
+ * Returns only a [DetailLookup.Ready] aggregate whose core key is still the selected key.
+ * Loading, missing, failed and stale aggregates all answer null.
+ */
+internal fun <CORE> readySelectedDetailForItem(
+    selectedItemKey: String?,
+    lookup: DetailLookup<*, *>,
+    coreItemKey: (CORE) -> String?
+): ReadySelectedDetail<CORE>? {
+    val core = (lookup as? DetailLookup.Ready<CORE, *>)?.core ?: return null
+    val key = coreItemKey(core) ?: return null
+    return ReadySelectedDetail(core, key).takeIf { isDetailKeyCurrent(key, selectedItemKey) }
+}
+
+/** What opening an annotation's PDF decided: open the owning attachment, or explain a refusal. */
+internal sealed interface DetailAnnotationOpenResult<out CORE> {
+    data class Open<CORE>(
+        val core: CORE,
+        val attachment: AttachmentEntity,
+        val allPdfAttachments: List<AttachmentEntity>,
+        val pageIndex: Int
+    ) : DetailAnnotationOpenResult<CORE>
+
+    data class Refused(val messageRes: Int) : DetailAnnotationOpenResult<Nothing>
+}
+
+/**
+ * Decides the detail pane's annotation jump: only a ready core still selected may act, and the
+ * owning PDF comes exclusively from [resolveAnnotationAttachment] by `parentAttachmentKey`.
+ */
+internal fun <CORE> resolveDetailAnnotationOpen(
+    selectedItemKey: String?,
+    detailLookup: DetailLookup<*, *>,
+    annotation: AnnotationEntity,
+    pageIndex: Int,
+    coreItemKey: (CORE) -> String?,
+    corePdfAttachments: (CORE) -> List<AttachmentEntity>
+): DetailAnnotationOpenResult<CORE> {
+    val ready = readySelectedDetailForItem(selectedItemKey, detailLookup, coreItemKey)
+    if (ready == null) {
+        return when (val gate = detailActionGate(targetKey = null, selectedKey = selectedItemKey)) {
+            is DetailActionGate.Rejected -> DetailAnnotationOpenResult.Refused(gate.messageRes)
+            DetailActionGate.Proceed -> error("a missing core can never pass the detail gate")
+        }
+    }
+    val gate = detailActionGate(targetKey = ready.key, selectedKey = selectedItemKey)
+    if (gate is DetailActionGate.Rejected) {
+        return DetailAnnotationOpenResult.Refused(gate.messageRes)
+    }
+    val pdfAttachments = corePdfAttachments(ready.core)
+    val attachment = resolveAnnotationAttachment(annotation.parentAttachmentKey, pdfAttachments)
+        ?: return DetailAnnotationOpenResult.Refused(R.string.viewmodel_annotation_attachment_unavailable)
+    return DetailAnnotationOpenResult.Open(
+        core = ready.core,
+        attachment = attachment,
+        allPdfAttachments = pdfAttachments,
+        pageIndex = pageIndex.coerceAtLeast(0)
+    )
+}
+
+/** What the detail pane renders for the selected item: details for that key or a placeholder. */
+internal sealed interface DetailPaneState<out T> {
+    data object Empty : DetailPaneState<Nothing>
+    data object Loading : DetailPaneState<Nothing>
+    data object Missing : DetailPaneState<Nothing>
+    data object Failed : DetailPaneState<Nothing>
+    data class Loaded<T>(val details: T) : DetailPaneState<T>
+}
+
+/** Pane content gated by the selected key: a stale aggregate is never [Loaded]. */
+internal fun <T> detailPaneState(
+    selectedItemKey: String?,
+    detailsKey: String?,
+    details: T?,
+    lookup: DetailLookup<*, *>
+): DetailPaneState<T> {
+    val current = valueForSelectedItem(selectedItemKey, detailsKey, details)
+    if (current != null) return DetailPaneState.Loaded(current)
+    return when (detailPlaceholder(selectedItemKey, lookup)) {
+        DetailPlaceholder.EMPTY -> DetailPaneState.Empty
+        DetailPlaceholder.LOADING -> DetailPaneState.Loading
+        DetailPlaceholder.MISSING -> DetailPaneState.Missing
+        DetailPlaceholder.FAILED -> DetailPaneState.Failed
+    }
+}
+
+/** State the host hands to the detail pane from one lookup snapshot. */
+internal data class DetailPaneHostState(
+    val details: ItemDetailsState?,
+    val lookup: DetailLookup<ItemCoreDetails, List<NoteSummaryRow>>,
+    val onRetryDetails: () -> Unit
+)
+
+/** Gates the aggregate for [selectedItemKey] and forwards the lookup and retry action. */
+internal fun detailPaneHostState(
+    selectedItemKey: String?,
+    lookup: DetailLookup<ItemCoreDetails, List<NoteSummaryRow>>,
+    onRetryDetails: () -> Unit
+): DetailPaneHostState {
+    val ready = lookup as? DetailLookup.Ready<ItemCoreDetails, List<NoteSummaryRow>>
+    val detailsForSelection = valueForSelectedItem(
+        selectedItemKey = selectedItemKey,
+        valueKey = ready?.core?.item?.key,
+        value = ready?.let { readyValue ->
+            ItemDetailsState(core = readyValue.core, noteSummaries = readyValue.noteSummaries)
+        }
+    )
+    return DetailPaneHostState(
+        details = detailsForSelection,
+        lookup = lookup,
+        onRetryDetails = onRetryDetails
+    )
+}
 
 /**
  * Pure, so it is unit-tested: whether the only remedy for an attachment failure is on the
@@ -871,6 +1072,128 @@ internal class ReaderRequestCoordinator {
     }
 
     fun snapshot(): Snapshot = Snapshot(current, progressTargetKey)
+}
+
+/**
+ * Cancels the active switch: the token is invalidated first, then the job and its blocking
+ * download are stopped, and only then is the overlay cleared.
+ */
+internal fun cancelPdfSwitchRequest(
+    readerCoordinator: ReaderRequestCoordinator,
+    cancelJob: () -> Unit,
+    cancelDownload: (ReaderRequestCoordinator.Request?) -> Unit,
+    clearOverlay: () -> Unit
+) {
+    val request = readerCoordinator.reset()
+    cancelJob()
+    cancelDownload(request)
+    clearOverlay()
+}
+
+/** Closes the reader: invalidate the token, stop its work and download, then drop the session. */
+internal fun closePdfReaderRequest(
+    readerCoordinator: ReaderRequestCoordinator,
+    cancelJobs: () -> Unit,
+    cancelDownload: (ReaderRequestCoordinator.Request?) -> Unit,
+    clearSession: () -> Unit
+) {
+    val request = readerCoordinator.reset()
+    cancelJobs()
+    cancelDownload(request)
+    clearSession()
+}
+
+/**
+ * Starts a new open/switch request: aborts the superseded request's blocking download first, runs
+ * the caller's synchronous cleanup, and finally takes ownership through [ReaderRequestCoordinator.begin].
+ */
+internal fun beginReaderRequestWithAbort(
+    readerCoordinator: ReaderRequestCoordinator,
+    kind: ReaderRequestCoordinator.Kind,
+    attachmentKey: String,
+    cancelPreviousDownload: (ReaderRequestCoordinator.Request) -> Unit,
+    beforeBegin: () -> Unit = {}
+): ReaderRequestCoordinator.Request {
+    readerCoordinator.currentRequest()?.let { previous ->
+        cancelPreviousDownload(previous)
+    }
+    beforeBegin()
+    return readerCoordinator.begin(kind, attachmentKey)
+}
+
+/**
+ * Guards the switch after the download returned: a stale clear epoch or a superseded request
+ * returns false without touching progress or the session. Only the current request clears its
+ * own overlay and runs [onCurrent].
+ */
+internal suspend fun afterSwitchDownloadReturns(
+    isStaleEpoch: () -> Boolean,
+    readerCoordinator: ReaderRequestCoordinator,
+    request: ReaderRequestCoordinator.Request,
+    clearProgress: () -> Unit,
+    onCurrent: suspend () -> Unit
+): Boolean {
+    if (isStaleEpoch() || !readerCoordinator.isCurrent(request)) return false
+    clearProgress()
+    onCurrent()
+    return true
+}
+
+/**
+ * Commits a switched session only while [request] still owns the reader and the live session
+ * still shows [sourceSession]'s attachment, both before and after refreshing the alternates.
+ */
+internal suspend fun commitSwitchedSessionWhenStillCurrent(
+    readerCoordinator: ReaderRequestCoordinator,
+    request: ReaderRequestCoordinator.Request,
+    sourceSession: PdfDocumentSession,
+    refreshAlternates: suspend () -> List<AttachmentEntity>,
+    readSession: () -> PdfDocumentSession?,
+    clearProgress: () -> Unit,
+    writeSession: (PdfDocumentSession, List<AttachmentEntity>) -> Unit
+): Boolean {
+    if (!readerCoordinator.isCurrent(request)) return false
+    val beforeIo = readSession() ?: return false
+    if (beforeIo.activeAttachment.key != sourceSession.activeAttachment.key) return false
+
+    val refreshedAlternates = refreshAlternates()
+
+    // Re-check after the IO hop: the reader may have closed or another request may have won.
+    if (!readerCoordinator.isCurrent(request)) return false
+    val latestSession = readSession() ?: return false
+    if (latestSession.activeAttachment.key != sourceSession.activeAttachment.key) return false
+
+    clearProgress()
+    writeSession(latestSession, refreshedAlternates)
+    return true
+}
+
+/**
+ * Publishes an opened PDF's session only while [request] is current and no clear started, both
+ * before and after the blocking refresh. A stale open leaves the overlay and session untouched.
+ */
+internal suspend fun publishOpenedPdfSessionFlow(
+    readerCoordinator: ReaderRequestCoordinator,
+    request: ReaderRequestCoordinator.Request,
+    isStaleEpoch: () -> Boolean,
+    refreshAttachment: suspend () -> AttachmentEntity,
+    refreshAlternates: suspend () -> List<AttachmentEntity>,
+    clearProgress: () -> Unit,
+    markFailedKey: (String) -> Unit,
+    writeSession: (AttachmentEntity, List<AttachmentEntity>) -> Unit
+): Boolean {
+    if (isStaleEpoch() || !readerCoordinator.isCurrent(request)) return false
+    val freshAttachment = refreshAttachment()
+    val refreshedAlternates = refreshAlternates()
+    // A clear could have started, or a newer open/switch request could have been
+    // issued, while the blocking download/DB section was running; only the current
+    // request may publish the session.
+    if (isStaleEpoch() || !readerCoordinator.isCurrent(request)) return false
+
+    clearProgress()
+    markFailedKey(freshAttachment.key)
+    writeSession(freshAttachment, refreshedAlternates)
+    return true
 }
 
 /**
@@ -1688,31 +2011,30 @@ class MainViewModel(
     }
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
-    /** Bumped by [retrySelectedItemDetails] to run the lookup of the current selection again. */
-    private val _detailRetry = MutableStateFlow(0L)
-
     /**
      * The aggregate behind the right-hand pane: loading, ready, gone (deleted or in the trash
      * since the selection was made) or failed. Shared only while the pane is on screen, like the
      * projection it replaces; every value names the key it answers for ([DetailLookup]).
      */
+    private val detailLookupController = SelectedDetailLookupController(
+        selectedItemKey = _selectedItemKey,
+        core = { key -> libraryDao.observeItemCoreDetails(key) },
+        notes = { key -> libraryDao.observeNoteSummariesForItem(key) },
+        emptyNotes = { emptyList() },
+        onCoreFailure = { e ->
+            SafeCrashRecorder.recordNonFatal("flow_item_details", e)
+            emitSnackbar(deps.strings[R.string.viewmodel_item_details_unavailable])
+        },
+        onNotesFailure = { e ->
+            SafeCrashRecorder.recordNonFatal("flow_item_note_summaries", e)
+        },
+        onLookupFailure = { e ->
+            SafeCrashRecorder.recordNonFatal("flow_selected_item_details", e)
+        }
+    )
+
     val selectedDetailLookup: StateFlow<DetailLookup<ItemCoreDetails, List<NoteSummaryRow>>> =
-        combine(_selectedItemKey, _detailRetry) { key, _ -> key }
-            .detailLookups(
-                core = { key -> libraryDao.observeItemCoreDetails(key) },
-                notes = { key -> libraryDao.observeNoteSummariesForItem(key) },
-                emptyNotes = { emptyList() },
-                onCoreFailure = { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_item_details", e)
-                    emitSnackbar(deps.strings[R.string.viewmodel_item_details_unavailable])
-                },
-                onNotesFailure = { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_item_note_summaries", e)
-                },
-                onLookupFailure = { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_selected_item_details", e)
-                }
-            )
+        detailLookupController.lookupFlow()
             .flowOn(Dispatchers.Default)
             .retryWhen { failure, _ ->
                 // Nothing that belongs to one lookup gets this far (`detailLookups` answers that
@@ -1721,10 +2043,9 @@ class MainViewModel(
                 // ending it with a "重试" that could never work.
                 SafeCrashRecorder.recordNonFatal("flow_selected_item_details_outside", failure)
                 val failedKey = _selectedItemKey.value
-                val failedAttempt = _detailRetry.value
+                val failedAttempt = detailLookupController.retryCount.value
                 emit(DetailLookup.Failed(failedKey))
-                combine(_selectedItemKey, _detailRetry) { key, attempt -> key to attempt }
-                    .first { (key, attempt) -> key != failedKey || attempt != failedAttempt }
+                detailLookupController.awaitNextAttempt(failedKey, failedAttempt)
                 true
             }
             .stateIn(
@@ -1735,7 +2056,7 @@ class MainViewModel(
 
     /** Runs the lookup for the selected item again; the detail pane offers this after a failure. */
     fun retrySelectedItemDetails() {
-        _detailRetry.value = _detailRetry.value + 1L
+        detailLookupController.retry()
     }
 
     // Summary-only projection for the PDF split pane: opening a 75-note paper must not read a
@@ -2264,14 +2585,16 @@ class MainViewModel(
     fun toggleItemReadStatus(item: ItemEntity) {
         // The detail card that emitted this click may belong to the previous selection while the
         // new key's aggregate is still loading: never toggle the old item's read flag.
-        if (!isDetailKeyCurrent(item.key, _selectedItemKey.value)) {
-            emitSnackbar(deps.strings[R.string.viewmodel_detail_selection_loading])
-            return
-        }
-        viewModelScope.launch(Dispatchers.IO + safeCoroutineHandler) {
-            val nextRead = !item.isRead
-            val timestamp = if (nextRead) System.currentTimeMillis() else 0L
-            libraryDao.markItemRead(item.key, isRead = nextRead, lastReadAt = timestamp)
+        runGatedDetailAction(
+            targetKey = item.key,
+            selectedKey = _selectedItemKey.value,
+            onRejected = { emitSnackbar(deps.strings[it]) }
+        ) {
+            viewModelScope.launch(Dispatchers.IO + safeCoroutineHandler) {
+                val nextRead = !item.isRead
+                val timestamp = if (nextRead) System.currentTimeMillis() else 0L
+                libraryDao.markItemRead(item.key, isRead = nextRead, lastReadAt = timestamp)
+            }
         }
     }
 
@@ -2300,11 +2623,13 @@ class MainViewModel(
         // reader must not open that item's PDF while another key is selected (or a query is in
         // flight). The gated detail pane normally prevents this, but click dispatch can race
         // recomposition on compact screens.
-        if (!isDetailKeyCurrent(item.key, _selectedItemKey.value)) {
-            emitSnackbar(deps.strings[R.string.viewmodel_detail_selection_loading])
-            return
+        runGatedDetailAction(
+            targetKey = item.key,
+            selectedKey = _selectedItemKey.value,
+            onRejected = { emitSnackbar(deps.strings[it]) }
+        ) {
+            openAttachmentInReader(item, attachment, allPdfAttachments, initialPageOverride = null)
         }
-        openAttachmentInReader(item, attachment, allPdfAttachments, initialPageOverride = null)
     }
 
     /**
@@ -2316,30 +2641,29 @@ class MainViewModel(
      * would jump to a page number that belongs to a different document.
      */
     fun openAnnotationInPdf(annotation: AnnotationEntity, pageIndex: Int) {
-        val selectedKey = _selectedItemKey.value
-        // Only a ready aggregate for the key still selected may drive the reader: while it loads,
-        // after a failed lookup and for an item that is gone there is nothing to open.
-        val core = (selectedDetailLookup.value as? DetailLookup.Ready)?.core
-        if (core == null || !isDetailKeyCurrent(core.item.key, selectedKey)) {
-            // The tapped card belonged to the previous selection (or its query is still loading).
-            emitSnackbar(deps.strings[R.string.viewmodel_detail_selection_loading])
-            return
+        when (val result = resolveDetailAnnotationOpen<ItemCoreDetails>(
+            selectedItemKey = _selectedItemKey.value,
+            detailLookup = selectedDetailLookup.value,
+            annotation = annotation,
+            pageIndex = pageIndex,
+            coreItemKey = { it.item.key },
+            corePdfAttachments = ::pdfAttachmentsForCore
+        )) {
+            is DetailAnnotationOpenResult.Open -> openAttachmentInReader(
+                item = result.core.item,
+                attachment = result.attachment,
+                allPdfAttachments = result.allPdfAttachments,
+                initialPageOverride = result.pageIndex
+            )
+            is DetailAnnotationOpenResult.Refused ->
+                emitSnackbar(deps.strings[result.messageRes])
         }
-        val pdfAttachments = core.activeAttachments
+    }
+
+    private fun pdfAttachmentsForCore(core: ItemCoreDetails): List<AttachmentEntity> =
+        core.activeAttachments
             .map { it.attachment }
             .filter { it.isPdf() && !it.isDeleted }
-        val attachment = resolveAnnotationAttachment(annotation.parentAttachmentKey, pdfAttachments)
-        if (attachment == null) {
-            emitSnackbar(deps.strings[R.string.viewmodel_annotation_attachment_unavailable])
-            return
-        }
-        openAttachmentInReader(
-            item = core.item,
-            attachment = attachment,
-            allPdfAttachments = pdfAttachments,
-            initialPageOverride = pageIndex.coerceAtLeast(0)
-        )
-    }
 
     private fun openAttachmentInReader(
         item: ItemEntity,
@@ -2433,34 +2757,42 @@ class MainViewModel(
         file: File,
         landing: OpenLandingPage
     ) {
-        if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) return
-        val freshAttachment = withContext(Dispatchers.IO) {
-            val now = System.currentTimeMillis()
-            libraryDao.markItemRead(item.key, isRead = true, lastReadAt = now)
-            libraryDao.updateAttachmentLastOpened(attachment.key, now)
-            libraryDao.getAttachmentByKey(attachment.key) ?: attachment
-        }
-        val refreshedAlternates = withContext(Dispatchers.IO) {
-            libraryDao.getAttachmentsForItem(item.key).filter { it.isPdf() }
-        }.ifEmpty { allPdfAttachments }
-        // A clear could have started, or a newer open/switch request could have been
-        // issued, while the blocking download/DB section was running; only the current
-        // request may publish the session.
-        if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) return
-
-        _pdfSwitchProgress.value = null
-        _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshAttachment.key
-        _pdfSession.value = PdfDocumentSession(
-            itemKey = item.key,
-            itemTitle = item.title,
-            activeAttachment = freshAttachment,
-            filePath = file.absolutePath,
-            alternateAttachments = refreshedAlternates,
-            initialPage = landing.page
-                ?: freshAttachment.lastReadPage.coerceAtLeast(0),
-            showSplitNotes = false,
-            showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
+        val published = publishOpenedPdfSessionFlow(
+            readerCoordinator = readerCoordinator,
+            request = request,
+            isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
+            refreshAttachment = {
+                withContext(Dispatchers.IO) {
+                    val now = System.currentTimeMillis()
+                    libraryDao.markItemRead(item.key, isRead = true, lastReadAt = now)
+                    libraryDao.updateAttachmentLastOpened(attachment.key, now)
+                    libraryDao.getAttachmentByKey(attachment.key) ?: attachment
+                }
+            },
+            refreshAlternates = {
+                withContext(Dispatchers.IO) {
+                    libraryDao.getAttachmentsForItem(item.key).filter { it.isPdf() }
+                }.ifEmpty { allPdfAttachments }
+            },
+            clearProgress = { _pdfSwitchProgress.value = null },
+            markFailedKey = { key ->
+                _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - key
+            },
+            writeSession = { freshAttachment, refreshedAlternates ->
+                _pdfSession.value = PdfDocumentSession(
+                    itemKey = item.key,
+                    itemTitle = item.title,
+                    activeAttachment = freshAttachment,
+                    filePath = file.absolutePath,
+                    alternateAttachments = refreshedAlternates,
+                    initialPage = landing.page
+                        ?: freshAttachment.lastReadPage.coerceAtLeast(0),
+                    showSplitNotes = false,
+                    showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
+                )
+            }
         )
+        if (!published) return
         // The open write above already set `items.lastReadAt`; this takes over the pause
         // timer and flushes a superseded item's session instead of letting it fire late.
         lastReadAtWrites.onOpened(item.key)
@@ -2574,21 +2906,26 @@ class MainViewModel(
     private fun beginReaderRequest(
         kind: ReaderRequestCoordinator.Kind,
         attachmentKey: String
-    ): ReaderRequestCoordinator.Request {
-        readerCoordinator.currentRequest()?.let { previous ->
-            // `Job.cancel()` alone cannot stop a blocking OkHttp/SAF read; the service-level
-            // cancel is what makes the abandoned download stop copying bytes.
-            deps.oneDriveFiles.cancelDownload(previous.attachmentKey)
-        }
-        activePdfSwitchJob?.cancel()
-        activePdfSwitchJob = null
-        activeOpenAttachmentJobs.values.forEach { it.cancel() }
-        activeOpenAttachmentJobs.clear()
-        _pdfSwitchProgress.value = null
-        // A new reader request supersedes an unanswered mismatch question for the old one.
-        _localCopyMismatchPrompt.value = null
-        return readerCoordinator.begin(kind, attachmentKey)
-    }
+    ): ReaderRequestCoordinator.Request =
+        beginReaderRequestWithAbort(
+            readerCoordinator = readerCoordinator,
+            kind = kind,
+            attachmentKey = attachmentKey,
+            cancelPreviousDownload = { previous ->
+                // `Job.cancel()` alone cannot stop a blocking OkHttp/SAF read; the service-level
+                // cancel is what makes the abandoned download stop copying bytes.
+                deps.oneDriveFiles.cancelDownload(previous.attachmentKey)
+            },
+            beforeBegin = {
+                activePdfSwitchJob?.cancel()
+                activePdfSwitchJob = null
+                activeOpenAttachmentJobs.values.forEach { it.cancel() }
+                activeOpenAttachmentJobs.clear()
+                _pdfSwitchProgress.value = null
+                // A new reader request supersedes an unanswered mismatch question for the old one.
+                _localCopyMismatchPrompt.value = null
+            }
+        )
 
     /** Publishes the overlay only when [request] still owns the switch. */
     private fun publishSwitchProgress(
@@ -2697,6 +3034,7 @@ class MainViewModel(
         // PDFs and a pair-relative page only for an actual bilingual/plain pair).
         val prevAttachment = currentSession.activeAttachment
         val sourcePageIndex = prevAttachment.lastReadPage.coerceAtLeast(0)
+        val pagePlan = planPdfAttachmentSwitch(prevAttachment, targetPageIndex)
 
         val request = beginReaderRequest(
             kind = ReaderRequestCoordinator.Kind.SWITCH,
@@ -2761,7 +3099,7 @@ class MainViewModel(
                 return@launchClearableWriter
             }
             if (validCachedFile != null) {
-                if (commitSwitchedPdfSession(request, currentSession, latestTarget, validCachedFile, targetPageIndex)) {
+                if (commitSwitchedPdfSession(request, currentSession, latestTarget, validCachedFile, pagePlan.targetInitialPage)) {
                     _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - latestTarget.key
                 }
                 readerCoordinator.finish(request)
@@ -2772,37 +3110,38 @@ class MainViewModel(
             // begin, and a superseded request's late clear is rejected by the coordinator.
             publishSwitchProgress(request, latestTarget, targetPageIndex)
             val result = resolveAttachmentFile(latestTarget)
-            if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
-                // Old switch finished after being replaced/cancelled: leave the new attempt's
-                // progress and session alone.
-                return@launchClearableWriter
+            val proceeded = afterSwitchDownloadReturns(
+                isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
+                readerCoordinator = readerCoordinator,
+                request = request,
+                clearProgress = { clearSwitchProgress(request) }
+            ) {
+                result.onSuccess { file ->
+                    if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
+                        return@onSuccess
+                    }
+                    val freshTarget = withContext(Dispatchers.IO) {
+                        libraryDao.getAttachmentByKey(latestTarget.key) ?: latestTarget
+                    }
+                    if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
+                        return@onSuccess
+                    }
+                    if (commitSwitchedPdfSession(request, currentSession, freshTarget, file, pagePlan.targetInitialPage)) {
+                        _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshTarget.key
+                    }
+                    refreshCacheStats()
+                    refreshOfflineTruth()
+                }.onFailure { error ->
+                    if (error !is CancellationException &&
+                        !isStaleClearEpoch(startedEpoch) &&
+                        readerCoordinator.isCurrent(request)
+                    ) {
+                        _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value + latestTarget.key
+                        showAttachmentFailure(prefix = deps.strings[R.string.viewmodel_attachment_switch_failed], error = error)
+                    }
+                }
             }
-            clearSwitchProgress(request)
-
-            result.onSuccess { file ->
-                if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
-                    return@onSuccess
-                }
-                val freshTarget = withContext(Dispatchers.IO) {
-                    libraryDao.getAttachmentByKey(latestTarget.key) ?: latestTarget
-                }
-                if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
-                    return@onSuccess
-                }
-                if (commitSwitchedPdfSession(request, currentSession, freshTarget, file, targetPageIndex)) {
-                    _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshTarget.key
-                }
-                refreshCacheStats()
-                refreshOfflineTruth()
-            }.onFailure { error ->
-                if (error !is CancellationException &&
-                    !isStaleClearEpoch(startedEpoch) &&
-                    readerCoordinator.isCurrent(request)
-                ) {
-                    _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value + latestTarget.key
-                    showAttachmentFailure(prefix = deps.strings[R.string.viewmodel_attachment_switch_failed], error = error)
-                }
-            }
+            if (!proceeded) return@launchClearableWriter
             readerCoordinator.finish(request)
         }
         activePdfSwitchJob = job
@@ -2823,43 +3162,48 @@ class MainViewModel(
         file: File,
         pageIndex: Int
     ): Boolean {
-        if (!readerCoordinator.isCurrent(request)) return false
-        val beforeIo = _pdfSession.value ?: return false
-        if (beforeIo.activeAttachment.key != sourceSession.activeAttachment.key) return false
-
-        val now = System.currentTimeMillis()
-        val refreshedAlternates = withContext(Dispatchers.IO) {
-            libraryDao.updateAttachmentLastOpened(targetAttachment.key, now)
-            libraryDao.getAttachmentsForItem(sourceSession.itemKey).filter { it.isPdf() }
-        }.ifEmpty { sourceSession.alternateAttachments }
-
-        // Re-check after the IO hop: the reader may have closed or another request may have won.
-        if (!readerCoordinator.isCurrent(request)) return false
-        val latestSession = _pdfSession.value ?: return false
-        if (latestSession.activeAttachment.key != sourceSession.activeAttachment.key) return false
-
-        clearSwitchProgress(request)
-        _pdfSession.value = latestSession.copy(
-            activeAttachment = targetAttachment,
-            filePath = file.absolutePath,
-            alternateAttachments = refreshedAlternates,
-            initialPage = pageIndex.coerceAtLeast(0),
-            // The target has not been shown yet: it opens at its own initial page (the pair's
-            // transferred page, the annotation page, or the target's saved page).
-            hasLanded = false
+        return commitSwitchedSessionWhenStillCurrent(
+            readerCoordinator = readerCoordinator,
+            request = request,
+            sourceSession = sourceSession,
+            refreshAlternates = {
+                withContext(Dispatchers.IO) {
+                    val now = System.currentTimeMillis()
+                    libraryDao.updateAttachmentLastOpened(targetAttachment.key, now)
+                    libraryDao.getAttachmentsForItem(sourceSession.itemKey).filter { it.isPdf() }
+                }.ifEmpty { sourceSession.alternateAttachments }
+            },
+            readSession = { _pdfSession.value },
+            clearProgress = { clearSwitchProgress(request) },
+            writeSession = { latestSession, refreshedAlternates ->
+                _pdfSession.value = latestSession.copy(
+                    activeAttachment = targetAttachment,
+                    filePath = file.absolutePath,
+                    alternateAttachments = refreshedAlternates,
+                    initialPage = pageIndex.coerceAtLeast(0),
+                    // The target has not been shown yet: it opens at its own initial page (the pair's
+                    // transferred page, the annotation page, or the target's saved page).
+                    hasLanded = false
+                )
+            }
         )
-        return true
     }
 
     fun cancelPdfAttachmentSwitch() {
         // Invalidate the attempt *before* cancelling anything: any late return from this job sees a
         // stale token, so it can neither publish the target session nor clear a newer attempt's
         // progress. Cancelling the service download is what actually stops a blocking copy.
-        val request = readerCoordinator.reset()
-        activePdfSwitchJob?.cancel()
-        activePdfSwitchJob = null
-        request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }
-        _pdfSwitchProgress.value = null
+        cancelPdfSwitchRequest(
+            readerCoordinator = readerCoordinator,
+            cancelJob = {
+                activePdfSwitchJob?.cancel()
+                activePdfSwitchJob = null
+            },
+            cancelDownload = { request ->
+                request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }
+            },
+            clearOverlay = { _pdfSwitchProgress.value = null }
+        )
     }
 
     fun onPdfPageChanged(attachmentKey: String, pageIndex: Int, totalPages: Int) {
@@ -2922,15 +3266,23 @@ class MainViewModel(
         val closingItemKey = _pdfSession.value?.itemKey
         // Invalidate any in-flight open/switch first so a late completion cannot repopulate the
         // session after this call, then stop the job and the blocking download it owns.
-        val request = readerCoordinator.reset()
-        activePdfSwitchJob?.cancel()
-        activePdfSwitchJob = null
-        activeOpenAttachmentJobs.values.forEach { it.cancel() }
-        activeOpenAttachmentJobs.clear()
-        request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }
-        _pdfSwitchProgress.value = null
-        _pdfSession.value = null
-        _failedPdfSwitchKeys.value = emptySet()
+        closePdfReaderRequest(
+            readerCoordinator = readerCoordinator,
+            cancelJobs = {
+                activePdfSwitchJob?.cancel()
+                activePdfSwitchJob = null
+                activeOpenAttachmentJobs.values.forEach { it.cancel() }
+                activeOpenAttachmentJobs.clear()
+            },
+            cancelDownload = { request ->
+                request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }
+            },
+            clearSession = {
+                _pdfSwitchProgress.value = null
+                _pdfSession.value = null
+                _failedPdfSwitchKeys.value = emptySet()
+            }
+        )
         if (closingItemKey != null && !isClearingAllData.value) {
             lastReadAtWrites.onLeft(closingItemKey)
         } else {
@@ -2947,8 +3299,12 @@ class MainViewModel(
         if (rejectWhileClearing()) return
         // Same stale-selection gate as opening in the built-in reader: the attachment card may
         // have been rendered for the previous paper.
-        if (!isDetailKeyCurrent(attachment.parentItemKey, _selectedItemKey.value)) {
-            emitSnackbar(deps.strings[R.string.viewmodel_detail_selection_loading])
+        if (!detailActionGateAllows(
+                targetKey = attachment.parentItemKey,
+                selectedKey = _selectedItemKey.value,
+                onRejected = { emitSnackbar(deps.strings[it]) }
+            )
+        ) {
             return
         }
         if (!isAttachmentReallyOffline(attachment) && !isAnyPdfSourceUsable()) {

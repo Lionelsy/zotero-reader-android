@@ -1,13 +1,25 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
+import io.github.lionelsy.zoteroreader.data.db.ItemEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
-import java.io.File
 
 /**
- * Source-level wiring test for the detail pane of a selection whose lookup has ended
+ * Behaviour tests for the detail pane of a selection whose lookup has ended
  * (quality backlog `detail-settings-3`).
  *
  * The bug: `selectedItemDetails` held `null` for three different situations — the aggregate of the
@@ -15,104 +27,164 @@ import java.io.File
  * moved to the trash), and the query threw — and the pane rendered the endless
  * "正在加载所选文献…" for all three.
  *
- * The lookup states are [DetailLookup] and the flow that produces them is [detailLookups], both
- * tested in `DetailLookupTest`; which pane to show is [detailPlaceholder], tested there too. What
- * is left to pin is the wiring: the ViewModel must expose the lookup (not only a nullable
- * aggregate), the host must hand it to the pane with a retry, and the pane must have a terminal
- * state for each way a lookup can end.
+ * The production seams exercised here are:
+ * - [SelectedDetailLookupController], which drives loading, missing, failed and retry for the
+ *   selected key;
+ * - [detailPaneHostState], which gates the aggregate by key and forwards the lookup and retry
+ *   action to the pane.
  *
- * The reset before an account switch (`resetSelectionAndReaderSession`) is not part of this change
- * and stays asserted in `AccountSwitchWiringContractTest`.
+ * The terminal pane states themselves are checked on a real Compose render in
+ * `DetailTouchTargetUiTest`.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class DetailLookupContractTest {
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
+    private data class Row(val key: String)
 
-    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
-        val start = source.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = source.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return source.substring(start, end)
-    }
+    private fun core(key: String): ItemCoreDetails = ItemCoreDetails(
+        item = ItemEntity(key = key, itemType = "journalArticle", title = "Paper $key"),
+        attachments = emptyList(),
+        tags = emptyList(),
+        collections = emptyList()
+    )
 
     @Test
-    fun theViewModelExposesHowTheLookupEnded_andCanRunItAgain() {
-        val viewModel = source("ui/MainViewModel.kt")
-        assertTrue(
-            "the detail pane must see the lookup, not only a nullable aggregate",
-            viewModel.contains(
-                "val selectedDetailLookup: StateFlow<DetailLookup<ItemCoreDetails, List<NoteSummaryRow>>>"
-            )
+    fun theViewModelExposesHowTheLookupEnded_andCanRunItAgain() = runTest {
+        val keys = MutableStateFlow<String?>("ITEM-A")
+        val coreA = MutableSharedFlow<Row?>()
+        var bAttempts = 0
+        val controller = SelectedDetailLookupController<Row, List<String>>(
+            selectedItemKey = keys,
+            core = { key ->
+                if (key == "ITEM-A") {
+                    coreA
+                } else {
+                    bAttempts += 1
+                    if (bAttempts == 1) {
+                        flow<Row?> { throw IllegalStateException("first attempt failed") }
+                    } else {
+                        flowOf<Row?>(Row(key))
+                    }
+                }
+            },
+            notes = { flowOf(emptyList<String>()) },
+            emptyNotes = { emptyList() },
+            onCoreFailure = {},
+            onNotesFailure = {},
+            onLookupFailure = {}
         )
-        assertTrue(
-            "the lookup must come from the tested flow builder",
-            viewModel.contains(".detailLookups(")
+        val seen = mutableListOf<DetailLookup<Row, List<String>>>()
+        backgroundScope.launch {
+            controller.lookupFlow().collect { seen += it }
+        }
+        runCurrent()
+
+        assertEquals("a selected key is loading before the query answers", listOf(DetailLookup.Loading("ITEM-A")), seen)
+
+        coreA.emit(null)
+        runCurrent()
+        assertEquals(
+            "an answered-null core is missing, not an endless loading state",
+            DetailLookup.Missing("ITEM-A"),
+            seen.last()
         )
-        assertTrue(
-            "a failed lookup needs a way to be run again",
-            viewModel.contains("fun retrySelectedItemDetails()") &&
-                viewModel.contains("combine(_selectedItemKey, _detailRetry)")
+
+        keys.value = "ITEM-B"
+        runCurrent()
+        assertEquals(
+            "a throwing query ends as failed for this key",
+            listOf(DetailLookup.Loading("ITEM-B"), DetailLookup.Failed("ITEM-B")),
+            seen.takeLast(2)
         )
-        assertFalse(
-            "a nullable aggregate alone cannot tell loading from gone",
-            viewModel.contains("val selectedItemDetails: StateFlow<ItemDetailsState?>")
+
+        controller.retry()
+        runCurrent()
+        assertEquals(
+            "retry runs the same key again and can reach Ready",
+            listOf(
+                DetailLookup.Loading("ITEM-B"),
+                DetailLookup.Ready("ITEM-B", Row("ITEM-B"), emptyList())
+            ),
+            seen.takeLast(2)
         )
     }
 
     @Test
     fun theHostHandsTheLookupAndARetryToThePane() {
-        val mainScreen = source("ui/MainScreen.kt")
-        val detailPane = mainScreen.substring(mainScreen.indexOf("val detailPaneContent:"))
-        assertTrue(
-            "the detail pane must collect the lookup itself, so key, state and rows are one snapshot",
-            detailPane.contains("viewModel.selectedDetailLookup.collectAsStateWithLifecycle()")
-        )
-        assertTrue(detailPane.contains("detailLookup = lookup"))
-        assertTrue(detailPane.contains("onRetryDetails = { viewModel.retrySelectedItemDetails() }"))
-        assertTrue(
-            "the aggregate must still be gated by the selected key before the pane sees it",
-            detailPane.contains("valueForSelectedItem(")
-        )
-    }
+        val coreA = core("ITEM_A")
+        val coreB = core("ITEM_B")
+        val notesB = listOf(NoteSummaryRow(key = "NOTE_B", parentItemKey = "ITEM_B", title = "Note B"))
+        val readyA = DetailLookup.Ready("ITEM_A", coreA, emptyList<NoteSummaryRow>())
+        val readyB = DetailLookup.Ready("ITEM_B", coreB, notesB)
 
-    @Test
-    fun thePaneHasATerminalStateForEveryWayALookupEnds() {
-        val pane = source("ui/detail/ItemDetailPane.kt")
-        val gate = blockBetween(pane, "    val currentDetails = valueForSelectedItem(", "    val core = currentDetails.core")
-
-        assertTrue(
-            "a selection with no aggregate on screen must be told apart by how its lookup ended",
-            gate.contains("when (detailPlaceholder(selectedItemKey, detailLookup))")
+        var retries = 0
+        val staleHost = detailPaneHostState(
+            selectedItemKey = "ITEM_B",
+            lookup = readyA,
+            onRetryDetails = { retries++ }
         )
-        assertTrue(gate.contains("DetailPlaceholder.MISSING ->"))
-        assertTrue(gate.contains("DetailPlaceholder.FAILED ->"))
-        assertTrue(gate.contains("DetailPlaceholder.LOADING ->"))
-        // The loading pane stays what it was; only the two terminal states are new.
-        assertTrue(
-            "the targeted loading state must stay for a selection that is still being queried",
-            gate.contains("DetailPlaceholder.LOADING -> DetailLoadingPane(modifier = modifier)") &&
-                pane.contains("R.string.reader_item_detail_loading_title")
-        )
-        assertTrue(
-            "a selection that is gone must be said so, in both its title and its explanation",
-            pane.contains("R.string.reader_item_detail_missing_title") &&
-                pane.contains("R.string.reader_item_detail_missing_subtitle")
-        )
-        assertTrue(
-            "a failed lookup must be said so, and offer to run again",
-            pane.contains("R.string.reader_item_detail_failed_title") &&
-                pane.contains("R.string.reader_item_detail_retry")
-        )
-        // One declaration, and one use for each terminal state.
+        assertNull("the previous aggregate must not be handed to the pane for the new key", staleHost.details)
+        assertEquals(readyA, staleHost.lookup)
         assertEquals(
-            "only the two terminal states use the unavailable pane",
-            3,
-            Regex("DetailUnavailablePane\\(").findAll(pane).count()
+            "a lookup for the previous key still reads as Loading for the new selection",
+            DetailPaneState.Loading,
+            detailPaneState(
+                selectedItemKey = "ITEM_B",
+                detailsKey = staleHost.details?.core?.item?.key,
+                details = staleHost.details,
+                lookup = staleHost.lookup
+            )
         )
+
+        val currentHost = detailPaneHostState(
+            selectedItemKey = "ITEM_B",
+            lookup = readyB,
+            onRetryDetails = { retries++ }
+        )
+        val detailsB = currentHost.details
+        assertNotNull(detailsB)
+        assertEquals(coreB, detailsB?.core)
+        assertEquals(notesB, detailsB?.noteSummaries)
+        assertEquals(readyB, currentHost.lookup)
+        assertEquals(
+            DetailPaneState.Loaded(detailsB),
+            detailPaneState(
+                selectedItemKey = "ITEM_B",
+                detailsKey = detailsB?.core?.item?.key,
+                details = detailsB,
+                lookup = currentHost.lookup
+            )
+        )
+
+        val loading = DetailLookup.Loading("ITEM_B")
+        val loadingHost = detailPaneHostState("ITEM_B", loading) { retries++ }
+        assertNull(loadingHost.details)
+        assertEquals(loading, loadingHost.lookup)
+        assertEquals(
+            DetailPaneState.Loading,
+            detailPaneState("ITEM_B", null, null, loadingHost.lookup)
+        )
+
+        val missing = DetailLookup.Missing("ITEM_B")
+        val missingHost = detailPaneHostState("ITEM_B", missing) { retries++ }
+        assertNull(missingHost.details)
+        assertEquals(missing, missingHost.lookup)
+        assertEquals(
+            DetailPaneState.Missing,
+            detailPaneState("ITEM_B", null, null, missingHost.lookup)
+        )
+
+        val failed = DetailLookup.Failed("ITEM_B")
+        val failedHost = detailPaneHostState("ITEM_B", failed) { retries++ }
+        assertNull(failedHost.details)
+        assertEquals(failed, failedHost.lookup)
+        assertEquals(
+            DetailPaneState.Failed,
+            detailPaneState("ITEM_B", null, null, failedHost.lookup)
+        )
+
+        assertEquals("no retry action was triggered yet", 0, retries)
+        currentHost.onRetryDetails()
+        assertEquals("the pane's retry action reaches the injected retry", 1, retries)
     }
 }

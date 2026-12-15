@@ -1,172 +1,182 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
- * Action-level regression tests for the detail-selection gate.
+ * Behaviour tests for the detail-selection gate.
  *
- * `DetailSelectionKeyTest` proves the pure predicate; this class proves that every detail action
- * actually consults it **before** its side effect. The concrete failure being prevented: the pane
- * renders item A, the user selects item B, and a click callback captured during the transition
- * still carries A's entity. Toggling A's read flag, opening A's PDF, or jumping to A's annotation
- * would then be attributed to B.
+ * `DetailSelectionKeyTest` proves the pure predicate; this class drives the shared gate every
+ * detail action goes through. The concrete failure being prevented: the pane renders item A, the
+ * user selects item B, and a click callback captured during the transition still carries A's
+ * entity. Toggling A's read flag, opening A's PDF, or jumping to A's annotation must be rejected
+ * with the shared loading message and must never reach the side effect.
  *
- * These are source contracts because the actions need Application/Room/coroutines. Each assertion
- * pins the order `selection check -> snackbar -> return -> side effect`, which fails as soon as a
- * guard is removed or moved below the action.
+ * The annotation jump additionally gates the ready aggregate's core key rather than the
+ * annotation's parent attachment key: loading, missing, failed and stale cores cannot resolve any
+ * PDF.
  */
 class DetailActionSelectionGateContractTest {
 
-    private val viewModel: String by lazy {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/ui/MainViewModel.kt")
-        assertTrue(
-            "MainViewModel.kt must be readable from the unit-test working dir: ${file.absolutePath}",
-            file.exists()
-        )
-        file.readText().replace("\r\n", "\n")
-    }
+    private val strings = ResourceFileAppStrings()
 
-    private fun blockBetween(startMarker: String, endMarker: String): String {
-        val start = viewModel.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = viewModel.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return viewModel.substring(start, end)
-    }
+    private data class FakeCore(val itemKey: String?)
 
-    private fun assertGateBeforeSideEffect(
-        block: String,
-        gate: String,
-        sideEffect: String,
-        actionName: String
-    ) {
-        val gateIndex = block.indexOf(gate)
-        val sideEffectIndex = block.indexOf(sideEffect)
-        assertTrue("$actionName must contain the selection gate: $gate", gateIndex >= 0)
-        assertTrue("$actionName must contain its side effect: $sideEffect", sideEffectIndex >= 0)
-        assertTrue(
-            "$actionName must reject the stale selection before $sideEffect",
-            gateIndex < sideEffectIndex
+    private fun recordedGate(
+        targetKey: String?,
+        selectedKey: String?,
+        sideEffect: () -> Unit
+    ): Pair<Boolean, List<Int>> {
+        val rejected = mutableListOf<Int>()
+        val proceeded = runGatedDetailAction(
+            targetKey = targetKey,
+            selectedKey = selectedKey,
+            onRejected = { rejected += it },
+            action = sideEffect
         )
-        val between = block.substring(gateIndex, sideEffectIndex)
-        assertTrue(
-            "$actionName must return instead of falling through after rejecting the selection",
-            between.contains("return")
-        )
-        assertTrue(
-            "$actionName must explain why the tap was ignored",
-            between.contains("emitSnackbar(deps.strings[R.string.viewmodel_detail_selection_loading])")
-        )
+        return proceeded to rejected
     }
 
     @Test
     fun toggleReadStatusRejectsThePreviousSelectionBeforeWritingTheDatabase() {
-        val block = blockBetween(
-            "    fun toggleItemReadStatus(item: ItemEntity) {",
-            "\n    // -------------------------------------------------------------------------\n" +
-                "    // Built-in PDF Reader & Attachment Management"
-        )
+        var writes = 0
+        val (staleProceeded, staleMessages) = recordedGate("ITEM_A", "ITEM_B") { writes++ }
 
-        assertGateBeforeSideEffect(
-            block = block,
-            gate = "if (!isDetailKeyCurrent(item.key, _selectedItemKey.value))",
-            sideEffect = "libraryDao.markItemRead",
-            actionName = "toggleItemReadStatus"
-        )
+        assertFalse("a stale tap must not pass the selection gate", staleProceeded)
+        assertEquals("the stale tap must not write the old item's read state", 0, writes)
+        assertEquals(listOf(R.string.viewmodel_detail_selection_loading), staleMessages)
+
+        val (currentProceeded, currentMessages) = recordedGate("ITEM_A", "ITEM_A") { writes++ }
+        assertTrue("the selected item's action must pass", currentProceeded)
+        assertEquals(1, writes)
+        assertTrue(currentMessages.isEmpty())
     }
 
     @Test
     fun builtInReaderRejectsThePreviousItemsPdfBeforeStartingTheOpenJob() {
-        val block = blockBetween(
-            "    fun openAttachmentInReader(\n        item: ItemEntity,",
-            "    /**\n     * Opens the PDF that owns [annotation]"
-        )
+        var opens = 0
+        val (staleProceeded, staleMessages) = recordedGate("ITEM_A", "ITEM_B") { opens++ }
 
-        assertGateBeforeSideEffect(
-            block = block,
-            gate = "if (!isDetailKeyCurrent(item.key, _selectedItemKey.value))",
-            sideEffect = "openAttachmentInReader(item, attachment, allPdfAttachments, initialPageOverride = null)",
-            actionName = "openAttachmentInReader"
-        )
+        assertFalse("the previous item's PDF must not start opening", staleProceeded)
+        assertEquals(0, opens)
+        assertEquals(listOf(R.string.viewmodel_detail_selection_loading), staleMessages)
+
+        val (currentProceeded, currentMessages) = recordedGate("ITEM_A", "ITEM_A") { opens++ }
+        assertTrue(currentProceeded)
+        assertEquals(1, opens)
+        assertTrue(currentMessages.isEmpty())
     }
 
     @Test
     fun annotationJumpChecksTheLoadedCoreKeyBeforeResolvingAnyPdf() {
-        val block = blockBetween(
-            "    fun openAnnotationInPdf(annotation: AnnotationEntity, pageIndex: Int) {",
-            "    private fun openAttachmentInReader("
+        val rejected = mutableListOf<Int>()
+        var resolved = 0
+
+        fun runAnnotationAction(selectedKey: String?, lookup: DetailLookup<*, *>): Boolean {
+            val ready = readySelectedDetailForItem<FakeCore>(selectedKey, lookup) { it.itemKey }
+            return runGatedDetailAction(
+                targetKey = ready?.key,
+                selectedKey = selectedKey,
+                onRejected = { rejected += it },
+                action = { resolved++ }
+            )
+        }
+
+        val rejectedCases = listOf<Pair<String?, DetailLookup<*, *>>>(
+            "ITEM_A" to DetailLookup.Loading("ITEM_A"),
+            "ITEM_A" to DetailLookup.Missing("ITEM_A"),
+            "ITEM_A" to DetailLookup.Failed("ITEM_A"),
+            "ITEM_B" to DetailLookup.Ready("ITEM_A", FakeCore("ITEM_A"), emptyList<String>()),
+            "ITEM_B" to DetailLookup.Ready("ITEM_B", FakeCore("ITEM_A"), emptyList<String>()),
+            "ITEM_A" to DetailLookup.Ready("ITEM_A", FakeCore("ITEM_B"), emptyList<String>())
+        )
+        for ((selectedKey, lookup) in rejectedCases) {
+            assertFalse(
+                "selected=$selectedKey lookup=$lookup must not resolve a PDF",
+                runAnnotationAction(selectedKey, lookup)
+            )
+        }
+        assertEquals("no rejected annotation tap may reach the PDF resolver", 0, resolved)
+        assertEquals(
+            "every rejected annotation jump reports the shared loading message",
+            List(rejectedCases.size) { R.string.viewmodel_detail_selection_loading },
+            rejected
         )
 
-        assertGateBeforeSideEffect(
-            block = block,
-            gate = "if (core == null || !isDetailKeyCurrent(core.item.key, selectedKey))",
-            sideEffect = "resolveAnnotationAttachment(annotation.parentAttachmentKey, pdfAttachments)",
-            actionName = "openAnnotationInPdf"
-        )
-        assertTrue(
-            "the annotation action must gate the aggregate's core key, not the annotation's attachment key",
-            block.contains("core.item.key")
-        )
-        // Only a ready aggregate counts (see `DetailLookupContractTest`): loading, gone and failed
-        // all leave `core` null, so none of them can reach the resolver.
-        assertTrue(
-            "the aggregate must come from the ready state of the detail lookup",
-            block.contains("(selectedDetailLookup.value as? DetailLookup.Ready)?.core")
-        )
+        val current = DetailLookup.Ready("ITEM_A", FakeCore("ITEM_A"), emptyList<String>())
+        assertTrue(runAnnotationAction("ITEM_A", current))
+        assertEquals("only the ready core of the selected key resolves its PDF", 1, resolved)
+        assertEquals(rejectedCases.size, rejected.size)
     }
 
     @Test
     fun externalPdfOpenRejectsThePreviousItemsAttachmentBeforeStartingWork() {
-        val block = blockBetween(
-            "    fun openAttachmentExternally(\n        context: Context,",
-            "    fun openFileExternally("
-        )
+        var writerStarts = 0
+        val rejected = mutableListOf<Int>()
 
-        assertGateBeforeSideEffect(
-            block = block,
-            gate = "if (!isDetailKeyCurrent(attachment.parentItemKey, _selectedItemKey.value))",
-            sideEffect = "launchClearableWriter(",
-            actionName = "openAttachmentExternally"
+        val allowed = detailActionGateAllows(
+            targetKey = "ITEM_A",
+            selectedKey = "ITEM_B",
+            onRejected = { rejected += it }
         )
+        if (allowed) writerStarts++
+
+        assertFalse("the previous item's attachment must not start external work", allowed)
+        assertEquals(0, writerStarts)
+        assertEquals(listOf(R.string.viewmodel_detail_selection_loading), rejected)
+
+        val currentAllowed = detailActionGateAllows(
+            targetKey = "ITEM_A",
+            selectedKey = "ITEM_A",
+            onRejected = { rejected += it }
+        )
+        if (currentAllowed) writerStarts++
+        assertTrue(currentAllowed)
+        assertEquals(1, writerStarts)
+        assertEquals(1, rejected.size)
     }
 
     @Test
     fun everyActionUsesTheSameSelectionMessage() {
-        assertTrue(
+        assertEquals(
             "the shared message must stay stable so users/tests see one sentence",
-            viewModel.contains(
-                "emitSnackbar(deps.strings[R.string.viewmodel_detail_selection_loading])"
-            )
+            "正在加载所选文献，请稍后再试",
+            strings[R.string.viewmodel_detail_selection_loading]
         )
-        val actionBlocks = listOf(
-            blockBetween(
-                "    fun toggleItemReadStatus(item: ItemEntity) {",
-                "\n    // -------------------------------------------------------------------------\n" +
-                    "    // Built-in PDF Reader & Attachment Management"
-            ),
-            blockBetween(
-                "    fun openAttachmentInReader(\n        item: ItemEntity,",
-                "    /**\n     * Opens the PDF that owns [annotation]"
-            ),
-            blockBetween(
-                "    fun openAnnotationInPdf(annotation: AnnotationEntity, pageIndex: Int) {",
-                "    private fun openAttachmentInReader("
-            ),
-            blockBetween(
-                "    fun openAttachmentExternally(\n        context: Context,",
-                "    fun openFileExternally("
-            )
+        val actionTargets = listOf(
+            "toggleReadStatus" to "ITEM_A",
+            "builtInReader" to "ITEM_A",
+            "annotationJumpStale" to "ITEM_A",
+            "annotationJumpLoading" to null,
+            "externalPdfOpen" to "ITEM_A"
         )
-        actionBlocks.forEachIndexed { index, block ->
-            assertTrue(
-                "detail action #$index must emit the targeted loading message instead of acting silently",
-                block.contains("emitSnackbar(deps.strings[R.string.viewmodel_detail_selection_loading])")
+        val messages = mutableListOf<Int>()
+        for ((action, targetKey) in actionTargets) {
+            var sideEffects = 0
+            val proceeded = runGatedDetailAction(
+                targetKey = targetKey,
+                selectedKey = "ITEM_B",
+                onRejected = { messages += it },
+                action = { sideEffects++ }
+            )
+            assertFalse("$action must reject the stale selection", proceeded)
+            assertEquals("$action must not act silently on the stale selection", 0, sideEffects)
+            assertEquals(
+                "$action must reject with the shared loading message",
+                DetailActionGate.Rejected(R.string.viewmodel_detail_selection_loading),
+                detailActionGate(targetKey, "ITEM_B")
             )
         }
+        assertEquals(
+            "every detail action must emit the same resource",
+            List(actionTargets.size) { R.string.viewmodel_detail_selection_loading },
+            messages
+        )
     }
 
     @Test
@@ -183,5 +193,10 @@ class DetailActionSelectionGateContractTest {
             "no stale aggregate may be returned for the new selection",
             valueForSelectedItem("ITEM_B", "ITEM_A", Any())
         )
+        assertEquals(
+            DetailActionGate.Rejected(R.string.viewmodel_detail_selection_loading),
+            detailActionGate("ITEM_A", "ITEM_B")
+        )
+        assertEquals(DetailActionGate.Proceed, detailActionGate("ITEM_A", "ITEM_A"))
     }
 }

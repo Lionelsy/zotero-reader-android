@@ -115,9 +115,9 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.ui.AdaptiveLayoutPolicy
 import io.github.lionelsy.zoteroreader.ui.DetailLookup
-import io.github.lionelsy.zoteroreader.ui.DetailPlaceholder
+import io.github.lionelsy.zoteroreader.ui.DetailPaneState
 import io.github.lionelsy.zoteroreader.ui.ItemDetailsState
-import io.github.lionelsy.zoteroreader.ui.detailPlaceholder
+import io.github.lionelsy.zoteroreader.ui.detailPaneState
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.buildPdfPickerEntries
@@ -126,7 +126,6 @@ import io.github.lionelsy.zoteroreader.ui.pdf.pdfDisplayFilename
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationPageIndex
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveBilingualPair
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
-import io.github.lionelsy.zoteroreader.ui.valueForSelectedItem
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiTerms
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
@@ -203,22 +202,24 @@ fun ItemDetailPane(
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
 
-    val currentDetails = valueForSelectedItem(
+    val paneState = detailPaneState(
         selectedItemKey = selectedItemKey,
-        valueKey = itemDetails?.core?.item?.key,
-        value = itemDetails
+        detailsKey = itemDetails?.core?.item?.key,
+        details = itemDetails,
+        lookup = detailLookup
     )
+    val currentDetails = (paneState as? DetailPaneState.Loaded)?.details
     if (currentDetails == null) {
         // Loading is only shown while the lookup is still running. A selection whose lookup ended
         // ("no such item any more", or the query failed) must not sit on "正在加载所选文献…"
         // forever with no way out on a phone.
-        when (detailPlaceholder(selectedItemKey, detailLookup)) {
-            DetailPlaceholder.EMPTY -> EmptyDetailPane(
+        when (paneState) {
+            DetailPaneState.Empty -> EmptyDetailPane(
                 modifier = modifier,
                 firstRunGuideVisible = firstRunGuideVisible
             )
 
-            DetailPlaceholder.MISSING -> DetailUnavailablePane(
+            DetailPaneState.Missing -> DetailUnavailablePane(
                 title = R.string.reader_item_detail_missing_title,
                 subtitle = R.string.reader_item_detail_missing_subtitle,
                 onRetry = null,
@@ -227,7 +228,7 @@ fun ItemDetailPane(
                 modifier = modifier
             )
 
-            DetailPlaceholder.FAILED -> DetailUnavailablePane(
+            DetailPaneState.Failed -> DetailUnavailablePane(
                 title = R.string.reader_item_detail_failed_title,
                 subtitle = R.string.reader_item_detail_failed_subtitle,
                 onRetry = onRetryDetails,
@@ -236,7 +237,7 @@ fun ItemDetailPane(
                 modifier = modifier
             )
 
-            DetailPlaceholder.LOADING -> DetailLoadingPane(modifier = modifier)
+            else -> DetailLoadingPane(modifier = modifier)
         }
         return
     }
@@ -674,21 +675,30 @@ fun ItemDetailPane(
                         // The annotation's parent attachment is authoritative. A deleted, missing
                         // or non-PDF parent disables "定位" and explains why; there is deliberately
                         // no fallback to primaryPdf, whose page numbering belongs to another file.
-                        val annotationPdf = remember(annotation.parentAttachmentKey, pdfAttachments) {
-                            pdfAttachments.firstOrNull { it.key == annotation.parentAttachmentKey }
+                        val cardTarget = remember(annotation.parentAttachmentKey, pdfAttachments, targetPageIndex) {
+                            annotationCardTarget(annotation, pdfAttachments, targetPageIndex)
                         }
-                        val openAtPage: (() -> Unit)? = if (annotationPdf != null && targetPageIndex != null) {
-                            onOpenAnnotationInPdf?.let { callback ->
-                                {
-                                    // Route through the same "PDF source not ready" prompt as
-                                    // every other PDF entry point instead of a bare snackbar.
-                                    if (needsSource(annotationPdf)) {
-                                        showSourcePrompt = true
-                                    } else {
-                                        callback(annotation, targetPageIndex)
+                        val annotationPdf = cardTarget.attachment
+                        val annotationPage = cardTarget.targetPageIndex
+                        val openAtPage: (() -> Unit)? =
+                            if (cardTarget.canOpen && annotationPdf != null && annotationPage != null) {
+                                onOpenAnnotationInPdf?.let { callback ->
+                                    {
+                                        // Route through the same "PDF source not ready" prompt as
+                                        // every other PDF entry point instead of a bare snackbar.
+                                        if (needsSource(annotationPdf)) {
+                                            showSourcePrompt = true
+                                        } else {
+                                            callback(annotation, annotationPage)
+                                        }
                                     }
                                 }
+                            } else {
+                                null
                             }
+                        val unavailableReasonRes = cardTarget.unavailableReasonRes
+                        val unavailableReason: String? = if (unavailableReasonRes != null) {
+                            stringResource(unavailableReasonRes)
                         } else {
                             null
                         }
@@ -696,11 +706,7 @@ fun ItemDetailPane(
                             annotation = annotation,
                             attachmentLabel = annotationAttachmentNames[annotation.parentAttachmentKey],
                             onOpenAtPage = openAtPage,
-                            unavailableReason = if (annotationPdf == null) {
-                                stringResource(R.string.reader_item_detail_annotation_pdf_unavailable)
-                            } else {
-                                null
-                            }
+                            unavailableReason = unavailableReason
                         )
                     }
                 }
@@ -2326,6 +2332,35 @@ private fun EmbeddedNoteCard(
             }
         }
     }
+}
+
+/**
+ * What a detail annotation card may do for its owning PDF: resolve the exact attachment by
+ * `parentAttachmentKey`, keep the annotation's page, and explain only when the parent is missing.
+ */
+internal data class AnnotationCardTarget(
+    val attachment: AttachmentEntity?,
+    val targetPageIndex: Int?,
+    val unavailableReasonRes: Int?
+) {
+    val canOpen: Boolean get() = attachment != null && targetPageIndex != null
+}
+
+internal fun annotationCardTarget(
+    annotation: AnnotationEntity,
+    pdfAttachments: List<AttachmentEntity>,
+    targetPageIndex: Int?
+): AnnotationCardTarget {
+    val attachment = pdfAttachments.firstOrNull { it.key == annotation.parentAttachmentKey }
+    return AnnotationCardTarget(
+        attachment = attachment,
+        targetPageIndex = targetPageIndex,
+        unavailableReasonRes = if (attachment == null) {
+            R.string.reader_item_detail_annotation_pdf_unavailable
+        } else {
+            null
+        }
+    )
 }
 
 @Composable

@@ -672,6 +672,55 @@ internal fun resolveAnnotationJumpTarget(
     return AnnotationJumpTarget.OtherAttachment(attachmentKey = owner.key, pageIndex = page)
 }
 
+/** The concrete action a split-pane annotation card tap must perform. */
+internal sealed interface AnnotationTapAction {
+    data class JumpToPage(val pageIndex: Int) : AnnotationTapAction
+    data class OpenOtherAttachment(
+        val attachment: AttachmentEntity,
+        val pageIndex: Int
+    ) : AnnotationTapAction
+    data object Ignore : AnnotationTapAction
+}
+
+/**
+ * Turns an ownership-aware [AnnotationJumpTarget] into the card's click action: same attachment
+ * jumps in place, a sibling opens the owning attachment first at the annotation page, and an
+ * unavailable target or a stale candidate list ignores the tap.
+ */
+internal fun annotationTapAction(
+    jumpTarget: AnnotationJumpTarget,
+    candidates: List<AttachmentEntity>
+): AnnotationTapAction = when (jumpTarget) {
+    is AnnotationJumpTarget.SameAttachment ->
+        AnnotationTapAction.JumpToPage(jumpTarget.pageIndex)
+    is AnnotationJumpTarget.OtherAttachment -> {
+        val owner = candidates.firstOrNull { it.key == jumpTarget.attachmentKey }
+        if (owner != null) {
+            AnnotationTapAction.OpenOtherAttachment(owner, jumpTarget.pageIndex)
+        } else {
+            AnnotationTapAction.Ignore
+        }
+    }
+    AnnotationJumpTarget.Unavailable -> AnnotationTapAction.Ignore
+}
+
+/**
+ * Pages for an in-reader attachment switch: the source attachment's saved page comes from the
+ * live session's `lastReadPage`, while the target opens at the explicit [targetPageIndex].
+ */
+internal data class PdfSwitchPagePlan(
+    val sourcePageIndex: Int,
+    val targetInitialPage: Int
+)
+
+internal fun planPdfAttachmentSwitch(
+    sourceAttachment: AttachmentEntity,
+    targetPageIndex: Int
+): PdfSwitchPagePlan = PdfSwitchPagePlan(
+    sourcePageIndex = sourceAttachment.lastReadPage.coerceAtLeast(0),
+    targetInitialPage = targetPageIndex.coerceAtLeast(0)
+)
+
 // -----------------------------------------------------------------------------
 // Page-metric probe planning
 // -----------------------------------------------------------------------------

@@ -83,8 +83,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lionelsy.zoteroreader.R
-import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
-import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
@@ -785,15 +783,12 @@ fun MainScreen(
             // gated on the selected key: the pane then renders a targeted loading state instead of
             // the old item's core (and its read/PDF/annotation actions).
             val detailLookup = viewModel.selectedDetailLookup.collectAsStateWithLifecycle()
-            val lookup = detailLookup.value
-            val readyLookup = lookup as? DetailLookup.Ready<ItemCoreDetails, List<NoteSummaryRow>>
-            val detailsForSelection = valueForSelectedItem(
+            val paneState = detailPaneHostState(
                 selectedItemKey = selectedItemKey,
-                valueKey = readyLookup?.core?.item?.key,
-                value = readyLookup?.let { ready ->
-                    ItemDetailsState(core = ready.core, noteSummaries = ready.noteSummaries)
-                }
+                lookup = detailLookup.value,
+                onRetryDetails = { viewModel.retrySelectedItemDetails() }
             )
+            val detailsForSelection = paneState.details
             val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
             val selectedBilingualPair by viewModel.selectedBilingualPair.collectAsStateWithLifecycle()
             val oneDriveAccount by viewModel.oneDriveAccount.collectAsStateWithLifecycle()
@@ -886,8 +881,8 @@ fun MainScreen(
                     viewModel.openAnnotationInPdf(annotation, pageIndex)
                 },
                 selectedItemKey = selectedItemKey,
-                detailLookup = lookup,
-                onRetryDetails = { viewModel.retrySelectedItemDetails() },
+                detailLookup = paneState.lookup,
+                onRetryDetails = paneState.onRetryDetails,
                 firstRunGuideVisible = firstRunGuideVisible,
                 // Focus return targets: the note card / PDF row that opened a reader. Only one row
                 // matches each key, so each requester stays bound to a single focusable node.

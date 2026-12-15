@@ -3178,6 +3178,9 @@ private fun DefaultSplitStudyNotesPane(
                             (jumpTarget is AnnotationJumpTarget.OtherAttachment ||
                                 siblingPdfAttachments.count { !it.isDeleted && it.isPdf() } > 1)
                         val hasJumpableTarget = jumpTarget !is AnnotationJumpTarget.Unavailable
+                        val tapAction = remember(jumpTarget, siblingPdfAttachments) {
+                            annotationTapAction(jumpTarget, siblingPdfAttachments)
+                        }
                         val parentUnavailable = targetPageIndex != null &&
                             annotation.parentAttachmentKey.isNotBlank() &&
                             ownerAttachment == null
@@ -3189,16 +3192,12 @@ private fun DefaultSplitStudyNotesPane(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .clickable(enabled = hasJumpableTarget) {
-                                    when (val jump = jumpTarget) {
-                                        is AnnotationJumpTarget.SameAttachment -> {
-                                            onJumpToPageIndex(jump.pageIndex)
-                                        }
-                                        is AnnotationJumpTarget.OtherAttachment -> {
-                                            siblingPdfAttachments
-                                                .firstOrNull { it.key == jump.attachmentKey }
-                                                ?.let { onOpenAnnotationAttachment(it, jump.pageIndex) }
-                                        }
-                                        AnnotationJumpTarget.Unavailable -> Unit
+                                    when (val action = tapAction) {
+                                        is AnnotationTapAction.JumpToPage ->
+                                            onJumpToPageIndex(action.pageIndex)
+                                        is AnnotationTapAction.OpenOtherAttachment ->
+                                            onOpenAnnotationAttachment(action.attachment, action.pageIndex)
+                                        AnnotationTapAction.Ignore -> Unit
                                     }
                                 }
                         ) {
