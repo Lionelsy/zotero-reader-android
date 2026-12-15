@@ -330,8 +330,9 @@ fun NoteWebView(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                // A finished page proves the new renderer is alive; restore the
-                                // retry budget after a crash rebuild or a successful init retry.
+                                // A finished page clears the crash marker only; it must not
+                                // restore the retry budget, or a renderer that finishes and then
+                                // crashes on every rebuild could retry forever.
                                 if (!holder.isReleased) {
                                     retryState = retryState.afterPageFinished()
                                 }
@@ -564,9 +565,9 @@ internal fun noteWebViewRetryPlan(attemptsUsed: Int): NoteWebViewRetryPlan {
 }
 
 /**
- * Retry state for one [NoteWebView] instance. Repeated failures before any page finishes spend
- * the capped budget; a page that actually finishes after a crash or retry rebuild proves the
- * renderer recovered and resets the counter for future unrelated failures.
+ * Retry state for one [NoteWebView] instance. Every retry spends the capped budget; a page that
+ * finishes after a crash or init retry only clears the recovery marker, so a renderer that
+ * finishes and then crashes on every rebuild still stops at the cap.
  */
 internal data class NoteWebViewRetryState(
     val retryAttemptsUsed: Int = 0,
@@ -582,11 +583,7 @@ internal data class NoteWebViewRetryState(
         copy(awaitingRenderRecovery = true)
 
     fun afterPageFinished(): NoteWebViewRetryState =
-        if (awaitingRenderRecovery || retryAttemptsUsed > 0) {
-            copy(retryAttemptsUsed = 0, awaitingRenderRecovery = false)
-        } else {
-            this
-        }
+        if (awaitingRenderRecovery) copy(awaitingRenderRecovery = false) else this
 }
 
 @Composable

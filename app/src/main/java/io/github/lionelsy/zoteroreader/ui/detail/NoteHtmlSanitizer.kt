@@ -50,6 +50,10 @@ private val RAW_TEXT_BLOCK_TAGS = setOf(
 
 private val VOID_DANGEROUS_BLOCK_TAGS = setOf("embed", "frame")
 
+// HTML5 acknowledges a trailing solidus only on foreign elements, so `<svg/>` and `<math/>`
+// are empty elements while `<script/>` and the other HTML block tags still open a container.
+private val SELF_CLOSING_FOREIGN_BLOCK_TAGS = setOf("svg", "math")
+
 private val BLOCK_DROP_TAGS = RAW_TEXT_BLOCK_TAGS + setOf(
     "object", "applet", "frameset", "noscript", "template", "svg", "math", "head",
     "canvas", "video", "audio", "dialog", "select", "option", "optgroup", "button",
@@ -169,7 +173,8 @@ private sealed interface StartTagHeader {
 private class ParsedTagAttributes(
     val nextIndex: Int,
     val closed: Boolean,
-    val attributes: List<RawAttribute>
+    val attributes: List<RawAttribute>,
+    val selfClosing: Boolean = false
 )
 
 private class ParsedEndTag(
@@ -279,7 +284,7 @@ private fun sanitizeNoteHtmlLinear(rawHtml: String, darkTheme: Boolean): String 
                     i = parsed.nextIndex
                     when {
                         tagName in BLOCK_DROP_TAGS -> {
-                            i = skipDangerousElement(rawHtml, i, tagName)
+                            i = skipDangerousElement(rawHtml, i, tagName, parsed.selfClosing)
                         }
                         tagName in ALLOWED_NOTE_TAGS -> {
                             output.append('<').append(tagName)
@@ -414,7 +419,12 @@ private fun parseTagAttributes(html: String, from: Int, collect: Boolean): Parse
         if (c == '/') {
             i++
             if (i < n && html[i] == '>') {
-                return ParsedTagAttributes(i + 1, true, attributes ?: emptyAttributes)
+                return ParsedTagAttributes(
+                    i + 1,
+                    true,
+                    attributes ?: emptyAttributes,
+                    selfClosing = true
+                )
             }
             continue
         }
@@ -517,7 +527,13 @@ private fun readQuotedAttributeValue(html: String, from: Int, quote: Char): Quot
     return null
 }
 
-private fun skipDangerousElement(html: String, contentStart: Int, tagName: String): Int {
+private fun skipDangerousElement(
+    html: String,
+    contentStart: Int,
+    tagName: String,
+    selfClosing: Boolean = false
+): Int {
+    if (selfClosing && tagName in SELF_CLOSING_FOREIGN_BLOCK_TAGS) return contentStart
     if (tagName in VOID_DANGEROUS_BLOCK_TAGS) return contentStart
     if (tagName == "plaintext") return html.length
     if (tagName in RAW_TEXT_BLOCK_TAGS) {
@@ -593,7 +609,9 @@ private fun skipContainerElement(html: String, contentStart: Int, tagName: Strin
                     val nestedName = header.name
                     val parsed = parseTagAttributes(html, header.attributesStart, collect = false)
                     if (!parsed.closed) return n
-                    if (nestedName == tagName) depth++
+                    val selfClosingForeign =
+                        parsed.selfClosing && nestedName in SELF_CLOSING_FOREIGN_BLOCK_TAGS
+                    if (nestedName == tagName && !selfClosingForeign) depth++
                     i = if (nestedName in RAW_TEXT_BLOCK_TAGS) {
                         skipRawTextElement(html, parsed.nextIndex, nestedName)
                     } else {

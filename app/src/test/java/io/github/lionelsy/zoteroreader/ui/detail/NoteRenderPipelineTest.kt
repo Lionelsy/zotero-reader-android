@@ -24,13 +24,13 @@ class NoteRenderPipelineTest {
         language: String? = null,
         localeTag: String = "en-US",
         appStrings: io.github.lionelsy.zoteroreader.domain.AppStrings = strings
-    ) = NoteRenderKey(
+    ) = noteRenderKeyFor(
         rawHtml = rawHtml,
         isDarkTheme = dark,
         isCompactPreview = compact,
         usePaperBackground = paper,
         documentLanguage = language,
-        systemLocaleTag = localeTag,
+        systemLocale = Locale.forLanguageTag(localeTag),
         strings = appStrings
     )
 

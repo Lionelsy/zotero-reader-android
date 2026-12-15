@@ -6,13 +6,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Retry-budget transitions for the note WebView. Repeated failures before a page finishes stay
- * capped; a page that actually renders after a renderer crash or retry restores the budget.
+ * Retry-budget transitions for the note WebView. Every retry spends the capped budget; a page
+ * that finishes after a renderer crash or init retry only clears the recovery marker, so a
+ * renderer that finishes and then crashes on every rebuild still stops at the cap.
  */
 class NoteWebViewRetryRecoveryTest {
 
     @Test
-    fun successfulRenderAfterRendererCrashRestoresTheRetryBudget() {
+    fun finishedPageAfterRendererCrashDoesNotRestoreTheRetryBudget() {
         var state = NoteWebViewRetryState().afterRenderProcessGone()
         assertTrue(state.plan.canRetry)
         assertEquals(1, state.plan.attemptNumber)
@@ -21,20 +22,36 @@ class NoteWebViewRetryRecoveryTest {
         assertEquals(1, state.retryAttemptsUsed)
 
         state = state.afterPageFinished()
-        assertEquals(0, state.retryAttemptsUsed)
+        assertEquals(1, state.retryAttemptsUsed)
         assertFalse(state.awaitingRenderRecovery)
         assertTrue(state.plan.canRetry)
-        assertEquals(1, state.plan.attemptNumber)
+        assertEquals(2, state.plan.attemptNumber)
+
+        // Finishing a page and crashing again must keep spending the same capped budget.
+        state = state.afterRenderProcessGone()
+        assertEquals(1, state.retryAttemptsUsed)
+        assertTrue(state.plan.canRetry)
+        assertEquals(2, state.plan.attemptNumber)
+
+        state = state.afterRetryRequested()
+        state = state.afterPageFinished()
+        assertEquals(2, state.retryAttemptsUsed)
+        assertFalse(state.awaitingRenderRecovery)
+        state = state.afterRenderProcessGone()
+        assertFalse(state.plan.canRetry)
+        assertEquals(2, state.plan.attemptNumber)
     }
 
     @Test
-    fun successfulInitRetryAlsoRestoresTheBudget() {
+    fun successfulInitRetryKeepsItsSpentAttempt() {
         var state = NoteWebViewRetryState()
         state = state.afterRetryRequested()
         assertEquals(1, state.retryAttemptsUsed)
         state = state.afterPageFinished()
-        assertEquals(0, state.retryAttemptsUsed)
+        assertEquals(1, state.retryAttemptsUsed)
+        assertFalse(state.awaitingRenderRecovery)
         assertTrue(state.plan.canRetry)
+        assertEquals(2, state.plan.attemptNumber)
     }
 
     @Test

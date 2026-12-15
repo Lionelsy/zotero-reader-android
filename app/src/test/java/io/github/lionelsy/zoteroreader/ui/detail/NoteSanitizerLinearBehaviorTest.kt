@@ -52,6 +52,15 @@ class NoteSanitizerLinearBehaviorTest {
     }
 
     @Test
+    fun selfClosingForeignDangerousTagsDoNotDropFollowingContent() {
+        val cleaned = sanitizeNoteHtml(
+            "<p>a</p><svg/>b<math/>c<svg><svg/></svg>d",
+            strings = strings
+        )
+        assertEquals("<p>a</p>bcd", cleaned)
+    }
+
+    @Test
     fun anUnclosedAttributeQuoteDropsTheTagAndAllFollowingContent() {
         val cleaned = sanitizeNoteHtml(
             """<p>before</p><a title="unterminated>after""",
