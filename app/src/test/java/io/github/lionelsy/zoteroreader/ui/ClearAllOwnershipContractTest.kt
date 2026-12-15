@@ -298,15 +298,26 @@ class ClearAllOwnershipContractTest {
                 ClearAllWipeOutcome()
             }
         )
-        assertEquals(ClearAllStart.STARTED, controller.start())
+        // The Activity/ViewModel asks for the wipe from its own scope, which stays alive for as
+        // long as the screen is there.
+        val requesterScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        var startResult: ClearAllStart? = null
+        requesterScope.launch {
+            startResult = controller.start()
+            awaitCancellation()
+        }
         runCurrent()
+        assertEquals(ClearAllStart.STARTED, startResult)
         assertTrue(controller.isRunning.value)
 
-        // The Activity/ViewModel that asked goes away; the application scope keeps the wipe.
-        val requesterScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        // The Activity/ViewModel that asked goes away mid-wipe, and with it the scope that asked;
+        // the application scope keeps the wipe.
         requesterScope.cancel()
         runCurrent()
-        assertTrue(controller.isRunning.value)
+        assertTrue(
+            "the wipe is not cancelled with the scope that asked for it",
+            controller.isRunning.value
+        )
         assertFalse(finished)
 
         gate.complete(Unit)
