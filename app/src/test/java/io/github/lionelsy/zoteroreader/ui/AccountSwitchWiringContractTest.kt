@@ -842,53 +842,6 @@ class AccountSwitchWiringContractTest {
     fun mainScreenWiresBothAnswersAndBothImportSteps() = runBlocking {
         val hostPayload = backupPayload()
         val hostStrings = strings
-        class FakeHost(
-            payload: ConfigBackupPayload,
-            strings: AppStrings
-        ) : SettingsAccountSwitchHost {
-            var confirms = 0
-            var cancels = 0
-            var inspectedBytes: ByteArray? = null
-            var inspectedPassphrase: CharArray? = null
-            var appliedPlan: ConfigBackupImportPlan? = null
-            var appliedConfirmation: Boolean? = null
-            val inspectResult = Result.success(
-                ConfigBackupManager.planImport(
-                    currentUserId = "111",
-                    currentUsername = "alice",
-                    payload = payload,
-                    strings = strings
-                )
-            )
-            val applyResult = Result.success("applied")
-
-            override fun confirmZoteroAccountSwitch() {
-                confirms++
-            }
-
-            override fun cancelZoteroAccountSwitch() {
-                cancels++
-            }
-
-            override suspend fun inspectConfigBackup(
-                bytes: ByteArray,
-                passphrase: CharArray
-            ): Result<ConfigBackupImportPlan> {
-                inspectedBytes = bytes
-                inspectedPassphrase = passphrase
-                return inspectResult
-            }
-
-            override suspend fun applyConfigBackup(
-                plan: ConfigBackupImportPlan,
-                confirmedAccountSwitch: Boolean
-            ): Result<String> {
-                appliedPlan = plan
-                appliedConfirmation = confirmedAccountSwitch
-                return applyResult
-            }
-        }
-
         val host = FakeHost(hostPayload, hostStrings)
         val actions = mainSettingsActions(host)
 
@@ -910,12 +863,59 @@ class AccountSwitchWiringContractTest {
         val plan = host.inspectResult.getOrThrow()
         assertEquals(
             "applied",
-            actions.onApplyConfigBackup(plan, confirmedAccountSwitch = true).getOrThrow()
+            actions.onApplyConfigBackup(plan, true).getOrThrow()
         )
         assertSame(plan, host.appliedPlan)
         assertEquals(true, host.appliedConfirmation)
-        actions.onApplyConfigBackup(plan, confirmedAccountSwitch = false)
+        actions.onApplyConfigBackup(plan, false)
         assertEquals(false, host.appliedConfirmation)
+    }
+
+    private class FakeHost(
+        payload: ConfigBackupPayload,
+        strings: AppStrings
+    ) : SettingsAccountSwitchHost {
+        var confirms = 0
+        var cancels = 0
+        var inspectedBytes: ByteArray? = null
+        var inspectedPassphrase: CharArray? = null
+        var appliedPlan: ConfigBackupImportPlan? = null
+        var appliedConfirmation: Boolean? = null
+        val inspectResult = Result.success(
+            ConfigBackupManager.planImport(
+                currentUserId = "111",
+                currentUsername = "alice",
+                payload = payload,
+                strings = strings
+            )
+        )
+        val applyResult = Result.success("applied")
+
+        override fun confirmZoteroAccountSwitch() {
+            confirms++
+        }
+
+        override fun cancelZoteroAccountSwitch() {
+            cancels++
+        }
+
+        override suspend fun inspectConfigBackup(
+            bytes: ByteArray,
+            passphrase: CharArray
+        ): Result<ConfigBackupImportPlan> {
+            inspectedBytes = bytes
+            inspectedPassphrase = passphrase
+            return inspectResult
+        }
+
+        override suspend fun applyConfigBackup(
+            plan: ConfigBackupImportPlan,
+            confirmedAccountSwitch: Boolean
+        ): Result<String> {
+            appliedPlan = plan
+            appliedConfirmation = confirmedAccountSwitch
+            return applyResult
+        }
     }
 
     // -------------------------------------------------------------------------
