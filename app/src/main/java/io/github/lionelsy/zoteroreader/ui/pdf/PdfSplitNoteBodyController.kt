@@ -93,3 +93,47 @@ class PdfSplitNoteBodyController<T>(
         _state.value = PdfSplitNoteBodyState()
     }
 }
+
+/**
+ * Owns the one fresh [PdfSplitNoteBodyController] for the split pane's current
+ * (attachmentKey, selectedNoteKey, dateModified) key. A key change resets the previous controller
+ * (releasing its loaded body) before creating the new one; disposing the pane resets the current
+ * controller.
+ */
+internal class PdfSplitNoteBodySession<T>(
+    private val createController: (
+        attachmentKey: String,
+        selectedNoteKey: String?,
+        dateModified: String?
+    ) -> PdfSplitNoteBodyController<T>
+) {
+    private data class Key(
+        val attachmentKey: String,
+        val selectedNoteKey: String?,
+        val dateModified: String?
+    )
+
+    private var key: Key? = null
+    private var controller: PdfSplitNoteBodyController<T>? = null
+
+    fun controllerFor(
+        attachmentKey: String,
+        selectedNoteKey: String?,
+        dateModified: String?
+    ): PdfSplitNoteBodyController<T> {
+        val nextKey = Key(attachmentKey, selectedNoteKey, dateModified)
+        val current = controller
+        if (current != null && key == nextKey) return current
+        current?.reset()
+        val created = createController(attachmentKey, selectedNoteKey, dateModified)
+        key = nextKey
+        controller = created
+        return created
+    }
+
+    fun dispose() {
+        controller?.reset()
+        controller = null
+        key = null
+    }
+}

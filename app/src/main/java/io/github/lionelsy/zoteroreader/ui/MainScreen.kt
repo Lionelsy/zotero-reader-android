@@ -328,8 +328,17 @@ internal object ReaderOverlayFocusPolicy {
 @Composable
 private fun ListScrollOnKeyChange(anchor: ListScrollAnchor, key: ListQueryKey?, state: LazyListState) {
     SideEffect {
-        if (key != null && anchor.accept(key)) state.requestScrollToItem(0)
+        applyListScrollKeyChange(anchor, key, state)
     }
+}
+
+/**
+ * Scrolls [state] to the top only when the pane is given a list (a non-null key) that is another
+ * list than the one its scroll position belongs to. Split out of the composable so the trigger
+ * condition itself can be driven by a JVM test.
+ */
+internal fun applyListScrollKeyChange(anchor: ListScrollAnchor, key: ListQueryKey?, state: LazyListState) {
+    if (key != null && anchor.accept(key)) state.requestScrollToItem(0)
 }
 
 @Composable

@@ -597,26 +597,29 @@ fun SettingsScreen(
     // request once and consume it, so a rebuilt screen (language, dark mode, font size) keeps its
     // scroll position instead of jumping to the card and stealing focus again.
     LaunchedEffect(initialFocus, lastCrashReport, crashReportLoaded) {
-        if (!crashReportLoaded || initialFocus == SettingsFocus.NONE) return@LaunchedEffect
-        when (initialFocus) {
-            SettingsFocus.ZOTERO_KEY -> {
-                settingsListState.scrollToItem(if (lastCrashReport.isNullOrBlank()) 0 else 1)
+        val focusScroll = settingsFocusScroll(
+            focus = initialFocus,
+            crashReportLoaded = crashReportLoaded,
+            hasCrashReport = !lastCrashReport.isNullOrBlank()
+        ) ?: return@LaunchedEffect
+        when (focusScroll.target) {
+            SettingsFocusScrollTarget.ZOTERO_KEY -> {
+                settingsListState.scrollToItem(focusScroll.scrollIndex)
                 // `scrollToItem` only moves the viewport; the card's focus node is attached on
                 // the next frame. Requesting focus before that frame would hit an unattached
                 // requester and silently do nothing.
                 withFrameNanos { }
                 runCatching { zoteroKeyFocus.requestFocus() }
             }
-            SettingsFocus.ONEDRIVE -> {
+            SettingsFocusScrollTarget.ONEDRIVE -> {
                 // The OneDrive card sits below the fold. `bringIntoView` only works once the
                 // LazyColumn item has been composed, so scroll to it first (crash banner is the
                 // only optional item before the Zotero card), wait for that composition frame,
                 // then reveal it.
-                settingsListState.scrollToItem(if (lastCrashReport.isNullOrBlank()) 1 else 2)
+                settingsListState.scrollToItem(focusScroll.scrollIndex)
                 withFrameNanos { }
                 runCatching { oneDriveFocusRequester.bringIntoView() }
             }
-            SettingsFocus.NONE -> Unit
         }
         onSettingsFocusConsumed()
     }

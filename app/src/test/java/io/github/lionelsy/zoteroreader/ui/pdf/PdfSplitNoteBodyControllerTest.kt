@@ -1,15 +1,25 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * Read-count regression tests for the PDF split pane's on-demand note body loading.
@@ -39,6 +49,20 @@ class PdfSplitNoteBodyControllerTest {
     }
 
     private fun seventyFiveNotes(): List<String> = (1..75).map { "NOTE_$it" }
+
+    private fun sessionFor(
+        itemKey: String,
+        filePath: String = "/tmp/$itemKey.pdf"
+    ) = PdfDocumentSession(
+        itemKey = itemKey,
+        itemTitle = "Paper $itemKey",
+        activeAttachment = AttachmentEntity(
+            key = "ATT_$itemKey",
+            parentItemKey = itemKey,
+            contentType = "application/pdf"
+        ),
+        filePath = filePath
+    )
 
     @Test
     fun browsingSeventyFiveSummariesReadsZeroBodies() {
@@ -292,23 +316,93 @@ class PdfSplitNoteBodyControllerTest {
     }
 
     /**
-     * Source guard for the actual [io.github.lionelsy.zoteroreader.ui.MainViewModel] pipeline: the PDF note
-     * projection must stay on `observeNoteSummariesForItem` and must never call the body loader.
-     * The controller tests above prove the split-pane side of the same contract.
+     * The PDF note projection drives only [observeSummaries], emits summary rows with no body
+     * read at all, cancels the previous item's flow when the session switches item, and turns a
+     * failed summary query into an empty list with the error reported. The callback seam has no
+     * body-loading entry point, so browsing 75 summaries reads zero bodies by construction.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun activePdfNoteSummaryPipelineContainsNoBodyRead() {
-        val source = File("src/main/java/io/github/lionelsy/zoteroreader/ui/MainViewModel.kt")
-        assertTrue("MainViewModel.kt must be readable from the unit-test working dir", source.exists())
-        val text = source.readText()
-        val start = text.indexOf("private val activePdfNoteSummaries")
-        val end = text.indexOf("private val activePdfAnnotations", start)
-        assertTrue("summary-only flow block must exist", start >= 0 && end > start)
-        val block = text.substring(start, end)
-        assertTrue(block.contains("observeNoteSummariesForItem"))
-        assertFalse("summary flow must not call loadNoteSafely", block.contains("loadNoteSafely"))
-        assertFalse(block.contains("htmlContent"))
-        assertFalse(block.contains("plainText"))
+    fun activePdfNoteSummariesStaySummaryOnlyAndCancelThePreviousItemFlow() = runTest {
+        val session = MutableStateFlow<PdfDocumentSession?>(sessionFor("ITEM_A"))
+        val observedItems = mutableListOf<String>()
+        val cancelledItems = mutableListOf<String>()
+        val errors = mutableListOf<Throwable>()
+        val rowA = NoteSummaryRow(
+            key = "NOTE_A",
+            parentItemKey = "ITEM_A",
+            title = "A",
+            previewText = "preview A"
+        )
+        val rowB = NoteSummaryRow(
+            key = "NOTE_B",
+            parentItemKey = "ITEM_B",
+            title = "B",
+            previewText = "preview B"
+        )
+        val summaries = pdfNoteSummariesFlow(
+            pdfSession = session,
+            observeSummaries = { itemKey ->
+                observedItems += itemKey
+                flow {
+                    try {
+                        emit(listOf(if (itemKey == "ITEM_A") rowA else rowB))
+                        awaitCancellation()
+                    } finally {
+                        cancelledItems += itemKey
+                    }
+                }
+            },
+            onError = { errors += it }
+        )
+        val emissions = mutableListOf<List<NoteSummaryRow>>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            summaries.collect { emissions += it }
+        }
+        advanceUntilIdle()
+        assertEquals(listOf("ITEM_A"), observedItems)
+        assertEquals(listOf(listOf(rowA)), emissions)
+
+        session.value = sessionFor("ITEM_B")
+        advanceUntilIdle()
+        assertEquals(listOf("ITEM_A", "ITEM_B"), observedItems)
+        assertEquals("switching item cancels the previous item's flow", listOf("ITEM_A"), cancelledItems)
+        assertEquals(listOf(rowB), emissions.last())
+
+        session.value = sessionFor("ITEM_B", filePath = "/tmp/other-copy.pdf")
+        advanceUntilIdle()
+        assertEquals(
+            "a session re-emission for the same item does not re-subscribe",
+            listOf("ITEM_A", "ITEM_B"),
+            observedItems
+        )
+
+        session.value = null
+        advanceUntilIdle()
+        assertEquals(emptyList<NoteSummaryRow>(), emissions.last())
+        assertEquals("no summary observer runs without a session item", listOf("ITEM_A", "ITEM_B"), observedItems)
+        assertTrue(errors.isEmpty())
+        job.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun activePdfNoteSummariesFallBackToEmptyWhenTheSummaryQueryFails() = runTest {
+        val failure = IllegalStateException("summary query failed")
+        val errors = mutableListOf<Throwable>()
+        val summaries = pdfNoteSummariesFlow(
+            pdfSession = MutableStateFlow<PdfDocumentSession?>(sessionFor("ITEM_FAIL")),
+            observeSummaries = { flow<List<NoteSummaryRow>> { throw failure } },
+            onError = { errors += it }
+        )
+        val emissions = mutableListOf<List<NoteSummaryRow>>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            summaries.collect { emissions += it }
+        }
+        advanceUntilIdle()
+        assertEquals(listOf(emptyList<NoteSummaryRow>()), emissions)
+        assertEquals(listOf(failure), errors)
+        job.cancel()
     }
 
     @Test

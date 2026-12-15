@@ -1,257 +1,303 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import androidx.compose.foundation.lazy.LazyListState
+import io.github.lionelsy.zoteroreader.data.db.ItemListRow
+import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
+import io.github.lionelsy.zoteroreader.ui.list.Preordered
+import io.github.lionelsy.zoteroreader.ui.list.RowsSnapshot
+import io.github.lionelsy.zoteroreader.ui.list.applyOrder
+import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
+import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusScrollTarget
+import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
+import io.github.lionelsy.zoteroreader.ui.settings.settingsFocusScroll
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
- * Source-level wiring test for the list scroll reset (quality backlog `shell-1`): a list shown for
- * another filter or another search starts at the top; rotation, a fold and a layout swap do not
- * scroll.
- *
- * The rule itself is [ListScrollAnchor], tested in `ListScrollAnchorTest`. What is left to pin is
- * the wiring that feeds it, because two details decide whether the fix works at all:
- *
- *  - The filter/search a list was loaded for has to reach the pane *together* with its rows. If
- *    the key arrives first, the pane asks for the top while the previous rows are still shown:
- *    the previous list jumps to its top in full view, and only then do the new rows replace it.
- *    One `StateFlow` for both (`displayedList` / `displayedNoteList`) rules that out; two
- *    separately collected flows would not.
- *  - The scroll is a request (`requestScrollToItem`), not the suspending `scrollToItem`: the
- *    suspending call waits for the first layout of a list, and the notes list has none until the
- *    notes view is opened for the first time.
- *  - The anchors live at the root, with the hoisted `LazyListState`s, as plain `remember`: a
- *    recreated composition that shows the same list must not look like a filter change, or the
- *    restored scroll position would be thrown away.
- *
- * The persisted sort order is pinned here for the same JVM reason: `MainViewModel` takes the
- * `Application` and its Room/OneDrive dependencies, so a unit test cannot construct it and observe
- * that it starts from the preference and writes the pick back. The preference's own round trip is
- * a behavior test (`AppPreferencesSortOrderTest`); this class only pins that the ViewModel uses it
- * in both directions.
- *
- * The first-run Settings focus follows the same recreation rule: the request must wait until the
- * crash banner is known (it shifts the card indices) and be consumed once applied, so a screen
- * rebuilt for a language, dark-mode or font-size change keeps its scroll position instead of
- * jumping back to the card.
+ * Behavioural tests for the list scroll reset and the state the panes feed it: a list shown for
+ * another filter, search or sort starts at its top; another list's state is untouched; a null key
+ * is no list; the notes key never carries a sort; the shared list projection starts with null
+ * and delivers the key together with its rows; the persisted sort order round-trips through the
+ * preference; and the first-run Settings focus waits for the crash report and is consumed once.
  */
 class ListScrollResetContractTest {
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
-
-    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
-        val start = source.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = source.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return source.substring(start, end)
-    }
-
-    private fun occurrences(haystack: String, needle: String): Int {
-        var count = 0
-        var index = haystack.indexOf(needle)
-        while (index >= 0) {
-            count++
-            index = haystack.indexOf(needle, index + needle.length)
-        }
-        return count
-    }
+    private fun itemRow(
+        key: String,
+        dateAdded: String = "2024-01-01",
+        title: String = key
+    ) = ItemListRow(
+        key = key,
+        itemType = "journalArticle",
+        title = title,
+        date = "2024",
+        year = "",
+        dateAdded = dateAdded
+    )
 
     @Test
     fun eachListScrollsToTheTopOnlyWhenItsOwnKeyChanges() {
-        val mainScreen = source("ui/MainScreen.kt")
+        val itemAnchor = ListScrollAnchor()
+        val noteAnchor = ListScrollAnchor()
+        val itemKeyA = ListQueryKey(NavigationFilter.AllItems, "")
+        val itemKeyB = ListQueryKey(NavigationFilter.Unread, "")
+        val noteKeyA = ListQueryKey(NavigationFilter.AllNotes, "")
+        val noteKeyB = ListQueryKey(NavigationFilter.AllNotes, "summary")
 
-        assertTrue(
-            "the item list must reset through the shared keyed effect",
-            mainScreen.contains(
-                "ListScrollOnKeyChange(anchor = itemScrollAnchor, key = displayedList?.key, state = itemListState)"
-            )
-        )
-        assertTrue(
-            "the notes list must reset through the same effect, on its own key",
-            mainScreen.contains(
-                "ListScrollOnKeyChange(anchor = noteScrollAnchor, key = displayedNoteList?.key, state = noteListState)"
-            )
-        )
-        val effect = mainScreen.substring(
-            mainScreen.indexOf("private fun ListScrollOnKeyChange("),
-            minOf(mainScreen.length, mainScreen.indexOf("private fun ListScrollOnKeyChange(") + 600)
-        )
-        assertTrue(
-            "the effect must scroll only for a different list",
-            effect.contains("if (key != null && anchor.accept(key)) state.requestScrollToItem(0)")
-        )
-        // Only a request: the suspending call waits for the first layout of a list, and the notes
-        // list has none until the notes view is opened for the first time.
+        val itemState = LazyListState(firstVisibleItemIndex = 10)
+        val noteState = LazyListState(firstVisibleItemIndex = 10)
+        applyListScrollKeyChange(itemAnchor, itemKeyA, itemState)
+        applyListScrollKeyChange(noteAnchor, noteKeyA, noteState)
+        assertEquals("the first list is only remembered", 10, itemState.firstVisibleItemIndex)
+        assertEquals(10, noteState.firstVisibleItemIndex)
+
+        applyListScrollKeyChange(itemAnchor, null, itemState)
+        applyListScrollKeyChange(itemAnchor, itemKeyA, itemState)
+        assertEquals("no key and the same key must not scroll", 10, itemState.firstVisibleItemIndex)
+
+        applyListScrollKeyChange(itemAnchor, itemKeyB, itemState)
+        assertEquals("another item list starts at its top", 0, itemState.firstVisibleItemIndex)
+        assertEquals("the notes list is untouched by an item-list change", 10, noteState.firstVisibleItemIndex)
+
+        itemState.requestScrollToItem(10)
+        applyListScrollKeyChange(itemAnchor, itemKeyB, itemState)
+        assertEquals("the same item list a second time does not scroll", 10, itemState.firstVisibleItemIndex)
+
+        val freshItemAnchor = ListScrollAnchor()
+        val freshNoteAnchor = ListScrollAnchor()
+        val freshItemState = LazyListState(firstVisibleItemIndex = 10)
+        val freshNoteState = LazyListState(firstVisibleItemIndex = 10)
+        applyListScrollKeyChange(freshItemAnchor, itemKeyA, freshItemState)
+        applyListScrollKeyChange(freshNoteAnchor, noteKeyA, freshNoteState)
+        // A null key is no list: it must not change which list the anchor remembers.
+        applyListScrollKeyChange(freshNoteAnchor, null, freshNoteState)
+        applyListScrollKeyChange(freshNoteAnchor, noteKeyB, freshNoteState)
+        assertEquals("another notes list starts at its top", 0, freshNoteState.firstVisibleItemIndex)
         assertEquals(
-            "the item list must not be scrolled by anything else, least of all a suspending call",
-            0,
-            occurrences(mainScreen, "itemListState.scrollToItem(") +
-                occurrences(mainScreen, "itemListState.animateScrollToItem(") +
-                occurrences(mainScreen, "itemListState.requestScrollToItem(")
-        )
-        assertEquals(
-            "the notes list must not be scrolled by anything else, least of all a suspending call",
-            0,
-            occurrences(mainScreen, "noteListState.scrollToItem(") +
-                occurrences(mainScreen, "noteListState.animateScrollToItem(") +
-                occurrences(mainScreen, "noteListState.requestScrollToItem(")
+            "the item list is untouched by a notes-list change",
+            10,
+            freshItemState.firstVisibleItemIndex
         )
     }
 
     @Test
     fun theSortOrderIsPartOfTheItemsKey_andOfNoOther() {
-        val viewModel = source("ui/MainViewModel.kt")
-        // Changing the sort order used to leave the list where it was, on an item that was now
-        // somewhere else entirely. The order is part of what the list was loaded for.
-        val displayedList = viewModel.substring(
-            viewModel.indexOf("val displayedList: StateFlow<DisplayedList<ItemListRow>?>")
+        val key = ListQueryKey(NavigationFilter.AllItems, "attention")
+        val snapshot = RowsSnapshot(
+            rows = listOf(
+                itemRow("DATE_NEWER", dateAdded = "2024-01-03", title = "Zeta"),
+                itemRow("DATE_OLDER", dateAdded = "2024-01-02", title = "Alpha")
+            ),
+            preordered = Preordered.NONE
         )
-        val combined = displayedList.substring(0, displayedList.indexOf(".flowOn("))
-        assertTrue(
-            "the rows must reach the pane together with the order they are shown in: the key " +
-                "travels with the rows, so the order travels with both",
-            combined.contains("DisplayedList(key.copy(sort = order), applyOrder(snapshot, order))")
-        )
-        val notes = viewModel.substring(
-            viewModel.indexOf("val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?>")
-        )
-        val notesCombined = notes.substring(0, notes.indexOf(".flowOn("))
-        assertFalse(
-            "the notes list keeps its own order and carries no sort order in its key",
-            notesCombined.contains("copy(sort")
-        )
-        // Picking the order that is already in force changes nothing: no second list, no scroll.
-        // It is also written to the preference, so the next process starts in it.
-        assertTrue(
-            "a sort pick must update the shown order and persist it",
-            viewModel.contains(
-                "fun updateSortOrder(order: ItemSortOrder) {\n" +
-                    "        _sortOrder.value = order\n" +
-                    "        deps.prefs.itemSortOrder = order"
-            )
-        )
-        assertTrue(
-            "a new process must start in the order the user last picked, not in the default",
-            viewModel.contains("private val _sortOrder = MutableStateFlow(deps.prefs.itemSortOrder)")
-        )
-    }
 
-    @Test
-    fun theAnchorsAreHoistedToTheRootAndDoNotSurviveRecreationAsAChange() {
-        val mainScreen = source("ui/MainScreen.kt")
-        assertTrue(
-            "the item anchor must sit next to the hoisted list states",
-            mainScreen.contains("val itemScrollAnchor = remember { ListScrollAnchor() }")
+        val byDate = displayedItemsFor(key, snapshot, ItemSortOrder.DATE_ADDED_DESC)
+        assertEquals(key.copy(sort = ItemSortOrder.DATE_ADDED_DESC), byDate.key)
+        assertEquals(listOf("DATE_NEWER", "DATE_OLDER"), byDate.rows.map { it.key })
+        assertEquals(
+            applyOrder(snapshot, ItemSortOrder.DATE_ADDED_DESC).map { it.key },
+            byDate.rows.map { it.key }
         )
-        assertTrue(
-            "the notes anchor must sit next to the hoisted list states",
-            mainScreen.contains("val noteScrollAnchor = remember { ListScrollAnchor() }")
+
+        val byTitle = displayedItemsFor(key, snapshot, ItemSortOrder.TITLE_ASC)
+        assertEquals(key.copy(sort = ItemSortOrder.TITLE_ASC), byTitle.key)
+        assertEquals(listOf("DATE_OLDER", "DATE_NEWER"), byTitle.rows.map { it.key })
+        assertTrue("changing the sort order is another list key", byDate.key != byTitle.key)
+
+        val notesRows = listOf(
+            NoteSummaryRow(key = "NOTE_1", parentItemKey = "ITEM", title = "Note")
         )
-        assertFalse(
-            "an anchor is not a saved position: restoring one would make a recreated composition " +
-                "see the first key as a change only when it is restored, which is the wrong question",
-            mainScreen.contains("rememberSaveable { ListScrollAnchor() }")
+        val notesKey = ListQueryKey(NavigationFilter.AllNotes, "summary")
+        val notes = displayedNotesFor(notesKey, notesRows)
+        assertEquals(notesRows, notes.rows)
+        assertEquals(notesKey, notes.key)
+        assertNull("the notes list carries no sort order", notes.key.sort)
+        val notesWithSort = displayedNotesFor(
+            ListQueryKey(NavigationFilter.AllNotes, "summary", ItemSortOrder.TITLE_ASC),
+            notesRows
         )
-        val states = mainScreen.indexOf("val itemListState = rememberLazyListState()")
-        val anchors = mainScreen.indexOf("val itemScrollAnchor = remember { ListScrollAnchor() }")
-        assertTrue("the anchors must be created before the pane lambdas that use them", states in 0 until anchors)
+        assertNull("a sort on the incoming key is dropped for the notes list", notesWithSort.key.sort)
+        assertEquals("the notes key is unaffected by the item sort order", notes.key, notesWithSort.key)
+
+        var persisted: ItemSortOrder? = null
+        val sortState = SortOrderState(
+            initial = ItemSortOrder.YEAR_DESC,
+            persist = { order -> persisted = order }
+        )
+        assertEquals(ItemSortOrder.YEAR_DESC, sortState.state.value)
+        sortState.update(ItemSortOrder.TITLE_ASC)
+        assertEquals(ItemSortOrder.TITLE_ASC, sortState.state.value)
+        assertEquals("a pick is written back to the preference", ItemSortOrder.TITLE_ASC, persisted)
+        val restarted = SortOrderState(
+            initial = persisted ?: ItemSortOrder.DATE_ADDED_DESC,
+            persist = {}
+        )
+        assertEquals("a new process starts in the persisted order", ItemSortOrder.TITLE_ASC, restarted.state.value)
+        sortState.resetForClearAll()
+        assertEquals(ItemSortOrder.DATE_ADDED_DESC, sortState.state.value)
     }
 
     @Test
     fun theFirstRunSettingsFocusWaitsForTheCrashReportAndIsConsumedOnce() {
-        val settings = source("ui/settings/SettingsScreen.kt")
-        assertTrue(
-            "the crash report must be known before the banner-dependent indices are used",
-            settings.contains("var crashReportLoaded by remember { mutableStateOf(false) }") &&
-                settings.contains("crashReportLoaded = true")
+        assertNull(
+            "nothing scrolls before the crash report is known",
+            settingsFocusScroll(SettingsFocus.ZOTERO_KEY, crashReportLoaded = false, hasCrashReport = false)
         )
-        val effect = blockBetween(
-            settings,
-            "    LaunchedEffect(initialFocus, lastCrashReport, crashReportLoaded) {",
-            "    // Android 10+ Scoped Storage compliant read-only folder picker (SAF)."
+        assertNull(
+            settingsFocusScroll(SettingsFocus.ONEDRIVE, crashReportLoaded = false, hasCrashReport = true)
         )
-        assertTrue(
-            "the focus request must not run before the crash report has loaded",
-            effect.contains("if (!crashReportLoaded || initialFocus == SettingsFocus.NONE) return@LaunchedEffect")
-        )
-        assertTrue(
-            "the applied request must be consumed, or a rebuilt screen would scroll and focus again",
-            effect.contains("onSettingsFocusConsumed()")
+        assertNull(
+            settingsFocusScroll(SettingsFocus.NONE, crashReportLoaded = true, hasCrashReport = false)
         )
 
-        val mainScreen = source("ui/MainScreen.kt")
-        assertTrue(
-            "the screen must reach the consuming action",
-            mainScreen.contains("onSettingsFocusConsumed = viewModel::consumeSettingsFocus")
+        val zotero = settingsFocusScroll(
+            SettingsFocus.ZOTERO_KEY,
+            crashReportLoaded = true,
+            hasCrashReport = false
         )
-        val viewModel = source("ui/MainViewModel.kt")
-        val consume = viewModel.substring(
-            viewModel.indexOf("    fun consumeSettingsFocus() {"),
-            viewModel.indexOf("    fun launchConfigBackupAction(")
+        assertNotNull(zotero)
+        assertEquals(SettingsFocusScrollTarget.ZOTERO_KEY, zotero!!.target)
+        assertEquals(0, zotero.scrollIndex)
+
+        val zoteroWithCrash = settingsFocusScroll(
+            SettingsFocus.ZOTERO_KEY,
+            crashReportLoaded = true,
+            hasCrashReport = true
+        )!!
+        assertEquals(SettingsFocusScrollTarget.ZOTERO_KEY, zoteroWithCrash.target)
+        assertEquals(1, zoteroWithCrash.scrollIndex)
+
+        val oneDrive = settingsFocusScroll(
+            SettingsFocus.ONEDRIVE,
+            crashReportLoaded = true,
+            hasCrashReport = false
+        )!!
+        assertEquals(SettingsFocusScrollTarget.ONEDRIVE, oneDrive.target)
+        assertEquals(1, oneDrive.scrollIndex)
+
+        val oneDriveWithCrash = settingsFocusScroll(
+            SettingsFocus.ONEDRIVE,
+            crashReportLoaded = true,
+            hasCrashReport = true
+        )!!
+        assertEquals(SettingsFocusScrollTarget.ONEDRIVE, oneDriveWithCrash.target)
+        assertEquals(2, oneDriveWithCrash.scrollIndex)
+
+        val focusState = SettingsFocusState()
+        assertEquals(SettingsFocus.NONE, focusState.focus.value)
+        focusState.openSettingsFor(SettingsFocus.ZOTERO_KEY)
+        assertEquals(SettingsFocus.ZOTERO_KEY, focusState.focus.value)
+        assertNotNull(
+            settingsFocusScroll(focusState.focus.value, crashReportLoaded = true, hasCrashReport = false)
         )
-        assertTrue(
-            "consuming means clearing the request",
-            consume.contains("_settingsFocus.value = SettingsFocus.NONE")
+        focusState.consumeSettingsFocus()
+        assertEquals("the applied request is consumed", SettingsFocus.NONE, focusState.focus.value)
+        assertNull(
+            "a rebuilt Settings must not scroll or steal focus again",
+            settingsFocusScroll(focusState.focus.value, crashReportLoaded = true, hasCrashReport = false)
         )
+        focusState.openSettingsFor(SettingsFocus.ONEDRIVE)
+        focusState.closeSettings()
+        assertEquals(SettingsFocus.NONE, focusState.focus.value)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun theKeyTravelsWithTheRowsInOneStateFlow() {
-        val viewModel = source("ui/MainViewModel.kt")
-        assertTrue(
-            "the item rows and their filter/search must be one shared value",
-            viewModel.contains("val displayedList: StateFlow<DisplayedList<ItemListRow>?>")
+    fun theKeyTravelsWithTheRowsInOneStateFlow() = runTest {
+        val keyA = ListQueryKey(NavigationFilter.AllItems, "attention")
+        val keyB = ListQueryKey(NavigationFilter.Unread, "")
+        val snapshotA = RowsSnapshot(
+            rows = listOf(
+                itemRow("NEW", dateAdded = "2024-01-02", title = "Zeta"),
+                itemRow("OLD", dateAdded = "2024-01-01", title = "Alpha")
+            ),
+            preordered = Preordered.NONE
         )
-        assertTrue(
-            "the notes rows and their filter/search must be one shared value",
-            viewModel.contains("val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?>")
+        val snapshotB = RowsSnapshot(
+            rows = listOf(
+                itemRow("B2", dateAdded = "2024-02-02", title = "Beta"),
+                itemRow("B1", dateAdded = "2024-02-01", title = "Alpha")
+            ),
+            preordered = Preordered.NONE
         )
-        // Null until the first list has arrived. A placeholder carrying some other key (the
-        // filter at start-up) would look like a change to another list and scroll a restored
-        // position to the top; a flow shared for the whole ViewModel would keep re-querying Room
-        // while no pane shows the list.
-        val displayedList = viewModel.substring(viewModel.indexOf("val displayedList: StateFlow<DisplayedList<ItemListRow>?>"))
-        val listStateIn = displayedList.substring(0, displayedList.indexOf('\n', displayedList.indexOf(".stateIn(")))
-        assertTrue(
-            "the keyed list starts with no list, not with a placeholder key",
-            listStateIn.contains("SharingStarted.WhileSubscribed(5_000)") && listStateIn.endsWith(", null)")
+        val keyedItems = MutableStateFlow(keyA to snapshotA)
+        val sortOrder = MutableStateFlow(ItemSortOrder.DATE_ADDED_DESC)
+        val errors = mutableListOf<Throwable>()
+        var loadedCount = 0
+        val displayedList = displayedItemsFlow(
+            keyedItems = keyedItems,
+            sortOrder = sortOrder,
+            scope = this,
+            onError = { errors += it },
+            onLoaded = { loadedCount++ },
+            dispatcher = UnconfinedTestDispatcher(testScheduler)
         )
-        assertFalse(
-            "nothing outside the list query may put a key back that was not loaded",
-            viewModel.contains("DisplayedList(initialListKey") || viewModel.contains("SharingStarted.Eagerly, DisplayedList(")
-        )
-        val notes = viewModel.substring(viewModel.indexOf("val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?>"))
-        val notesStateIn = notes.substring(0, notes.indexOf('\n', notes.indexOf(".stateIn(")))
-        assertTrue(
-            "the keyed notes list starts with no list, not with a placeholder key",
-            notesStateIn.contains("SharingStarted.WhileSubscribed(5_000)") && notesStateIn.endsWith(", null)")
-        )
+        assertNull("no list before the first real emission", displayedList.value)
 
-        val mainScreen = source("ui/MainScreen.kt")
-        assertTrue(
-            "the pane must take the rows from the keyed value, so both come from one snapshot",
-            mainScreen.contains("val displayedItems = displayedList?.rows.orEmpty()") &&
-                mainScreen.contains("val displayedNotes = displayedNoteList?.rows.orEmpty()")
+        val emissions = mutableListOf<DisplayedList<ItemListRow>?>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            displayedList.collect { emissions += it }
+        }
+        assertEquals(listOf<DisplayedList<ItemListRow>?>(null), emissions)
+        advanceUntilIdle()
+
+        val first = emissions.last()
+        assertNotNull("the first real emission is a list", first)
+        assertEquals("rows arrive with the key they were loaded for", keyA.copy(sort = ItemSortOrder.DATE_ADDED_DESC), first!!.key)
+        assertEquals(listOf("NEW", "OLD"), first.rows.map { it.key })
+        assertEquals(
+            applyOrder(snapshotA, ItemSortOrder.DATE_ADDED_DESC).map { it.key },
+            first.rows.map { it.key }
         )
-        val effect = mainScreen.substring(
-            mainScreen.indexOf("private fun ListScrollOnKeyChange("),
-            minOf(mainScreen.length, mainScreen.indexOf("private fun ListScrollOnKeyChange(") + 400)
+        assertTrue("a real emission marks the list as loaded", loadedCount >= 1)
+
+        keyedItems.value = keyB to snapshotB
+        advanceUntilIdle()
+        val second = emissions.last()!!
+        assertEquals(keyB.copy(sort = ItemSortOrder.DATE_ADDED_DESC), second.key)
+        assertEquals(listOf("B2", "B1"), second.rows.map { it.key })
+
+        sortOrder.value = ItemSortOrder.TITLE_ASC
+        advanceUntilIdle()
+        val third = emissions.last()!!
+        assertEquals(keyB.copy(sort = ItemSortOrder.TITLE_ASC), third.key)
+        assertEquals(listOf("B1", "B2"), third.rows.map { it.key })
+        assertTrue("no error on the normal path", errors.isEmpty())
+        job.cancel()
+
+        val failingErrors = mutableListOf<Throwable>()
+        var failingLoaded = 0
+        val failing = displayedItemsFlow(
+            keyedItems = flow<Pair<ListQueryKey, RowsSnapshot>> {
+                throw IllegalStateException("query failed")
+            },
+            sortOrder = MutableStateFlow(ItemSortOrder.DATE_ADDED_DESC),
+            scope = this,
+            onError = { failingErrors += it },
+            onLoaded = { failingLoaded++ },
+            dispatcher = UnconfinedTestDispatcher(testScheduler)
         )
-        assertTrue(
-            "no key is no list: it must not reach the anchor",
-            effect.contains("key != null && anchor.accept(key)")
-        )
-        assertFalse(
-            "collecting the rows a second time, separately from their key, reintroduces the gap",
-            mainScreen.contains("viewModel.displayedItems.collectAsStateWithLifecycle()") ||
-                mainScreen.contains("viewModel.displayedNotes.collectAsStateWithLifecycle()")
-        )
+        assertNull(failing.value)
+        val failingEmissions = mutableListOf<DisplayedList<ItemListRow>?>()
+        val failingJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            failing.collect { failingEmissions += it }
+        }
+        advanceUntilIdle()
+        assertEquals(listOf<DisplayedList<ItemListRow>?>(null), failingEmissions)
+        assertEquals(1, failingErrors.size)
+        assertEquals("a failed query still marks the list as loaded", 1, failingLoaded)
+        failingJob.cancel()
     }
 }

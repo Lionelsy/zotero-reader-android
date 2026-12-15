@@ -71,7 +71,6 @@ import io.github.lionelsy.zoteroreader.ui.list.ListLoadGate
 import io.github.lionelsy.zoteroreader.ui.list.ListSource
 import io.github.lionelsy.zoteroreader.ui.list.Preordered
 import io.github.lionelsy.zoteroreader.ui.list.RowsSnapshot
-import io.github.lionelsy.zoteroreader.ui.list.applyOrder
 import io.github.lionelsy.zoteroreader.ui.list.applySearchDebounce
 import io.github.lionelsy.zoteroreader.ui.list.asSnapshot
 import io.github.lionelsy.zoteroreader.ui.list.intersectSearchWithView
@@ -81,12 +80,14 @@ import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairAssignOutcome
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.assignBilingualPairSide
+import io.github.lionelsy.zoteroreader.ui.pdf.pdfNoteSummariesFlow
 import io.github.lionelsy.zoteroreader.ui.pdf.planPdfAttachmentSwitch
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationAttachment
 import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
 import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionGate
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
+import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
 import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
 import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
@@ -1348,7 +1349,8 @@ class MainViewModel(
         readerCoordinator = readerCoordinator,
         cancelLastReadAtWrites = lastReadAtWrites::cancel,
         cancelAttachmentDownload = { attachmentKey -> deps.oneDriveFiles.cancelDownload(attachmentKey) },
-        initialSortOrder = deps.prefs.itemSortOrder
+        initialSortOrder = deps.prefs.itemSortOrder,
+        persistSortOrder = { order -> deps.prefs.itemSortOrder = order }
     )
 
     private val safeCoroutineHandler = CoroutineExceptionHandler { _, throwable ->
@@ -1490,8 +1492,8 @@ class MainViewModel(
     private var oauthCallbackEpoch: Long? = null
     private var oauthCallbackStartedWhileClearing = false
 
-    private val _settingsFocus = MutableStateFlow(SettingsFocus.NONE)
-    val settingsFocus: StateFlow<SettingsFocus> = _settingsFocus.asStateFlow()
+    private val settingsFocusState = SettingsFocusState()
+    val settingsFocus: StateFlow<SettingsFocus> = settingsFocusState.focus
 
     /**
      * Every coroutine this ViewModel starts that can write data (sync waiters, Key validation,
@@ -1913,23 +1915,14 @@ class MainViewModel(
      * the list (a phone in the reader, the settings screen), which it would if the flow were
      * shared for the whole life of the ViewModel.
      */
-    val displayedList: StateFlow<DisplayedList<ItemListRow>?> = combine(
-        keyedFilteredItems,
-        _sortOrder
-    ) { (key, snapshot), order ->
-        // The rows and the order they are shown in are one value, as the rows and their key must
-        // be: a sort change is another list, and it starts at its top with its own rows already
-        // in place.
-        DisplayedList(key.copy(sort = order), applyOrder(snapshot, order))
-    }
-        .flowOn(Dispatchers.Default)
-        .catch<DisplayedList<ItemListRow>?> { e ->
-            SafeCrashRecorder.recordNonFatal("flow_displayed_items", e)
-            emit(null)
-        }
+    val displayedList: StateFlow<DisplayedList<ItemListRow>?> = displayedItemsFlow(
+        keyedItems = keyedFilteredItems,
+        sortOrder = _sortOrder,
+        scope = viewModelScope,
+        onError = { e -> SafeCrashRecorder.recordNonFatal("flow_displayed_items", e) },
         // After catch, so a failed query still marks the list as "loaded" and the skeleton stops.
-        .onEach { _itemsLoaded.value = true }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+        onLoaded = { _itemsLoaded.value = true }
+    )
 
     // On-demand CursorWindow-safe projection: never selects full htmlContent for the notes list.
     // Keyed like the item list (see [DisplayedList]): the notes list is scrolled to the top when
@@ -1946,7 +1939,7 @@ class MainViewModel(
                 _notesLoaded.value = false
             }
             if (key.filter !is NavigationFilter.AllNotes) {
-                flowOf(DisplayedList(key, emptyList<NoteSummaryRow>()))
+                flowOf(displayedNotesFor(key, emptyList()))
             } else {
                 // An empty query shows the whole notes list; a non-empty one is matched by SQLite
                 // against the full `notes.plainText` (see `noteSummariesForQuery`).
@@ -1954,7 +1947,7 @@ class MainViewModel(
                     // Note text is rewritten by every sync batch; coalesce the projection so the
                     // notes list does not re-emit the same previews for every write.
                     .coalesceDuringSync(syncRunning)
-                    .map { rows -> DisplayedList(key, rows) }
+                    .map { rows -> displayedNotesFor(key, rows) }
             }
         }
         .flowOn(Dispatchers.Default)
@@ -2064,19 +2057,11 @@ class MainViewModel(
     // Summary-only projection for the PDF split pane: opening a 75-note paper must not read a
     // single htmlContent/plainText body. `observeNoteSummariesForItem` selects key/title/dates
     // and only a bounded SUBSTR preview; bodies are fetched one at a time in the split pane.
-    private val activePdfNoteSummaries: Flow<List<NoteSummaryRow>> = _pdfSession
-        .map { it?.itemKey }
-        .distinctUntilChanged()
-        .flatMapLatest { itemKey ->
-            if (itemKey == null) {
-                flowOf(emptyList<NoteSummaryRow>())
-            } else {
-                libraryDao.observeNoteSummariesForItem(itemKey).catch { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_pdf_note_summaries", e)
-                    emit(emptyList<NoteSummaryRow>())
-                }
-            }
-        }
+    private val activePdfNoteSummaries: Flow<List<NoteSummaryRow>> = pdfNoteSummariesFlow(
+        pdfSession = _pdfSession,
+        observeSummaries = libraryDao::observeNoteSummariesForItem,
+        onError = { e -> SafeCrashRecorder.recordNonFatal("flow_pdf_note_summaries", e) }
+    )
 
     private val activePdfAnnotations: Flow<List<AnnotationEntity>> = _pdfSession
         .map { it?.itemKey }
@@ -2476,8 +2461,7 @@ class MainViewModel(
     }
 
     fun updateSortOrder(order: ItemSortOrder) {
-        _sortOrder.value = order
-        deps.prefs.itemSortOrder = order
+        pointers.sortOrderState.update(order)
     }
 
     fun selectItem(itemKey: String?) {
@@ -2498,19 +2482,19 @@ class MainViewModel(
         // "go to settings" action from an attachment error is actually visible.
         closePdfReader()
         refreshCacheStats()
-        _settingsFocus.value = focus
+        settingsFocusState.openSettingsFor(focus)
         _showSettings.value = true
     }
 
     fun closeSettings() {
         _showSettings.value = false
-        _settingsFocus.value = SettingsFocus.NONE
+        settingsFocusState.closeSettings()
         _zoteroKeyValidation.value = ZoteroKeyValidationUiState.Idle
     }
 
     /** The requested card has been revealed; a rebuilt Settings must not scroll to it again. */
     fun consumeSettingsFocus() {
-        _settingsFocus.value = SettingsFocus.NONE
+        settingsFocusState.consumeSettingsFocus()
     }
 
     /** True while an action started by [launchConfigBackupAction] is still running. */

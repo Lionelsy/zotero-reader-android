@@ -22,7 +22,8 @@ internal class LibraryUiPointers(
     private val readerCoordinator: ReaderRequestCoordinator,
     private val cancelLastReadAtWrites: () -> Unit,
     private val cancelAttachmentDownload: (String) -> Unit,
-    initialSortOrder: ItemSortOrder
+    initialSortOrder: ItemSortOrder,
+    persistSortOrder: (ItemSortOrder) -> Unit = {}
 ) {
     val pdfSession = MutableStateFlow<PdfDocumentSession?>(null)
     val pdfSwitchProgress = MutableStateFlow<PdfSwitchProgress?>(null)
@@ -32,7 +33,8 @@ internal class LibraryUiPointers(
     val prefetchState = MutableStateFlow<CollectionPrefetchState?>(null)
     val keyValidation = MutableStateFlow<ZoteroKeyValidationUiState>(ZoteroKeyValidationUiState.Idle)
     val oneDriveAuthBrowserLabel = MutableStateFlow<String?>(null)
-    val sortOrder = MutableStateFlow(initialSortOrder)
+    val sortOrderState = SortOrderState(initialSortOrder, persistSortOrder)
+    val sortOrder: MutableStateFlow<ItemSortOrder> get() = sortOrderState.mutableState
 
     var activePdfSwitchJob: Job? = null
     var activePrefetchJob: Job? = null
@@ -86,7 +88,7 @@ internal class LibraryUiPointers(
         openNoteTarget.value = null
         // The order preference is wiped with the library; do not keep a choice on screen that the
         // next process will not have.
-        sortOrder.value = ItemSortOrder.DATE_ADDED_DESC
+        sortOrderState.resetForClearAll()
         // There is no failed attempt to replay after the library was wiped.
         lastRequestedFullSync = null
     }
