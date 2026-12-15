@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -82,6 +83,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -404,6 +406,9 @@ private fun ListTopBar(
     // Search applies as the user types (debounced); the IME action only needs to dismiss the
     // keyboard so the results are not covered.
     val keyboardController = LocalSoftwareKeyboardController.current
+    // The hint can be taller than the single-line field at large text, so a tap on the pill may
+    // land outside the field. Request the field's focus from the pill's own hit area instead.
+    val searchFocusRequester = remember { FocusRequester() }
     // Hoisted out of the semantics lambda: it is not a composable scope.
     val searchAccessibilityLabel = if (isNotesView) {
         stringResource(R.string.sidebar_list_search_accessibility_notes)
@@ -469,7 +474,14 @@ private fun ListTopBar(
                     .weight(1f)
                     // bodyMedium's line height doubles at 200% font scale; a fixed 48dp capsule
                     // would clip it, so 48dp stays only as the minimum touch height.
-                    .heightIn(min = 48.dp),
+                    .heightIn(min = 48.dp)
+                    // The hint may wrap to three lines while the field stays one line, so a tap on
+                    // the hint's upper or lower line used to land on no input node. The field and
+                    // the clear button consume their own taps; everything else in the pill focuses
+                    // the field.
+                    .pointerInput(searchFocusRequester) {
+                        detectTapGestures { searchFocusRequester.requestFocus() }
+                    },
                 shape = RoundedCornerShape(24.dp),
                 color = colors.surfaceVariant.copy(alpha = 0.72f),
                 border = BorderStroke(1.dp, extended.hairlineDivider)
@@ -504,8 +516,9 @@ private fun ListTopBar(
                                 color = colors.onSurfaceVariant,
                                 // Wraps instead of being cut off: at 200% text the whole hint no
                                 // longer fits beside the 48dp actions, and the shortened string is
-                                // meant to be read whole. Three lines is the most the narrowest
-                                // list pane (308dp two-pane, 348dp three-pane) needs.
+                                // meant to be read whole wherever it fits. Three lines hold it on
+                                // the panes from 320dp up; in the 308dp two-pane list the third
+                                // line is still ellipsized at 200% text.
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -522,6 +535,7 @@ private fun ListTopBar(
                             cursorBrush = SolidColor(colors.primary),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .focusRequester(searchFocusRequester)
                                 // The placeholder is a sibling Text, not part of the field, so
                                 // TalkBack announced only "文本输入框". Name the field explicitly.
                                 .semantics { contentDescription = searchAccessibilityLabel }
