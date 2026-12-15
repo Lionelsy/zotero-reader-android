@@ -554,15 +554,15 @@ fun PdfViewerScreen(
 
     // Open & close native PdfPageRenderer safely whenever file or attachment changes.
     LaunchedEffect(pdfFile.absolutePath, currentAttachment.key, retryNonce, reloadToken) {
-        renderLifecycle.openDocument(
+        // Probe the restore/visible page first, then its nearest neighbours. A deep restore no
+        // longer spends four openPage() calls on the cover before the first viewport gets exact
+        // heights.
+        openPdfDocumentProbingInitialPage(
+            lifecycle = renderLifecycle,
+            initialPage = initialPage,
+            probeHandle = { opened -> PdfPageRendererMetricProbe(opened) },
             onLoading = { loadState = PdfDocumentLoadState.Loading },
             open = { PdfPageRenderer.open(pdfFile, strings) },
-            probe = { opened ->
-                // Probe the restore/visible page first, then its nearest neighbours. A deep
-                // restore no longer spends four openPage() calls on the cover before the first
-                // viewport gets exact heights.
-                opened.probeInitialPageMetrics(initialPage)
-            },
             isActive = { currentCoroutineContext().isActive },
             onError = { err ->
                 val error = err
@@ -682,9 +682,10 @@ fun PdfViewerScreen(
     LaunchedEffect(activeRenderer, currentPageIndex) {
         val renderer = activeRenderer ?: return@LaunchedEffect
         delay(METRIC_PROBE_START_DELAY_MS)
-        probeNearbyMetricsForCurrentPage(currentPageIndex) { startPageIndex ->
-            renderer.probeNearbyPageMetrics(startPageIndex = startPageIndex)
-        }
+        probeNearbyMetricsForCurrentPage(
+            currentPageIndex = currentPageIndex,
+            probeHandle = PdfPageRendererMetricProbe(renderer)
+        )
     }
 
     // Scroll to initial or transferred page whenever a new renderer becomes ready.

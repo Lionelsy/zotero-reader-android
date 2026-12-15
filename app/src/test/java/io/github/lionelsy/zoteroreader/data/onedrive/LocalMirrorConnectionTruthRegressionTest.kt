@@ -525,16 +525,16 @@ class LocalMirrorConnectionTruthRegressionTest {
     fun settingsShowsTheRevokedGrantAsAWarningNotAsConnected() {
         val revoked = localMirrorBanner(LocalMirrorStatus.SafPermissionRevoked("内部存储/Zotero"))
             ?: error("a revoked grant must show a banner")
-        assertEquals(R.string.settings_local_folder_permission_revoked, revoked.messageRes)
+        assertEquals(R.string.settings_local_folder_permission_revoked, revoked.messageResId)
         assertEquals("内部存储/Zotero", revoked.formatArg)
         assertEquals(LocalMirrorBannerTone.WARNING, revoked.tone)
-        assertNotEquals(R.string.settings_local_folder_authorized, revoked.messageRes)
-        assertNotEquals(R.string.settings_local_folder_direct_accessible, revoked.messageRes)
-        assertNotEquals(R.string.viewmodel_local_folder_connected, revoked.messageRes)
+        assertNotEquals(R.string.settings_local_folder_authorized, revoked.messageResId)
+        assertNotEquals(R.string.settings_local_folder_direct_accessible, revoked.messageResId)
+        assertNotEquals(R.string.viewmodel_local_folder_connected, revoked.messageResId)
 
         val english = EnglishTestStrings()
-        val chineseText = strings.format(revoked.messageRes, revoked.formatArg)
-        val englishText = english.format(revoked.messageRes, revoked.formatArg)
+        val chineseText = strings.format(revoked.messageResId, revoked.formatArg)
+        val englishText = english.format(revoked.messageResId, revoked.formatArg)
         assertFalse("a revoked grant must not say 已连接", chineseText.contains("已连接"))
         assertFalse(
             "a revoked grant must not say connected",

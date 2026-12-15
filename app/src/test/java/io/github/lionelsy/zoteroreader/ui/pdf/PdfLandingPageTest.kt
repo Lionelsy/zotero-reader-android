@@ -181,7 +181,8 @@ class PdfLandingPageTest {
         )
         assertTrue(
             "the metrics probe must target the resolved landing page as well",
-            open.contains("opened.probeInitialPageMetrics(initialPage)")
+            open.contains("openPdfDocumentProbingInitialPage(") &&
+                open.contains("initialPage = initialPage")
         )
     }
 

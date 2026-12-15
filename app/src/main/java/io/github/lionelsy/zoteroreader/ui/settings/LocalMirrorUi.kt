@@ -10,7 +10,7 @@ internal enum class LocalMirrorBannerTone { SUCCESS, WARNING, NEUTRAL }
 
 /** What the Settings local-folder banner shows for a probed [LocalMirrorStatus]. */
 internal data class LocalMirrorBannerSpec(
-    @StringRes val messageRes: Int,
+    @StringRes val messageResId: Int,
     val formatArg: String? = null,
     val tone: LocalMirrorBannerTone
 )
@@ -21,32 +21,32 @@ internal data class LocalMirrorBannerSpec(
  */
 internal fun localMirrorBanner(status: LocalMirrorStatus): LocalMirrorBannerSpec? = when (status) {
     is LocalMirrorStatus.SafAccessible -> LocalMirrorBannerSpec(
-        messageRes = R.string.settings_local_folder_authorized,
+        messageResId = R.string.settings_local_folder_authorized,
         formatArg = status.displayLabel,
         tone = LocalMirrorBannerTone.SUCCESS
     )
     is LocalMirrorStatus.SafPermissionRevoked -> LocalMirrorBannerSpec(
-        messageRes = R.string.settings_local_folder_permission_revoked,
+        messageResId = R.string.settings_local_folder_permission_revoked,
         formatArg = status.displayLabel,
         tone = LocalMirrorBannerTone.WARNING
     )
     is LocalMirrorStatus.SafUnavailable -> LocalMirrorBannerSpec(
-        messageRes = R.string.settings_local_folder_unavailable,
+        messageResId = R.string.settings_local_folder_unavailable,
         formatArg = status.displayLabel,
         tone = LocalMirrorBannerTone.WARNING
     )
     is LocalMirrorStatus.DirectAccessible -> LocalMirrorBannerSpec(
-        messageRes = R.string.settings_local_folder_direct_accessible,
+        messageResId = R.string.settings_local_folder_direct_accessible,
         formatArg = status.path,
         tone = LocalMirrorBannerTone.SUCCESS
     )
     is LocalMirrorStatus.DirectUnreadable -> LocalMirrorBannerSpec(
-        messageRes = R.string.settings_local_folder_direct_unreadable,
+        messageResId = R.string.settings_local_folder_direct_unreadable,
         formatArg = status.path,
         tone = LocalMirrorBannerTone.WARNING
     )
     LocalMirrorStatus.Checking -> LocalMirrorBannerSpec(
-        messageRes = R.string.settings_local_folder_checking,
+        messageResId = R.string.settings_local_folder_checking,
         formatArg = null,
         tone = LocalMirrorBannerTone.NEUTRAL
     )

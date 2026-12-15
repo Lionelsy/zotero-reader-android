@@ -18,16 +18,20 @@ import org.junit.Test
  */
 class PdfRenderPathWiringTest {
 
-    private class FakeRenderer(val name: String = "renderer") {
+    private class FakeRenderer(
+        val name: String = "renderer",
+        private val events: MutableList<String>? = null
+    ) : PdfMetricProbeHandle {
         val probedInitialPages = mutableListOf<Int>()
         val probedNearbyStartPages = mutableListOf<Int>()
         var closeCount = 0
 
-        fun probeInitialPageMetrics(anchorPageIndex: Int) {
+        override suspend fun probeInitialPageMetrics(anchorPageIndex: Int) {
+            events?.add("probe")
             probedInitialPages += anchorPageIndex
         }
 
-        suspend fun probeNearbyPageMetrics(startPageIndex: Int) {
+        override suspend fun probeNearbyPageMetrics(startPageIndex: Int) {
             probedNearbyStartPages += startPageIndex
         }
 
@@ -65,18 +69,17 @@ class PdfRenderPathWiringTest {
     fun openProbesTheRestorePageBeforePublishingReady() {
         val events = mutableListOf<String>()
         val lifecycle = PdfDocumentRenderLifecycle<FakeRenderer> { it.close() }
-        val renderer = FakeRenderer()
+        val renderer = FakeRenderer(events = events)
         val initialPage = 5
         runBlocking {
-            lifecycle.openDocument(
+            openPdfDocumentProbingInitialPage(
+                lifecycle = lifecycle,
+                initialPage = initialPage,
+                probeHandle = { it },
                 onLoading = { events += "loading" },
                 open = {
                     events += "open"
                     Result.success(renderer)
-                },
-                probe = { opened ->
-                    events += "probe"
-                    opened.probeInitialPageMetrics(initialPage)
                 },
                 isActive = { true },
                 onError = { fail("unexpected open failure: $it") },
@@ -96,16 +99,19 @@ class PdfRenderPathWiringTest {
         val stale = FakeRenderer("stale")
         var staleReady = false
         runBlocking {
-            lifecycle.openDocument(
+            openPdfDocumentProbingInitialPage(
+                lifecycle = lifecycle,
+                initialPage = initialPage,
+                probeHandle = { stale },
                 onLoading = {},
                 open = { Result.success(stale) },
-                probe = { fail("stale open must not probe") },
                 isActive = { false },
                 onError = { fail("stale open is not an error") },
                 onReady = { staleReady = true }
             )
         }
         assertEquals("an open that loses ownership closes the renderer it just created", 1, stale.closeCount)
+        assertTrue("a stale open must not probe", stale.probedInitialPages.isEmpty())
         assertFalse(staleReady)
         assertNull(lifecycle.activeRenderer)
     }
@@ -114,12 +120,8 @@ class PdfRenderPathWiringTest {
     fun backgroundProbeTracksTheVisiblePageInsteadOfSweepingTheDocument() {
         val renderer = FakeRenderer()
         runBlocking {
-            probeNearbyMetricsForCurrentPage(2) { startPageIndex ->
-                renderer.probeNearbyPageMetrics(startPageIndex = startPageIndex)
-            }
-            probeNearbyMetricsForCurrentPage(5) { startPageIndex ->
-                renderer.probeNearbyPageMetrics(startPageIndex = startPageIndex)
-            }
+            probeNearbyMetricsForCurrentPage(currentPageIndex = 2, probeHandle = renderer)
+            probeNearbyMetricsForCurrentPage(currentPageIndex = 5, probeHandle = renderer)
         }
         assertEquals(
             "background probing starts at the current reading page",

@@ -13,6 +13,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.lang.reflect.Proxy
 
@@ -947,6 +948,22 @@ class LibraryDatabaseAndQueryStressTest {
             "explicit migrations must reach the configured schema version",
             plan.schemaVersion,
             version
+        )
+
+        // The schema version is consumed by the shared configuration function, not decorative.
+        val mismatchedSink = RecordingAppDatabaseBuilderSink()
+        try {
+            configureProductionDatabase(
+                sink = mismatchedSink,
+                plan = plan.copy(schemaVersion = plan.schemaVersion + 1)
+            )
+            fail("a plan whose schema version is not reached by its migrations must be rejected")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+        assertTrue(
+            "a rejected plan must not configure the builder",
+            mismatchedSink.migrations.isEmpty()
         )
 
         // The fallback flag is consumed by the shared configuration function, not decorative.

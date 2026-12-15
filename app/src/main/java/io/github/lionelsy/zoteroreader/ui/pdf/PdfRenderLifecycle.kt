@@ -85,6 +85,49 @@ internal class PdfDocumentRenderLifecycle<R : Any>(
     }
 }
 
+/** Renderer operations the viewer's open and background-probe paths need without Android. */
+internal interface PdfMetricProbeHandle {
+    suspend fun probeInitialPageMetrics(anchorPageIndex: Int)
+    suspend fun probeNearbyPageMetrics(startPageIndex: Int)
+}
+
+/** Routes the viewer's metric probes to the open [PdfPageRenderer]. */
+internal class PdfPageRendererMetricProbe(
+    private val renderer: PdfPageRenderer
+) : PdfMetricProbeHandle {
+    override suspend fun probeInitialPageMetrics(anchorPageIndex: Int) {
+        renderer.probeInitialPageMetrics(anchorPageIndex)
+    }
+
+    override suspend fun probeNearbyPageMetrics(startPageIndex: Int) {
+        renderer.probeNearbyPageMetrics(startPageIndex = startPageIndex)
+    }
+}
+
+/**
+ * Opens a document through [lifecycle] and probes [initialPage] before Ready is published. The
+ * page choice lives in this production seam so the open call site only forwards its restore page.
+ */
+internal suspend fun <R : Any> openPdfDocumentProbingInitialPage(
+    lifecycle: PdfDocumentRenderLifecycle<R>,
+    initialPage: Int,
+    probeHandle: (R) -> PdfMetricProbeHandle,
+    onLoading: () -> Unit,
+    open: suspend () -> Result<R>,
+    isActive: suspend () -> Boolean,
+    onError: (Throwable?) -> Unit,
+    onReady: (R) -> Unit
+) {
+    lifecycle.openDocument(
+        onLoading = onLoading,
+        open = open,
+        probe = { opened -> probeHandle(opened).probeInitialPageMetrics(initialPage) },
+        isActive = isActive,
+        onError = onError,
+        onReady = onReady
+    )
+}
+
 /**
  * Per-page render state keyed by the renderer instance and page index, plus the render/prefetch
  * jobs working on that key. Switching to another renderer or page cancels the old jobs and
@@ -260,9 +303,9 @@ internal fun planPrefetchActions(
  */
 internal suspend fun probeNearbyMetricsForCurrentPage(
     currentPageIndex: Int,
-    probeNearbyPageMetrics: suspend (startPageIndex: Int) -> Unit
+    probeHandle: PdfMetricProbeHandle
 ) {
-    probeNearbyPageMetrics(currentPageIndex)
+    probeHandle.probeNearbyPageMetrics(startPageIndex = currentPageIndex)
 }
 
 internal enum class PdfRenderFailureDecision { ABORT, TRIM_AND_RETRY }

@@ -1808,9 +1808,9 @@ fun SettingsScreen(
                                         if (banner != null) {
                                             val bannerArg = banner.formatArg
                                             val bannerText = if (bannerArg != null) {
-                                                stringResource(banner.messageRes, bannerArg)
+                                                stringResource(banner.messageResId, bannerArg)
                                             } else {
-                                                stringResource(banner.messageRes)
+                                                stringResource(banner.messageResId)
                                             }
                                             when (banner.tone) {
                                                 LocalMirrorBannerTone.SUCCESS -> {

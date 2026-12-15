@@ -9,6 +9,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/** Single source of truth for the Room schema version: both the annotation and open plan use it. */
+internal const val APP_DATABASE_SCHEMA_VERSION = 4
+
 @Database(
     entities = [
         CollectionEntity::class,
@@ -22,7 +25,7 @@ import kotlinx.coroutines.withContext
         BilingualPairEntity::class,
         SyncStateEntity::class
     ],
-    version = 4,
+    version = APP_DATABASE_SCHEMA_VERSION,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -287,19 +290,32 @@ internal interface AppDatabaseBuilderSink {
 
 internal fun productionAppDatabaseOpenPlan(): AppDatabaseOpenPlan = AppDatabaseOpenPlan(
     databaseName = AppDatabase.DATABASE_NAME,
-    schemaVersion = 4,
+    schemaVersion = APP_DATABASE_SCHEMA_VERSION,
     migrations = AppDatabase.ALL_MIGRATIONS.toList(),
     allowDestructiveFallback = false
 )
 
 /**
- * Applies the open plan consumed by [AppDatabase.getInstance] to [sink]. Destructive fallback is
- * only requested when the plan allows it, which the production plan never does.
+ * Applies the open plan consumed by [AppDatabase.getInstance] to [sink]. The plan's schema
+ * version must be reached by an unbroken migration chain from v1. Destructive fallback is only
+ * requested when the plan allows it, which the production plan never does.
  */
 internal fun configureProductionDatabase(
     sink: AppDatabaseBuilderSink,
     plan: AppDatabaseOpenPlan = productionAppDatabaseOpenPlan()
 ): AppDatabaseOpenPlan {
+    var version = 1
+    for (migration in plan.migrations) {
+        require(migration.startVersion == version) {
+            "AppDatabase migrations must form an unbroken chain from v1; " +
+                "${migration.startVersion}->${migration.endVersion} does not continue from v$version"
+        }
+        version = migration.endVersion
+    }
+    require(version == plan.schemaVersion) {
+        "AppDatabase schema version ${plan.schemaVersion} is not reached by the " +
+            "registered migration chain (ends at v$version)"
+    }
     sink.addMigrations(*plan.migrations.toTypedArray())
     if (plan.allowDestructiveFallback) {
         sink.enableDestructiveFallback()
