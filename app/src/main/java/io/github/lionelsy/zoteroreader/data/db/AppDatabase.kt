@@ -57,7 +57,7 @@ abstract class AppDatabase : RoomDatabase() {
     }
 
     companion object {
-        private const val DATABASE_NAME = "zotero_od.db"
+        internal const val DATABASE_NAME = "zotero_od.db"
 
         /**
          * Strictly non-destructive schema migration v1 -> v2.
@@ -231,15 +231,28 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
-                instance ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    AppDatabase::class.java,
-                    DATABASE_NAME
-                )
-                    .addMigrations(*ALL_MIGRATIONS)
-                    .addCallback(SECURE_DELETE_CALLBACK)
-                    .build()
-                    .also { instance = it }
+                instance ?: run {
+                    val plan = productionAppDatabaseOpenPlan()
+                    val builder = Room.databaseBuilder(
+                        context.applicationContext,
+                        AppDatabase::class.java,
+                        plan.databaseName
+                    )
+                    configureProductionDatabase(
+                        sink = object : AppDatabaseBuilderSink {
+                            override fun addMigrations(vararg migrations: Migration) {
+                                builder.addMigrations(*migrations)
+                            }
+
+                            override fun enableDestructiveFallback() {
+                                builder.fallbackToDestructiveMigration()
+                            }
+                        },
+                        plan = plan
+                    )
+                    builder.addCallback(SECURE_DELETE_CALLBACK)
+                    builder.build().also { instance = it }
+                }
             }
         }
 
@@ -252,4 +265,44 @@ abstract class AppDatabase : RoomDatabase() {
                 .build()
         }
     }
+}
+
+/** Pure-JVM description of how the production database is opened. */
+internal data class AppDatabaseOpenPlan(
+    val databaseName: String,
+    val schemaVersion: Int,
+    val migrations: List<Migration>,
+    val allowDestructiveFallback: Boolean
+)
+
+/**
+ * Room builder operations used by the production open plan. [AppDatabase.getInstance] adapts its
+ * real builder to this sink, and JVM tests drive the same [configureProductionDatabase] path with
+ * a recording sink.
+ */
+internal interface AppDatabaseBuilderSink {
+    fun addMigrations(vararg migrations: Migration)
+    fun enableDestructiveFallback()
+}
+
+internal fun productionAppDatabaseOpenPlan(): AppDatabaseOpenPlan = AppDatabaseOpenPlan(
+    databaseName = AppDatabase.DATABASE_NAME,
+    schemaVersion = 4,
+    migrations = AppDatabase.ALL_MIGRATIONS.toList(),
+    allowDestructiveFallback = false
+)
+
+/**
+ * Applies the open plan consumed by [AppDatabase.getInstance] to [sink]. Destructive fallback is
+ * only requested when the plan allows it, which the production plan never does.
+ */
+internal fun configureProductionDatabase(
+    sink: AppDatabaseBuilderSink,
+    plan: AppDatabaseOpenPlan = productionAppDatabaseOpenPlan()
+): AppDatabaseOpenPlan {
+    sink.addMigrations(*plan.migrations.toTypedArray())
+    if (plan.allowDestructiveFallback) {
+        sink.enableDestructiveFallback()
+    }
+    return plan
 }
