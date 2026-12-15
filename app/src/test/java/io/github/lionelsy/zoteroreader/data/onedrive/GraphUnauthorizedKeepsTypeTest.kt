@@ -11,6 +11,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -105,5 +106,60 @@ class GraphUnauthorizedKeepsTypeTest {
             strings[R.string.data_onedrive_file_auth_failed_sign_in_again_unauthorized],
             (manager.downloadStates.value["UNAUTH01"] as? DownloadState.Failed)?.message
         )
+    }
+
+    @Test
+    fun aNon401DownloadFailure_keepsTheSignInFactFalse() = runBlocking {
+        val cacheDir = tempFolder.newFolder("pdf_cache_server_error")
+        val metadataStore = FakeAttachmentCacheMetadataStore()
+        val authService = FakeOneDriveAuthService(
+            tokenProvider = { Result.success("valid-token") }
+        )
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val manager = OneDriveFileManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            authService = authService,
+            okHttpClient = OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .build(),
+            graphBaseUrl = server.url("/").toString(),
+            strings = strings
+        )
+        val attachment = AttachmentEntity(
+            key = "SERVER01",
+            parentItemKey = "ITEM02",
+            filename = "Paper.pdf",
+            contentType = "application/pdf"
+        )
+        metadataStore.putAttachment(attachment)
+
+        // Metadata lookup succeeds with a pre-signed download URL; the download itself fails with
+        // a non-401 HTTP error, so no token refresh and no new sign-in is involved.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"id":"item-server","name":"Paper.pdf","size":1234,"eTag":"\"e\"",""" +
+                    """"@microsoft.graph.downloadUrl":"${server.url("/download/paper.pdf")}"}"""
+            )
+        )
+        server.enqueue(MockResponse().setResponseCode(500))
+
+        val result = manager.ensureCachedAttachment(attachment)
+
+        val failure = result.exceptionOrNull()
+        assertTrue("expected the sanitized download failure, got $failure", failure is SafeDownloadException)
+        failure as SafeDownloadException
+        assertFalse(
+            "a non-401 download failure must not claim that only a new sign-in fixes it",
+            failure.requiresOneDriveSignIn
+        )
+        assertEquals(
+            "the wording is the generic allowlisted download failure",
+            strings[R.string.data_onedrive_file_download_failed_retry_http],
+            failure.message
+        )
+        assertEquals("no refresh is needed or attempted", 0, authService.forceRefreshCount)
     }
 }

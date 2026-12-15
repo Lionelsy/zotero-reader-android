@@ -452,6 +452,66 @@ internal fun attachmentFailureIsLocalFolderProblem(error: Throwable?): Boolean =
     else -> false
 }
 
+/** Which actionable snackbar [showAttachmentFailure] shows, decided only by the failure type. */
+internal enum class AttachmentFailureActionType { NONE, RESELECT_FOLDER, OPEN_SETTINGS }
+
+internal data class AttachmentFailureSnackbar(
+    val message: String,
+    val action: AttachmentFailureActionType,
+    val actionLabelRes: Int? = null
+)
+
+internal fun formatAttachmentErrorMessage(error: Throwable, strings: AppStrings): String =
+    SecretRedactor.userFacing(
+        t = error,
+        fallback = strings[R.string.viewmodel_attachment_load_failed]
+    )
+
+/**
+ * The full snackbar description for an attachment failure: SecretRedactor-sanitized message plus
+ * the action chosen by type. A local-folder problem always offers the folder picker, ahead of the
+ * OneDrive settings card, whatever the wording says.
+ */
+internal fun attachmentFailureSnackbar(
+    prefix: String?,
+    error: Throwable,
+    strings: AppStrings
+): AttachmentFailureSnackbar = attachmentFailureSnackbar(
+    prefix = prefix,
+    detail = formatAttachmentErrorMessage(error, strings),
+    error = error,
+    strings = strings
+)
+
+internal fun attachmentFailureSnackbar(
+    prefix: String?,
+    detail: String,
+    error: Throwable,
+    strings: AppStrings
+): AttachmentFailureSnackbar {
+    val message = if (prefix.isNullOrBlank()) {
+        detail
+    } else {
+        strings.format(R.string.viewmodel_attachment_failure_with_prefix, prefix, detail)
+    }
+    return when {
+        attachmentFailureIsLocalFolderProblem(error) -> AttachmentFailureSnackbar(
+            message = message,
+            action = AttachmentFailureActionType.RESELECT_FOLDER,
+            actionLabelRes = R.string.viewmodel_action_reselect_folder_attachment
+        )
+        attachmentFailureNeedsOneDriveSettings(error) -> AttachmentFailureSnackbar(
+            message = message,
+            action = AttachmentFailureActionType.OPEN_SETTINGS,
+            actionLabelRes = R.string.viewmodel_action_open_settings_attachment
+        )
+        else -> AttachmentFailureSnackbar(
+            message = message,
+            action = AttachmentFailureActionType.NONE
+        )
+    }
+}
+
 /**
  * Whether the active PDF sources are folder-only: no OneDrive source is configured and the
  * probed local folder is accessible. Shared by the reader open and the collection prefetch.
@@ -4387,12 +4447,8 @@ class MainViewModel(
         return SearchRowsSnapshot(merged.values.toList(), matchedAuthors)
     }
 
-    private fun formatAttachmentError(error: Throwable): String {
-        return SecretRedactor.userFacing(
-            t = error,
-            fallback = deps.strings[R.string.viewmodel_attachment_load_failed]
-        )
-    }
+    private fun formatAttachmentError(error: Throwable): String =
+        formatAttachmentErrorMessage(error, deps.strings)
 
     /**
      * Guidance when a PDF source is not usable yet. Wording follows the shared UI vocabulary
@@ -4418,27 +4474,26 @@ class MainViewModel(
      * instead, whatever its text says.
      */
     private fun showAttachmentFailure(prefix: String?, error: Throwable) {
-        val detail = formatAttachmentError(error)
-        val message = if (prefix.isNullOrBlank()) {
-            detail
-        } else {
-            deps.strings.format(R.string.viewmodel_attachment_failure_with_prefix, prefix, detail)
-        }
-        val localSourceProblem = attachmentFailureIsLocalFolderProblem(error)
-        val needsOneDriveSettings = attachmentFailureNeedsOneDriveSettings(error)
-        when {
-            // A local-folder problem must offer the folder picker, never a generic OneDrive path.
-            localSourceProblem -> emitSnackbar(
-                message = message,
-                actionLabel = deps.strings[R.string.viewmodel_action_reselect_folder_attachment],
-                action = { openSettingsFor(SettingsFocus.ONEDRIVE) }
-            )
-            needsOneDriveSettings -> emitSnackbar(
-                message = message,
-                actionLabel = deps.strings[R.string.viewmodel_action_open_settings_attachment],
-                action = { openSettingsFor(SettingsFocus.ONEDRIVE) }
-            )
-            else -> emitSnackbar(message)
+        val snackbar = attachmentFailureSnackbar(
+            prefix = prefix,
+            detail = formatAttachmentError(error),
+            error = error,
+            strings = deps.strings
+        )
+        when (snackbar.action) {
+            // A local-folder problem offers the folder picker, never a generic OneDrive path.
+            AttachmentFailureActionType.RESELECT_FOLDER,
+            AttachmentFailureActionType.OPEN_SETTINGS -> {
+                val labelRes = checkNotNull(snackbar.actionLabelRes) {
+                    "Attachment failure action ${snackbar.action} must carry a label"
+                }
+                emitSnackbar(
+                    message = snackbar.message,
+                    actionLabel = deps.strings[labelRes],
+                    action = { openSettingsFor(SettingsFocus.ONEDRIVE) }
+                )
+            }
+            AttachmentFailureActionType.NONE -> emitSnackbar(snackbar.message)
         }
     }
 

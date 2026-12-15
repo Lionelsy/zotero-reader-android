@@ -2973,7 +2973,7 @@ class OneDriveFileManager internal constructor(
             var accessToken = authService.getValidAccessToken().getOrElse { err ->
                 val message = safeDownloadFailureMessage(err, strings)
                 updateState(safeKey, DownloadState.Failed(safeKey, message, isNotFound = false))
-                val safeErr = if (err is OneDriveAuthException) err else SafeDownloadException(message)
+                val safeErr = if (err is OneDriveAuthException) err else safeDownloadException(err, message)
                 return Result.failure(safeErr)
             }
 
