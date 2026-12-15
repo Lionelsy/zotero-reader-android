@@ -10,13 +10,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The Settings button's sign-out must hand its report to the snackbar queue, and must ask for the
- * removal for good rather than the plain `signOut()`.
+ * The sign-out hand-off must ask for the removal for good rather than the plain `signOut()`, and
+ * its report must be queued.
  *
  * [MainViewModel] cannot be built on the plain JVM (see `ClearAllDataFlowTest`), so the hand-off is
- * a small suspend function the ViewModel calls; this test drives it with the real [SnackbarQueue]
- * and records which sign-out the auth service was asked for. The notice's wording and timing are
- * covered by `OneDriveSignOutNoticeTest`.
+ * a small suspend function the ViewModel calls; this test drives that function with the real
+ * [SnackbarQueue] and records which sign-out the auth service was asked for. That the ViewModel's
+ * Settings sign-out reaches it is covered by `OneDriveSignOutWiringInstrumentedTest`. The notice's
+ * wording and timing are covered by `OneDriveSignOutNoticeTest`.
  */
 class OneDriveSignOutWiringContractTest {
 
