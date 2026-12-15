@@ -1,15 +1,30 @@
 package io.github.lionelsy.zoteroreader.data.onedrive
 
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.util.UUID
 
 /**
- * Quality backlog onedrive-3, wiring half. SAF staging needs a `ContentResolver`, which the plain
- * JVM cannot provide, so this class pins how `resolveSafMirrorFile` uses the pieces that are
- * executed for real in [SafMirrorStagingTest] (`decideMirrorStage`, `stageMirrorCopy`,
- * `judgeStagedMirrorCopy`).
+ * Quality backlog onedrive-3, SAF wiring half. The SAF staging decision is judged by
+ * [decideMirrorStage] and [OneDriveFileManager.stageMirrorCopy] (executed for real in
+ * [SafMirrorStagingTest]); this class drives the SAF resolver through an injected
+ * [SafMirrorDocumentAccess] so the JVM can observe that a copy is decided before staging,
+ * a refused copy never replaces or creates cache bytes, and contradictions map to the typed
+ * local-folder failure.
  *
  * The old path copied the local file into a `.part` and moved it over whatever `pdf_cache/<KEY>/`
  * already held, checking only that the copy was non-empty. A copy downloaded from OneDrive (for
@@ -17,39 +32,161 @@ import java.io.File
  */
 class SafMirrorStagingContractTest {
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
+    private val strings = ResourceFileAppStrings()
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private lateinit var cacheDir: File
+    private lateinit var metadata: FakeAttachmentCacheMetadataStore
+    private lateinit var manager: OneDriveFileManager
+
+    private val freshBytes = "%PDF-1.7 fresh local document".toByteArray()
+    private val cachedBytes = "%PDF-1.7 app-private cached copy".toByteArray()
+
+    @Before
+    fun setUp() {
+        cacheDir = tempFolder.newFolder("pdf_cache")
+        metadata = FakeAttachmentCacheMetadataStore()
+        val prefs = AppPreferences.createForTesting(strings = strings).apply {
+            localStorageMirrorPath = "content://test/tree/root"
+        }
+        manager = OneDriveFileManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadata,
+            prefs = prefs,
+            authService = FakeOneDriveAuthService(),
+            strings = strings
+        )
     }
 
-    private fun blockBetween(text: String, startMarker: String, endMarker: String): String {
-        val start = text.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = text.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return text.substring(start, end)
+    private fun fakeAccess(
+        bytes: ByteArray = freshBytes,
+        onOpen: () -> Unit = {},
+        onSelect: () -> Unit = {}
+    ): SafMirrorDocumentAccess = object : SafMirrorDocumentAccess {
+        override suspend fun selectDocument(
+            safeKey: String,
+            attachment: AttachmentEntity,
+            treeUriString: String,
+            operation: ActiveOperation?
+        ): SafMirrorDocument {
+            onSelect()
+            return SafMirrorDocument(
+                docId = "doc-$safeKey",
+                displayName = attachment.filename,
+                sizeBytes = bytes.size.toLong(),
+                lastModified = 1_700_000_000_000L
+            )
+        }
+
+        override fun openStream(treeUriString: String, document: SafMirrorDocument): InputStream {
+            onOpen()
+            return ByteArrayInputStream(bytes)
+        }
+    }
+
+    private fun md5Of(bytes: ByteArray): String {
+        val file = tempFolder.newFile("ref-${UUID.randomUUID()}.pdf").apply { writeBytes(bytes) }
+        return OneDriveFileManager.computeFileMd5Hex(file)
+    }
+
+    private fun cachedFilesUnderCacheDir(): List<String> =
+        cacheDir.walkTopDown()
+            .filter { it.isFile }
+            .map { it.relativeTo(cacheDir).invariantSeparatorsPath }
+            .sorted()
+            .toList()
+
+    @Test
+    fun safPathDecidesBeforeStagingAndNeverSwapsACopyItDidNotJudge() = runBlocking {
+        // The app-private copy was downloaded from OneDrive (remote eTag) and Zotero records no
+        // checksum for the attachment: decideMirrorStage must keep it before any stream is opened.
+        val cached = metadata.seedCachedCopy(cacheDir, "KEY00001", openedAt = 1_000L)
+        cached.writeBytes(cachedBytes)
+        var opens = 0
+        var selects = 0
+        manager.safDocumentAccess = fakeAccess(
+            bytes = freshBytes,
+            onOpen = { opens++ },
+            onSelect = { selects++ }
+        )
+
+        val result = manager.ensureLocalMirrorForPrefetch(
+            pdfAttachment("KEY00001"),
+            protectedAttachmentKeys = emptySet()
+        )
+
+        val resolved = result.getOrElse { throw AssertionError("expected the cached copy: $it") }
+        assertEquals("the SAF document is selected once", 1, selects)
+        assertEquals(
+            "decideMirrorStage must refuse before stageMirrorCopy opens the document",
+            0,
+            opens
+        )
+        assertEquals(
+            "the app-private copy is returned untouched",
+            cached.absolutePath,
+            resolved.absolutePath
+        )
+        assertTrue(cached.readBytes().contentEquals(cachedBytes))
+        assertEquals(
+            "nothing was staged or left behind in the cache",
+            listOf("KEY00001/Paper.pdf"),
+            cachedFilesUnderCacheDir()
+        )
     }
 
     @Test
-    fun safPathDecidesBeforeStagingAndNeverSwapsACopyItDidNotJudge() {
-        val safPath = blockBetween(
-            source("data/onedrive/OneDriveFileManager.kt"),
-            "    private suspend fun resolveSafMirrorFile(",
-            "    internal suspend fun stageMirrorCopy("
+    fun aMismatchingSafCopyBecomesATypedLocalFolderFailureAndCommitsNothing() = runBlocking {
+        val expectedMd5 = md5Of(cachedBytes)
+        val attachment = pdfAttachment("KEY00001").copy(md5 = expectedMd5)
+        var opens = 0
+        manager.safDocumentAccess = fakeAccess(
+            bytes = freshBytes,
+            onOpen = { opens++ }
         )
 
-        val decide = safPath.indexOf("decideMirrorStage(")
-        val stage = safPath.indexOf("stageMirrorCopy(")
-        assertTrue("the SAF path must decide whether the local file may replace the copy first", decide >= 0)
-        assertTrue("and only then stage it", stage > decide)
+        val result = manager.ensureLocalMirrorForPrefetch(
+            attachment,
+            protectedAttachmentKeys = emptySet()
+        )
+
+        val error = result.exceptionOrNull()
+        assertTrue(
+            "a copy contradicting Zotero's record must surface the typed local-folder failure, got $error",
+            error is LocalMirrorCopyMismatchException
+        )
+        assertEquals(
+            strings[R.string.data_onedrive_file_mirror_copy_mismatch_exception],
+            error?.message
+        )
+        assertEquals("the staged stream was opened to be judged", 1, opens)
         assertFalse(
-            "the swap belongs to the verified stage; the SAF path must not move the .part itself",
-            safPath.contains("atomicMoveFile(partFile, targetFile)")
+            "stageMirrorCopy must not move a mismatching .part to the target",
+            File(cacheDir, "KEY00001/Paper.pdf").exists()
         )
         assertTrue(
-            "a copy that contradicts Zotero's record must become a typed local-folder reason",
-            safPath.contains("throw LocalMirrorCopyMismatchException(")
+            "a refused copy must not become cache state",
+            cachedFilesUnderCacheDir().isEmpty()
+        )
+        assertNull(metadata.getAttachmentByKey("KEY00001")?.localCachePath)
+    }
+
+    @Test
+    fun stageOutcomesMapToCommitSkipOrTypedMismatch() {
+        assertEquals(SafMirrorStageAction.COMMIT, safMirrorStageOutcomeAction(MirrorStageOutcome.REPLACED))
+        assertEquals(
+            SafMirrorStageAction.SKIP,
+            safMirrorStageOutcomeAction(MirrorStageOutcome.COPY_FAILED)
+        )
+        assertEquals(
+            SafMirrorStageAction.SKIP,
+            safMirrorStageOutcomeAction(MirrorStageOutcome.KEPT_EXISTING_COPY)
+        )
+        assertEquals(
+            SafMirrorStageAction.THROW_COPY_MISMATCH,
+            safMirrorStageOutcomeAction(MirrorStageOutcome.CHECKSUM_MISMATCH)
         )
     }
 }

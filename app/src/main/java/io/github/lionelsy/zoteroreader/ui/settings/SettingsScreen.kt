@@ -359,7 +359,7 @@ private val LICENSE_DOCUMENTS = listOf(
  * secret value, extra prose) before the browser opens gives a fix the user can act on, instead of a
  * Microsoft error page.
  */
-private val AZURE_CLIENT_ID_PATTERN =
+internal val AZURE_CLIENT_ID_PATTERN =
     Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
@@ -516,7 +516,9 @@ fun SettingsScreen(
     // ViewModel only publishes it after the SAF grant + real readability probe succeed, and a
     // rejected folder keeps the previous value visible instead of a "connected" path that is not.
     val localMirrorPath = settings.localStorageMirrorPath
-    var advancedMirrorExpanded by remember { mutableStateOf(settings.localStorageMirrorPath.isNotBlank()) }
+    var advancedMirrorExpanded by remember {
+        mutableStateOf(localMirrorRowStartsExpanded(settings.localStorageMirrorPath))
+    }
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showClearCredentialsDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
@@ -684,22 +686,30 @@ fun SettingsScreen(
     // Saving paths does not need a Client ID; signing in does. Both trim paste whitespace and
     // surface a fixable message instead of sending an invalid value to Microsoft.
     val saveOneDriveConfig: (Boolean) -> Unit = { requireClientId ->
-        val trimmedId = clientIdInput.trim()
-        when {
-            trimmedId.isEmpty() && requireClientId -> {
+        when (val submission = resolveOneDriveSaveSubmission(
+            clientIdInput = clientIdInput,
+            basePathInput = basePathInput,
+            localMirrorPath = localMirrorPath,
+            requireClientId = requireClientId
+        )) {
+            OneDriveSaveSubmission.ClientIdRequired -> {
                 showClientIdRequired = true
                 requestClientIdFocus()
             }
-            trimmedId.isNotEmpty() && !AZURE_CLIENT_ID_PATTERN.matches(trimmedId) -> {
+            OneDriveSaveSubmission.ClientIdInvalid -> {
                 clientIdTouched = true
                 requestClientIdFocus()
             }
-            else -> {
-                clientIdInput = trimmedId
+            is OneDriveSaveSubmission.Save -> {
+                clientIdInput = submission.clientId
                 showClientIdRequired = false
                 clientIdTouched = false
                 focusManager.clearFocus()
-                onSaveOneDriveConfig(trimmedId, basePathInput.trim(), localMirrorPath)
+                onSaveOneDriveConfig(
+                    submission.clientId,
+                    submission.basePath,
+                    submission.localMirrorPath
+                )
             }
         }
     }
@@ -1754,10 +1764,7 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = stringResource(
-                                    R.string.settings_local_folder_row_title,
-                                    localFolderPdfStatus.badge
-                                ),
+                                text = localFolderRowTitle(localFolderPdfStatus.badge, appStrings),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (localFolderPdfStatus.needsAttention) {
                                     extended.warningText
@@ -1795,159 +1802,88 @@ fun SettingsScreen(
                                 // Live accessibility status banner so Android 10+ scoped storage
                                 // restrictions never fail silently.
                                 when (val st = mirrorStatus) {
-                                    is LocalMirrorStatus.SafAccessible -> {
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = extended.cachedBadgeBg.copy(alpha = 0.65f),
-                                            border = BorderStroke(1.dp, extended.cachedBadgeText.copy(alpha = 0.25f)),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.CheckCircle,
-                                                    contentDescription = null,
-                                                    tint = extended.cachedBadgeText,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Text(
-                                                    text = stringResource(
-                                                        R.string.settings_local_folder_authorized,
-                                                        st.displayLabel
-                                                    ),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = extended.cachedBadgeText
-                                                )
-                                            }
-                                        }
-                                    }
-                                    is LocalMirrorStatus.SafPermissionRevoked -> {
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = extended.warningBg,
-                                            border = BorderStroke(1.dp, extended.warningBorder),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.Top,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.WarningAmber,
-                                                    contentDescription = null,
-                                                    tint = extended.warningText,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Text(
-                                                    text = stringResource(
-                                                        R.string.settings_local_folder_permission_revoked,
-                                                        st.displayLabel
-                                                    ),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = extended.warningText
-                                                )
-                                            }
-                                        }
-                                    }
-                                    is LocalMirrorStatus.SafUnavailable -> {
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = extended.warningBg,
-                                            border = BorderStroke(1.dp, extended.warningBorder),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.Top,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.WarningAmber,
-                                                    contentDescription = null,
-                                                    tint = extended.warningText,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Text(
-                                                    text = stringResource(
-                                                        R.string.settings_local_folder_unavailable,
-                                                        st.displayLabel
-                                                    ),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = extended.warningText
-                                                )
-                                            }
-                                        }
-                                    }
-                                    is LocalMirrorStatus.DirectAccessible -> {
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = extended.cachedBadgeBg.copy(alpha = 0.65f),
-                                            border = BorderStroke(1.dp, extended.cachedBadgeText.copy(alpha = 0.25f)),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.CheckCircle,
-                                                    contentDescription = null,
-                                                    tint = extended.cachedBadgeText,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Text(
-                                                    text = stringResource(
-                                                        R.string.settings_local_folder_direct_accessible,
-                                                        st.path
-                                                    ),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = extended.cachedBadgeText
-                                                )
-                                            }
-                                        }
-                                    }
-                                    is LocalMirrorStatus.DirectUnreadable -> {
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = extended.warningBg,
-                                            border = BorderStroke(1.dp, extended.warningBorder),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.Top,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.WarningAmber,
-                                                    contentDescription = null,
-                                                    tint = extended.warningText,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Text(
-                                                    text = stringResource(
-                                                        R.string.settings_local_folder_direct_unreadable,
-                                                        st.path
-                                                    ),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = extended.warningText
-                                                )
-                                            }
-                                        }
-                                    }
-                                    LocalMirrorStatus.Checking -> {
-                                        Text(
-                                            text = stringResource(R.string.settings_local_folder_checking),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = colors.onSurfaceVariant
-                                        )
-                                    }
                                     LocalMirrorStatus.Disabled -> Unit
+                                    else -> {
+                                        val banner = localMirrorBanner(st)
+                                        if (banner != null) {
+                                            val bannerArg = banner.formatArg
+                                            val bannerText = if (bannerArg != null) {
+                                                stringResource(banner.messageRes, bannerArg)
+                                            } else {
+                                                stringResource(banner.messageRes)
+                                            }
+                                            when (banner.tone) {
+                                                LocalMirrorBannerTone.SUCCESS -> {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = extended.cachedBadgeBg.copy(alpha = 0.65f),
+                                                        border = BorderStroke(
+                                                            1.dp,
+                                                            extended.cachedBadgeText.copy(alpha = 0.25f)
+                                                        ),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier.padding(
+                                                                horizontal = 10.dp,
+                                                                vertical = 8.dp
+                                                            ),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.CheckCircle,
+                                                                contentDescription = null,
+                                                                tint = extended.cachedBadgeText,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                            Text(
+                                                                text = bannerText,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = extended.cachedBadgeText
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                LocalMirrorBannerTone.WARNING -> {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = extended.warningBg,
+                                                        border = BorderStroke(1.dp, extended.warningBorder),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier.padding(
+                                                                horizontal = 10.dp,
+                                                                vertical = 8.dp
+                                                            ),
+                                                            verticalAlignment = Alignment.Top,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.WarningAmber,
+                                                                contentDescription = null,
+                                                                tint = extended.warningText,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                            Text(
+                                                                text = bannerText,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = extended.warningText
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                LocalMirrorBannerTone.NEUTRAL -> {
+                                                    Text(
+                                                        text = stringResource(R.string.settings_local_folder_checking),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
 
                                 Row(

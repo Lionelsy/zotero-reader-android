@@ -3,6 +3,7 @@ package io.github.lionelsy.zoteroreader.data.onedrive
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.ui.prefetchLocalOnly
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -214,17 +215,21 @@ class LocalOnlyPrefetchTest {
 
     @Test
     fun viewModelMarksTheBatchFolderOnlyWhenNoOneDriveSourceExists() {
-        val viewModel = File("src/main/java/io/github/lionelsy/zoteroreader/ui/MainViewModel.kt")
-        assertTrue("missing source file: ${viewModel.absolutePath}", viewModel.exists())
-        val text = viewModel.readText().replace("\r\n", "\n")
-        val start = text.indexOf("    fun prefetchCollection(collectionKey: String, collectionName: String) {")
-        val end = text.indexOf("    fun cancelCollectionPrefetch() {", start)
-        assertTrue("missing prefetchCollection in MainViewModel", start >= 0 && end > start)
-        val block = text.substring(start, end)
-
         assertTrue(
-            "the prefetch call must tell the cache manager when only a folder is configured",
-            block.contains("localOnly = !hasOneDriveSource() && hasLocalFolderSource()")
+            "only a folder-only setup prefetches locally",
+            prefetchLocalOnly(hasOneDriveSource = false, hasLocalFolderSource = true)
+        )
+        assertFalse(
+            "a OneDrive source wins over the folder",
+            prefetchLocalOnly(hasOneDriveSource = true, hasLocalFolderSource = true)
+        )
+        assertFalse(
+            "OneDrive alone is not folder-only",
+            prefetchLocalOnly(hasOneDriveSource = true, hasLocalFolderSource = false)
+        )
+        assertFalse(
+            "neither source is not folder-only",
+            prefetchLocalOnly(hasOneDriveSource = false, hasLocalFolderSource = false)
         )
     }
 }

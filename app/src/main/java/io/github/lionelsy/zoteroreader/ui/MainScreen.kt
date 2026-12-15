@@ -83,7 +83,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lionelsy.zoteroreader.R
-import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -94,8 +93,10 @@ import io.github.lionelsy.zoteroreader.ui.detail.ItemDetailPane
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.list.ItemListPane
 import io.github.lionelsy.zoteroreader.ui.reader.EmbeddedPdfReaderScreen
+import io.github.lionelsy.zoteroreader.ui.settings.LocalFolderPickerResult
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsScreen
+import io.github.lionelsy.zoteroreader.ui.settings.resolveLocalFolderPickerResult
 import io.github.lionelsy.zoteroreader.ui.sidebar.LibrarySidebar
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
@@ -500,30 +501,17 @@ fun MainScreen(
     val localFolderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
-        if (treeUri != null) {
-            viewModel.updateLocalMirrorPath(treeUri.toString())
-        } else if (viewModel.settings.value.localStorageMirrorPath.isBlank()) {
-            // Nothing was granted yet: keep the "select a folder" route reachable instead of
-            // silently returning to the guide. The row is named as Settings shows it, and it is
-            // collapsed while no folder is chosen, hence "展开".
-            viewModel.emitSetupHint(
-                message = strings[R.string.viewmodel_local_folder_not_selected],
-                focus = SettingsFocus.ONEDRIVE
-            )
-        } else {
-            // Cancelling a re-selection keeps the existing configuration. Say what that
-            // configuration actually is: a revoked SAF grant must not be described as a usable
-            // local folder.
-            when (viewModel.localFolderStatus.value) {
-                is LocalMirrorStatus.SafPermissionRevoked,
-                is LocalMirrorStatus.SafUnavailable,
-                is LocalMirrorStatus.DirectUnreadable ->
-                    viewModel.emitSetupHint(
-                        message = strings[R.string.viewmodel_local_folder_unreadable],
-                        focus = SettingsFocus.ONEDRIVE
-                    )
-                else -> viewModel.emitSnackbar(strings[R.string.viewmodel_local_folder_kept])
-            }
+        when (val result = resolveLocalFolderPickerResult(
+            treeUri = treeUri?.toString(),
+            hasConfiguredPath = !viewModel.settings.value.localStorageMirrorPath.isBlank(),
+            status = viewModel.localFolderStatus.value
+        )) {
+            is LocalFolderPickerResult.ApplyPath ->
+                viewModel.updateLocalMirrorPath(result.path)
+            is LocalFolderPickerResult.SetupHint ->
+                viewModel.emitSetupHint(strings[result.messageRes], result.focus)
+            is LocalFolderPickerResult.Snackbar ->
+                viewModel.emitSnackbar(strings[result.messageRes])
         }
     }
     // Same write gate as the Settings card: no new folder grant may start while a sync or a

@@ -1,0 +1,92 @@
+package io.github.lionelsy.zoteroreader.ui.settings
+
+import androidx.annotation.StringRes
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+
+/** Visual tone of the Settings local-folder status banner. */
+internal enum class LocalMirrorBannerTone { SUCCESS, WARNING, NEUTRAL }
+
+/** What the Settings local-folder banner shows for a probed [LocalMirrorStatus]. */
+internal data class LocalMirrorBannerSpec(
+    @StringRes val messageRes: Int,
+    val formatArg: String? = null,
+    val tone: LocalMirrorBannerTone
+)
+
+/**
+ * Chooses the banner copy and tone for a mirror status. A revoked grant is a warning with its
+ * own permission-failure wording, never the authorized/connected copy.
+ */
+internal fun localMirrorBanner(status: LocalMirrorStatus): LocalMirrorBannerSpec? = when (status) {
+    is LocalMirrorStatus.SafAccessible -> LocalMirrorBannerSpec(
+        messageRes = R.string.settings_local_folder_authorized,
+        formatArg = status.displayLabel,
+        tone = LocalMirrorBannerTone.SUCCESS
+    )
+    is LocalMirrorStatus.SafPermissionRevoked -> LocalMirrorBannerSpec(
+        messageRes = R.string.settings_local_folder_permission_revoked,
+        formatArg = status.displayLabel,
+        tone = LocalMirrorBannerTone.WARNING
+    )
+    is LocalMirrorStatus.SafUnavailable -> LocalMirrorBannerSpec(
+        messageRes = R.string.settings_local_folder_unavailable,
+        formatArg = status.displayLabel,
+        tone = LocalMirrorBannerTone.WARNING
+    )
+    is LocalMirrorStatus.DirectAccessible -> LocalMirrorBannerSpec(
+        messageRes = R.string.settings_local_folder_direct_accessible,
+        formatArg = status.path,
+        tone = LocalMirrorBannerTone.SUCCESS
+    )
+    is LocalMirrorStatus.DirectUnreadable -> LocalMirrorBannerSpec(
+        messageRes = R.string.settings_local_folder_direct_unreadable,
+        formatArg = status.path,
+        tone = LocalMirrorBannerTone.WARNING
+    )
+    LocalMirrorStatus.Checking -> LocalMirrorBannerSpec(
+        messageRes = R.string.settings_local_folder_checking,
+        formatArg = null,
+        tone = LocalMirrorBannerTone.NEUTRAL
+    )
+    LocalMirrorStatus.Disabled -> null
+}
+
+/** Title of the collapsible local-folder row in the OneDrive card. */
+internal fun localFolderRowTitle(badge: String, strings: AppStrings): String =
+    strings.format(R.string.settings_local_folder_row_title, badge)
+
+/** The row starts expanded only when a folder is already configured. */
+internal fun localMirrorRowStartsExpanded(localMirrorPath: String): Boolean =
+    localMirrorPath.isNotBlank()
+
+/** What the folder-picker result does: apply a picked tree, hint at Settings, or keep the old one. */
+internal sealed interface LocalFolderPickerResult {
+    data class ApplyPath(val path: String) : LocalFolderPickerResult
+    data class SetupHint(@StringRes val messageRes: Int, val focus: SettingsFocus) : LocalFolderPickerResult
+    data class Snackbar(@StringRes val messageRes: Int) : LocalFolderPickerResult
+}
+
+internal fun resolveLocalFolderPickerResult(
+    treeUri: String?,
+    hasConfiguredPath: Boolean,
+    status: LocalMirrorStatus
+): LocalFolderPickerResult = when {
+    treeUri != null -> LocalFolderPickerResult.ApplyPath(treeUri)
+    !hasConfiguredPath -> LocalFolderPickerResult.SetupHint(
+        messageRes = R.string.viewmodel_local_folder_not_selected,
+        focus = SettingsFocus.ONEDRIVE
+    )
+    // Cancelling a re-selection keeps the existing configuration. A revoked/unreadable folder
+    // must not be described as a usable local folder.
+    status is LocalMirrorStatus.SafPermissionRevoked ||
+        status is LocalMirrorStatus.SafUnavailable ||
+        status is LocalMirrorStatus.DirectUnreadable -> LocalFolderPickerResult.SetupHint(
+        messageRes = R.string.viewmodel_local_folder_unreadable,
+        focus = SettingsFocus.ONEDRIVE
+    )
+    else -> LocalFolderPickerResult.Snackbar(
+        messageRes = R.string.viewmodel_local_folder_kept
+    )
+}

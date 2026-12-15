@@ -10,11 +10,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
 
 /**
  * Quality backlog onedrive-2, folder-only half. A local-only prefetch also stages SAF documents
@@ -22,10 +25,9 @@ import java.io.File
  * to protect only the key it had just written, so a batch that filled the cache could delete the
  * PDF the reader was showing before the batch's final bounded pass ran.
  *
- * The SAF `ContentResolver` cannot run on the plain JVM, so this class pins the two halves
- * separately: the cache manager forwards the reader's key to the local-only entry (executed here
- * with a recording double), and the file manager forwards the received set into the SAF staging
- * path (source contract, like `SafMirrorStagingContractTest`).
+ * The cache manager half forwards the reader's key to the local-only entry; the SAF half drives
+ * the real `OneDriveFileManager` through an injected [SafMirrorDocumentAccess], so all three
+ * forwards into the SAF staging commit are exercised with real files and eviction.
  */
 class LocalOnlyPrefetchProtectionTest {
 
@@ -108,53 +110,66 @@ class LocalOnlyPrefetchProtectionTest {
     }
 
     @Test
-    fun theLocalMirrorPrefetchPathForwardsTheProtectedKeysIntoTheSafStage() {
-        val source = File("src/main/java/io/github/lionelsy/zoteroreader/data/onedrive/OneDriveFileManager.kt")
-        assertTrue("missing source file: ${source.absolutePath}", source.exists())
-        val text = source.readText().replace("\r\n", "\n")
+    fun folderOnlySafPrefetchKeepsTheReadersPdfThroughEviction() = runBlocking {
+        val cacheDir = tempFolder.newFolder("pdf_cache_saf")
+        val prefs = AppPreferences.createForTesting(strings = strings).apply {
+            localStorageMirrorPath = "content://test/tree/root"
+        }
+        val metadata = FakeAttachmentCacheMetadataStore()
+        val manager = OneDriveFileManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadata,
+            prefs = prefs,
+            authService = FakeOneDriveAuthService(),
+            strings = strings
+        )
+        val pdfBytes = ByteArray(PREFETCH_TEST_PDF_BYTES) { 0x25 }
+        manager.safDocumentAccess = object : SafMirrorDocumentAccess {
+            override suspend fun selectDocument(
+                safeKey: String,
+                attachment: AttachmentEntity,
+                treeUriString: String,
+                operation: ActiveOperation?
+            ): SafMirrorDocument = SafMirrorDocument(
+                docId = "doc-$safeKey",
+                displayName = attachment.filename,
+                sizeBytes = pdfBytes.size.toLong(),
+                lastModified = 1_700_000_000_000L
+            )
 
-        val start = text.indexOf("    private suspend fun resolveLocalMirrorAttachment(")
-        val end = text.indexOf("    override suspend fun redownloadAttachment(", start)
-        assertTrue("missing resolveLocalMirrorAttachment", start >= 0 && end > start)
-        val localPath = text.substring(start, end)
+            override fun openStream(treeUriString: String, document: SafMirrorDocument): InputStream =
+                ByteArrayInputStream(pdfBytes)
+        }
+        // The reader shows READING1; OTHER01 was opened later, so a plain LRU walk reaches
+        // READING1 before OTHER01. The two read copies alone exceed the limit, so the pass has to
+        // walk past the never-opened copy instead of stopping before the read ones.
+        val reading = metadata.seedCachedCopy(cacheDir, "READING1", openedAt = 1_000L)
+        val other = metadata.seedCachedCopy(cacheDir, "OTHER01", openedAt = 5_000L)
+        manager.cacheLimitProvider = { 150L }
+
+        val result = manager.ensureLocalMirrorForPrefetch(
+            pdfAttachment("NEW00001"),
+            protectedAttachmentKeys = setOf("READING1")
+        )
 
         assertTrue(
-            "the SAF staging call must receive the caller's protected keys, not a hardcoded empty set",
-            localPath.contains("protectedAttachmentKeys = protectedAttachmentKeys")
+            "the SAF mirror copy must resolve: ${result.exceptionOrNull()}",
+            result.isSuccess
         )
-        assertFalse(
-            "a hardcoded emptySet() here drops the reader's protection inside a folder-only prefetch",
-            localPath.contains("protectedAttachmentKeys = emptySet()")
+        assertTrue("the PDF the reader is showing must survive the SAF commit eviction", reading.exists())
+        assertEquals(
+            "and it must keep its cache pointer",
+            reading.absolutePath,
+            metadata.getAttachmentByKey("READING1")?.localCachePath
         )
+        assertFalse("the unprotected read copy is what the pass takes instead", other.exists())
+        assertNull(metadata.getAttachmentByKey("OTHER01")?.localCachePath)
 
-        // Passing the set out of resolveLocalMirrorAttachment is not enough: the ordinary-path
-        // resolver must hand it to the SAF branch, and the SAF commit's post-commit eviction must
-        // use it. Without these two forwards the reader's PDF stays unprotected and the checks
-        // above still pass.
-        val resolveFileStart = text.indexOf("    private suspend fun resolveLocalMirrorFile(")
-        val resolveFileEnd = text.indexOf("    private suspend fun resolveSafMirrorFile(", resolveFileStart)
-        assertTrue("missing resolveLocalMirrorFile", resolveFileStart >= 0 && resolveFileEnd > resolveFileStart)
-        val resolveFile = text.substring(resolveFileStart, resolveFileEnd)
-        assertTrue(
-            "resolveLocalMirrorFile must forward the protected keys into resolveSafMirrorFile",
-            resolveFile.contains("protectedAttachmentKeys = protectedAttachmentKeys")
-        )
-        assertFalse(
-            "resolveLocalMirrorFile must not drop the protected keys before the SAF branch",
-            resolveFile.contains("protectedAttachmentKeys = emptySet()")
-        )
-
-        val safStart = resolveFileEnd
-        val safEnd = text.indexOf("    internal suspend fun stageMirrorCopy(", safStart)
-        assertTrue("missing resolveSafMirrorFile", safStart >= 0 && safEnd > safStart)
-        val safPath = text.substring(safStart, safEnd)
-        assertTrue(
-            "the SAF staging commit must pass the protected keys to its post-commit eviction",
-            safPath.contains("additionalProtectedAttachmentKeys = protectedAttachmentKeys")
-        )
-        assertFalse(
-            "the SAF post-commit eviction must not substitute an empty set for the protected keys",
-            safPath.contains("additionalProtectedAttachmentKeys = emptySet()")
+        val staged = result.getOrThrow()
+        assertTrue("the staged SAF copy must live in the cache", staged.exists())
+        assertEquals(
+            staged.absolutePath,
+            metadata.getAttachmentByKey("NEW00001")?.localCachePath
         )
     }
 }

@@ -41,17 +41,21 @@ import io.github.lionelsy.zoteroreader.data.onedrive.GraphUnauthorizedException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorAttachmentMissingException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorCopyMismatchException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorPermissionRevokedException
+import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorProbeGate
+import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorProbeOutcome
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorUnavailableException
-import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorUpdateOutcome
+import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorUpdateSnackbar
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthException
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
 import io.github.lionelsy.zoteroreader.data.onedrive.OfflineCacheProbe
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReport
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReportService
 import io.github.lionelsy.zoteroreader.data.onedrive.SafeDownloadException
-import io.github.lionelsy.zoteroreader.data.onedrive.decideLocalMirrorUpdate
 import io.github.lionelsy.zoteroreader.data.onedrive.isOfflineTruth
+import io.github.lionelsy.zoteroreader.data.onedrive.localMirrorGrantToTake
+import io.github.lionelsy.zoteroreader.data.onedrive.planLocalMirrorClear
+import io.github.lionelsy.zoteroreader.data.onedrive.probeLocalMirrorUpdate
 import io.github.lionelsy.zoteroreader.data.prefs.AppSettingsSnapshot
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
@@ -87,7 +91,7 @@ import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
 import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionGate
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
-import io.github.lionelsy.zoteroreader.ui.settings.oneDriveConfigSavedMessage
+import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
 import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
 import io.github.lionelsy.zoteroreader.sync.ClearAllStart
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
@@ -447,6 +451,13 @@ internal fun attachmentFailureIsLocalFolderProblem(error: Throwable?): Boolean =
     is LocalMirrorCopyMismatchException -> true
     else -> false
 }
+
+/**
+ * Whether the active PDF sources are folder-only: no OneDrive source is configured and the
+ * probed local folder is accessible. Shared by the reader open and the collection prefetch.
+ */
+internal fun prefetchLocalOnly(hasOneDriveSource: Boolean, hasLocalFolderSource: Boolean): Boolean =
+    !hasOneDriveSource && hasLocalFolderSource
 
 /** One action the copy-mismatch dialog can offer. */
 internal enum class LocalCopyMismatchAction {
@@ -1112,7 +1123,7 @@ class MainViewModel(
     private val clearEpoch = AtomicLong(0L)
 
     /** Monotonic id for local-folder probes so an older IO result cannot overwrite a newer one. */
-    private val localFolderProbe = AtomicLong(0L)
+    private val localFolderProbe = LocalMirrorProbeGate()
 
     /**
      * Monotonic id for offline-truth probes. Several triggers (init, settings changes, every cache
@@ -2508,7 +2519,7 @@ class MainViewModel(
         attachment: AttachmentEntity,
         reportLocalCopyMismatch: Boolean = false
     ): Result<File> {
-        val localOnly = !hasOneDriveSource() && hasLocalFolderSource()
+        val localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
         if (localOnly) {
             val manager = deps.oneDriveFiles as? OneDriveFileManager
                 ?: return Result.failure(
@@ -3207,7 +3218,7 @@ class MainViewModel(
                     protectedAttachmentKey = protectedKey,
                     // Same source decision as `resolveAttachmentFile`: a folder without a OneDrive
                     // source is the batch's only source (PrefetchReportService.localOnly).
-                    localOnly = !hasOneDriveSource() && hasLocalFolderSource(),
+                    localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
                     onProgress = onProgress
                 )
             } else {
@@ -3534,15 +3545,15 @@ class MainViewModel(
         if (rejectWhileClearing()) return
         deps.prefs.oneDriveClientId = clientId.trim().ifEmpty { null }
         deps.prefs.oneDriveBasePath = basePath
-        val trimmedMirror = localMirrorPath.trim()
-        if (trimmedMirror != deps.prefs.localStorageMirrorPath) {
-            // Saving the form must not bypass the persistable-grant check: route the folder text
-            // through the same validated path, which only persists on a real successful probe.
-            updateLocalMirrorPath(trimmedMirror)
-        }
+        val plan = planOneDriveConfigSave(
+            clientId = clientId,
+            localMirrorPath = localMirrorPath,
+            previousPath = deps.prefs.localStorageMirrorPath
+        )
+        plan.folderHandOff?.let { updateLocalMirrorPath(it) }
         // The save's own line, always after the folder hand-off. A changed folder also reports its
         // probe outcome from updateLocalMirrorPath, so that save shows the probe line plus this one.
-        emitSnackbar(deps.strings[oneDriveConfigSavedMessage(clientId.isBlank())])
+        emitSnackbar(deps.strings[plan.ownFeedbackRes])
     }
 
     /**
@@ -3558,14 +3569,13 @@ class MainViewModel(
         if (rejectWhileClearing()) return
         val trimmed = mirrorPathOrTreeUri.trim()
         val previous = deps.prefs.localStorageMirrorPath
-        val updateId = localFolderProbe.incrementAndGet()
+        val updateId = localFolderProbe.begin()
 
         if (trimmed.isEmpty()) {
-            if (previous.startsWith("content://", ignoreCase = true)) {
-                releasePersistedSafPermission(previous)
-            }
-            deps.prefs.localStorageMirrorPath = ""
-            emitSnackbar(deps.strings[R.string.viewmodel_local_folder_disabled])
+            val clear = planLocalMirrorClear(previous)
+            clear.releaseSafPath?.let { releasePersistedSafPermission(it) }
+            deps.prefs.localStorageMirrorPath = clear.persistedPath
+            emitSnackbar(deps.strings[clear.snackbarRes])
             refreshLocalFolderStatus()
             return
         }
@@ -3573,10 +3583,10 @@ class MainViewModel(
         // Take the persistable SAF grant here, not in the screen: this runs at the exact moment the
         // gate is checked, so a folder picker returning while a clear is running can never leave an
         // OS grant behind after the clear released all grants.
-        if (trimmed.startsWith("content://", ignoreCase = true)) {
+        localMirrorGrantToTake(trimmed)?.let { path ->
             runCatching {
                 application.contentResolver.takePersistableUriPermission(
-                    Uri.parse(trimmed),
+                    Uri.parse(path),
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             }.onFailure {
@@ -3585,39 +3595,46 @@ class MainViewModel(
         }
 
         viewModelScope.launch(safeCoroutineHandler) {
-            val status = withContext(Dispatchers.IO) {
-                OneDriveFileManager.checkLocalMirrorStatus(application, trimmed, deps.strings)
-            }
-            // A newer pick/clear superseded this one while the probe was running.
-            if (localFolderProbe.get() != updateId) return@launch
-            if (isClearingAllData.value) {
-                // A wipe started during the probe: its release-all step may already have run. Do
-                // not persist a path whose grant was revoked by the wipe.
-                withContext(Dispatchers.IO) { releasePersistedSafPermission(trimmed) }
-                return@launch
-            }
-            when (val outcome = decideLocalMirrorUpdate(trimmed, status, deps.strings)) {
-                is LocalMirrorUpdateOutcome.Connected -> {
-                    deps.prefs.localStorageMirrorPath = trimmed
-                    if (previous != trimmed && previous.startsWith("content://", ignoreCase = true)) {
-                        withContext(Dispatchers.IO) { releasePersistedSafPermission(previous) }
+            val result = probeLocalMirrorUpdate(
+                gate = localFolderProbe,
+                updateId = updateId,
+                requestedPath = trimmed,
+                previousPath = previous,
+                probeStatus = { path ->
+                    withContext(Dispatchers.IO) {
+                        OneDriveFileManager.checkLocalMirrorStatus(application, path, deps.strings)
                     }
-                    emitSnackbar(deps.strings[R.string.viewmodel_local_folder_connected])
-                    refreshLocalFolderStatus()
-                }
-                is LocalMirrorUpdateOutcome.Rejected -> {
-                    // Keep the previous path; never persist a folder we could not verify.
-                    SafeCrashRecorder.leaveBreadcrumb("saf_grant_rejected")
-                    emitSnackbar(
-                        message = outcome.message,
-                        actionLabel = deps.strings[R.string.viewmodel_action_reselect_folder],
-                        action = { openSettingsFor(SettingsFocus.ONEDRIVE) }
-                    )
-                    refreshLocalFolderStatus()
-                }
-                LocalMirrorUpdateOutcome.Disabled -> {
-                    deps.prefs.localStorageMirrorPath = ""
-                    emitSnackbar(deps.strings[R.string.viewmodel_local_folder_disabled_cleared])
+                },
+                releaseSafGrant = { path ->
+                    withContext(Dispatchers.IO) { releasePersistedSafPermission(path) }
+                },
+                isClearing = { isClearingAllData.value },
+                strings = deps.strings
+            )
+            when (result) {
+                LocalMirrorProbeOutcome.Superseded,
+                LocalMirrorProbeOutcome.AbortedForClear -> return@launch
+                is LocalMirrorProbeOutcome.Decided -> {
+                    val plan = result.plan
+                    plan.persistedPath?.let { deps.prefs.localStorageMirrorPath = it }
+                    plan.releasePreviousPath?.let { path ->
+                        withContext(Dispatchers.IO) { releasePersistedSafPermission(path) }
+                    }
+                    when (val snackbar = plan.snackbar) {
+                        is LocalMirrorUpdateSnackbar.Rejected -> {
+                            // Keep the previous path; never persist a folder we could not verify.
+                            SafeCrashRecorder.leaveBreadcrumb("saf_grant_rejected")
+                            emitSnackbar(
+                                message = snackbar.message,
+                                actionLabel = deps.strings[snackbar.actionLabelRes],
+                                action = { openSettingsFor(SettingsFocus.ONEDRIVE) }
+                            )
+                        }
+                        is LocalMirrorUpdateSnackbar.Connected ->
+                            emitSnackbar(deps.strings[snackbar.messageRes])
+                        is LocalMirrorUpdateSnackbar.Disabled ->
+                            emitSnackbar(deps.strings[snackbar.messageRes])
+                    }
                     refreshLocalFolderStatus()
                 }
             }
@@ -4162,7 +4179,7 @@ class MainViewModel(
      */
     private fun refreshLocalFolderStatus() {
         val path = settings.value.localStorageMirrorPath
-        val probeId = localFolderProbe.incrementAndGet()
+        val probeId = localFolderProbe.begin()
         if (path.isBlank()) {
             _localFolderStatus.value = LocalMirrorStatus.Disabled
             return
@@ -4173,7 +4190,7 @@ class MainViewModel(
                 OneDriveFileManager.checkLocalMirrorStatus(application, path, deps.strings)
             }
             // A newer probe (folder changed again) wins; an older result must not overwrite it.
-            if (localFolderProbe.get() == probeId) {
+            if (localFolderProbe.current() == probeId) {
                 _localFolderStatus.value = status
             }
         }
