@@ -652,18 +652,9 @@ fun PdfViewerScreen(
     // two-page mode. The row is mode-independent; only the mapping below depends on the spread.
     val centeredRowIndex by remember(listState) {
         derivedStateOf {
-            val layoutInfo = listState.layoutInfo
             resolveCenteredRowIndex(
                 firstVisibleItemIndex = listState.firstVisibleItemIndex,
-                viewportStartOffset = layoutInfo.viewportStartOffset,
-                viewportEndOffset = layoutInfo.viewportEndOffset,
-                visibleRows = layoutInfo.visibleItemsInfo.map { item ->
-                    PdfViewportRow(
-                        index = item.index,
-                        offset = item.offset,
-                        size = item.size
-                    )
-                }
+                layoutInfo = listState.layoutInfo
             )
         }
     }
@@ -686,8 +677,8 @@ fun PdfViewerScreen(
     LaunchedEffect(activeRenderer, currentPageIndex) {
         val renderer = activeRenderer ?: return@LaunchedEffect
         delay(METRIC_PROBE_START_DELAY_MS)
-        probeNearbyMetricsForVisiblePage(
-            centeredRowIndex = centeredRowIndex,
+        probeNearbyMetricsForListState(
+            listState = listState,
             pageCount = pageCount,
             isTwoPageSpread = effectiveTwoPageSpread,
             probeHandle = PdfPageRendererMetricProbe(renderer)

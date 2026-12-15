@@ -391,11 +391,11 @@ class PdfPageRenderer private constructor(
      * whole document. This is the synchronous part of opening: it keeps "正在打开 PDF…" short
      * even when the reader restores deep into a scanned file.
      */
-    suspend fun probeInitialPageMetrics(
-        anchorPageIndex: Int = 0,
+    internal suspend fun probeInitialPageMetrics(
+        target: PdfInitialProbeTarget,
         maxPages: Int = PDF_INITIAL_METRIC_PROBE_PAGES
     ) {
-        probeMetrics(planPageMetricProbeOrder(anchorPageIndex, pageCount, maxPages))
+        probeMetrics(planPageMetricProbeOrder(target.pageIndex, pageCount, maxPages))
     }
 
     /**
@@ -404,11 +404,11 @@ class PdfPageRenderer private constructor(
      * spent `openPage()` on cover pages the reader had already left. Pages outside the window are
      * still probed on demand by their own `PdfPageSheet` when they are composed.
      */
-    suspend fun probeNearbyPageMetrics(
-        startPageIndex: Int = 0,
+    internal suspend fun probeNearbyPageMetrics(
+        start: PdfNearbyProbeStart,
         maxPages: Int = PDF_BACKGROUND_METRIC_PROBE_PAGES
     ) {
-        probeMetrics(planPageMetricProbeOrder(startPageIndex, pageCount, maxPages))
+        probeMetrics(planPageMetricProbeOrder(start.pageIndex, pageCount, maxPages))
     }
 
     private suspend fun probeMetrics(order: List<Int>) {

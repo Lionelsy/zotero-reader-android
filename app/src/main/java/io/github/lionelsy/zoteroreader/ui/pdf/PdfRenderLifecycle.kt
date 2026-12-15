@@ -1,5 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
+import androidx.compose.foundation.lazy.LazyListState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,22 +88,60 @@ internal class PdfDocumentRenderLifecycle<R : Any>(
     }
 }
 
+/**
+ * Resolved restore/visible page for the open probe, built from the resolved landing page by the
+ * open seam.
+ */
+internal class PdfInitialProbeTarget private constructor(val pageIndex: Int) {
+    companion object {
+        internal fun fromLandingPage(initialPage: Int): PdfInitialProbeTarget =
+            PdfInitialProbeTarget(initialPage)
+    }
+}
+
+/**
+ * Resolved background-probe start page. It can only be derived from the viewport geometry so the
+ * viewer cannot hand the probe a hard-coded page.
+ */
+internal class PdfNearbyProbeStart private constructor(val pageIndex: Int) {
+    companion object {
+        internal fun fromViewport(
+            firstVisibleItemIndex: Int,
+            layoutInfo: LazyListLayoutInfo,
+            pageCount: Int,
+            isTwoPageSpread: Boolean
+        ): PdfNearbyProbeStart {
+            val centeredRowIndex = resolveCenteredRowIndex(
+                firstVisibleItemIndex = firstVisibleItemIndex,
+                layoutInfo = layoutInfo
+            )
+            return PdfNearbyProbeStart(
+                resolveCurrentPageIndex(
+                    centeredRowIndex = centeredRowIndex,
+                    pageCount = pageCount,
+                    isTwoPageSpread = isTwoPageSpread
+                )
+            )
+        }
+    }
+}
+
 /** Renderer operations the viewer's open and background-probe paths need without Android. */
 internal interface PdfMetricProbeHandle {
-    suspend fun probeInitialPageMetrics(anchorPageIndex: Int)
-    suspend fun probeNearbyPageMetrics(startPageIndex: Int)
+    suspend fun probeInitialPageMetrics(target: PdfInitialProbeTarget)
+    suspend fun probeNearbyPageMetrics(start: PdfNearbyProbeStart)
 }
 
 /** Routes the viewer's metric probes to the open [PdfPageRenderer]. */
 internal class PdfPageRendererMetricProbe(
     private val renderer: PdfPageRenderer
 ) : PdfMetricProbeHandle {
-    override suspend fun probeInitialPageMetrics(anchorPageIndex: Int) {
-        renderer.probeInitialPageMetrics(anchorPageIndex)
+    override suspend fun probeInitialPageMetrics(target: PdfInitialProbeTarget) {
+        renderer.probeInitialPageMetrics(target)
     }
 
-    override suspend fun probeNearbyPageMetrics(startPageIndex: Int) {
-        renderer.probeNearbyPageMetrics(startPageIndex = startPageIndex)
+    override suspend fun probeNearbyPageMetrics(start: PdfNearbyProbeStart) {
+        renderer.probeNearbyPageMetrics(start)
     }
 }
 
@@ -122,7 +162,11 @@ internal suspend fun <R : Any> openPdfDocumentProbingInitialPage(
     lifecycle.openDocument(
         onLoading = onLoading,
         open = open,
-        probe = { opened -> probeHandle(opened).probeInitialPageMetrics(initialPage) },
+        probe = { opened ->
+            probeHandle(opened).probeInitialPageMetrics(
+                PdfInitialProbeTarget.fromLandingPage(initialPage)
+            )
+        },
         isActive = isActive,
         onError = onError,
         onReady = onReady
@@ -299,25 +343,17 @@ internal fun planPrefetchActions(
     }
 }
 
-/** One laid-out viewer row: its item index, vertical offset and size in pixels. */
-internal data class PdfViewportRow(
-    val index: Int,
-    val offset: Int,
-    val size: Int
-)
-
 /**
  * Resolves the row covering the vertical center of the viewport, falling back to
  * [firstVisibleItemIndex] when no row is laid out yet.
  */
 internal fun resolveCenteredRowIndex(
     firstVisibleItemIndex: Int,
-    viewportStartOffset: Int,
-    viewportEndOffset: Int,
-    visibleRows: List<PdfViewportRow>
+    layoutInfo: LazyListLayoutInfo
 ): Int {
+    val visibleRows = layoutInfo.visibleItemsInfo
     if (visibleRows.isEmpty()) return firstVisibleItemIndex
-    val viewportCenter = (viewportStartOffset + viewportEndOffset) / 2
+    val viewportCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
     return visibleRows.minByOrNull { row ->
         val rowCenter = row.offset + row.size / 2
         abs(rowCenter - viewportCenter)
@@ -342,18 +378,40 @@ internal fun resolveCurrentPageIndex(
  * Background metric probing starts at the page under the viewport center instead of sweeping
  * from cover 0.
  */
-internal suspend fun probeNearbyMetricsForVisiblePage(
-    centeredRowIndex: Int,
+internal suspend fun probeNearbyMetricsForViewport(
+    firstVisibleItemIndex: Int,
+    layoutInfo: LazyListLayoutInfo,
     pageCount: Int,
     isTwoPageSpread: Boolean,
     probeHandle: PdfMetricProbeHandle
 ) {
-    val pageIndex = resolveCurrentPageIndex(
-        centeredRowIndex = centeredRowIndex,
-        pageCount = pageCount,
-        isTwoPageSpread = isTwoPageSpread
+    probeHandle.probeNearbyPageMetrics(
+        PdfNearbyProbeStart.fromViewport(
+            firstVisibleItemIndex = firstVisibleItemIndex,
+            layoutInfo = layoutInfo,
+            pageCount = pageCount,
+            isTwoPageSpread = isTwoPageSpread
+        )
     )
-    probeHandle.probeNearbyPageMetrics(startPageIndex = pageIndex)
+}
+
+/**
+ * Reads the live viewer list state into the background probe seam; the state itself is forwarded
+ * so the probe page is always derived from the layout under the viewport center.
+ */
+internal suspend fun probeNearbyMetricsForListState(
+    listState: LazyListState,
+    pageCount: Int,
+    isTwoPageSpread: Boolean,
+    probeHandle: PdfMetricProbeHandle
+) {
+    probeNearbyMetricsForViewport(
+        firstVisibleItemIndex = listState.firstVisibleItemIndex,
+        layoutInfo = listState.layoutInfo,
+        pageCount = pageCount,
+        isTwoPageSpread = isTwoPageSpread,
+        probeHandle = probeHandle
+    )
 }
 
 internal enum class PdfRenderFailureDecision { ABORT, TRIM_AND_RETRY }

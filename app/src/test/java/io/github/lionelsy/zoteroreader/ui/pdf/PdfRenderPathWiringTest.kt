@@ -1,5 +1,8 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
+import androidx.compose.foundation.lazy.LazyListItemInfo
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
+import androidx.compose.foundation.lazy.LazyListState
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -26,18 +29,34 @@ class PdfRenderPathWiringTest {
         val probedNearbyStartPages = mutableListOf<Int>()
         var closeCount = 0
 
-        override suspend fun probeInitialPageMetrics(anchorPageIndex: Int) {
+        override suspend fun probeInitialPageMetrics(target: PdfInitialProbeTarget) {
             events?.add("probe")
-            probedInitialPages += anchorPageIndex
+            probedInitialPages += target.pageIndex
         }
 
-        override suspend fun probeNearbyPageMetrics(startPageIndex: Int) {
-            probedNearbyStartPages += startPageIndex
+        override suspend fun probeNearbyPageMetrics(start: PdfNearbyProbeStart) {
+            probedNearbyStartPages += start.pageIndex
         }
 
         fun close() {
             closeCount++
         }
+    }
+
+    private class FakeListItemInfo(
+        override val index: Int,
+        override val offset: Int,
+        override val size: Int
+    ) : LazyListItemInfo {
+        override val key: Any get() = index
+    }
+
+    private class FakeLayoutInfo(
+        override val visibleItemsInfo: List<LazyListItemInfo>,
+        override val viewportStartOffset: Int,
+        override val viewportEndOffset: Int
+    ) : LazyListLayoutInfo {
+        override val totalItemsCount: Int get() = visibleItemsInfo.size
     }
 
     private class FakeNativeDocument(val pageCount: Int, val countFailure: Throwable? = null) {
@@ -137,19 +156,19 @@ class PdfRenderPathWiringTest {
     fun backgroundProbeTracksTheVisiblePageInsteadOfSweepingTheDocument() {
         val renderer = FakeRenderer()
         val rowsAroundRow2 = listOf(
-            PdfViewportRow(index = 1, offset = -500, size = 1000),
-            PdfViewportRow(index = 2, offset = 500, size = 1000),
-            PdfViewportRow(index = 3, offset = 1500, size = 1000)
+            FakeListItemInfo(index = 1, offset = -500, size = 1000),
+            FakeListItemInfo(index = 2, offset = 500, size = 1000),
+            FakeListItemInfo(index = 3, offset = 1500, size = 1000)
         )
         val rowsAroundRow3 = listOf(
-            PdfViewportRow(index = 2, offset = -500, size = 1000),
-            PdfViewportRow(index = 3, offset = 500, size = 1000),
-            PdfViewportRow(index = 4, offset = 1500, size = 1000)
+            FakeListItemInfo(index = 2, offset = -500, size = 1000),
+            FakeListItemInfo(index = 3, offset = 500, size = 1000),
+            FakeListItemInfo(index = 4, offset = 1500, size = 1000)
         )
         val rowsAroundRow5 = listOf(
-            PdfViewportRow(index = 4, offset = -500, size = 1000),
-            PdfViewportRow(index = 5, offset = 500, size = 1000),
-            PdfViewportRow(index = 6, offset = 1500, size = 1000)
+            FakeListItemInfo(index = 4, offset = -500, size = 1000),
+            FakeListItemInfo(index = 5, offset = 500, size = 1000),
+            FakeListItemInfo(index = 6, offset = 1500, size = 1000)
         )
         runBlocking {
             probeVisiblePage(renderer, rowsAroundRow2, pageCount = 10, isTwoPageSpread = false)
@@ -157,10 +176,17 @@ class PdfRenderPathWiringTest {
             probeVisiblePage(renderer, rowsAroundRow2, pageCount = 20, isTwoPageSpread = true)
             // Spread row 3 on a 6-page document clamps to the last page (5).
             probeVisiblePage(renderer, rowsAroundRow3, pageCount = 6, isTwoPageSpread = true)
+            // Before the list is laid out, the probe follows the first visible item index.
+            probeNearbyMetricsForListState(
+                listState = LazyListState(firstVisibleItemIndex = 3),
+                pageCount = 10,
+                isTwoPageSpread = false,
+                probeHandle = renderer
+            )
         }
         assertEquals(
             "background probing starts at the page under the viewport center",
-            listOf(2, 5, 4, 5),
+            listOf(2, 5, 4, 5, 3),
             renderer.probedNearbyStartPages
         )
         assertFalse(
@@ -171,18 +197,17 @@ class PdfRenderPathWiringTest {
 
     private suspend fun probeVisiblePage(
         renderer: FakeRenderer,
-        visibleRows: List<PdfViewportRow>,
+        visibleRows: List<LazyListItemInfo>,
         pageCount: Int,
         isTwoPageSpread: Boolean
     ) {
-        val centeredRowIndex = resolveCenteredRowIndex(
+        probeNearbyMetricsForViewport(
             firstVisibleItemIndex = visibleRows.first().index,
-            viewportStartOffset = 0,
-            viewportEndOffset = 1500,
-            visibleRows = visibleRows
-        )
-        probeNearbyMetricsForVisiblePage(
-            centeredRowIndex = centeredRowIndex,
+            layoutInfo = FakeLayoutInfo(
+                visibleItemsInfo = visibleRows,
+                viewportStartOffset = 0,
+                viewportEndOffset = 1500
+            ),
             pageCount = pageCount,
             isTwoPageSpread = isTwoPageSpread,
             probeHandle = renderer
