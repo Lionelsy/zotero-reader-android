@@ -1101,6 +1101,9 @@ fun MainScreen(
             val isClearingAllData by viewModel.isClearingAllData.collectAsStateWithLifecycle()
             val updateCheck by viewModel.updateCheck.collectAsStateWithLifecycle()
             val configBackupBusy by viewModel.configBackupBusy.collectAsStateWithLifecycle()
+            val settingsActions = remember(viewModel) {
+                mainSettingsActions(viewModel.settingsAccountSwitchHost())
+            }
 
             // Settings is the third full-screen overlay, so it needs the same boundary as the two
             // readers: TalkBack must not traverse the still-composed workspace behind it, and a
@@ -1119,8 +1122,8 @@ fun MainScreen(
                     keyValidationState = keyValidationState,
                     onBack = viewModel::closeSettings,
                     onValidateAndSaveZoteroKey = viewModel::validateAndSaveZoteroApiKey,
-                    onConfirmZoteroAccountSwitch = viewModel::confirmZoteroAccountSwitch,
-                    onCancelZoteroAccountSwitch = viewModel::cancelZoteroAccountSwitch,
+                    onConfirmZoteroAccountSwitch = settingsActions.onConfirmZoteroAccountSwitch,
+                    onCancelZoteroAccountSwitch = settingsActions.onCancelZoteroAccountSwitch,
                     onSyncIncremental = { viewModel.syncLibrary(forceFullSync = false) },
                     onSyncFull = { viewModel.syncLibrary(forceFullSync = true) },
                     onSaveOneDriveConfig = viewModel::saveOneDriveConfig,
@@ -1141,8 +1144,8 @@ fun MainScreen(
                     onClearAllPdfCache = viewModel::clearAllPdfCache,
                     onClearAllCredentials = viewModel::clearAllCredentials,
                     onExportConfigBackup = viewModel::exportConfigBackup,
-                    onInspectConfigBackup = viewModel::inspectConfigBackup,
-                    onApplyConfigBackup = viewModel::applyConfigBackup,
+                    onInspectConfigBackup = settingsActions.onInspectConfigBackup,
+                    onApplyConfigBackup = settingsActions.onApplyConfigBackup,
                     onCopyFeedback = viewModel::emitSnackbar,
                     onRunConfigBackupAction = viewModel::launchConfigBackupAction,
                     configBackupBusy = configBackupBusy,

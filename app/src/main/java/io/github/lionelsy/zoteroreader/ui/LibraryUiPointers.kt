@@ -1,0 +1,177 @@
+package io.github.lionelsy.zoteroreader.ui
+
+import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
+import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
+import io.github.lionelsy.zoteroreader.sync.ClearAllDataOwner
+import io.github.lionelsy.zoteroreader.sync.ClearAllStart
+import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * Every UI value that points into the current library, plus the jobs and pending sync state that
+ * belong to it. Both the account-switch reset and "clear all data" drop these so the two paths
+ * stay in step; the OneDrive browser label is cleared only by "clear all data", because a Zotero
+ * account switch does not end the Microsoft sign-in.
+ *
+ * Free of Android types, so a JVM test can drive both reset entry points and assert every pointer,
+ * the prefetch cancellation and the preserved OneDrive label.
+ */
+internal class LibraryUiPointers(
+    private val readerCoordinator: ReaderRequestCoordinator,
+    private val cancelLastReadAtWrites: () -> Unit,
+    private val cancelAttachmentDownload: (String) -> Unit,
+    initialSortOrder: ItemSortOrder
+) {
+    val pdfSession = MutableStateFlow<PdfDocumentSession?>(null)
+    val pdfSwitchProgress = MutableStateFlow<PdfSwitchProgress?>(null)
+    val failedPdfSwitchKeys = MutableStateFlow<Set<String>>(emptySet())
+    val selectedItemKey = MutableStateFlow<String?>(null)
+    val openNoteTarget = MutableStateFlow<NoteViewerTarget?>(null)
+    val prefetchState = MutableStateFlow<CollectionPrefetchState?>(null)
+    val keyValidation = MutableStateFlow<ZoteroKeyValidationUiState>(ZoteroKeyValidationUiState.Idle)
+    val oneDriveAuthBrowserLabel = MutableStateFlow<String?>(null)
+    val sortOrder = MutableStateFlow(initialSortOrder)
+
+    var activePdfSwitchJob: Job? = null
+    var activePrefetchJob: Job? = null
+    val activeOpenAttachmentJobs = HashMap<String, Job>()
+    var lastRequestedFullSync: Boolean? = null
+
+    /**
+     * Drops every pointer into the library for an account switch: the reader session, in-flight
+     * open/switch jobs, the prefetch (cancelled where it stands), pending pause writes, the
+     * selection and the failed-sync replay. The OneDrive browser label stays.
+     */
+    fun resetSelectionAndReaderSession() {
+        val request = readerCoordinator.reset()
+        activePdfSwitchJob?.cancel()
+        activePdfSwitchJob = null
+        activeOpenAttachmentJobs.values.forEach { it.cancel() }
+        activeOpenAttachmentJobs.clear()
+        request?.let { cancelAttachmentDownload(it.attachmentKey) }
+        // No offline-cache task may keep filling (or report on) a library that is about to go.
+        activePrefetchJob?.cancel()
+        activePrefetchJob = null
+        prefetchState.value = null
+        pdfSwitchProgress.value = null
+        pdfSession.value = null
+        failedPdfSwitchKeys.value = emptySet()
+        // No reading session survives the wipe: drop a pending pause write instead of letting it
+        // race the items/attachments delete.
+        cancelLastReadAtWrites()
+        selectedItemKey.value = null
+        openNoteTarget.value = null
+        // There is no failed attempt to replay after the library was wiped.
+        lastRequestedFullSync = null
+    }
+
+    /**
+     * Drops every UI pointer for "clear all data". Writers were stopped and joined before this
+     * runs, so only the handle cleanup is separate ([forgetStoppedWriters]); the clearing-specific
+     * state (pending Key state, browser label, sort order) goes too.
+     */
+    fun resetForClearAll() {
+        pdfSession.value = null
+        readerCoordinator.reset()
+        // Drop a pending pause write instead of letting it race the items/attachments delete.
+        cancelLastReadAtWrites()
+        pdfSwitchProgress.value = null
+        failedPdfSwitchKeys.value = emptySet()
+        prefetchState.value = null
+        keyValidation.value = ZoteroKeyValidationUiState.Idle
+        oneDriveAuthBrowserLabel.value = null
+        selectedItemKey.value = null
+        openNoteTarget.value = null
+        // The order preference is wiped with the library; do not keep a choice on screen that the
+        // next process will not have.
+        sortOrder.value = ItemSortOrder.DATE_ADDED_DESC
+        // There is no failed attempt to replay after the library was wiped.
+        lastRequestedFullSync = null
+    }
+
+    /** The writers joined by "clear all data" are over for good: drop their handles. */
+    fun forgetStoppedWriters() {
+        activePdfSwitchJob = null
+        activePrefetchJob = null
+        activeOpenAttachmentJobs.clear()
+    }
+}
+
+/**
+ * The ViewModel's side of "clear all data": the wipe belongs to the application-scoped owner, and
+ * this class only hands over the ViewModel's own writer stopper and resets UI state after the
+ * owner has answered. It keeps no clearing flag of its own ([isClearingAllData] is the owner's
+ * flow) and no credential wipe: the one credential wipe lives in `runClearAllWipe`.
+ */
+internal class ClearAllHandoff(
+    private val owner: ClearAllDataOwner,
+    private val clearableWriters: ClearAllWriters,
+    private val cancelDownload: (String) -> Unit,
+    private val onWritersStopped: (List<String>) -> Unit,
+    private val forgetStoppedWriters: () -> Unit,
+    private val refusedMessage: () -> String,
+    private val inProgressMessage: () -> String,
+    private val bumpClearEpoch: () -> Unit,
+    private val endOneDriveSignIn: () -> Unit,
+    private val cancelOAuthCallbacks: () -> Unit,
+    private val resetLibraryPointers: () -> Unit,
+    private val emitSnackbar: (String) -> Unit
+) {
+    /** The clearing state is the application's, so a ViewModel recreated mid-wipe is locked too. */
+    val isClearingAllData: StateFlow<Boolean> = owner.isRunning
+
+    /**
+     * "Clear all data": asks the application owner first, passing this ViewModel's writer stopper
+     * so the wipe joins them before touching storage. A refused start only reports why and leaves
+     * the screen and any sign-in exactly as they were.
+     */
+    fun clearAllCredentials() {
+        // Single entry point: a second tap (or a queued dialog confirm) while a wipe runs must not
+        // queue another.
+        if (owner.isRunning.value) return
+        val started = owner.start(stopWriters = ::stopViewModelWritersForWipe)
+        if (started == ClearAllStart.PENDING_FLAG_NOT_SAVED) {
+            emitSnackbar(refusedMessage())
+            return
+        }
+        // Tell the user at once: stopping a blocking download can take longer than a frame, and
+        // from now on every other action is refused with this same message. (ALREADY_RUNNING is
+        // excluded by the check above; the outcome arrives through [takeUnreportedOutcome].)
+        if (started == ClearAllStart.STARTED) {
+            emitSnackbar(inProgressMessage())
+        }
+        // Freeze new work for the whole window and bump the generation: a completion whose
+        // generation is no longer current is discarded even if cancellation did not interrupt
+        // its blocking section.
+        bumpClearEpoch()
+        endOneDriveSignIn()
+        // The app-level OAuth exchange is invisible to the writer registry: cancel it now. The
+        // wipe awaits it before clearing credentials, so its last write lands before the wipe.
+        cancelOAuthCallbacks()
+        // Drop every UI pointer immediately, not after the writer join: the reader must stop
+        // showing a file that is about to be deleted, and no late callback may put these values
+        // back (all of them check the generation that was just bumped).
+        resetLibraryPointers()
+    }
+
+    /** The outcome of the wipe that has not been shown yet, consumed exactly once by the owner. */
+    fun takeUnreportedOutcome(): ClearAllWipeOutcome? = owner.takeUnreportedOutcome()
+
+    /**
+     * Stops every ViewModel writer before anything persistent is wiped, in the wipe's own scope.
+     * `stopAll` cancels and then JOINs: a blocking call cannot be interrupted, but waiting for it
+     * guarantees its write happened before the wipe, so the wipe removes it instead of racing it.
+     */
+    private suspend fun stopViewModelWritersForWipe() {
+        val stoppedWriters = clearableWriters.stopAll { attachmentKey ->
+            cancelDownload(attachmentKey)
+        }
+        if (stoppedWriters.isNotEmpty()) {
+            onWritersStopped(stoppedWriters)
+        }
+        // The joined jobs are over for good.
+        forgetStoppedWriters()
+    }
+}

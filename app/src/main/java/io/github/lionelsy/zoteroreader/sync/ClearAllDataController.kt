@@ -208,6 +208,31 @@ class SharedPrefsClearAllPendingMarker(private val prefs: SharedPreferences) : C
 }
 
 /**
+ * The owner of the wipe as the ViewModel sees it: the application-scoped controller in production
+ * and a recording fake in a JVM test.
+ */
+internal interface ClearAllDataOwner {
+    /** True from the moment the note is on disk until the wipe has run to its end. */
+    val isRunning: StateFlow<Boolean>
+
+    /** Starts a wipe; [stopWriters] runs first, in the wipe's own scope. */
+    fun start(stopWriters: suspend () -> Unit = {}): ClearAllStart
+
+    /** The outcome of the wipe that has not been shown yet, and forgets it; null when none. */
+    fun takeUnreportedOutcome(): ClearAllWipeOutcome?
+}
+
+/** Adapts the public controller to the internal owner view without exposing the interface publicly. */
+internal fun ClearAllDataController.asClearAllDataOwner(): ClearAllDataOwner =
+    object : ClearAllDataOwner {
+        override val isRunning: StateFlow<Boolean> get() = this@asClearAllDataOwner.isRunning
+        override fun start(stopWriters: suspend () -> Unit): ClearAllStart =
+            this@asClearAllDataOwner.start(stopWriters)
+        override fun takeUnreportedOutcome(): ClearAllWipeOutcome? =
+            this@asClearAllDataOwner.takeUnreportedOutcome()
+    }
+
+/**
  * Owner of the "clear all data" wipe, for the whole process.
  *
  * The wipe used to run in the ViewModel's scope, so it died with the Activity that asked for it

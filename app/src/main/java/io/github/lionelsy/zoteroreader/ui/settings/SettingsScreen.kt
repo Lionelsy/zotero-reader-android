@@ -149,9 +149,6 @@ import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
 import io.github.lionelsy.zoteroreader.data.prefs.AppSettingsSnapshot
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
-import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountLabel
-import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitch
-import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.domain.AppLanguage
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.CacheStats
@@ -2593,27 +2590,19 @@ fun SettingsScreen(
     // The account being replaced is read from the pending state, not from the live settings: the
     // text stays on the pair of accounts the user is being asked about, and the consent is only
     // honoured while that is still the configured account.
-    val pendingZoteroAccountSwitch =
-        keyValidationState as? ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation
-    if (pendingZoteroAccountSwitch != null) {
-        val strings = rememberAppStrings()
-        val pendingInfo = pendingZoteroAccountSwitch.keyInfo
-        ZoteroAccountSwitchDialog(
-            title = stringResource(R.string.data_zotero_account_switch_key_confirm_title),
-            message = ZoteroAccountSwitchCopy.keyConfirmation(
-                ZoteroAccountSwitch(
-                    current = ZoteroAccountLabel(
-                        pendingZoteroAccountSwitch.currentUserId,
-                        pendingZoteroAccountSwitch.currentUsername
-                    ),
-                    incoming = ZoteroAccountLabel(pendingInfo.userId, pendingInfo.username)
-                ),
-                strings = strings
-            ),
-            confirmLabel = stringResource(R.string.data_zotero_account_switch_key_confirm_action),
-            enabled = !busy,
+    val keySwitchDialog = zoteroKeySwitchDialogState(keyValidationState, busy, appStrings)
+    if (keySwitchDialog != null) {
+        val keySwitchActions = zoteroKeySwitchDialogActions(
             onConfirm = onConfirmZoteroAccountSwitch,
             onCancel = onCancelZoteroAccountSwitch
+        )
+        ZoteroAccountSwitchDialog(
+            title = stringResource(R.string.data_zotero_account_switch_key_confirm_title),
+            message = keySwitchDialog.message,
+            confirmLabel = stringResource(R.string.data_zotero_account_switch_key_confirm_action),
+            enabled = keySwitchDialog.confirmEnabled,
+            onConfirm = keySwitchActions.onConfirm,
+            onCancel = keySwitchActions.onCancel
         )
     }
 
@@ -3584,8 +3573,6 @@ private fun editorialTextFieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow
 )
 
-private enum class ConfigBackupMode { EXPORT, IMPORT }
-
 /**
  * Portable encrypted backup for the credentials that a normal app update preserves but an
  * uninstall, a signature change or "clear all data" destroys. The library is not included: it is
@@ -3617,7 +3604,7 @@ private fun ConfigBackupCard(
         launchAction ?: { block -> scope.launch { block() } }
     val strings = rememberAppStrings()
 
-    var mode by remember { mutableStateOf<ConfigBackupMode?>(null) }
+    var backupUiState by remember { mutableStateOf(ConfigBackupImportUiState()) }
     var passphrase by remember { mutableStateOf("") }
     var confirmPassphrase by remember { mutableStateOf("") }
     // Whether the export carries the local reading progress. Not persisted: every export dialog
@@ -3629,9 +3616,6 @@ private fun ConfigBackupCard(
     var workingLabel by remember { mutableStateOf(strings[R.string.settings_backup_working_checking]) }
     var pendingExportPassphrase by remember { mutableStateOf<CharArray?>(null) }
     var pendingImportBytes by remember { mutableStateOf<ByteArray?>(null) }
-    // Step 1 is done and the backup belongs to another Zotero account: the decrypted plan waits
-    // here for the user's answer. It is dropped on cancel and before the apply runs.
-    var pendingAccountSwitch by remember { mutableStateOf<ConfigBackupImportPlan?>(null) }
 
     val createDocument = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(ConfigBackupManager.MIME_TYPE)
@@ -3716,7 +3700,7 @@ private fun ConfigBackupCard(
                 passphrase = ""
                 confirmPassphrase = ""
                 backupError = null
-                mode = ConfigBackupMode.IMPORT
+                backupUiState = backupUiState.openMode(ConfigBackupMode.IMPORT)
             }.onFailure {
                 onFeedback(
                     strings.format(
@@ -3730,25 +3714,23 @@ private fun ConfigBackupCard(
 
     fun closeDialog() {
         if (working) return
-        mode = null
+        backupUiState = backupUiState.closeDialog()
         passphrase = ""
         confirmPassphrase = ""
         backupError = null
         pendingImportBytes = null
-        // Dropping the decrypted plan is all a cancelled import needs: step 1 wrote nothing.
-        pendingAccountSwitch = null
     }
 
     /** Step 2. Replaces both dialogs with the progress row while it runs and reports the result. */
     suspend fun applyImport(plan: ConfigBackupImportPlan, confirmedAccountSwitch: Boolean) {
-        pendingAccountSwitch = null
+        backupUiState = backupUiState.beginApply()
         working = true
         workingLabel = strings[R.string.settings_backup_restoring]
         backupError = null
         val result = onApply(plan, confirmedAccountSwitch)
         working = false
         result.onSuccess { message ->
-            mode = null
+            backupUiState = backupUiState.applySucceeded()
             pendingImportBytes = null
             passphrase = ""
             confirmPassphrase = ""
@@ -3807,7 +3789,7 @@ private fun ConfigBackupCard(
                             confirmPassphrase = ""
                             includeProgress = true
                             backupError = null
-                            mode = ConfigBackupMode.EXPORT
+                            backupUiState = backupUiState.openMode(ConfigBackupMode.EXPORT)
                         }
                     )
                     BackupActionButton(
@@ -3833,7 +3815,7 @@ private fun ConfigBackupCard(
                             confirmPassphrase = ""
                             includeProgress = true
                             backupError = null
-                            mode = ConfigBackupMode.EXPORT
+                            backupUiState = backupUiState.openMode(ConfigBackupMode.EXPORT)
                         }
                     )
                     BackupActionButton(
@@ -3861,18 +3843,27 @@ private fun ConfigBackupCard(
 
     // A backup from another Zotero account takes the place of the import dialog until the user
     // decides. Nothing has been written at this point, so cancelling really changes nothing.
-    val accountSwitch = pendingAccountSwitch
-    if (accountSwitch?.accountSwitchConfirmation != null) {
+    val mode = backupUiState.mode
+    val accountSwitch = backupUiState.pendingAccountSwitch
+    val backupPrompt = backupUiState.prompt
+    if (backupPrompt is ConfigBackupDialogPrompt.AccountSwitchConfirmation) {
         ZoteroAccountSwitchDialog(
             title = stringResource(R.string.data_zotero_account_switch_import_confirm_title),
-            message = accountSwitch.accountSwitchConfirmation.orEmpty(),
+            message = backupPrompt.message,
             confirmLabel = stringResource(R.string.data_zotero_account_switch_import_confirm_action),
             enabled = enabled,
             onConfirm = {
-                runAction { applyImport(accountSwitch, confirmedAccountSwitch = true) }
+                val confirmed = backupUiState.confirmAccountSwitch()
+                backupUiState = confirmed.state
+                val apply = confirmed.decision as? ConfigBackupImportDecision.Apply
+                if (apply != null) {
+                    runAction {
+                        applyImport(apply.plan, confirmedAccountSwitch = apply.confirmedAccountSwitch)
+                    }
+                }
             },
             onCancel = {
-                pendingAccountSwitch = null
+                backupUiState = backupUiState.cancelAccountSwitch().state
                 closeDialog()
                 onFeedback(strings[R.string.data_zotero_account_switch_import_cancelled])
             }
@@ -4057,7 +4048,7 @@ private fun ConfigBackupCard(
                             }
                             pendingExportPassphrase = pass.toCharArray()
                             pendingExportIncludeProgress = includeProgress
-                            mode = null
+                            backupUiState = backupUiState.hideMode()
                             passphrase = ""
                             confirmPassphrase = ""
                             backupError = null
@@ -4078,14 +4069,19 @@ private fun ConfigBackupCard(
                                 val inspected = onInspect(bytes, chars)
                                 chars.fill('\u0000')
                                 inspected.onSuccess { plan ->
-                                    if (plan.accountSwitchConfirmation != null) {
-                                        pendingAccountSwitch = plan
-                                        working = false
-                                        // The passphrase is no longer needed: step 2 works on
-                                        // the decrypted plan.
-                                        passphrase = ""
-                                    } else {
-                                        applyImport(plan, confirmedAccountSwitch = false)
+                                    val transition = backupUiState.afterInspection(plan)
+                                    backupUiState = transition.state
+                                    when (val decision = transition.decision) {
+                                        ConfigBackupImportDecision.AwaitingConfirmation -> {
+                                            working = false
+                                            // The passphrase is no longer needed: step 2 works on
+                                            // the decrypted plan.
+                                            passphrase = ""
+                                        }
+                                        is ConfigBackupImportDecision.Apply ->
+                                            applyImport(decision.plan, decision.confirmedAccountSwitch)
+                                        ConfigBackupImportDecision.Cancelled -> Unit
+                                        null -> Unit
                                     }
                                 }.onFailure {
                                     working = false

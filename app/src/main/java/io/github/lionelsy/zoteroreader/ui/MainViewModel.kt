@@ -29,13 +29,9 @@ import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.db.TagWithCount
-import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupException
-import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportEffects
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportOutcome
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
-import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportStep
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
-import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressConfigBackup
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadStateSynchronizer
 import io.github.lionelsy.zoteroreader.data.onedrive.GraphUnauthorizedException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorAttachmentMissingException
@@ -71,7 +67,6 @@ import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
-import io.github.lionelsy.zoteroreader.domain.ZoteroKeySaveOutcome
 import io.github.lionelsy.zoteroreader.ui.list.ListLoadGate
 import io.github.lionelsy.zoteroreader.ui.list.ListSource
 import io.github.lionelsy.zoteroreader.ui.list.Preordered
@@ -93,8 +88,8 @@ import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionGate
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
 import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
-import io.github.lionelsy.zoteroreader.sync.ClearAllStart
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
+import io.github.lionelsy.zoteroreader.sync.asClearAllDataOwner
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.SecretRedactor
@@ -1018,6 +1013,20 @@ class MainViewModel(
         write = { itemKey, timestamp -> persistItemLastReadAt(itemKey, timestamp) }
     )
 
+    /**
+     * Single owner of the in-flight open/switch request. Only the request returned by
+     * [ReaderRequestCoordinator.begin] may commit a session or write [PdfSwitchProgress].
+     */
+    private val readerCoordinator = ReaderRequestCoordinator()
+
+    /** Every UI value that points into the current library; reset by both clear paths. */
+    private val pointers = LibraryUiPointers(
+        readerCoordinator = readerCoordinator,
+        cancelLastReadAtWrites = lastReadAtWrites::cancel,
+        cancelAttachmentDownload = { attachmentKey -> deps.oneDriveFiles.cancelDownload(attachmentKey) },
+        initialSortOrder = deps.prefs.itemSortOrder
+    )
+
     private val safeCoroutineHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable !is CancellationException) {
             SafeCrashRecorder.recordNonFatal("viewmodel_coroutine", throwable)
@@ -1037,8 +1046,8 @@ class MainViewModel(
 
     // The order the user picked survives process death; the preference reads back the default
     // when nothing is stored or the stored name is unknown.
-    private val _sortOrder = MutableStateFlow(deps.prefs.itemSortOrder)
-    val sortOrder: StateFlow<ItemSortOrder> = _sortOrder.asStateFlow()
+    private val _sortOrder: MutableStateFlow<ItemSortOrder> get() = pointers.sortOrder
+    val sortOrder: StateFlow<ItemSortOrder> = pointers.sortOrder.asStateFlow()
 
     private val _tagFilterQuery = MutableStateFlow("")
     val tagFilterQuery: StateFlow<String> = _tagFilterQuery.asStateFlow()
@@ -1051,8 +1060,8 @@ class MainViewModel(
     private val _expandedCollectionKeys = MutableStateFlow<Set<String>>(emptySet())
     val expandedCollectionKeys: StateFlow<Set<String>> = _expandedCollectionKeys.asStateFlow()
 
-    private val _selectedItemKey = MutableStateFlow<String?>(null)
-    val selectedItemKey: StateFlow<String?> = _selectedItemKey.asStateFlow()
+    private val _selectedItemKey: MutableStateFlow<String?> get() = pointers.selectedItemKey
+    val selectedItemKey: StateFlow<String?> = pointers.selectedItemKey.asStateFlow()
 
     private val _showSettings = MutableStateFlow(false)
     val showSettings: StateFlow<Boolean> = _showSettings.asStateFlow()
@@ -1060,11 +1069,11 @@ class MainViewModel(
     private val _isSidebarVisibleOnExpanded = MutableStateFlow(true)
     val isSidebarVisibleOnExpanded: StateFlow<Boolean> = _isSidebarVisibleOnExpanded.asStateFlow()
 
-    private val _openNoteTarget = MutableStateFlow<NoteViewerTarget?>(null)
-    val openNoteTarget: StateFlow<NoteViewerTarget?> = _openNoteTarget.asStateFlow()
+    private val _openNoteTarget: MutableStateFlow<NoteViewerTarget?> get() = pointers.openNoteTarget
+    val openNoteTarget: StateFlow<NoteViewerTarget?> = pointers.openNoteTarget.asStateFlow()
 
-    private val _pdfSession = MutableStateFlow<PdfDocumentSession?>(null)
-    private val _pdfSwitchProgress = MutableStateFlow<PdfSwitchProgress?>(null)
+    private val _pdfSession: MutableStateFlow<PdfDocumentSession?> get() = pointers.pdfSession
+    private val _pdfSwitchProgress: MutableStateFlow<PdfSwitchProgress?> get() = pointers.pdfSwitchProgress
 
     /**
      * The local-copy mismatch the reader's open is waiting on. Null unless a reader open just
@@ -1087,14 +1096,8 @@ class MainViewModel(
      * "下载中" pending state immediately, and the PDF list can show "下载失败" instead of leaving
      * the row non-selectable until the 10-second timeout.
      */
-    private val _failedPdfSwitchKeys = MutableStateFlow<Set<String>>(emptySet())
-    val failedPdfSwitchKeys: StateFlow<Set<String>> = _failedPdfSwitchKeys.asStateFlow()
-
-    /**
-     * Single owner of the in-flight open/switch request. Only the request returned by
-     * [ReaderRequestCoordinator.begin] may commit a session or write [PdfSwitchProgress].
-     */
-    private val readerCoordinator = ReaderRequestCoordinator()
+    private val _failedPdfSwitchKeys: MutableStateFlow<Set<String>> get() = pointers.failedPdfSwitchKeys
+    val failedPdfSwitchKeys: StateFlow<Set<String>> = pointers.failedPdfSwitchKeys.asStateFlow()
 
     /**
      * Real local-folder readability, probed on IO. `Checking` is the honest state while the probe
@@ -1120,11 +1123,11 @@ class MainViewModel(
     private val _offlineItemKeys = MutableStateFlow<Set<String>>(emptySet())
     val offlineItemKeys: StateFlow<Set<String>> = _offlineItemKeys.asStateFlow()
 
-    private val _prefetchState = MutableStateFlow<CollectionPrefetchState?>(null)
-    val prefetchState: StateFlow<CollectionPrefetchState?> = _prefetchState.asStateFlow()
+    private val _prefetchState: MutableStateFlow<CollectionPrefetchState?> get() = pointers.prefetchState
+    val prefetchState: StateFlow<CollectionPrefetchState?> = pointers.prefetchState.asStateFlow()
 
-    private val _zoteroKeyValidation = MutableStateFlow<ZoteroKeyValidationUiState>(ZoteroKeyValidationUiState.Idle)
-    val zoteroKeyValidation: StateFlow<ZoteroKeyValidationUiState> = _zoteroKeyValidation.asStateFlow()
+    private val _zoteroKeyValidation: MutableStateFlow<ZoteroKeyValidationUiState> get() = pointers.keyValidation
+    val zoteroKeyValidation: StateFlow<ZoteroKeyValidationUiState> = pointers.keyValidation.asStateFlow()
 
     // Starts from defaults instead of reading `deps.prefs` during construction: the ViewModel is
     // created before the first frame and the Keystore-backed prefs are warmed up on an IO thread.
@@ -1148,8 +1151,8 @@ class MainViewModel(
     private val _oneDriveSignInPending = MutableStateFlow(false)
     val oneDriveSignInPending: StateFlow<Boolean> = _oneDriveSignInPending.asStateFlow()
 
-    private val _oneDriveAuthBrowserLabel = MutableStateFlow<String?>(null)
-    val oneDriveAuthBrowserLabel: StateFlow<String?> = _oneDriveAuthBrowserLabel.asStateFlow()
+    private val _oneDriveAuthBrowserLabel: MutableStateFlow<String?> get() = pointers.oneDriveAuthBrowserLabel
+    val oneDriveAuthBrowserLabel: StateFlow<String?> = pointers.oneDriveAuthBrowserLabel.asStateFlow()
 
     private var signInExpiryPollJob: Job? = null
 
@@ -1200,7 +1203,60 @@ class MainViewModel(
      * pull and a failed routine pull stays incremental. After a process restart it is null, and
      * the repository's persisted record is what keeps a full pull a full pull.
      */
-    private var lastRequestedFullSync: Boolean? = null
+    private var lastRequestedFullSync: Boolean?
+        get() = pointers.lastRequestedFullSync
+        set(value) { pointers.lastRequestedFullSync = value }
+
+    private var activePdfSwitchJob: Job?
+        get() = pointers.activePdfSwitchJob
+        set(value) { pointers.activePdfSwitchJob = value }
+    private var activePrefetchJob: Job?
+        get() = pointers.activePrefetchJob
+        set(value) { pointers.activePrefetchJob = value }
+    private val activeOpenAttachmentJobs: HashMap<String, Job>
+        get() = pointers.activeOpenAttachmentJobs
+
+    /**
+     * Landing page of the open in flight per attachment key ([OpenLandingPage]). Entered and left
+     * together with [activeOpenAttachmentJobs]; main dispatcher only.
+     */
+    private val activeOpenLandingPages = HashMap<String, OpenLandingPage>()
+
+    private val clearAllHandoff = ClearAllHandoff(
+        owner = application.clearAllData.asClearAllDataOwner(),
+        clearableWriters = clearableWriters,
+        cancelDownload = { attachmentKey -> deps.oneDriveFiles.cancelDownload(attachmentKey) },
+        onWritersStopped = { stoppedWriters ->
+            runCatching {
+                SafeCrashRecorder.leaveBreadcrumb("clear_all_stopped=${stoppedWriters.size}")
+            }
+        },
+        forgetStoppedWriters = {
+            pointers.forgetStoppedWriters()
+            activeOpenLandingPages.clear()
+        },
+        refusedMessage = { deps.strings[R.string.viewmodel_clear_start_refused] },
+        inProgressMessage = { deps.strings[R.string.viewmodel_clearing_in_progress] },
+        bumpClearEpoch = { clearEpoch.incrementAndGet() },
+        endOneDriveSignIn = { endOneDriveSignInPending() },
+        cancelOAuthCallbacks = { application.cancelOAuthCallbacks() },
+        resetLibraryPointers = { pointers.resetForClearAll() },
+        emitSnackbar = { message -> emitSnackbar(message) }
+    )
+
+    private val keyChange = ZoteroKeyChangeController(
+        state = { _zoteroKeyValidation.value },
+        setState = { _zoteroKeyValidation.value = it },
+        verifyApiKey = { key -> deps.zoteroSync.verifyApiKey(key) },
+        saveVerifiedApiKey = { info, confirmedSwitchFromUserId ->
+            deps.zoteroSync.saveVerifiedApiKey(info, confirmedSwitchFromUserId)
+        },
+        resetSelectionAndReaderSession = { resetSelectionAndReaderSession() },
+        isStaleEpoch = { startedEpoch -> isStaleClearEpoch(startedEpoch) },
+        strings = deps.strings,
+        onSaved = { info, switchedAccount -> onZoteroApiKeySaved(info, switchedAccount) },
+        onError = { error -> showZoteroKeyError(error) }
+    )
 
     /**
      * True from the moment "clear all" starts until the database/vault wipe completes. The sync
@@ -1211,17 +1267,7 @@ class MainViewModel(
      * the wipe outlives the Activity that asked for it, so a ViewModel recreated mid-wipe is locked
      * too.
      */
-    val isClearingAllData: StateFlow<Boolean> = application.clearAllData.isRunning
-
-    private var activePdfSwitchJob: Job? = null
-    private var activePrefetchJob: Job? = null
-    private val activeOpenAttachmentJobs = HashMap<String, Job>()
-
-    /**
-     * Landing page of the open in flight per attachment key ([OpenLandingPage]). Entered and left
-     * together with [activeOpenAttachmentJobs]; main dispatcher only.
-     */
-    private val activeOpenLandingPages = HashMap<String, OpenLandingPage>()
+    val isClearingAllData: StateFlow<Boolean> = clearAllHandoff.isClearingAllData
 
     // -------------------------------------------------------------------------
     // Reactive Flows from Preferences, Services & Room
@@ -3342,70 +3388,21 @@ class MainViewModel(
         }
         val startedEpoch = clearEpoch.get()
         launchClearableWriter(name = "zotero-key-validation") {
-            _zoteroKeyValidation.value = ZoteroKeyValidationUiState.Validating(
-                deps.strings[R.string.viewmodel_zotero_key_validating]
-            )
             // Step 1 only asks Zotero whose Key this is; it writes nothing. The repository persists
-            // a Key inside the save call below (a clear joins this writer before wiping, so the Key
+            // a Key inside the save call (a clear joins this writer before wiping, so the Key
             // is deleted even if a result is discarded), never during the check.
-            val verified = deps.zoteroSync.verifyApiKey(key)
-            verified.onSuccess { info ->
-                if (isStaleClearEpoch(startedEpoch)) return@onSuccess
-                // Same account, or no account configured yet: nothing of another user can be lost,
-                // so the Key is stored right away. A Key from another account comes back from the
-                // repository as "confirmation required" and is then only held, not saved.
-                storeZoteroApiKey(info, confirmedSwitchFromUserId = null, startedEpoch = startedEpoch)
-            }.onFailure { error ->
-                if (isStaleClearEpoch(startedEpoch)) return@onFailure
-                showZoteroKeyError(error)
-            }
+            keyChange.verifyAndSave(key, startedEpoch)
         }
     }
 
     /**
      * Step 2 of a Key change: stores a Key [ZoteroSyncService.verifyApiKey] accepted.
      *
-     * [confirmedSwitchFromUserId] is the account the user agreed to replace, or null when they
-     * have not agreed to anything. The repository honours the consent only while that is still the
-     * configured account, so it can only ever apply to the switch the user was shown.
+     * [ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation.currentUserId] is the account
+     * the user agreed to replace, or null when they have not agreed to anything. The repository
+     * honours the consent only while that is still the configured account, so it can only ever
+     * apply to the switch the user was shown.
      */
-    private suspend fun storeZoteroApiKey(
-        info: ZoteroKeyInfo,
-        confirmedSwitchFromUserId: String?,
-        startedEpoch: Long
-    ) {
-        val result = deps.zoteroSync.saveVerifiedApiKey(info, confirmedSwitchFromUserId)
-        if (isStaleClearEpoch(startedEpoch)) return
-        result.onSuccess { outcome ->
-            if (isStaleClearEpoch(startedEpoch)) return@onSuccess
-            when (outcome) {
-                is ZoteroKeySaveOutcome.ConfirmationRequired -> {
-                    if (confirmedSwitchFromUserId == null) {
-                        // Not stored, library intact: the Key waits in the UI state for the user's
-                        // answer, together with the account that answer would replace.
-                        _zoteroKeyValidation.value =
-                            ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation(
-                                keyInfo = info,
-                                currentUserId = outcome.currentUserId.orEmpty(),
-                                currentUsername = outcome.currentUsername
-                            )
-                    } else {
-                        // The user agreed to replace one specific account, and the configured one
-                        // is no longer it: the consent is not theirs to spend, so nothing was saved.
-                        _zoteroKeyValidation.value = ZoteroKeyValidationUiState.Error(
-                            deps.strings[R.string.data_zotero_account_switch_key_confirmation_outdated]
-                        )
-                    }
-                }
-                is ZoteroKeySaveOutcome.Saved ->
-                    onZoteroApiKeySaved(outcome.info, switchedAccount = outcome.switchedAccount)
-            }
-        }.onFailure { error ->
-            if (isStaleClearEpoch(startedEpoch)) return@onFailure
-            showZoteroKeyError(error)
-        }
-    }
-
     private fun onZoteroApiKeySaved(info: ZoteroKeyInfo, switchedAccount: Boolean) {
         _zoteroKeyValidation.value = ZoteroKeyValidationUiState.Success(
             userId = info.userId,
@@ -3468,15 +3465,7 @@ class MainViewModel(
         }
         val startedEpoch = clearEpoch.get()
         launchClearableWriter(name = "zotero-key-save") {
-            _zoteroKeyValidation.value = ZoteroKeyValidationUiState.Validating(
-                deps.strings[R.string.viewmodel_zotero_key_switching_account]
-            )
-            resetSelectionAndReaderSession()
-            storeZoteroApiKey(
-                pending.keyInfo,
-                confirmedSwitchFromUserId = pending.currentUserId,
-                startedEpoch = startedEpoch
-            )
+            keyChange.confirmSwitch(pending, startedEpoch)
         }
     }
 
@@ -3486,11 +3475,9 @@ class MainViewModel(
      * were.
      */
     fun cancelZoteroAccountSwitch() {
-        if (_zoteroKeyValidation.value !is ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation) {
-            return
+        if (keyChange.cancelSwitch()) {
+            emitSnackbar(deps.strings[R.string.data_zotero_account_switch_key_change_cancelled])
         }
-        _zoteroKeyValidation.value = ZoteroKeyValidationUiState.Idle
-        emitSnackbar(deps.strings[R.string.data_zotero_account_switch_key_change_cancelled])
     }
 
     fun syncLibrary(forceFullSync: Boolean = false) {
@@ -3749,41 +3736,25 @@ class MainViewModel(
         if (isClearingAllData.value) {
             return Result.failure(IllegalStateException(deps.strings[R.string.viewmodel_clearing_in_progress]))
         }
-        return withContext(Dispatchers.Default) {
-            runCatching {
-                val progress = if (includeReadingProgress) captureReadingProgress() else null
-                ConfigBackupManager.encode(
-                    ConfigBackupManager.capture(deps.prefs, progress = progress),
-                    passphrase,
-                    deps.strings
-                )
-            }
-        }
-    }
-
-    /**
-     * Reads the rows behind the optional progress section. A large library is thousands of rows,
-     * so the queries run on [Dispatchers.IO]. Their failure is wrapped in a user-facing message and
-     * rethrown: an export must not quietly drop the progress it was asked to include.
-     */
-    private suspend fun captureReadingProgress(): ReadingProgressConfigBackup =
-        withContext(Dispatchers.IO) {
-            try {
+        val export = ConfigBackupExport(
+            capture = { progress ->
+                ConfigBackupManager.capture(deps.prefs, progress = progress)
+            },
+            encode = { payload ->
+                ConfigBackupManager.encode(payload, passphrase, deps.strings)
+            },
+            readProgress = {
                 ConfigBackupManager.readingProgress(
                     items = libraryDao.getItemsWithReadTimestamps(),
                     attachments = libraryDao.getAttachmentsWithReadingPosition(),
                     collapsedCollectionKeys = deps.prefs.collapsedCollectionKeys,
                     pinnedCollectionKeys = deps.prefs.pinnedCollectionKeys
                 )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                throw ConfigBackupException(
-                    deps.strings[R.string.settings_backup_progress_read_failed],
-                    e
-                )
-            }
-        }
+            },
+            strings = deps.strings
+        )
+        return export.export(includeReadingProgress)
+    }
 
     /**
      * Step 1 of an import: decrypts the backup and works out what applying it would do, compared
@@ -3799,15 +3770,31 @@ class MainViewModel(
         configImportBlockReason()?.let { return Result.failure(IllegalStateException(it)) }
         return withContext(Dispatchers.Default) {
             runCatching {
-                ConfigBackupManager.planImport(
-                    currentUserId = deps.prefs.zoteroUserId,
-                    currentUsername = deps.prefs.zoteroUsername,
-                    payload = ConfigBackupManager.decode(bytes, passphrase, deps.strings),
-                    strings = deps.strings
-                )
+                configBackupImportFlow().inspect(bytes, passphrase)
             }
         }
     }
+
+    /** The ViewModel's listener/effect wiring for an import, bound to this instance's state. */
+    private fun configBackupImportFlow(): ConfigBackupImportFlow = ConfigBackupImportFlow(
+        currentUserId = { deps.prefs.zoteroUserId },
+        currentUsername = { deps.prefs.zoteroUsername },
+        prefs = deps.prefs,
+        oneDriveAuth = deps.oneDriveAuth,
+        readingProgressRestore = application.readingProgressRestore,
+        onGroupsApplied = { collapsed, pinned ->
+            // The preferences are already written; the sidebar must show the union without
+            // waiting for the next process start.
+            _collapsedCollectionKeys.value = collapsed
+            _pinnedCollectionKeys.value = pinned
+        },
+        signOutOneDrive = {
+            endOneDriveSignInPending()
+            deps.oneDriveAuth.signOut()
+        },
+        clearPreviousAccountData = { dropPreviousAccountLocalData() },
+        strings = deps.strings
+    )
 
     /**
      * Step 2 of an import: applies a plan from [inspectConfigBackup]. [confirmedAccountSwitch] must
@@ -3830,37 +3817,8 @@ class MainViewModel(
         if (callerJob != null) clearableWriters.track("config-backup-import", callerJob)
         try {
             return withContext(Dispatchers.Default) {
-                val step = ConfigBackupImportStep(
-                    currentUserId = { deps.prefs.zoteroUserId },
-                    currentUsername = { deps.prefs.zoteroUsername },
-                    effects = ConfigBackupImportEffects(
-                        clearPreviousAccountData = { dropPreviousAccountLocalData() },
-                        signOutOneDrive = {
-                            endOneDriveSignInPending()
-                            deps.oneDriveAuth.signOut()
-                        },
-                        writeConfiguration = {
-                            ConfigBackupManager.apply(deps.prefs, plan.payload, deps.strings)
-                        },
-                        adoptRestoredOneDriveSession = { write ->
-                            deps.oneDriveAuth.adoptRestoredSession(write)
-                        },
-                        restoreReadingProgress = {
-                            application.readingProgressRestore.restore(
-                                progress = plan.payload.progress,
-                                backupUserId = plan.payload.zotero?.userId
-                            ) { collapsed, pinned ->
-                                // The preferences are already written; the sidebar must show the
-                                // union without waiting for the next process start.
-                                _collapsedCollectionKeys.value = collapsed
-                                _pinnedCollectionKeys.value = pinned
-                            }
-                        }
-                    ),
-                    strings = deps.strings
-                )
                 runCatching {
-                    val outcome = step.apply(plan, confirmedAccountSwitch)
+                    val outcome = configBackupImportFlow().apply(plan, confirmedAccountSwitch)
                     if (isStaleClearEpoch(startedEpoch)) error(deps.strings[R.string.viewmodel_clearing_in_progress])
                     val report = when (outcome) {
                         // Shown when the apply step finds an account switch nobody agreed to: the
@@ -3891,18 +3849,13 @@ class MainViewModel(
     }
 
     /** Why an import cannot start right now, or null. Both steps ask, so a confirmation is never requested for an import that is then refused. */
-    private fun configImportBlockReason(): String? = when {
-        isClearingAllData.value -> deps.strings[R.string.viewmodel_clearing_in_progress]
-        syncProgress.value.isRunning -> deps.strings[R.string.viewmodel_config_import_blocked_sync]
-        _zoteroKeyValidation.value is ZoteroKeyValidationUiState.Validating ->
-            deps.strings[R.string.viewmodel_config_import_blocked_key_validation]
-        // The pending Key confirmation names the account it would replace: an import must not
-        // change the configured account under that dialog.
-        _zoteroKeyValidation.value is ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation ->
-            deps.strings[R.string.viewmodel_config_import_blocked_pending_switch]
-        _oneDriveSignInPending.value -> deps.strings[R.string.viewmodel_config_import_blocked_sign_in]
-        else -> null
-    }
+    private fun configImportBlockReason(): String? = ConfigImportGate.blockReason(
+        isClearing = isClearingAllData.value,
+        syncRunning = syncProgress.value.isRunning,
+        keyValidation = _zoteroKeyValidation.value,
+        oneDriveSignInPending = _oneDriveSignInPending.value,
+        strings = deps.strings
+    )
 
     /**
      * Drops the previous account's local library, its sync watermark and its downloaded PDFs before
@@ -3913,15 +3866,18 @@ class MainViewModel(
         // The user has agreed to the wipe: drop every pointer into the old library before its rows
         // go, on the main dispatcher the reader coordinator is documented for, so no frame shows a
         // selection whose item is gone and no late reader request republishes a deleted file.
-        withContext(Dispatchers.Main.immediate) { resetSelectionAndReaderSession() }
-        libraryDao.clearAllLibraryData()
-        // Staged imported progress describes rows of the library that just went; the account
-        // check before every use is the real guard, this only keeps the file from lingering.
-        application.readingProgressRestore.discardPending()
-        deps.prefs.parseFailureCounts = emptyMap()
-        // The sync state row is gone, and with it the error this record described.
-        deps.prefs.lastSyncFailureWasFullRefetch = false
-        deps.pdfCache.clearAllCache()
+        dropPreviousAccountLocalDataForImport(
+            mainDispatcher = Dispatchers.Main.immediate,
+            resetSelectionAndReaderSession = ::resetSelectionAndReaderSession,
+            clearLibraryRows = { libraryDao.clearAllLibraryData() },
+            // Staged imported progress describes rows of the library that just went; the account
+            // check before every use is the real guard, this only keeps the file from lingering.
+            discardStagedProgress = { application.readingProgressRestore.discardPending() },
+            clearParseFailureCounts = { deps.prefs.parseFailureCounts = emptyMap() },
+            // The sync state row is gone, and with it the error this record described.
+            clearPendingFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch = false },
+            clearPdfCache = { deps.pdfCache.clearAllCache() }
+        )
     }
 
     /**
@@ -3939,26 +3895,7 @@ class MainViewModel(
      * Main dispatcher only (the coordinator and the job maps are not thread-safe).
      */
     private fun resetSelectionAndReaderSession() {
-        val request = readerCoordinator.reset()
-        activePdfSwitchJob?.cancel()
-        activePdfSwitchJob = null
-        activeOpenAttachmentJobs.values.forEach { it.cancel() }
-        activeOpenAttachmentJobs.clear()
-        request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }
-        // No offline-cache task may keep filling (or report on) a library that is about to go.
-        activePrefetchJob?.cancel()
-        activePrefetchJob = null
-        _prefetchState.value = null
-        _pdfSwitchProgress.value = null
-        _pdfSession.value = null
-        _failedPdfSwitchKeys.value = emptySet()
-        // No reading session survives the wipe: drop a pending pause write instead of letting it
-        // race the items/attachments delete.
-        lastReadAtWrites.cancel()
-        _selectedItemKey.value = null
-        _openNoteTarget.value = null
-        // There is no failed attempt to replay after the library was wiped.
-        lastRequestedFullSync = null
+        pointers.resetSelectionAndReaderSession()
     }
 
     fun setShowAutoTags(enabled: Boolean) {
@@ -4021,71 +3958,9 @@ class MainViewModel(
      * finds the generation already bumped.
      */
     fun clearAllCredentials() {
-        // Single entry point: a second tap (or a queued dialog confirm) while a wipe runs must not
-        // queue another.
-        if (application.clearAllData.isRunning.value) return
-        val started = application.clearAllData.start(stopWriters = ::stopViewModelWritersForWipe)
-        if (started == ClearAllStart.PENDING_FLAG_NOT_SAVED) {
-            emitSnackbar(deps.strings[R.string.viewmodel_clear_start_refused])
-            return
-        }
-        // Tell the user at once: stopping a blocking download can take longer than a frame, and
-        // from now on every other action is refused with this same message. (ALREADY_RUNNING is
-        // excluded by the check above; the outcome arrives through [observeClearAllWipe].)
-        if (started == ClearAllStart.STARTED) {
-            emitSnackbar(deps.strings[R.string.viewmodel_clearing_in_progress])
-        }
-        // Freeze new work for the whole window and bump the generation: a completion whose
-        // generation is no longer current is discarded even if cancellation did not interrupt
-        // its blocking section.
-        clearEpoch.incrementAndGet()
-        endOneDriveSignInPending()
-        // The app-level OAuth exchange is invisible to the writer registry: cancel it now. The
-        // wipe awaits it before clearing credentials, so its last write lands before the wipe.
-        application.cancelOAuthCallbacks()
-        // Drop every UI pointer immediately, not after the writer join: the reader must stop
-        // showing a file that is about to be deleted, and no late callback may put these values
-        // back (all of them check the generation that was just bumped).
-        _pdfSession.value = null
-        readerCoordinator.reset()
-        // Drop a pending pause write instead of letting it race the items/attachments delete.
-        lastReadAtWrites.cancel()
-        _pdfSwitchProgress.value = null
-        _failedPdfSwitchKeys.value = emptySet()
-        _prefetchState.value = null
-        _zoteroKeyValidation.value = ZoteroKeyValidationUiState.Idle
-        _oneDriveAuthBrowserLabel.value = null
-        _selectedItemKey.value = null
-        _openNoteTarget.value = null
-        // The order preference is wiped with the library; do not keep a choice on screen that the
-        // next process will not have.
-        _sortOrder.value = ItemSortOrder.DATE_ADDED_DESC
-        // There is no failed attempt to replay after the library was wiped.
-        lastRequestedFullSync = null
-    }
-
-    /**
-     * Stops every ViewModel writer before anything persistent is wiped, in the wipe's own scope.
-     *
-     * `stopAll` cancels and then JOINS: a blocking OkHttp call or SAF copy cannot be interrupted,
-     * but waiting for it here guarantees its file/DB/prefs write has already happened before the
-     * wipe, so the wipe removes it instead of racing it. If stopping fails the wipe aborts before
-     * it touches anything: do NOT wipe while a writer may still be running.
-     */
-    private suspend fun stopViewModelWritersForWipe() {
-        val stoppedWriters = clearableWriters.stopAll { attachmentKey ->
-            deps.oneDriveFiles.cancelDownload(attachmentKey)
-        }
-        if (stoppedWriters.isNotEmpty()) {
-            runCatching {
-                SafeCrashRecorder.leaveBreadcrumb("clear_all_stopped=${stoppedWriters.size}")
-            }
-        }
-        // The joined jobs are over for good.
-        activePdfSwitchJob = null
-        activePrefetchJob = null
-        activeOpenAttachmentJobs.clear()
-        activeOpenLandingPages.clear()
+        // The handoff resets every library pointer through LibraryUiPointers.resetForClearAll(),
+        // which calls lastReadAtWrites.cancel() so no pending pause write races the wipe.
+        clearAllHandoff.clearAllCredentials()
     }
 
     /** Turns the outcome of a wipe into what the user sees. One place for every wipe, whether this
@@ -4170,11 +4045,11 @@ class MainViewModel(
     private fun observeClearAllWipe() {
         viewModelScope.launch(safeCoroutineHandler) {
             // The queue keeps what is reported before the UI observes it, so there is nothing to wait for.
-            application.clearAllData.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
-            var wasRunning = application.clearAllData.isRunning.value
-            application.clearAllData.isRunning.collect { running ->
+            clearAllHandoff.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
+            var wasRunning = clearAllHandoff.isClearingAllData.value
+            clearAllHandoff.isClearingAllData.collect { running ->
                 if (wasRunning && !running) {
-                    application.clearAllData.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
+                    clearAllHandoff.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
                 }
                 wasRunning = running
             }

@@ -1,246 +1,710 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupException
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportOutcome
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupPayload
+import io.github.lionelsy.zoteroreader.data.backup.OneDriveConfigBackup
+import io.github.lionelsy.zoteroreader.data.backup.PreferencesConfigBackup
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressAttachment
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressConfigBackup
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressGroups
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressItem
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressRestore
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressRestoreReport
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressStore
+import io.github.lionelsy.zoteroreader.data.backup.ZoteroConfigBackup
+import io.github.lionelsy.zoteroreader.data.backup.readingProgressWiring
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteEntity
+import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
+import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
+import io.github.lionelsy.zoteroreader.data.onedrive.FakeOneDriveAuthService
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
+import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
+import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
+import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
+import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
+import io.github.lionelsy.zoteroreader.domain.ZoteroKeySaveOutcome
+import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupDialogPrompt
+import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupImportDecision
+import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupImportUiState
+import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupMode
+import io.github.lionelsy.zoteroreader.ui.settings.zoteroKeySwitchDialogActions
+import io.github.lionelsy.zoteroreader.ui.settings.zoteroKeySwitchDialogState
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 
 /**
- * Source-level wiring test for the two paths that move the device to another Zotero account
- * (Key change, backup import), plus the backup export's optional progress read.
+ * JVM behaviour tests for the two paths that move the device to another Zotero account (Key
+ * change, backup import), the library pointers both clear paths drop, the Settings dialogs and
+ * callbacks that carry the answers, and the backup export's optional progress read.
  *
- * [MainViewModel] cannot be built on the plain JVM (see `ClearAllDataFlowTest`), so the decisions
- * live in units that are tested directly — `ZoteroSyncRepositoryTest` (save refuses an unconfirmed
- * switch), `ConfigBackupImportStepTest` (import clears nothing unconfirmed),
- * `OAuthSessionLifecycleTest` (restored OneDrive session), `ZoteroAccountSwitchTest` (wording),
- * `ConfigBackupTest` (progress payload and the size limit), `ReadingProgressRestoreTest` (the
- * progress rules). What is left to pin is that the ViewModel and the settings screen call those
- * units the way the rules require, which is what this test reads out of the source.
+ * [MainViewModel] cannot be built on the plain JVM (see `ClearAllDataFlowTest`), so the rules live
+ * in pure Kotlin units that the ViewModel delegates to; these tests drive those units directly with
+ * recording fakes and assert what they call, in which order, and what reaches the user-facing state.
  */
 class AccountSwitchWiringContractTest {
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
-    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
-        val start = source.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = source.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return source.substring(start, end)
-    }
+    private val strings = ResourceFileAppStrings()
 
-    /**
-     * Everything that points into the current library, or speaks for it: "clear all" drops all of
-     * it, and so must an account switch, which deletes the same rows.
-     */
-    private val libraryPointers = listOf(
-        "_pdfSession.value = null",
-        "readerCoordinator.reset()",
-        "lastReadAtWrites.cancel()",
-        "_pdfSwitchProgress.value = null",
-        "_failedPdfSwitchKeys.value = emptySet()",
-        "_selectedItemKey.value = null",
-        "_openNoteTarget.value = null",
-        // The collection prefetch keeps downloading for rows that are about to be deleted, and its
-        // progress card and summary would describe an account the user has left.
-        "_prefetchState.value = null",
-        "activePrefetchJob = null",
-        // No failed sync attempt is replayed after the library was wiped.
-        "lastRequestedFullSync = null"
+    private fun keyInfo(
+        userId: String,
+        username: String,
+        key: String = "KEY_$userId"
+    ) = ZoteroKeyInfo(
+        userId = userId,
+        username = username,
+        key = key,
+        canReadLibrary = true
     )
+
+    private fun backupPayload(
+        apiKey: String? = "KEY_BOB",
+        userId: String? = "222",
+        username: String? = "bob",
+        progress: ReadingProgressConfigBackup? = null
+    ) = ConfigBackupPayload(
+        zotero = ZoteroConfigBackup(
+            apiKey = apiKey,
+            userId = userId,
+            username = username,
+            readOnlyVerified = true
+        ),
+        oneDrive = OneDriveConfigBackup(
+            clientId = "backup-client",
+            basePath = "Zotero/storage",
+            refreshToken = "backup-refresh",
+            accountEmail = "bob@example.com",
+            accountDisplayName = "Bob"
+        ),
+        preferences = PreferencesConfigBackup(showAutoTags = true),
+        progress = progress
+    )
+
+    private fun devicePrefs() = AppPreferences.createForTesting(strings = strings).apply {
+        zoteroApiKey = "KEY_ALICE"
+        zoteroUserId = "111"
+        zoteroUsername = "alice"
+        zoteroReadOnlyVerified = true
+        oneDriveClientId = "device-client"
+        oneDriveAccessToken = "device-access"
+        oneDriveRefreshToken = "device-refresh"
+        oneDriveAccountEmail = "alice@example.com"
+        oneDriveAccountDisplayName = "Alice"
+        showAutoTags = false
+    }
 
     // -------------------------------------------------------------------------
     // Key change
     // -------------------------------------------------------------------------
 
     @Test
-    fun keyChange_resetsTheSelectionAndReaderSession_onTheConfirmedPathOnly_andBeforeTheRepositoryClears() {
-        val viewModel = source("ui/MainViewModel.kt")
+    fun keyChange_resetsTheSelectionAndReaderSession_onTheConfirmedPathOnly_andBeforeTheRepositoryClears() =
+        runBlocking {
+            val events = mutableListOf<String>()
+            var state: ZoteroKeyValidationUiState = ZoteroKeyValidationUiState.Idle
+            var verifyResult: Result<ZoteroKeyInfo> = Result.success(keyInfo("111", "alice"))
+            var saveResult: Result<ZoteroKeySaveOutcome> =
+                Result.success(ZoteroKeySaveOutcome.Saved(keyInfo("111", "alice"), switchedAccount = false))
+            val saved = mutableListOf<Pair<ZoteroKeyInfo, Boolean>>()
+            val errors = mutableListOf<Throwable>()
+            val controller = ZoteroKeyChangeController(
+                state = { state },
+                setState = { state = it },
+                verifyApiKey = { key ->
+                    events += "verify:$key"
+                    verifyResult
+                },
+                saveVerifiedApiKey = { info, consent ->
+                    events += "save:${info.userId}:$consent"
+                    saveResult
+                },
+                resetSelectionAndReaderSession = { events += "reset" },
+                isStaleEpoch = { false },
+                strings = strings,
+                onSaved = { info, switchedAccount ->
+                    events += "saved:${info.userId}:$switchedAccount"
+                    saved += info to switchedAccount
+                },
+                onError = { error ->
+                    events += "error:${error.message}"
+                    errors += error
+                }
+            )
 
-        // Verifying is step 1 and must stay free of every destructive effect.
-        val verify = blockBetween(
-            viewModel,
-            "    fun validateAndSaveZoteroApiKey(rawApiKey: String) {",
-            "    /**\n     * Step 2 of a Key change"
-        )
-        assertTrue(verify.contains("deps.zoteroSync.verifyApiKey(key)"))
-        assertFalse(verify.contains("clearAllLibraryData"))
-        assertFalse(verify.contains("resetSelectionAndReaderSession"))
-        assertTrue("verifying stores a Key only without any consent", verify.contains("confirmedSwitchFromUserId = null"))
+            // Step 1 verifies and only then stores; it never resets or sends a consent.
+            controller.verifyAndSave("KEY_ALICE", startedEpoch = 0L)
 
-        // The confirmed save drops the pointers first, then lets the repository clear the library.
-        val confirm = blockBetween(
-            viewModel,
-            "    fun confirmZoteroAccountSwitch() {",
-            "    /**\n     * The user backed out of an account switch."
-        )
-        val reset = confirm.indexOf("resetSelectionAndReaderSession()")
-        // …and the consent it sends is the account the dialog named, never a bare "yes".
-        val save = confirm.indexOf("storeZoteroApiKey(")
-        assertTrue(save >= 0)
-        assertTrue(
-            "the consent must name the account the dialog showed as being replaced",
-            confirm.contains("confirmedSwitchFromUserId = pending.currentUserId")
-        )
-        assertFalse(confirm.contains("confirmedSwitchFromUserId = null"))
-        assertTrue("the confirmed switch must reset the selection and reader session", reset >= 0)
-        assertTrue("the reset must happen before the repository wipes the library", save > reset)
+            assertEquals(
+                listOf("verify:KEY_ALICE", "save:111:null", "saved:111:false"),
+                events
+            )
+            assertFalse("verifying must not reset the reader session", events.contains("reset"))
+            assertTrue(errors.isEmpty())
+            assertEquals(listOf(keyInfo("111", "alice") to false), saved)
 
-        // Cancelling only drops the pending Key: nothing is cleared, stored or reset.
-        val cancel = blockBetween(
-            viewModel,
-            "    fun cancelZoteroAccountSwitch() {",
-            "    fun syncLibrary(forceFullSync: Boolean = false) {"
-        )
-        assertTrue(cancel.contains("ZoteroKeyValidationUiState.Idle"))
-        for (effect in listOf("resetSelectionAndReaderSession", "clearAll", "saveVerifiedApiKey", "clearAllCache")) {
-            assertFalse("cancel must not $effect", cancel.contains(effect))
+            // A failed verification neither stores nor resets anything.
+            events.clear()
+            saved.clear()
+            verifyResult = Result.failure(IOException("rejected"))
+            controller.verifyAndSave("KEY_BAD", startedEpoch = 0L)
+            assertEquals(listOf("verify:KEY_BAD", "error:rejected"), events)
+            assertFalse(events.any { it.startsWith("save:") })
+            assertFalse(events.contains("reset"))
+
+            // A Key of another account waits for consent; the library and pointer state stay.
+            events.clear()
+            val bob = keyInfo("222", "bob")
+            verifyResult = Result.success(bob)
+            saveResult = Result.success(
+                ZoteroKeySaveOutcome.ConfirmationRequired(
+                    currentUserId = "111",
+                    currentUsername = "alice"
+                )
+            )
+            controller.verifyAndSave("KEY_BOB", startedEpoch = 0L)
+            assertEquals(listOf("verify:KEY_BOB", "save:222:null"), events)
+            assertFalse(events.contains("reset"))
+            val pending = state as ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation
+            assertEquals(bob, pending.keyInfo)
+            assertEquals("111", pending.currentUserId)
+            assertEquals("alice", pending.currentUsername)
+
+            // The confirmed path resets before the repository stores and clears, naming the
+            // account captured with the dialog as the consent.
+            events.clear()
+            saveResult = Result.success(ZoteroKeySaveOutcome.Saved(bob, switchedAccount = true))
+            controller.confirmSwitch(pending, startedEpoch = 0L)
+            assertEquals(
+                listOf("reset", "save:222:111", "saved:222:true"),
+                events
+            )
+            assertTrue("the reset must come before the repository clears", events.indexOf("reset") < events.indexOf("save:222:111"))
+            assertEquals("the consent names the account the dialog showed", "111", events.single { it.startsWith("save:222:") }.substringAfterLast(':'))
+            assertTrue(events.none { it == "save:222:null" })
+            assertEquals(listOf(bob to true), saved)
+
+            // Cancelling returns to Idle without touching anything else.
+            events.clear()
+            state = ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation(
+                keyInfo = bob,
+                currentUserId = "111",
+                currentUsername = "alice"
+            )
+            assertTrue(controller.cancelSwitch())
+            assertEquals(ZoteroKeyValidationUiState.Idle, state)
+            assertTrue("cancel must trigger no verification, save or reset", events.isEmpty())
+            assertFalse("nothing is pending any more", controller.cancelSwitch())
+            assertEquals(ZoteroKeyValidationUiState.Idle, state)
         }
-    }
 
     // -------------------------------------------------------------------------
     // Backup import
     // -------------------------------------------------------------------------
 
-    @Test
-    fun import_step1HasNoSideEffects_andStep2ResetsBeforeTheLibraryIsCleared() {
-        val viewModel = source("ui/MainViewModel.kt")
+    private class RecordingAuth(
+        private val events: MutableList<String>
+    ) : OneDriveAuthService by FakeOneDriveAuthService() {
+        private val state = MutableStateFlow(OneDriveAccountInfo(isSignedIn = false))
+        override val accountState: StateFlow<OneDriveAccountInfo> = state
 
-        val inspect = blockBetween(
-            viewModel,
-            "    suspend fun inspectConfigBackup(",
-            "    /**\n     * Step 2 of an import"
-        )
-        for (effect in listOf(
-            "clearAllLibraryData",
-            "clearAllCache",
-            "signOut",
-            "resetSelectionAndReaderSession",
-            "ConfigBackupManager.apply",
-            "adoptRestoredSession",
-            "readingProgressRestore"
-        )) {
-            assertFalse("decrypting and deciding must not $effect", inspect.contains(effect))
+        var adoptCalls = 0
+        var signOutCalls = 0
+
+        override suspend fun signOut() {
+            signOutCalls++
+            events += "auth-sign-out"
+            state.value = OneDriveAccountInfo(isSignedIn = false)
         }
 
-        val apply = blockBetween(
-            viewModel,
-            "    suspend fun applyConfigBackup(",
-            "    /** Why an import cannot start right now"
-        )
-        // The decision and its order live in the tested unit, not in the ViewModel. The whole plan
-        // goes in, not just its payload: the plan carries the account the consent was given for.
-        assertTrue(apply.contains("ConfigBackupImportStep("))
-        assertTrue(apply.contains("step.apply(plan, confirmedAccountSwitch)"))
-        assertFalse(apply.contains("step.apply(plan.payload,"))
-        // The restored OneDrive session is adopted in the same call that writes it; the
-        // cache-only refresh can never rebind the Client ID.
-        assertTrue(apply.contains("deps.oneDriveAuth.adoptRestoredSession(write)"))
-        assertFalse(apply.contains("refreshAccountStateFromPrefs"))
-        // The progress restore is a side effect of the apply step, through the unit tested above.
-        // The payload's section goes in with the account it belongs to; the union the unit
-        // persists is also published to the two flows the sidebar renders.
-        assertTrue(apply.contains("restoreReadingProgress = {"))
-        assertTrue(apply.contains("application.readingProgressRestore.restore("))
-        assertTrue(apply.contains("progress = plan.payload.progress"))
-        assertTrue(apply.contains("backupUserId = plan.payload.zotero?.userId"))
-        assertTrue(apply.contains("_collapsedCollectionKeys.value = collapsed"))
-        assertTrue(apply.contains("_pinnedCollectionKeys.value = pinned"))
+        override suspend fun <T> adoptRestoredSession(restore: () -> T): T {
+            adoptCalls++
+            events += "adopt-begin"
+            val result = restore()
+            events += "write"
+            state.value = OneDriveAccountInfo(isSignedIn = true)
+            events += "adopt-end"
+            return result
+        }
+    }
 
-        val clear = blockBetween(
-            viewModel,
-            "    private suspend fun dropPreviousAccountLocalData() {",
-            "    /**\n     * Drops every pointer into the current library"
+    private class FakeProgressStore : ReadingProgressStore {
+        val items = LinkedHashMap<String, ReadingProgressItemRow>()
+        val attachments = LinkedHashMap<String, ReadingProgressAttachmentRow>()
+        val itemWrites = mutableListOf<ReadingProgressItem>()
+        val attachmentWrites = mutableListOf<ReadingProgressAttachment>()
+        var reads = 0
+
+        override suspend fun itemRows(keys: List<String>): Map<String, ReadingProgressItemRow> {
+            reads++
+            return keys.mapNotNull { key -> items[key]?.let { key to it } }.toMap()
+        }
+
+        override suspend fun attachmentRows(keys: List<String>): Map<String, ReadingProgressAttachmentRow> {
+            reads++
+            return keys.mapNotNull { key -> attachments[key]?.let { key to it } }.toMap()
+        }
+
+        override suspend fun writeItem(item: ReadingProgressItem) {
+            itemWrites += item
+            val local = items[item.k] ?: return
+            if (local.lastReadAt != 0L) return
+            items[item.k] = local.copy(isRead = item.r, lastReadAt = item.t)
+        }
+
+        override suspend fun writeAttachment(attachment: ReadingProgressAttachment) {
+            attachmentWrites += attachment
+            val local = attachments[attachment.k] ?: return
+            if (local.lastReadPage != 0) return
+            attachments[attachment.k] = local.copy(
+                lastReadPage = attachment.p,
+                totalPages = if (attachment.n > 0) attachment.n else local.totalPages
+            )
+        }
+    }
+
+    private fun importFlow(
+        prefs: AppPreferences,
+        auth: RecordingAuth,
+        restore: ReadingProgressRestore,
+        events: MutableList<String>,
+        onGroupsApplied: (Set<String>, Set<String>) -> Unit = { _, _ -> }
+    ) = ConfigBackupImportFlow(
+        currentUserId = { prefs.zoteroUserId },
+        currentUsername = { prefs.zoteroUsername },
+        prefs = prefs,
+        oneDriveAuth = auth,
+        readingProgressRestore = restore,
+        onGroupsApplied = { collapsed, pinned ->
+            onGroupsApplied(collapsed, pinned)
+            events += "groups-published"
+        },
+        signOutOneDrive = { auth.signOut() },
+        clearPreviousAccountData = { events += "clear-previous" },
+        strings = strings
+    )
+
+    @Test
+    fun import_step1HasNoSideEffects_andStep2ResetsBeforeTheLibraryIsCleared() = runBlocking {
+        val prefs = devicePrefs()
+        val before = listOf(
+            prefs.zoteroApiKey,
+            prefs.zoteroUserId,
+            prefs.zoteroUsername,
+            prefs.oneDriveClientId,
+            prefs.oneDriveRefreshToken,
+            prefs.showAutoTags
         )
-        val reset = clear.indexOf("resetSelectionAndReaderSession()")
-        val wipe = clear.indexOf("libraryDao.clearAllLibraryData()")
-        assertTrue(reset >= 0)
-        assertTrue("the pointers must go before the rows do", wipe > reset)
-        // The reader coordinator is documented for the main dispatcher only.
-        assertTrue(clear.contains("withContext(Dispatchers.Main.immediate) { resetSelectionAndReaderSession() }"))
-        // Staged imported progress describes the library that just went. Deleting it is best
-        // effort; the account check on every use is the real guard.
-        val discard = clear.indexOf("readingProgressRestore.discardPending()")
-        assertTrue("an account switch must drop the staged import progress", discard >= 0)
-        assertTrue("the staging belongs to the library that is being wiped", discard > wipe)
+        val events = mutableListOf<String>()
+        val auth = RecordingAuth(events)
+        val store = FakeProgressStore()
+        val filesDir = tempFolder.newFolder("import-files")
+        val pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME)
+        val restore = ReadingProgressRestore(
+            pendingFile = pendingFile,
+            currentUserId = { prefs.zoteroUserId },
+            library = store,
+            groups = ReadingProgressGroups(
+                collapsed = { emptySet() },
+                pinned = { emptySet() },
+                save = { _, _ -> events += "groups-saved" }
+            )
+        )
+        val flow = importFlow(prefs, auth, restore, events)
+        val passphrase = "correct horse battery".toCharArray()
+        val backup = backupPayload()
+        assertFalse("the restored session starts signed out", auth.accountState.value.isSignedIn)
+
+        // Step 1 decrypts and decides only: no clear, sign-out, reset, restore, apply or adopt.
+        val encoded = ConfigBackupManager.encode(backup, passphrase, strings)
+        val plan = flow.inspect(encoded, passphrase)
+
+        assertTrue(plan.switchesZoteroAccount)
+        assertNotNull(plan.accountSwitchConfirmation)
+        assertEquals("inspecting writes nothing of the device", before, listOf(
+            prefs.zoteroApiKey,
+            prefs.zoteroUserId,
+            prefs.zoteroUsername,
+            prefs.oneDriveClientId,
+            prefs.oneDriveRefreshToken,
+            prefs.showAutoTags
+        ))
+        assertTrue("inspect must not run any effect: $events", events.isEmpty())
+        assertEquals(0, store.reads)
+        assertFalse(pendingFile.exists())
+        assertEquals(0, auth.adoptCalls)
+        assertEquals(0, auth.signOutCalls)
+
+        // Applying without consent refuses before any side effect (the whole plan is passed in).
+        val refused = flow.apply(plan, confirmedAccountSwitch = false)
+        assertEquals(ConfigBackupImportOutcome.NeedsAccountSwitchConfirmation, refused)
+        assertTrue("an unconfirmed import touches nothing: $events", events.isEmpty())
+        assertEquals(before, listOf(
+            prefs.zoteroApiKey,
+            prefs.zoteroUserId,
+            prefs.zoteroUsername,
+            prefs.oneDriveClientId,
+            prefs.oneDriveRefreshToken,
+            prefs.showAutoTags
+        ))
+
+        // Applying with consent: clear, sign out, adopt through adoptRestoredSession(write), and
+        // restore progress with the payload's progress section and backup account.
+        val progress = ReadingProgressConfigBackup(
+            items = listOf(
+                ReadingProgressItem(k = "ITEM_A", r = true, t = 1_000L),
+                ReadingProgressItem(k = "ITEM_B", r = true, t = 2_000L)
+            ),
+            attachments = listOf(ReadingProgressAttachment(k = "ATT_A", p = 3, n = 10)),
+            collapsedCollectionKeys = listOf("C2"),
+            pinnedCollectionKeys = listOf("P2")
+        )
+        store.items["ITEM_A"] = ReadingProgressItemRow("ITEM_A", isRead = false, lastReadAt = 0L)
+        store.attachments["ATT_A"] = ReadingProgressAttachmentRow("ATT_A", lastReadPage = 0, totalPages = 0)
+        val groupsApplied = mutableListOf<Pair<Set<String>, Set<String>>>()
+        val applyingFlow = importFlow(prefs, auth, restore, events) { collapsed, pinned ->
+            groupsApplied += collapsed to pinned
+        }
+        val applyingBackup = backupPayload(progress = progress)
+        val applyingPlan = ConfigBackupManager.planImport(
+            currentUserId = "111",
+            currentUsername = "alice",
+            payload = applyingBackup,
+            strings = strings
+        )
+        assertTrue(applyingPlan.switchesZoteroAccount)
+
+        val outcome = applyingFlow.apply(applyingPlan, confirmedAccountSwitch = true)
+
+        assertTrue("expected applied, got $outcome", outcome is ConfigBackupImportOutcome.Applied)
+        val report = (outcome as ConfigBackupImportOutcome.Applied).report
+        assertTrue(report.clearedPreviousAccountData)
+        assertTrue(report.restoredZotero)
+        assertTrue(report.restoredOneDrive)
+        assertEquals(
+            ReadingProgressRestoreReport.Applied(pendingItems = 1, pendingAttachments = 0),
+            report.readingProgress
+        )
+        assertEquals(
+            "clear, sign out, adopt the session around the write, then restore progress",
+            listOf(
+                "clear-previous",
+                "auth-sign-out",
+                "adopt-begin",
+                "write",
+                "adopt-end",
+                "groups-saved",
+                "groups-published"
+            ),
+            events
+        )
+        assertEquals("the restored session is adopted once, in the write's own call", 1, auth.adoptCalls)
+        assertEquals(1, auth.signOutCalls)
+        assertTrue("adoption is what signs the session in", auth.accountState.value.isSignedIn)
+        assertEquals("KEY_BOB", prefs.zoteroApiKey)
+        assertEquals("222", prefs.zoteroUserId)
+        assertEquals("backup-client", prefs.oneDriveClientId)
+        assertEquals("backup-refresh", prefs.oneDriveRefreshToken)
+        assertEquals("the local rows the backup named got the backup's progress", listOf("ITEM_A"), store.itemWrites.map { it.k })
+        assertEquals(listOf("ATT_A"), store.attachmentWrites.map { it.k })
+        assertTrue("the unmatched row is staged under the backup account's staging file", pendingFile.isFile)
+        val staged = pendingFile.readBytes().toString(Charsets.UTF_8)
+        assertTrue(staged, staged.contains("\"userId\":\"222\""))
+        assertTrue(staged, staged.contains("ITEM_B"))
+        assertEquals(setOf("C2"), groupsApplied.single().first)
+        assertEquals(setOf("P2"), groupsApplied.single().second)
+
+        // dropPreviousAccount helper: the pointer reset runs on the injected main dispatcher before
+        // the library is cleared, and the staged progress is discarded after the wipe.
+        val dropEvents = mutableListOf<String>()
+        val mainDispatcher = RecordingDispatcher(dropEvents, "main-dispatch")
+        dropPreviousAccountLocalDataForImport(
+            mainDispatcher = mainDispatcher,
+            resetSelectionAndReaderSession = { dropEvents += "reset" },
+            clearLibraryRows = { dropEvents += "clear-rows" },
+            discardStagedProgress = { dropEvents += "discard-pending" },
+            clearParseFailureCounts = { dropEvents += "clear-parse-failures" },
+            clearPendingFullRefetch = { dropEvents += "clear-full-refetch" },
+            clearPdfCache = { dropEvents += "clear-pdf-cache" }
+        )
+        assertEquals(
+            listOf(
+                "main-dispatch",
+                "reset",
+                "clear-rows",
+                "discard-pending",
+                "clear-parse-failures",
+                "clear-full-refetch",
+                "clear-pdf-cache"
+            ),
+            dropEvents
+        )
+        assertTrue(dropEvents.indexOf("reset") < dropEvents.indexOf("clear-rows"))
+        assertTrue(
+            "the staging belongs to the library that is being wiped",
+            dropEvents.indexOf("discard-pending") > dropEvents.indexOf("clear-rows")
+        )
+    }
+
+    private class RecordingDispatcher(
+        private val events: MutableList<String>,
+        private val label: String
+    ) : CoroutineDispatcher() {
+        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+            events += label
+            block.run()
+        }
     }
 
     @Test
-    fun theApplicationWiresTheAfterSyncPass_andDropsTheStagingWhenTheAccountChanges() {
-        // Wiring inside the Application cannot run on the JVM. The callback contract itself is
-        // tested in ZoteroSyncRepositoryTest; this only pins that production connects it to the
-        // restore owner, and that the Key-change path also drops a staging of the old library.
-        val application = source("ZoteroOdApp.kt")
-        assertTrue(
-            application.contains(
-                "onSyncCompleted = { readingProgressRestore.restorePendingAfterSync() }"
-            )
+    fun theApplicationWiresTheAfterSyncPass_andDropsTheStagingWhenTheAccountChanges() = runBlocking {
+        val filesDir = tempFolder.newFolder("app-files")
+        val store = FakeProgressStore()
+        val events = mutableListOf<String>()
+        var collapsed = setOf("LOCAL_C")
+        var pinned = setOf("LOCAL_P")
+        val wiring = readingProgressWiring(
+            filesDir = filesDir,
+            currentUserId = { "111" },
+            library = store,
+            groups = ReadingProgressGroups(
+                collapsed = { collapsed },
+                pinned = { pinned },
+                save = { newCollapsed, newPinned ->
+                    collapsed = newCollapsed
+                    pinned = newPinned
+                }
+            ),
+            clearPdfCache = { events += "clear-pdf-cache" }
         )
-        assertTrue(
-            "the staging is private app state, so it belongs in filesDir, not a cache the OS may clear",
-            application.contains(
-                "pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME)"
-            )
+        val pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME)
+        val progress = ReadingProgressConfigBackup(
+            items = listOf(
+                ReadingProgressItem(k = "ITEM_A", r = true, t = 1_000L),
+                ReadingProgressItem(k = "ITEM_B", r = true, t = 2_000L)
+            ),
+            collapsedCollectionKeys = listOf("C2"),
+            pinnedCollectionKeys = listOf("P2")
         )
-        val switch = blockBetween(
-            application,
-            "            onAccountSwitched = {",
-            "            onInvalidateCachedFiles ="
+
+        // Staging lives under the supplied filesDir, not a cache directory.
+        wiring.restore.restore(progress, backupUserId = "111")
+        assertTrue("the staging sits in filesDir", pendingFile.isFile)
+        assertEquals("the supplied filesDir", filesDir, pendingFile.parentFile)
+
+        // A successful sync runs the after-sync backfill and removes the emptied staging.
+        store.items["ITEM_A"] = ReadingProgressItemRow("ITEM_A", isRead = false, lastReadAt = 0L)
+        store.items["ITEM_B"] = ReadingProgressItemRow("ITEM_B", isRead = false, lastReadAt = 0L)
+        wiring.onSyncCompleted()
+        assertTrue("the backfill ran", store.itemWrites.any { it.k == "ITEM_B" })
+        assertFalse(pendingFile.exists())
+
+        // An account switch clears the PDF cache and drops the staging of the old library.
+        events.clear()
+        val unmatchedProgress = ReadingProgressConfigBackup(
+            items = listOf(ReadingProgressItem(k = "ITEM_C", r = true, t = 3_000L))
         )
-        assertTrue(
-            "a Key change wipes the library the staging describes",
-            switch.contains("readingProgressRestore.discardPending()")
-        )
+        wiring.restore.restore(unmatchedProgress, backupUserId = "111")
+        assertTrue(pendingFile.isFile)
+        wiring.onAccountSwitched()
+        assertEquals(listOf("clear-pdf-cache"), events)
+        assertFalse("the switch drops the staged progress", pendingFile.exists())
+        assertEquals(setOf("LOCAL_C", "C2"), collapsed)
+        assertEquals(setOf("LOCAL_P", "P2"), pinned)
     }
 
     @Test
-    fun anAccountSwitchDropsEveryLibraryPointerThatClearAllDrops() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val reset = blockBetween(
-            viewModel,
-            "    private fun resetSelectionAndReaderSession() {",
-            "    fun setShowAutoTags("
+    fun anAccountSwitchDropsEveryLibraryPointerThatClearAllDrops() = runBlocking {
+        val events = mutableListOf<String>()
+        val coordinator = ReaderRequestCoordinator()
+        val pointers = LibraryUiPointers(
+            readerCoordinator = coordinator,
+            cancelLastReadAtWrites = { events += "cancel-last-read" },
+            cancelAttachmentDownload = { key -> events += "cancel-download:$key" },
+            initialSortOrder = ItemSortOrder.TITLE_ASC
         )
-        // The wipe itself moved out of the ViewModel (it runs in the application scope now, see
-        // `ClearAllOwnershipContractTest`); what it still drops itself is the block up to the
-        // function that reports the wipe's outcome.
-        val clearAll = blockBetween(
-            viewModel,
-            "    fun clearAllCredentials() {",
-            "    /** Turns the outcome of a wipe"
+        val attachment = AttachmentEntity(
+            key = "ATT1",
+            parentItemKey = "ITEM1",
+            contentType = "application/pdf"
         )
-        for (statement in libraryPointers) {
-            assertTrue("an account switch must also drop: $statement", reset.contains(statement))
-            assertTrue("clear-all must drop it too, so the two stay in step: $statement", clearAll.contains(statement))
+        val pendingKey = ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation(
+            keyInfo = keyInfo("222", "bob"),
+            currentUserId = "111",
+            currentUsername = "alice"
+        )
+
+        fun fillPointers() {
+            pointers.pdfSession.value = PdfDocumentSession(
+                itemKey = "ITEM1",
+                itemTitle = "Paper",
+                activeAttachment = attachment,
+                filePath = "/tmp/paper.pdf"
+            )
+            pointers.pdfSwitchProgress.value = PdfSwitchProgress(
+                targetAttachment = attachment,
+                targetPageIndex = 2
+            )
+            pointers.failedPdfSwitchKeys.value = setOf("ATT_FAILED")
+            pointers.selectedItemKey.value = "ITEM1"
+            pointers.openNoteTarget.value = NoteViewerTarget(
+                note = NoteEntity(key = "NOTE1"),
+                parentItemTitle = "Paper"
+            )
+            pointers.prefetchState.value = CollectionPrefetchState(
+                collectionKey = "COL1",
+                collectionName = "Collection",
+                completed = 1,
+                total = 3
+            )
+            pointers.keyValidation.value = pendingKey
+            pointers.oneDriveAuthBrowserLabel.value = "Edge"
+            pointers.sortOrder.value = ItemSortOrder.TITLE_ASC
+            pointers.lastRequestedFullSync = true
         }
-        // A switch has no writer stop of its own, so the prefetch job is cancelled where it stands
-        // (clear-all cancels every writer first and only forgets the handle here).
-        assertTrue(reset.contains("activePrefetchJob?.cancel()"))
-        // The OneDrive browser hint belongs to the Microsoft sign-in, not to the Zotero library: a
-        // Zotero account switch does not end that sign-in and must not drop it.
-        assertFalse(reset.contains("_oneDriveAuthBrowserLabel"))
+
+        val switchJob = CoroutineScopeHolder.job()
+        val prefetchJob = CoroutineScopeHolder.job()
+        val openJob = CoroutineScopeHolder.job()
+        fillPointers()
+        coordinator.begin(ReaderRequestCoordinator.Kind.OPEN, "ATT1")
+        pointers.activePdfSwitchJob = switchJob
+        pointers.activePrefetchJob = prefetchJob
+        pointers.activeOpenAttachmentJobs["ATT2"] = openJob
+
+        pointers.resetSelectionAndReaderSession()
+
+        assertNull(pointers.pdfSession.value)
+        assertNull(pointers.pdfSwitchProgress.value)
+        assertEquals(emptySet<String>(), pointers.failedPdfSwitchKeys.value)
+        assertNull(pointers.selectedItemKey.value)
+        assertNull(pointers.openNoteTarget.value)
+        assertNull(pointers.prefetchState.value)
+        assertNull(pointers.lastRequestedFullSync)
+        assertNull(pointers.activePdfSwitchJob)
+        assertNull(pointers.activePrefetchJob)
+        assertTrue(pointers.activeOpenAttachmentJobs.isEmpty())
+        assertTrue("the account switch cancels the prefetch where it stands", prefetchJob.isCancelled)
+        assertTrue(switchJob.isCancelled)
+        assertTrue(openJob.isCancelled)
+        assertTrue(events.contains("cancel-last-read"))
+        assertTrue(events.contains("cancel-download:ATT1"))
+        assertEquals(
+            "the OneDrive browser hint belongs to the Microsoft sign-in, not the Zotero library",
+            "Edge",
+            pointers.oneDriveAuthBrowserLabel.value
+        )
+        assertEquals(ItemSortOrder.TITLE_ASC, pointers.sortOrder.value)
+
+        // Clear-all drops every pointer too, clears the clearing-specific state; the writers are
+        // stopped by the handoff first, so this only forgets their handles.
+        events.clear()
+        val clearPrefetchJob = CoroutineScopeHolder.job()
+        fillPointers()
+        coordinator.begin(ReaderRequestCoordinator.Kind.OPEN, "ATT1")
+        pointers.activePrefetchJob = clearPrefetchJob
+        pointers.activeOpenAttachmentJobs["ATT2"] = CoroutineScopeHolder.job()
+
+        pointers.resetForClearAll()
+
+        assertNull(pointers.pdfSession.value)
+        assertNull(pointers.pdfSwitchProgress.value)
+        assertEquals(emptySet<String>(), pointers.failedPdfSwitchKeys.value)
+        assertNull(pointers.selectedItemKey.value)
+        assertNull(pointers.openNoteTarget.value)
+        assertNull(pointers.prefetchState.value)
+        assertNull(pointers.lastRequestedFullSync)
+        assertEquals(ZoteroKeyValidationUiState.Idle, pointers.keyValidation.value)
+        assertNull(pointers.oneDriveAuthBrowserLabel.value)
+        assertEquals(ItemSortOrder.DATE_ADDED_DESC, pointers.sortOrder.value)
+        assertTrue(events.contains("cancel-last-read"))
+        assertTrue("clear-all stops prefetch through its writer stop, not here", clearPrefetchJob.isActive)
+        assertFalse(clearPrefetchJob.isCancelled)
+
+        pointers.forgetStoppedWriters()
+        clearPrefetchJob.cancel()
+        assertNull(pointers.activePrefetchJob)
+        assertTrue(pointers.activeOpenAttachmentJobs.isEmpty())
+    }
+
+    private object CoroutineScopeHolder {
+        private val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + Dispatchers.Unconfined
+        )
+        fun job() = scope.launch { awaitCancellation() }
     }
 
     @Test
     fun anImportNeverStartsUnderAPendingKeyConfirmation() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val blockReason = blockBetween(
-            viewModel,
-            "    private fun configImportBlockReason(): String? = when {",
-            "    /**\n     * Drops the previous account's local library"
+        val pending = ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation(
+            keyInfo = keyInfo("222", "bob"),
+            currentUserId = "111",
+            currentUsername = "alice"
         )
-        // The pending Key confirmation names the account it would replace; an import that changed
-        // the configured account under that dialog would leave its text wrong.
-        assertTrue(
-            blockReason.contains(
-                "_zoteroKeyValidation.value is ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation"
+        val gate = { isClearing: Boolean, syncRunning: Boolean, keyValidation: ZoteroKeyValidationUiState, signInPending: Boolean ->
+            ConfigImportGate.blockReason(
+                isClearing = isClearing,
+                syncRunning = syncRunning,
+                keyValidation = keyValidation,
+                oneDriveSignInPending = signInPending,
+                strings = strings
             )
+        }
+
+        assertEquals(
+            "a pending Key confirmation blocks the import with its own message",
+            strings[R.string.viewmodel_config_import_blocked_pending_switch],
+            gate(false, false, pending, false)
         )
+        assertEquals(
+            "the pending confirmation outranks a pending OneDrive sign-in",
+            strings[R.string.viewmodel_config_import_blocked_pending_switch],
+            gate(false, false, pending, true)
+        )
+        assertEquals(
+            strings[R.string.viewmodel_clearing_in_progress],
+            gate(true, true, pending, true)
+        )
+        assertEquals(
+            strings[R.string.viewmodel_config_import_blocked_sync],
+            gate(false, true, ZoteroKeyValidationUiState.Idle, false)
+        )
+        assertEquals(
+            strings[R.string.viewmodel_config_import_blocked_key_validation],
+            gate(false, false, ZoteroKeyValidationUiState.Validating("Verifying"), false)
+        )
+        assertEquals(
+            strings[R.string.viewmodel_config_import_blocked_sign_in],
+            gate(false, false, ZoteroKeyValidationUiState.Idle, true)
+        )
+        assertNull(gate(false, false, ZoteroKeyValidationUiState.Idle, false))
+        assertNull(gate(false, false, ZoteroKeyValidationUiState.Error("bad"), false))
     }
 
     // -------------------------------------------------------------------------
@@ -249,61 +713,209 @@ class AccountSwitchWiringContractTest {
 
     @Test
     fun settings_neverPromisesTheLibrarySurvives_andOnlyTheConfirmationDialogConsents() {
-        val settings = source("ui/settings/SettingsScreen.kt")
-        assertFalse(settings.contains("不会被删除"))
-        assertFalse(settings.contains("本地文库与 PDF 未被修改"))
-
-        val card = blockBetween(
-            settings,
-            "private fun ConfigBackupCard(",
-            "private fun defaultBackupFileName(): String {"
+        // The Key confirmation projects from the pending state captured with the question, not the
+        // live settings that may have moved on to another account.
+        val pending = ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation(
+            keyInfo = keyInfo("222", "bob"),
+            currentUserId = "111",
+            currentUsername = "alice"
         )
-        // …and it takes the place of the import dialog instead of stacking a second one on it.
-        val confirmation = blockBetween(
-            card,
-            "val accountSwitch = pendingAccountSwitch",
-            "mode?.takeIf { accountSwitch == null }?.let { currentMode ->"
-        )
-        assertTrue(confirmation.contains("ZoteroAccountSwitchDialog("))
-        assertTrue(confirmation.contains("message = accountSwitch.accountSwitchConfirmation.orEmpty()"))
-        assertTrue(confirmation.contains("applyImport(accountSwitch, confirmedAccountSwitch = true)"))
-        // Without a switch nothing is asked and nothing needs consent.
-        assertTrue(card.contains("applyImport(plan, confirmedAccountSwitch = false)"))
-        assertEquals(
-            "only the confirmation dialog may consent to an account switch",
-            1,
-            Regex("confirmedAccountSwitch = true").findAll(card).count()
-        )
-
-        // The Key confirmation is driven by the pending state and wired to both answers …
-        assertTrue(
-            settings.contains(
-                "keyValidationState as? ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation"
+        val liveSettingsUserId = "999"
+        val liveSettingsUsername = "live"
+        val dialog = zoteroKeySwitchDialogState(pending, busy = false, strings = strings)
+        assertNotNull(dialog)
+        val dialogState = dialog!!
+        val message = dialogState.message
+        assertTrue(message, message.contains(strings.format(R.string.data_zotero_account_switch_label_with_id, "alice", "111")))
+        assertTrue(message, message.contains(strings.format(R.string.data_zotero_account_switch_label_with_id, "bob", "222")))
+        assertFalse("the dialog must not name the live settings account", message.contains(liveSettingsUserId))
+        assertFalse(message.contains(liveSettingsUsername))
+        assertTrue(dialogState.confirmEnabled)
+        assertFalse(zoteroKeySwitchDialogState(pending, busy = true, strings = strings)!!.confirmEnabled)
+        assertNull(zoteroKeySwitchDialogState(ZoteroKeyValidationUiState.Idle, false, strings))
+        assertNull(zoteroKeySwitchDialogState(ZoteroKeyValidationUiState.Validating("x"), false, strings))
+        assertNull(
+            zoteroKeySwitchDialogState(
+                ZoteroKeyValidationUiState.Success("111", "alice", true, true, false, true),
+                false,
+                strings
             )
         )
-        assertTrue(settings.contains("onConfirm = onConfirmZoteroAccountSwitch"))
-        assertTrue(settings.contains("onCancel = onCancelZoteroAccountSwitch"))
-        // …and the account it names as being replaced is the one captured with the question, so
-        // the text cannot drift to another account while the dialog is open.
-        val keyDialog = blockBetween(
-            settings,
-            "val pendingZoteroAccountSwitch =",
-            "    // Offline privacy policy."
+        assertNull(zoteroKeySwitchDialogState(ZoteroKeyValidationUiState.Error("x"), false, strings))
+
+        // Both answers reach their callbacks.
+        var confirms = 0
+        var cancels = 0
+        val actions = zoteroKeySwitchDialogActions(
+            onConfirm = { confirms++ },
+            onCancel = { cancels++ }
         )
-        assertTrue(keyDialog.contains("pendingZoteroAccountSwitch.currentUserId"))
+        actions.onConfirm()
+        actions.onCancel()
+        assertEquals(1, confirms)
+        assertEquals(1, cancels)
+
+        // Config backup: the confirmation replaces the import dialog, carries the plan's own
+        // confirmation message, and only its confirm tap sends confirmedAccountSwitch = true.
+        val switchingPlan = ConfigBackupManager.planImport(
+            currentUserId = "111",
+            currentUsername = "alice",
+            payload = backupPayload(),
+            strings = strings
+        )
+        assertTrue(switchingPlan.switchesZoteroAccount)
+        assertNotNull(switchingPlan.accountSwitchConfirmation)
+        val sameAccountPlan = ConfigBackupManager.planImport(
+            currentUserId = "111",
+            currentUsername = "alice",
+            payload = backupPayload(userId = "111", username = "alice", apiKey = "KEY_ALICE"),
+            strings = strings
+        )
+        assertNull(sameAccountPlan.accountSwitchConfirmation)
+
+        val importState = ConfigBackupImportUiState().openMode(ConfigBackupMode.IMPORT)
+        assertEquals(ConfigBackupDialogPrompt.ModeDialog(ConfigBackupMode.IMPORT), importState.prompt)
+
+        val inspected = importState.afterInspection(switchingPlan)
+        assertEquals(ConfigBackupImportDecision.AwaitingConfirmation, inspected.decision)
+        assertEquals(switchingPlan, inspected.state.pendingAccountSwitch)
+        val confirmation = inspected.state.prompt as ConfigBackupDialogPrompt.AccountSwitchConfirmation
+        assertEquals(
+            "the message is the plan's accountSwitchConfirmation",
+            switchingPlan.accountSwitchConfirmation.orEmpty(),
+            confirmation.message
+        )
+        assertEquals(switchingPlan, confirmation.plan)
         assertFalse(
-            "the dialog must not read the account from the live settings",
-            keyDialog.contains("settings.zotero")
+            "the confirmation replaces the import dialog",
+            inspected.state.prompt is ConfigBackupDialogPrompt.ModeDialog
+        )
+
+        val confirmed = inspected.state.confirmAccountSwitch()
+        assertEquals(
+            ConfigBackupImportDecision.Apply(switchingPlan, confirmedAccountSwitch = true),
+            confirmed.decision
+        )
+        assertNull(confirmed.state.pendingAccountSwitch)
+        assertEquals(ConfigBackupDialogPrompt.ModeDialog(ConfigBackupMode.IMPORT), confirmed.state.prompt)
+
+        val cancelled = inspected.state.cancelAccountSwitch()
+        assertEquals(ConfigBackupImportDecision.Cancelled, cancelled.decision)
+        assertEquals(ConfigBackupDialogPrompt.None, cancelled.state.prompt)
+        assertNull(cancelled.state.mode)
+        assertNull(cancelled.state.pendingAccountSwitch)
+
+        val direct = importState.afterInspection(sameAccountPlan)
+        assertEquals(
+            ConfigBackupImportDecision.Apply(sameAccountPlan, confirmedAccountSwitch = false),
+            direct.decision
+        )
+        assertNull(direct.state.pendingAccountSwitch)
+        assertEquals(ConfigBackupDialogPrompt.ModeDialog(ConfigBackupMode.IMPORT), direct.state.prompt)
+
+        // Only the agreeing confirmation ever produces confirmedAccountSwitch = true.
+        assertNull(inspected.decision as? ConfigBackupImportDecision.Apply)
+        assertEquals(
+            "a pending (non-confirmation) plan still hides the mode dialog",
+            ConfigBackupDialogPrompt.None,
+            ConfigBackupImportUiState(
+                mode = ConfigBackupMode.IMPORT,
+                pendingAccountSwitch = sameAccountPlan
+            ).prompt
+        )
+
+        // Settings resources never promise that the library survives an account switch.
+        val settingsStrings = ResourceFileAppStrings().stringByName()
+            .filterKeys { it.startsWith("settings_") }
+        for (overclaim in listOf("不会被删除", "本地文库与 PDF 未被修改")) {
+            for ((name, text) in settingsStrings) {
+                assertFalse("settings resource $name must not promise: $overclaim", text.contains(overclaim))
+            }
+        }
+        assertEquals(
+            ZoteroAccountSwitchCopy.clearedLocalData(strings),
+            strings[R.string.data_zotero_account_switch_cleared_local_data]
         )
     }
 
     @Test
-    fun mainScreenWiresBothAnswersAndBothImportSteps() {
-        val mainScreen = source("ui/MainScreen.kt")
-        assertTrue(mainScreen.contains("onConfirmZoteroAccountSwitch = viewModel::confirmZoteroAccountSwitch"))
-        assertTrue(mainScreen.contains("onCancelZoteroAccountSwitch = viewModel::cancelZoteroAccountSwitch"))
-        assertTrue(mainScreen.contains("onInspectConfigBackup = viewModel::inspectConfigBackup"))
-        assertTrue(mainScreen.contains("onApplyConfigBackup = viewModel::applyConfigBackup"))
+    fun mainScreenWiresBothAnswersAndBothImportSteps() = runBlocking {
+        val hostPayload = backupPayload()
+        val hostStrings = strings
+        class FakeHost(
+            payload: ConfigBackupPayload,
+            strings: AppStrings
+        ) : SettingsAccountSwitchHost {
+            var confirms = 0
+            var cancels = 0
+            var inspectedBytes: ByteArray? = null
+            var inspectedPassphrase: CharArray? = null
+            var appliedPlan: ConfigBackupImportPlan? = null
+            var appliedConfirmation: Boolean? = null
+            val inspectResult = Result.success(
+                ConfigBackupManager.planImport(
+                    currentUserId = "111",
+                    currentUsername = "alice",
+                    payload = payload,
+                    strings = strings
+                )
+            )
+            val applyResult = Result.success("applied")
+
+            override fun confirmZoteroAccountSwitch() {
+                confirms++
+            }
+
+            override fun cancelZoteroAccountSwitch() {
+                cancels++
+            }
+
+            override suspend fun inspectConfigBackup(
+                bytes: ByteArray,
+                passphrase: CharArray
+            ): Result<ConfigBackupImportPlan> {
+                inspectedBytes = bytes
+                inspectedPassphrase = passphrase
+                return inspectResult
+            }
+
+            override suspend fun applyConfigBackup(
+                plan: ConfigBackupImportPlan,
+                confirmedAccountSwitch: Boolean
+            ): Result<String> {
+                appliedPlan = plan
+                appliedConfirmation = confirmedAccountSwitch
+                return applyResult
+            }
+        }
+
+        val host = FakeHost(hostPayload, hostStrings)
+        val actions = mainSettingsActions(host)
+
+        actions.onConfirmZoteroAccountSwitch()
+        assertEquals(1, host.confirms)
+        assertEquals(0, host.cancels)
+        actions.onCancelZoteroAccountSwitch()
+        assertEquals(1, host.cancels)
+
+        val bytes = byteArrayOf(1, 2, 3)
+        val passphrase = "secret".toCharArray()
+        assertEquals(
+            host.inspectResult.getOrThrow(),
+            actions.onInspectConfigBackup(bytes, passphrase).getOrThrow()
+        )
+        assertTrue(host.inspectedBytes!!.contentEquals(bytes))
+        assertTrue(host.inspectedPassphrase!!.contentEquals(passphrase))
+
+        val plan = host.inspectResult.getOrThrow()
+        assertEquals(
+            "applied",
+            actions.onApplyConfigBackup(plan, confirmedAccountSwitch = true).getOrThrow()
+        )
+        assertSame(plan, host.appliedPlan)
+        assertEquals(true, host.appliedConfirmation)
+        actions.onApplyConfigBackup(plan, confirmedAccountSwitch = false)
+        assertEquals(false, host.appliedConfirmation)
     }
 
     // -------------------------------------------------------------------------
@@ -311,29 +923,94 @@ class AccountSwitchWiringContractTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun exportReadsProgressOnIo_andFailsInsteadOfExportingWithoutIt() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val export = blockBetween(
-            viewModel,
-            "    suspend fun exportConfigBackup(",
-            "    /**\n     * Step 1 of an import"
+    fun exportReadsProgressOnIo_andFailsInsteadOfExportingWithoutIt() = runBlocking {
+        val prefs = devicePrefs()
+        val passphrase = "correct horse battery staple".toCharArray()
+        val sampleProgress = ReadingProgressConfigBackup(
+            items = listOf(ReadingProgressItem(k = "ITEM_A", r = true, t = 1_000L)),
+            attachments = listOf(ReadingProgressAttachment(k = "ATT_A", p = 3, n = 10)),
+            collapsedCollectionKeys = listOf("C1"),
+            pinnedCollectionKeys = listOf("P1")
         )
-        assertTrue(
-            "the progress read only happens for an export that asked for it",
-            export.contains("val progress = if (includeReadingProgress) captureReadingProgress() else null")
-        )
-        assertTrue(export.contains("ConfigBackupManager.capture(deps.prefs, progress = progress)"))
 
-        val read = blockBetween(
-            viewModel,
-            "    private suspend fun captureReadingProgress(",
-            "    /**\n     * Step 1 of an import"
+        fun exportHarness(
+            readProgress: suspend () -> ReadingProgressConfigBackup,
+            events: MutableList<String>
+        ): Triple<ConfigBackupExport, MutableList<ReadingProgressConfigBackup?>, MutableList<ConfigBackupPayload>> {
+            val captured = mutableListOf<ReadingProgressConfigBackup?>()
+            val encoded = mutableListOf<ConfigBackupPayload>()
+            val export = ConfigBackupExport(
+                capture = { progress ->
+                    captured += progress
+                    events += "capture"
+                    ConfigBackupManager.capture(prefs, nowMillis = 1L, progress = progress)
+                },
+                encode = { payload ->
+                    encoded += payload
+                    events += "encode"
+                    ConfigBackupManager.encode(payload, passphrase, strings)
+                },
+                readProgress = {
+                    events += "read-progress"
+                    readProgress()
+                },
+                strings = strings,
+                ioDispatcher = RecordingDispatcher(events, "io-dispatch"),
+                workDispatcher = Dispatchers.Unconfined
+            )
+            return Triple(export, captured, encoded)
+        }
+
+        // Including progress: read on IO, capture it into the payload and encode that payload.
+        val events = mutableListOf<String>()
+        val (withProgress, capturedWith, encodedWith) = exportHarness(
+            readProgress = { sampleProgress },
+            events = events
         )
-        assertTrue("the rows are read off the main thread", read.contains("withContext(Dispatchers.IO)"))
-        assertTrue(
-            "a failed read fails the export instead of returning a backup without progress",
-            read.contains("throw ConfigBackupException(")
+        val encrypted = withProgress.export(includeReadingProgress = true).getOrThrow()
+        assertTrue(events.indexOf("io-dispatch") in 0 until events.indexOf("read-progress"))
+        assertTrue(events.indexOf("read-progress") < events.indexOf("capture"))
+        assertTrue(events.indexOf("capture") < events.indexOf("encode"))
+        assertEquals(listOf(sampleProgress), capturedWith)
+        assertEquals(sampleProgress, encodedWith.single().progress)
+        val decoded = ConfigBackupManager.decode(encrypted, passphrase, strings)
+        assertEquals("the progress the reader returned is in the backup", sampleProgress, decoded.progress)
+
+        // Without progress: the reader is never called and the payload carries no progress section.
+        val skippedEvents = mutableListOf<String>()
+        var readerCalled = false
+        val (withoutProgress, capturedWithout, encodedWithout) = exportHarness(
+            readProgress = {
+                readerCalled = true
+                sampleProgress
+            },
+            events = skippedEvents
         )
-        assertTrue(read.contains("R.string.settings_backup_progress_read_failed"))
+        val encryptedWithout = withoutProgress.export(includeReadingProgress = false).getOrThrow()
+        assertFalse("the progress read only happens for an export that asked for it", readerCalled)
+        assertEquals(listOf<ReadingProgressConfigBackup?>(null), capturedWithout)
+        assertNull(encodedWithout.single().progress)
+        assertNull(ConfigBackupManager.decode(encryptedWithout, passphrase, strings).progress)
+        assertFalse(skippedEvents.contains("read-progress"))
+
+        // A failed read fails the whole export before capture/encode, with the user-facing message;
+        // no backup is produced without the progress the user asked for.
+        val failureEvents = mutableListOf<String>()
+        val boom = IOException("disk unreadable")
+        val (failing, capturedFailed, encodedFailed) = exportHarness(
+            readProgress = { throw boom },
+            events = failureEvents
+        )
+        val result = failing.export(includeReadingProgress = true)
+        assertTrue("the export must fail instead of writing without progress", result.isFailure)
+        val failure = result.exceptionOrNull()
+        assertTrue("expected ConfigBackupException, got $failure", failure is ConfigBackupException)
+        val error = failure as ConfigBackupException
+        assertEquals(strings[R.string.settings_backup_progress_read_failed], error.message)
+        assertSame(boom, error.cause)
+        assertTrue("no payload is captured after a failed read", capturedFailed.isEmpty())
+        assertTrue("no payload is encoded after a failed read", encodedFailed.isEmpty())
+        assertFalse(failureEvents.contains("capture"))
+        assertFalse(failureEvents.contains("encode"))
     }
 }

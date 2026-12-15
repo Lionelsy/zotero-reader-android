@@ -262,6 +262,45 @@ internal class ReadingProgressRestore(
 }
 
 /**
+ * The application's restore owner together with the two callbacks the sync repository wires to
+ * it: a successful sync runs the after-sync backfill, and an account switch clears the PDF cache
+ * and drops the staging that described the library that just went.
+ */
+internal class ReadingProgressRestoreWiring(
+    val restore: ReadingProgressRestore,
+    val onSyncCompleted: suspend () -> Unit,
+    val onAccountSwitched: suspend () -> Unit
+)
+
+/**
+ * Builds the application-owned restore with the staging file under [filesDir] (private app state,
+ * not a cache the OS may clear), and wires the sync-completion and account-switch callbacks.
+ */
+internal fun readingProgressWiring(
+    filesDir: File,
+    currentUserId: () -> String?,
+    library: ReadingProgressStore,
+    groups: ReadingProgressGroups,
+    clearPdfCache: suspend () -> Unit
+): ReadingProgressRestoreWiring {
+    val restore = ReadingProgressRestore(
+        pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME),
+        currentUserId = currentUserId,
+        library = library,
+        groups = groups
+    )
+    return ReadingProgressRestoreWiring(
+        restore = restore,
+        onSyncCompleted = { restore.restorePendingAfterSync() },
+        onAccountSwitched = {
+            clearPdfCache()
+            // The staging describes rows of the library that just went.
+            restore.discardPending()
+        }
+    )
+}
+
+/**
  * Whether [payload]'s progress would be restored for the account the import leaves configured: an
  * import that brings a Key writes `zotero.userId`, one that does not keeps the current account.
  *
