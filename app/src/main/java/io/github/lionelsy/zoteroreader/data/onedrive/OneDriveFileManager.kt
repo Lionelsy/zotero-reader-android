@@ -276,10 +276,10 @@ internal fun isRemoteDownloadStamp(remoteETag: String?): Boolean =
     !remoteETag.isNullOrBlank() && !remoteETag.startsWith(SAF_ETAG_PREFIX)
 
 /**
- * Prefix this file writes into `attachments.remoteETag` for a OneDrive copy that was downloaded and
- * opened although its MD5 differs from the one Zotero recorded: `odmm:<zoteroMd5>:<fileMd5>`, both
- * lowercase hex. It is not a Graph eTag (those are quoted, e.g. `"{GUID},3"`), and it still counts
- * as a OneDrive download for [isRemoteDownloadStamp].
+ * Prefix this file writes into `attachments.remoteETag` for a OneDrive copy that was downloaded
+ * although its MD5 differs from the one Zotero recorded, and is used as it is:
+ * `odmm:<zoteroMd5>:<fileMd5>`, both lowercase hex. It is not a Graph eTag (those are quoted, e.g.
+ * `"{GUID},3"`), and it still counts as a OneDrive download for [isRemoteDownloadStamp].
  */
 internal const val MD5_MISMATCH_ETAG_PREFIX = "odmm:"
 

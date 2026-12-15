@@ -544,8 +544,9 @@ interface OneDriveFileService {
 /** Why a [CacheNotice] was raised. */
 enum class CacheNoticeKind {
     /**
-     * The OneDrive copy was downloaded and opened although its checksum differs from the one Zotero
-     * recorded. The mismatch is remembered, so later opens neither re-download nor repeat this.
+     * The OneDrive copy was downloaded although its checksum differs from the one Zotero recorded;
+     * it is used as it is. The mismatch is remembered, so it is neither downloaded again nor
+     * announced again.
      */
     MD5_MISMATCH_ACCEPTED,
 
@@ -554,7 +555,7 @@ enum class CacheNoticeKind {
 }
 
 /**
- * One pending message about how an attachment was opened. It stays in
+ * One pending message about a cached copy that contradicts Zotero's record. It stays in
  * [CacheNoticeSource.cacheNotices] until [CacheNoticeSource.consumeNotice] removes it.
  * [message] is already localized.
  */
