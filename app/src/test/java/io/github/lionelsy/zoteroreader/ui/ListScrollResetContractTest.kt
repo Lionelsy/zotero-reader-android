@@ -11,11 +11,15 @@ import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusScrollTarget
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
 import io.github.lionelsy.zoteroreader.ui.settings.settingsFocusScroll
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -216,88 +220,93 @@ class ListScrollResetContractTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun theKeyTravelsWithTheRowsInOneStateFlow() = runTest {
-        val keyA = ListQueryKey(NavigationFilter.AllItems, "attention")
-        val keyB = ListQueryKey(NavigationFilter.Unread, "")
-        val snapshotA = RowsSnapshot(
-            rows = listOf(
-                itemRow("NEW", dateAdded = "2024-01-02", title = "Zeta"),
-                itemRow("OLD", dateAdded = "2024-01-01", title = "Alpha")
-            ),
-            preordered = Preordered.NONE
-        )
-        val snapshotB = RowsSnapshot(
-            rows = listOf(
-                itemRow("B2", dateAdded = "2024-02-02", title = "Beta"),
-                itemRow("B1", dateAdded = "2024-02-01", title = "Alpha")
-            ),
-            preordered = Preordered.NONE
-        )
-        val keyedItems = MutableStateFlow(keyA to snapshotA)
-        val sortOrder = MutableStateFlow(ItemSortOrder.DATE_ADDED_DESC)
-        val errors = mutableListOf<Throwable>()
-        var loadedCount = 0
-        val displayedList = displayedItemsFlow(
-            keyedItems = keyedItems,
-            sortOrder = sortOrder,
-            scope = this,
-            onError = { errors += it },
-            onLoaded = { loadedCount++ },
-            dispatcher = UnconfinedTestDispatcher(testScheduler)
-        )
-        assertNull("no list before the first real emission", displayedList.value)
+        val flowScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val keyA = ListQueryKey(NavigationFilter.AllItems, "attention")
+            val keyB = ListQueryKey(NavigationFilter.Unread, "")
+            val snapshotA = RowsSnapshot(
+                rows = listOf(
+                    itemRow("NEW", dateAdded = "2024-01-02", title = "Zeta"),
+                    itemRow("OLD", dateAdded = "2024-01-01", title = "Alpha")
+                ),
+                preordered = Preordered.NONE
+            )
+            val snapshotB = RowsSnapshot(
+                rows = listOf(
+                    itemRow("B2", dateAdded = "2024-02-02", title = "Beta"),
+                    itemRow("B1", dateAdded = "2024-02-01", title = "Alpha")
+                ),
+                preordered = Preordered.NONE
+            )
+            val keyedItems = MutableStateFlow(keyA to snapshotA)
+            val sortOrder = MutableStateFlow(ItemSortOrder.DATE_ADDED_DESC)
+            val errors = mutableListOf<Throwable>()
+            var loadedCount = 0
+            val displayedList = displayedItemsFlow(
+                keyedItems = keyedItems,
+                sortOrder = sortOrder,
+                scope = flowScope,
+                onError = { errors += it },
+                onLoaded = { loadedCount++ },
+                dispatcher = UnconfinedTestDispatcher(testScheduler)
+            )
+            assertNull("no list before the first real emission", displayedList.value)
 
-        val emissions = mutableListOf<DisplayedList<ItemListRow>?>()
-        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
-            displayedList.collect { emissions += it }
+            val emissions = mutableListOf<DisplayedList<ItemListRow>?>()
+            val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+                displayedList.collect { emissions += it }
+            }
+            assertEquals(listOf<DisplayedList<ItemListRow>?>(null), emissions)
+            advanceUntilIdle()
+
+            val first = emissions.last()
+            assertNotNull("the first real emission is a list", first)
+            assertEquals("rows arrive with the key they were loaded for", keyA.copy(sort = ItemSortOrder.DATE_ADDED_DESC), first!!.key)
+            assertEquals(listOf("NEW", "OLD"), first.rows.map { it.key })
+            assertEquals(
+                applyOrder(snapshotA, ItemSortOrder.DATE_ADDED_DESC).map { it.key },
+                first.rows.map { it.key }
+            )
+            assertTrue("a real emission marks the list as loaded", loadedCount >= 1)
+
+            keyedItems.value = keyB to snapshotB
+            advanceUntilIdle()
+            val second = emissions.last()!!
+            assertEquals(keyB.copy(sort = ItemSortOrder.DATE_ADDED_DESC), second.key)
+            assertEquals(listOf("B2", "B1"), second.rows.map { it.key })
+
+            sortOrder.value = ItemSortOrder.TITLE_ASC
+            advanceUntilIdle()
+            val third = emissions.last()!!
+            assertEquals(keyB.copy(sort = ItemSortOrder.TITLE_ASC), third.key)
+            assertEquals(listOf("B1", "B2"), third.rows.map { it.key })
+            assertTrue("no error on the normal path", errors.isEmpty())
+            job.cancel()
+
+            val failingErrors = mutableListOf<Throwable>()
+            var failingLoaded = 0
+            val failing = displayedItemsFlow(
+                keyedItems = flow<Pair<ListQueryKey, RowsSnapshot>> {
+                    throw IllegalStateException("query failed")
+                },
+                sortOrder = MutableStateFlow(ItemSortOrder.DATE_ADDED_DESC),
+                scope = flowScope,
+                onError = { failingErrors += it },
+                onLoaded = { failingLoaded++ },
+                dispatcher = UnconfinedTestDispatcher(testScheduler)
+            )
+            assertNull(failing.value)
+            val failingEmissions = mutableListOf<DisplayedList<ItemListRow>?>()
+            val failingJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+                failing.collect { failingEmissions += it }
+            }
+            advanceUntilIdle()
+            assertEquals(listOf<DisplayedList<ItemListRow>?>(null), failingEmissions)
+            assertEquals(1, failingErrors.size)
+            assertEquals("a failed query still marks the list as loaded", 1, failingLoaded)
+            failingJob.cancel()
+        } finally {
+            flowScope.cancel()
         }
-        assertEquals(listOf<DisplayedList<ItemListRow>?>(null), emissions)
-        advanceUntilIdle()
-
-        val first = emissions.last()
-        assertNotNull("the first real emission is a list", first)
-        assertEquals("rows arrive with the key they were loaded for", keyA.copy(sort = ItemSortOrder.DATE_ADDED_DESC), first!!.key)
-        assertEquals(listOf("NEW", "OLD"), first.rows.map { it.key })
-        assertEquals(
-            applyOrder(snapshotA, ItemSortOrder.DATE_ADDED_DESC).map { it.key },
-            first.rows.map { it.key }
-        )
-        assertTrue("a real emission marks the list as loaded", loadedCount >= 1)
-
-        keyedItems.value = keyB to snapshotB
-        advanceUntilIdle()
-        val second = emissions.last()!!
-        assertEquals(keyB.copy(sort = ItemSortOrder.DATE_ADDED_DESC), second.key)
-        assertEquals(listOf("B2", "B1"), second.rows.map { it.key })
-
-        sortOrder.value = ItemSortOrder.TITLE_ASC
-        advanceUntilIdle()
-        val third = emissions.last()!!
-        assertEquals(keyB.copy(sort = ItemSortOrder.TITLE_ASC), third.key)
-        assertEquals(listOf("B1", "B2"), third.rows.map { it.key })
-        assertTrue("no error on the normal path", errors.isEmpty())
-        job.cancel()
-
-        val failingErrors = mutableListOf<Throwable>()
-        var failingLoaded = 0
-        val failing = displayedItemsFlow(
-            keyedItems = flow<Pair<ListQueryKey, RowsSnapshot>> {
-                throw IllegalStateException("query failed")
-            },
-            sortOrder = MutableStateFlow(ItemSortOrder.DATE_ADDED_DESC),
-            scope = this,
-            onError = { failingErrors += it },
-            onLoaded = { failingLoaded++ },
-            dispatcher = UnconfinedTestDispatcher(testScheduler)
-        )
-        assertNull(failing.value)
-        val failingEmissions = mutableListOf<DisplayedList<ItemListRow>?>()
-        val failingJob = launch(UnconfinedTestDispatcher(testScheduler)) {
-            failing.collect { failingEmissions += it }
-        }
-        advanceUntilIdle()
-        assertEquals(listOf<DisplayedList<ItemListRow>?>(null), failingEmissions)
-        assertEquals(1, failingErrors.size)
-        assertEquals("a failed query still marks the list as loaded", 1, failingLoaded)
-        failingJob.cancel()
     }
 }
