@@ -1,152 +1,351 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.sync.ClearAllDataOwner
+import io.github.lionelsy.zoteroreader.sync.ClearAllPendingMarker
+import io.github.lionelsy.zoteroreader.sync.ClearAllStart
+import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
+import io.github.lionelsy.zoteroreader.sync.clearAllLocalLibraryData
+import io.github.lionelsy.zoteroreader.sync.startClearAllOnProcessStart
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
+import kotlin.coroutines.CoroutineContext
 
 /**
- * Source-level wiring test for the ownership of the "clear all data" wipe (quality backlog
- * `lifecycle-2`).
+ * JVM behaviour tests for the ownership of the "clear all data" wipe and the wiring around it.
  *
- * The bug, in two parts: the wipe ran in `viewModelScope`, so an Activity that went away (back
- * press on Android 11 and below, "don't keep activities", a process death) cancelled it between
- * two steps and left "credentials gone, library still there" behind with nobody told; and the
- * Zotero user id was deleted *before* the library, so in exactly that leftover state a Key of
- * another account could be saved without the account-switch guard ever firing.
- *
- * The behaviour is in `sync/ClearAllDataController.kt` and is tested in `ClearAllDataControllerTest`
- * and `ClearAllWipeOrderTest`. `MainViewModel` cannot be built on the plain JVM (see
- * `ClearAllDataFlowTest`), so what is pinned here by reading the source is that the ViewModel hands
- * the wipe to the application-scoped owner and keeps no wipe of its own. It also pins that the
- * application's library step drops the staged import progress: the file belongs to the library that
- * the step is deleting (its rules are tested in `ReadingProgressRestoreTest`).
+ * [MainViewModel] and the Application cannot be built on the plain JVM (see `ClearAllDataFlowTest`),
+ * so the ViewModel's hand-off, the application's library step and the process-start hook are pure
+ * Kotlin units that these tests drive with recording fakes against the real
+ * [ClearAllDataController] / [ClearAllWriters].
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class ClearAllOwnershipContractTest {
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
+    private val strings = ResourceFileAppStrings()
+
+    private class FakeOwner : ClearAllDataOwner {
+        private val running = MutableStateFlow(false)
+        override val isRunning: StateFlow<Boolean> = running
+
+        var startResult: ClearAllStart = ClearAllStart.STARTED
+        var startCalls = 0
+        var stopWritersReceived: (suspend () -> Unit)? = null
+        var unreported: ClearAllWipeOutcome? = null
+        var takeCalls = 0
+
+        override fun start(stopWriters: suspend () -> Unit): ClearAllStart {
+            startCalls++
+            stopWritersReceived = stopWriters
+            if (startResult == ClearAllStart.STARTED) running.value = true
+            return startResult
+        }
+
+        override fun takeUnreportedOutcome(): ClearAllWipeOutcome? {
+            takeCalls++
+            return unreported.also { unreported = null }
+        }
+
+        fun setRunning(value: Boolean) {
+            running.value = value
+        }
     }
 
-    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
-        val start = source.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = source.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return source.substring(start, end)
+    private class HandoffHarness(startResult: ClearAllStart = ClearAllStart.STARTED) {
+        val owner = FakeOwner().apply { this.startResult = startResult }
+        val writers = ClearAllWriters()
+        val events = mutableListOf<String>()
+        val messages = mutableListOf<String>()
+        val cancelledDownloads = mutableListOf<String>()
+        val stoppedCallbacks = mutableListOf<List<String>>()
+        var forgetCount = 0
+
+        val handoff = ClearAllHandoff(
+            owner = owner,
+            clearableWriters = writers,
+            cancelDownload = { key -> cancelledDownloads += key },
+            onWritersStopped = { stopped -> stoppedCallbacks += stopped },
+            forgetStoppedWriters = {
+                forgetCount++
+                events += "forget-writers"
+            },
+            refusedMessage = { ResourceFileAppStrings()[R.string.viewmodel_clear_start_refused] },
+            inProgressMessage = { ResourceFileAppStrings()[R.string.viewmodel_clearing_in_progress] },
+            bumpClearEpoch = { events += "bump-epoch" },
+            endOneDriveSignIn = { events += "end-sign-in" },
+            cancelOAuthCallbacks = { events += "cancel-oauth" },
+            resetLibraryPointers = { events += "reset-pointers" },
+            emitSnackbar = { message -> messages += message }
+        )
     }
 
     @Test
-    fun theWipeIsOwnedByTheApplication_notByTheViewModelThatAskedForIt() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val clear = blockBetween(
-            viewModel,
-            "    fun clearAllCredentials() {",
-            "    /** Turns the outcome of a wipe"
-        )
+    fun theWipeIsOwnedByTheApplication_notByTheViewModelThatAskedForIt() = runBlocking {
+        val harness = HandoffHarness(ClearAllStart.STARTED)
+        val owner = harness.owner
+        val handoff = harness.handoff
+        val writerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val writerJob = writerScope.launch { awaitCancellation() }
+        harness.writers.track(name = "download", job = writerJob, attachmentKey = "ATT1")
+        assertEquals(1, harness.writers.size())
 
-        assertFalse(
-            "a wipe in viewModelScope dies with the Activity that asked for it",
-            clear.contains("viewModelScope.launch")
+        // The clearing state is the owner's own flow, observed directly rather than mirrored.
+        assertSame(owner.isRunning, handoff.isClearingAllData)
+        assertFalse(handoff.isClearingAllData.value)
+
+        handoff.clearAllCredentials()
+
+        assertEquals("the wipe is handed to the application owner", 1, owner.startCalls)
+        assertNotNull("the ViewModel supplies its writer stopper to the owner", owner.stopWritersReceived)
+        assertEquals(listOf(ResourceFileAppStrings()[R.string.viewmodel_clearing_in_progress]), harness.messages)
+        assertEquals(
+            listOf("bump-epoch", "end-sign-in", "cancel-oauth", "reset-pointers"),
+            harness.events
         )
-        assertTrue(
-            "the ViewModel must hand the wipe to the application-scoped owner",
-            clear.contains("application.clearAllData.start(")
-        )
-        assertTrue(
-            "the ViewModel's own contribution is stopping its writers before anything is wiped",
-            clear.contains("application.clearAllData.start(stopWriters = ::stopViewModelWritersForWipe)") &&
-                viewModel.contains("clearableWriters.stopAll { attachmentKey ->")
-        )
-        assertTrue(
-            "the clearing state must be the application's, so a ViewModel recreated mid-wipe is locked too",
-            viewModel.contains("val isClearingAllData: StateFlow<Boolean> = application.clearAllData.isRunning")
-        )
-        assertFalse(
-            "the ViewModel must not keep a clearing flag of its own that could disagree with the wipe",
-            viewModel.contains("_isClearingAllData.compareAndSet") ||
-                viewModel.contains("_isClearingAllData.value = false")
-        )
-        assertFalse(
-            "the credential wipe must live in one place, the one the start-up resume also runs",
-            viewModel.contains("deps.prefs.clearAllSecrets()")
-        )
-        assertTrue(
-            "a result nobody has shown yet (a resumed wipe, or one that outlived its ViewModel) must be reported",
-            viewModel.contains("application.clearAllData.takeUnreportedOutcome()")
-        )
+        assertTrue("the clearing flag comes from the owner", handoff.isClearingAllData.value)
+        owner.setRunning(false)
+        assertFalse(handoff.isClearingAllData.value)
+
+        // A second tap while the owner reports running is ignored (no queued wipe).
+        owner.setRunning(true)
+        handoff.clearAllCredentials()
+        owner.setRunning(false)
+        assertEquals(1, owner.startCalls)
+        assertEquals(1, harness.messages.size)
+
+        // The stop callback the owner received is the ViewModel's writer stopper: it cancels and
+        // joins the tracked coroutine, asks the file service to abort the download, records the
+        // stopped writer and forgets the handle.
+        owner.stopWritersReceived!!.invoke()
+        assertTrue(writerJob.isCancelled)
+        assertEquals(listOf("ATT1"), harness.cancelledDownloads)
+        assertEquals(listOf(listOf("download")), harness.stoppedCallbacks)
+        assertEquals(1, harness.forgetCount)
+        assertEquals(0, harness.writers.size())
+
+        // An unreported outcome (resumed wipe or one that outlived its ViewModel) is handed out
+        // exactly once, through the owner.
+        val outcome = ClearAllWipeOutcome(clearedFiles = 2, resumed = true)
+        owner.unreported = outcome
+        assertSame(outcome, handoff.takeUnreportedOutcome())
+        assertNull(handoff.takeUnreportedOutcome())
+        assertEquals(2, owner.takeCalls)
     }
 
     @Test
     fun aRefusedStartLeavesTheScreenAndTheSignInAsTheyWere() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val clear = blockBetween(
-            viewModel,
-            "    fun clearAllCredentials() {",
-            "    /** Turns the outcome of a wipe"
+        // The owner refuses because the pending flag could not be written: only the refusal is
+        // reported and nothing the user can see changes.
+        val refused = HandoffHarness(ClearAllStart.PENDING_FLAG_NOT_SAVED)
+        refused.handoff.clearAllCredentials()
+
+        assertEquals(
+            listOf(ResourceFileAppStrings()[R.string.viewmodel_clear_start_refused]),
+            refused.messages
+        )
+        assertTrue("a refused start must not bump the epoch or reset anything: ${refused.events}", refused.events.isEmpty())
+        assertEquals(1, refused.owner.startCalls)
+        assertNotNull(refused.owner.stopWritersReceived)
+        assertFalse("the refused wipe never runs the writer stop", refused.owner.isRunning.value)
+
+        // A started wipe reports that it is running and then applies every effect in order.
+        val started = HandoffHarness(ClearAllStart.STARTED)
+        started.handoff.clearAllCredentials()
+        assertEquals(
+            listOf(ResourceFileAppStrings()[R.string.viewmodel_clearing_in_progress]),
+            started.messages
+        )
+        assertEquals(
+            listOf("bump-epoch", "end-sign-in", "cancel-oauth", "reset-pointers"),
+            started.events
         )
 
-        val asked = clear.indexOf("application.clearAllData.start(stopWriters = ::stopViewModelWritersForWipe)")
-        val refused = clear.indexOf("if (started == ClearAllStart.PENDING_FLAG_NOT_SAVED) {")
-        assertTrue("the owner is asked first", asked >= 0 && refused > asked)
-        assertTrue(
-            "a refusal is only reported, then the function ends",
-            clear.contains("emitSnackbar(deps.strings[R.string.viewmodel_clear_start_refused])\n            return")
+        // ALREADY_RUNNING (the race past the entry check) sends no "in progress" line, but the
+        // effects still run in the same order.
+        val already = HandoffHarness(ClearAllStart.ALREADY_RUNNING)
+        already.handoff.clearAllCredentials()
+        assertTrue(already.messages.isEmpty())
+        assertEquals(
+            listOf("bump-epoch", "end-sign-in", "cancel-oauth", "reset-pointers"),
+            already.events
         )
-        // Everything a user can see happens after the owner has said yes. Before, a note that
-        // could not be written still closed the reader, cleared the selection and cancelled a
-        // sign-in that was in flight, and then wiped nothing.
-        for (effect in listOf(
-            "clearEpoch.incrementAndGet()",
-            "endOneDriveSignInPending()",
-            "application.cancelOAuthCallbacks()",
-            "_pdfSession.value = null",
-            "readerCoordinator.reset()",
-            "_selectedItemKey.value = null"
-        )) {
-            val position = clear.indexOf(effect)
-            assertTrue("$effect must follow the refusal", position > refused)
+    }
+
+    private class RecordingDispatcher(
+        private val events: MutableList<String>,
+        private val label: String
+    ) : CoroutineDispatcher() {
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            events += label
+            block.run()
         }
     }
 
     @Test
-    fun theApplicationWipeDropsTheStagedImportProgressWithTheLibrary() {
-        val application = source("ZoteroOdApp.kt")
-        val clearLibrary = blockBetween(
-            application,
-            "                        clearLibrary = {",
-            "                        signOutOneDrive = {"
+    fun theApplicationWipeDropsTheStagedImportProgressWithTheLibrary() = runBlocking {
+        val events = mutableListOf<String>()
+        clearAllLocalLibraryData(
+            clearLibraryRows = { events += "clear-rows" },
+            discardStagedProgress = { events += "discard-staged-progress" },
+            checkpoint = { events += "checkpoint" },
+            vacuum = { events += "vacuum" },
+            ioDispatcher = RecordingDispatcher(events, "io-dispatch")
         )
-        val wipe = clearLibrary.indexOf("database.libraryDao().clearAllLibraryData()")
-        val discard = clearLibrary.indexOf("readingProgressRestore.discardPending()")
-        assertTrue("the library step must wipe the rows", wipe >= 0)
-        // The staged rows named keys of the library that just went: keeping the file would leave
-        // progress for rows this device no longer has. Deleting is best effort; the account check
-        // before every use is the real guard (ReadingProgressRestoreTest).
-        assertTrue("the library step must also drop the staged import progress", discard > wipe)
+
+        assertEquals(
+            listOf(
+                "io-dispatch",
+                "clear-rows",
+                "discard-staged-progress",
+                "checkpoint",
+                "vacuum"
+            ),
+            events
+        )
+        assertTrue(
+            "the library step wipes the rows before dropping the staging of that library",
+            events.indexOf("discard-staged-progress") > events.indexOf("clear-rows")
+        )
+        assertTrue(events.indexOf("checkpoint") > events.indexOf("discard-staged-progress"))
+        assertTrue(events.indexOf("vacuum") > events.indexOf("checkpoint"))
+    }
+
+    private class FakeMarker(initial: Boolean = false) : ClearAllPendingMarker {
+        private var flag = initial
+        var writable = true
+        val writes = mutableListOf<String>()
+
+        override val isSet: Boolean get() = flag
+
+        override fun mark(): Boolean {
+            writes += "mark"
+            if (!writable) return false
+            flag = true
+            return true
+        }
+
+        override fun clear(): Boolean {
+            writes += "clear"
+            if (!writable) return false
+            flag = false
+            return true
+        }
     }
 
     @Test
-    fun thePendingFlagIsOnDiskBeforeAnythingIsTouched_andTheNextLaunchResumesIt() {
-        val controller = source("sync/ClearAllDataController.kt")
-
-        val mark = controller.indexOf("if (!pending.mark())")
-        val running = controller.indexOf("_isRunning.value = true")
-        val launch = controller.indexOf("val job = scope.launch(start = CoroutineStart.LAZY)")
-        assertTrue("the flag must be written before the wipe starts", mark >= 0)
-        assertTrue("the flag comes first", mark < running && running < launch)
-
-        val application = source("ZoteroOdApp.kt")
-        val onCreate = blockBetween(application, "    override fun onCreate() {", "    private val applicationScope")
-        assertTrue(
-            "the controller must exist from the first line of the process, not when someone asks",
-            onCreate.contains("\n        clearAllData\n")
+    fun thePendingFlagIsOnDiskBeforeAnythingIsTouched_andTheNextLaunchResumesIt() = runTest {
+        // A note left by an earlier process is resumed by merely creating the controller on
+        // process start (the startup hook), before any screen can ask for a wipe.
+        val marker = FakeMarker(initial = true)
+        val appScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val events = mutableListOf<String>()
+        val controller = startClearAllOnProcessStart(
+            scope = appScope,
+            pending = marker,
+            wipe = { stopWriters ->
+                events += if (marker.isSet) "wipe:note-set" else "wipe:note-missing"
+                stopWriters()
+                ClearAllWipeOutcome()
+            }
         )
-        assertTrue(
-            "the wipe must run in the application scope",
-            application.contains("ClearAllDataController(") && application.contains("scope = applicationScope")
+        assertTrue("constructing the process owner starts the resume", controller.isRunning.value)
+        assertTrue("nothing ran until the dispatcher advanced", events.isEmpty())
+
+        runCurrent()
+
+        assertEquals(listOf("wipe:note-set"), events)
+        assertTrue("the note was on disk before anything ran", marker.writes == listOf("mark", "clear"))
+        assertFalse(marker.isSet)
+        assertFalse(controller.isRunning.value)
+        val resumed = controller.takeUnreportedOutcome()
+        assertTrue("the user is told this was the earlier wipe", resumed?.resumed == true)
+        assertNull(controller.takeUnreportedOutcome())
+    }
+
+    @Test
+    fun theWipeOutlivesTheScopeThatAskedForIt_evenThroughTheProcessStartEntry() = runTest {
+        val marker = FakeMarker()
+        val appScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val gate = CompletableDeferred<Unit>()
+        var finished = false
+        val controller = startClearAllOnProcessStart(
+            scope = appScope,
+            pending = marker,
+            wipe = {
+                gate.await()
+                finished = true
+                ClearAllWipeOutcome()
+            }
         )
+        assertEquals(ClearAllStart.STARTED, controller.start())
+        runCurrent()
+        assertTrue(controller.isRunning.value)
+
+        // The Activity/ViewModel that asked goes away; the application scope keeps the wipe.
+        val requesterScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        requesterScope.cancel()
+        runCurrent()
+        assertTrue(controller.isRunning.value)
+        assertFalse(finished)
+
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue("the wipe ran to its end", finished)
+        assertFalse(marker.isSet)
+        assertFalse(controller.isRunning.value)
+        assertEquals(ClearAllWipeOutcome(), controller.takeUnreportedOutcome())
+    }
+
+    /** A dispatcher that runs a coroutine inline, like `Dispatchers.Main.immediate` on the main thread. */
+    private object ImmediateDispatcher : CoroutineDispatcher() {
+        override fun isDispatchNeeded(context: CoroutineContext): Boolean = false
+        override fun dispatch(context: CoroutineContext, block: Runnable) = block.run()
+    }
+
+    @Test
+    fun aPendingWipeResumesOnProcessStartImmediately_withoutAnyScreenRequestingIt() {
+        val marker = FakeMarker(initial = true)
+        val events = mutableListOf<String>()
+        val scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher)
+
+        val controller = startClearAllOnProcessStart(
+            scope = scope,
+            pending = marker,
+            wipe = { stopWriters ->
+                events += if (marker.isSet) "wipe:note-set" else "wipe:note-missing"
+                stopWriters()
+                ClearAllWipeOutcome(clearedFiles = 1)
+            }
+        )
+
+        // With the immediate dispatcher the LAZY launch runs to its end inline, but only after it
+        // is registered; the caller never called start() and no UI exists yet.
+        assertEquals(listOf("wipe:note-set"), events)
+        assertFalse(marker.isSet)
+        assertFalse(controller.isRunning.value)
+        val outcome = controller.takeUnreportedOutcome()
+        assertEquals(ClearAllWipeOutcome(clearedFiles = 1).copy(resumed = true), outcome)
+        assertNull(controller.takeUnreportedOutcome())
     }
 }

@@ -7,6 +7,8 @@ import android.webkit.WebView
 import io.github.lionelsy.zoteroreader.data.backup.LibraryDaoReadingProgressStore
 import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressGroups
 import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressRestore
+import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressRestoreWiring
+import io.github.lionelsy.zoteroreader.data.backup.readingProgressWiring
 import io.github.lionelsy.zoteroreader.data.db.AppDatabase
 import io.github.lionelsy.zoteroreader.data.db.FtsCreatorsIndexUpgrade
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
@@ -30,8 +32,10 @@ import io.github.lionelsy.zoteroreader.sync.ClearAllDataController
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeTargets
 import io.github.lionelsy.zoteroreader.sync.SharedPrefsClearAllPendingMarker
 import io.github.lionelsy.zoteroreader.sync.SyncController
+import io.github.lionelsy.zoteroreader.sync.clearAllLocalLibraryData
 import io.github.lionelsy.zoteroreader.sync.releaseAllPersistedSafPermissions
 import io.github.lionelsy.zoteroreader.sync.runClearAllWipe
+import io.github.lionelsy.zoteroreader.sync.startClearAllOnProcessStart
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.CancellationException
@@ -47,7 +51,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
-import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -122,7 +125,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
      * the one the steps had when the ViewModel ran them: the wipe itself stays on Main.
      */
     val clearAllData: ClearAllDataController by lazy {
-        ClearAllDataController(
+        startClearAllOnProcessStart(
             scope = applicationScope,
             pending = SharedPrefsClearAllPendingMarker(
                 getSharedPreferences(SharedPrefsClearAllPendingMarker.FILE, Context.MODE_PRIVATE)
@@ -140,13 +143,15 @@ class ZoteroOdApplication : Application(), AppDependencies {
                         },
                         clearPdfCache = { pdfCache.clearAllCache() },
                         clearLibrary = {
-                            withContext(Dispatchers.IO) {
-                                database.libraryDao().clearAllLibraryData()
+                            clearAllLocalLibraryData(
+                                clearLibraryRows = {
+                                    database.libraryDao().clearAllLibraryData()
+                                },
                                 // The staged progress belongs to the library that just went.
-                                readingProgressRestore.discardPending()
-                                database.walCheckpointTruncate()
-                                database.vacuum()
-                            }
+                                discardStagedProgress = { readingProgressRestore.discardPending() },
+                                checkpoint = { database.walCheckpointTruncate() },
+                                vacuum = { database.vacuum() }
+                            )
                         },
                         signOutOneDrive = { oneDriveAuth.signOut() },
                         clearCredentials = { withContext(Dispatchers.IO) { prefs.clearAllSecrets() } }
@@ -303,9 +308,9 @@ class ZoteroOdApplication : Application(), AppDependencies {
      * not have yet and fills them in when a later sync completes, which may happen long after the
      * screen that started the import is gone.
      */
-    internal val readingProgressRestore: ReadingProgressRestore by lazy {
-        ReadingProgressRestore(
-            pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME),
+    private val readingProgressRestoreWiring: ReadingProgressRestoreWiring by lazy {
+        readingProgressWiring(
+            filesDir = filesDir,
             currentUserId = { prefs.zoteroUserId },
             library = LibraryDaoReadingProgressStore(database.libraryDao()),
             groups = ReadingProgressGroups(
@@ -315,22 +320,22 @@ class ZoteroOdApplication : Application(), AppDependencies {
                     prefs.collapsedCollectionKeys = collapsed
                     prefs.pinnedCollectionKeys = pinned
                 }
-            )
+            ),
+            clearPdfCache = { pdfCache.clearAllCache() }
         )
     }
+
+    internal val readingProgressRestore: ReadingProgressRestore
+        get() = readingProgressRestoreWiring.restore
 
     override val zoteroSync: ZoteroSyncService by lazy {
         ZoteroSyncRepository(
             database = database,
             prefs = prefs,
             okHttpClient = zoteroOkHttpClient,
-            onAccountSwitched = {
-                pdfCache.clearAllCache()
-                // The staging describes rows of the library that just went.
-                readingProgressRestore.discardPending()
-            },
+            onAccountSwitched = { readingProgressRestoreWiring.onAccountSwitched() },
             onInvalidateCachedFiles = { paths -> pdfCache.removeStaleCachePaths(paths) },
-            onSyncCompleted = { readingProgressRestore.restorePendingAfterSync() },
+            onSyncCompleted = { readingProgressRestoreWiring.onSyncCompleted() },
             strings = strings
         )
     }
