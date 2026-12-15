@@ -1,0 +1,309 @@
+package io.github.lionelsy.zoteroreader.ui.pdf
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+internal data class PageTransferState(
+    val targetAttachmentKey: String,
+    val sourcePageIndex: Int,
+    val sourceTotalPages: Int
+)
+
+/**
+ * The page transfer only belongs to the attachment it was recorded for. A transfer for another
+ * target is dropped instead of landing an unrelated document on the wrong page.
+ */
+internal fun consumePageTransferForAttachment(
+    pending: PageTransferState?,
+    currentAttachmentKey: String
+): PageTransferState? = pending?.takeIf { it.targetAttachmentKey == currentAttachmentKey }
+
+/**
+ * Holds the document open/close lifecycle around a native renderer handle:
+ * - a new open closes the previous renderer first and publishes Loading before starting the open,
+ * - the initial probe runs before Ready is published,
+ * - an open that lost ownership (cancelled, stale or no longer active) closes its new renderer,
+ * - disposing the composition closes the active renderer exactly once.
+ */
+internal class PdfDocumentRenderLifecycle<R : Any>(
+    private val closeRenderer: (R) -> Unit
+) {
+    private var active: R? = null
+    private var generation = 0L
+
+    val activeRenderer: R? get() = active
+
+    suspend fun openDocument(
+        onLoading: () -> Unit,
+        open: suspend () -> Result<R>,
+        probe: suspend (R) -> Unit,
+        isActive: suspend () -> Boolean,
+        onError: (Throwable?) -> Unit,
+        onReady: (R) -> Unit
+    ) {
+        generation++
+        val attempt = generation
+        val previous = active
+        active = null
+        if (previous != null) closeRenderer(previous)
+        onLoading()
+        val result = open()
+        if (attempt != generation || !isActive()) {
+            result.getOrNull()?.let(closeRenderer)
+            return
+        }
+        val opened = result.getOrNull()
+        if (opened == null) {
+            onError(result.exceptionOrNull())
+            return
+        }
+        try {
+            probe(opened)
+        } catch (ce: CancellationException) {
+            closeRenderer(opened)
+            throw ce
+        } catch (_: Throwable) {
+            // Metrics are best effort; the visible page still probes on demand.
+        }
+        if (attempt != generation || !isActive()) {
+            closeRenderer(opened)
+            return
+        }
+        active = opened
+        onReady(opened)
+    }
+
+    fun closeIfCurrent(renderer: R?) {
+        if (renderer == null) return
+        if (active === renderer) {
+            active = null
+            closeRenderer(renderer)
+        }
+    }
+}
+
+/**
+ * Per-page render state keyed by the renderer instance and page index, plus the render/prefetch
+ * jobs working on that key. Switching to another renderer or page cancels the old jobs and
+ * returns a blank state, so the previous attachment's bitmap, aspect ratio, failure marker and
+ * retry counter cannot survive the switch.
+ */
+internal class PdfPageRenderSession<R : Any, B : Any> {
+    data class State<T>(
+        val aspectRatio: Float = 0f,
+        val bitmap: T? = null,
+        val renderFailed: Boolean = false,
+        val retryNonce: Int = 0
+    )
+
+    private val _state = MutableStateFlow(State<B>())
+    val state: StateFlow<State<B>> = _state.asStateFlow()
+
+    private var renderer: R? = null
+    private var pageIndex: Int = -1
+    private var renderJob: Job? = null
+    private var prefetchJob: Job? = null
+
+    fun bind(renderer: R, pageIndex: Int, aspectRatio: Float, bitmap: B?): State<B> {
+        if (this.renderer === renderer && this.pageIndex == pageIndex) return _state.value
+        cancelJobs()
+        this.renderer = renderer
+        this.pageIndex = pageIndex
+        val fresh = State(aspectRatio = aspectRatio, bitmap = bitmap)
+        _state.value = fresh
+        return fresh
+    }
+
+    fun update(renderer: R, pageIndex: Int, transform: (State<B>) -> State<B>) {
+        if (this.renderer !== renderer || this.pageIndex != pageIndex) return
+        _state.value = transform(_state.value)
+    }
+
+    fun retry(renderer: R, pageIndex: Int) {
+        if (this.renderer === renderer && this.pageIndex == pageIndex) {
+            _state.value = _state.value.copy(retryNonce = _state.value.retryNonce + 1)
+        }
+    }
+
+    fun attachRenderJob(renderer: R, pageIndex: Int, job: Job) {
+        if (this.renderer !== renderer || this.pageIndex != pageIndex) {
+            job.cancel()
+            return
+        }
+        renderJob?.cancel()
+        renderJob = job
+    }
+
+    fun attachPrefetchJob(renderer: R, pageIndex: Int, job: Job) {
+        if (this.renderer !== renderer || this.pageIndex != pageIndex) {
+            job.cancel()
+            return
+        }
+        prefetchJob?.cancel()
+        prefetchJob = job
+    }
+
+    fun release() {
+        cancelJobs()
+    }
+
+    private fun cancelJobs() {
+        renderJob?.cancel()
+        prefetchJob?.cancel()
+        renderJob = null
+        prefetchJob = null
+    }
+}
+
+/**
+ * Optimistic attachment-switch indicator state. A change of the active attachment clears both the
+ * pending target and the published progress key, so the previous attachment's spinner cannot stay.
+ */
+internal class PdfAttachmentSwitchUiState {
+    data class State(
+        val pendingSwitchKey: String? = null,
+        val progressShownForKey: String? = null
+    )
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
+    val pendingSwitchKey: String? get() = _state.value.pendingSwitchKey
+    val progressShownForKey: String? get() = _state.value.progressShownForKey
+
+    fun onActiveAttachmentChanged() {
+        _state.value = State()
+    }
+
+    fun requestSwitch(targetKey: String) {
+        _state.value = _state.value.copy(pendingSwitchKey = targetKey)
+    }
+
+    fun onFailedSwitch(failedSwitchKeys: Set<String>) {
+        val requestedKey = _state.value.pendingSwitchKey ?: return
+        if (requestedKey in failedSwitchKeys) {
+            _state.value = _state.value.copy(pendingSwitchKey = null)
+        }
+    }
+
+    fun onSwitchProgress(shownKey: String?, clearMatchingPending: Boolean = false) {
+        if (shownKey != null) {
+            _state.value = _state.value.copy(progressShownForKey = shownKey)
+            return
+        }
+        val current = _state.value
+        _state.value = current.copy(
+            pendingSwitchKey = if (clearMatchingPending) null else current.pendingSwitchKey,
+            progressShownForKey = null
+        )
+    }
+
+    fun expirePending(requestedKey: String) {
+        if (_state.value.pendingSwitchKey == requestedKey) {
+            _state.value = _state.value.copy(pendingSwitchKey = null)
+        }
+    }
+}
+
+internal sealed interface PdfPrefetchAction {
+    data class Touch(val pageIndex: Int) : PdfPrefetchAction
+    data class Prefetch(val pageIndex: Int) : PdfPrefetchAction
+}
+
+/**
+ * Plans one prefetch pass: every visible page is touched before any neighbour is warmed, and the
+ * neighbour window is bounded by the bitmap cache budget using the largest visible page's size.
+ */
+internal fun planPrefetchActions(
+    currentPageIndex: Int,
+    pageCount: Int,
+    isTwoPageSpread: Boolean,
+    cacheCapacityBytes: Long,
+    estimatedBitmapBytes: (pageIndex: Int) -> Long
+): List<PdfPrefetchAction> {
+    val visiblePages = visiblePageIndicesForPrefetch(
+        currentPageIndex = currentPageIndex,
+        pageCount = pageCount,
+        isTwoPageSpread = isTwoPageSpread
+    )
+    val perPageBytes = visiblePages
+        .maxOfOrNull { page -> estimatedBitmapBytes(page) }
+        ?.coerceAtLeast(1L)
+        ?: 1L
+    val prefetchPageCount = planPrefetchPageCount(
+        cacheCapacityBytes = cacheCapacityBytes,
+        visiblePageBytes = perPageBytes,
+        visiblePageCount = visiblePages.size
+    )
+    val availablePrefetchBytes =
+        (cacheCapacityBytes - perPageBytes * visiblePages.size).coerceAtLeast(0L)
+    val prefetchIndices = planPrefetchPagesWithinBudget(
+        candidates = planPrefetchWindow(
+            currentPageIndex = currentPageIndex,
+            pageCount = pageCount,
+            isTwoPageSpread = isTwoPageSpread,
+            maxPages = prefetchPageCount
+        ),
+        availableBytes = availablePrefetchBytes,
+        pageBytes = estimatedBitmapBytes
+    )
+    return buildList(visiblePages.size + prefetchIndices.size) {
+        visiblePages.forEach { add(PdfPrefetchAction.Touch(it)) }
+        prefetchIndices.forEach { add(PdfPrefetchAction.Prefetch(it)) }
+    }
+}
+
+/**
+ * Background metric probing starts at the current reading page instead of sweeping from cover 0.
+ */
+internal suspend fun probeNearbyMetricsForCurrentPage(
+    currentPageIndex: Int,
+    probeNearbyPageMetrics: suspend (startPageIndex: Int) -> Unit
+) {
+    probeNearbyPageMetrics(currentPageIndex)
+}
+
+internal enum class PdfRenderFailureDecision { ABORT, TRIM_AND_RETRY }
+
+internal object PdfRenderCachePolicy {
+    /** A cancelled render must not spend the fallback trim the new page depends on. */
+    fun decideAfterRenderFailure(isActive: Boolean): PdfRenderFailureDecision =
+        if (isActive) PdfRenderFailureDecision.TRIM_AND_RETRY else PdfRenderFailureDecision.ABORT
+
+    /** Only an active, full-resolution render of a live document may enter the LRU cache. */
+    fun shouldCacheRendered(
+        isActive: Boolean,
+        isRecycled: Boolean,
+        isClosed: Boolean,
+        isFullResolution: Boolean
+    ): Boolean = isActive && !isRecycled && !isClosed && isFullResolution
+}
+
+/**
+ * Opens the native document handle and reads only its page count: the open path never scans
+ * pages or probes metrics. A document whose page count cannot be read or is empty is closed
+ * before the failure is reported.
+ */
+internal fun <D, R> openPdfRendererDocument(
+    openDocument: () -> D,
+    readPageCount: (D) -> Int,
+    closeDocument: (D) -> Unit,
+    pageCountFailure: (Throwable) -> Throwable,
+    emptyDocumentFailure: () -> Throwable,
+    createRenderer: (D, Int) -> R
+): R {
+    val document = openDocument()
+    val pageCount = try {
+        readPageCount(document)
+    } catch (t: Throwable) {
+        runCatching { closeDocument(document) }
+        throw pageCountFailure(t)
+    }
+    if (pageCount <= 0) {
+        runCatching { closeDocument(document) }
+        throw emptyDocumentFailure()
+    }
+    return createRenderer(document, pageCount)
+}

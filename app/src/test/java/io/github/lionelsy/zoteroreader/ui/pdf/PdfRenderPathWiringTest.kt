@@ -1,132 +1,301 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
-import java.io.File
 
 /**
- * Source-level wiring tests for the PDF open, metric-probe, prefetch and render-cache path: the
- * viewer probes the restore page before publishing Ready, the background probe follows the
- * current page, prefetch is cache-budgeted and touches the visible pages first, and the renderer
- * never caches a cancelled render.
- *
- * The pure planning logic is covered behaviourally by:
- * - `PdfReaderLogicTest.planPageMetricProbeOrder_*` (restore page first, bounded probes)
- * - `PdfReaderLogicTest.visiblePageIndicesForPrefetch_*`
- * - `PdfReaderLogicTest.planPrefetchPageCount_*` / `planPrefetchPagesWithinBudget_*`
- *
- * These tests only pin that the viewer/open path actually consumes that logic, so a later
- * refactor cannot silently restore the old cover-page scan or a one-visible-page prefetch budget.
+ * JVM behaviour tests for the PDF open, metric-probe, prefetch and render-cache path:
+ * the open lifecycle probes the restore page before publishing Ready and closes an open that
+ * lost ownership; background probing follows the current page; prefetch is cache-budgeted and
+ * touches visible pages before warming neighbours; and the renderer opens without scanning pages
+ * while a cancelled render never trims or enters the cache.
  */
 class PdfRenderPathWiringTest {
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
+    private class FakeRenderer(val name: String = "renderer") {
+        val probedInitialPages = mutableListOf<Int>()
+        val probedNearbyStartPages = mutableListOf<Int>()
+        var closeCount = 0
+
+        fun probeInitialPageMetrics(anchorPageIndex: Int) {
+            probedInitialPages += anchorPageIndex
+        }
+
+        suspend fun probeNearbyPageMetrics(startPageIndex: Int) {
+            probedNearbyStartPages += startPageIndex
+        }
+
+        fun close() {
+            closeCount++
+        }
     }
 
-    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
-        val start = source.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = source.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return source.substring(start, end)
+    private class FakeNativeDocument(val pageCount: Int, val countFailure: Throwable? = null) {
+        var openPageCalls = 0
+        var probeCalls = 0
+        var closeCalls = 0
+        val pageCountReads = mutableListOf<Int>()
+
+        fun readPageCount(): Int {
+            pageCountReads += pageCount
+            countFailure?.let { throw it }
+            return pageCount
+        }
+
+        fun openPage(index: Int) {
+            openPageCalls++
+        }
+
+        fun probeInitialPageMetrics() {
+            probeCalls++
+        }
+
+        fun close() {
+            closeCalls++
+        }
     }
 
     @Test
     fun openProbesTheRestorePageBeforePublishingReady() {
-        val viewer = source("ui/pdf/PdfViewerScreen.kt")
-        val open = blockBetween(
-            viewer,
-            "LaunchedEffect(pdfFile.absolutePath, currentAttachment.key, retryNonce, reloadToken) {",
-            "DisposableEffect(activeRenderer, context)"
-        )
-
-        val probe = open.indexOf("opened.probeInitialPageMetrics(initialPage)")
-        val ready = open.indexOf("loadState = PdfDocumentLoadState.Ready(opened)")
+        val events = mutableListOf<String>()
+        val lifecycle = PdfDocumentRenderLifecycle<FakeRenderer> { it.close() }
+        val renderer = FakeRenderer()
+        val initialPage = 5
+        runBlocking {
+            lifecycle.openDocument(
+                onLoading = { events += "loading" },
+                open = {
+                    events += "open"
+                    Result.success(renderer)
+                },
+                probe = { opened ->
+                    events += "probe"
+                    opened.probeInitialPageMetrics(initialPage)
+                },
+                isActive = { true },
+                onError = { fail("unexpected open failure: $it") },
+                onReady = {
+                    events += "ready:${it.name}"
+                }
+            )
+        }
+        assertTrue("Loading must be published before the open starts", events.indexOf("loading") < events.indexOf("open"))
+        val probe = events.indexOf("probe")
+        val ready = events.indexOf("ready:renderer")
         assertTrue("the restore/visible page must be probed while opening", probe >= 0)
         assertTrue("Ready must only be published after the initial probe", ready > probe)
-        assertFalse(
-            "the open path must not hard-code the old cover-page probe",
-            open.contains("probeInitialPageMetrics(0)")
-        )
-        assertTrue(
-            "an open that loses ownership must close the renderer it just created",
-            open.contains("opened.close()")
-        )
+        assertEquals("the restore/visible page is probed, not the cover", listOf(5), renderer.probedInitialPages)
+        assertFalse("the open path must not hard-code the old cover-page probe", renderer.probedInitialPages.contains(0))
+
+        val stale = FakeRenderer("stale")
+        var staleReady = false
+        runBlocking {
+            lifecycle.openDocument(
+                onLoading = {},
+                open = { Result.success(stale) },
+                probe = { fail("stale open must not probe") },
+                isActive = { false },
+                onError = { fail("stale open is not an error") },
+                onReady = { staleReady = true }
+            )
+        }
+        assertEquals("an open that loses ownership closes the renderer it just created", 1, stale.closeCount)
+        assertFalse(staleReady)
+        assertNull(lifecycle.activeRenderer)
     }
 
     @Test
     fun backgroundProbeTracksTheVisiblePageInsteadOfSweepingTheDocument() {
-        val viewer = source("ui/pdf/PdfViewerScreen.kt")
-        val block = blockBetween(
-            viewer,
-            "LaunchedEffect(activeRenderer, currentPageIndex) {",
-            "// Scroll to initial or transferred page"
-        )
-
-        assertTrue(
-            "background probing must start at the current reading position",
-            block.contains("renderer.probeNearbyPageMetrics(startPageIndex = currentPageIndex)")
+        val renderer = FakeRenderer()
+        runBlocking {
+            probeNearbyMetricsForCurrentPage(2) { startPageIndex ->
+                renderer.probeNearbyPageMetrics(startPageIndex = startPageIndex)
+            }
+            probeNearbyMetricsForCurrentPage(5) { startPageIndex ->
+                renderer.probeNearbyPageMetrics(startPageIndex = startPageIndex)
+            }
+        }
+        assertEquals(
+            "background probing starts at the current reading page",
+            listOf(2, 5),
+            renderer.probedNearbyStartPages
         )
         assertFalse(
             "background probing must not restart from page 0",
-            block.contains("probeNearbyPageMetrics(startPageIndex = 0)")
+            renderer.probedNearbyStartPages.contains(0)
         )
     }
 
     @Test
     fun prefetchReservesVisiblePagesAndTouchesThemBeforeWarmingNeighbours() {
-        val viewer = source("ui/pdf/PdfViewerScreen.kt")
-        val block = blockBetween(
-            viewer,
-            "val visiblePages = visiblePageIndicesForPrefetch(",
-            "val rowCount ="
+        val sizes = mapOf(
+            2 to 100L,
+            3 to 100L,
+            4 to 300L,
+            5 to 500L,
+            6 to 100L,
+            7 to 100L
+        )
+        val actions = planPrefetchActions(
+            currentPageIndex = 4,
+            pageCount = 20,
+            isTwoPageSpread = true,
+            cacheCapacityBytes = 1500L,
+            estimatedBitmapBytes = { page -> sizes[page] ?: 100L }
+        )
+        assertEquals(
+            "the largest visible page drives the estimate and the visible pages are touched first",
+            listOf(
+                PdfPrefetchAction.Touch(4),
+                PdfPrefetchAction.Touch(5),
+                PdfPrefetchAction.Prefetch(6)
+            ),
+            actions
         )
 
-        assertTrue("the prefetch window must be cache-budgeted", block.contains("planPrefetchPageCount("))
-        assertTrue(
-            "the largest visible page must drive the per-page estimate",
-            block.contains("visiblePageBytes = perPageBytes")
-        )
-        assertTrue(
-            "mixed-size pages must be trimmed per candidate",
-            block.contains("planPrefetchPagesWithinBudget(")
-        )
+        val firstPrefetch = actions.indexOfFirst { it is PdfPrefetchAction.Prefetch }
+        assertTrue("visible pages must be touched before any prefetch", firstPrefetch > 0)
+        assertTrue(actions.take(firstPrefetch).all { it is PdfPrefetchAction.Touch })
+        assertEquals(listOf(4, 5), actions.take(firstPrefetch).map { (it as PdfPrefetchAction.Touch).pageIndex })
+        assertTrue(actions.drop(firstPrefetch).all { it is PdfPrefetchAction.Prefetch })
 
-        val touch = block.indexOf("visiblePages.forEach(renderer::touchPage)")
-        val prefetch = block.indexOf("renderer.prefetchPage(")
-        assertTrue("visible pages must be touched before prefetch inserts", touch >= 0)
-        assertTrue("the visible-page touch must precede every prefetch", prefetch > touch)
+        val trimmed = planPrefetchActions(
+            currentPageIndex = 4,
+            pageCount = 20,
+            isTwoPageSpread = true,
+            cacheCapacityBytes = 2200L,
+            estimatedBitmapBytes = { page ->
+                when (page) {
+                    4 -> 500L
+                    5 -> 500L
+                    6 -> 1500L
+                    7 -> 200L
+                    else -> 100L
+                }
+            }
+        )
+        assertEquals(
+            "mixed-size candidates are trimmed individually within the cache budget",
+            listOf(
+                PdfPrefetchAction.Touch(4),
+                PdfPrefetchAction.Touch(5),
+                PdfPrefetchAction.Prefetch(7)
+            ),
+            trimmed
+        )
+        assertFalse(trimmed.contains(PdfPrefetchAction.Prefetch(6)))
     }
 
     @Test
     fun rendererOpenStaysCheapAndCancelledRendersAreNeverCached() {
-        val renderer = source("ui/pdf/PdfPageRenderer.kt")
+        val document = FakeNativeDocument(pageCount = 7)
+        val created = mutableListOf<Pair<FakeNativeDocument, Int>>()
+        val renderer = openPdfRendererDocument<FakeNativeDocument, String>(
+            openDocument = { document },
+            readPageCount = { it.readPageCount() },
+            closeDocument = { it.close() },
+            pageCountFailure = { t -> IllegalStateException("page count failed", t) },
+            emptyDocumentFailure = { IllegalStateException("no pages") },
+            createRenderer = { native, count ->
+                created += native to count
+                "renderer:$count"
+            }
+        )
+        assertEquals("renderer:7", renderer)
+        assertEquals(listOf(document to 7), created)
+        assertEquals("open must not scan pages", 0, document.openPageCalls)
+        assertEquals("open must not probe metrics", 0, document.probeCalls)
+        assertEquals("a successful open does not close the document", 0, document.closeCalls)
+        assertEquals("pageCount still comes from the native document", listOf(7), document.pageCountReads)
 
-        val open = blockBetween(
-            renderer,
-            "suspend fun open(file: File, strings: AppStrings): Result<PdfPageRenderer> {",
-            "private fun computeCacheCapacityKb()"
-        )
-        assertFalse("open must not scan pages", open.contains("openPage("))
-        assertFalse("open must not probe metrics", open.contains("probeInitialPageMetrics"))
-        assertTrue(
-            "pageCount still comes from the native renderer",
-            open.contains("nativeRenderer.pageCount")
-        )
+        val empty = FakeNativeDocument(pageCount = 0)
+        try {
+            openPdfRendererDocument<FakeNativeDocument, String>(
+                openDocument = { empty },
+                readPageCount = { it.readPageCount() },
+                closeDocument = { it.close() },
+                pageCountFailure = { t -> IllegalStateException("page count failed", t) },
+                emptyDocumentFailure = { IllegalStateException("no pages") },
+                createRenderer = { _, _ -> throw AssertionError("an empty document must not create a renderer") }
+            )
+            fail("an empty document must fail")
+        } catch (e: IllegalStateException) {
+            assertEquals("no pages", e.message)
+        }
+        assertEquals("an empty document is closed before failing", 1, empty.closeCalls)
 
-        val render = blockBetween(renderer, "suspend fun renderPage(", "fun touchPage(")
-        assertTrue(
-            "a cancelled render must not run the fallback trim",
-            render.contains("if (!currentCoroutineContext().isActive) return@withContext null")
+        val countFailure = IllegalArgumentException("bad page count")
+        val broken = FakeNativeDocument(pageCount = 5, countFailure = countFailure)
+        try {
+            openPdfRendererDocument<FakeNativeDocument, String>(
+                openDocument = { broken },
+                readPageCount = { it.readPageCount() },
+                closeDocument = { it.close() },
+                pageCountFailure = { t -> IllegalStateException("page count failed", t) },
+                emptyDocumentFailure = { IllegalStateException("no pages") },
+                createRenderer = { _, _ -> throw AssertionError("a broken document must not create a renderer") }
+            )
+            fail("a page-count failure must fail")
+        } catch (e: IllegalStateException) {
+            assertSame(countFailure, e.cause)
+        }
+        assertEquals("a failed page count closes the document", 1, broken.closeCalls)
+
+        assertEquals(
+            PdfRenderFailureDecision.ABORT,
+            PdfRenderCachePolicy.decideAfterRenderFailure(isActive = false)
+        )
+        assertEquals(
+            PdfRenderFailureDecision.TRIM_AND_RETRY,
+            PdfRenderCachePolicy.decideAfterRenderFailure(isActive = true)
         )
         assertTrue(
-            "only an active render may insert into the LRU",
-            render.contains("if (currentCoroutineContext().isActive) {")
+            PdfRenderCachePolicy.shouldCacheRendered(
+                isActive = true,
+                isRecycled = false,
+                isClosed = false,
+                isFullResolution = true
+            )
         )
-        assertTrue(render.contains("bitmapCache.put(cacheKey, rendered)"))
+        assertFalse(
+            "a cancelled render must not be cached",
+            PdfRenderCachePolicy.shouldCacheRendered(
+                isActive = false,
+                isRecycled = false,
+                isClosed = false,
+                isFullResolution = true
+            )
+        )
+        assertFalse(
+            PdfRenderCachePolicy.shouldCacheRendered(
+                isActive = true,
+                isRecycled = true,
+                isClosed = false,
+                isFullResolution = true
+            )
+        )
+        assertFalse(
+            PdfRenderCachePolicy.shouldCacheRendered(
+                isActive = true,
+                isRecycled = false,
+                isClosed = true,
+                isFullResolution = true
+            )
+        )
+        assertFalse(
+            "only a full-resolution render may enter the LRU",
+            PdfRenderCachePolicy.shouldCacheRendered(
+                isActive = true,
+                isRecycled = false,
+                isClosed = false,
+                isFullResolution = false
+            )
+        )
     }
 }

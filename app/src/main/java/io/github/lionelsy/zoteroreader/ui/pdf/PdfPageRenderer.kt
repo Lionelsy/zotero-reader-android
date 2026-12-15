@@ -317,7 +317,12 @@ class PdfPageRenderer private constructor(
                     if (rendered == null) {
                         // A page that scrolled away / a document that was switched must not spend
                         // another full render or trim the cache the new page now depends on.
-                        if (!currentCoroutineContext().isActive) return@withContext null
+                        val failureDecision = PdfRenderCachePolicy.decideAfterRenderFailure(
+                            currentCoroutineContext().isActive
+                        )
+                        if (failureDecision == PdfRenderFailureDecision.ABORT) {
+                            return@withContext null
+                        }
                         // OOM or render fallback: trim half of cache and retry at reduced resolution.
                         bitmapCache.trimToSize(bitmapCache.maxSize() / 2)
                         val fallbackW = (targetWidth * 0.6f).roundToInt().coerceAtLeast(MIN_BITMAP_SIDE_PX)
@@ -326,13 +331,19 @@ class PdfPageRenderer private constructor(
                         isFullResolution = false
                     }
 
-                    if (rendered != null && !rendered.isRecycled && !isClosed.get() && isFullResolution) {
+                    val renderedBitmap = rendered
+                    if (renderedBitmap != null &&
+                        PdfRenderCachePolicy.shouldCacheRendered(
+                            isActive = currentCoroutineContext().isActive,
+                            isRecycled = renderedBitmap.isRecycled,
+                            isClosed = isClosed.get(),
+                            isFullResolution = isFullResolution
+                        )
+                    ) {
                         // Cancellation is only observed when `withContext` resumes, so an old page
                         // task can still get here after the reader switched pages/documents.
                         // Inserting then would evict a bitmap the visible page is displaying.
-                        if (currentCoroutineContext().isActive) {
-                            bitmapCache.put(cacheKey, rendered)
-                        }
+                        bitmapCache.put(cacheKey, renderedBitmap)
                     }
                     // A reduced-resolution rescue bitmap is returned for immediate display but is
                     // deliberately NOT cached under the tier key, so a later attempt can retry at
@@ -531,30 +542,35 @@ class PdfPageRenderer private constructor(
                         )
                     }
 
-                    val count = runCatching { nativeRenderer.pageCount }.getOrElse { t ->
-                        runCatching { nativeRenderer.close() }
-                        runCatching { pfd.close() }
-                        throw PdfOpenException.CorruptedPdfException(
-                            strings[R.string.reader_pdf_renderer_page_count_failed],
-                            t
-                        )
-                    }
-                    if (count <= 0) {
-                        runCatching { nativeRenderer.close() }
-                        runCatching { pfd.close() }
-                        throw PdfOpenException.CorruptedPdfException(
-                            strings[R.string.reader_pdf_renderer_no_pages]
-                        )
-                    }
-
-                    PdfPageRenderer(
-                        file = file,
-                        parcelFileDescriptor = pfd,
-                        pdfRenderer = nativeRenderer,
-                        executor = executor,
-                        renderDispatcher = dispatcher,
-                        pageCount = count
-                    ).also { createdRenderer = it }
+                    openPdfRendererDocument(
+                        openDocument = { nativeRenderer },
+                        readPageCount = { it.pageCount },
+                        closeDocument = { native ->
+                            runCatching { native.close() }
+                            runCatching { pfd.close() }
+                        },
+                        pageCountFailure = { t ->
+                            PdfOpenException.CorruptedPdfException(
+                                strings[R.string.reader_pdf_renderer_page_count_failed],
+                                t
+                            )
+                        },
+                        emptyDocumentFailure = {
+                            PdfOpenException.CorruptedPdfException(
+                                strings[R.string.reader_pdf_renderer_no_pages]
+                            )
+                        },
+                        createRenderer = { native, count ->
+                            PdfPageRenderer(
+                                file = file,
+                                parcelFileDescriptor = pfd,
+                                pdfRenderer = native,
+                                executor = executor,
+                                renderDispatcher = dispatcher,
+                                pageCount = count
+                            ).also { createdRenderer = it }
+                        }
+                    )
                 }
                 Result.success(renderer)
             } catch (ce: CancellationException) {

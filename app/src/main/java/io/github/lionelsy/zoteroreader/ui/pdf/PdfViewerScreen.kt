@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.view.Window
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -174,7 +175,6 @@ import io.github.lionelsy.zoteroreader.ui.theme.BilingualAmberLight
 import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberDark
 import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberLight
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -226,12 +226,6 @@ private val SoftNightInvertColorMatrix = ColorMatrix(
 )
 
 private val SoftNightInvertColorFilter = ColorFilter.colorMatrix(SoftNightInvertColorMatrix)
-
-private data class PageTransferState(
-    val targetAttachmentKey: String,
-    val sourcePageIndex: Int,
-    val sourceTotalPages: Int
-)
 
 private sealed interface PdfDocumentLoadState {
     data object Loading : PdfDocumentLoadState
@@ -488,45 +482,46 @@ fun PdfViewerScreen(
 
     // Optimistic switch indicator: a cached target still spends time in an MD5 check before the
     // ViewModel publishes switchingProgress, which used to look like a dead tap on big files.
-    var pendingSwitchKey by remember { mutableStateOf<String?>(null) }
+    val switchUiState = remember { PdfAttachmentSwitchUiState() }
+    val switchUi by switchUiState.state.collectAsState()
+    val pendingSwitchKey = switchUi.pendingSwitchKey
     // Key that actually owned a published progress overlay. When that overlay disappears without
     // a session change the switch failed or was cancelled, so the pending spinner must stop now.
-    var progressShownForKey by remember { mutableStateOf<String?>(null) }
+    val progressShownForKey = switchUi.progressShownForKey
     LaunchedEffect(currentAttachment.key) {
-        pendingSwitchKey = null
-        progressShownForKey = null
+        switchUiState.onActiveAttachmentChanged()
     }
     LaunchedEffect(pendingSwitchKey, failedSwitchKeys) {
         val requestedKey = pendingSwitchKey ?: return@LaunchedEffect
         // A failed switch is retryable immediately: do not keep swallowing taps for 10 seconds.
         if (requestedKey in failedSwitchKeys) {
-            pendingSwitchKey = null
+            switchUiState.onFailedSwitch(failedSwitchKeys)
         }
     }
     LaunchedEffect(switchingAttachmentKey) {
         val shownKey = switchingAttachmentKey
         if (shownKey != null) {
-            progressShownForKey = shownKey
+            switchUiState.onSwitchProgress(shownKey)
         } else {
             val previous = progressShownForKey
             if (previous != null && pendingSwitchKey == previous) {
-                pendingSwitchKey = null
+                switchUiState.onSwitchProgress(shownKey = null, clearMatchingPending = true)
+            } else {
+                switchUiState.onSwitchProgress(shownKey = null)
             }
-            progressShownForKey = null
         }
     }
     LaunchedEffect(pendingSwitchKey) {
         val requestedKey = pendingSwitchKey ?: return@LaunchedEffect
         // Expire the optimistic spinner if the switch fails without a session change.
         delay(10_000L)
-        if (pendingSwitchKey == requestedKey) {
-            pendingSwitchKey = null
-        }
+        switchUiState.expirePending(requestedKey)
     }
     val effectiveSwitchingKey = switchingAttachmentKey ?: pendingSwitchKey
 
     // Document loading state and lifecycle-safe PdfPageRenderer holder.
     var loadState by remember { mutableStateOf<PdfDocumentLoadState>(PdfDocumentLoadState.Loading) }
+    val renderLifecycle = remember { PdfDocumentRenderLifecycle<PdfPageRenderer> { it.close() } }
     val activeRenderer = (loadState as? PdfDocumentLoadState.Ready)?.renderer
 
     // Latest callbacks for safe flush in DisposableEffect.
@@ -559,42 +554,28 @@ fun PdfViewerScreen(
 
     // Open & close native PdfPageRenderer safely whenever file or attachment changes.
     LaunchedEffect(pdfFile.absolutePath, currentAttachment.key, retryNonce, reloadToken) {
-        loadState = PdfDocumentLoadState.Loading
-        val result = PdfPageRenderer.open(pdfFile, strings)
-        if (!currentCoroutineContext().isActive) {
-            // The reader switched while this file was opening: close it instead of publishing a
-            // renderer that no composition owns (the old renderer is closed by onDispose).
-            result.getOrNull()?.close()
-            return@LaunchedEffect
-        }
-        val opened = result.getOrNull()
-        if (opened == null) {
-            val err = result.exceptionOrNull()
-                ?: PdfOpenException.CorruptedPdfException(
-                    strings[R.string.reader_pdf_viewer_open_failed]
+        renderLifecycle.openDocument(
+            onLoading = { loadState = PdfDocumentLoadState.Loading },
+            open = { PdfPageRenderer.open(pdfFile, strings) },
+            probe = { opened ->
+                // Probe the restore/visible page first, then its nearest neighbours. A deep
+                // restore no longer spends four openPage() calls on the cover before the first
+                // viewport gets exact heights.
+                opened.probeInitialPageMetrics(initialPage)
+            },
+            isActive = { currentCoroutineContext().isActive },
+            onError = { err ->
+                val error = err
+                    ?: PdfOpenException.CorruptedPdfException(
+                        strings[R.string.reader_pdf_viewer_open_failed]
+                    )
+                loadState = PdfDocumentLoadState.Error(
+                    kind = classifyPdfOpenException(error),
+                    detail = error.message.orEmpty()
                 )
-            loadState = PdfDocumentLoadState.Error(
-                kind = classifyPdfOpenException(err),
-                detail = err.message.orEmpty()
-            )
-            return@LaunchedEffect
-        }
-        try {
-            // Probe the restore/visible page first, then its nearest neighbours. A deep restore
-            // no longer spends four openPage() calls on the cover before the first viewport gets
-            // exact heights.
-            opened.probeInitialPageMetrics(initialPage)
-        } catch (ce: CancellationException) {
-            opened.close()
-            throw ce
-        } catch (_: Throwable) {
-            // Metrics are best effort; the visible PdfPageSheet still probes its page on demand.
-        }
-        if (!currentCoroutineContext().isActive) {
-            opened.close()
-            return@LaunchedEffect
-        }
-        loadState = PdfDocumentLoadState.Ready(opened)
+            },
+            onReady = { opened -> loadState = PdfDocumentLoadState.Ready(opened) }
+        )
     }
 
     DisposableEffect(activeRenderer, context) {
@@ -631,7 +612,7 @@ fun PdfViewerScreen(
             if (memoryCallback != null) {
                 runCatching { appContext?.unregisterComponentCallbacks(memoryCallback) }
             }
-            activeRenderer?.close()
+            renderLifecycle.closeIfCurrent(activeRenderer)
         }
     }
 
@@ -701,7 +682,9 @@ fun PdfViewerScreen(
     LaunchedEffect(activeRenderer, currentPageIndex) {
         val renderer = activeRenderer ?: return@LaunchedEffect
         delay(METRIC_PROBE_START_DELAY_MS)
-        renderer.probeNearbyPageMetrics(startPageIndex = currentPageIndex)
+        probeNearbyMetricsForCurrentPage(currentPageIndex) { startPageIndex ->
+            renderer.probeNearbyPageMetrics(startPageIndex = startPageIndex)
+        }
     }
 
     // Scroll to initial or transferred page whenever a new renderer becomes ready.
@@ -720,9 +703,7 @@ fun PdfViewerScreen(
         offsetY = 0f
         settledZoom = MIN_ZOOM
 
-        val transfer = pendingPageTransfer?.takeIf {
-            it.targetAttachmentKey == currentAttachment.key
-        }
+        val transfer = consumePageTransferForAttachment(pendingPageTransfer, currentAttachment.key)
         val destinationPage = if (transfer != null) {
             pendingPageTransfer = null
             mapTransferredPage(
@@ -850,10 +831,10 @@ fun PdfViewerScreen(
         if (target.key == currentAttachment.key) return
         if (target.key == switchingAttachmentKey) return
         // A failed target is retryable immediately; only an in-flight/in-progress tap is ignored.
-        if (target.key == pendingSwitchKey && target.key !in failedSwitchKeys) return
+        if (target.key == switchUiState.pendingSwitchKey && target.key !in failedSwitchKeys) return
         // Show the target capsule spinner immediately; the ViewModel may need a full-file MD5
         // check before it can publish switchingProgress.
-        pendingSwitchKey = target.key
+        switchUiState.requestSwitch(target.key)
         val isBilingualPair = isProvenBilingualPairSwitch(
             current = currentAttachment,
             target = target,
@@ -890,9 +871,9 @@ fun PdfViewerScreen(
         }
         if (target.key == switchingAttachmentKey) return
         // A failed target is retryable immediately; only an in-flight/in-progress tap is ignored.
-        if (target.key == pendingSwitchKey && target.key !in failedSwitchKeys) return
+        if (target.key == switchUiState.pendingSwitchKey && target.key !in failedSwitchKeys) return
         pendingPageTransfer = null
-        pendingSwitchKey = target.key
+        switchUiState.requestSwitch(target.key)
         // Flush the current page into the ViewModel session first: switching persists the source
         // attachment's progress from the live session, and the tap may arrive inside the debounce.
         if (pageCount > 0) {
@@ -1303,45 +1284,42 @@ private fun PdfDocumentCanvas(
         // the cache. Because the renderer reuses near-identical tier bitmaps, warming at the
         // target tier costs the same memory as a standard-tier preview on large (clamped) pages,
         // while avoiding the two-render-per-page behaviour when zoomed in.
+        val prefetchSession = remember(renderer, currentPageIndex) {
+            PdfPageRenderSession<PdfPageRenderer, Unit>().apply {
+                bind(
+                    renderer = renderer,
+                    pageIndex = currentPageIndex,
+                    aspectRatio = 0f,
+                    bitmap = null
+                )
+            }
+        }
+        DisposableEffect(prefetchSession) {
+            onDispose { prefetchSession.release() }
+        }
         LaunchedEffect(renderer, currentPageIndex, singlePageWidthPx, isTwoPageSpread, targetRenderTier) {
+            currentCoroutineContext()[Job]?.let { job ->
+                prefetchSession.attachPrefetchJob(renderer, currentPageIndex, job)
+            }
             // Let the visible page(s) enqueue their own render first: everything runs on the same
             // single-threaded renderer, so warming neighbours immediately would make a just-zoomed
             // page wait behind three prefetch renders.
             delay(PREFETCH_START_DELAY_MS)
-            val visiblePages = visiblePageIndicesForPrefetch(
+            val actions = planPrefetchActions(
                 currentPageIndex = currentPageIndex,
                 pageCount = renderer.pageCount,
-                isTwoPageSpread = isTwoPageSpread
-            )
-            val perPageBytes = visiblePages
-                .maxOfOrNull { page ->
+                isTwoPageSpread = isTwoPageSpread,
+                cacheCapacityBytes = renderer.cacheCapacityBytes,
+                estimatedBitmapBytes = { page ->
                     renderer.estimatedBitmapBytes(page, singlePageWidthPx, targetRenderTier)
                 }
-                ?.coerceAtLeast(1L)
-                ?: 1L
-            val prefetchPageCount = planPrefetchPageCount(
-                cacheCapacityBytes = renderer.cacheCapacityBytes,
-                visiblePageBytes = perPageBytes,
-                visiblePageCount = visiblePages.size
             )
-            val availablePrefetchBytes =
-                (renderer.cacheCapacityBytes - perPageBytes * visiblePages.size)
-                    .coerceAtLeast(0L)
-            val prefetchIndices = planPrefetchPagesWithinBudget(
-                candidates = planPrefetchWindow(
-                    currentPageIndex = currentPageIndex,
-                    pageCount = renderer.pageCount,
-                    isTwoPageSpread = isTwoPageSpread,
-                    maxPages = prefetchPageCount
-                ),
-                availableBytes = availablePrefetchBytes
-            ) { page ->
-                renderer.estimatedBitmapBytes(page, singlePageWidthPx, targetRenderTier)
-            }
-            // Keep every visible page MRU so the insertions below evict a prefetched page first.
-            visiblePages.forEach(renderer::touchPage)
-            for (idx in prefetchIndices) {
-                renderer.prefetchPage(idx, singlePageWidthPx, targetRenderTier)
+            for (action in actions) {
+                when (action) {
+                    is PdfPrefetchAction.Touch -> renderer.touchPage(action.pageIndex)
+                    is PdfPrefetchAction.Prefetch ->
+                        renderer.prefetchPage(action.pageIndex, singlePageWidthPx, targetRenderTier)
+                }
             }
         }
 
@@ -1429,23 +1407,35 @@ private fun PdfPageSheet(
     targetRenderTier: PdfRenderTier,
     nightInvert: Boolean
 ) {
-    var aspectRatio by remember(renderer, pageIndex) {
-        mutableFloatStateOf(renderer.getPageAspectRatio(pageIndex))
+    val renderSession = remember(renderer, pageIndex) {
+        PdfPageRenderSession<PdfPageRenderer, Bitmap>().apply {
+            bind(
+                renderer = renderer,
+                pageIndex = pageIndex,
+                aspectRatio = renderer.getPageAspectRatio(pageIndex),
+                bitmap = renderer.getBestAvailableCachedBitmap(
+                    pageIndex,
+                    baseRenderWidthPx,
+                    targetRenderTier
+                )
+            )
+        }
     }
-    var bitmap by remember(renderer, pageIndex) {
-        mutableStateOf(
-            renderer.getBestAvailableCachedBitmap(pageIndex, baseRenderWidthPx, targetRenderTier)
-        )
+    val pageState by renderSession.state.collectAsState()
+    DisposableEffect(renderSession) {
+        onDispose { renderSession.release() }
     }
-    var renderFailed by remember(renderer, pageIndex) { mutableStateOf(false) }
-    var pageRetryNonce by remember(renderer, pageIndex) { mutableIntStateOf(0) }
 
     // Progressive rendering: show standard resolution immediately, then upgrade to high-DPI tier.
-    LaunchedEffect(renderer, pageIndex, baseRenderWidthPx, targetRenderTier, pageRetryNonce) {
-        renderFailed = false
+    LaunchedEffect(renderer, pageIndex, baseRenderWidthPx, targetRenderTier, pageState.retryNonce) {
+        val renderJob = currentCoroutineContext()[Job] ?: return@LaunchedEffect
+        renderSession.attachRenderJob(renderer, pageIndex, renderJob)
+        renderSession.update(renderer, pageIndex) { it.copy(renderFailed = false) }
         val metrics = renderer.ensurePageMetrics(pageIndex)
         if (metrics != null) {
-            aspectRatio = metrics.aspectRatio
+            renderSession.update(renderer, pageIndex) {
+                it.copy(aspectRatio = metrics.aspectRatio)
+            }
         }
 
         // Skip tier upgrades that would only duplicate an almost identical bitmap. At full
@@ -1454,22 +1444,22 @@ private fun PdfPageSheet(
         // evicts useful neighbours. Zooming back out is covered too: a wider bitmap already
         // displayed is never replaced by a smaller one.
         val targetSize = renderer.targetRenderSize(pageIndex, baseRenderWidthPx, targetRenderTier)
-        val displayedWidth = bitmap?.takeUnless { it.isRecycled }?.width ?: 0
+        val displayedWidth = renderSession.state.value.bitmap?.takeUnless { it.isRecycled }?.width ?: 0
         if (targetSize != null && isCachedBitmapSufficient(displayedWidth, targetSize.first)) {
             return@LaunchedEffect
         }
 
         // Fast first paint using standard resolution if no bitmap is currently displayed.
-        val currentBmp = bitmap
+        val currentBmp = renderSession.state.value.bitmap
         if (currentBmp == null || currentBmp.isRecycled) {
             val preview = renderer.renderPage(pageIndex, baseRenderWidthPx, PdfRenderTier.STANDARD)
             if (preview != null && !preview.isRecycled) {
-                bitmap = preview
+                renderSession.update(renderer, pageIndex) { it.copy(bitmap = preview) }
             }
         }
 
         // Re-check with the preview: on clamped large pages it already satisfies the target.
-        val previewWidth = bitmap?.takeUnless { it.isRecycled }?.width ?: 0
+        val previewWidth = renderSession.state.value.bitmap?.takeUnless { it.isRecycled }?.width ?: 0
         if (targetSize != null && isCachedBitmapSufficient(previewWidth, targetSize.first)) {
             return@LaunchedEffect
         }
@@ -1478,15 +1468,19 @@ private fun PdfPageSheet(
         val exact = renderer.getCachedBitmap(pageIndex, baseRenderWidthPx, targetRenderTier)
             ?: renderer.renderPage(pageIndex, baseRenderWidthPx, targetRenderTier)
         if (exact != null && !exact.isRecycled) {
-            bitmap = exact
-            renderFailed = false
-        } else if (bitmap == null || bitmap?.isRecycled == true) {
-            renderFailed = true
+            renderSession.update(renderer, pageIndex) {
+                it.copy(bitmap = exact, renderFailed = false)
+            }
+        } else {
+            val latestBitmap = renderSession.state.value.bitmap
+            if (latestBitmap == null || latestBitmap.isRecycled) {
+                renderSession.update(renderer, pageIndex) { it.copy(renderFailed = true) }
+            }
         }
     }
 
-    val safeAspectRatio = if (aspectRatio.isFinite() && aspectRatio > 0f) {
-        aspectRatio.coerceIn(0.30f, 3.20f)
+    val safeAspectRatio = if (pageState.aspectRatio.isFinite() && pageState.aspectRatio > 0f) {
+        pageState.aspectRatio.coerceIn(0.30f, 3.20f)
     } else {
         PdfPageMetrics.DEFAULT_A4_ASPECT_RATIO
     }
@@ -1508,7 +1502,7 @@ private fun PdfPageSheet(
                 spotColor = Color.Black.copy(alpha = 0.18f)
             )
     ) {
-        val currentBitmap = bitmap?.takeUnless { it.isRecycled }
+        val currentBitmap = pageState.bitmap?.takeUnless { it.isRecycled }
         if (currentBitmap != null) {
             Image(
                 bitmap = currentBitmap.asImageBitmap(),
@@ -1521,7 +1515,7 @@ private fun PdfPageSheet(
                 colorFilter = if (nightInvert) SoftNightInvertColorFilter else null,
                 modifier = Modifier.fillMaxSize()
             )
-        } else if (renderFailed) {
+        } else if (pageState.renderFailed) {
             val renderFailedDescription = stringResource(
                 R.string.reader_pdf_viewer_page_render_failed_a11y,
                 pageIndex + 1
@@ -1529,7 +1523,7 @@ private fun PdfPageSheet(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clickable { pageRetryNonce++ }
+                    .clickable { renderSession.retry(renderer, pageIndex) }
                     .semantics {
                         contentDescription = renderFailedDescription
                     },
@@ -2824,9 +2818,16 @@ private fun DefaultSplitStudyNotesPane(
     // One fresh controller per attachment / selected note (and per note revision): switching the
     // attachment, picking another note or receiving an updated note drops the old body instead of
     // keeping a previous note's HTML alive. The controller itself reads only on explicit expand.
-    val bodyController = remember(attachmentKey, selectedNote?.key, selectedNote?.dateModified) {
-        PdfSplitNoteBodyController<NoteEntity> { key -> latestLoadNoteContent.value(key) }
+    val bodySession = remember {
+        PdfSplitNoteBodySession<NoteEntity> { _, _, _ ->
+            PdfSplitNoteBodyController<NoteEntity> { key -> latestLoadNoteContent.value(key) }
+        }
     }
+    val bodyController = bodySession.controllerFor(
+        attachmentKey = attachmentKey,
+        selectedNoteKey = selectedNote?.key,
+        dateModified = selectedNote?.dateModified
+    )
     val bodyState by bodyController.state.collectAsState()
     val paneScope = rememberCoroutineScope()
 
@@ -2840,8 +2841,8 @@ private fun DefaultSplitStudyNotesPane(
         }
     }
     // Leaving the split pane (or the reader) must release the only loaded note body.
-    DisposableEffect(bodyController) {
-        onDispose { bodyController.reset() }
+    DisposableEffect(bodySession) {
+        onDispose { bodySession.dispose() }
     }
 
     val titleColor = if (nightInvert) Color(0xFFECEAE4) else Color(0xFF181A1F)
