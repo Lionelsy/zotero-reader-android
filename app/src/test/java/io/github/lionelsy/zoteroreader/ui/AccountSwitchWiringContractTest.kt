@@ -1,5 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import android.content.Intent
+import android.net.Uri
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupException
@@ -22,7 +24,6 @@ import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
-import io.github.lionelsy.zoteroreader.data.onedrive.FakeOneDriveAuthService
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
@@ -30,6 +31,8 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
+import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeySaveOutcome
@@ -237,17 +240,59 @@ class AccountSwitchWiringContractTest {
 
     private class RecordingAuth(
         private val events: MutableList<String>
-    ) : OneDriveAuthService by FakeOneDriveAuthService() {
+    ) : OneDriveAuthService {
         private val state = MutableStateFlow(OneDriveAccountInfo(isSignedIn = false))
         override val accountState: StateFlow<OneDriveAccountInfo> = state
 
         var adoptCalls = 0
         var signOutCalls = 0
+        var otherCalls = 0
+            private set
+
+        private fun recordOther(name: String) {
+            otherCalls++
+            events += "auth-$name"
+        }
+
+        private fun <T> unexpected(name: String): Result<T> {
+            recordOther(name)
+            return Result.failure(UnsupportedOperationException("unexpected auth call: $name"))
+        }
+
+        override fun buildAuthorizeIntent(clientId: String): Result<Intent> =
+            unexpected("build-authorize")
+
+        override fun buildReauthorizeIntent(clientId: String): Result<Intent> =
+            unexpected("build-reauthorize")
+
+        override fun hasActiveOAuthSession(): Boolean {
+            recordOther("has-active-oauth-session")
+            return false
+        }
+
+        override fun isValidPendingOAuthCallback(redirectUri: Uri): Boolean {
+            recordOther("is-valid-pending-callback")
+            return false
+        }
+
+        override suspend fun handleAuthCallback(redirectUri: Uri): Result<OneDriveAccountInfo> =
+            unexpected("handle-auth-callback")
+
+        override suspend fun getValidAccessToken(): Result<String> =
+            unexpected("get-valid-access-token")
+
+        override suspend fun forceRefreshAccessToken(): Result<String> =
+            unexpected("force-refresh-access-token")
 
         override suspend fun signOut() {
             signOutCalls++
             events += "auth-sign-out"
             state.value = OneDriveAccountInfo(isSignedIn = false)
+        }
+
+        override suspend fun signOutForGood(): OneDriveSignOut {
+            recordOther("sign-out-for-good")
+            return OneDriveSignOut.SIGNED_OUT
         }
 
         override suspend fun <T> adoptRestoredSession(restore: () -> T): T {
@@ -258,6 +303,55 @@ class AccountSwitchWiringContractTest {
             state.value = OneDriveAccountInfo(isSignedIn = true)
             events += "adopt-end"
             return result
+        }
+
+        override suspend fun handlePastedCallbackUrl(raw: String): Result<OneDriveAccountInfo> =
+            unexpected("handle-pasted-callback-url")
+
+        override fun oauthCallbackRejection(redirectUri: Uri): OAuthCallbackRejection? {
+            recordOther("oauth-callback-rejection")
+            return null
+        }
+
+        override fun cancelPendingOAuthSession() {
+            recordOther("cancel-pending-oauth-session")
+        }
+    }
+
+    /**
+     * Wraps a real auth manager to record what a flow asks of [OneDriveAuthService]; the in-flight
+     * counter lets a refresh observed on the manager be attributed to its adoption or not.
+     */
+    private class DelegatingRecordingAuth(
+        private val delegate: OneDriveAuthService,
+        private val events: MutableList<String>
+    ) : OneDriveAuthService by delegate {
+        var adoptCalls = 0
+            private set
+        var signOutCalls = 0
+            private set
+        var adoptInFlight = 0
+            private set
+
+        override suspend fun signOut() {
+            signOutCalls++
+            events += "auth-sign-out"
+            delegate.signOut()
+        }
+
+        override suspend fun <T> adoptRestoredSession(restore: () -> T): T {
+            adoptCalls++
+            events += "adopt-begin"
+            adoptInFlight++
+            try {
+                val result = delegate.adoptRestoredSession {
+                    restore().also { events += "write" }
+                }
+                events += "adopt-end"
+                return result
+            } finally {
+                adoptInFlight--
+            }
         }
     }
 
@@ -367,11 +461,15 @@ class AccountSwitchWiringContractTest {
         assertFalse(pendingFile.exists())
         assertEquals(0, auth.adoptCalls)
         assertEquals(0, auth.signOutCalls)
+        assertEquals(0, auth.otherCalls)
 
         // Applying without consent refuses before any side effect (the whole plan is passed in).
         val refused = flow.apply(plan, confirmedAccountSwitch = false)
         assertEquals(ConfigBackupImportOutcome.NeedsAccountSwitchConfirmation, refused)
         assertTrue("an unconfirmed import touches nothing: $events", events.isEmpty())
+        assertEquals(0, auth.adoptCalls)
+        assertEquals(0, auth.signOutCalls)
+        assertEquals(0, auth.otherCalls)
         assertEquals(before, listOf(
             prefs.zoteroApiKey,
             prefs.zoteroUserId,
@@ -433,6 +531,11 @@ class AccountSwitchWiringContractTest {
         )
         assertEquals("the restored session is adopted once, in the write's own call", 1, auth.adoptCalls)
         assertEquals(1, auth.signOutCalls)
+        assertEquals(
+            "only signOut and adoptRestoredSession touch OneDrive auth",
+            0,
+            auth.otherCalls
+        )
         assertTrue("adoption is what signs the session in", auth.accountState.value.isSignedIn)
         assertEquals("KEY_BOB", prefs.zoteroApiKey)
         assertEquals("222", prefs.zoteroUserId)
@@ -519,6 +622,14 @@ class AccountSwitchWiringContractTest {
             assertEquals(0, tokenRequests.size)
 
             val events = mutableListOf<String>()
+            val recordingAuth = DelegatingRecordingAuth(auth, events)
+            var refreshAccountStateCalls = 0
+            var refreshesOutsideAdopt = 0
+            auth.onRefreshAccountStateFromPrefs = {
+                refreshAccountStateCalls++
+                events += "refresh-account-state"
+                if (recordingAuth.adoptInFlight == 0) refreshesOutsideAdopt++
+            }
             val store = FakeProgressStore()
             val restore = ReadingProgressRestore(
                 pendingFile = File(
@@ -533,7 +644,7 @@ class AccountSwitchWiringContractTest {
                     save = { _, _ -> }
                 )
             )
-            val flow = importFlow(prefs, auth, restore, events)
+            val flow = importFlow(prefs, recordingAuth, restore, events)
             val plan = ConfigBackupManager.planImport(
                 currentUserId = "111",
                 currentUsername = "alice",
@@ -550,6 +661,30 @@ class AccountSwitchWiringContractTest {
             assertTrue(
                 "the adopted session must show as signed in",
                 auth.accountState.value.isSignedIn
+            )
+            assertEquals(1, recordingAuth.adoptCalls)
+            assertEquals(1, recordingAuth.signOutCalls)
+            assertEquals(
+                "the apply path signs out, then adopts the write and its own account refresh",
+                listOf(
+                    "clear-previous",
+                    "auth-sign-out",
+                    "adopt-begin",
+                    "write",
+                    "refresh-account-state",
+                    "adopt-end"
+                ),
+                events
+            )
+            assertEquals(
+                "the account cache is refreshed only by adoptRestoredSession's own rebind",
+                1,
+                refreshAccountStateCalls
+            )
+            assertEquals(
+                "apply must never call refreshAccountStateFromPrefs itself",
+                0,
+                refreshesOutsideAdopt
             )
 
             // The cache-only refresh leaves the manager bound to the previous Client ID, so the

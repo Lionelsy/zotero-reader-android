@@ -903,6 +903,12 @@ class OneDriveAuthManager(
     }
 
     /**
+     * Observes every call to [refreshAccountStateFromPrefs]. Test seam: production leaves it null.
+     */
+    @Volatile
+    internal var onRefreshAccountStateFromPrefs: (() -> Unit)? = null
+
+    /**
      * Re-reads the persisted account identity into [accountState]. Only that cache is refreshed:
      * the manager stays bound to the Client ID it bound to when it last signed in, so this must
      * not be used to adopt credentials written by someone else — that is [adoptRestoredSession].
@@ -911,6 +917,7 @@ class OneDriveAuthManager(
      */
     internal fun refreshAccountStateFromPrefs() {
         _accountState.value = readAccountStateFromPrefs()
+        onRefreshAccountStateFromPrefs?.invoke()
     }
 
     /**
