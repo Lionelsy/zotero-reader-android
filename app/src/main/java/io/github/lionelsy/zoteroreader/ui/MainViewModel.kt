@@ -502,7 +502,8 @@ internal fun <CORE> readySelectedDetailForItem(
 ): ReadySelectedDetail<CORE>? {
     val core = (lookup as? DetailLookup.Ready<CORE, *>)?.core ?: return null
     val key = coreItemKey(core) ?: return null
-    return ReadySelectedDetail(core, key).takeIf { isDetailKeyCurrent(key, selectedItemKey) }
+    return ReadySelectedDetail<CORE>(core, key)
+        .takeIf { isDetailKeyCurrent(key, selectedItemKey) }
 }
 
 /** What opening an annotation's PDF decided: open the owning attachment, or explain a refusal. */
@@ -2016,22 +2017,23 @@ class MainViewModel(
      * since the selection was made) or failed. Shared only while the pane is on screen, like the
      * projection it replaces; every value names the key it answers for ([DetailLookup]).
      */
-    private val detailLookupController = SelectedDetailLookupController(
-        selectedItemKey = _selectedItemKey,
-        core = { key -> libraryDao.observeItemCoreDetails(key) },
-        notes = { key -> libraryDao.observeNoteSummariesForItem(key) },
-        emptyNotes = { emptyList() },
-        onCoreFailure = { e ->
-            SafeCrashRecorder.recordNonFatal("flow_item_details", e)
-            emitSnackbar(deps.strings[R.string.viewmodel_item_details_unavailable])
-        },
-        onNotesFailure = { e ->
-            SafeCrashRecorder.recordNonFatal("flow_item_note_summaries", e)
-        },
-        onLookupFailure = { e ->
-            SafeCrashRecorder.recordNonFatal("flow_selected_item_details", e)
-        }
-    )
+    private val detailLookupController =
+        SelectedDetailLookupController<ItemCoreDetails, List<NoteSummaryRow>>(
+            selectedItemKey = _selectedItemKey,
+            core = { key -> libraryDao.observeItemCoreDetails(key) },
+            notes = { key -> libraryDao.observeNoteSummariesForItem(key) },
+            emptyNotes = { emptyList() },
+            onCoreFailure = { e ->
+                SafeCrashRecorder.recordNonFatal("flow_item_details", e)
+                emitSnackbar(deps.strings[R.string.viewmodel_item_details_unavailable])
+            },
+            onNotesFailure = { e ->
+                SafeCrashRecorder.recordNonFatal("flow_item_note_summaries", e)
+            },
+            onLookupFailure = { e ->
+                SafeCrashRecorder.recordNonFatal("flow_selected_item_details", e)
+            }
+        )
 
     val selectedDetailLookup: StateFlow<DetailLookup<ItemCoreDetails, List<NoteSummaryRow>>> =
         detailLookupController.lookupFlow()

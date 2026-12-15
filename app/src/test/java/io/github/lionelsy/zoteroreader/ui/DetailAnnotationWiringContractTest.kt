@@ -6,6 +6,7 @@ import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.ui.detail.annotationCardTarget
 import io.github.lionelsy.zoteroreader.ui.pdf.AnnotationJumpTarget
 import io.github.lionelsy.zoteroreader.ui.pdf.AnnotationTapAction
@@ -252,7 +253,7 @@ class DetailAnnotationWiringContractTest {
             selectedItemKey = "ITEM_B",
             detailsKey = detailsA.core.item.key,
             details = detailsA,
-            lookup = DetailLookup.Ready("ITEM_A", detailsA.core, emptyList())
+            lookup = DetailLookup.Ready("ITEM_A", detailsA.core, emptyList<NoteSummaryRow>())
         )
         assertEquals(DetailPaneState.Loading, staleWithOldLookup)
 
@@ -260,7 +261,7 @@ class DetailAnnotationWiringContractTest {
             selectedItemKey = "ITEM_B",
             detailsKey = detailsB.core.item.key,
             details = detailsB,
-            lookup = DetailLookup.Ready("ITEM_B", detailsB.core, emptyList())
+            lookup = DetailLookup.Ready("ITEM_B", detailsB.core, emptyList<NoteSummaryRow>())
         )
         assertEquals(DetailPaneState.Loaded(detailsB), loadedB)
         assertEquals(

@@ -103,7 +103,7 @@ class DetailLookupContractTest {
             "retry runs the same key again and can reach Ready",
             listOf(
                 DetailLookup.Loading("ITEM-B"),
-                DetailLookup.Ready("ITEM-B", Row("ITEM-B"), emptyList())
+                DetailLookup.Ready("ITEM-B", Row("ITEM-B"), emptyList<String>())
             ),
             seen.takeLast(2)
         )
