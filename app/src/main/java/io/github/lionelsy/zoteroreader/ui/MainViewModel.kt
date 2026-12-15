@@ -887,6 +887,18 @@ internal suspend fun signOutOneDriveFromSettings(
 }
 
 /**
+ * Hands the Settings sign-out report to the snackbar queue. Kept apart from [MainViewModel] so the
+ * hand-off can run on the plain JVM, where the ViewModel cannot be built.
+ */
+internal suspend fun enqueueOneDriveSignOutNotice(
+    auth: OneDriveAuthService,
+    strings: AppStrings,
+    queue: SnackbarQueue
+) {
+    queue.enqueue(signOutOneDriveFromSettings(auth, strings))
+}
+
+/**
  * Where [MainViewModel.openExternalUrl] sends one address, decided before any Intent is built.
  *
  * A note's `mailto:` link must keep its scheme: prefixing it with `https://` produced
@@ -3640,7 +3652,7 @@ class MainViewModel(
         if (rejectWhileClearing()) return
         endOneDriveSignInPending()
         viewModelScope.launch(safeCoroutineHandler) {
-            snackbarQueue.enqueue(signOutOneDriveFromSettings(deps.oneDriveAuth, deps.strings))
+            enqueueOneDriveSignOutNotice(deps.oneDriveAuth, deps.strings, snackbarQueue)
         }
     }
 
