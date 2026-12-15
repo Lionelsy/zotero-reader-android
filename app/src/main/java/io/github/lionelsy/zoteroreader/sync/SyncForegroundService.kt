@@ -16,7 +16,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import io.github.lionelsy.zoteroreader.MainActivity
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceAppStrings
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
+import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -103,7 +105,7 @@ class SyncForegroundService : Service() {
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
-    private fun buildNotification(progress: io.github.lionelsy.zoteroreader.domain.SyncProgress): android.app.Notification {
+    private fun buildNotification(progress: SyncProgress): android.app.Notification {
         val openApp = PendingIntent.getActivity(
             this,
             0,
@@ -114,35 +116,27 @@ class SyncForegroundService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val text = if (progress.totalCount > 0) {
-            getString(
-                R.string.sync_notification_progress,
-                progress.currentCount,
-                progress.totalCount
-            )
-        } else {
-            getString(R.string.sync_notification_preparing)
-        }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val model = SyncNotificationModel.from(progress, ResourceAppStrings(resources))
+        return NotificationCompat.Builder(this, SyncNotificationChannelRegistrar.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_sync)
-            .setContentTitle(getString(R.string.sync_notification_title))
-            .setContentText(text)
+            .setContentTitle(model.title)
+            .setContentText(model.text)
             // The collapsed row truncates the processed counts at 200% text and on the lock
             // screen; BigTextStyle lets the shade expand the same text instead.
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .apply {
+                if (model.expandable) {
+                    setStyle(NotificationCompat.BigTextStyle().bigText(model.bigText))
+                }
+            }
             .setContentIntent(openApp)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(
-                100,
-                if (progress.totalCount > 0) {
-                    (progress.currentCount * 100 / progress.totalCount).coerceIn(0, 100)
-                } else {
-                    0
-                },
-                progress.totalCount <= 0
+                SyncNotificationModel.PROGRESS_MAX,
+                model.progressPercent,
+                model.indeterminate
             )
             .build()
     }
@@ -169,19 +163,24 @@ class SyncForegroundService : Service() {
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.sync_notification_channel_name),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = getString(R.string.sync_notification_channel_description)
-            setShowBadge(false)
-        }
-        manager.createNotificationChannel(channel)
+        SyncNotificationChannelRegistrar.register(
+            strings = ResourceAppStrings(resources),
+            sink = SyncNotificationChannelSink { spec ->
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        spec.id,
+                        spec.name,
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply {
+                        description = spec.description
+                        setShowBadge(false)
+                    }
+                )
+            }
+        )
     }
 
     companion object {
-        private const val CHANNEL_ID = "zotero_sync"
         private const val NOTIFICATION_ID = 4101
 
         fun start(context: Context) {
