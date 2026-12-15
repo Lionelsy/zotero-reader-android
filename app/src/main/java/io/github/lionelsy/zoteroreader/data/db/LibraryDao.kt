@@ -331,21 +331,11 @@ abstract class LibraryDao {
     )
     abstract fun observeRecentlyReadItemListRows(limit: Int = 50): Flow<List<ItemListRow>>
 
-    @Query(
-        """
-        SELECT i.`key`, i.itemType, i.title, i.creatorsSummary, i.date, i.year, i.publicationTitle,
-               i.dateAdded, i.dateModified, i.isRead, i.lastReadAt,
-               i.hasPdfAttachment, i.hasBilingualDualPdf, i.hasCachedPdf
-        FROM items i
-        INNER JOIN attachments a ON i.`key` = a.parentItemKey
-        WHERE a.localCachePath IS NOT NULL
-          AND a.localCachePath != ''
-          AND a.isDeleted = 0
-          AND i.deleted = 0 AND i.isTrashed = 0
-        GROUP BY i.`key`
-        ORDER BY MAX(a.lastOpenedAt) DESC, i.dateModified DESC
-        """
-    )
+    /**
+     * The SQL lives in [CACHED_ITEM_LIST_ROWS_SQL] so the JVM test can execute the exact
+     * statement.
+     */
+    @Query(CACHED_ITEM_LIST_ROWS_SQL)
     abstract fun observeCachedItemListRows(): Flow<List<ItemListRow>>
 
     @Query(
@@ -738,13 +728,11 @@ abstract class LibraryDao {
         )
     }
 
-    @Query(
-        """
-        SELECT * FROM attachments
-        WHERE localCachePath IS NOT NULL AND localCachePath != '' AND isDeleted = 0
-        ORDER BY lastOpenedAt ASC, `key` ASC
-        """
-    )
+    /**
+     * The SQL lives in [CACHED_ATTACHMENTS_ORDER_BY_LRU_SQL] so the JVM test can execute the
+     * exact statement.
+     */
+    @Query(CACHED_ATTACHMENTS_ORDER_BY_LRU_SQL)
     abstract suspend fun getCachedAttachmentsOrderByLru(): List<AttachmentEntity>
 
     @Query(
@@ -1826,6 +1814,41 @@ abstract class LibraryDao {
             SET lastReadPage = :lastReadPage,
                 totalPages = CASE WHEN :totalPages > 0 THEN :totalPages ELSE totalPages END
             WHERE `key` = :attachmentKey AND lastReadPage = 0
+        """
+
+        /**
+         * Exact statement behind [getCachedAttachmentsOrderByLru]. Never-opened cached copies
+         * have `lastOpenedAt == 0`, so they sort first in `key` order ahead of the least recently
+         * opened ones. Kept as a `const` (referenced by the `@Query` annotation) so
+         * [io.github.lionelsy.zoteroreader.data.onedrive.CachedListOrderingSqlTest] can run the
+         * same SQL on sqlite-jdbc.
+         */
+        internal const val CACHED_ATTACHMENTS_ORDER_BY_LRU_SQL = """
+            SELECT * FROM attachments
+            WHERE localCachePath IS NOT NULL AND localCachePath != '' AND isDeleted = 0
+            ORDER BY lastOpenedAt ASC, `key` ASC
+        """
+
+        /**
+         * Exact statement behind [observeCachedItemListRows]. A cached item the user read sorts
+         * by its latest `lastOpenedAt` first, while prefetched items with only `lastOpenedAt == 0`
+         * copies follow in `dateModified` order. Kept as a `const` (referenced by the `@Query`
+         * annotation) so
+         * [io.github.lionelsy.zoteroreader.data.onedrive.CachedListOrderingSqlTest] can run the
+         * same SQL on sqlite-jdbc.
+         */
+        internal const val CACHED_ITEM_LIST_ROWS_SQL = """
+            SELECT i.`key`, i.itemType, i.title, i.creatorsSummary, i.date, i.year, i.publicationTitle,
+                   i.dateAdded, i.dateModified, i.isRead, i.lastReadAt,
+                   i.hasPdfAttachment, i.hasBilingualDualPdf, i.hasCachedPdf
+            FROM items i
+            INNER JOIN attachments a ON i.`key` = a.parentItemKey
+            WHERE a.localCachePath IS NOT NULL
+              AND a.localCachePath != ''
+              AND a.isDeleted = 0
+              AND i.deleted = 0 AND i.isTrashed = 0
+            GROUP BY i.`key`
+            ORDER BY MAX(a.lastOpenedAt) DESC, i.dateModified DESC
         """
     }
 }

@@ -1,17 +1,16 @@
 package io.github.lionelsy.zoteroreader.data.onedrive
 
+import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.sql.Connection
 import java.sql.DriverManager
 
 /**
  * Quality backlog onedrive-2, list half. A prefetch no longer stamps `lastOpenedAt`, so the two
  * cached-copy orderings in `LibraryDao` now see `lastOpenedAt == 0` for every never-opened
- * prefetched copy. This runs the DAO's own SQL text (read from the source, so it cannot drift)
- * against a real SQLite engine and states the resulting order:
+ * prefetched copy. This runs the DAO's own SQL constants (`LibraryDao` references them from the
+ * `@Query` annotations, so they cannot drift) against a real SQLite engine and states the
+ * resulting order:
  *
  *  - LRU (`getCachedAttachmentsOrderByLru`): never opened first in `key` order, then least
  *    recently opened first;
@@ -22,23 +21,6 @@ import java.sql.DriverManager
  * semantics of the Android engine for this SQL (no FTS, no device-specific collation).
  */
 class CachedListOrderingSqlTest {
-
-    private fun dao(): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/data/db/LibraryDao.kt")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
-
-    /** The SQL of the `@Query` that precedes [daoFunctionName], taken verbatim from the DAO source. */
-    private fun queryOf(daoFunctionName: String): String {
-        // The SQL body may not contain another triple quote, so the match cannot reach back into
-        // an earlier query.
-        val pattern = "@Query\\(\\s*\"\"\"\\s*((?:(?!\"\"\")[\\s\\S])*?)\"\"\"\\s*\\)\\s*" +
-            "abstract\\s+(?:suspend\\s+)?fun\\s+" + Regex.escape(daoFunctionName) + "\\s*\\("
-        val match = Regex(pattern).find(dao())
-            ?: error("no @Query found for LibraryDao.$daoFunctionName")
-        return match.groupValues[1].trim()
-    }
 
     @Test
     fun neverOpenedCopiesAreFirstForLruAndLastInTheCachedOfflineList() {
@@ -101,12 +83,12 @@ class CachedListOrderingSqlTest {
             assertEquals(
                 "LRU order: never opened first (key order), then least recently opened first",
                 listOf("A_MIXED_NEW", "A_NEWER", "A_OLDER", "A_READ1", "A_READ2", "A_MIXED_READ"),
-                rows(queryOf("getCachedAttachmentsOrderByLru")) { it.getString("key") }
+                rows(LibraryDao.CACHED_ATTACHMENTS_ORDER_BY_LRU_SQL) { it.getString("key") }
             )
             assertEquals(
                 "cached-offline list: read papers most recently opened first, prefetched ones last",
                 listOf("I_MIXED", "I_READ2", "I_READ1", "I_NEWER", "I_OLDER"),
-                rows(queryOf("observeCachedItemListRows")) { it.getString("key") }
+                rows(LibraryDao.CACHED_ITEM_LIST_ROWS_SQL) { it.getString("key") }
             )
         }
     }
