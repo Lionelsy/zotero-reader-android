@@ -545,8 +545,10 @@ interface OneDriveFileService {
 enum class CacheNoticeKind {
     /**
      * The OneDrive copy was downloaded although its checksum differs from the one Zotero recorded;
-     * it is used as it is. The mismatch is remembered, so it is neither downloaded again nor
-     * announced again.
+     * it is used as it is. The mismatch is remembered; while that record is valid, later opens and
+     * prefetches neither download it again nor post this notice again. A forced
+     * [OneDriveFileService.redownloadAttachment] ignores the record and downloads the file again,
+     * posting this notice again if the new copy still differs.
      */
     MD5_MISMATCH_ACCEPTED,
 
