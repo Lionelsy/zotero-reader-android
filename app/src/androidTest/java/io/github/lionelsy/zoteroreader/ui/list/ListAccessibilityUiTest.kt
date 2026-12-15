@@ -4,22 +4,31 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusManager
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -201,6 +210,80 @@ class ListAccessibilityUiTest {
             "the search hint is clipped or ellipsized at 200% text",
             layouts.first().hasVisualOverflow
         )
+    }
+
+    @Test
+    fun tappingTheFirstAndLastHintLineFocusesTheSearchFieldOnAThreeSixtyPhoneAtTwoHundredPercentText() {
+        setSearchHintContent(width = 360.dp, fontScale = 2f)
+        assertFirstAndLastHintLinesFocusTheSearchField(expectedLines = 3)
+    }
+
+    @Test
+    fun tappingTheFirstAndLastHintLineFocusesTheSearchFieldOnAThreePaneListAtTwoHundredPercentText() {
+        setSearchHintContent(width = 348.dp, fontScale = 2f)
+        assertFirstAndLastHintLinesFocusTheSearchField(expectedLines = 3)
+    }
+
+    @Test
+    fun tappingTheHintLinesFocusesTheSearchFieldAtOneHundredPercentText() {
+        setSearchHintContent(width = 360.dp, fontScale = 1f)
+        assertFirstAndLastHintLinesFocusTheSearchField(expectedLines = 2)
+    }
+
+    private lateinit var focusManager: FocusManager
+
+    private fun setSearchHintContent(width: Dp, fontScale: Float) {
+        composeRule.setContent {
+            focusManager = LocalFocusManager.current
+            val density = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density.density, fontScale = fontScale)
+            ) {
+                ListPane(
+                    items = listOf(item("ITEM_1", "Attention is all you need")),
+                    showExpandSidebarButton = true,
+                    modifier = Modifier.width(width)
+                )
+            }
+        }
+    }
+
+    /**
+     * The hint may be three lines tall while the field is one line, centred in it: only a tap on
+     * the middle line used to reach the field. Tap the first and the last line instead, clearing
+     * focus before each tap, and expect the field to take it.
+     */
+    private fun assertFirstAndLastHintLinesFocusTheSearchField(expectedLines: Int) {
+        val hint = composeRule.onNodeWithText(
+            text(R.string.sidebar_list_search_hint_items),
+            useUnmergedTree = true
+        )
+        val layouts = mutableListOf<TextLayoutResult>()
+        hint.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+        assertTrue("the hint node exposed no text layout", layouts.isNotEmpty())
+        val layout = layouts.first()
+        assertEquals(
+            "the hint wraps to the expected number of lines",
+            expectedLines,
+            layout.lineCount
+        )
+
+        val field = composeRule.onNode(hasSetTextAction())
+        for (line in listOf(0, layout.lineCount - 1).distinct()) {
+            composeRule.runOnIdle { focusManager.clearFocus() }
+            composeRule.waitForIdle()
+            field.assertIsNotFocused()
+
+            hint.performTouchInput {
+                click(
+                    Offset(
+                        x = (layout.getLineLeft(line) + layout.getLineRight(line)) / 2f,
+                        y = (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f
+                    )
+                )
+            }
+            field.assertIsFocused()
+        }
     }
 }
 
