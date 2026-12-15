@@ -12,7 +12,7 @@ import java.io.File
  * inside the weighted search box, and the text field fills the same box. The assertions below also
  * pin the hint's line allowance from regressing: one line ellipsized the hint at 348dp + 200% text,
  * so the bar must let it wrap. This is a deliberate static wiring rule, because Compose can only
- * measure a layout on a device; the geometry that makes three lines necessary and sufficient is in
+ * measure a layout on a device; the geometry behind the three-line allowance is in
  * [ListSearchHintWidthModelTest], and the rendered overflow is checked by the instrumented
  * `ListAccessibilityUiTest.theSearchHintIsNotTruncatedAtTwoHundredPercentText`.
  *
@@ -29,7 +29,7 @@ class ListEnglishLayoutContractTest {
             bar.contains("maxLines = 1")
         )
         assertTrue(
-            "every list pane needs up to three lines for the whole hint (see the width model)",
+            "the hint gets up to three lines (see the width model for where that shows it whole)",
             bar.contains("maxLines = 3")
         )
         assertTrue("an overflowing placeholder must ellipsize", bar.contains("overflow = TextOverflow.Ellipsis"))
