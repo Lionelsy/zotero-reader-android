@@ -69,39 +69,56 @@ class PdfRenderPathWiringTest {
     fun openProbesTheRestorePageBeforePublishingReady() {
         val events = mutableListOf<String>()
         val lifecycle = PdfDocumentRenderLifecycle<FakeRenderer> { it.close() }
-        val renderer = FakeRenderer(events = events)
-        val initialPage = 5
-        runBlocking {
-            openPdfDocumentProbingInitialPage(
-                lifecycle = lifecycle,
-                initialPage = initialPage,
-                probeHandle = { it },
-                onLoading = { events += "loading" },
-                open = {
-                    events += "open"
-                    Result.success(renderer)
-                },
-                isActive = { true },
-                onError = { fail("unexpected open failure: $it") },
-                onReady = {
-                    events += "ready:${it.name}"
-                }
+        val scenarios = listOf(
+            // Fresh open of an annotation jump: the session's saved page is 4, the jump is 39.
+            resolvePdfLandingPage(initialPage = 39, latestSessionPage = 4, resumes = false) to 39,
+            // A rebuilt reader resumes the page the session already reached, not its open page.
+            resolvePdfLandingPage(initialPage = 0, latestSessionPage = 40, resumes = true) to 40,
+            // An in-reader redownload reopens where the user read to.
+            resolvePdfLandingPage(initialPage = 12, latestSessionPage = 55, resumes = true) to 55
+        )
+        for ((restorePage, expectedProbePage) in scenarios) {
+            events.clear()
+            val renderer = FakeRenderer(events = events)
+            runBlocking {
+                openPdfDocumentProbingInitialPage(
+                    lifecycle = lifecycle,
+                    initialPage = restorePage,
+                    probeHandle = { it },
+                    onLoading = { events += "loading" },
+                    open = {
+                        events += "open"
+                        Result.success(renderer)
+                    },
+                    isActive = { true },
+                    onError = { fail("unexpected open failure: $it") },
+                    onReady = {
+                        events += "ready:${it.name}"
+                    }
+                )
+            }
+            assertTrue("Loading must be published before the open starts", events.indexOf("loading") < events.indexOf("open"))
+            val probe = events.indexOf("probe")
+            val ready = events.indexOf("ready:renderer")
+            assertTrue("the restore/visible page must be probed while opening", probe >= 0)
+            assertTrue("Ready must only be published after the initial probe", ready > probe)
+            assertEquals(
+                "the restore/visible page is probed, not the cover",
+                listOf(expectedProbePage),
+                renderer.probedInitialPages
+            )
+            assertFalse(
+                "the open path must not hard-code the old cover-page probe",
+                renderer.probedInitialPages.contains(0)
             )
         }
-        assertTrue("Loading must be published before the open starts", events.indexOf("loading") < events.indexOf("open"))
-        val probe = events.indexOf("probe")
-        val ready = events.indexOf("ready:renderer")
-        assertTrue("the restore/visible page must be probed while opening", probe >= 0)
-        assertTrue("Ready must only be published after the initial probe", ready > probe)
-        assertEquals("the restore/visible page is probed, not the cover", listOf(5), renderer.probedInitialPages)
-        assertFalse("the open path must not hard-code the old cover-page probe", renderer.probedInitialPages.contains(0))
 
         val stale = FakeRenderer("stale")
         var staleReady = false
         runBlocking {
             openPdfDocumentProbingInitialPage(
                 lifecycle = lifecycle,
-                initialPage = initialPage,
+                initialPage = scenarios.last().first,
                 probeHandle = { stale },
                 onLoading = {},
                 open = { Result.success(stale) },
@@ -119,18 +136,56 @@ class PdfRenderPathWiringTest {
     @Test
     fun backgroundProbeTracksTheVisiblePageInsteadOfSweepingTheDocument() {
         val renderer = FakeRenderer()
+        val rowsAroundRow2 = listOf(
+            PdfViewportRow(index = 1, offset = -500, size = 1000),
+            PdfViewportRow(index = 2, offset = 500, size = 1000),
+            PdfViewportRow(index = 3, offset = 1500, size = 1000)
+        )
+        val rowsAroundRow3 = listOf(
+            PdfViewportRow(index = 2, offset = -500, size = 1000),
+            PdfViewportRow(index = 3, offset = 500, size = 1000),
+            PdfViewportRow(index = 4, offset = 1500, size = 1000)
+        )
+        val rowsAroundRow5 = listOf(
+            PdfViewportRow(index = 4, offset = -500, size = 1000),
+            PdfViewportRow(index = 5, offset = 500, size = 1000),
+            PdfViewportRow(index = 6, offset = 1500, size = 1000)
+        )
         runBlocking {
-            probeNearbyMetricsForCurrentPage(currentPageIndex = 2, probeHandle = renderer)
-            probeNearbyMetricsForCurrentPage(currentPageIndex = 5, probeHandle = renderer)
+            probeVisiblePage(renderer, rowsAroundRow2, pageCount = 10, isTwoPageSpread = false)
+            probeVisiblePage(renderer, rowsAroundRow5, pageCount = 10, isTwoPageSpread = false)
+            probeVisiblePage(renderer, rowsAroundRow2, pageCount = 20, isTwoPageSpread = true)
+            // Spread row 3 on a 6-page document clamps to the last page (5).
+            probeVisiblePage(renderer, rowsAroundRow3, pageCount = 6, isTwoPageSpread = true)
         }
         assertEquals(
-            "background probing starts at the current reading page",
-            listOf(2, 5),
+            "background probing starts at the page under the viewport center",
+            listOf(2, 5, 4, 5),
             renderer.probedNearbyStartPages
         )
         assertFalse(
             "background probing must not restart from page 0",
             renderer.probedNearbyStartPages.contains(0)
+        )
+    }
+
+    private suspend fun probeVisiblePage(
+        renderer: FakeRenderer,
+        visibleRows: List<PdfViewportRow>,
+        pageCount: Int,
+        isTwoPageSpread: Boolean
+    ) {
+        val centeredRowIndex = resolveCenteredRowIndex(
+            firstVisibleItemIndex = visibleRows.first().index,
+            viewportStartOffset = 0,
+            viewportEndOffset = 1500,
+            visibleRows = visibleRows
+        )
+        probeNearbyMetricsForVisiblePage(
+            centeredRowIndex = centeredRowIndex,
+            pageCount = pageCount,
+            isTwoPageSpread = isTwoPageSpread,
+            probeHandle = renderer
         )
     }
 

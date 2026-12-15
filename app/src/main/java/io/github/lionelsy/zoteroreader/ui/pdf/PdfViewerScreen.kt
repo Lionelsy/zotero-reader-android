@@ -653,25 +653,29 @@ fun PdfViewerScreen(
     val centeredRowIndex by remember(listState) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
-            val visibleItems = layoutInfo.visibleItemsInfo
-            if (visibleItems.isEmpty()) {
-                listState.firstVisibleItemIndex
-            } else {
-                val viewportCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
-                visibleItems.minByOrNull { item ->
-                    val itemCenter = item.offset + item.size / 2
-                    abs(itemCenter - viewportCenter)
-                }?.index ?: listState.firstVisibleItemIndex
-            }
+            resolveCenteredRowIndex(
+                firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                viewportStartOffset = layoutInfo.viewportStartOffset,
+                viewportEndOffset = layoutInfo.viewportEndOffset,
+                visibleRows = layoutInfo.visibleItemsInfo.map { item ->
+                    PdfViewportRow(
+                        index = item.index,
+                        offset = item.offset,
+                        size = item.size
+                    )
+                }
+            )
         }
     }
 
     // Derive current 0-based page index accurately from the item covering the vertical center.
     val currentPageIndex by remember(centeredRowIndex, pageCount, effectiveTwoPageSpread) {
         derivedStateOf {
-            if (pageCount <= 0) return@derivedStateOf 0
-            val rawPage = if (effectiveTwoPageSpread) centeredRowIndex * 2 else centeredRowIndex
-            rawPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+            resolveCurrentPageIndex(
+                centeredRowIndex = centeredRowIndex,
+                pageCount = pageCount,
+                isTwoPageSpread = effectiveTwoPageSpread
+            )
         }
     }
 
@@ -682,8 +686,10 @@ fun PdfViewerScreen(
     LaunchedEffect(activeRenderer, currentPageIndex) {
         val renderer = activeRenderer ?: return@LaunchedEffect
         delay(METRIC_PROBE_START_DELAY_MS)
-        probeNearbyMetricsForCurrentPage(
-            currentPageIndex = currentPageIndex,
+        probeNearbyMetricsForVisiblePage(
+            centeredRowIndex = centeredRowIndex,
+            pageCount = pageCount,
+            isTwoPageSpread = effectiveTwoPageSpread,
             probeHandle = PdfPageRendererMetricProbe(renderer)
         )
     }

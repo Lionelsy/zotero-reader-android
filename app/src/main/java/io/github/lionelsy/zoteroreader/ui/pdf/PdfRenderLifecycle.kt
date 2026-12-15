@@ -5,6 +5,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.abs
 
 internal data class PageTransferState(
     val targetAttachmentKey: String,
@@ -298,14 +299,61 @@ internal fun planPrefetchActions(
     }
 }
 
+/** One laid-out viewer row: its item index, vertical offset and size in pixels. */
+internal data class PdfViewportRow(
+    val index: Int,
+    val offset: Int,
+    val size: Int
+)
+
 /**
- * Background metric probing starts at the current reading page instead of sweeping from cover 0.
+ * Resolves the row covering the vertical center of the viewport, falling back to
+ * [firstVisibleItemIndex] when no row is laid out yet.
  */
-internal suspend fun probeNearbyMetricsForCurrentPage(
-    currentPageIndex: Int,
+internal fun resolveCenteredRowIndex(
+    firstVisibleItemIndex: Int,
+    viewportStartOffset: Int,
+    viewportEndOffset: Int,
+    visibleRows: List<PdfViewportRow>
+): Int {
+    if (visibleRows.isEmpty()) return firstVisibleItemIndex
+    val viewportCenter = (viewportStartOffset + viewportEndOffset) / 2
+    return visibleRows.minByOrNull { row ->
+        val rowCenter = row.offset + row.size / 2
+        abs(rowCenter - viewportCenter)
+    }?.index ?: firstVisibleItemIndex
+}
+
+/**
+ * Maps the row covering the viewport center to the 0-based page index. In two-page spread mode
+ * each row holds two pages, and the result is clamped to the document.
+ */
+internal fun resolveCurrentPageIndex(
+    centeredRowIndex: Int,
+    pageCount: Int,
+    isTwoPageSpread: Boolean
+): Int {
+    if (pageCount <= 0) return 0
+    val rawPage = if (isTwoPageSpread) centeredRowIndex * 2 else centeredRowIndex
+    return rawPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+}
+
+/**
+ * Background metric probing starts at the page under the viewport center instead of sweeping
+ * from cover 0.
+ */
+internal suspend fun probeNearbyMetricsForVisiblePage(
+    centeredRowIndex: Int,
+    pageCount: Int,
+    isTwoPageSpread: Boolean,
     probeHandle: PdfMetricProbeHandle
 ) {
-    probeHandle.probeNearbyPageMetrics(startPageIndex = currentPageIndex)
+    val pageIndex = resolveCurrentPageIndex(
+        centeredRowIndex = centeredRowIndex,
+        pageCount = pageCount,
+        isTwoPageSpread = isTwoPageSpread
+    )
+    probeHandle.probeNearbyPageMetrics(startPageIndex = pageIndex)
 }
 
 internal enum class PdfRenderFailureDecision { ABORT, TRIM_AND_RETRY }
