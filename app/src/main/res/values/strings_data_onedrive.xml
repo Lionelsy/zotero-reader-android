@@ -67,7 +67,7 @@
     <string name="data_onedrive_file_mirror_unavailable_exception">本地文件夹不可读取</string>
     <string name="data_onedrive_file_mirror_attachment_missing_exception">本地文件夹中未找到该 PDF</string>
     <string name="data_onedrive_file_mirror_copy_mismatch_exception">本地文件夹中的这份 PDF 与 Zotero 记录的校验和不一致</string>
-    <string name="data_onedrive_file_notice_md5_mismatch_accepted">这份 PDF 与 Zotero 记录的校验和不一致，已按 OneDrive 上的文件打开，之后不会为此重复下载</string>
+    <string name="data_onedrive_file_notice_md5_mismatch_accepted">这份 PDF 与 Zotero 记录的校验和不一致，已按原样使用 OneDrive 上的文件，之后不会为此重复下载</string>
     <string name="data_onedrive_file_notice_opened_possibly_stale">无法更新这份 PDF，已打开本机保存的旧文件，可能不是最新版本</string>
     <string name="data_onedrive_file_mirror_no_provable_match_exception">本地文件夹中没有可证明匹配的文件</string>
     <string name="data_onedrive_file_wait_reason_throttled">OneDrive 请求过于频繁</string>
