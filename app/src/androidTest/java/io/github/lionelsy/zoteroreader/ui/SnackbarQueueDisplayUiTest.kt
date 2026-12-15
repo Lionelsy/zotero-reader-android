@@ -6,6 +6,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.Lifecycle
@@ -85,6 +86,59 @@ class SnackbarQueueDisplayUiTest {
 
         composeRule.waitUntil(5_000) { seen.isNotEmpty() }
         assertEquals(listOf(true), seen)
+        assertTrue(queue.entries.value.isEmpty())
+    }
+
+    @Test
+    fun theNextMessageIsShownWhenTheOneOnScreenIsDone() {
+        val queue = SnackbarQueue()
+        queue.enqueue(UiSnackbar(message = "First", actionLabel = "Dismiss", action = {}))
+        queue.enqueue(UiSnackbar(message = "Second"))
+        show(queue)
+        composeRule.onNodeWithText("First").assertIsDisplayed()
+        composeRule.onNodeWithText("Second").assertDoesNotExist()
+
+        composeRule.onNodeWithText("Dismiss").performClick()
+
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText("Second").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Second").assertIsDisplayed()
+    }
+
+    @Test
+    fun aMustReadReportTakesTheScreenFromAPersistentMessage() {
+        val queue = SnackbarQueue()
+        queue.enqueue(UiSnackbar(message = "Sign-in required", persistent = true))
+        show(queue)
+        composeRule.onNodeWithText("Sign-in required").assertIsDisplayed()
+
+        composeRule.runOnIdle {
+            queue.enqueue(UiSnackbar(message = "Sync failed", persistent = true, mustRead = true))
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("Sync failed").assertIsDisplayed()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText("Sign-in required").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithText("Sign-in required").assertDoesNotExist()
+    }
+
+    @Test
+    fun aWithdrawnTopicLeavesTheScreenAtOnce() {
+        val queue = SnackbarQueue()
+        queue.enqueue(
+            UiSnackbar(message = "Finishing OneDrive sign-in", persistent = true, topic = "oauth")
+        )
+        show(queue)
+        composeRule.onNodeWithText("Finishing OneDrive sign-in").assertIsDisplayed()
+
+        composeRule.runOnIdle { queue.removeTopic("oauth") }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText("Finishing OneDrive sign-in").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithText("Finishing OneDrive sign-in").assertDoesNotExist()
         assertTrue(queue.entries.value.isEmpty())
     }
 }
