@@ -15,6 +15,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.File
 import java.lang.reflect.Proxy
 
 /**
@@ -990,6 +991,83 @@ class LibraryDatabaseAndQueryStressTest {
         override fun enableDestructiveFallback() {
             destructiveFallbackEnabled += Unit
         }
+    }
+
+    @Test
+    fun schemaV3Json_keepsItsHistoricalIndicesAndNotIndexedFts() {
+        val candidates = listOf(
+            File("schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/3.json"),
+            File("app/schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/3.json")
+        )
+        val schemaFile = candidates.firstOrNull { it.isFile }
+        assertNotNull("3.json must stay available for MigrationTestHelper", schemaFile)
+
+        val json = schemaFile!!.readText()
+        assertTrue(json.contains("\"version\": 3"))
+        assertTrue(json.contains("index_notes_parentItemKey_isDeleted_dateModified"))
+        assertTrue(json.contains("index_attachments_parentItemKey_isDeleted_isBilingualDual"))
+        assertTrue(
+            Regex("\"notIndexedColumns\":\\s*\\[\\s*\"itemKey\"\\s*]").containsMatchIn(json)
+        )
+        assertTrue(json.contains("notindexed=`itemKey`"))
+        // 1.json/2.json/3.json must remain available for MigrationTestHelper's upgrade paths.
+        val schemaDir = schemaFile.parentFile
+        assertTrue(File(schemaDir, "1.json").isFile)
+        assertTrue(File(schemaDir, "2.json").isFile)
+        assertTrue(File(schemaDir, "4.json").isFile)
+
+        // The historical schema stays self-consistent (identity hash == the setup query's value).
+        val identityHash = Regex("\"identityHash\":\\s*\"([0-9a-f]{32})\"")
+            .find(json)?.groupValues?.get(1)
+        assertNotNull(identityHash)
+        val setupHash = Regex("VALUES\\(42, '([0-9a-f]{32})'\\)")
+            .find(json)?.groupValues?.get(1)
+        assertEquals(identityHash, setupHash)
+    }
+
+    @Test
+    fun schemaV4Json_declaresBilingualPairsAndMatchesGeneratedHash() {
+        val schemaFile = sequenceOf(
+            File("schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/4.json"),
+            File("app/schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/4.json")
+        ).firstOrNull { it.isFile }
+        assertNotNull("4.json must be visible from the unit-test working directory", schemaFile)
+
+        val json = schemaFile!!.readText()
+        assertTrue(json.contains("\"version\": 4"))
+        assertTrue(json.contains("\"tableName\": \"bilingual_pairs\""))
+        assertTrue(
+            json.contains(
+                "`itemKey` TEXT NOT NULL, `originalAttachmentKey` TEXT, " +
+                    "`bilingualAttachmentKey` TEXT, PRIMARY KEY(`itemKey`)"
+            )
+        )
+        assertTrue(
+            "4.json must record the creatorsText column of the rebuilt FTS table",
+            json.contains("`creatorsText` TEXT NOT NULL")
+        )
+
+        // The recorded identity hash must match the hash written by the setup query.
+        val identityHash = Regex("\"identityHash\":\\s*\"([0-9a-f]{32})\"")
+            .find(json)?.groupValues?.get(1)
+        assertNotNull(identityHash)
+        val setupHash = Regex("VALUES\\(42, '([0-9a-f]{32})'\\)")
+            .find(json)?.groupValues?.get(1)
+        assertEquals(identityHash, setupHash)
+
+        // ...and the committed schema must match the hash Room/KSP actually generated from the
+        // current entities. A stale schema JSON would make an installed v4 database fail Room's
+        // data-integrity check on the next launch.
+        val generatedCandidates = listOf(
+            File("build/generated/ksp/debug/java/io/github/lionelsy/zoteroreader/data/db/AppDatabase_Impl.java"),
+            File("app/build/generated/ksp/debug/java/io/github/lionelsy/zoteroreader/data/db/AppDatabase_Impl.java")
+        )
+        val generated = generatedCandidates.firstOrNull { it.isFile }
+        assertNotNull("KSP-generated AppDatabase_Impl.java must exist", generated)
+        val generatedHash = Regex("VALUES\\(42, '([0-9a-f]{32})'\\)")
+            .find(generated!!.readText())?.groupValues?.get(1)
+        assertNotNull("Generated Room implementation must embed an identity hash", generatedHash)
+        assertEquals("Committed 4.json identityHash must match KSP output", generatedHash, identityHash)
     }
 
     // -------------------------------------------------------------------------

@@ -11,7 +11,7 @@ import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfViewerScreen
-import io.github.lionelsy.zoteroreader.ui.pdf.resolvePdfLandingPage
+import io.github.lionelsy.zoteroreader.ui.pdf.resolveSessionLandingPage
 import java.io.File
 
 /**
@@ -58,11 +58,7 @@ fun EmbeddedPdfReaderScreen(
         // annotation page it was opened from). After an Activity recreation or an in-reader
         // redownload the session has already been landed on, and the reader resumes the
         // session's latest page instead of jumping back to the open-time page.
-        initialPage = resolvePdfLandingPage(
-            initialPage = session.initialPage,
-            latestSessionPage = session.activeAttachment.lastReadPage,
-            resumes = session.hasLanded
-        ),
+        initialPage = resolveSessionLandingPage(session),
         nightInvert = nightInvert,
         initialShowSplitNotes = session.showSplitNotes,
         initialTwoPageSpread = session.showTwoPageSpread,

@@ -79,10 +79,15 @@ import io.github.lionelsy.zoteroreader.ui.list.resolveListSource
 import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairAssignOutcome
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
+import io.github.lionelsy.zoteroreader.ui.pdf.PdfSwitchPagePlan
 import io.github.lionelsy.zoteroreader.ui.pdf.assignBilingualPairSide
+import io.github.lionelsy.zoteroreader.ui.pdf.openedPdfSession
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfNoteSummariesFlow
+import io.github.lionelsy.zoteroreader.ui.pdf.pdfSessionAfterPageReport
 import io.github.lionelsy.zoteroreader.ui.pdf.planPdfAttachmentSwitch
+import io.github.lionelsy.zoteroreader.ui.pdf.redownloadedPdfSession
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationAttachment
+import io.github.lionelsy.zoteroreader.ui.pdf.switchedPdfSession
 import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
 import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionGate
@@ -2765,15 +2770,12 @@ class MainViewModel(
                 _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - key
             },
             writeSession = { freshAttachment, refreshedAlternates ->
-                _pdfSession.value = PdfDocumentSession(
-                    itemKey = item.key,
-                    itemTitle = item.title,
-                    activeAttachment = freshAttachment,
+                _pdfSession.value = openedPdfSession(
+                    item = item,
+                    attachment = freshAttachment,
                     filePath = file.absolutePath,
                     alternateAttachments = refreshedAlternates,
-                    initialPage = landing.page
-                        ?: freshAttachment.lastReadPage.coerceAtLeast(0),
-                    showSplitNotes = false,
+                    landingPage = landing.page,
                     showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
                 )
             }
@@ -3051,7 +3053,7 @@ class MainViewModel(
                 }
                 libraryDao.updateReadProgress(
                     attachmentKey = prevAttachment.key,
-                    lastReadPage = sourcePageIndex,
+                    lastReadPage = pagePlan.sourcePageIndex,
                     totalPages = prevAttachment.totalPages,
                     lastOpenedAt = System.currentTimeMillis()
                 )
@@ -3085,7 +3087,7 @@ class MainViewModel(
                 return@launchClearableWriter
             }
             if (validCachedFile != null) {
-                if (commitSwitchedPdfSession(request, currentSession, latestTarget, validCachedFile, pagePlan.targetInitialPage)) {
+                if (commitSwitchedPdfSession(request, currentSession, latestTarget, validCachedFile, pagePlan)) {
                     _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - latestTarget.key
                 }
                 readerCoordinator.finish(request)
@@ -3112,7 +3114,7 @@ class MainViewModel(
                     if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
                         return@onSuccess
                     }
-                    if (commitSwitchedPdfSession(request, currentSession, freshTarget, file, pagePlan.targetInitialPage)) {
+                    if (commitSwitchedPdfSession(request, currentSession, freshTarget, file, pagePlan)) {
                         _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshTarget.key
                     }
                     refreshCacheStats()
@@ -3146,7 +3148,7 @@ class MainViewModel(
         sourceSession: PdfDocumentSession,
         targetAttachment: AttachmentEntity,
         file: File,
-        pageIndex: Int
+        pagePlan: PdfSwitchPagePlan
     ): Boolean {
         return commitSwitchedSessionWhenStillCurrent(
             readerCoordinator = readerCoordinator,
@@ -3162,14 +3164,12 @@ class MainViewModel(
             readSession = { _pdfSession.value },
             clearProgress = { clearSwitchProgress(request) },
             writeSession = { latestSession, refreshedAlternates ->
-                _pdfSession.value = latestSession.copy(
-                    activeAttachment = targetAttachment,
+                _pdfSession.value = switchedPdfSession(
+                    latestSession = latestSession,
+                    targetAttachment = targetAttachment,
                     filePath = file.absolutePath,
                     alternateAttachments = refreshedAlternates,
-                    initialPage = pageIndex.coerceAtLeast(0),
-                    // The target has not been shown yet: it opens at its own initial page (the pair's
-                    // transferred page, the annotation page, or the target's saved page).
-                    hasLanded = false
+                    pagePlan = pagePlan
                 )
             }
         )
@@ -3196,21 +3196,18 @@ class MainViewModel(
         // A clear is wiping the library/reader; do not repopulate the session or queue progress
         // writes that would race the DB wipe and VACUUM.
         if (isClearingAllData.value) return
-        val current = _pdfSession.value
-        val liveItemKey = current
-            ?.takeIf { it.activeAttachment.key == attachmentKey }
-            ?.itemKey
-        if (current != null && liveItemKey != null) {
-            _pdfSession.value = current.copy(
-                activeAttachment = current.activeAttachment.copy(
-                    lastReadPage = pageIndex,
-                    totalPages = if (totalPages > 0) totalPages else current.activeAttachment.totalPages
-                ),
-                // The reader is showing this attachment: from now on a rebuilt reader or an
-                // in-reader redownload resumes the latest page, not the open-time initialPage.
-                hasLanded = true
-            )
+        // The reader is showing this attachment: from now on a rebuilt reader or an in-reader
+        // redownload resumes the latest page, not the open-time initialPage.
+        val updated = pdfSessionAfterPageReport(
+            session = _pdfSession.value,
+            attachmentKey = attachmentKey,
+            pageIndex = pageIndex,
+            totalPages = totalPages
+        )
+        if (updated != null) {
+            _pdfSession.value = updated
         }
+        val liveItemKey = updated?.itemKey
         // Page progress belongs to the attachment and stays debounced by the reader (one write per
         // settled page). `items.lastReadAt` is list-level metadata and is *not* written here: it is
         // refreshed at open, after the reading pause, and on close by `lastReadAtWrites`, so a page
@@ -3423,12 +3420,13 @@ class MainViewModel(
                 // Re-open the document in the active reader. The returned File is authoritative:
                 // a redownload may land under a different name/path, so the session must follow
                 // it (keeping the current page) instead of reopening the old path via reloadToken.
-                val session = _pdfSession.value
-                if (session != null && session.activeAttachment.key == attachment.key) {
-                    _pdfSession.value = session.copy(
-                        filePath = file.absolutePath,
-                        reloadToken = session.reloadToken + 1L
-                    )
+                val updated = redownloadedPdfSession(
+                    session = _pdfSession.value,
+                    attachmentKey = attachment.key,
+                    filePath = file.absolutePath
+                )
+                if (updated != null) {
+                    _pdfSession.value = updated
                 }
                 emitSnackbar(
                     deps.strings.format(

@@ -3,8 +3,10 @@ package io.github.lionelsy.zoteroreader.ui.pdf
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
+import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.BilingualPdfDetector
+import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import java.io.File
 import java.io.IOException
 import kotlin.math.abs
@@ -721,6 +723,25 @@ internal fun planPdfAttachmentSwitch(
     targetInitialPage = targetPageIndex.coerceAtLeast(0)
 )
 
+/**
+ * Session the reader shows after committing a switch to [targetAttachment]: the latest session is
+ * kept (so toggles made while the download ran survive) and only the target's fields are replaced.
+ * The target has not been shown yet, so it opens at the plan's target page and is not landed.
+ */
+internal fun switchedPdfSession(
+    latestSession: PdfDocumentSession,
+    targetAttachment: AttachmentEntity,
+    filePath: String,
+    alternateAttachments: List<AttachmentEntity>,
+    pagePlan: PdfSwitchPagePlan
+): PdfDocumentSession = latestSession.copy(
+    activeAttachment = targetAttachment,
+    filePath = filePath,
+    alternateAttachments = alternateAttachments,
+    initialPage = pagePlan.targetInitialPage,
+    hasLanded = false
+)
+
 // -----------------------------------------------------------------------------
 // Page-metric probe planning
 // -----------------------------------------------------------------------------
@@ -1034,6 +1055,119 @@ internal fun resolvePdfLandingPage(
     latestSessionPage: Int,
     resumes: Boolean
 ): Int = (if (resumes) latestSessionPage else initialPage).coerceAtLeast(0)
+
+/** Landing page a reader bridge opens [session] on. */
+internal fun resolveSessionLandingPage(session: PdfDocumentSession): Int =
+    resolvePdfLandingPage(
+        initialPage = session.initialPage,
+        latestSessionPage = session.activeAttachment.lastReadPage,
+        resumes = session.hasLanded
+    )
+
+/** Session published by a fresh open; it has not landed on the attachment yet. */
+internal fun openedPdfSession(
+    item: ItemEntity,
+    attachment: AttachmentEntity,
+    filePath: String,
+    alternateAttachments: List<AttachmentEntity>,
+    landingPage: Int?,
+    showTwoPageSpread: Boolean
+): PdfDocumentSession = PdfDocumentSession(
+    itemKey = item.key,
+    itemTitle = item.title,
+    activeAttachment = attachment,
+    filePath = filePath,
+    alternateAttachments = alternateAttachments,
+    initialPage = landingPage ?: attachment.lastReadPage.coerceAtLeast(0),
+    showSplitNotes = false,
+    showTwoPageSpread = showTwoPageSpread
+)
+
+/**
+ * Applies a reader page report to the session, or returns null when the report is for another
+ * attachment. A page report for the active attachment marks the session as landed so a rebuilt or
+ * redownloaded reader resumes the latest page instead of the open-time initial page.
+ */
+internal fun pdfSessionAfterPageReport(
+    session: PdfDocumentSession?,
+    attachmentKey: String,
+    pageIndex: Int,
+    totalPages: Int
+): PdfDocumentSession? {
+    val current = session ?: return null
+    if (current.activeAttachment.key != attachmentKey) return null
+    return current.copy(
+        activeAttachment = current.activeAttachment.copy(
+            lastReadPage = pageIndex,
+            totalPages = if (totalPages > 0) totalPages else current.activeAttachment.totalPages
+        ),
+        hasLanded = true
+    )
+}
+
+/**
+ * Session after an in-reader redownload of the active attachment: follows the authoritative file
+ * path and bumps `reloadToken` to reopen the renderer, without touching the landing page or the
+ * landed flag so the reopened document resumes the page the user read to.
+ */
+internal fun redownloadedPdfSession(
+    session: PdfDocumentSession?,
+    attachmentKey: String,
+    filePath: String
+): PdfDocumentSession? {
+    val current = session ?: return null
+    if (current.activeAttachment.key != attachmentKey) return null
+    return current.copy(
+        filePath = filePath,
+        reloadToken = current.reloadToken + 1L
+    )
+}
+
+/** Destination a viewer lands on for a new renderer: a transfer for its target or its initial page. */
+internal data class PdfViewerLanding(
+    val transfer: PageTransferState?,
+    val pageIndex: Int
+)
+
+internal fun resolvePdfViewerLanding(
+    initialPage: Int,
+    totalPages: Int,
+    pendingTransfer: PageTransferState?,
+    targetAttachmentKey: String
+): PdfViewerLanding {
+    val transfer = consumePageTransferForAttachment(pendingTransfer, targetAttachmentKey)
+    val pageIndex = if (transfer != null) {
+        mapTransferredPage(
+            sourcePageIndex = transfer.sourcePageIndex,
+            sourceTotalPages = transfer.sourceTotalPages,
+            targetTotalPages = totalPages
+        )
+    } else {
+        initialPage.coerceIn(0, totalPages - 1)
+    }
+    return PdfViewerLanding(transfer = transfer, pageIndex = pageIndex)
+}
+
+/**
+ * Identity of the current renderer's attachment/file/reload generation. Changing any part must
+ * flush the live page before the old renderer is dropped, including an in-reader reload.
+ */
+internal data class PdfPageFlushKey(
+    val attachmentKey: String,
+    val filePath: String,
+    val reloadToken: Long
+)
+
+/** Flushes the live page through the attachment's frozen callback when the renderer had pages. */
+internal fun flushLivePdfPage(
+    pageCount: Int,
+    currentPageIndex: Int,
+    onPageChanged: (Int, Int) -> Unit
+) {
+    if (pageCount > 0) {
+        onPageChanged(currentPageIndex, pageCount)
+    }
+}
 
 // -----------------------------------------------------------------------------
 // Top bar layout

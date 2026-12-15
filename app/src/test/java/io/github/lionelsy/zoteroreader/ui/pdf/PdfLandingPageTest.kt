@@ -1,7 +1,15 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.ItemEntity
+import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -25,23 +33,54 @@ import java.io.File
  * own initial page (an annotation jump).
  *
  * `PdfViewerScreen` owns `android.graphics.pdf.PdfRenderer` and Compose effects and no JVM test
- * builds a `MainViewModel`, so the decision is a pure function tested behaviourally here and the
- * wiring is pinned by source contracts.
+ * builds a `MainViewModel`, so the landing, session-transition and viewport decisions live in
+ * pure Kotlin seams that production consumes and these tests drive directly.
  */
 class PdfLandingPageTest {
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
+    private fun pdfAttachment(
+        key: String,
+        lastReadPage: Int = 0,
+        totalPages: Int = 0
+    ) = AttachmentEntity(
+        key = key,
+        filename = "$key.pdf",
+        contentType = "application/pdf",
+        lastReadPage = lastReadPage,
+        totalPages = totalPages
+    )
 
-    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
-        val start = source.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = source.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return source.substring(start, end)
+    private fun session(
+        attachment: AttachmentEntity,
+        filePath: String = "/tmp/${attachment.key}.pdf",
+        initialPage: Int = attachment.lastReadPage.coerceAtLeast(0),
+        hasLanded: Boolean = false,
+        showSplitNotes: Boolean = false,
+        reloadToken: Long = 0L
+    ) = PdfDocumentSession(
+        itemKey = "ITEM",
+        itemTitle = "Paper",
+        activeAttachment = attachment,
+        filePath = filePath,
+        initialPage = initialPage,
+        hasLanded = hasLanded,
+        showSplitNotes = showSplitNotes,
+        reloadToken = reloadToken
+    )
+
+    private fun item(
+        key: String = "ITEM",
+        title: String = "Paper"
+    ) = ItemEntity(key = key, itemType = "journalArticle", title = title)
+
+    private class RecordingProbe : PdfMetricProbeHandle {
+        val initialPages = mutableListOf<Int>()
+
+        override suspend fun probeInitialPageMetrics(target: PdfInitialProbeTarget) {
+            initialPages += target.pageIndex
+        }
+
+        override suspend fun probeNearbyPageMetrics(start: PdfNearbyProbeStart) = Unit
     }
 
     // ------------------------------------------------------------------
@@ -74,126 +113,300 @@ class PdfLandingPageTest {
     }
 
     // ------------------------------------------------------------------
-    // Source contracts: the session owns the flag, the bridge applies it
+    // Behaviour: the session owns the flag, the bridge applies it
     // ------------------------------------------------------------------
 
     @Test
     fun sessionStartsUnlandedAndIsMarkedByTheReadersPageReports() {
-        val contracts = source("domain/Contracts.kt")
-        assertTrue(
-            "a new session must open at initialPage",
-            contracts.contains("val hasLanded: Boolean = false")
+        val attachment = pdfAttachment("ATT", lastReadPage = 4, totalPages = 50)
+        val fresh = PdfDocumentSession(
+            itemKey = "ITEM",
+            itemTitle = "Paper",
+            activeAttachment = attachment,
+            filePath = "/tmp/ATT.pdf"
         )
+        assertFalse("a new session must open at initialPage", fresh.hasLanded)
+        assertEquals(4, fresh.initialPage)
 
-        val viewModel = source("ui/MainViewModel.kt")
-        val open = blockBetween(viewModel, "_pdfSession.value = PdfDocumentSession(", "lastReadAtWrites.onOpened(")
-        assertFalse(
-            "the open path must leave the new session unlanded (the constructor default)",
-            open.contains("hasLanded")
+        val opened = openedPdfSession(
+            item = item(),
+            attachment = attachment,
+            filePath = "/tmp/ATT.pdf",
+            alternateAttachments = listOf(attachment),
+            landingPage = 39,
+            showTwoPageSpread = true
         )
+        assertFalse("the open path must leave the new session unlanded", opened.hasLanded)
+        assertEquals("an annotation jump opens at its own page", 39, opened.initialPage)
+        assertTrue(opened.showTwoPageSpread)
 
-        val pageReport = blockBetween(
-            viewModel,
-            "fun onPdfPageChanged(attachmentKey: String, pageIndex: Int, totalPages: Int) {",
-            "fun togglePdfNightInvert("
+        val reported = pdfSessionAfterPageReport(
+            session = opened,
+            attachmentKey = "ATT",
+            pageIndex = 12,
+            totalPages = 50
         )
-        val activeCopy = pageReport.indexOf("_pdfSession.value = current.copy(")
-        assertTrue(activeCopy >= 0)
+        assertNotNull(reported)
+        val reportedSession = reported!!
         assertTrue(
             "a page report for the active attachment means the reader is showing it",
-            pageReport.indexOf("hasLanded = true", activeCopy) >= 0
+            reportedSession.hasLanded
+        )
+        assertEquals(12, reportedSession.activeAttachment.lastReadPage)
+        assertEquals(50, reportedSession.activeAttachment.totalPages)
+
+        val missingTotal = pdfSessionAfterPageReport(
+            reportedSession,
+            "ATT",
+            pageIndex = 13,
+            totalPages = 0
+        )
+        assertNotNull(missingTotal)
+        val missingSession = missingTotal!!
+        assertEquals(
+            "a zero total keeps the known page count",
+            50,
+            missingSession.activeAttachment.totalPages
+        )
+        assertEquals(13, missingSession.activeAttachment.lastReadPage)
+        assertNull(
+            "a report for another attachment must not touch the session",
+            pdfSessionAfterPageReport(reportedSession, "OTHER", pageIndex = 70, totalPages = 90)
+        )
+        assertEquals(
+            "a landed session resumes the latest session page",
+            13,
+            resolvePdfLandingPage(
+                initialPage = reportedSession.initialPage,
+                latestSessionPage = missingSession.activeAttachment.lastReadPage,
+                resumes = missingSession.hasLanded
+            )
         )
     }
 
     @Test
     fun switchingToAnotherAttachmentClearsTheLandedFlag() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val commit = blockBetween(
-            viewModel,
-            "private suspend fun commitSwitchedPdfSession(",
-            "fun cancelPdfAttachmentSwitch()"
+        val source = pdfAttachment("SOURCE", lastReadPage = 20, totalPages = 40)
+        val target = pdfAttachment("TARGET", lastReadPage = 3, totalPages = 30)
+        val latest = session(
+            attachment = source,
+            initialPage = 12,
+            hasLanded = true,
+            showSplitNotes = true,
+            reloadToken = 2L
         )
-        val sessionWrite = commit.indexOf("_pdfSession.value = latestSession.copy(")
-        assertTrue(sessionWrite >= 0)
-        val initialPage = commit.indexOf("initialPage = pageIndex.coerceAtLeast(0)", sessionWrite)
-        assertTrue("the target must keep opening at its own page", initialPage > sessionWrite)
-        assertTrue(
-            "the target has not been shown yet, so it must not resume the previous attachment's page",
-            commit.indexOf("hasLanded = false", initialPage) >= 0
+        val switched = switchedPdfSession(
+            latestSession = latest,
+            targetAttachment = target,
+            filePath = "/tmp/TARGET.pdf",
+            alternateAttachments = listOf(source, target),
+            pagePlan = planPdfAttachmentSwitch(source, targetPageIndex = 37)
         )
+
+        assertEquals(target, switched.activeAttachment)
+        assertEquals("/tmp/TARGET.pdf", switched.filePath)
+        assertEquals(listOf(source, target), switched.alternateAttachments)
+        assertEquals("the target opens at the planned page", 37, switched.initialPage)
+        assertFalse("the target has not been shown yet", switched.hasLanded)
+        assertTrue("toggles made during the download survive", switched.showSplitNotes)
+        assertEquals(2L, switched.reloadToken)
+        assertEquals(
+            "a switched session opens at its own initial page, not the source's page",
+            37,
+            resolveSessionLandingPage(switched)
+        )
+
+        val clamped = switchedPdfSession(
+            latestSession = latest,
+            targetAttachment = target,
+            filePath = "/tmp/TARGET.pdf",
+            alternateAttachments = emptyList(),
+            pagePlan = planPdfAttachmentSwitch(source, targetPageIndex = -5)
+        )
+        assertEquals(0, clamped.initialPage)
+        assertFalse(clamped.hasLanded)
     }
 
     @Test
     fun redownloadKeepsTheLandedSessionSoTheReopenedDocumentResumes() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val redownload = blockBetween(
-            viewModel,
-            "fun redownloadAttachment(attachment: AttachmentEntity) {",
-            "fun removeAttachmentCache("
+        val attachment = pdfAttachment("ATT", lastReadPage = 55, totalPages = 60)
+        val landed = session(
+            attachment = attachment,
+            initialPage = 12,
+            hasLanded = true,
+            showSplitNotes = true,
+            reloadToken = 4L
         )
-        val sessionWrite = redownload.indexOf("_pdfSession.value = session.copy(")
-        assertTrue("a redownload of the open attachment must update its session", sessionWrite >= 0)
-        val copyArgs = redownload.substring(sessionWrite, minOf(redownload.length, sessionWrite + 400))
-        assertTrue(copyArgs.contains("filePath = file.absolutePath"))
-        assertTrue(copyArgs.contains("reloadToken = session.reloadToken + 1L"))
-        assertFalse(
-            "the redownload must neither rewrite initialPage nor reset hasLanded: the reader resumes",
-            copyArgs.contains("initialPage") || copyArgs.contains("hasLanded")
+
+        val redownloaded = redownloadedPdfSession(
+            session = landed,
+            attachmentKey = "ATT",
+            filePath = "/tmp/redownloaded.pdf"
+        )
+        assertNotNull(redownloaded)
+        val updated = redownloaded!!
+        assertEquals("/tmp/redownloaded.pdf", updated.filePath)
+        assertEquals("the reload token is bumped so the renderer reopens", 5L, updated.reloadToken)
+        assertEquals("initialPage is not rewritten", 12, updated.initialPage)
+        assertTrue("the landed flag survives the redownload", updated.hasLanded)
+        assertEquals(55, updated.activeAttachment.lastReadPage)
+        assertTrue(updated.showSplitNotes)
+        assertEquals(
+            "the reopened document resumes the page the user read to",
+            55,
+            resolveSessionLandingPage(updated)
+        )
+        assertNull(
+            "a redownload of another attachment leaves the session alone",
+            redownloadedPdfSession(landed, attachmentKey = "OTHER", filePath = "/tmp/other.pdf")
         )
     }
 
     @Test
     fun readerBridgeResolvesTheLandingPageFromTheSession() {
-        val bridge = source("ui/pdf/EmbeddedPdfReaderBridge.kt")
-        val call = bridge.indexOf("initialPage = resolvePdfLandingPage(")
-        assertTrue("the bridge must resolve the landing page through resolvePdfLandingPage", call >= 0)
-        val arguments = bridge.substring(call, minOf(bridge.length, call + 400))
-        assertTrue(arguments.contains("initialPage = session.initialPage"))
-        assertTrue(arguments.contains("latestSessionPage = session.activeAttachment.lastReadPage"))
-        assertTrue(arguments.contains("resumes = session.hasLanded"))
+        val attachment = pdfAttachment("ATT", lastReadPage = 55, totalPages = 60)
+        val unlanded = session(attachment, initialPage = 39, hasLanded = false)
+        assertEquals(
+            "a session that has not landed opens at its initial page",
+            39,
+            resolveSessionLandingPage(unlanded)
+        )
+
+        val landed = unlanded.copy(
+            activeAttachment = attachment.copy(lastReadPage = 55),
+            hasLanded = true
+        )
+        assertEquals(
+            "a landed session resumes the active attachment's latest page",
+            55,
+            resolveSessionLandingPage(landed)
+        )
+
+        val annotationJump = session(
+            pdfAttachment("ATT2", lastReadPage = 4, totalPages = 10),
+            initialPage = 39,
+            hasLanded = false
+        )
+        assertEquals(39, resolveSessionLandingPage(annotationJump))
     }
 
     // ------------------------------------------------------------------
-    // Source contracts: the viewer
+    // Behaviour: the viewer
     // ------------------------------------------------------------------
-
-    private val viewer: String by lazy { source("ui/pdf/PdfViewerScreen.kt") }
 
     @Test
     fun viewerClampsTheResolvedPageAndProbesIt() {
-        val landing = blockBetween(
-            viewer,
-            "LaunchedEffect(activeRenderer) {",
-            "// Preserve the page when the effective spread mode flips"
+        assertEquals(
+            "the landing page is clamped to the document",
+            4,
+            resolvePdfViewerLanding(
+                initialPage = 99,
+                totalPages = 5,
+                pendingTransfer = null,
+                targetAttachmentKey = "ATT"
+            ).pageIndex
         )
-        assertTrue(
-            "the viewer lands on the resolved page, clamped to the document",
-            landing.contains("initialPage.coerceIn(0, total - 1)")
+        assertEquals(
+            0,
+            resolvePdfViewerLanding(
+                initialPage = -3,
+                totalPages = 5,
+                pendingTransfer = null,
+                targetAttachmentKey = "ATT"
+            ).pageIndex
         )
-        assertTrue(
-            "a proven original<->bilingual transfer keeps its mapped page",
-            landing.contains("mapTransferredPage(")
+
+        // A proven original<->bilingual transfer keeps its mapped page.
+        val transfer = PageTransferState(
+            targetAttachmentKey = "TARGET",
+            sourcePageIndex = 7,
+            sourceTotalPages = 10
         )
-        val open = blockBetween(
-            viewer,
-            "LaunchedEffect(pdfFile.absolutePath, currentAttachment.key, retryNonce, reloadToken) {",
-            "DisposableEffect(activeRenderer, context)"
+        val transferred = resolvePdfViewerLanding(
+            initialPage = 12,
+            totalPages = 5,
+            pendingTransfer = transfer,
+            targetAttachmentKey = "TARGET"
         )
-        assertTrue(
-            "the metrics probe must target the resolved landing page as well",
-            open.contains("openPdfDocumentProbingInitialPage(") &&
-                open.contains("initialPage = initialPage")
+        assertSame(transfer, transferred.transfer)
+        assertEquals(3, transferred.pageIndex)
+
+        // A transfer recorded for another attachment is ignored in favour of the clamped page.
+        val otherTarget = resolvePdfViewerLanding(
+            initialPage = 12,
+            totalPages = 5,
+            pendingTransfer = transfer,
+            targetAttachmentKey = "OTHER"
+        )
+        assertNull(otherTarget.transfer)
+        assertEquals(4, otherTarget.pageIndex)
+
+        // The open probe targets the resolved landing page, never the cover.
+        val resolvedLanding = resolvePdfLandingPage(
+            initialPage = 12,
+            latestSessionPage = 55,
+            resumes = true
+        )
+        val probe = RecordingProbe()
+        val lifecycle = PdfDocumentRenderLifecycle<String> { }
+        runBlocking {
+            openPdfDocumentProbingInitialPage(
+                lifecycle = lifecycle,
+                initialPage = resolvedLanding,
+                probeHandle = { probe },
+                onLoading = {},
+                open = { Result.success("renderer") },
+                isActive = { true },
+                onError = { throw AssertionError("unexpected open failure: $it") },
+                onReady = {}
+            )
+        }
+        assertEquals(listOf(55), probe.initialPages)
+        assertFalse(
+            "the open probe must not fall back to the cover",
+            probe.initialPages.contains(0)
         )
     }
 
     @Test
     fun reloadFlushesTheLivePageBeforeTheOldRendererIsDropped() {
-        assertTrue(
-            "the exit/switch flush must also fire on an in-reader reload (file path or " +
-                "reloadToken change), otherwise a page read inside the 450ms debounce is lost " +
-                "and the reopened document resumes one page early",
-            viewer.contains("DisposableEffect(currentAttachment.key, pdfFile.absolutePath, reloadToken) {")
+        val before = PdfPageFlushKey(
+            attachmentKey = "ATT",
+            filePath = "/tmp/ATT.pdf",
+            reloadToken = 3L
         )
+        assertEquals(before, before.copy())
+        assertNotEquals(
+            "an in-reader reload changes the flush key so the live page is flushed",
+            before,
+            before.copy(reloadToken = 4L)
+        )
+        assertNotEquals(
+            "a file path change changes the flush key",
+            before,
+            before.copy(filePath = "/tmp/redownloaded.pdf")
+        )
+        assertNotEquals(
+            "a switch to another attachment changes the flush key",
+            before,
+            before.copy(attachmentKey = "OTHER")
+        )
+
+        val flushed = mutableListOf<Pair<Int, Int>>()
+        flushLivePdfPage(
+            pageCount = 10,
+            currentPageIndex = 7,
+            onPageChanged = { page, total -> flushed += page to total }
+        )
+        assertEquals(listOf(7 to 10), flushed)
+
+        flushed.clear()
+        flushLivePdfPage(
+            pageCount = 0,
+            currentPageIndex = 7,
+            onPageChanged = { page, total -> flushed += page to total }
+        )
+        assertTrue("a renderer with no pages has nothing to flush", flushed.isEmpty())
     }
 
     @Test

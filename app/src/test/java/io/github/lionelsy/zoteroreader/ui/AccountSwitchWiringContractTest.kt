@@ -23,6 +23,7 @@ import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
 import io.github.lionelsy.zoteroreader.data.onedrive.FakeOneDriveAuthService
+import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -45,6 +46,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -291,7 +298,7 @@ class AccountSwitchWiringContractTest {
 
     private fun importFlow(
         prefs: AppPreferences,
-        auth: RecordingAuth,
+        auth: OneDriveAuthService,
         restore: ReadingProgressRestore,
         events: MutableList<String>,
         onGroupsApplied: (Set<String>, Set<String>) -> Unit = { _, _ -> }
@@ -471,6 +478,96 @@ class AccountSwitchWiringContractTest {
             dropEvents.indexOf("discard-pending") > dropEvents.indexOf("clear-rows")
         )
     }
+
+    @Test
+    fun import_adoptsTheRestoredOneDriveSessionThroughAdoptRestoredSession_andNotCacheOnlyRefresh() =
+        runBlocking {
+            val prefs = devicePrefs()
+            val tokenRequests = mutableListOf<String>()
+            val tokenClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    val body = Buffer().also { buffer ->
+                        request.body?.writeTo(buffer)
+                    }.readUtf8()
+                    tokenRequests += body
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            (
+                                "{\"token_type\":\"Bearer\",\"expires_in\":3600," +
+                                    "\"access_token\":\"restored-access\"," +
+                                    "\"refresh_token\":\"rotated-refresh\"," +
+                                    "\"scope\":\"Files.Read User.Read offline_access\"}"
+                                ).toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+                .build()
+            val auth = OneDriveAuthManager(
+                prefs = prefs,
+                okHttpClient = tokenClient,
+                tokenEndpoint = "https://example.invalid/token",
+                graphMeEndpoint = "https://example.invalid/me",
+                strings = strings
+            )
+            // The manager is bound to the device's previous Client ID at construction.
+            assertEquals("device-client", prefs.oneDriveClientId)
+            assertEquals(0, tokenRequests.size)
+
+            val events = mutableListOf<String>()
+            val store = FakeProgressStore()
+            val restore = ReadingProgressRestore(
+                pendingFile = File(
+                    tempFolder.newFolder("adopt-session-files"),
+                    ReadingProgressRestore.PENDING_FILE_NAME
+                ),
+                currentUserId = { prefs.zoteroUserId },
+                library = store,
+                groups = ReadingProgressGroups(
+                    collapsed = { emptySet() },
+                    pinned = { emptySet() },
+                    save = { _, _ -> }
+                )
+            )
+            val flow = importFlow(prefs, auth, restore, events)
+            val plan = ConfigBackupManager.planImport(
+                currentUserId = "111",
+                currentUsername = "alice",
+                payload = backupPayload(),
+                strings = strings
+            )
+            assertTrue(plan.switchesZoteroAccount)
+
+            val outcome = flow.apply(plan, confirmedAccountSwitch = true)
+
+            assertTrue("expected applied, got $outcome", outcome is ConfigBackupImportOutcome.Applied)
+            assertEquals("backup-client", prefs.oneDriveClientId)
+            assertEquals("backup-refresh", prefs.oneDriveRefreshToken)
+            assertTrue(
+                "the adopted session must show as signed in",
+                auth.accountState.value.isSignedIn
+            )
+
+            // The cache-only refresh leaves the manager bound to the previous Client ID, so the
+            // first token request after the import reports client_id_changed and wipes the
+            // restored session. Only adoption in the write's own call rebinds before the token
+            // request, which is what makes the restored session usable.
+            val token = auth.getValidAccessToken()
+            assertTrue(
+                "the restored session must be usable without client_id_changed: ${token.exceptionOrNull()}",
+                token.isSuccess
+            )
+            assertEquals("restored-access", token.getOrThrow())
+            assertEquals(1, tokenRequests.size)
+            val requestBody = tokenRequests.single()
+            assertTrue(requestBody, requestBody.contains("client_id=backup-client"))
+            assertTrue(requestBody, requestBody.contains("refresh_token=backup-refresh"))
+            assertEquals("restored-access", prefs.oneDriveAccessToken)
+        }
 
     private class RecordingDispatcher(
         private val events: MutableList<String>,

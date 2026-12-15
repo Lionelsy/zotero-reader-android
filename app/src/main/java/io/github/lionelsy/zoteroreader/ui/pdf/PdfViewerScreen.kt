@@ -701,17 +701,16 @@ fun PdfViewerScreen(
         offsetY = 0f
         settledZoom = MIN_ZOOM
 
-        val transfer = consumePageTransferForAttachment(pendingPageTransfer, currentAttachment.key)
-        val destinationPage = if (transfer != null) {
+        val landing = resolvePdfViewerLanding(
+            initialPage = initialPage,
+            totalPages = total,
+            pendingTransfer = pendingPageTransfer,
+            targetAttachmentKey = currentAttachment.key
+        )
+        if (landing.transfer != null) {
             pendingPageTransfer = null
-            mapTransferredPage(
-                sourcePageIndex = transfer.sourcePageIndex,
-                sourceTotalPages = transfer.sourceTotalPages,
-                targetTotalPages = total
-            )
-        } else {
-            initialPage.coerceIn(0, total - 1)
         }
+        val destinationPage = landing.pageIndex
 
         val maxRow = if (effectiveTwoPageSpread) ((total + 1) / 2 - 1).coerceAtLeast(0) else (total - 1).coerceAtLeast(0)
         val targetRow = (if (effectiveTwoPageSpread) destinationPage / 2 else destinationPage).coerceIn(0, maxRow)
@@ -761,11 +760,19 @@ fun PdfViewerScreen(
     val latestCurrentPage by rememberUpdatedState(currentPageIndex)
     val latestPageCount by rememberUpdatedState(pageCount)
     val flushCallbackForAttachment = remember(currentAttachment.key) { onPageChanged }
-    DisposableEffect(currentAttachment.key, pdfFile.absolutePath, reloadToken) {
+    DisposableEffect(
+        PdfPageFlushKey(
+            attachmentKey = currentAttachment.key,
+            filePath = pdfFile.absolutePath,
+            reloadToken = reloadToken
+        )
+    ) {
         onDispose {
-            if (latestPageCount > 0) {
-                flushCallbackForAttachment(latestCurrentPage, latestPageCount)
-            }
+            flushLivePdfPage(
+                pageCount = latestPageCount,
+                currentPageIndex = latestCurrentPage,
+                onPageChanged = flushCallbackForAttachment
+            )
         }
     }
 
