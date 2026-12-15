@@ -6,7 +6,7 @@
 
 Zotero Reader 是非官方、只读的 Zotero 客户端：从 Zotero 个人库同步书目、笔记和批注，PDF 按需从 OneDrive 或手机本地文件夹读取。应用没有自有服务器，也不运营账号系统；请求直接发往 Zotero、Microsoft 和 GitHub，你用自己的 Zotero API Key 与自建 Azure 应用登录。
 
-> **状态：** 当前版本 `1.0.1`，通过 GitHub Releases 分发正式签名 APK，也可从源码自行构建。
+> **状态：** 当前版本 `1.0.2`，通过 GitHub Releases 分发正式签名 APK，也可从源码自行构建。
 
 ![展开态三栏视图：左侧是分组与标签，中间是文献列表，右侧是所选文献的详情](docs/screenshots/library-zh.png)
 
