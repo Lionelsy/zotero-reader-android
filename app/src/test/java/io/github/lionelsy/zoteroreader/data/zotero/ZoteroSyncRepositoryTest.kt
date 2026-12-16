@@ -1007,6 +1007,8 @@ class ZoteroSyncRepositoryTest {
 
         // Only a consent naming the configured account switches: the wipe is clean because it ran
         // after the sync released the mutex, so old account data/sync_state did not bleed back in.
+        prefs.parseFailureCounts = mapOf("BROKEN1" to 1)
+        prefs.parseFailureAppliedThroughVersion = 110L
         val saved = repo.saveVerifiedApiKey(keyInfo, confirmedSwitchFromUserId = "123456")
         assertEquals(
             ZoteroKeySaveOutcome.Saved(keyInfo, switchedAccount = true),
@@ -1017,6 +1019,12 @@ class ZoteroSyncRepositoryTest {
         assertEquals(1, cacheCleared)
         assertTrue("Library rows wiped on account switch", dao.items.isEmpty())
         assertNull(dao.getSyncState())
+        assertTrue("Parse-failure streaks belong to the cleared account", prefs.parseFailureCounts.isEmpty())
+        assertEquals(
+            "The applied-through baseline belongs to the cleared account",
+            0L,
+            prefs.parseFailureAppliedThroughVersion
+        )
         assertFalse(
             "The record describes the sync state of the account that was cleared",
             prefs.lastSyncFailureWasFullRefetch
@@ -2693,30 +2701,39 @@ class ZoteroSyncRepositoryTest {
         // Runs 1-2: the checkpoint must stay below the failed record so it is re-fetched.
         val first = repo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
         assertEquals(0, first.skippedParseCount)
+        assertEquals(1, first.papersChanged)
+        assertEquals(1, repo.syncProgress.value.pendingParseCount)
+        assertEquals(110L, prefs.parseFailureAppliedThroughVersion)
         assertEquals(109L, dao.getSyncState()!!.libraryVersion)
 
         val second = repo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
         assertEquals(0, second.skippedParseCount)
+        assertEquals(0, second.papersChanged)
+        val secondProgress = repo.syncProgress.value
+        assertEquals(1, secondProgress.replayedDuplicateCount)
+        assertEquals(1, secondProgress.pendingParseCount)
+        assertEquals(110L, prefs.parseFailureAppliedThroughVersion)
         assertEquals(109L, dao.getSyncState()!!.libraryVersion)
 
         // Run 3: the failure budget is exhausted, the record is quarantined, the watermark
         // advances, and the skip is surfaced instead of pinning the library forever.
         val third = repo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
         assertEquals(1, third.skippedParseCount)
+        assertEquals(0, third.papersChanged)
         assertEquals(110L, dao.getSyncState()!!.libraryVersion)
         assertTrue(dao.items.containsKey("GOOD001"))
         assertFalse(dao.items.containsKey("BROKEN1"))
-        // The quarantined record is part of the changed-key total but was never persisted:
-        // completion arithmetic must report the single real change and the skip separately.
+        // The quarantined record is part of the changed-key total and the healthy sibling is a
+        // replay of an already applied change: completion arithmetic must report only the skip.
         val thirdProgress = repo.syncProgress.value
         assertEquals(2, thirdProgress.totalCount)
         assertEquals(1, thirdProgress.skippedParseCount)
-        val thirdBreakdown = strings.format(R.string.data_zotero_sync_breakdown_papers, 1)
+        assertEquals(0, thirdProgress.pendingParseCount)
+        assertEquals(1, thirdProgress.replayedDuplicateCount)
+        assertEquals(0L, prefs.parseFailureAppliedThroughVersion)
         assertEquals(
-            "Skipped record must not be counted as an update: ${thirdProgress.message}",
-            strings.plural(R.plurals.data_zotero_sync_completed_changes, 1, 1) +
-                strings.format(R.string.data_zotero_sync_breakdown_wrapper, thirdBreakdown) +
-                strings.plural(R.plurals.data_zotero_sync_skipped_suffix, 1, 1),
+            "A skip-only run must not claim an update: ${thirdProgress.message}",
+            strings.plural(R.plurals.data_zotero_sync_completed_with_skipped, 1, 1),
             thirdProgress.message
         )
     }
@@ -2912,6 +2929,73 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun syncLibrary_failedRunWithPendingParseFailureKeepsConfirmedMaxAppliedVersion() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_PARSE_FAILED"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val healthyKeys = (111..160).map { "K$it" to it }
+        val versionsJson = (listOf("BROKEN1" to 110) + healthyKeys)
+            .joinToString(prefix = "{", postfix = "}") { (key, version) ->
+                "\"$key\": $version"
+            }
+        val firstBatchJson = buildString {
+            append("[{\"key\":\"BROKEN1\",\"version\":110}")
+            for ((key, version) in healthyKeys.take(49)) {
+                append(",").append(minimalItemJson(key, version))
+            }
+            append("]")
+        }
+        val repo = failFastRepository()
+        server.enqueue(jsonResponse(160, "[]"))
+        server.enqueue(emptyDeletedResponse(160))
+        server.enqueue(jsonResponse(160, versionsJson))
+        server.enqueue(jsonResponse(160, firstBatchJson))
+        server.enqueue(MockResponse().setResponseCode(500).setBody("boom"))
+
+        val result = repo.syncLibraryWithResult(forceFullSync = false)
+
+        assertTrue("the second batch failure must fail the run: $result", result.isFailure)
+        assertEquals(mapOf("BROKEN1" to 1), prefs.parseFailureCounts)
+        assertEquals(
+            "a failed run with a pending parse failure keeps this run's confirmed max version",
+            159L,
+            prefs.parseFailureAppliedThroughVersion
+        )
+        assertEquals(1, repo.syncProgress.value.pendingParseCount)
+    }
+
+    @Test
+    fun syncLibrary_failedRunWithoutPendingParseFailureClearsAppliedThroughBaseline() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_PARSE_CLEAR_ON_FAIL"
+        prefs.zoteroUserId = "123456"
+        prefs.parseFailureAppliedThroughVersion = 110L
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val repo = failFastRepository()
+        server.enqueue(MockResponse().setResponseCode(500).setBody("boom"))
+
+        val result = repo.syncLibraryWithResult(forceFullSync = false)
+
+        assertTrue("the collections failure must fail the run: $result", result.isFailure)
+        assertEquals(0L, prefs.parseFailureAppliedThroughVersion)
+    }
+
+    @Test
     fun syncLibrary_topFirstPrefetchIgnoresMalformedRecordAndLeavesItToTheAuthoritativeBatches() = runBlocking {
         prefs.zoteroApiKey = "RO_KEY_TOP_FIRST"
         prefs.zoteroUserId = "123456"
@@ -3013,6 +3097,7 @@ class ZoteroSyncRepositoryTest {
         assertEquals(500, outcome.processedCount)
         assertEquals(499, outcome.papersChanged)
         assertEquals(0, outcome.skippedParseCount)
+        assertEquals(1, outcome.pendingParseCount)
         // The malformed record's version 10 holds the watermark at 9 on its first failure, and
         // the failure is counted once by the authoritative batch: the prefetch neither advanced
         // the checkpoint nor counted a skip.
@@ -3024,6 +3109,8 @@ class ZoteroSyncRepositoryTest {
         val progress = repo.syncProgress.value
         assertEquals(SyncStage.COMPLETED, progress.stage)
         assertEquals(0, progress.skippedParseCount)
+        assertEquals(1, progress.pendingParseCount)
+        assertEquals(0, progress.replayedDuplicateCount)
     }
 
     // -------------------------------------------------------------------------

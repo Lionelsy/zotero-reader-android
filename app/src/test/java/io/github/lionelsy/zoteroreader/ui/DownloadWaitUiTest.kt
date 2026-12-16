@@ -292,4 +292,20 @@ class DownloadWaitUiTest {
             attachmentDownloadingStatusText(remoteUnknown, english)
         )
     }
+
+    @Test
+    fun detailLocalCopyProgressAndCancelLabelsRenderInBothLanguages() {
+        assertEquals(
+            "复制中 42%",
+            chinese.format(R.string.reader_item_detail_copying_local_percent, "42")
+        )
+        assertEquals(
+            "Copying 42%",
+            english.format(R.string.reader_item_detail_copying_local_percent, "42")
+        )
+        assertEquals("复制中", chinese[R.string.reader_pdf_picker_status_copying])
+        assertEquals("Copying", english[R.string.reader_pdf_picker_status_copying])
+        assertEquals("取消复制", chinese[R.string.reader_item_detail_cancel_copy])
+        assertEquals("Cancel copy", english[R.string.reader_item_detail_cancel_copy])
+    }
 }

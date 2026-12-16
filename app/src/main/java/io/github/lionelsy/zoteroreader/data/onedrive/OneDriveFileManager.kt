@@ -2378,7 +2378,11 @@ class OneDriveFileManager internal constructor(
         synchronized(operationLock) { activeOperations.toList() }
 
     private fun ensureOperationActive(operation: ActiveOperation?, safeKey: String) {
-        if (operation?.isCancelled == true) throw DownloadCancelledException(safeKey)
+        if (operation?.isCancelled == true ||
+            operation?.currentDownloadHandle()?.isCancelled == true
+        ) {
+            throw DownloadCancelledException(safeKey)
+        }
     }
 
     /**
@@ -2776,71 +2780,130 @@ class OneDriveFileManager internal constructor(
         operation: ActiveOperation,
         safeKey: String
     ): MirrorStageOutcome {
-        val copied = try {
-            currentCoroutineContext().ensureActive()
-            ensureOperationActive(operation, safeKey)
-            openStream().use { input ->
-                FileOutputStream(partFile).use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    while (true) {
-                        // A SAF provider read can block for a long time; check between chunks
-                        // so "clear all" / "cancel" stops the copy instead of letting it write
-                        // into pdf_cache/ after the wipe.
-                        currentCoroutineContext().ensureActive()
-                        ensureOperationActive(operation, safeKey)
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        if (read > 0) output.write(buffer, 0, read)
-                    }
-                    output.flush()
-                }
-            }
-            if (partFile.length() <= 0L) {
-                cleanupFileQuietly(partFile)
-                false
-            } else {
-                true
-            }
-        } catch (ce: CancellationException) {
-            cleanupFileQuietly(partFile)
-            throw ce
-        } catch (_: Throwable) {
-            cleanupFileQuietly(partFile)
-            false
-        }
-        if (!copied) return MirrorStageOutcome.COPY_FAILED
+        val handle = ActiveDownloadHandle(safeKey)
+        activeDownloads[safeKey] = handle
+        operation.attachHandle(handle)
+        handle.partFile = partFile
+        val progressGate = DownloadProgressGate(progressStateIntervalMs)
+        val totalBytes = if (announcedBytes > 0L) announcedBytes else -1L
 
-        // `null` when Zotero records no checksum, or when the copy could not be read to hash it.
-        val stagedMd5 = try {
-            if (expectedMd5 != null) computeFileMd5OffMain(partFile, operation, safeKey) else null
-        } catch (ce: CancellationException) {
-            cleanupFileQuietly(partFile)
-            throw ce
-        }
-        val outcome = judgeStagedMirrorCopy(
-            stagedBytes = partFile.length(),
-            announcedBytes = announcedBytes,
-            expectedMd5 = expectedMd5,
-            stagedMd5 = stagedMd5,
-            hasExistingCopy = hasExistingCopy
-        )
-        if (outcome != MirrorStageOutcome.REPLACED) {
-            cleanupFileQuietly(partFile)
-            return outcome
+        // Publish a terminal state only while this staging handle still owns the key, so a newer
+        // operation for the same attachment is never hidden by this copy settling.
+        fun settleOwnedState(state: DownloadState) {
+            val owned = activeDownloads.remove(safeKey, handle)
+            if (owned || activeDownloads[safeKey] == null) {
+                updateState(safeKey, state)
+            }
         }
 
         try {
+            currentCoroutineContext().ensureActive()
+            ensureOperationActive(operation, safeKey)
+            if (progressGate.shouldPublish(0L, totalBytes)) {
+                updateState(
+                    safeKey,
+                    DownloadState.Downloading(
+                        attachmentKey = safeKey,
+                        bytesRead = 0L,
+                        totalBytes = totalBytes,
+                        isLocalCopy = true
+                    )
+                )
+            }
+            val copied = try {
+                openStream().use { input ->
+                    FileOutputStream(partFile).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var bytesRead = 0L
+                        while (true) {
+                            // A SAF provider read can block for a long time; check between chunks
+                            // so "clear all" / "cancel" stops the copy instead of letting it write
+                            // into pdf_cache/ after the wipe.
+                            currentCoroutineContext().ensureActive()
+                            ensureOperationActive(operation, safeKey)
+                            val read = input.read(buffer)
+                            currentCoroutineContext().ensureActive()
+                            ensureOperationActive(operation, safeKey)
+                            if (read == -1) break
+                            if (read > 0) {
+                                output.write(buffer, 0, read)
+                                bytesRead += read
+                                if (!handle.isCancelled && !operation.isCancelled &&
+                                    progressGate.shouldPublish(bytesRead, totalBytes)
+                                ) {
+                                    updateState(
+                                        safeKey,
+                                        DownloadState.Downloading(
+                                            attachmentKey = safeKey,
+                                            bytesRead = bytesRead,
+                                            totalBytes = totalBytes,
+                                            isLocalCopy = true
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                if (partFile.length() <= 0L) {
+                    cleanupFileQuietly(partFile)
+                    false
+                } else {
+                    true
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                cleanupFileQuietly(partFile)
+                false
+            }
+            if (!copied) {
+                settleOwnedState(DownloadState.Idle)
+                return MirrorStageOutcome.COPY_FAILED
+            }
+
+            // `null` when Zotero records no checksum, or when the copy could not be read to hash it.
+            val stagedMd5 = if (expectedMd5 != null) {
+                computeFileMd5OffMain(partFile, operation, safeKey)
+            } else {
+                null
+            }
+            val outcome = judgeStagedMirrorCopy(
+                stagedBytes = partFile.length(),
+                announcedBytes = announcedBytes,
+                expectedMd5 = expectedMd5,
+                stagedMd5 = stagedMd5,
+                hasExistingCopy = hasExistingCopy
+            )
+            if (outcome != MirrorStageOutcome.REPLACED) {
+                cleanupFileQuietly(partFile)
+                settleOwnedState(DownloadState.Idle)
+                return outcome
+            }
+
             ensureOperationActive(operation, safeKey)
             atomicMoveFile(partFile, targetFile)
+            if (documentLastModified > 0L) {
+                targetFile.setLastModified(documentLastModified)
+            }
+            invalidateCachedDigest(targetFile.absolutePath)
+            settleOwnedState(
+                DownloadState.Cached(safeKey, targetFile, targetFile.length())
+            )
+            return MirrorStageOutcome.REPLACED
         } catch (ce: CancellationException) {
             cleanupFileQuietly(partFile)
+            settleOwnedState(DownloadState.Idle)
             throw ce
+        } catch (t: Throwable) {
+            cleanupFileQuietly(partFile)
+            settleOwnedState(DownloadState.Idle)
+            throw t
+        } finally {
+            handle.partFile = null
+            activeDownloads.remove(safeKey, handle)
         }
-        if (documentLastModified > 0L) {
-            targetFile.setLastModified(documentLastModified)
-        }
-        invalidateCachedDigest(targetFile.absolutePath)
-        return MirrorStageOutcome.REPLACED
     }
 
     /**

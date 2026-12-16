@@ -4780,7 +4780,10 @@ class MainViewModel(
                 // Staged imported progress describes rows of the library that just went; the account
                 // check before every use is the real guard, this only keeps the file from lingering.
                 discardStagedProgress = { application.readingProgressRestore.discardPending() },
-                clearParseFailureCounts = { deps.prefs.parseFailureCounts = emptyMap() },
+                clearParseFailureCounts = {
+                    deps.prefs.parseFailureCounts = emptyMap()
+                    deps.prefs.parseFailureAppliedThroughVersion = 0L
+                },
                 // The sync state row is gone, and with it the error this record described.
                 clearPendingFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch = false },
                 clearPdfCache = { deps.pdfCache.clearAllCache() }

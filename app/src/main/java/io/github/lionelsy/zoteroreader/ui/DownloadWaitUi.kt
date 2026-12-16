@@ -37,37 +37,53 @@ internal fun pdfSwitchDownloadStatusText(
 ): String {
     if (waitNotice != null) return waitNotice.label(strings)
     val dl = downloadState as? DownloadState.Downloading
-    return if (dl != null && dl.totalBytes > 0L) {
-        strings.format(
+    return when {
+        dl != null && dl.isLocalCopy && dl.totalBytes > 0L -> strings.format(
+            R.string.viewmodel_pdf_switch_copying_local_total,
+            targetLabel,
+            formatBytes(dl.bytesRead),
+            formatBytes(dl.totalBytes)
+        )
+        dl != null && dl.isLocalCopy -> strings.format(
+            R.string.viewmodel_pdf_switch_copying_local,
+            targetLabel,
+            formatBytes(dl.bytesRead)
+        )
+        dl != null && dl.totalBytes > 0L -> strings.format(
             R.string.viewmodel_pdf_switch_downloading_total,
             targetLabel,
             formatBytes(dl.bytesRead),
             formatBytes(dl.totalBytes)
         )
-    } else if (dl != null) {
-        strings.format(
+        dl != null -> strings.format(
             R.string.viewmodel_pdf_switch_downloading,
             targetLabel,
             formatBytes(dl.bytesRead)
         )
-    } else if (fromLocalFolder) {
-        strings.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel)
-    } else {
-        strings.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel)
+        fromLocalFolder -> strings.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel)
+        else -> strings.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel)
     }
 }
 
 internal fun attachmentDownloadingStatusText(
     downloadState: DownloadState.Downloading,
     strings: AppStrings
-): String = if (downloadState.totalBytes > 0L) {
-    strings.format(
+): String = when {
+    downloadState.isLocalCopy && downloadState.totalBytes > 0L -> strings.format(
+        R.string.reader_item_detail_copying_local_total,
+        formatBytes(downloadState.bytesRead),
+        formatBytes(downloadState.totalBytes)
+    )
+    downloadState.isLocalCopy -> strings.format(
+        R.string.reader_item_detail_copying_local,
+        formatBytes(downloadState.bytesRead)
+    )
+    downloadState.totalBytes > 0L -> strings.format(
         R.string.reader_item_detail_downloading_total,
         formatBytes(downloadState.bytesRead),
         formatBytes(downloadState.totalBytes)
     )
-} else {
-    strings.format(
+    else -> strings.format(
         R.string.reader_item_detail_downloading,
         formatBytes(downloadState.bytesRead)
     )

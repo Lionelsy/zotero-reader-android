@@ -1511,6 +1511,7 @@ class AppPreferences internal constructor(
             KEY_ZOTERO_USERNAME,
             KEY_ZOTERO_READ_ONLY_VERIFIED,
             KEY_PARSE_FAILURE_COUNTS,
+            KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION,
             // Describes the sync error of the library this wipe deletes; it must not outlive it.
             KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH,
             // The list order belongs to the library being deleted; the next one starts default.

@@ -118,6 +118,7 @@ import io.github.lionelsy.zoteroreader.ui.AdaptiveLayoutPolicy
 import io.github.lionelsy.zoteroreader.ui.DetailLookup
 import io.github.lionelsy.zoteroreader.ui.DetailPaneState
 import io.github.lionelsy.zoteroreader.ui.ItemDetailsState
+import io.github.lionelsy.zoteroreader.ui.attachmentDownloadingStatusText
 import io.github.lionelsy.zoteroreader.ui.detailPaneState
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfPairSide
@@ -983,11 +984,26 @@ private fun DetailTopBar(
                             }
                         }
                         val readLabel = when {
-                            onlyDownload != null && onlyDownload.progress != null -> stringResource(
-                                R.string.reader_item_detail_downloading_percent,
-                                ((onlyDownload.progress ?: 0f) * 100f).roundToInt().toString()
-                            )
-                            onlyDownload != null -> stringResource(R.string.reader_pdf_picker_status_downloading)
+                            onlyDownload != null && onlyDownload.progress != null -> {
+                                val percent =
+                                    ((onlyDownload.progress ?: 0f) * 100f).roundToInt().toString()
+                                if (onlyDownload.isLocalCopy) {
+                                    stringResource(
+                                        R.string.reader_item_detail_copying_local_percent,
+                                        percent
+                                    )
+                                } else {
+                                    stringResource(
+                                        R.string.reader_item_detail_downloading_percent,
+                                        percent
+                                    )
+                                }
+                            }
+                            onlyDownload != null -> if (onlyDownload.isLocalCopy) {
+                                stringResource(R.string.reader_pdf_picker_status_copying)
+                            } else {
+                                stringResource(R.string.reader_pdf_picker_status_downloading)
+                            }
                             onlyPdf.lastReadPage > 0 -> stringResource(
                                 R.string.reader_item_detail_continue_reading_page,
                                 onlyPdf.lastReadPage + 1
@@ -1961,26 +1977,18 @@ private fun PdfAttachmentCard(
                                 downloadState,
                                 downloadWaitNotice,
                                 strings
-                            ) ?: if (dl.totalBytes > 0L) {
-                                stringResource(
-                                    R.string.reader_item_detail_downloading_total,
-                                    formatBytes(dl.bytesRead),
-                                    formatBytes(dl.totalBytes)
-                                )
-                            } else {
-                                stringResource(
-                                    R.string.reader_item_detail_downloading,
-                                    formatBytes(dl.bytesRead)
-                                )
-                            }
+                            ) ?: attachmentDownloadingStatusText(dl, strings)
                             Text(
                                 text = sizeLabel,
                                 style = MaterialTheme.typography.labelSmall.tabular(),
                                 color = colors.primary,
                                 modifier = Modifier.weight(1f)
                             )
-                            val cancelDownloadDescription =
+                            val cancelDownloadDescription = if (dl.isLocalCopy) {
+                                stringResource(R.string.reader_item_detail_cancel_copy)
+                            } else {
                                 stringResource(R.string.reader_item_detail_cancel_download)
+                            }
                             Row(
                                 modifier = Modifier
                                     // 36dp measured under the 48dp accessibility layout target;
