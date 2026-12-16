@@ -2282,6 +2282,106 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun syncLibrary_movingNoteToAnotherParentRefreshesOldParentFts() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_MOVE_NOTE"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        enqueueFullSyncResponses()
+        assertTrue(repo.syncLibrary().isSuccess)
+        repeat(5) { server.takeRequest(5, TimeUnit.SECONDS) }
+        assertTrue(
+            dao.ftsEntries.single { it.itemKey == "ITEM0001" }.notesText.contains("动态草稿调度")
+        )
+
+        runIncrementalSync(
+            repo = repo,
+            version = 200,
+            versionsBody = """{"ITEM0002": 200}""",
+            batchJson = """[{"key":"ITEM0002","version":200,"data":{"key":"ITEM0002","version":200,"itemType":"journalArticle","title":"Second Paper"}}]"""
+        )
+
+        runIncrementalSync(
+            repo = repo,
+            version = 201,
+            versionsBody = """{"NOTE0001": 201}""",
+            batchJson = """[{"key":"NOTE0001","version":201,"data":{"key":"NOTE0001","version":201,"itemType":"note","parentItem":"ITEM0002","note":"<h2>Claude 精读笔记</h2><p>核心思想：动态草稿调度。</p>","dateAdded":"2025-02-20T00:00:00Z","dateModified":"2025-02-20T01:00:00Z"}}]"""
+        )
+
+        val oldParentFts = dao.ftsEntries.single { it.itemKey == "ITEM0001" }
+        assertFalse(
+            "Moving a note away must clear its text from the old parent's FTS row; got ${oldParentFts.notesText}",
+            oldParentFts.notesText.contains("动态草稿调度")
+        )
+        val newParentFts = dao.ftsEntries.single { it.itemKey == "ITEM0002" }
+        assertTrue(
+            "The new parent's FTS row must index the moved note; got ${newParentFts.notesText}",
+            newParentFts.notesText.contains("动态草稿调度")
+        )
+        assertIncrementalFtsMatchesFullRebuild()
+    }
+
+    @Test
+    fun syncLibrary_movingAttachmentsToAnotherParentRefreshesOldParentFlags() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_MOVE_ATT"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        enqueueFullSyncResponses()
+        assertTrue(repo.syncLibrary().isSuccess)
+        repeat(5) { server.takeRequest(5, TimeUnit.SECONDS) }
+
+        val cachedPath =
+            "/data/user/0/io.github.lionelsy.zoteroreader/files/pdf_cache/ATTORIG1/Shin_2025.pdf"
+        dao.updateAttachmentCache("ATTORIG1", cachedPath, "\"e2\"", 2000L, 30L)
+        dao.refreshItemAttachmentFlags("ITEM0001")
+        val seededParent = dao.items.getValue("ITEM0001")
+        assertTrue(seededParent.hasPdfAttachment)
+        assertTrue(seededParent.hasBilingualDualPdf)
+        assertTrue(seededParent.hasCachedPdf)
+
+        runIncrementalSync(
+            repo = repo,
+            version = 200,
+            versionsBody = """{"ITEM0002": 200}""",
+            batchJson = """[{"key":"ITEM0002","version":200,"data":{"key":"ITEM0002","version":200,"itemType":"journalArticle","title":"Second Paper"}}]"""
+        )
+
+        runIncrementalSync(
+            repo = repo,
+            version = 201,
+            versionsBody = """{"ATTORIG1": 201, "ATTDUAL1": 201}""",
+            batchJson = """
+                [
+                  {"key":"ATTORIG1","version":201,"data":{"key":"ATTORIG1","version":201,"itemType":"attachment","parentItem":"ITEM0002","linkMode":"imported_url","title":"Full Text PDF","filename":"Shin_2025.pdf","contentType":"application/pdf","tags":[]}},
+                  {"key":"ATTDUAL1","version":201,"data":{"key":"ATTDUAL1","version":201,"itemType":"attachment","parentItem":"ITEM0002","linkMode":"imported_file","title":"双语对照 PDF","filename":"Shin_2025_zh-CN_dual.pdf","contentType":"application/pdf","md5":"initial_md5_v100","mtime":1740000000000,"tags":[{"tag":"BabelDOC_translated"}]}}
+                ]
+            """.trimIndent()
+        )
+
+        val oldParent = dao.items.getValue("ITEM0001")
+        assertFalse(
+            "Old parent must lose hasPdfAttachment after all attachments move away",
+            oldParent.hasPdfAttachment
+        )
+        assertFalse(
+            "Old parent must lose hasBilingualDualPdf after the dual attachment moves away",
+            oldParent.hasBilingualDualPdf
+        )
+        assertFalse(
+            "Old parent must lose hasCachedPdf after the cached attachment moves away",
+            oldParent.hasCachedPdf
+        )
+        val newParent = dao.items.getValue("ITEM0002")
+        assertTrue("New parent must gain hasPdfAttachment", newParent.hasPdfAttachment)
+        assertTrue("New parent must gain hasBilingualDualPdf", newParent.hasBilingualDualPdf)
+        assertTrue("New parent must gain hasCachedPdf", newParent.hasCachedPdf)
+        assertEquals(cachedPath, dao.attachments.getValue("ATTORIG1").localCachePath)
+    }
+
+    @Test
     fun syncLibrary_zeroChangeIncrementalSkipsDerivedWorkAndSaysUpToDate() = runBlocking {
         prefs.zoteroApiKey = "RO_KEY_NOOP"
         prefs.zoteroUserId = "123456"
