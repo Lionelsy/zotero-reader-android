@@ -245,7 +245,7 @@ Zotero 笔记的 HTML 在本地 WebView 中渲染。应用禁用 JavaScript、�
 
 报告可能包含：UTC 时间戳、应用版本号、线程名、Android 版本与 SDK 版本、设备厂商/型号与主要 ABI、堆内存占用、最近最多 20 条功能阶段记录（写入前同样脱敏），以及脱敏后的异常类型、消息和调用栈。
 
-写入磁盘前，应用会脱敏：Zotero API Key、Authorization/Cookie/Zotero-API-Key 等请求头、Bearer/Basic 令牌、JWT、OAuth/SAS 查询参数（如 code、state、code_verifier、access_token、refresh_token、sig）、JSON/键值对中的敏感字段、邮箱地址、data: URI 形式的 Base64 内嵌内容，以及 /data/user/...、/data/data/...、/storage/emulated/...、/sdcard/... 等本地绝对路径。应用还会把 Zotero API Key 和 OneDrive refresh token 作为额外敏感值交给脱敏器。
+写入磁盘前，应用会脱敏：Zotero API Key、Authorization/Cookie/Zotero-API-Key 等请求头、Bearer/Basic 令牌、JWT、OAuth/SAS 查询参数（如 code、state、code_verifier、access_token、refresh_token、sig）、JSON/键值对中的敏感字段、邮箱地址、data: URI 形式的 Base64 内嵌内容、content:// 形式的 URI，以及 /data/user/...、/data/data/...、/storage/...、/mnt/...、/sdcard/... 等本地与外置存储路径；基于模式匹配，也会尝试脱敏含 storage/<附件 Key>/<文件名> 段的 OneDrive 路径（包括 Microsoft Graph 的 drive/root:/ URL）。应用还会把 Zotero API Key 和 OneDrive refresh token 作为额外敏感值交给脱敏器。
 
 脱敏基于模式匹配，不能保证识别所有个人信息。异常消息或调用栈中可能残留 PDF 文件名、条目标题片段等非密钥文本；复制或发送诊断信息前请自行检查。
 
