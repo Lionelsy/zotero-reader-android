@@ -116,9 +116,10 @@ class SettingsDiagnosticsUiTest {
         val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("initial", "before-copy"))
         val copyLabel = app.getString(R.string.settings_diagnostics_copy_action)
-        composeRule.onNode(hasScrollToNodeAction())
-            .performScrollToNode(hasText(copyLabel) and hasClickAction())
-        composeRule.onNode(hasText(copyLabel) and hasClickAction()).performClick()
+        val copyButton = composeRule.onNode(hasText(copyLabel) and hasClickAction())
+        copyButton.performScrollTo()
+        copyButton.assertIsDisplayed()
+        copyButton.performClick()
         composeRule.waitForIdle()
 
         assertEquals(app.getString(R.string.settings_diagnostics_copy_feedback), feedback)
