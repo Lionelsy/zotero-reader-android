@@ -6,6 +6,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -54,5 +55,56 @@ class SafeDrawingInsetsPolicyTest {
             Modifier,
             modifier
         )
+
+        val applied = appliedWindowInsets(modifier)
+        assertTrue(
+            "the padding modifier must carry its window insets",
+            applied.isNotEmpty()
+        )
+        assertTrue(
+            "the carried insets must keep the 44/48 horizontal sides and drop vertical bars",
+            applied.all { carried ->
+                carried.getLeft(density, LayoutDirection.Ltr) == 44 &&
+                    carried.getRight(density, LayoutDirection.Ltr) == 48 &&
+                    carried.getTop(density) == 0 &&
+                    carried.getBottom(density) == 0
+            }
+        )
+
+        val verticalOnly = appliedWindowInsets(
+            Modifier.horizontalSafeDrawingPadding(
+                WindowInsets(left = 0, top = 120, right = 0, bottom = 60)
+            )
+        )
+        assertTrue(
+            "vertical-only insets must not pad any side",
+            verticalOnly.all { carried ->
+                carried.getLeft(density, LayoutDirection.Ltr) == 0 &&
+                    carried.getRight(density, LayoutDirection.Ltr) == 0 &&
+                    carried.getTop(density) == 0 &&
+                    carried.getBottom(density) == 0
+            }
+        )
+    }
+
+    /**
+     * The window-insets argument a modifier chain carries. Compose keeps it in an internal
+     * padding element, so read it from the element rather than from the rendered frame: this
+     * still exercises the real modifier factory and checks the values it pads with.
+     */
+    private fun appliedWindowInsets(modifier: Modifier): List<WindowInsets> {
+        val found = mutableListOf<WindowInsets>()
+        modifier.foldIn(Unit) { _, element ->
+            var type: Class<*>? = element.javaClass
+            while (type != null && type != Any::class.java) {
+                for (field in type.declaredFields) {
+                    if (!WindowInsets::class.java.isAssignableFrom(field.type)) continue
+                    field.isAccessible = true
+                    (field.get(element) as? WindowInsets)?.let(found::add)
+                }
+                type = type.superclass
+            }
+        }
+        return found
     }
 }
