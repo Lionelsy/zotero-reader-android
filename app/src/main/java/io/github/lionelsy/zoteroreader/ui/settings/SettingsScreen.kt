@@ -142,8 +142,10 @@ import androidx.compose.ui.window.DialogProperties
 import io.github.lionelsy.zoteroreader.BuildConfig
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.backup.BackupPassphraseStrength
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupPassphrasePolicy
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
@@ -3837,7 +3839,7 @@ private fun ConfigBackupCard(
         Text(
             text = stringResource(
                 R.string.settings_backup_passphrase_hint,
-                ConfigBackupManager.MIN_PASSPHRASE_LENGTH
+                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
             ),
             style = MaterialTheme.typography.labelSmall,
             color = colors.onSurfaceVariant
@@ -3876,6 +3878,11 @@ private fun ConfigBackupCard(
     // The confirmation replaces the import dialog rather than stacking a second dialog on it.
     mode?.takeIf { accountSwitch == null }?.let { currentMode ->
         val isExport = currentMode == ConfigBackupMode.EXPORT
+        val minPassphraseLength = if (isExport) {
+            ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
+        } else {
+            ConfigBackupManager.IMPORT_MIN_PASSPHRASE_LENGTH
+        }
         AlertDialog(
             onDismissRequest = { closeDialog() },
             title = {
@@ -3930,7 +3937,7 @@ private fun ConfigBackupCard(
                             Text(
                                 stringResource(
                                     R.string.settings_backup_passphrase_label,
-                                    ConfigBackupManager.MIN_PASSPHRASE_LENGTH
+                                    minPassphraseLength
                                 )
                             )
                         },
@@ -3950,6 +3957,16 @@ private fun ConfigBackupCard(
                     )
 
                     if (isExport) {
+                        val strength = ConfigBackupPassphrasePolicy.strength(passphrase)
+                        Text(
+                            text = ConfigBackupPassphraseCopy.strengthHint(strength, strings),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (strength == BackupPassphraseStrength.WEAK) {
+                                colors.error
+                            } else {
+                                colors.onSurfaceVariant
+                            }
+                        )
                         OutlinedTextField(
                             value = confirmPassphrase,
                             onValueChange = {
@@ -4037,16 +4054,20 @@ private fun ConfigBackupCard(
                 Button(
                     onClick = {
                         val pass = passphrase
-                        if (pass.length < ConfigBackupManager.MIN_PASSPHRASE_LENGTH) {
+                        if (pass.length < minPassphraseLength) {
                             backupError = strings.format(
                                 R.string.settings_backup_passphrase_too_short_dialog,
-                                ConfigBackupManager.MIN_PASSPHRASE_LENGTH
+                                minPassphraseLength
                             )
                             return@Button
                         }
                         if (isExport) {
                             if (pass != confirmPassphrase) {
                                 backupError = strings[R.string.settings_backup_passphrase_mismatch]
+                                return@Button
+                            }
+                            if (ConfigBackupPassphrasePolicy.isDegenerate(pass)) {
+                                backupError = strings[R.string.settings_backup_passphrase_too_weak]
                                 return@Button
                             }
                             pendingExportPassphrase = pass.toCharArray()
@@ -4095,7 +4116,7 @@ private fun ConfigBackupCard(
                         }
                     },
                     enabled = !working &&
-                        passphrase.length >= ConfigBackupManager.MIN_PASSPHRASE_LENGTH &&
+                        passphrase.length >= minPassphraseLength &&
                         (!isExport || passphrase == confirmPassphrase),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.primary)
                 ) {

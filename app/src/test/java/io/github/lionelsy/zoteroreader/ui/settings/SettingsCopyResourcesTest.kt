@@ -1,7 +1,10 @@
 package io.github.lionelsy.zoteroreader.ui.settings
 
+import io.github.lionelsy.zoteroreader.EnglishTestStrings
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.backup.BackupPassphraseStrength
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -17,6 +20,7 @@ import org.junit.Test
 class SettingsCopyResourcesTest {
 
     private val strings = ResourceFileAppStrings()
+    private val english = EnglishTestStrings()
 
     private val redirectUri = "https://login.microsoftonline.com/common/oauth2/nativeclient"
 
@@ -115,16 +119,25 @@ class SettingsCopyResourcesTest {
             strings.format(R.string.settings_backup_read_failed, "io error")
         )
         assertEquals(
-            "备份密码至少 8 位，忘记后无法找回；本地文件夹授权需要在系统选择器里重新授权。",
-            strings.format(R.string.settings_backup_passphrase_hint, 8)
+            "导出备份时密码至少 12 位，旧备份仍可用原密码导入；密码忘记后无法找回；本地文件夹授权需要在系统选择器里重新授权。",
+            strings.format(
+                R.string.settings_backup_passphrase_hint,
+                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
+            )
         )
         assertEquals(
-            "备份密码（至少 8 位）",
-            strings.format(R.string.settings_backup_passphrase_label, 8)
+            "备份密码（至少 12 位）",
+            strings.format(
+                R.string.settings_backup_passphrase_label,
+                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
+            )
         )
         assertEquals(
-            "备份密码至少需要 8 位",
-            strings.format(R.string.settings_backup_passphrase_too_short_dialog, 8)
+            "备份密码至少需要 12 位",
+            strings.format(
+                R.string.settings_backup_passphrase_too_short_dialog,
+                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
+            )
         )
         assertEquals(
             "上次同步：3 分钟前",
@@ -140,6 +153,66 @@ class SettingsCopyResourcesTest {
                 "备份带阅读进度时，导入后分组的折叠与固定状态立即与本机已有的取并集；" +
                 "已读标记和页码只补到本机还没有进度的条目和附件，文库还没同步到的行在同步成功后补回。",
             ConfigBackupDisclosureCopy.importEffects(strings)
+        )
+    }
+
+    @Test
+    fun backupPassphraseLengthsAndStrengthHintsReadAsSentencesInBothLanguages() {
+        assertEquals(12, ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH)
+        assertEquals(8, ConfigBackupManager.IMPORT_MIN_PASSPHRASE_LENGTH)
+
+        assertEquals(
+            "导出备份时密码至少 12 位，旧备份仍可用原密码导入；密码忘记后无法找回；" +
+                "本地文件夹授权需要在系统选择器里重新授权。",
+            strings.format(
+                R.string.settings_backup_passphrase_hint,
+                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
+            )
+        )
+        assertEquals(
+            "When exporting, the backup password must be at least 12 characters; older backups" +
+                " can still be imported with their original password. A forgotten password can't" +
+                " be recovered. Local folder access must be granted again in the system picker.",
+            english.format(
+                R.string.settings_backup_passphrase_hint,
+                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
+            )
+        )
+
+        assertEquals(
+            "强度偏弱：备份密码至少 12 位，不要全是空格或同一个字符；建议混合大小写字母、数字和符号",
+            ConfigBackupPassphraseCopy.strengthHint(BackupPassphraseStrength.WEAK, strings)
+        )
+        assertEquals(
+            "Weak: the backup password must be at least 12 characters and can't be all spaces" +
+                " or one repeated character; mixing upper and lower case letters, digits," +
+                " and symbols helps",
+            ConfigBackupPassphraseCopy.strengthHint(BackupPassphraseStrength.WEAK, english)
+        )
+        assertEquals(
+            "强度一般：已达到最低长度；混合大小写字母、数字和符号，或加长到 16 位以上会更安全",
+            ConfigBackupPassphraseCopy.strengthHint(BackupPassphraseStrength.FAIR, strings)
+        )
+        assertEquals(
+            "Fair: meets the minimum length; mixing upper and lower case letters, digits," +
+                " and symbols, or using 16 or more characters, is safer",
+            ConfigBackupPassphraseCopy.strengthHint(BackupPassphraseStrength.FAIR, english)
+        )
+        assertEquals(
+            "强度较好：请把密码和备份文件分开保管",
+            ConfigBackupPassphraseCopy.strengthHint(BackupPassphraseStrength.STRONG, strings)
+        )
+        assertEquals(
+            "Strong: keep the password and the backup file in separate places",
+            ConfigBackupPassphraseCopy.strengthHint(BackupPassphraseStrength.STRONG, english)
+        )
+        assertEquals(
+            "备份密码太简单：不能全是空格或同一个字符",
+            strings[R.string.settings_backup_passphrase_too_weak]
+        )
+        assertEquals(
+            "The backup password is too simple: it can't be all spaces or one repeated character",
+            english[R.string.settings_backup_passphrase_too_weak]
         )
     }
 

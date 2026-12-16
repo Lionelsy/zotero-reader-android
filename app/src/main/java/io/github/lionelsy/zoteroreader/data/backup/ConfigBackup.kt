@@ -317,7 +317,10 @@ object ConfigBackupManager {
     const val APP_PACKAGE = "io.github.lionelsy.zoteroreader"
     const val MIME_TYPE = "application/octet-stream"
     const val FILE_EXTENSION = "zoterood"
-    const val MIN_PASSPHRASE_LENGTH = 8
+    /** Minimum passphrase length for a new export. */
+    const val EXPORT_MIN_PASSPHRASE_LENGTH = 12
+    /** Minimum passphrase length accepted on import, so older 8-character backups still open. */
+    const val IMPORT_MIN_PASSPHRASE_LENGTH = 8
     const val MAX_BACKUP_BYTES = ConfigBackupCrypto.MAX_BACKUP_BYTES
 
     private val json = Json {
@@ -740,13 +743,74 @@ internal class ConfigBackupImportStep(
     }
 }
 
+/** How strong a new export passphrase looks before it is accepted. */
+internal enum class BackupPassphraseStrength { WEAK, FAIR, STRONG }
+
+/**
+ * Rules for choosing a new export passphrase. They apply to exports only: imports still accept
+ * older backups made under the former 8-character minimum and never reject a passphrase by its
+ * character make-up, so the user can still unlock a backup they already wrote.
+ */
+internal object ConfigBackupPassphrasePolicy {
+    private const val STRONG_LENGTH = 16
+    private const val STRONG_LENGTH_CLASSES = 2
+    private const val STRONG_MIN_LENGTH = 12
+    private const val STRONG_MIN_LENGTH_CLASSES = 3
+
+    /** True for an empty or blank passphrase, or one made of a single repeated character. */
+    fun isDegenerate(passphrase: CharSequence): Boolean {
+        if (passphrase.isBlank()) return true
+        val first = passphrase[0]
+        return passphrase.all { it == first }
+    }
+
+    fun isDegenerate(passphrase: CharArray): Boolean {
+        if (passphrase.isEmpty()) return true
+        var allWhitespace = true
+        var allSame = true
+        val first = passphrase[0]
+        for (c in passphrase) {
+            if (!c.isWhitespace()) allWhitespace = false
+            if (c != first) allSame = false
+            if (!allWhitespace && !allSame) return false
+        }
+        return allWhitespace || allSame
+    }
+
+    fun strength(passphrase: CharSequence): BackupPassphraseStrength {
+        if (passphrase.length < ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH ||
+            isDegenerate(passphrase)
+        ) {
+            return BackupPassphraseStrength.WEAK
+        }
+        var lower = false
+        var upper = false
+        var digit = false
+        var other = false
+        for (c in passphrase) {
+            when {
+                c.isLowerCase() -> lower = true
+                c.isUpperCase() -> upper = true
+                c.isDigit() -> digit = true
+                else -> other = true
+            }
+        }
+        val classes = listOf(lower, upper, digit, other).count { it }
+        val strong = (passphrase.length >= STRONG_LENGTH && classes >= STRONG_LENGTH_CLASSES) ||
+            (passphrase.length >= STRONG_MIN_LENGTH && classes >= STRONG_MIN_LENGTH_CLASSES)
+        return if (strong) BackupPassphraseStrength.STRONG else BackupPassphraseStrength.FAIR
+    }
+}
+
 /**
  * Self-contained encrypted container:
  *
  *     magic(15) | version(1) | iterations(4, big-endian) | salt(16) | iv(12) | ciphertext+tag
  *
- * The passphrase is never stored. PBKDF2-HMAC-SHA256 derives a 256-bit key; AES-GCM authenticates
- * the ciphertext, so a wrong passphrase and a modified file both fail before any JSON is parsed.
+ * The passphrase is never stored. PBKDF2-HMAC-SHA256 derives a 256-bit key; new exports use
+ * 600,000 iterations, while imports read the count from the header and accept 10,000-1,000,000 so
+ * older backups stay importable. AES-GCM authenticates the ciphertext, so a wrong passphrase and a
+ * modified file both fail before any JSON is parsed.
  */
 internal object ConfigBackupCrypto {
     private const val MAGIC = "ZOTEROOD-BACKUP"
@@ -755,15 +819,16 @@ internal object ConfigBackupCrypto {
     private const val IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
     private const val KEY_BITS = 256
-    private const val PBKDF2_ITERATIONS = 210_000
+    private const val PBKDF2_ITERATIONS = 600_000
     private const val MIN_ITERATIONS = 10_000
     private const val MAX_ITERATIONS = 1_000_000
+    private const val MAX_PASSPHRASE_LENGTH = 1024
     internal const val MAX_BACKUP_BYTES = 1_048_576
 
     private val secureRandom = SecureRandom()
 
     fun encrypt(plaintext: ByteArray, passphrase: CharArray, strings: AppStrings): ByteArray {
-        requirePassphrase(passphrase, strings)
+        requireExportPassphrase(passphrase, strings)
         val salt = ByteArray(SALT_BYTES).also(secureRandom::nextBytes)
         val iv = ByteArray(IV_BYTES).also(secureRandom::nextBytes)
         val key = deriveKey(passphrase, salt, PBKDF2_ITERATIONS, strings)
@@ -791,7 +856,7 @@ internal object ConfigBackupCrypto {
     }
 
     fun decrypt(encrypted: ByteArray, passphrase: CharArray, strings: AppStrings): ByteArray {
-        requirePassphrase(passphrase, strings)
+        requireImportPassphrase(passphrase, strings)
         val headerSize = MAGIC.length + 1 + 4 + SALT_BYTES + IV_BYTES
         if (encrypted.size <= headerSize) {
             throw ConfigBackupException(strings[R.string.settings_backup_container_incomplete])
@@ -830,16 +895,38 @@ internal object ConfigBackupCrypto {
         }
     }
 
-    private fun requirePassphrase(passphrase: CharArray, strings: AppStrings) {
-        if (passphrase.size < ConfigBackupManager.MIN_PASSPHRASE_LENGTH) {
+    private fun requireExportPassphrase(passphrase: CharArray, strings: AppStrings) {
+        requirePassphraseLength(
+            passphrase,
+            ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH,
+            strings
+        )
+        if (ConfigBackupPassphrasePolicy.isDegenerate(passphrase)) {
+            throw ConfigBackupException(strings[R.string.settings_backup_passphrase_too_weak])
+        }
+    }
+
+    private fun requireImportPassphrase(passphrase: CharArray, strings: AppStrings) {
+        // Only the length is checked here: older backups may use the former 8-character minimum and
+        // passphrases that the export strength rules would reject today.
+        requirePassphraseLength(
+            passphrase,
+            ConfigBackupManager.IMPORT_MIN_PASSPHRASE_LENGTH,
+            strings
+        )
+    }
+
+    private fun requirePassphraseLength(
+        passphrase: CharArray,
+        minLength: Int,
+        strings: AppStrings
+    ) {
+        if (passphrase.size < minLength) {
             throw ConfigBackupException(
-                strings.format(
-                    R.string.settings_backup_passphrase_too_short,
-                    ConfigBackupManager.MIN_PASSPHRASE_LENGTH
-                )
+                strings.format(R.string.settings_backup_passphrase_too_short, minLength)
             )
         }
-        if (passphrase.size > 1024) {
+        if (passphrase.size > MAX_PASSPHRASE_LENGTH) {
             throw ConfigBackupException(strings[R.string.settings_backup_passphrase_too_long])
         }
     }

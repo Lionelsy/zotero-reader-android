@@ -62,6 +62,7 @@
     <string name="settings_backup_wrong_passphrase_or_corrupt">密码不正确，或备份文件已损坏</string>
     <string name="settings_backup_passphrase_too_short">备份密码至少需要 %1$s 位</string>
     <string name="settings_backup_passphrase_too_long">备份密码过长</string>
+    <string name="settings_backup_passphrase_too_weak">备份密码太简单：不能全是空格或同一个字符</string>
     <string name="settings_backup_key_derivation_failed">当前设备无法派生备份密钥</string>
 
     <!-- 设置页 SettingsScreen.kt 的正文：导航、Zotero/OneDrive 卡片、本地文件夹、阅读偏好、
@@ -273,7 +274,7 @@
     <string name="settings_backup_card_hint">正常覆盖安装会保留应用数据。只有卸载、换签名安装或「清除全部数据」后，才需要从这里恢复。</string>
     <string name="settings_backup_export_action">导出加密备份</string>
     <string name="settings_backup_import_action">导入加密备份</string>
-    <string name="settings_backup_passphrase_hint">备份密码至少 %1$s 位，忘记后无法找回；本地文件夹授权需要在系统选择器里重新授权。</string>
+    <string name="settings_backup_passphrase_hint">导出备份时密码至少 %1$s 位，旧备份仍可用原密码导入；密码忘记后无法找回；本地文件夹授权需要在系统选择器里重新授权。</string>
     <string name="settings_backup_export_dialog_title">导出加密备份</string>
     <string name="settings_backup_import_dialog_title">导入加密备份</string>
     <string name="settings_backup_passphrase_label">备份密码（至少 %1$s 位）</string>
@@ -282,6 +283,9 @@
     <string name="settings_backup_encrypting">正在加密…</string>
     <string name="settings_backup_passphrase_too_short_dialog">备份密码至少需要 %1$s 位</string>
     <string name="settings_backup_passphrase_mismatch">两次输入的密码不一致</string>
+    <string name="settings_backup_passphrase_strength_weak">强度偏弱：备份密码至少 %1$s 位，不要全是空格或同一个字符；建议混合大小写字母、数字和符号</string>
+    <string name="settings_backup_passphrase_strength_fair">强度一般：已达到最低长度；混合大小写字母、数字和符号，或加长到 16 位以上会更安全</string>
+    <string name="settings_backup_passphrase_strength_strong">强度较好：请把密码和备份文件分开保管</string>
     <string name="settings_backup_select_file_required">请选择一个备份文件</string>
     <string name="settings_backup_working_checking_import">正在解密并检查…</string>
     <string name="settings_backup_import_failed_inspect">导入失败，请检查密码或文件</string>

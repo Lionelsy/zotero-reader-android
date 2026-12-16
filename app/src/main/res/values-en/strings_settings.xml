@@ -63,6 +63,7 @@
     <string name="settings_backup_wrong_passphrase_or_corrupt">The password is wrong or the backup file is corrupted</string>
     <string name="settings_backup_passphrase_too_short">The backup password must be at least %1$s characters</string>
     <string name="settings_backup_passphrase_too_long">The backup password is too long</string>
+    <string name="settings_backup_passphrase_too_weak">The backup password is too simple: it can\'t be all spaces or one repeated character</string>
     <string name="settings_backup_key_derivation_failed">This device can\'t derive the backup key</string>
 
     <string name="settings_backup_warning_title_export">The backup contains long-lived credentials</string>
@@ -274,7 +275,7 @@
     <string name="settings_backup_card_hint">A normal update keeps app data. You only need to restore from here after uninstalling, installing with a different signature, or using \"Clear all data\".</string>
     <string name="settings_backup_export_action">Export encrypted backup</string>
     <string name="settings_backup_import_action">Import encrypted backup</string>
-    <string name="settings_backup_passphrase_hint">The backup password must be at least %1$s characters and can\'t be recovered if forgotten. Local folder access must be granted again in the system picker.</string>
+    <string name="settings_backup_passphrase_hint">When exporting, the backup password must be at least %1$s characters; older backups can still be imported with their original password. A forgotten password can\'t be recovered. Local folder access must be granted again in the system picker.</string>
     <string name="settings_backup_export_dialog_title">Export encrypted backup</string>
     <string name="settings_backup_import_dialog_title">Import encrypted backup</string>
     <string name="settings_backup_passphrase_label">Backup password (at least %1$s characters)</string>
@@ -283,6 +284,9 @@
     <string name="settings_backup_encrypting">Encrypting…</string>
     <string name="settings_backup_passphrase_too_short_dialog">The backup password must be at least %1$s characters</string>
     <string name="settings_backup_passphrase_mismatch">The passwords don\'t match</string>
+    <string name="settings_backup_passphrase_strength_weak">Weak: the backup password must be at least %1$s characters and can\'t be all spaces or one repeated character; mixing upper and lower case letters, digits, and symbols helps</string>
+    <string name="settings_backup_passphrase_strength_fair">Fair: meets the minimum length; mixing upper and lower case letters, digits, and symbols, or using 16 or more characters, is safer</string>
+    <string name="settings_backup_passphrase_strength_strong">Strong: keep the password and the backup file in separate places</string>
     <string name="settings_backup_select_file_required">Choose a backup file</string>
     <string name="settings_backup_working_checking_import">Decrypting and checking…</string>
     <string name="settings_backup_import_failed_inspect">Import failed. Check the password or the file.</string>
