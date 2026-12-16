@@ -392,10 +392,13 @@ class PdfLandingPageTest {
             before.copy(attachmentKey = "OTHER")
         )
 
+        val renderer = Any()
         val flushed = mutableListOf<Pair<Int, Int>>()
         flushLivePdfPage(
             pageCount = 10,
             currentPageIndex = 7,
+            activeRenderer = renderer,
+            settledRenderer = renderer,
             onPageChanged = { page, total -> flushed += page to total }
         )
         assertEquals(listOf(7 to 10), flushed)
@@ -404,6 +407,8 @@ class PdfLandingPageTest {
         flushLivePdfPage(
             pageCount = 0,
             currentPageIndex = 7,
+            activeRenderer = renderer,
+            settledRenderer = renderer,
             onPageChanged = { page, total -> flushed += page to total }
         )
         assertTrue("a renderer with no pages has nothing to flush", flushed.isEmpty())

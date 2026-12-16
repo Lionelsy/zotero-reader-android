@@ -771,6 +771,8 @@ fun PdfViewerScreen(
             flushLivePdfPage(
                 pageCount = latestPageCount,
                 currentPageIndex = latestCurrentPage,
+                activeRenderer = null,
+                settledRenderer = null,
                 onPageChanged = flushCallbackForAttachment
             )
         }
