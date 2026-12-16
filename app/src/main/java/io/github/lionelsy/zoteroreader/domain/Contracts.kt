@@ -559,13 +559,12 @@ enum class CacheNoticeKind {
 /**
  * One pending message about a cached copy that contradicts Zotero's record. It stays in
  * [CacheNoticeSource.cacheNotices] until [CacheNoticeSource.consumeNotice] removes it.
- * [message] is already localized.
+ * The wording is rendered by the UI from [kind] in the current language.
  */
 data class CacheNotice(
     val id: Long,
     val attachmentKey: String,
-    val kind: CacheNoticeKind,
-    val message: String
+    val kind: CacheNoticeKind
 )
 
 /** Observable queue of [CacheNotice]s. Implemented by the OneDrive file manager. */

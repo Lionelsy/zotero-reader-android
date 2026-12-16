@@ -1,0 +1,153 @@
+package io.github.lionelsy.zoteroreader.ui
+
+import io.github.lionelsy.zoteroreader.EnglishTestStrings
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.domain.CacheNotice
+import io.github.lionelsy.zoteroreader.domain.CacheNoticeKind
+import io.github.lionelsy.zoteroreader.domain.CacheNoticeSource
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The bridge from pending cache notices to the snackbar queue: every notice is queued once before
+ * it is consumed, repeated snapshots do not replay old notices, and the wording follows the
+ * current language.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class CacheNoticeRelayTest {
+
+    private class FakeNoticeSource(private val removeOnConsume: Boolean = true) : CacheNoticeSource {
+        private val _notices = MutableStateFlow<List<CacheNotice>>(emptyList())
+        override val cacheNotices: StateFlow<List<CacheNotice>> = _notices.asStateFlow()
+        val consumed = mutableListOf<Long>()
+        var onConsume: (Long) -> Unit = {}
+
+        fun publish(vararg notices: CacheNotice) {
+            _notices.value = notices.toList()
+        }
+
+        override fun consumeNotice(id: Long) {
+            consumed += id
+            onConsume(id)
+            if (removeOnConsume) {
+                _notices.update { current -> current.filterNot { it.id == id } }
+            }
+        }
+    }
+
+    private fun notice(id: Long, kind: CacheNoticeKind) =
+        CacheNotice(id = id, attachmentKey = "KEY$id", kind = kind)
+
+    @Test
+    fun noticesEmittedOneAfterAnotherAreEachQueuedAndConsumedOnce() = runTest {
+        val source = FakeNoticeSource()
+        val queue = SnackbarQueue()
+        val strings = ResourceFileAppStrings()
+        val expectedMessages = mutableMapOf(
+            1L to strings[R.string.data_onedrive_file_notice_md5_mismatch_accepted],
+            2L to strings[R.string.data_onedrive_file_notice_opened_possibly_stale],
+            3L to strings[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
+        )
+        val seenAtConsume = mutableMapOf<Long, List<String>>()
+        source.onConsume = { id ->
+            seenAtConsume[id] = queue.entries.value.map { it.snackbar.message }
+        }
+        backgroundScope.launch { relayCacheNotices(source, queue, strings) }
+        runCurrent()
+
+        source.publish(notice(1L, CacheNoticeKind.MD5_MISMATCH_ACCEPTED))
+        runCurrent()
+        source.publish(notice(2L, CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY))
+        runCurrent()
+        source.publish(notice(3L, CacheNoticeKind.MD5_MISMATCH_ACCEPTED))
+        runCurrent()
+
+        assertEquals(
+            listOf(expectedMessages.getValue(1L), expectedMessages.getValue(2L), expectedMessages.getValue(3L)),
+            queue.entries.value.map { it.snackbar.message }
+        )
+        assertEquals("each notice is consumed exactly once", listOf(1L, 2L, 3L), source.consumed)
+        expectedMessages.forEach { (id, message) ->
+            assertTrue(
+                "notice $id must be queued before it is consumed",
+                seenAtConsume.getValue(id).contains(message)
+            )
+        }
+        assertTrue("consumed notices leave the source", source.cacheNotices.value.isEmpty())
+    }
+
+    @Test
+    fun aRepeatedSnapshotDoesNotQueueOrConsumeAnOlderNoticeAgain() = runTest {
+        val source = FakeNoticeSource(removeOnConsume = false)
+        val queue = SnackbarQueue()
+        val strings = ResourceFileAppStrings()
+        backgroundScope.launch { relayCacheNotices(source, queue, strings) }
+        runCurrent()
+
+        source.publish(notice(1L, CacheNoticeKind.MD5_MISMATCH_ACCEPTED))
+        runCurrent()
+        assertEquals(
+            listOf(strings[R.string.data_onedrive_file_notice_md5_mismatch_accepted]),
+            queue.entries.value.map { it.snackbar.message }
+        )
+        assertEquals(listOf(1L), source.consumed)
+
+        // The first notice has been shown; a later snapshot still mentions it alongside a new one.
+        queue.onShown(queue.entries.value.single().id)
+        assertTrue(queue.entries.value.isEmpty())
+
+        source.publish(
+            notice(1L, CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+            notice(2L, CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
+        )
+        runCurrent()
+
+        assertEquals(
+            "only the new notice is queued",
+            listOf(strings[R.string.data_onedrive_file_notice_opened_possibly_stale]),
+            queue.entries.value.map { it.snackbar.message }
+        )
+        assertEquals("each notice is consumed exactly once", listOf(1L, 2L), source.consumed)
+    }
+
+    @Test
+    fun noticesAreRenderedInEnglishWithEnglishStrings() = runTest {
+        val source = FakeNoticeSource()
+        val queue = SnackbarQueue()
+        val english = EnglishTestStrings()
+        val chinese = ResourceFileAppStrings()
+        backgroundScope.launch { relayCacheNotices(source, queue, english) }
+        runCurrent()
+
+        source.publish(
+            notice(1L, CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+            notice(2L, CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
+        )
+        runCurrent()
+
+        assertEquals(
+            listOf(
+                english[R.string.data_onedrive_file_notice_md5_mismatch_accepted],
+                english[R.string.data_onedrive_file_notice_opened_possibly_stale]
+            ),
+            queue.entries.value.map { it.snackbar.message }
+        )
+        assertTrue(
+            "the English wording is not the Chinese one",
+            queue.entries.value.none {
+                it.snackbar.message == chinese[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
+            }
+        )
+        assertEquals(listOf(1L, 2L), source.consumed)
+    }
+}

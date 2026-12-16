@@ -773,6 +773,15 @@ interface DownloadQuiescer {
     fun activeOperationKeys(): List<String>
 }
 
+/** Points in the download commit where tests may pause the operation (see `onDownloadCommitCheckpoint`). */
+internal enum class DownloadCommitCheckpoint {
+    /** The staged file has atomically replaced the cached target; the metadata row is not written yet. */
+    FILE_REPLACED,
+
+    /** The metadata row now points at the committed target. */
+    CACHE_POINTER_WRITTEN
+}
+
 /**
  * One in-flight [OneDriveFileManager.ensureCachedAttachment] / [redownloadAttachment] call,
  * including its wait for the per-key mutex. A cancelled operation must not write cache metadata or
@@ -1291,6 +1300,9 @@ class OneDriveFileManager internal constructor(
     /** Test hook: invoked on the IO dispatcher right before a full-file digest read starts. */
     internal var onDigestReadStarted: ((File) -> Unit)? = null
 
+    /** Test hook: invoked at the commit points of a completed download, inside the IO section. */
+    internal var onDownloadCommitCheckpoint: ((DownloadCommitCheckpoint) -> Unit)? = null
+
     /**
      * Upper bound for a single `Retry-After` wait on a Graph 429/503 answer. A server-requested
      * wait longer than this is never shortened: the retry is abandoned and the throttled failure
@@ -1324,11 +1336,7 @@ class OneDriveFileManager internal constructor(
     }
 
     private fun postNotice(attachmentKey: String, kind: CacheNoticeKind) {
-        val message = when (kind) {
-            CacheNoticeKind.MD5_MISMATCH_ACCEPTED -> strings[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
-            CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY -> strings[R.string.data_onedrive_file_notice_opened_possibly_stale]
-        }
-        val notice = CacheNotice(nextNoticeId.getAndIncrement(), attachmentKey, kind, message)
+        val notice = CacheNotice(nextNoticeId.getAndIncrement(), attachmentKey, kind)
         _cacheNotices.update { current -> current + notice }
     }
 
@@ -3261,6 +3269,7 @@ class OneDriveFileManager internal constructor(
             committedTarget = targetFile
             // A freshly written file must never be validated against a memo entry for an older copy.
             invalidateCachedDigest(targetFile.absolutePath)
+            onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.FILE_REPLACED)
 
             // Remove the previous cached file for this key if the remote filename changed. Like
             // the sibling sweep below, deletion is confined to this attachment's key directory
@@ -3310,6 +3319,7 @@ class OneDriveFileManager internal constructor(
                 lastOpenedAt = now
             )
             attachment.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+            onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN)
 
             if (handle.isCancelled || operation.isCancelled) {
                 // The clear/cancel raced the commit above. Remove both the pointer and the file so
@@ -3524,6 +3534,9 @@ class OneDriveFileManager internal constructor(
 
         /** Subdirectory of the app cache that holds "仍打开" copies; never `pdf_cache/`. */
         internal const val UNVERIFIED_LOCAL_COPY_DIR_NAME = "unverified_local_copies"
+
+        /** Pending cache notices kept while no UI consumer drains them; the oldest go first. */
+        internal const val MAX_PENDING_CACHE_NOTICES = 8
 
         /** Total attempts per download (1 initial + 1 whole-file replay) for transient failures. */
         internal const val MAX_TRANSIENT_DOWNLOAD_ATTEMPTS = 2

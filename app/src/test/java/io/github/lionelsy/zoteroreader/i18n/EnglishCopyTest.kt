@@ -61,6 +61,33 @@ class EnglishCopyTest {
     }
 
     @Test
+    fun theCacheNoticeWordingIsNaturalInEnglishAndNeutralInChinese() {
+        val englishMismatch = english[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
+        val chineseMismatch = chinese[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
+        val englishStale = english[R.string.data_onedrive_file_notice_opened_possibly_stale]
+        val chineseStale = chinese[R.string.data_onedrive_file_notice_opened_possibly_stale]
+
+        assertEquals(
+            "This PDF doesn't match the checksum Zotero recorded. Using the OneDrive file as is; it won't be downloaded again while Zotero's record stays the same",
+            englishMismatch
+        )
+        assertEquals(
+            "这份 PDF 与 Zotero 记录的校验和不一致，已按原样使用 OneDrive 上的文件，之后不会为此重复下载",
+            chineseMismatch
+        )
+        assertEquals(
+            "Couldn't refresh this PDF. Opened the copy saved on this device, which may not be the latest version",
+            englishStale
+        )
+        assertEquals(
+            "无法更新这份 PDF，已打开本机保存的副本，可能不是最新版本",
+            chineseStale
+        )
+        assertFalse("the English notice must not end with the dangling phrase", englishMismatch.endsWith("again for this"))
+        assertFalse("Chinese must match the neutral English wording", chineseStale.contains("旧文件"))
+    }
+
+    @Test
     fun theEnglishSingularAndPluralFormsReadAsSentences() {
         assertEquals("Updated 1 change", english.plural(R.plurals.sidebar_sync_copy_completion_incremental, 1, 1, ""))
         assertEquals("Updated 2 changes", english.plural(R.plurals.sidebar_sync_copy_completion_incremental, 2, 2, ""))
