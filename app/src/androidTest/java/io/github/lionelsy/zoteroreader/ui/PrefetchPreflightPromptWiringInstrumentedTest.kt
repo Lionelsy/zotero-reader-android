@@ -31,7 +31,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 /**
  * Wires the over-limit prefetch prompt through a real [MainViewModel]: the preflight plans an
  * over-limit batch, the user is prompted before anything downloads, and only tapping the continue
- * action starts the prefetch, carrying the plan's remaining cache budget.
+ * action starts the prefetch. Confirming re-runs the preflight so the batch carries the cache
+ * space free at confirmation time, not the stale snapshot from when the prompt was queued.
  */
 @RunWith(AndroidJUnit4::class)
 class PrefetchPreflightPromptWiringInstrumentedTest {
@@ -55,6 +56,7 @@ class PrefetchPreflightPromptWiringInstrumentedTest {
 
         val preflightCalls = CopyOnWriteArrayList<String>()
         val prefetchBudgets = CopyOnWriteArrayList<Long?>()
+        val events = CopyOnWriteArrayList<String>()
 
         override suspend fun planPrefetch(
             collectionKey: String,
@@ -62,17 +64,24 @@ class PrefetchPreflightPromptWiringInstrumentedTest {
             localOnly: Boolean
         ): Result<PrefetchPlan> {
             preflightCalls.add(collectionKey)
+            // The second preflight runs at confirmation time, after the cache grew in the meantime.
+            val availableBytes = if (preflightCalls.size == 1) {
+                INITIAL_AVAILABLE_BYTES
+            } else {
+                REFRESHED_AVAILABLE_BYTES
+            }
+            events.add("preflight:$availableBytes")
             return Result.success(
                 PrefetchPlan(
                     totalCount = 5,
                     alreadyCachedCount = 1,
                     toCacheCount = 3,
                     estimatedDownloadBytes = 300L * 1024L * 1024L,
-                    currentCacheBytes = 300L * 1024L * 1024L,
-                    cacheLimitBytes = 500L * 1024L * 1024L,
-                    availableCacheBytes = 200L * 1024L * 1024L,
+                    currentCacheBytes = CACHE_LIMIT_BYTES - availableBytes,
+                    cacheLimitBytes = CACHE_LIMIT_BYTES,
+                    availableCacheBytes = availableBytes,
                     exceedsCacheLimit = true,
-                    downloadBudgetBytes = 200L * 1024L * 1024L
+                    downloadBudgetBytes = availableBytes
                 )
             )
         }
@@ -86,6 +95,7 @@ class PrefetchPreflightPromptWiringInstrumentedTest {
             onProgress: (completed: Int, total: Int) -> Unit
         ): Result<PrefetchReport> {
             prefetchBudgets.add(maxNewCacheBytes)
+            events.add("prefetch:$maxNewCacheBytes")
             onProgress(3, 5)
             return Result.success(
                 PrefetchReport(
@@ -124,7 +134,7 @@ class PrefetchPreflightPromptWiringInstrumentedTest {
     }
 
     @Test
-    fun overLimitPrefetchPromptsBeforeDownloadingAndStartsWithThePlanBudgetOnConfirm() =
+    fun overLimitPrefetchPromptsBeforeDownloadingAndStartsWithTheRefreshedBudgetOnConfirm() =
         runBlocking<Unit> {
             val cache = RecordingPrefetchCache(app.pdfCache)
             val auth = SignedInAuthService(app.oneDriveAuth)
@@ -175,18 +185,28 @@ class PrefetchPreflightPromptWiringInstrumentedTest {
                     summary.snackbar.message.contains("机器学习")
                 )
                 assertEquals(
-                    "the confirmed prefetch must carry the plan's remaining cache budget",
-                    listOf(200L * 1024L * 1024L),
+                    "the confirmed prefetch must carry the refreshed cache budget, not the stale plan's",
+                    listOf(REFRESHED_AVAILABLE_BYTES),
                     cache.prefetchBudgets.toList()
                 )
                 assertEquals(
-                    "the prefetch runs once, after confirmation",
-                    listOf("COL_LIMIT"),
-                    cache.preflightCalls.toList()
+                    "confirming re-runs the preflight once before the prefetch starts",
+                    listOf(
+                        "preflight:$INITIAL_AVAILABLE_BYTES",
+                        "preflight:$REFRESHED_AVAILABLE_BYTES",
+                        "prefetch:$REFRESHED_AVAILABLE_BYTES"
+                    ),
+                    cache.events.toList()
                 )
                 viewModel.onSnackbarShown(summary.id)
             } finally {
                 viewModel.viewModelScope.cancel()
             }
         }
+
+    private companion object {
+        const val CACHE_LIMIT_BYTES = 500L * 1024L * 1024L
+        const val INITIAL_AVAILABLE_BYTES = 200L * 1024L * 1024L
+        const val REFRESHED_AVAILABLE_BYTES = 50L * 1024L * 1024L
+    }
 }
