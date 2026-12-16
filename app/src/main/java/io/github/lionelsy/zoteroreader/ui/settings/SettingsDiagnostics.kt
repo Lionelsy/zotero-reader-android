@@ -1,6 +1,9 @@
 package io.github.lionelsy.zoteroreader.ui.settings
 
+import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.util.CrashSanitizer
+import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 
 /**
  * Presentation and export copy for the recent non-fatal diagnostics shown under the Settings
@@ -10,10 +13,19 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
  */
 internal object SettingsDiagnosticsCopy {
     /** Returns the entries safe to display and export: sanitized again, blank entries dropped. */
-    fun displayEntries(entries: List<String>): List<String> = emptyList()
+    fun displayEntries(entries: List<String>): List<String> =
+        entries.asSequence()
+            .map { entry -> SafeCrashRecorder.sanitize(entry) }
+            .filter { entry -> entry.isNotBlank() }
+            .toList()
 
     /** Localized summary of how many recent non-fatal entries are recorded. */
-    fun nonFatalSummary(entries: List<String>, strings: AppStrings): String = ""
+    fun nonFatalSummary(entries: List<String>, strings: AppStrings): String =
+        if (entries.isEmpty()) {
+            strings[R.string.settings_diagnostics_non_fatal_empty]
+        } else {
+            strings.format(R.string.settings_diagnostics_non_fatal_count, entries.size.toString())
+        }
 
     /**
      * Sanitized, size-bounded export text combining the recent non-fatal entries and the last
@@ -23,5 +35,37 @@ internal object SettingsDiagnosticsCopy {
         recentNonFatals: List<String>,
         lastCrash: String?,
         strings: AppStrings
-    ): String = ""
+    ): String {
+        val nonFatals = displayEntries(recentNonFatals)
+        val crash = lastCrash
+            ?.let { report -> SafeCrashRecorder.sanitize(report) }
+            ?.takeIf { report -> report.isNotBlank() }
+        if (nonFatals.isEmpty() && crash == null) return ""
+
+        val sections = buildList {
+            if (nonFatals.isNotEmpty()) {
+                add(
+                    buildString {
+                        append(strings[R.string.settings_diagnostics_non_fatal_title])
+                        append('\n')
+                        append(nonFatals.joinToString("\n"))
+                    }
+                )
+            }
+            if (crash != null) {
+                add(
+                    buildString {
+                        append(strings[R.string.settings_diagnostics_last_crash_title])
+                        append('\n')
+                        append(crash)
+                    }
+                )
+            }
+        }
+        val combined = sections.joinToString("\n\n")
+        return CrashSanitizer.truncateUtf8(
+            SafeCrashRecorder.sanitize(combined),
+            SafeCrashRecorder.MAX_REPORT_BYTES
+        )
+    }
 }

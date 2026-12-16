@@ -532,6 +532,7 @@ fun SettingsScreen(
     var lastCrashReport by remember { mutableStateOf<String?>(null) }
     var crashReportLoaded by remember { mutableStateOf(false) }
     var crashReportExpanded by remember { mutableStateOf(false) }
+    var recentNonFatals by remember { mutableStateOf(emptyList<String>()) }
     var techDetailsExpanded by remember { mutableStateOf(false) }
     var pasteCallbackExpanded by remember { mutableStateOf(false) }
     var pastedCallbackUrl by remember { mutableStateOf("") }
@@ -590,7 +591,13 @@ fun SettingsScreen(
         lastCrashReport = withContext(Dispatchers.IO) {
             SafeCrashRecorder.readLastCrash(context)
         }
+        recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
         crashReportLoaded = true
+    }
+    LaunchedEffect(techDetailsExpanded) {
+        if (techDetailsExpanded) {
+            recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+        }
     }
 
     // The first-run guide can open Settings before the Zotero card has ever been composed (the
@@ -639,6 +646,9 @@ fun SettingsScreen(
     }
 
     val appStrings = rememberAppStrings()
+    val displayNonFatals = remember(recentNonFatals) {
+        SettingsDiagnosticsCopy.displayEntries(recentNonFatals)
+    }
 
     // Real readability probe, never during composition: `checkLocalMirrorStatus` reads
     // ContentResolver grants and the filesystem, so it runs on IO and the screen renders the
@@ -2287,6 +2297,53 @@ fun SettingsScreen(
                                                     }
                                                 )
                                         )
+                                        SecurityPostureRow(
+                                            label = stringResource(R.string.settings_diagnostics_non_fatal_title),
+                                            value = SettingsDiagnosticsCopy.nonFatalSummary(
+                                                displayNonFatals,
+                                                appStrings
+                                            )
+                                        )
+                                        if (displayNonFatals.isNotEmpty()) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = colors.surface,
+                                                border = BorderStroke(1.dp, extended.hairlineDivider),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                SelectionContainer {
+                                                    Text(
+                                                        text = displayNonFatals.joinToString("\n"),
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontFamily = FontFamily.Monospace
+                                                        ),
+                                                        color = colors.onSurfaceVariant,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(10.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (displayNonFatals.isNotEmpty() || !lastCrashReport.isNullOrBlank()) {
+                                            TextButton(
+                                                onClick = {
+                                                    val exportText = SettingsDiagnosticsCopy.exportText(
+                                                        recentNonFatals = displayNonFatals,
+                                                        lastCrash = lastCrashReport,
+                                                        strings = appStrings
+                                                    )
+                                                    if (exportText.isNotEmpty()) {
+                                                        clipboard.setText(AnnotatedString(exportText))
+                                                        onCopyFeedback(
+                                                            appStrings[R.string.settings_diagnostics_copy_feedback]
+                                                        )
+                                                    }
+                                                }
+                                            ) {
+                                                Text(stringResource(R.string.settings_diagnostics_copy_action))
+                                            }
+                                        }
                                     }
                                 }
                             }
