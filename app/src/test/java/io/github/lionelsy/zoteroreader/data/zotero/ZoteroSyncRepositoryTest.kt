@@ -1693,6 +1693,59 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun syncLibrary_successBackoffCooldownIsNotClearedByNextProgress() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_SUCCESS_BACKOFF_CONTINUOUS"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(
+            minDelayMs = 10L,
+            baseDelayMs = 10L,
+            maxDelayMs = 1_500L,
+            minRequestIntervalMs = 0L
+        )
+
+        // The successful collections response asks for a one-second cooldown. The overlay must
+        // stay visible for the whole wait instead of being overwritten by the next stage line.
+        server.enqueue(jsonResponse(200, "[]").addHeader("Backoff", "1"))
+        server.enqueue(emptyDeletedResponse(200))
+        server.enqueue(jsonResponse(200, """{"ITEM0001": 150}"""))
+        server.enqueue(jsonResponse(200, batchBody(listOf("ITEM0001" to 150))))
+
+        val seen = mutableListOf<Pair<SyncProgress, Long>>()
+        val collector = launch(Dispatchers.Unconfined) {
+            repo.syncProgress.collect { seen.add(it to System.nanoTime()) }
+        }
+        val result: Result<SyncOutcome> = try {
+            repo.syncLibraryWithResult(forceFullSync = false)
+        } finally {
+            collector.cancel()
+        }
+
+        assertTrue("Expected successful sync: ${result.exceptionOrNull()}", result.isSuccess)
+        val cooldownMessage = strings[R.string.data_zotero_sync_cooldown]
+        assertTrue(
+            "Expected a visible 1s cooldown overlay, got: ${seen.map { it.first.message }.distinct()}",
+            seen.any {
+                it.first.cooldownSeconds == 1 && it.first.message == cooldownMessage
+            }
+        )
+
+        val cooldownEmissions = seen.withIndex().filter { it.value.first.cooldownSeconds > 0 }
+        assertTrue("Expected at least one cooldown emission", cooldownEmissions.isNotEmpty())
+        for ((index, emission) in cooldownEmissions) {
+            val cleared = seen.drop(index + 1).firstOrNull { it.first.cooldownSeconds == 0 }
+            assertNotNull("Cooldown overlay was never cleared", cleared)
+            val gapMs = (cleared!!.second - emission.second) / 1_000_000L
+            assertTrue(
+                "Cooldown overlay cleared after ${gapMs}ms instead of the ~1s Backoff wait; " +
+                    "observed stages: ${seen.map { "${it.first.stage}:${it.first.cooldownSeconds}" }}",
+                gapMs >= 800L
+            )
+        }
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
     fun syncLibrary_successBackoffBeyondCeilingFailsFastInsteadOfHittingServerEarly() = runBlocking {
         prefs.zoteroApiKey = "RO_KEY_SUCCESS_BACKOFF_LONG"
         prefs.zoteroUserId = "123456"

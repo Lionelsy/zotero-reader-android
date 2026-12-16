@@ -729,6 +729,15 @@ data class DownloadWaitNotice(
 }
 
 /**
+ * Optional hook implemented by [OneDriveFileManager]: exposes the current download wait notices,
+ * i.e. why a download is paused and how long remains. Services that do not publish waits simply do
+ * not implement it; callers cast and fall back to no notices.
+ */
+interface DownloadWaitNoticeSource {
+    val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>>
+}
+
+/**
  * Optional hook implemented by [OneDriveFileManager]: deleting a cached file must drop its
  * memoized MD5 verification, so a later re-download is never validated against a stale digest.
  * Services that do not verify digests simply do not implement it; callers cast and skip.
