@@ -2591,10 +2591,10 @@ class MainViewModel(
             selectedKey = _selectedItemKey.value,
             onRejected = { emitSnackbar(deps.strings[it]) }
         ) {
+            // `item.isRead` is what the pane last rendered and can lag a write the user has not
+            // seen; flipping it makes two rapid taps write the same target value and swallow one.
             viewModelScope.launch(Dispatchers.IO + safeCoroutineHandler) {
-                val nextRead = !item.isRead
-                val timestamp = if (nextRead) System.currentTimeMillis() else 0L
-                libraryDao.markItemRead(item.key, isRead = nextRead, lastReadAt = timestamp)
+                libraryDao.toggleItemRead(item.key, System.currentTimeMillis())
             }
         }
     }

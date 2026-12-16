@@ -1693,6 +1693,8 @@ class LibraryDatabaseAndQueryStressTest {
 
         override suspend fun markItemRead(itemKey: String, isRead: Boolean, lastReadAt: Long) = Unit
 
+        override suspend fun toggleItemRead(itemKey: String, lastReadAt: Long): Int = 0
+
         override suspend fun refreshItemAttachmentFlags(itemKey: String) {
             refreshedFlagKeys.add(itemKey)
         }

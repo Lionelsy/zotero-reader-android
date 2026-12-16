@@ -968,6 +968,15 @@ abstract class LibraryDao {
     )
     abstract suspend fun markItemRead(itemKey: String, isRead: Boolean, lastReadAt: Long = 0L)
 
+    /**
+     * Flips the item's local read flag in one statement. `isRead = 0` reads the row's value
+     * *before* the update, so only a row that was unread gets `lastReadAt`; marking unread keeps
+     * the timestamp, like [markItemRead]. A key the library no longer has updates nothing and is
+     * not recreated.
+     */
+    @Query(TOGGLE_ITEM_READ_STATUS_SQL)
+    abstract suspend fun toggleItemRead(itemKey: String, lastReadAt: Long): Int
+
     @Query(
         """
         UPDATE items SET
@@ -1802,6 +1811,19 @@ abstract class LibraryDao {
             UPDATE items
             SET isRead = :isRead, lastReadAt = :lastReadAt
             WHERE `key` = :itemKey AND lastReadAt = 0
+        """
+
+        /**
+         * Exact statement behind [toggleItemRead]. Kept as a `const` (referenced by the `@Query`)
+         * so [io.github.lionelsy.zoteroreader.data.db.ItemReadToggleSqlTest] can run the same SQL
+         * on sqlite-jdbc: two taps must flip the row's current value twice, not write a value the
+         * pane rendered before the first write.
+         */
+        internal const val TOGGLE_ITEM_READ_STATUS_SQL = """
+            UPDATE items
+            SET isRead = NOT isRead,
+                lastReadAt = CASE WHEN isRead = 0 THEN :lastReadAt ELSE lastReadAt END
+            WHERE `key` = :itemKey
         """
 
         /**

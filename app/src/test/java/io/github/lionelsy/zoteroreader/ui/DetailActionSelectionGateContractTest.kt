@@ -20,6 +20,9 @@ import org.junit.Test
  * The annotation jump additionally gates the ready aggregate's core key rather than the
  * annotation's parent attachment key: loading, missing, failed and stale cores cannot resolve any
  * PDF.
+ *
+ * The gate decides only whose read flag may change (the key must still be the selected item);
+ * the new value is decided by the DAO's single statement flipping the row's current value.
  */
 class DetailActionSelectionGateContractTest {
 

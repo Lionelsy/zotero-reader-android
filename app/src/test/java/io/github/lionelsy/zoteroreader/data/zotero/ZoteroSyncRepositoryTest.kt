@@ -4076,6 +4076,16 @@ class ZoteroSyncRepositoryTest {
             )
         }
 
+        override suspend fun toggleItemRead(itemKey: String, lastReadAt: Long): Int {
+            val existing = items[itemKey] ?: return 0
+            val nextRead = !existing.isRead
+            items[itemKey] = existing.copy(
+                isRead = nextRead,
+                lastReadAt = if (nextRead) lastReadAt else existing.lastReadAt
+            )
+            return 1
+        }
+
         override suspend fun refreshItemAttachmentFlags(itemKey: String) {
             val existing = items[itemKey] ?: return
             val activeAtts = attachments.values.filter { it.parentItemKey == itemKey && !it.isDeleted }
