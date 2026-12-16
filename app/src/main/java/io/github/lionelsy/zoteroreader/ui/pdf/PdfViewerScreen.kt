@@ -343,13 +343,60 @@ internal object PdfSplitLayoutPolicy {
         previousRowIndex: Int,
         wasTwoPageSpread: Boolean,
         nowTwoPageSpread: Boolean,
-        totalPages: Int
+        totalPages: Int,
+        anchorPageIndex: Int = -1
     ): Int {
         if (totalPages <= 0) return 0
-        val page = (if (wasTwoPageSpread) previousRowIndex * 2 else previousRowIndex)
-            .coerceIn(0, totalPages - 1)
+        val leftPage = if (wasTwoPageSpread) previousRowIndex * 2 else previousRowIndex
+        val anchoredPage = if (
+            wasTwoPageSpread &&
+            !nowTwoPageSpread &&
+            anchorPageIndex in 0 until totalPages &&
+            anchorPageIndex / 2 == previousRowIndex
+        ) {
+            anchorPageIndex
+        } else {
+            leftPage
+        }
+        val page = anchoredPage.coerceIn(0, totalPages - 1)
         return (if (nowTwoPageSpread) page / 2 else page)
             .coerceIn(0, maxRowIndex(nowTwoPageSpread, totalPages))
+    }
+
+    /** Target row and spread anchor carried across an effective spread-mode flip. */
+    data class ModeSwitchPlan(
+        val targetRow: Int,
+        val anchorPageIndex: Int
+    )
+
+    /**
+     * Plans the scroll and anchor for a mode flip. Entering the spread anchors the current
+     * single-page row as a page so toggling at an odd page keeps that page; leaving the spread
+     * converts the row (preferring the anchored right page when it belongs to the row) into the
+     * single page row, which is also the new anchor. Staying in the same mode keeps the anchor.
+     */
+    fun planModeSwitch(
+        previousRowIndex: Int,
+        wasTwoPageSpread: Boolean,
+        nowTwoPageSpread: Boolean,
+        totalPages: Int,
+        anchorPageIndex: Int = -1
+    ): ModeSwitchPlan {
+        if (totalPages <= 0) return ModeSwitchPlan(targetRow = 0, anchorPageIndex = -1)
+        val targetRow = rowForModeSwitch(
+            previousRowIndex = previousRowIndex,
+            wasTwoPageSpread = wasTwoPageSpread,
+            nowTwoPageSpread = nowTwoPageSpread,
+            totalPages = totalPages,
+            anchorPageIndex = anchorPageIndex
+        )
+        val nextAnchor = when {
+            !wasTwoPageSpread && nowTwoPageSpread ->
+                previousRowIndex.coerceIn(0, totalPages - 1)
+            wasTwoPageSpread && !nowTwoPageSpread -> targetRow
+            else -> anchorPageIndex
+        }
+        return ModeSwitchPlan(targetRow = targetRow, anchorPageIndex = nextAnchor)
     }
 }
 
@@ -628,6 +675,10 @@ fun PdfViewerScreen(
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var zoomAnimJob by remember { mutableStateOf<Job?>(null) }
     var isZoomInteracting by remember { mutableStateOf(false) }
+    // Explicit open/jump page inside a spread row. Deliberately not keyed by the attachment:
+    // during the attachment-switch composition the old anchor must survive so the flush effect
+    // still writes the old page, and the new renderer's landing overwrites it afterwards.
+    var spreadAnchorPage by remember { mutableIntStateOf(-1) }
 
     // Debounce zoom settling to trigger high-DPI bitmap re-render. Tier upgrades are held back
     // while a pinch is still in flight so a continuous gesture never queues a render per frame.
@@ -662,18 +713,26 @@ fun PdfViewerScreen(
         derivedStateOf {
             resolveCenteredRowIndex(
                 firstVisibleItemIndex = listState.firstVisibleItemIndex,
-                layoutInfo = listState.layoutInfo
+                layoutInfo = listState.layoutInfo,
+                zoomScale = scale,
+                zoomOffsetY = offsetY
             )
         }
     }
 
     // Derive current 0-based page index accurately from the item covering the vertical center.
-    val currentPageIndex by remember(centeredRowIndex, pageCount, effectiveTwoPageSpread) {
+    val currentPageIndex by remember(
+        centeredRowIndex,
+        pageCount,
+        effectiveTwoPageSpread,
+        spreadAnchorPage
+    ) {
         derivedStateOf {
             resolveCurrentPageIndex(
                 centeredRowIndex = centeredRowIndex,
                 pageCount = pageCount,
-                isTwoPageSpread = effectiveTwoPageSpread
+                isTwoPageSpread = effectiveTwoPageSpread,
+                anchorPageIndex = spreadAnchorPage
             )
         }
     }
@@ -689,7 +748,10 @@ fun PdfViewerScreen(
             listState = listState,
             pageCount = pageCount,
             isTwoPageSpread = effectiveTwoPageSpread,
-            probeHandle = PdfPageRendererMetricProbe(renderer)
+            probeHandle = PdfPageRendererMetricProbe(renderer),
+            zoomScale = scale,
+            zoomOffsetY = offsetY,
+            anchorPageIndex = spreadAnchorPage
         )
     }
 
@@ -719,6 +781,7 @@ fun PdfViewerScreen(
             pendingPageTransfer = null
         }
         val destinationPage = landing.pageIndex
+        spreadAnchorPage = destinationPage
 
         val maxRow = if (effectiveTwoPageSpread) ((total + 1) / 2 - 1).coerceAtLeast(0) else (total - 1).coerceAtLeast(0)
         val targetRow = (if (effectiveTwoPageSpread) destinationPage / 2 else destinationPage).coerceIn(0, maxRow)
@@ -738,14 +801,15 @@ fun PdfViewerScreen(
         val wasTwoPageSpread = previousTwoPageSpread
         previousTwoPageSpread = effectiveTwoPageSpread
         if (wasTwoPageSpread == effectiveTwoPageSpread || pageCount <= 0) return@LaunchedEffect
-        listState.scrollToItem(
-            PdfSplitLayoutPolicy.rowForModeSwitch(
-                previousRowIndex = centeredRowIndex,
-                wasTwoPageSpread = wasTwoPageSpread,
-                nowTwoPageSpread = effectiveTwoPageSpread,
-                totalPages = pageCount
-            )
+        val plan = PdfSplitLayoutPolicy.planModeSwitch(
+            previousRowIndex = centeredRowIndex,
+            wasTwoPageSpread = wasTwoPageSpread,
+            nowTwoPageSpread = effectiveTwoPageSpread,
+            totalPages = pageCount,
+            anchorPageIndex = spreadAnchorPage
         )
+        spreadAnchorPage = plan.anchorPageIndex
+        listState.scrollToItem(plan.targetRow)
     }
 
     // Debounced persistence of reading progress into Room via onPageChanged. The last written
@@ -838,6 +902,7 @@ fun PdfViewerScreen(
     fun jumpToPage(pageIndex: Int) {
         if (pageCount <= 0) return
         val clampedPage = pageIndex.coerceIn(0, pageCount - 1)
+        spreadAnchorPage = clampedPage
         val maxRow = if (effectiveTwoPageSpread) ((pageCount + 1) / 2 - 1).coerceAtLeast(0) else (pageCount - 1).coerceAtLeast(0)
         val targetRow = (if (effectiveTwoPageSpread) clampedPage / 2 else clampedPage).coerceIn(0, maxRow)
         coroutineScope.launch {
