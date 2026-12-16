@@ -207,10 +207,42 @@ class Md5MismatchAcceptanceTest {
         assertEquals(0, server.requestCount)
         assertEquals(listOf(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY), fileManager.cacheNotices.value.map { it.kind })
 
-        // Every such open says so again.
+        // A second stale open while the notice is still pending is deduplicated by attachment
+        // and kind: it does not stack another entry.
+        val pending = fileManager.cacheNotices.value.single()
         assertTrue(fileManager.ensureCachedAttachment(currentRow()).isSuccess)
-        assertEquals(2, fileManager.cacheNotices.value.size)
-        assertTrue(fileManager.cacheNotices.value.all { it.kind == CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY })
+        assertEquals(1, fileManager.cacheNotices.value.size)
+        assertEquals(pending, fileManager.cacheNotices.value.single())
+
+        // Once consumed, a later stale open announces it again.
+        fileManager.consumeNotice(pending.id)
+        assertTrue(fileManager.ensureCachedAttachment(currentRow()).isSuccess)
+        val reposted = fileManager.cacheNotices.value.single()
+        assertEquals(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY, reposted.kind)
+        assertTrue(reposted.id > pending.id)
+    }
+
+    @Test
+    fun differentKindsForTheSameAttachmentAreNotDeduplicatedTogether() = runBlocking {
+        val file = seedStaleCopy(md5Of(zoteroBytes))
+        online = false
+        assertTrue(fileManager.ensureCachedAttachment(currentRow()).isSuccess)
+        assertEquals(
+            listOf(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY),
+            fileManager.cacheNotices.value.map { it.kind }
+        )
+
+        online = true
+        enqueueDownload(remoteBytes)
+        val refreshed = fileManager.ensureCachedAttachment(currentRow())
+        assertTrue("refresh: ${refreshed.exceptionOrNull()}", refreshed.isSuccess)
+        assertArrayEquals(remoteBytes, file.readBytes())
+        assertEquals(
+            listOf(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY, CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+            fileManager.cacheNotices.value.map { it.kind }
+        )
+        assertTrue(fileManager.cacheNotices.value.all { it.attachmentKey == key })
+        assertEquals(2, fileManager.cacheNotices.value.map { it.id }.distinct().size)
     }
 
     @Test
@@ -404,9 +436,9 @@ class Md5MismatchAcceptanceTest {
     }
 
     @Test
-    fun pendingNoticesAreBoundedAndKeepTheNewest() = runBlocking {
+    fun pendingNoticesForEveryAttachmentStayUntilConsumed() = runBlocking {
         val zoteroMd5 = md5Of(zoteroBytes)
-        repeat(9) { index ->
+        repeat(10) { index ->
             val noticeKey = "MD5BND%02d".format(index + 1)
             metadata.putAttachment(
                 AttachmentEntity(
@@ -423,11 +455,13 @@ class Md5MismatchAcceptanceTest {
         }
 
         val pending = fileManager.cacheNotices.value
-        assertEquals("pending notices are capped at 8", 8, pending.size)
-        assertEquals(8, OneDriveFileManager.MAX_PENDING_CACHE_NOTICES)
-        assertEquals(listOf(2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L), pending.map { it.id })
+        assertEquals("every pending notice is kept until consumed", 10, pending.size)
+        assertEquals((1L..10L).toList(), pending.map { it.id })
+        assertEquals(
+            (1..10).map { "MD5BND%02d".format(it) },
+            pending.map { it.attachmentKey }
+        )
         assertTrue(pending.all { it.kind == CacheNoticeKind.MD5_MISMATCH_ACCEPTED })
-        assertTrue("the oldest notice is the one dropped", pending.none { it.id == 1L })
     }
 
     @Test

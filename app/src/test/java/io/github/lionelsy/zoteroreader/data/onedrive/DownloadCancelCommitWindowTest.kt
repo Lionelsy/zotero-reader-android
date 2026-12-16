@@ -82,14 +82,14 @@ class DownloadCancelCommitWindowTest {
 
     private fun currentRow(): AttachmentEntity = metadata.attachments.getValue(key)
 
-    private fun enqueueDownload(bytes: ByteArray) {
+    private fun enqueueDownload(bytes: ByteArray, name: String = "Paper.pdf") {
         val path = "/download/cancel-${server.requestCount}-${bytes.size}"
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
                 """
                 {
                   "id": "drive-item-cancel",
-                  "name": "Paper.pdf",
+                  "name": "$name",
                   "size": ${bytes.size},
                   "eTag": "\"etag-graph\"",
                   "@microsoft.graph.downloadUrl": "${server.url(path)}"
@@ -204,6 +204,50 @@ class DownloadCancelCommitWindowTest {
             "the kept copy is reported as cached once opened",
             fileManager.downloadStates.value[key] is DownloadState.Cached
         )
+    }
+
+    @Test
+    fun cancellingAfterReplacingARenamedCopyKeepsItReusableByTheNextOpen() = runBlocking {
+        val zoteroMd5 = md5Of(zoteroBytes)
+        registerAttachment(zoteroMd5)
+        val oldBytes = "%PDF-1.7\nAn older cached copy".toByteArray()
+        val keyDir = File(cacheDir, key).apply { mkdirs() }
+        val oldFile = File(keyDir, "Paper_old.pdf").apply { writeBytes(oldBytes) }
+        metadata.putAttachment(
+            currentRow().copy(
+                localCachePath = oldFile.absolutePath,
+                remoteETag = "\"etag-old\"",
+                cachedSizeBytes = oldBytes.size.toLong()
+            )
+        )
+        val remoteName = "Paper_new.pdf"
+        enqueueDownload(zoteroBytes, name = remoteName)
+
+        val result = runStalledAtCheckpoint(
+            checkpoint = DownloadCommitCheckpoint.FILE_REPLACED,
+            whileStalled = { fileManager.cancelDownload(key) }
+        ) {
+            fileManager.ensureCachedAttachment(currentRow())
+        }
+
+        val target = File(keyDir, remoteName).canonicalFile
+        assertTrue("a cancelled download fails instead of opening", result.isFailure)
+        assertFalse("the old cached copy is swept", oldFile.exists())
+        assertTrue("the committed copy must survive the cancel: $target", target.exists())
+        assertArrayEquals(zoteroBytes, target.readBytes())
+        assertEquals(
+            "the cache row must point at the kept file so the next open can find it",
+            target.path,
+            currentRow().localCachePath
+        )
+        assertNull("a cancelled open publishes no download state", fileManager.downloadStates.value[key])
+
+        val requestsBeforeNextOpen = server.requestCount
+        val reopened = fileManager.ensureCachedAttachment(currentRow())
+        assertTrue("the next open is served from the kept copy: ${reopened.exceptionOrNull()}", reopened.isSuccess)
+        assertEquals(target.path, reopened.getOrThrow().canonicalPath)
+        assertArrayEquals(zoteroBytes, reopened.getOrThrow().readBytes())
+        assertEquals("the next open must not download again", requestsBeforeNextOpen, server.requestCount)
     }
 
     @Test

@@ -1347,9 +1347,15 @@ class OneDriveFileManager internal constructor(
     }
 
     private fun postNotice(attachmentKey: String, kind: CacheNoticeKind) {
-        val notice = CacheNotice(nextNoticeId.getAndIncrement(), attachmentKey, kind)
         _cacheNotices.update { current ->
-            (current + notice).takeLast(MAX_PENDING_CACHE_NOTICES)
+            // The same attachment + kind is one pending notice: repeated offline opens of the
+            // same stale copy must not stack copies in the queue. Once consumed, a later open may
+            // post it again.
+            if (current.any { it.attachmentKey == attachmentKey && it.kind == kind }) {
+                current
+            } else {
+                current + CacheNotice(nextNoticeId.getAndIncrement(), attachmentKey, kind)
+            }
         }
     }
 
@@ -3312,8 +3318,13 @@ class OneDriveFileManager internal constructor(
                 }
             }
 
-            // A cancel/clear that landed during the move/sweep must not publish a cache pointer.
-            if (handle.isCancelled || operation.isCancelled) {
+            // A cache wipe that landed during the move/sweep must not publish a cache pointer.
+            // A user cancel keeps the committed copy for the next open, so the row is brought in
+            // line with the kept file below before the cancel is reported; otherwise a renamed
+            // remote file would become an orphan the next open cannot find.
+            if ((handle.isCancelled || operation.isCancelled) &&
+                operation.discardsCommittedFileOnCancel
+            ) {
                 throw DownloadCancelledException(safeKey)
             }
 
@@ -3569,13 +3580,6 @@ class OneDriveFileManager internal constructor(
 
         /** Subdirectory of the app cache that holds "仍打开" copies; never `pdf_cache/`. */
         internal const val UNVERIFIED_LOCAL_COPY_DIR_NAME = "unverified_local_copies"
-
-        /**
-         * Pending cache notices kept while no UI consumer drains them; the oldest go first. The
-         * snackbar shows one message at a time, so a bounded backlog is all the UI can reach and
-         * the queue must not grow without limit when nothing collects it.
-         */
-        internal const val MAX_PENDING_CACHE_NOTICES = 8
 
         /** Total attempts per download (1 initial + 1 whole-file replay) for transient failures. */
         internal const val MAX_TRANSIENT_DOWNLOAD_ATTEMPTS = 2

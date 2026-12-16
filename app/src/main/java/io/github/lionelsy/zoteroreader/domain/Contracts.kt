@@ -583,12 +583,12 @@ data class CacheNotice(
 )
 
 /**
- * Observable queue of [CacheNotice]s. Implemented by the OneDrive file manager. Pending notices are
- * bounded; past the limit the oldest are dropped. A notice is also removed once [consumeNotice]
- * is called for it.
+ * Observable queue of [CacheNotice]s. Implemented by the OneDrive file manager. A notice that is
+ * still pending is not posted again for the same attachment key and kind; a notice is also
+ * removed once [consumeNotice] is called for it.
  */
 interface CacheNoticeSource {
-    /** Pending notices, oldest first, capped by the producer. */
+    /** Pending notices, oldest first. A notice is never dropped before it is consumed. */
     val cacheNotices: StateFlow<List<CacheNotice>>
 
     /** Removes the notice with [id]; unknown ids are ignored. */
