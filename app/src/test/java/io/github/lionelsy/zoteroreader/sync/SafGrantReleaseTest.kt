@@ -71,4 +71,14 @@ class SafGrantReleaseTest {
 
         assertEquals(listOf(upper to read), safGrantsToRelease(upper, emptyList()))
     }
+
+    @Test
+    fun oneRejectedFolderPathIsReleasedAloneWithTheReadFlag() {
+        val rejectedUri = "content://com.example.provider/tree/rejected"
+
+        assertEquals(
+            listOf(rejectedUri to read),
+            safGrantsToRelease(savedMirrorUri = rejectedUri, persisted = emptyList())
+        )
+    }
 }

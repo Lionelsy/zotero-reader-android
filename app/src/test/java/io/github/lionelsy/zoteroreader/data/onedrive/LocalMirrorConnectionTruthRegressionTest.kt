@@ -353,6 +353,102 @@ class LocalMirrorConnectionTruthRegressionTest {
     }
 
     @Test
+    fun aRejectedNewSafFolderReleasesTheGrantJustTakenForIt() = runBlocking {
+        listOf(
+            LocalMirrorStatus.SafPermissionRevoked("内部存储/Zotero"),
+            LocalMirrorStatus.SafUnavailable("内部存储/Zotero")
+        ).forEach { status ->
+            val gate = LocalMirrorProbeGate()
+            val events = mutableListOf<String>()
+            val outcome = probeLocalMirrorUpdate(
+                gate = gate,
+                updateId = gate.begin(),
+                requestedPath = "  content://picked/tree  ",
+                previousPath = "content://configured/tree",
+                probeStatus = {
+                    events += "probe:$it"
+                    status
+                },
+                releaseSafGrant = { events += "release:$it" },
+                isClearing = { false },
+                strings = strings
+            )
+            assertTrue(
+                "$status must still decide so the caller shows the rejection",
+                outcome is LocalMirrorProbeOutcome.Decided
+            )
+            val plan = (outcome as LocalMirrorProbeOutcome.Decided).plan
+            assertNull("a rejected new folder must not be persisted", plan.persistedPath)
+            assertNull("the configured folder keeps its grant", plan.releasePreviousPath)
+            assertTrue(
+                "$status must stay rejected, got ${plan.snackbar}",
+                plan.snackbar is LocalMirrorUpdateSnackbar.Rejected
+            )
+            assertEquals(
+                "$status must release the grant taken for the rejected folder",
+                listOf(
+                    "probe:content://picked/tree",
+                    "release:content://picked/tree"
+                ),
+                events
+            )
+        }
+    }
+
+    @Test
+    fun rePickingTheConfiguredSafFolderRejectedKeepsItsGrant() = runBlocking {
+        val gate = LocalMirrorProbeGate()
+        val releaseEvents = mutableListOf<String>()
+        val outcome = probeLocalMirrorUpdate(
+            gate = gate,
+            updateId = gate.begin(),
+            requestedPath = "content://configured/tree",
+            previousPath = " content://configured/tree ",
+            probeStatus = { LocalMirrorStatus.SafUnavailable("内部存储/Zotero") },
+            releaseSafGrant = { releaseEvents += "release:$it" },
+            isClearing = { false },
+            strings = strings
+        )
+        assertTrue(outcome is LocalMirrorProbeOutcome.Decided)
+        val plan = (outcome as LocalMirrorProbeOutcome.Decided).plan
+        assertNull(plan.persistedPath)
+        assertNull(plan.releasePreviousPath)
+        assertTrue(plan.snackbar is LocalMirrorUpdateSnackbar.Rejected)
+        assertEquals(
+            "re-picking the configured folder must not release its live grant",
+            emptyList<String>(),
+            releaseEvents
+        )
+    }
+
+    @Test
+    fun aRejectedDirectFolderReleasesNoSafGrant() = runBlocking {
+        val gate = LocalMirrorProbeGate()
+        val releaseEvents = mutableListOf<String>()
+        val requested = "/storage/emulated/0/Zotero"
+        val outcome = probeLocalMirrorUpdate(
+            gate = gate,
+            updateId = gate.begin(),
+            requestedPath = requested,
+            previousPath = "content://configured/tree",
+            probeStatus = { LocalMirrorStatus.DirectUnreadable(requested) },
+            releaseSafGrant = { releaseEvents += "release:$it" },
+            isClearing = { false },
+            strings = strings
+        )
+        assertTrue(outcome is LocalMirrorProbeOutcome.Decided)
+        val plan = (outcome as LocalMirrorProbeOutcome.Decided).plan
+        assertNull(plan.persistedPath)
+        assertNull(plan.releasePreviousPath)
+        assertTrue(plan.snackbar is LocalMirrorUpdateSnackbar.Rejected)
+        assertEquals(
+            "a rejected direct folder has no SAF grant to release",
+            emptyList<String>(),
+            releaseEvents
+        )
+    }
+
+    @Test
     fun savingOneDriveConfigAddsItsOwnConfigurationLineOnceAfterTheFolderHandOff() {
         val validGuid = "12345678-1234-1234-1234-123456789abc"
         val changed = planOneDriveConfigSave(
