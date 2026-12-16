@@ -181,6 +181,7 @@ internal fun safeDownloadFailureMessage(t: Throwable, strings: AppStrings): Stri
         is SocketTimeoutException,
         is SSLException,
         is ConnectException -> strings[R.string.data_onedrive_file_network_failed]
+        is InvalidOneDrivePathException -> t.userMessage(strings)
         is IllegalArgumentException -> strings[R.string.data_onedrive_file_invalid_attachment_path]
         else -> strings[R.string.data_onedrive_file_download_failed_retry_unknown]
     }
@@ -491,7 +492,14 @@ internal class LocalMirrorMatchException(
     val candidateNames: List<String>,
     val isPdf: Boolean,
     strings: AppStrings
-) : IOException(strings[R.string.data_onedrive_file_mirror_no_provable_match_exception]), SafeUserMessageException
+) : IOException(
+    OneDriveGraphClient.matchFailureMessage(
+        reason = reason,
+        isPdf = isPdf,
+        candidateNames = candidateNames,
+        strings = strings
+    )
+), SafeUserMessageException
 
 /**
  * Provenance of the last successful resolution for an attachment. Used by prefetch accounting so
@@ -1623,9 +1631,9 @@ class OneDriveFileManager internal constructor(
         val safeKey = try {
             OneDrivePathEncoder.validateAttachmentKey(attachment.key)
         } catch (e: IllegalArgumentException) {
-            val msg = e.message ?: "Invalid attachment key"
+            val msg = safeDownloadFailureMessage(e, strings)
             updateState(attachment.key, DownloadState.Failed(attachment.key, msg, isNotFound = false))
-            return Result.failure(e)
+            return Result.failure(safeDownloadException(e, msg))
         }
 
         // Rejected while a cache wipe / account switch is running: its file or DB pointer could be
@@ -1642,6 +1650,7 @@ class OneDriveFileManager internal constructor(
                 withContext(ioDispatcher) {
                     // Mode 1: Optional read-only local storage mirror (e.g. FolderSync / Syncthing)
                     var localMirrorFailure: Throwable? = null
+                    var localMirrorMatchFailure: LocalMirrorMatchException? = null
                     val mirrorFile = try {
                         resolveLocalMirrorFile(
                             safeKey = safeKey,
@@ -1671,6 +1680,12 @@ class OneDriveFileManager internal constructor(
                         // reader entry lets the user decide; a prefetch treats it as "no usable
                         // mirror file" and keeps the old cache-or-Graph fallback.
                         if (surfaceLocalCopyMismatch) localMirrorFailure = localFailure
+                        null
+                    } catch (localMatchFailure: LocalMirrorMatchException) {
+                        // The folder refused the match (wrong name, ambiguous, ...). Keep falling
+                        // back to the app cache and OneDrive, but remember the refusal so a failed
+                        // OneDrive attempt reports the local reason and candidates to the user.
+                        localMirrorMatchFailure = localMatchFailure
                         null
                     } catch (_: Throwable) {
                         // No usable mirror file for this attachment (absent or unprovable): the
@@ -1780,7 +1795,37 @@ class OneDriveFileManager internal constructor(
                         }
                         opened
                     } else {
-                        downloaded
+                        val localMatchFailure = localMirrorMatchFailure
+                        if (localMatchFailure != null &&
+                            failure != null &&
+                            failure !is DownloadCancelledException &&
+                            failure !is CancellationException &&
+                            failure !is PrefetchBudgetExceededException &&
+                            !operation.isCancelled
+                        ) {
+                            // OneDrive failed after the local folder refused the match: return
+                            // the typed local refusal with its candidates and keep the OneDrive
+                            // failure for diagnostics.
+                            localMatchFailure.addSuppressed(failure)
+                            val message = SecretRedactor.redactText(
+                                OneDriveGraphClient.matchFailureMessage(
+                                    reason = localMatchFailure.reason,
+                                    isPdf = localMatchFailure.isPdf,
+                                    candidateNames = localMatchFailure.candidateNames,
+                                    strings = strings
+                                )
+                            )
+                            val isNotFound =
+                                (downloadStates.value[safeKey] as? DownloadState.Failed)?.isNotFound
+                                    ?: false
+                            updateState(
+                                safeKey,
+                                DownloadState.Failed(safeKey, message, isNotFound = isNotFound)
+                            )
+                            Result.failure(localMatchFailure)
+                        } else {
+                            downloaded
+                        }
                     }
                 }
             }
@@ -1840,8 +1885,9 @@ class OneDriveFileManager internal constructor(
         val safeKey = try {
             OneDrivePathEncoder.validateAttachmentKey(attachment.key)
         } catch (e: IllegalArgumentException) {
+            val msg = safeDownloadFailureMessage(e, strings)
             updateState(attachment.key, DownloadState.Idle)
-            return Result.failure(e)
+            return Result.failure(safeDownloadException(e, msg))
         }
         // The caller's Job is linked to the operation: a replaced/cancelled switch coroutine must
         // cancel the blocking Call/read instead of leaving the transfer running.
@@ -1957,7 +2003,8 @@ class OneDriveFileManager internal constructor(
         val safeKey = try {
             OneDrivePathEncoder.validateAttachmentKey(attachment.key)
         } catch (e: IllegalArgumentException) {
-            return Result.failure(e)
+            val msg = safeDownloadFailureMessage(e, strings)
+            return Result.failure(safeDownloadException(e, msg))
         }
         val mirrorPath = prefs.localStorageMirrorPath
         if (mirrorPath.isBlank()) {
@@ -2045,9 +2092,9 @@ class OneDriveFileManager internal constructor(
         val safeKey = try {
             OneDrivePathEncoder.validateAttachmentKey(attachment.key)
         } catch (e: IllegalArgumentException) {
-            val msg = e.message ?: "Invalid attachment key"
+            val msg = safeDownloadFailureMessage(e, strings)
             updateState(attachment.key, DownloadState.Failed(attachment.key, msg, isNotFound = false))
-            return Result.failure(e)
+            return Result.failure(safeDownloadException(e, msg))
         }
 
         // Cancel anything still running for this key before joining the per-key mutex. Registration

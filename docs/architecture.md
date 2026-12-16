@@ -91,6 +91,8 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 `OneDriveFileManager.resolveCachedAttachment` 固定按三步解析，前一步命中就不发网络请求：`resolveLocalMirrorFile`（只读本地副本，普通路径或 SAF tree URI）→ `resolveExistingCachedFile`（`files/pdf_cache/<附件Key>/` 中通过名称与 MD5 核对的副本）→ `downloadFromOneDriveLocked`（Graph 按需下载）。
 
+本地文件夹与 OneDrive 同时配置时，本地匹配被拒绝（如 `LocalMirrorMatchException` 的 `WRONG_NAME_ONLY` 及实际候选）只记录原因，仍继续尝试已校验的 `pdf_cache` 副本和 OneDrive：OneDrive 成功就使用下载的文件；OneDrive 失败（取消与预取预算跳过除外）时返回该 `LocalMirrorMatchException`，异常与 `DownloadState.Failed` 文案使用本地匹配原因和候选文件名，OneDrive 的失败作为 suppressed 保留用于诊断，不被通用 OneDrive 错误覆盖。
+
 普通目录镜像按 `<mirrorRoot>/<附件Key>/<filename>` 找精确名；找不到时只接受唯一的 NFC/大小写等价候选（R1/R2），多候选视为歧义并跳过镜像。它原地只读打开，不复制进 `pdf_cache`，所以不计入缓存统计，也不被 LRU 删除；预取和普通打开都不会在用户目录里创建、改名或删除文件。SAF 镜像则复制进 `pdf_cache`、写缓存元数据、计入缓存统计并参与 LRU，因此界面文案必须区分两种镜像，不能笼统说“本地文件夹不占空间”。
 
 SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退共用 `AttachmentNameMatcher` 选唯一候选，选中后复制到应用私有的 `pdf_cache/<附件Key>/` 再交给渲染器；复制先写 `.part`。有 Zotero MD5 时由 MD5 决定是否替换；没有 MD5 且现有副本来自 OneDrive（`remoteETag` 非空且非 `saf:`）时直接保留现有副本、不暂存，以保护用户“重新下载”修好的文件；没有现有副本时，提供方声明的大小不符也仍会接受。所有写操作都只发生在 `pdf_cache`。

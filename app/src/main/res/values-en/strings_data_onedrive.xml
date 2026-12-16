@@ -73,7 +73,6 @@
     <string name="data_onedrive_file_mirror_copy_mismatch_exception">This PDF in the local folder doesn\'t match the checksum Zotero recorded</string>
     <string name="data_onedrive_file_notice_md5_mismatch_accepted">This PDF doesn\'t match the checksum Zotero recorded. Using the OneDrive file as is; it won\'t be downloaded again while Zotero\'s record stays the same</string>
     <string name="data_onedrive_file_notice_opened_possibly_stale">Couldn\'t refresh this PDF. Opened the copy saved on this device, which may not be the latest version</string>
-    <string name="data_onedrive_file_mirror_no_provable_match_exception">No file in the local folder could be verified as a match</string>
     <string name="data_onedrive_file_wait_reason_throttled">OneDrive is receiving too many requests</string>
     <string name="data_onedrive_file_wait_reason_transient">OneDrive transfer interrupted</string>
     <plurals name="data_onedrive_file_wait_label">
