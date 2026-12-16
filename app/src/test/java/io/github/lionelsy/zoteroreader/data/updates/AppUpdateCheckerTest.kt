@@ -8,6 +8,7 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -191,6 +192,37 @@ class AppUpdateCheckerTest {
             val result = failed(check(checker()))
             assertEquals("for [$body]", AppUpdateCheckResult.Failed(AppUpdateCheckFailure.UNEXPECTED, detail), result)
         }
+    }
+
+    @Test
+    fun anOversizedStreamingBodyIsRefusedWithoutReadingItIntoMemory() {
+        val counting = CountingBodyInterceptor()
+        val client = plainClient().newBuilder()
+            .addInterceptor(counting)
+            .build()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json; charset=utf-8")
+                .setChunkedBody(Buffer().write(ByteArray(5 * 1024 * 1024)), 16 * 1024)
+        )
+
+        val result = failed(check(checker(client = client)))
+
+        assertEquals(
+            AppUpdateCheckResult.Failed(AppUpdateCheckFailure.UNEXPECTED, "oversized document"),
+            result
+        )
+        val limit = GitHubApiConstants.MAX_RESPONSE_BYTES
+        assertTrue(
+            "read ${counting.bytesRead} bytes, expected at most ${limit + 8192}",
+            counting.bytesRead <= limit + 8192
+        )
+        assertTrue(
+            "the limit must be enforced while reading the stream: ${counting.bytesRead}",
+            counting.bytesRead > limit
+        )
+        assertTrue("the oversized body must be closed", counting.bodyClosed)
     }
 
     @Test
