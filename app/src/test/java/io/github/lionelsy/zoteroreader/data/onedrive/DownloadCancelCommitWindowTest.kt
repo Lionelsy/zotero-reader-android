@@ -147,6 +147,10 @@ class DownloadCancelCommitWindowTest {
         assertTrue("the committed copy must survive the cancel: $target", target.exists())
         assertArrayEquals("the committed copy is the downloaded bytes", zoteroBytes, target.readBytes())
         assertNull("a cancelled open publishes no download state", fileManager.downloadStates.value[key])
+        assertTrue(
+            "the kept copy and its committed row are offline truth after the cancel",
+            isOfflineTruth(currentRow(), cacheDir)
+        )
 
         val requestsBeforeNextOpen = server.requestCount
         val reopened = fileManager.ensureCachedAttachment(currentRow())
@@ -301,6 +305,10 @@ class DownloadCancelCommitWindowTest {
             currentRow().localCachePath
         )
         assertNull("a cancelled redownload publishes no Cached state", fileManager.downloadStates.value[key])
+        assertTrue(
+            "the kept copy and its committed row are offline truth after the cancel",
+            isOfflineTruth(currentRow(), cacheDir)
+        )
 
         val requestsBeforeNextOpen = server.requestCount
         val reopened = fileManager.ensureCachedAttachmentForReader(currentRow())

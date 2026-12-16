@@ -51,17 +51,27 @@ class PdfSwitchLifecycleContractTest {
             "a superseded switch must not commit the session",
             viewModel.contains("if (!readerCoordinator.isCurrent(request)) return false")
         )
-        assertTrue(
-            "starting a new open/switch must abort the previous request's blocking download",
+        assertFalse(
+            "starting a new open/switch must not whole-key cancel the previous request's download",
             viewModel.contains("deps.oneDriveFiles.cancelDownload(previous.attachmentKey)")
+        )
+        assertTrue(
+            "starting a new open/switch must abort only the previous request's owned operation",
+            viewModel.contains("cancelOwnedDownloadOperation(") &&
+                viewModel.contains("ownerJobForReaderRequest(")
         )
         assertTrue(
             "cancel must invalidate the attempt before clearing progress",
             viewModel.contains("val request = readerCoordinator.reset()")
         )
-        assertTrue(
-            "cancel/close must cancel the target download by key, not only the coroutine",
+        assertFalse(
+            "cancel/close must not whole-key cancel the target download",
             viewModel.contains("request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }")
+        )
+        assertTrue(
+            "cancel/close must cancel only the target request's owned operation",
+            viewModel.contains("cancelOwnedDownloadOperation(") &&
+                viewModel.contains("ownerJobForReaderRequest(")
         )
         assertTrue(
             "committing a switch must re-check the live session's source attachment",

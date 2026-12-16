@@ -853,6 +853,25 @@ interface DownloadQuiescer {
     fun activeOperationKeys(): List<String>
 }
 
+/**
+ * Scoped cancellation contract implemented by [OneDriveFileManager]. Unlike
+ * [OneDriveFileService.cancelDownload], which cancels every operation for a key, these methods
+ * stop only the operation identified by its owning coroutine job or the current transfer handle.
+ *
+ * Temporary red-phase seam: the implementation currently delegates to the whole-key
+ * [OneDriveFileService.cancelDownload].
+ */
+interface ScopedDownloadCanceller {
+    /** Cancels only the operation for [attachmentKey] registered by [ownerJob], queued included. */
+    fun cancelOperation(attachmentKey: String, ownerJob: Job): Boolean
+
+    /** Cancels only the transfer currently holding the download handle for [attachmentKey]. */
+    fun cancelActiveDownload(attachmentKey: String): Boolean
+
+    /** Cancels every operation owned by [ownerJob] across attachment keys. */
+    fun cancelOperationsOwnedBy(ownerJob: Job): Int
+}
+
 /** Points in the download commit where tests may pause the operation (see `onDownloadCommitCheckpoint`). */
 internal enum class DownloadCommitCheckpoint {
     /** The staged file has atomically replaced the cached target; the metadata row is not written yet. */
@@ -869,7 +888,8 @@ internal enum class DownloadCommitCheckpoint {
  * it is blocked inside an OkHttp call or a SAF stream read.
  */
 internal class ActiveOperation(
-    val attachmentKey: String
+    val attachmentKey: String,
+    val ownerJob: Job? = null
 ) {
     val done = CompletableDeferred<Unit>()
 
@@ -1393,9 +1413,9 @@ class OneDriveFileManager internal constructor(
      * cache statistics, the LRU order and the "已缓存离线" truth. Tests pass a temporary folder.
      */
     unverifiedCopyDirOverride: File? = null
-) : OneDriveFileService, DownloadQuiescer, AttachmentResolutionProvenance, BudgetedPrefetchFileResolver,
-    DownloadStateSynchronizer, CachedDigestMemoInvalidator, UnverifiedLocalCopyWiper, OrphanPartSweeper,
-    CacheNoticeSource {
+) : OneDriveFileService, DownloadQuiescer, ScopedDownloadCanceller, AttachmentResolutionProvenance,
+    BudgetedPrefetchFileResolver, DownloadStateSynchronizer, CachedDigestMemoInvalidator,
+    UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource {
 
     constructor(
         context: Context,
@@ -2070,6 +2090,26 @@ class OneDriveFileManager internal constructor(
         }
     }
 
+    // Temporary red-phase seam: scoped cancellation delegates to the whole-key cancel.
+    override fun cancelOperation(attachmentKey: String, ownerJob: Job): Boolean {
+        cancelDownload(attachmentKey)
+        return true
+    }
+
+    override fun cancelActiveDownload(attachmentKey: String): Boolean {
+        cancelDownload(attachmentKey)
+        return true
+    }
+
+    override fun cancelOperationsOwnedBy(ownerJob: Job): Int {
+        val keys = activeOperationsSnapshot()
+            .filter { it.ownerJob === ownerJob }
+            .map { it.attachmentKey }
+            .distinct()
+        keys.forEach { cancelDownload(it) }
+        return keys.size
+    }
+
     // -------------------------------------------------------------------------
     // DownloadStateSynchronizer (cache truthfulness)
     // -------------------------------------------------------------------------
@@ -2178,7 +2218,7 @@ class OneDriveFileManager internal constructor(
             if (clearingAll) {
                 null
             } else {
-                ActiveOperation(attachmentKey).also { operation ->
+                ActiveOperation(attachmentKey, job).also { operation ->
                     activeOperations.add(operation)
                     job?.let { watchJobCancellation(it, operation) }
                 }

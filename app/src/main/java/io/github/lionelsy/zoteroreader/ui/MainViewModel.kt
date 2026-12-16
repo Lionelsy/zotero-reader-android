@@ -32,6 +32,7 @@ import io.github.lionelsy.zoteroreader.data.db.TagWithCount
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportOutcome
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadQuiescer
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadStateSynchronizer
 import io.github.lionelsy.zoteroreader.data.onedrive.GraphUnauthorizedException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorAttachmentMissingException
@@ -66,6 +67,7 @@ import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
@@ -1182,6 +1184,46 @@ internal suspend fun commitSwitchedSessionWhenStillCurrent(
     clearProgress()
     writeSession(latestSession, refreshedAlternates)
     return true
+}
+
+/**
+ * Red-phase seam: cancels the download for [attachmentKey] owned by [ownerJob]. Temporary
+ * behavior delegates to the whole-key [OneDriveFileService.cancelDownload].
+ */
+@Suppress("UNUSED_PARAMETER")
+internal fun cancelOwnedDownloadOperation(
+    files: OneDriveFileService,
+    attachmentKey: String,
+    ownerJob: Job?
+): Boolean {
+    files.cancelDownload(attachmentKey)
+    return true
+}
+
+/**
+ * Red-phase seam: resolves the job that owns [request]. Temporary behavior cannot attribute a job
+ * yet and returns null.
+ */
+@Suppress("UNUSED_PARAMETER")
+internal fun ownerJobForReaderRequest(
+    request: ReaderRequestCoordinator.Request,
+    activeOpenAttachmentJobs: Map<String, Job>,
+    activePdfSwitchJob: Job?
+): Job? = null
+
+/**
+ * Red-phase seam: refreshes offline truth after the download for [attachmentKey] stopped.
+ * Temporary behavior refreshes immediately without waiting for [ownerJob] or [quiescer].
+ */
+@Suppress("UNUSED_PARAMETER")
+internal suspend fun refreshOfflineTruthAfterDownloadStops(
+    ownerJob: Job?,
+    quiescer: DownloadQuiescer?,
+    attachmentKey: String?,
+    timeoutMillis: Long = 2_000L,
+    refresh: () -> Unit
+) {
+    refresh()
 }
 
 /**
