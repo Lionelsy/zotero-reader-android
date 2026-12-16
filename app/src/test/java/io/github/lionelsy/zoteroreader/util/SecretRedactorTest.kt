@@ -1,0 +1,308 @@
+package io.github.lionelsy.zoteroreader.util
+
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SecretRedactorTest {
+
+    @After
+    fun tearDown() {
+        SafeCrashRecorder.clearBreadcrumbsForTest()
+    }
+
+    @Test
+    fun redactText_redactsSafContentUriAfterDeniedPrefix() {
+        assertEquals(
+            "denied: [REDACTED_PATH]",
+            SecretRedactor.redactText(
+                "denied: content://com.android.externalstorage.documents/tree/primary%3AZotero"
+            )
+        )
+    }
+
+    @Test
+    fun redactText_redactsSafDocumentAndFileProviderUrisAsWholePath() {
+        val inputs = listOf(
+            "content://com.android.externalstorage.documents/document/primary%3AZotero%2Fstorage%2FAB12CD34%2Fpaper.pdf",
+            "content://io.github.lionelsy.zoteroreader.fileprovider/pdf_cache/AB12CD34/Attention%20Is%20All%20You%20Need.pdf"
+        )
+        for (input in inputs) {
+            val redacted = SecretRedactor.redactText(input)
+            assertEquals("[REDACTED_PATH]", redacted)
+            assertFalse(redacted.contains("com.android.externalstorage"))
+            assertFalse(redacted.contains("Zotero"))
+            assertFalse(redacted.contains("AB12CD34"))
+            assertFalse(redacted.contains("Attention"))
+            assertFalse(redacted.contains("[REDACTED_PATH]]"))
+        }
+    }
+
+    @Test
+    fun redactText_redactsRemovableStorageAndMntPaths() {
+        assertEquals(
+            "[REDACTED_PATH]",
+            SecretRedactor.redactText(
+                "/storage/1A2B-3C4D/Zotero/storage/AB12CD34/Attention Is All You Need.pdf"
+            )
+        )
+        assertEquals(
+            "[REDACTED_PATH]",
+            SecretRedactor.redactText("/mnt/media_rw/1A2B-3C4D/Download/private_notes.pdf")
+        )
+        assertEquals(
+            "[REDACTED_PATH]",
+            SecretRedactor.redactText("/mnt/user/0/Zotero/storage/KEY1/paper.pdf")
+        )
+    }
+
+    @Test
+    fun redactText_redactsExternalStoragePathWithSpacesAsWholePath() {
+        val redacted = SecretRedactor.redactText(
+            "/storage/emulated/0/Download/Attention Is All You Need.pdf"
+        )
+        assertEquals("[REDACTED_PATH]", redacted)
+        assertFalse(redacted.contains("Is All You Need.pdf"))
+    }
+
+    @Test
+    fun redactText_redactsOneDriveRelativePathsWithoutLeftoverPrefix() {
+        val defaultBase = "Zotero/storage/AB12CD34/Attention Is All You Need.pdf"
+        val defaultBaseRedacted = SecretRedactor.redactText(defaultBase)
+        assertEquals("[REDACTED_PATH]", defaultBaseRedacted)
+        assertFalse(defaultBaseRedacted.contains("Zotero[REDACTED_PATH]"))
+
+        val customBase = "Library/Zotero/storage/KEY1/Private Thesis.pdf"
+        val customBaseRedacted = SecretRedactor.redactText(customBase)
+        assertEquals("[REDACTED_PATH]", customBaseRedacted)
+        assertFalse(customBaseRedacted.contains("Library/Zotero[REDACTED_PATH]"))
+        assertFalse(customBaseRedacted.contains("Zotero[REDACTED_PATH]"))
+
+        assertEquals(
+            "[REDACTED_PATH]",
+            SecretRedactor.redactText("Zotero/storage/KEY1/论文 标题.pdf")
+        )
+        assertEquals(
+            "[REDACTED_PATH]",
+            SecretRedactor.redactText(
+                "Zotero/storage/KEY1/Attention%20Is%20All%20You%20Need.pdf"
+            )
+        )
+
+        val nonAsciiPrefix = SecretRedactor.redactText("/我的/storage/KEY/file.pdf")
+        assertTrue(nonAsciiPrefix.contains("[REDACTED_PATH]"))
+        assertFalse(nonAsciiPrefix.contains("KEY"))
+        assertFalse(nonAsciiPrefix.contains("file.pdf"))
+    }
+
+    @Test
+    fun redactText_redactsOneDriveGraphUrlsAndKeepsChildrenSuffix() {
+        val graphUrl =
+            "https://graph.microsoft.com/v1.0/me/drive/root:/" +
+                "Zotero/storage/AB12CD34/Attention%20Is%20All%20You%20Need.pdf"
+        val expected = "https://graph.microsoft.com/v1.0/me/drive/root:/[REDACTED_PATH]"
+
+        val redacted = SecretRedactor.redactText(graphUrl)
+        assertEquals(expected, redacted)
+        assertFalse(redacted.contains("Zotero"))
+        assertFalse(redacted.contains("AB12CD34"))
+        assertFalse(redacted.contains("Attention"))
+
+        val childrenUrl = "$graphUrl:/children"
+        val childrenRedacted = SecretRedactor.redactText(childrenUrl)
+        assertEquals("$expected:/children", childrenRedacted)
+        assertTrue(childrenRedacted.contains(":/children"))
+        assertFalse(childrenRedacted.contains("Zotero"))
+        assertFalse(childrenRedacted.contains("AB12CD34"))
+        assertFalse(childrenRedacted.contains("Attention"))
+    }
+
+    @Test
+    fun redactText_isIdempotentAcrossUriPathAndCombinedInputs() {
+        val graphUrl =
+            "https://graph.microsoft.com/v1.0/me/drive/root:/" +
+                "Zotero/storage/AB12CD34/Attention%20Is%20All%20You%20Need.pdf"
+        val combined =
+            "saf denied: content://com.android.externalstorage.documents/tree/primary%3AZotero; " +
+                "drive $graphUrl; " +
+                "local /storage/1A2B-3C4D/Zotero/storage/AB12CD34/Attention Is All You Need.pdf; " +
+                "relative Zotero/storage/AB12CD34/Attention Is All You Need.pdf; " +
+                "emu /storage/emulated/0/Download/Attention Is All You Need.pdf"
+        val inputs = listOf(
+            "denied: content://com.android.externalstorage.documents/tree/primary%3AZotero",
+            "/storage/1A2B-3C4D/Zotero/storage/AB12CD34/Attention Is All You Need.pdf",
+            "/mnt/media_rw/1A2B-3C4D/Download/private_notes.pdf",
+            "/mnt/user/0/Zotero/storage/KEY1/paper.pdf",
+            "/storage/emulated/0/Download/Attention Is All You Need.pdf",
+            "Zotero/storage/AB12CD34/Attention Is All You Need.pdf",
+            "Library/Zotero/storage/KEY1/Private Thesis.pdf",
+            "Zotero/storage/KEY1/论文 标题.pdf",
+            "Zotero/storage/KEY1/Attention%20Is%20All%20You%20Need.pdf",
+            graphUrl,
+            combined
+        )
+        for (input in inputs) {
+            val once = SecretRedactor.redactText(input)
+            val twice = SecretRedactor.redactText(once)
+            assertEquals("Redaction must be idempotent for: $input", once, twice)
+            assertFalse(
+                "First pass must not emit double-bracket placeholder for: $input -> $once",
+                once.contains("[REDACTED_PATH]]")
+            )
+            assertFalse(
+                "Second pass must not emit double-bracket placeholder for: $input -> $twice",
+                twice.contains("[REDACTED_PATH]]")
+            )
+        }
+
+        val redactedCombined = SecretRedactor.redactText(combined)
+        assertFalse(redactedCombined.contains("com.android.externalstorage"))
+        assertFalse(redactedCombined.contains("Zotero"))
+        assertFalse(redactedCombined.contains("AB12CD34"))
+        assertFalse(redactedCombined.contains("Attention"))
+        assertFalse(redactedCombined.contains("1A2B-3C4D"))
+    }
+
+    @Test
+    fun crashSanitizerAndCrashReport_redactGraphUrisContentUrisAndSpacedPathsRepeatedly() {
+        val graphUrl =
+            "https://graph.microsoft.com/v1.0/me/drive/root:/" +
+                "Zotero/storage/AB12CD34/Attention%20Is%20All%20You%20Need.pdf"
+        val expectedGraph = "https://graph.microsoft.com/v1.0/me/drive/root:/[REDACTED_PATH]"
+
+        val sanitizedGraph = CrashSanitizer.sanitize(graphUrl)
+        assertEquals(expectedGraph, sanitizedGraph)
+        assertEquals(sanitizedGraph, CrashSanitizer.sanitize(sanitizedGraph))
+
+        try {
+            SafeCrashRecorder.clearBreadcrumbsForTest()
+            SafeCrashRecorder.leaveBreadcrumb("sync $graphUrl")
+
+            val failure = IllegalStateException(
+                "download $graphUrl: HTTP 404; " +
+                    "content://com.android.externalstorage.documents/tree/primary%3AZotero: HTTP 404; " +
+                    "/storage/emulated/0/Download/Attention Is All You Need.pdf: HTTP 404"
+            )
+            val report = SafeCrashRecorder.formatCrashReport(
+                threadName = "main",
+                throwable = failure
+            )
+
+            assertTrue(report.contains("root:/[REDACTED_PATH]"))
+            assertFalse(report.contains("root:/[REDACTED_PATH]]"))
+            assertFalse(report.contains("[REDACTED_PATH]]"))
+            assertFalse(report.contains("Zotero/storage"))
+            assertFalse(report.contains("primary%3AZotero"))
+            assertFalse(report.contains("com.android.externalstorage"))
+            assertFalse(report.contains("AB12CD34"))
+            assertFalse(report.contains("Attention"))
+            assertFalse(report.contains("Is All You Need"))
+            assertTrue(report.contains("HTTP 404"))
+
+            val exceptionLine = report.lineSequence()
+                .first { it.contains("java.lang.IllegalStateException") }
+            assertTrue(exceptionLine.contains("root:/[REDACTED_PATH]"))
+            assertFalse(exceptionLine.contains("Zotero"))
+            assertFalse(exceptionLine.contains("AB12CD34"))
+            assertFalse(exceptionLine.contains("Attention"))
+            assertTrue(exceptionLine.contains("HTTP 404"))
+
+            val breadcrumbLine = report.lineSequence().first { it.startsWith("  - ") }
+            assertTrue(breadcrumbLine.contains("root:/[REDACTED_PATH]"))
+            assertFalse(breadcrumbLine.contains("Zotero"))
+            assertFalse(breadcrumbLine.contains("AB12CD34"))
+        } finally {
+            SafeCrashRecorder.clearBreadcrumbsForTest()
+        }
+    }
+
+    @Test
+    fun redactText_preservesReasonTextAndSurroundingParentheses() {
+        assertEquals(
+            "[REDACTED_PATH]: open failed: EACCES",
+            SecretRedactor.redactText(
+                "/storage/emulated/0/Download/Attention Is All You Need.pdf: open failed: EACCES"
+            )
+        )
+        assertEquals(
+            "[REDACTED_PATH]: open failed: EACCES",
+            SecretRedactor.redactText(
+                "/mnt/media_rw/1A2B-3C4D/Download/private_notes.pdf: open failed: EACCES"
+            )
+        )
+        assertEquals(
+            "[REDACTED_PATH]: open failed: EACCES",
+            SecretRedactor.redactText(
+                "Zotero/storage/AB12CD34/Attention Is All You Need.pdf: open failed: EACCES"
+            )
+        )
+        assertEquals(
+            "([REDACTED_PATH])",
+            SecretRedactor.redactText(
+                "(content://com.android.externalstorage.documents/tree/primary%3AZotero)"
+            )
+        )
+
+        val uriWithToken =
+            "content://com.android.externalstorage.documents/tree/primary%3AZotero" +
+                "?token=SAF_QUERY_TOKEN_123"
+        val redactedWithToken = SecretRedactor.redactText(uriWithToken)
+        assertFalse(redactedWithToken.contains("SAF_QUERY_TOKEN_123"))
+        assertFalse(redactedWithToken.contains("Zotero"))
+        assertFalse(redactedWithToken.contains("[REDACTED_PATH]]"))
+        assertTrue(redactedWithToken.contains("[REDACTED_PATH]"))
+    }
+
+    @Test
+    fun redactText_preservesPublicUrlsStandaloneFolderTextAndCandidateFileNames() {
+        assertEquals(
+            "https://example.com/paper.pdf",
+            SecretRedactor.redactText("https://example.com/paper.pdf")
+        )
+        assertEquals(
+            "Zotero/storage",
+            SecretRedactor.redactText("Zotero/storage")
+        )
+        assertEquals(
+            "Paper_v2.pdf",
+            SecretRedactor.redactText("Paper_v2.pdf")
+        )
+    }
+
+    @Test
+    fun crashSanitizerAndRecordNonFatal_redactContentUrisAndPathTitles() {
+        assertEquals(
+            "denied: [REDACTED_PATH]",
+            CrashSanitizer.sanitize(
+                "denied: content://com.android.externalstorage.documents/tree/primary%3AZotero"
+            )
+        )
+
+        SafeCrashRecorder.recordNonFatal(
+            tag = "saf_take_permission",
+            throwable = SecurityException(
+                "Permission Denial: content://com.android.externalstorage.documents/tree/primary%3AZotero"
+            )
+        )
+        val latest = SafeCrashRecorder.getRecentNonFatals().last()
+        assertFalse(latest.contains("Zotero"))
+        assertFalse(latest.contains("com.android.externalstorage"))
+        assertTrue(latest.contains("java.lang.SecurityException"))
+        assertTrue(latest.contains("saf_take_permission"))
+
+        val report = SafeCrashRecorder.formatCrashReport(
+            threadName = "worker",
+            throwable = IllegalStateException(
+                "/storage/1A2B-3C4D/Zotero/storage/AB12CD34/Attention Is All You Need.pdf" +
+                    ": open failed: EACCES"
+            )
+        )
+        assertTrue(report.contains("[REDACTED_PATH]: open failed: EACCES"))
+        assertFalse(report.contains("Zotero/storage"))
+        assertFalse(report.contains("AB12CD34"))
+        assertFalse(report.contains("Attention"))
+        assertFalse(report.contains("[REDACTED_PATH]]"))
+    }
+}
