@@ -305,4 +305,30 @@ class SecretRedactorTest {
         assertFalse(report.contains("Attention"))
         assertFalse(report.contains("[REDACTED_PATH]]"))
     }
+
+    @Test
+    fun redactText_handlesFileUriPrefixFilenameParenthesesAndGraphQuery() {
+        assertEquals(
+            "file://[REDACTED_PATH]",
+            SecretRedactor.redactText(
+                "file:///storage/emulated/0/Download/My Paper (2024).pdf"
+            )
+        )
+        assertEquals(
+            "[REDACTED_PATH]",
+            SecretRedactor.redactText(
+                "Zotero/storage/AB12CD34/Attention Is All You Need (2024).pdf"
+            )
+        )
+        val graphWithQuery =
+            "https://graph.microsoft.com/v1.0/me/drive/root:/" +
+                "Zotero/storage/KEY1/paper.pdf?\$select=id"
+        val redacted = SecretRedactor.redactText(graphWithQuery)
+        assertEquals(
+            "https://graph.microsoft.com/v1.0/me/drive/root:/[REDACTED_PATH]",
+            redacted
+        )
+        assertFalse(redacted.contains("select=id"))
+        assertEquals(redacted, SecretRedactor.redactText(redacted))
+    }
 }

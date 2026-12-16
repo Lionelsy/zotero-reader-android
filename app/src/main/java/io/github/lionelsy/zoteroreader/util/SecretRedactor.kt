@@ -57,8 +57,34 @@ object SecretRedactor {
         """\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"""
     )
 
+    /**
+     * Left boundary for paths that must not be matched inside a relative path segment.
+     * Deliberately excludes `/` so a leading path separator still matches.
+     */
+    private const val PATH_LEFT_BOUNDARY = """(?<![\p{L}\p{N}_.-])"""
+
+    /**
+     * Remainder of a file-system path or URI. Spaces, CJK text, and parentheses are allowed
+     * (attachment filenames commonly contain them); a closing parenthesis is only consumed when
+     * followed by another non-whitespace path character, preserving surrounding parentheses.
+     * Colons terminate the path so diagnostic reasons such as ": open failed: EACCES" survive.
+     */
+    private const val PATH_TAIL = """(?:[^\r\n"'<>\]|:()]|\(|\)(?=[^\s"'<>\]|:]))+"""
+
+    private val CONTENT_URI_REGEX = Regex(
+        """(?i)\bcontent://$PATH_TAIL"""
+    )
+
+    private val ONEDRIVE_GRAPH_PATH_REGEX = Regex(
+        """(?i)\b((?:me/)?drive/root:/)(?!\[REDACTED(?:_[A-Z0-9]+)?\])$PATH_TAIL"""
+    )
+
     private val ANDROID_PATH_REGEX = Regex(
-        """(?:/data/user/\d+|/data/data|/storage/emulated/\d+|/sdcard)/[^\s"'<>)\]]+"""
+        """$PATH_LEFT_BOUNDARY(?:/data/user/\d+|/data/data|/storage/[A-Za-z0-9_-]+|/mnt|/sdcard)/$PATH_TAIL"""
+    )
+
+    private val ONEDRIVE_RELATIVE_PATH_REGEX = Regex(
+        """(?i)$PATH_LEFT_BOUNDARY(?:[^\s/"'<>()\[\]:]+/)*storage/[A-Za-z0-9_-]{1,64}/$PATH_TAIL"""
     )
 
     /**
@@ -72,12 +98,20 @@ object SecretRedactor {
 
     /**
      * Applies both explicit secret stripping and defense-in-depth regex redaction for API keys,
-     * OAuth tokens, JWTs, sensitive query parameters, emails, base64 payloads, and local paths.
+     * OAuth tokens, JWTs, sensitive query parameters, emails, base64 payloads, content:// URIs,
+     * local and external storage paths, and OneDrive attachment paths (relative storage paths
+     * and Graph `root:/` URLs).
      */
     fun redactText(raw: String?, extraSecrets: Collection<String?> = emptyList()): String {
         if (raw.isNullOrEmpty()) return ""
         var sanitized = stripSecrets(raw, extraSecrets)
         sanitized = DATA_BASE64_REGEX.replace(sanitized, "data:$REDACTED_BASE64")
+        sanitized = CONTENT_URI_REGEX.replace(sanitized, REDACTED_PATH)
+        sanitized = ONEDRIVE_GRAPH_PATH_REGEX.replace(sanitized) { match ->
+            "${match.groupValues[1]}$REDACTED_PATH"
+        }
+        sanitized = ANDROID_PATH_REGEX.replace(sanitized, REDACTED_PATH)
+        sanitized = ONEDRIVE_RELATIVE_PATH_REGEX.replace(sanitized, REDACTED_PATH)
         sanitized = HEADER_LINE_REGEX.replace(sanitized) { match ->
             "${match.groupValues[1]}$REDACTED"
         }
@@ -99,7 +133,6 @@ object SecretRedactor {
             "${match.groupValues[1]}${match.groupValues[2]}$REDACTED"
         }
         sanitized = EMAIL_REGEX.replace(sanitized, REDACTED_EMAIL)
-        sanitized = ANDROID_PATH_REGEX.replace(sanitized, REDACTED_PATH)
         return sanitized
     }
 
