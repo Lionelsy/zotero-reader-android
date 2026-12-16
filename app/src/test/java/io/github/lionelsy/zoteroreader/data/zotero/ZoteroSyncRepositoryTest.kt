@@ -3099,6 +3099,166 @@ class ZoteroSyncRepositoryTest {
         assertEquals(0, dao.rebuildFtsCalls)
     }
 
+    @Test
+    fun syncLibrary_cancelledMidRunPersistsParseFailureCount() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CANCEL_PARSE"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        // Batch 1 has 50 keys, versions 110..159: version 110 is malformed and the 49 others are
+        // healthy. One key (version 160) remains for a second batch that is never requested.
+        val versionEntries = mutableListOf("BROKEN1" to 110)
+        for (version in 111..160) versionEntries += "K$version" to version
+        val versionsJson = versionEntries.joinToString(prefix = "{", postfix = "}") { (key, version) ->
+            "\"$key\": $version"
+        }
+        val firstBatchJson = mutableListOf("""{"key":"BROKEN1","version":110}""")
+        for (version in 111..159) firstBatchJson += minimalItemJson("K$version", version)
+
+        server.enqueue(jsonResponse(100, "[]")) // collections
+        server.enqueue(emptyDeletedResponse(300)) // /deleted
+        server.enqueue(jsonResponse(300, versionsJson)) // changed keys
+        // The first batch asks for a 30s cooldown, so the next request parks in a cancellable
+        // `delay`; cancelling there lets the test finish without waiting for the cooldown.
+        server.enqueue(
+            jsonResponse(300, firstBatchJson.joinToString(prefix = "[", postfix = "]"))
+                .addHeader("Backoff", "30")
+        )
+
+        var syncReturnedNormally = false
+        var thrown: Throwable? = null
+        val job = launch(Dispatchers.IO) {
+            try {
+                repo.syncLibraryWithResult(forceFullSync = false)
+                syncReturnedNormally = true
+            } catch (e: Throwable) {
+                thrown = e
+                throw e
+            }
+        }
+        // Progress moves only after the batch transaction and its watermarks are persisted.
+        withTimeout(10_000L) { while (repo.syncProgress.value.currentCount < 50) delay(10L) }
+        withTimeout(10_000L) { job.cancelAndJoin() }
+
+        assertTrue("The cancelled sync must be a cancelled Job", job.isCancelled)
+        assertTrue(
+            "Cancellation must propagate through the repository, got: $thrown",
+            thrown is CancellationException
+        )
+        assertFalse("A cancelled run must never hand back a sync Result", syncReturnedNormally)
+        assertEquals("Cancellation must not let the second batch escape", 4, server.requestCount)
+
+        val state = dao.getSyncState()!!
+        assertEquals(
+            "The first batch keeps its failure-capped checkpoint",
+            109L,
+            state.libraryVersion
+        )
+        assertEquals(100L, state.lastCollectionVersion)
+        assertEquals(
+            "A cancelled run must not claim a successful sync timestamp",
+            5_000L,
+            state.lastSyncTimestamp
+        )
+        assertNull(state.lastError)
+        assertEquals("Only the healthy records of the first batch are persisted", 49, dao.items.size)
+        assertFalse(dao.items.containsKey("BROKEN1"))
+
+        val progress = repo.syncProgress.value
+        assertFalse("Cancel must not leave the run marked as running", progress.isRunning)
+        assertNull("User-initiated cancel is not an error", progress.errorMessage)
+        assertEquals(
+            "Cancelling after a persisted batch must keep that batch's parse-failure count",
+            mapOf("BROKEN1" to 1),
+            prefs.parseFailureCounts
+        )
+    }
+
+    @Test
+    fun syncLibrary_cancelledMidRunPersistsClearedParseFailureCounts() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CANCEL_PARSE_CLEAR"
+        prefs.zoteroUserId = "123456"
+        prefs.parseFailureCounts = mapOf("K111" to 2, "OUTSIDE1" to 1)
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        // Batch 1 has 50 healthy keys, versions 110..159; one key (version 160) remains for a
+        // second batch that is never requested. K111 was in the failure streak and now parses;
+        // OUTSIDE1 is untouched by this run.
+        val versionsJson = (110..160).joinToString(prefix = "{", postfix = "}") { version ->
+            "\"K$version\": $version"
+        }
+        val firstBatchJson = (110..159).joinToString(prefix = "[", postfix = "]") { version ->
+            minimalItemJson("K$version", version)
+        }
+
+        server.enqueue(jsonResponse(100, "[]")) // collections
+        server.enqueue(emptyDeletedResponse(300)) // /deleted
+        server.enqueue(jsonResponse(300, versionsJson)) // changed keys
+        server.enqueue(jsonResponse(300, firstBatchJson).addHeader("Backoff", "30"))
+
+        var syncReturnedNormally = false
+        var thrown: Throwable? = null
+        val job = launch(Dispatchers.IO) {
+            try {
+                repo.syncLibraryWithResult(forceFullSync = false)
+                syncReturnedNormally = true
+            } catch (e: Throwable) {
+                thrown = e
+                throw e
+            }
+        }
+        withTimeout(10_000L) { while (repo.syncProgress.value.currentCount < 50) delay(10L) }
+        withTimeout(10_000L) { job.cancelAndJoin() }
+
+        assertTrue("The cancelled sync must be a cancelled Job", job.isCancelled)
+        assertTrue(
+            "Cancellation must propagate through the repository, got: $thrown",
+            thrown is CancellationException
+        )
+        assertFalse("A cancelled run must never hand back a sync Result", syncReturnedNormally)
+        assertEquals("Cancellation must not let the second batch escape", 4, server.requestCount)
+
+        val state = dao.getSyncState()!!
+        assertEquals("The healthy first batch advances the watermark", 159L, state.libraryVersion)
+        assertEquals(100L, state.lastCollectionVersion)
+        assertEquals(
+            "A cancelled run must not claim a successful sync timestamp",
+            5_000L,
+            state.lastSyncTimestamp
+        )
+        assertNull(state.lastError)
+        assertEquals("All records of the first batch are persisted", 50, dao.items.size)
+
+        val progress = repo.syncProgress.value
+        assertFalse("Cancel must not leave the run marked as running", progress.isRunning)
+        assertNull("User-initiated cancel is not an error", progress.errorMessage)
+        assertEquals(
+            "Cancelling after a persisted batch must keep the cleared streak on record",
+            mapOf("OUTSIDE1" to 1),
+            prefs.parseFailureCounts
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Shared Test Fixtures
     // -------------------------------------------------------------------------
