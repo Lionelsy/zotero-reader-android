@@ -3,6 +3,9 @@ package io.github.lionelsy.zoteroreader.data.onedrive
 import androidx.annotation.StringRes
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -176,8 +179,9 @@ internal fun rejectedSafGrantToRelease(requestedPath: String, previousPath: Stri
  * Runs one local-mirror probe in the required order: probe readability, then check the
  * stale/clearing guards before deciding what to persist. A superseded pick or a wipe during the
  * probe never produces a persistence plan. The caller takes the SAF grant synchronously before
- * launching this probe, so a wipe cannot outrun the grant; a rejected pick releases the grant just
- * taken for it (unless it re-picked the configured folder) before the rejection is returned.
+ * launching this probe, so a wipe cannot outrun the grant; any pick that does not become the
+ * configured folder releases the grant just taken for it (unless it re-picked the configured
+ * folder), including when it is superseded, cleared or fails while probing.
  */
 internal suspend fun probeLocalMirrorUpdate(
     gate: LocalMirrorProbeGate,
@@ -190,12 +194,20 @@ internal suspend fun probeLocalMirrorUpdate(
     strings: AppStrings
 ): LocalMirrorProbeOutcome {
     val trimmed = requestedPath.trim()
-    val status = probeStatus(trimmed)
+    val status = try {
+        probeStatus(trimmed)
+    } catch (t: Throwable) {
+        releaseChangedSafPick(trimmed, previousPath, releaseSafGrant, onCancelled = t is CancellationException)
+        throw t
+    }
     // A newer pick/clear superseded this one while the probe was running; the gate checks that
     // before reading the clearing state, exactly as the original guard order did.
     val decision = gate.applyDecision(updateId, isClearing)
     return when (decision) {
-        LocalMirrorProbeDecision.Stale -> LocalMirrorProbeOutcome.Superseded
+        LocalMirrorProbeDecision.Stale -> {
+            releaseChangedSafPick(trimmed, previousPath, releaseSafGrant, onCancelled = false)
+            LocalMirrorProbeOutcome.Superseded
+        }
         LocalMirrorProbeDecision.AbortAndRelease -> {
             releaseSafGrant(trimmed)
             LocalMirrorProbeOutcome.AbortedForClear
@@ -213,5 +225,19 @@ internal suspend fun probeLocalMirrorUpdate(
                 )
             )
         }
+    }
+}
+
+private suspend fun releaseChangedSafPick(
+    requestedPath: String,
+    previousPath: String,
+    releaseSafGrant: suspend (String) -> Unit,
+    onCancelled: Boolean
+) {
+    val grant = rejectedSafGrantToRelease(requestedPath, previousPath) ?: return
+    if (onCancelled) {
+        withContext(NonCancellable) { releaseSafGrant(grant) }
+    } else {
+        releaseSafGrant(grant)
     }
 }
