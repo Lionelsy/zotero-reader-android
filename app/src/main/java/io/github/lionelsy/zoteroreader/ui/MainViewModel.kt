@@ -3697,20 +3697,7 @@ class MainViewModel(
         // A newly requested prefetch supersedes an unanswered over-limit prompt.
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         val job = launchClearableWriter(name = "pdf-prefetch:$collectionKey") {
-            val preflight = deps.pdfCache as? PrefetchPreflightService
-            val plan = preflight?.let { service ->
-                try {
-                    service.planPrefetch(
-                        collectionKey = collectionKey,
-                        includeSubcollections = true,
-                        localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
-                    ).getOrNull()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    null
-                }
-            }
+            val plan = planPrefetchOrNull(collectionKey)
             if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
             if (plan != null && plan.exceedsCacheLimit) {
                 snackbarQueue.enqueue(
@@ -3756,9 +3743,25 @@ class MainViewModel(
         }
     }
 
+    private suspend fun planPrefetchOrNull(collectionKey: String): PrefetchPlan? {
+        val preflight = deps.pdfCache as? PrefetchPreflightService ?: return null
+        return try {
+            preflight.planPrefetch(
+                collectionKey = collectionKey,
+                includeSubcollections = true,
+                localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
+            ).getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     /**
      * Runs the prefetch the user confirmed after the over-limit prompt. The prompt may have waited
-     * a long time, so the clear generation, busy gate and configured source are checked again.
+     * a long time, so the clear generation, busy gate, configured source and remaining cache
+     * budget are checked again before anything downloads.
      */
     private fun startConfirmedPrefetch(
         collectionKey: String,
@@ -3778,11 +3781,16 @@ class MainViewModel(
         }
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         val job = launchClearableWriter(name = "pdf-prefetch:$collectionKey") {
+            // The cache may have grown while the prompt waited; recompute the plan so the batch is
+            // bounded by the space free now instead of the snapshot shown when it was queued.
+            val freshPlan = planPrefetchOrNull(collectionKey)
+            if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
+            val freshBudget = if (freshPlan != null) freshPlan.downloadBudgetBytes else maxNewCacheBytes
             runPrefetchCollection(
                 collectionKey = collectionKey,
                 collectionName = collectionName,
                 startedEpoch = startedEpoch,
-                maxNewCacheBytes = maxNewCacheBytes
+                maxNewCacheBytes = freshBudget
             )
         }
         activePrefetchJob = job

@@ -1308,6 +1308,60 @@ internal fun isOrphanPartFile(name: String, ageMillis: Long, live: Boolean): Boo
     !live && ageMillis >= ORPHAN_PART_MIN_AGE_MS && name.endsWith(".part", ignoreCase = true)
 
 /**
+ * Finds the readable local-folder copy for [attachment] under `<mirrorRoot>/<safeKey>/` in a
+ * directly readable folder (not SAF). The caller has already verified that [mirrorRoot] is a
+ * readable directory. Shared by reader resolution and prefetch preflight so both agree on which
+ * attachments a prefetch reads in place, without writing the app cache or consuming its budget.
+ */
+internal fun locateDirectMirrorFile(
+    mirrorRoot: File,
+    safeKey: String,
+    attachment: AttachmentEntity
+): File? {
+    val keyDir = runCatching {
+        OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(mirrorRoot, safeKey))
+    }.getOrNull() ?: return null
+    if (!keyDir.exists() || !keyDir.isDirectory || !keyDir.canRead()) return null
+
+    val filename = attachment.filename.trim()
+    if (filename.isNotEmpty()) {
+        val direct = runCatching {
+            val safeName = OneDrivePathEncoder.validateRemoteFilename(filename)
+            OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(keyDir, safeName))
+        }.getOrNull()
+        if (direct != null && direct.exists() && direct.isFile && direct.canRead() && direct.length() > 0L) {
+            return direct
+        }
+
+        // Contract E1: after the exact name, only a UNIQUE NFC/case-insensitive match may be
+        // returned. Multiple candidates are ambiguous and the mirror is skipped (the app
+        // cache / Graph is consulted instead); never take "the first" or the largest mirror
+        // file. Mirror files belong to the user and are only ever read, never deleted here.
+        val uniqueNameMatches = keyDir.listFiles()
+            ?.filter { entry ->
+                !entry.name.startsWith(".") &&
+                    entry.isFile &&
+                    entry.canRead() &&
+                    entry.length() > 0L &&
+                    AttachmentNameMatcher.rankForSelection(filename, entry.name).let { rank ->
+                        rank == NameMatchRank.R1 || rank == NameMatchRank.R2
+                    }
+            }
+            .orEmpty()
+        if (uniqueNameMatches.size > 1) {
+            Log.w("OneDriveFileManager", "Local mirror has multiple case/NFC-equivalent candidates; skipping mirror")
+            return null
+        }
+        uniqueNameMatches.singleOrNull()?.let { match ->
+            return runCatching {
+                OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, match)
+            }.getOrNull()
+        }
+    }
+    return null
+}
+
+/**
  * Dual-mode OneDrive attachment resolver & streaming downloader implementing [OneDriveFileService].
  *
  * Resolution order for [ensureCachedAttachment]:
@@ -2282,48 +2336,7 @@ class OneDriveFileManager internal constructor(
             Log.w(TAG, "Configured local mirror path is inaccessible")
             throw LocalMirrorUnavailableException(mirrorPath, strings)
         }
-
-        val keyDir = runCatching {
-            OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(mirrorRoot, safeKey))
-        }.getOrNull() ?: return null
-        if (!keyDir.exists() || !keyDir.isDirectory || !keyDir.canRead()) return null
-
-        val filename = attachment.filename.trim()
-        if (filename.isNotEmpty()) {
-            val direct = runCatching {
-                val safeName = OneDrivePathEncoder.validateRemoteFilename(filename)
-                OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(keyDir, safeName))
-            }.getOrNull()
-            if (direct != null && direct.exists() && direct.isFile && direct.canRead() && direct.length() > 0L) {
-                return direct
-            }
-
-            // Contract E1: after the exact name, only a UNIQUE NFC/case-insensitive match may be
-            // returned. Multiple candidates are ambiguous and the mirror is skipped (the app
-            // cache / Graph is consulted instead); never take "the first" or the largest mirror
-            // file. Mirror files belong to the user and are only ever read, never deleted here.
-            val uniqueNameMatches = keyDir.listFiles()
-                ?.filter { entry ->
-                    !entry.name.startsWith(".") &&
-                        entry.isFile &&
-                        entry.canRead() &&
-                        entry.length() > 0L &&
-                        AttachmentNameMatcher.rankForSelection(filename, entry.name).let { rank ->
-                            rank == NameMatchRank.R1 || rank == NameMatchRank.R2
-                        }
-                }
-                .orEmpty()
-            if (uniqueNameMatches.size > 1) {
-                Log.w(TAG, "Local mirror has multiple case/NFC-equivalent candidates; skipping mirror")
-                return null
-            }
-            uniqueNameMatches.singleOrNull()?.let { match ->
-                return runCatching {
-                    OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, match)
-                }.getOrNull()
-            }
-        }
-        return null
+        return locateDirectMirrorFile(mirrorRoot, safeKey, attachment)
     }
 
     /**
