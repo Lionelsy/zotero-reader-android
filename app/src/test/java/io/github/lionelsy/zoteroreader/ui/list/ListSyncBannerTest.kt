@@ -113,4 +113,45 @@ class ListSyncBannerTest {
         assertNull(banner.fraction)
         assertEquals("Idle progress must expose no strip text at all", "", banner.text)
     }
+
+    @Test
+    fun runningItemStageExcludesReplayedDuplicatesFromChangeCountAndDenominator() {
+        val banner = resolveListSyncBanner(
+            SyncProgress(
+                isRunning = true,
+                stage = SyncStage.FETCHING_ITEMS,
+                currentCount = 2,
+                totalCount = 7,
+                papersChanged = 2,
+                notesChanged = 1,
+                replayedDuplicateCount = 4
+            ),
+            hasSyncedBefore = true,
+            strings = strings
+        )
+
+        assertEquals("正在同步 3 处变更（论文 2 · 笔记 1） · 已处理 2 / 3", banner.text)
+    }
+
+    @Test
+    fun runningItemStageShowsPendingParseWeakHint() {
+        val banner = resolveListSyncBanner(
+            SyncProgress(
+                isRunning = true,
+                stage = SyncStage.FETCHING_ITEMS,
+                currentCount = 2,
+                totalCount = 4,
+                papersChanged = 3,
+                pendingParseCount = 1
+            ),
+            hasSyncedBefore = true,
+            strings = strings
+        )
+
+        assertEquals(
+            "正在同步 4 处变更（论文 3） · 已处理 2 / 4，" +
+                "另有 1 条记录解析失败，将在下次同步重试",
+            banner.text
+        )
+    }
 }

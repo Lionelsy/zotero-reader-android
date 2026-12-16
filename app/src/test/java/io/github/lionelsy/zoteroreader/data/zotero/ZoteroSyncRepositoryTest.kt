@@ -2722,6 +2722,196 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun syncLibrary_firstParseFailureReportsPendingCountAndPersistsAppliedThroughVersion() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_PARSE_PENDING"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+        server.enqueue(jsonResponse(110, "[]"))
+        server.enqueue(emptyDeletedResponse(110))
+        server.enqueue(jsonResponse(110, """{"BROKEN1": 110, "GOOD001": 110}"""))
+        server.enqueue(
+            jsonResponse(
+                110,
+                """
+                [
+                  {"key":"BROKEN1","version":110},
+                  {"key":"GOOD001","version":110,"data":{"key":"GOOD001","version":110,"itemType":"journalArticle","title":"Healthy Sibling"}}
+                ]
+                """.trimIndent()
+            )
+        )
+
+        val outcome = repo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
+
+        assertEquals(1, outcome.papersChanged)
+        assertEquals(0, outcome.skippedParseCount)
+        val progress = repo.syncProgress.value
+        assertEquals(1, progress.pendingParseCount)
+        assertEquals(0, progress.skippedParseCount)
+        assertEquals(0, progress.replayedDuplicateCount)
+        assertEquals(110L, prefs.parseFailureAppliedThroughVersion)
+        assertEquals(109L, dao.getSyncState()!!.libraryVersion)
+        assertEquals(mapOf("BROKEN1" to 1), prefs.parseFailureCounts)
+        val breakdown = strings.format(R.string.data_zotero_sync_breakdown_papers, 1)
+        assertEquals(
+            "first failure must surface a weak hint instead of a silent skip: ${progress.message}",
+            strings.plural(R.plurals.data_zotero_sync_completed_changes, 1, 1) +
+                strings.format(R.string.data_zotero_sync_breakdown_wrapper, breakdown) +
+                strings.plural(R.plurals.data_zotero_sync_pending_parse_suffix, 1, 1),
+            progress.message
+        )
+    }
+
+    @Test
+    fun syncLibrary_parseFailureRetryDedupesReplayedRecordsAndClearsAppliedThroughOnQuarantine() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_PARSE_REPLAY"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val versionsBody = """{"BROKEN1": 110, "GOOD001": 110}"""
+        val batchBody = """
+            [
+              {"key":"BROKEN1","version":110},
+              {"key":"GOOD001","version":110,"data":{"key":"GOOD001","version":110,"itemType":"journalArticle","title":"Healthy Sibling"}}
+            ]
+        """.trimIndent()
+        fun enqueueRun() {
+            server.enqueue(jsonResponse(110, "[]"))
+            server.enqueue(emptyDeletedResponse(110))
+            server.enqueue(jsonResponse(110, versionsBody))
+            server.enqueue(jsonResponse(110, batchBody))
+        }
+        fun newRepo(): ZoteroSyncRepository =
+            createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build()).also { repo ->
+                repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+            }
+
+        val firstRepo = newRepo()
+        enqueueRun()
+        val first = firstRepo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
+        assertEquals(1, first.papersChanged)
+        assertEquals(1, firstRepo.syncProgress.value.pendingParseCount)
+        assertEquals(110L, prefs.parseFailureAppliedThroughVersion)
+        assertEquals(109L, dao.getSyncState()!!.libraryVersion)
+
+        // New repository instances stand for process restarts: the baseline must live in prefs.
+        val secondRepo = newRepo()
+        enqueueRun()
+        val second = secondRepo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
+        assertEquals(
+            "a replayed record already persisted in the first run must not be counted again",
+            0,
+            second.papersChanged
+        )
+        val secondProgress = secondRepo.syncProgress.value
+        assertEquals(1, secondProgress.replayedDuplicateCount)
+        assertEquals(1, secondProgress.pendingParseCount)
+        assertEquals(0, secondProgress.skippedParseCount)
+        assertEquals(
+            "duplicate replay must keep the applied-through baseline instead of clearing it",
+            110L,
+            prefs.parseFailureAppliedThroughVersion
+        )
+        assertEquals(109L, dao.getSyncState()!!.libraryVersion)
+        assertEquals(mapOf("BROKEN1" to 2), prefs.parseFailureCounts)
+
+        val thirdRepo = newRepo()
+        enqueueRun()
+        val third = thirdRepo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
+        assertEquals(1, third.skippedParseCount)
+        assertEquals(0, third.papersChanged)
+        val thirdProgress = thirdRepo.syncProgress.value
+        assertEquals(1, thirdProgress.skippedParseCount)
+        assertEquals(0, thirdProgress.pendingParseCount)
+        assertEquals(
+            "the already persisted record is still deduplicated on the quarantine run",
+            1,
+            thirdProgress.replayedDuplicateCount
+        )
+        assertEquals(
+            "a completed run with no pending failure must clear the applied-through baseline",
+            0L,
+            prefs.parseFailureAppliedThroughVersion
+        )
+        assertEquals(110L, dao.getSyncState()!!.libraryVersion)
+        assertTrue(dao.items.containsKey("GOOD001"))
+        assertFalse(dao.items.containsKey("BROKEN1"))
+    }
+
+    @Test
+    fun syncLibrary_healedParseFailureCountsOnceWithoutDoubleCountingPersistedSiblings() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_PARSE_HEALED"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+        val versionsBody = """{"BROKEN1": 110, "GOOD001": 110}"""
+        val brokenBatch = """
+            [
+              {"key":"BROKEN1","version":110},
+              {"key":"GOOD001","version":110,"data":{"key":"GOOD001","version":110,"itemType":"journalArticle","title":"Healthy Sibling"}}
+            ]
+        """.trimIndent()
+        val healedBatch = """
+            [
+              {"key":"BROKEN1","version":110,"data":{"key":"BROKEN1","version":110,"itemType":"journalArticle","title":"Healed Record"}},
+              {"key":"GOOD001","version":110,"data":{"key":"GOOD001","version":110,"itemType":"journalArticle","title":"Healthy Sibling"}}
+            ]
+        """.trimIndent()
+
+        server.enqueue(jsonResponse(110, "[]"))
+        server.enqueue(emptyDeletedResponse(110))
+        server.enqueue(jsonResponse(110, versionsBody))
+        server.enqueue(jsonResponse(110, brokenBatch))
+        val first = repo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
+        assertEquals(1, first.papersChanged)
+        assertEquals(1, repo.syncProgress.value.pendingParseCount)
+        assertEquals(110L, prefs.parseFailureAppliedThroughVersion)
+
+        server.enqueue(jsonResponse(110, "[]"))
+        server.enqueue(emptyDeletedResponse(110))
+        server.enqueue(jsonResponse(110, versionsBody))
+        server.enqueue(jsonResponse(110, healedBatch))
+        val second = repo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
+
+        assertEquals("the healed record must count as the single new change", 1, second.papersChanged)
+        assertEquals(0, second.skippedParseCount)
+        val progress = repo.syncProgress.value
+        assertEquals(0, progress.pendingParseCount)
+        assertEquals(1, progress.replayedDuplicateCount)
+        assertEquals(0L, prefs.parseFailureAppliedThroughVersion)
+        assertTrue(prefs.parseFailureCounts.isEmpty())
+        assertEquals(110L, dao.getSyncState()!!.libraryVersion)
+        assertTrue(dao.items.containsKey("BROKEN1"))
+        assertTrue(dao.items.containsKey("GOOD001"))
+    }
+
+    @Test
     fun syncLibrary_topFirstPrefetchIgnoresMalformedRecordAndLeavesItToTheAuthoritativeBatches() = runBlocking {
         prefs.zoteroApiKey = "RO_KEY_TOP_FIRST"
         prefs.zoteroUserId = "123456"
@@ -3615,6 +3805,11 @@ class ZoteroSyncRepositoryTest {
             "Cancelling after a persisted batch must keep that batch's parse-failure count",
             mapOf("BROKEN1" to 1),
             prefs.parseFailureCounts
+        )
+        assertEquals(
+            "A cancelled run with a pending parse failure keeps this run's confirmed max version",
+            159L,
+            prefs.parseFailureAppliedThroughVersion
         )
     }
 

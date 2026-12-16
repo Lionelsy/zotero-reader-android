@@ -4,6 +4,7 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.domain.DownloadState
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -188,5 +189,57 @@ class SafMirrorStagingContractTest {
             SafMirrorStageAction.THROW_COPY_MISMATCH,
             safMirrorStageOutcomeAction(MirrorStageOutcome.CHECKSUM_MISMATCH)
         )
+    }
+
+    @Test
+    fun safPrefetchPublishesLocalCopyProgressAndConvergesToCachedOnSuccess() = runBlocking {
+        manager.progressStateIntervalMs = 0L
+        val attachment = pdfAttachment("KEY00001")
+        var stateDuringOpen: DownloadState? = null
+        manager.safDocumentAccess = fakeAccess(
+            bytes = freshBytes,
+            onOpen = { stateDuringOpen = manager.downloadStates.value["KEY00001"] }
+        )
+
+        val result = manager.ensureLocalMirrorForPrefetch(
+            attachment,
+            protectedAttachmentKeys = emptySet()
+        )
+
+        assertTrue("expected success, got ${result.exceptionOrNull()}", result.isSuccess)
+        val downloading = stateDuringOpen as? DownloadState.Downloading
+        assertTrue("SAF copy must publish Downloading while reading", downloading != null)
+        assertTrue(downloading!!.isLocalCopy)
+        assertEquals(freshBytes.size.toLong(), downloading.totalBytes)
+        assertEquals(0L, downloading.bytesRead)
+        val finalState = manager.downloadStates.value["KEY00001"]
+        assertTrue("SAF copy must end Cached, got $finalState", finalState is DownloadState.Cached)
+    }
+
+    @Test
+    fun safPrefetchPublishesLocalCopyProgressAndConvergesToIdleOnMismatch() = runBlocking {
+        manager.progressStateIntervalMs = 0L
+        val expectedMd5 = md5Of(cachedBytes)
+        val attachment = pdfAttachment("KEY00001").copy(md5 = expectedMd5)
+        var stateDuringOpen: DownloadState? = null
+        manager.safDocumentAccess = fakeAccess(
+            bytes = freshBytes,
+            onOpen = { stateDuringOpen = manager.downloadStates.value["KEY00001"] }
+        )
+
+        val result = manager.ensureLocalMirrorForPrefetch(
+            attachment,
+            protectedAttachmentKeys = emptySet()
+        )
+
+        assertTrue(
+            "expected the typed mismatch failure, got ${result.exceptionOrNull()}",
+            result.exceptionOrNull() is LocalMirrorCopyMismatchException
+        )
+        val downloading = stateDuringOpen as? DownloadState.Downloading
+        assertTrue("SAF copy must publish Downloading while reading", downloading != null)
+        assertTrue(downloading!!.isLocalCopy)
+        assertEquals(freshBytes.size.toLong(), downloading.totalBytes)
+        assertNull("a mismatching SAF copy must converge to Idle", manager.downloadStates.value["KEY00001"])
     }
 }

@@ -227,4 +227,69 @@ class DownloadWaitUiTest {
             pdfSwitchDownloadStatusText(targetLabel, null, null, false, chinese)
         )
     }
+
+    @Test
+    fun pdfSwitchDownloadStatusText_usesLocalCopyWordingForKnownAndUnknownTotalsInBothLanguages() {
+        val targetLabel = "PDF 2"
+        val known = DownloadState.Downloading("ATT2", 1_024L, 4_096L, isLocalCopy = true)
+        val unknown = DownloadState.Downloading("ATT2", 1_024L, -1L, isLocalCopy = true)
+
+        assertEquals(
+            "正在复制PDF 2到本地 · 1 KB / 4 KB",
+            pdfSwitchDownloadStatusText(targetLabel, known, null, false, chinese)
+        )
+        assertEquals(
+            "正在复制PDF 2到本地 · 1 KB",
+            pdfSwitchDownloadStatusText(targetLabel, unknown, null, true, chinese)
+        )
+        assertEquals(
+            "Copying PDF 2 locally · 1 KB / 4 KB",
+            pdfSwitchDownloadStatusText(targetLabel, known, null, false, english)
+        )
+        assertEquals(
+            "Copying PDF 2 locally · 1 KB",
+            pdfSwitchDownloadStatusText(targetLabel, unknown, null, true, english)
+        )
+    }
+
+    @Test
+    fun attachmentDownloadingStatusText_distinguishesLocalCopyFromRemoteDownloadInBothLanguages() {
+        val localKnown = DownloadState.Downloading("ATT2", 1_024L, 4_096L, isLocalCopy = true)
+        val localUnknown = DownloadState.Downloading("ATT2", 1_024L, -1L, isLocalCopy = true)
+        val remoteKnown = DownloadState.Downloading("ATT2", 1_024L, 4_096L, isLocalCopy = false)
+        val remoteUnknown = DownloadState.Downloading("ATT2", 1_024L, -1L, isLocalCopy = false)
+
+        assertEquals(
+            "正在复制本地文件 1 KB / 4 KB",
+            attachmentDownloadingStatusText(localKnown, chinese)
+        )
+        assertEquals(
+            "正在复制本地文件 1 KB…",
+            attachmentDownloadingStatusText(localUnknown, chinese)
+        )
+        assertEquals(
+            "Copying local file 1 KB / 4 KB",
+            attachmentDownloadingStatusText(localKnown, english)
+        )
+        assertEquals(
+            "Copying local file 1 KB…",
+            attachmentDownloadingStatusText(localUnknown, english)
+        )
+        assertEquals(
+            "正在下载 1 KB / 4 KB",
+            attachmentDownloadingStatusText(remoteKnown, chinese)
+        )
+        assertEquals(
+            "正在下载 1 KB…",
+            attachmentDownloadingStatusText(remoteUnknown, chinese)
+        )
+        assertEquals(
+            "Downloading 1 KB / 4 KB",
+            attachmentDownloadingStatusText(remoteKnown, english)
+        )
+        assertEquals(
+            "Downloading 1 KB…",
+            attachmentDownloadingStatusText(remoteUnknown, english)
+        )
+    }
 }

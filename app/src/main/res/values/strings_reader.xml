@@ -24,6 +24,7 @@
     <string name="reader_pdf_logic_error_password_protected">此 PDF 受密码保护，内置只读阅读器暂不支持解密</string>
     <string name="reader_pdf_picker_status_current">当前</string>
     <string name="reader_pdf_picker_status_downloading">下载中</string>
+    <string name="reader_pdf_picker_status_copying">复制中</string>
     <string name="reader_pdf_picker_status_failed">下载失败</string>
     <string name="reader_pdf_picker_status_last_read">上次第 %1$s 页</string>
     <string name="reader_pdf_picker_status_offline">已离线</string>
@@ -182,7 +183,11 @@
     <string name="reader_item_detail_downloading_total">正在下载 %1$s / %2$s</string>
     <string name="reader_item_detail_downloading">正在下载 %1$s…</string>
     <string name="reader_item_detail_downloading_percent">下载中 %1$s%%</string>
+    <string name="reader_item_detail_copying_local_total">正在复制本地文件 %1$s / %2$s</string>
+    <string name="reader_item_detail_copying_local">正在复制本地文件 %1$s…</string>
+    <string name="reader_item_detail_copying_local_percent">复制中 %1$s%%</string>
     <string name="reader_item_detail_cancel_download">取消下载</string>
+    <string name="reader_item_detail_cancel_copy">取消复制</string>
     <string name="reader_item_detail_cancel">取消</string>
     <string name="reader_item_detail_pdf_not_found">OneDrive 里找不到这个 PDF</string>
     <string name="reader_item_detail_download_failed">下载失败</string>

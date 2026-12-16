@@ -1334,6 +1334,13 @@ class AppPreferences internal constructor(
             generalStore.putString(KEY_PARSE_FAILURE_COUNTS, encodeFailureCounts(value))
         }
 
+    /** Highest applied version kept while a parse failure still pins the watermark. */
+    var parseFailureAppliedThroughVersion: Long
+        get() = generalStore.getLong(KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION, 0L)
+        set(value) {
+            generalStore.putLong(KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION, value.coerceAtLeast(0L))
+        }
+
     /**
      * True while the error in `sync_state.lastError` was left by an explicit "re-fetch everything"
      * that did not complete, so "Retry" can replay it as a full pull after the process that started
@@ -1719,6 +1726,8 @@ class AppPreferences internal constructor(
         private const val KEY_ZOTERO_USERNAME = "zotero_username"
         private const val KEY_ZOTERO_READ_ONLY_VERIFIED = "zotero_read_only_verified"
         private const val KEY_PARSE_FAILURE_COUNTS = "zotero_parse_failure_counts"
+        private const val KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION =
+            "zotero_parse_failure_applied_through_version"
         private const val KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH = "zotero_last_sync_failure_was_full_refetch"
         private const val KEY_ONEDRIVE_CLIENT_ID = "onedrive_client_id"
         private const val KEY_ONEDRIVE_BASE_PATH = "onedrive_base_path"

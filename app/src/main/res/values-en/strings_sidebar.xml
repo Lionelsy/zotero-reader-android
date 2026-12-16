@@ -131,6 +131,14 @@
         <item quantity="one">, skipped %1$s record that couldn\'t be parsed</item>
         <item quantity="other">, skipped %1$s records that couldn\'t be parsed</item>
     </plurals>
+    <plurals name="sidebar_sync_copy_pending_parse_suffix">
+        <item quantity="one">, %1$s record failed to parse and will be retried on the next sync</item>
+        <item quantity="other">, %1$s records failed to parse and will be retried on the next sync</item>
+    </plurals>
+    <plurals name="sidebar_sync_copy_completion_pending_parse">
+        <item quantity="one">%1$s record failed to parse and will be retried on the next sync</item>
+        <item quantity="other">%1$s records failed to parse and will be retried on the next sync</item>
+    </plurals>
     <plurals name="sidebar_sync_copy_retry_with_countdown">
         <item quantity="one">Retrying (attempt %1$s); resuming in %2$s second…</item>
         <item quantity="other">Retrying (attempt %1$s); resuming in %2$s seconds…</item>

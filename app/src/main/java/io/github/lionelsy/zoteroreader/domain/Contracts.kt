@@ -215,6 +215,10 @@ data class SyncProgress(
     val deletedCount: Int = 0,
     /** Records quarantined this run after repeated parse failures. */
     val skippedParseCount: Int = 0,
+    /** Records whose parse failed this run and will be retried on the next sync. */
+    val pendingParseCount: Int = 0,
+    /** Re-fetched records already applied in an earlier run, excluded from change counts. */
+    val replayedDuplicateCount: Int = 0,
     /** 0 while not retrying; 1..n while a retry backoff is in progress. */
     val retryAttempt: Int = 0,
     /** Whole seconds the current retry backoff will wait. */
@@ -519,7 +523,8 @@ sealed interface DownloadState {
     data class Downloading(
         val attachmentKey: String,
         val bytesRead: Long,
-        val totalBytes: Long
+        val totalBytes: Long,
+        val isLocalCopy: Boolean = false
     ) : DownloadState {
         val progress: Float?
             get() = if (totalBytes > 0L) (bytesRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else null

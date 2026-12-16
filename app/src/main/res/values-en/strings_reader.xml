@@ -27,6 +27,7 @@
     <string name="reader_pdf_logic_error_password_protected">This PDF is password-protected. The built-in read-only reader can\'t decrypt it yet.</string>
     <string name="reader_pdf_picker_status_current">Current</string>
     <string name="reader_pdf_picker_status_downloading">Downloading</string>
+    <string name="reader_pdf_picker_status_copying">Copying</string>
     <string name="reader_pdf_picker_status_failed">Download failed</string>
     <string name="reader_pdf_picker_status_last_read">Last read page %1$s</string>
     <string name="reader_pdf_picker_status_offline">Available offline</string>
@@ -188,7 +189,11 @@
     <string name="reader_item_detail_downloading_total">Downloading %1$s / %2$s</string>
     <string name="reader_item_detail_downloading">Downloading %1$s…</string>
     <string name="reader_item_detail_downloading_percent">Downloading %1$s%%</string>
+    <string name="reader_item_detail_copying_local_total">Copying local file %1$s / %2$s</string>
+    <string name="reader_item_detail_copying_local">Copying local file %1$s…</string>
+    <string name="reader_item_detail_copying_local_percent">Copying %1$s%%</string>
     <string name="reader_item_detail_cancel_download">Cancel download</string>
+    <string name="reader_item_detail_cancel_copy">Cancel copy</string>
     <string name="reader_item_detail_cancel">Cancel</string>
     <string name="reader_item_detail_pdf_not_found">This PDF wasn\'t found in OneDrive</string>
     <string name="reader_item_detail_download_failed">Download failed</string>

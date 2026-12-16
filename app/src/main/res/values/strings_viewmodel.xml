@@ -201,6 +201,8 @@
     <string name="viewmodel_pdf_switch_unnamed_target">另一个 PDF</string>
     <string name="viewmodel_pdf_switch_downloading_total">正在下载%1$s · %2$s / %3$s</string>
     <string name="viewmodel_pdf_switch_downloading">正在下载%1$s · %2$s</string>
+    <string name="viewmodel_pdf_switch_copying_local_total">正在复制%1$s到本地 · %2$s / %3$s</string>
+    <string name="viewmodel_pdf_switch_copying_local">正在复制%1$s到本地 · %2$s</string>
     <string name="viewmodel_pdf_switch_reading_local">正在读取本地副本%1$s…</string>
     <string name="viewmodel_pdf_switch_fetching_onedrive">正在从 OneDrive 获取%1$s…</string>
     <string name="viewmodel_pdf_switch_cancel">取消切换</string>

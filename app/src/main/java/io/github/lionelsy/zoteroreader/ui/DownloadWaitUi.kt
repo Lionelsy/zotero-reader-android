@@ -56,3 +56,19 @@ internal fun pdfSwitchDownloadStatusText(
         strings.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel)
     }
 }
+
+internal fun attachmentDownloadingStatusText(
+    downloadState: DownloadState.Downloading,
+    strings: AppStrings
+): String = if (downloadState.totalBytes > 0L) {
+    strings.format(
+        R.string.reader_item_detail_downloading_total,
+        formatBytes(downloadState.bytesRead),
+        formatBytes(downloadState.totalBytes)
+    )
+} else {
+    strings.format(
+        R.string.reader_item_detail_downloading,
+        formatBytes(downloadState.bytesRead)
+    )
+}
