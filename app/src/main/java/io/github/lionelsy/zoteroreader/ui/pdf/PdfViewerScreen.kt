@@ -523,6 +523,9 @@ fun PdfViewerScreen(
     var loadState by remember { mutableStateOf<PdfDocumentLoadState>(PdfDocumentLoadState.Loading) }
     val renderLifecycle = remember { PdfDocumentRenderLifecycle<PdfPageRenderer> { it.close() } }
     val activeRenderer = (loadState as? PdfDocumentLoadState.Ready)?.renderer
+    // Renderer whose initial landing scroll has finished. Progress may only be written while this
+    // is still the active renderer; every new renderer waits for its own scroll.
+    var settledInitialScrollRenderer by remember { mutableStateOf<PdfPageRenderer?>(null) }
 
     // Latest callbacks for safe flush in DisposableEffect.
     val latestOnPageChanged by rememberUpdatedState(onPageChanged)
@@ -647,6 +650,11 @@ fun PdfViewerScreen(
         splitNotesVisible = showNotesPane
     )
     val pageCount = activeRenderer?.pageCount ?: 0
+    val pageProgressPersistable = shouldPersistPdfProgress(
+        pageCount = pageCount,
+        activeRenderer = activeRenderer,
+        settledRenderer = settledInitialScrollRenderer
+    )
 
     // Row index under the vertical center: the page row in single-page mode, the spread row in
     // two-page mode. The row is mode-independent; only the mapping below depends on the spread.
@@ -715,6 +723,9 @@ fun PdfViewerScreen(
         val maxRow = if (effectiveTwoPageSpread) ((total + 1) / 2 - 1).coerceAtLeast(0) else (total - 1).coerceAtLeast(0)
         val targetRow = (if (effectiveTwoPageSpread) destinationPage / 2 else destinationPage).coerceIn(0, maxRow)
         listState.scrollToItem(targetRow)
+        // Only a completed scroll marks the renderer as settled; cancellation inside scrollToItem
+        // leaves progress persistence disabled.
+        settledInitialScrollRenderer = renderer
     }
 
     // Preserve the page when the effective spread mode flips (toggle, fold, or the split notes
@@ -742,9 +753,12 @@ fun PdfViewerScreen(
     // (every write invalidates all list/note flows behind the reader).
     var lastPersistedPage by remember(currentAttachment.key) { mutableIntStateOf(-1) }
     var lastPersistedTotal by remember(currentAttachment.key) { mutableIntStateOf(-1) }
-    LaunchedEffect(currentAttachment.key, currentPageIndex, pageCount) {
-        if (pageCount <= 0) return@LaunchedEffect
+    LaunchedEffect(currentAttachment.key, currentPageIndex, pageCount, pageProgressPersistable) {
+        if (!pageProgressPersistable) return@LaunchedEffect
         delay(PAGE_SAVE_DEBOUNCE_MS)
+        if (!shouldPersistPdfProgress(pageCount, activeRenderer, settledInitialScrollRenderer)) {
+            return@LaunchedEffect
+        }
         if (currentPageIndex == lastPersistedPage && pageCount == lastPersistedTotal) return@LaunchedEffect
         lastPersistedPage = currentPageIndex
         lastPersistedTotal = pageCount
@@ -759,6 +773,8 @@ fun PdfViewerScreen(
     // above is still pending, so the reopened document resumes exactly where reading stopped.
     val latestCurrentPage by rememberUpdatedState(currentPageIndex)
     val latestPageCount by rememberUpdatedState(pageCount)
+    val latestActiveRenderer by rememberUpdatedState(activeRenderer)
+    val latestSettledRenderer by rememberUpdatedState(settledInitialScrollRenderer)
     val flushCallbackForAttachment = remember(currentAttachment.key) { onPageChanged }
     DisposableEffect(
         PdfPageFlushKey(
@@ -771,8 +787,8 @@ fun PdfViewerScreen(
             flushLivePdfPage(
                 pageCount = latestPageCount,
                 currentPageIndex = latestCurrentPage,
-                activeRenderer = null,
-                settledRenderer = null,
+                activeRenderer = latestActiveRenderer,
+                settledRenderer = latestSettledRenderer,
                 onPageChanged = flushCallbackForAttachment
             )
         }
@@ -848,10 +864,12 @@ fun PdfViewerScreen(
             candidates = pdfCandidates,
             manualPair = manualBilingualPair
         )
-        val switchPage = resolveBilingualSwitchPage(
+        val switchPage = resolvePdfViewerSwitchPage(
             isProvenPair = isBilingualPair,
             sourcePageIndex = currentPageIndex,
             sourceTotalPages = pageCount,
+            activeRenderer = activeRenderer,
+            settledRenderer = settledInitialScrollRenderer,
             targetSavedPage = target.lastReadPage.coerceAtLeast(0)
         )
         if (switchPage.transfersPage) {
@@ -883,7 +901,7 @@ fun PdfViewerScreen(
         switchUiState.requestSwitch(target.key)
         // Flush the current page into the ViewModel session first: switching persists the source
         // attachment's progress from the live session, and the tap may arrive inside the debounce.
-        if (pageCount > 0) {
+        if (pageProgressPersistable) {
             latestOnPageChanged(currentPageIndex, pageCount)
         }
         onSwitchAttachmentWithPage?.invoke(target, pageIndex.coerceAtLeast(0))

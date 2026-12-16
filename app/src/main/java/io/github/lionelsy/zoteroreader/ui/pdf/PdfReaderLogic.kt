@@ -1168,7 +1168,7 @@ internal fun shouldPersistPdfProgress(
     pageCount: Int,
     activeRenderer: Any?,
     settledRenderer: Any?
-): Boolean = pageCount > 0
+): Boolean = pageCount > 0 && activeRenderer != null && activeRenderer === settledRenderer
 
 /**
  * Page the reader opens the target attachment on, and whether it must carry the current reading
@@ -1187,12 +1187,21 @@ internal fun resolvePdfViewerSwitchPage(
     return resolveBilingualSwitchPage(
         isProvenPair = isProvenPair,
         sourcePageIndex = sourcePageIndex,
-        sourceTotalPages = sourceTotalPages,
+        sourceTotalPages = if (
+            shouldPersistPdfProgress(sourceTotalPages, activeRenderer, settledRenderer)
+        ) {
+            sourceTotalPages
+        } else {
+            0
+        },
         targetSavedPage = targetSavedPage
     )
 }
 
-/** Flushes the live page through the attachment's frozen callback when the renderer had pages. */
+/**
+ * Flushes the live page through the attachment's frozen callback only once the renderer has
+ * pages and its initial landing scroll has settled.
+ */
 internal fun flushLivePdfPage(
     pageCount: Int,
     currentPageIndex: Int,
@@ -1200,7 +1209,7 @@ internal fun flushLivePdfPage(
     settledRenderer: Any?,
     onPageChanged: (Int, Int) -> Unit
 ) {
-    if (pageCount > 0) {
+    if (shouldPersistPdfProgress(pageCount, activeRenderer, settledRenderer)) {
         onPageChanged(currentPageIndex, pageCount)
     }
 }
