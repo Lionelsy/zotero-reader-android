@@ -1623,6 +1623,13 @@ class LibraryDatabaseAndQueryStressTest {
             return note
         }
 
+        override suspend fun getNoteVersionsByKeys(keys: List<String>): List<SyncedRecordKeyVersion> {
+            checkBindLimit(keys, "getNoteVersionsByKeys")
+            return keys.mapNotNull { key ->
+                notes[key]?.let { SyncedRecordKeyVersion(it.key, it.version) }
+            }
+        }
+
         override suspend fun getNoteHtmlChunk(noteKey: String, offset: Int, length: Int): String? {
             htmlChunkReadCalls++
             require(length <= 500_000) { "Chunk size too large for CursorWindow: $length" }
@@ -1793,6 +1800,15 @@ class LibraryDatabaseAndQueryStressTest {
         override suspend fun getItemsByKeys(keys: List<String>): List<ItemEntity> {
             checkBindLimit(keys, "getItemsByKeys")
             return keys.mapNotNull { items[it] }
+        }
+
+        override suspend fun getAnnotationVersionsByKeys(
+            keys: List<String>
+        ): List<SyncedRecordKeyVersion> {
+            checkBindLimit(keys, "getAnnotationVersionsByKeys")
+            return keys.mapNotNull { key ->
+                annotations[key]?.let { SyncedRecordKeyVersion(it.key, it.version) }
+            }
         }
 
         override suspend fun getAllActiveItems(): List<ItemEntity> =

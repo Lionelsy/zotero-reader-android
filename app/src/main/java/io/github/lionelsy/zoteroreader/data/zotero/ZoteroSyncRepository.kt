@@ -688,18 +688,59 @@ class ZoteroSyncRepository internal constructor(
                 // A re-fetched record at or below the applied-through baseline and not one of
                 // the records still pending repair was already persisted in an earlier run:
                 // it is written again (preserving local state) but must not count as a change.
+                // The version alone is not proof of persistence: an unidentified record that
+                // heals, or a same-version key in a batch a failed/cancelled run never reached,
+                // can sit below a baseline another record already advanced. Confirm that this
+                // record's row and version are already in the library before treating it as a
+                // replay.
                 val replayedBaseline = run.appliedThroughBaseline
-                fun isReplayedDuplicate(key: String, version: Long): Boolean =
+                val persistedItemVersions = if (replayedBaseline > 0L) {
+                    libraryDao.getItemsByKeysChunked(batch.items.map { it.key })
+                        .associate { it.key to it.version }
+                } else {
+                    emptyMap()
+                }
+                val persistedNoteVersions = if (replayedBaseline > 0L) {
+                    libraryDao.getNoteVersionsByKeysChunked(batch.notes.map { it.key })
+                        .associate { it.key to it.version }
+                } else {
+                    emptyMap()
+                }
+                val persistedAttachmentVersions = if (replayedBaseline > 0L) {
+                    libraryDao.getAttachmentsByKeysChunked(batch.attachments.map { it.key })
+                        .associate { it.key to it.version }
+                } else {
+                    emptyMap()
+                }
+                val persistedAnnotationVersions = if (replayedBaseline > 0L) {
+                    libraryDao.getAnnotationVersionsByKeysChunked(batch.annotations.map { it.key })
+                        .associate { it.key to it.version }
+                } else {
+                    emptyMap()
+                }
+                fun isReplayedDuplicate(
+                    key: String,
+                    version: Long,
+                    persistedVersion: Long?
+                ): Boolean =
                     replayedBaseline > 0L &&
                         version > 0L &&
                         version <= replayedBaseline &&
-                        key !in pendingParseKeysAtStart
-                val newItems = batch.items.filterNot { isReplayedDuplicate(it.key, it.version) }
-                val newNotes = batch.notes.filterNot { isReplayedDuplicate(it.key, it.version) }
-                val newAttachments =
-                    batch.attachments.filterNot { isReplayedDuplicate(it.key, it.version) }
-                val newAnnotations =
-                    batch.annotations.filterNot { isReplayedDuplicate(it.key, it.version) }
+                        key !in pendingParseKeysAtStart &&
+                        persistedVersion != null &&
+                        persistedVersion >= version
+                val newItems = batch.items.filterNot {
+                    isReplayedDuplicate(it.key, it.version, persistedItemVersions[it.key])
+                }
+                val newNotes = batch.notes.filterNot {
+                    isReplayedDuplicate(it.key, it.version, persistedNoteVersions[it.key])
+                }
+                val newAttachments = batch.attachments.filterNot {
+                    isReplayedDuplicate(it.key, it.version, persistedAttachmentVersions[it.key])
+                }
+                val newAnnotations = batch.annotations.filterNot {
+                    isReplayedDuplicate(it.key, it.version, persistedAnnotationVersions[it.key])
+                }
                 val replayedCount =
                     (batch.items.size - newItems.size) +
                         (batch.notes.size - newNotes.size) +
