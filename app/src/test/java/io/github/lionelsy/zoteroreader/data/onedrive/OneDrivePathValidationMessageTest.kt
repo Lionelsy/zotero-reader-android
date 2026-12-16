@@ -94,11 +94,22 @@ class OneDrivePathValidationMessageTest {
         attachmentKey: String,
         result: Result<File>,
         expected: String,
-        forbidden: List<String>
+        forbidden: List<String>,
+        expectedSettingsFix: Boolean = false
     ) {
         val failure = result.exceptionOrNull()
         assertNotNull("$language $case: expected a failure", failure)
         assertEquals("$language $case: failure message", expected, failure!!.message)
+        val safeFailure = failure as? SafeDownloadException
+        assertTrue(
+            "$language $case: expected a sanitized download failure, got ${failure?.javaClass?.name}",
+            safeFailure != null
+        )
+        assertEquals(
+            "$language $case: OneDrive base-path settings fact",
+            expectedSettingsFix,
+            safeFailure?.requiresOneDrivePathSettings
+        )
         val state = manager.downloadStates.value[attachmentKey]
         assertTrue("$language $case: expected DownloadState.Failed, got $state", state is DownloadState.Failed)
         val failed = state as DownloadState.Failed
@@ -181,7 +192,8 @@ class OneDrivePathValidationMessageTest {
                         attachmentKey = key,
                         result = result,
                         expected = strings[expectedResource],
-                        forbidden = listOf(forbidden)
+                        forbidden = listOf(forbidden),
+                        expectedSettingsFix = true
                     )
                 }
             }

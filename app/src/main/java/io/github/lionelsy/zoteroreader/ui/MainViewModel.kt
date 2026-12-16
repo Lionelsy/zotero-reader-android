@@ -681,14 +681,15 @@ internal fun detailPaneHostState(
  *    or OneDrive is not configured at all. A network or server failure while a token is refreshed
  *    has neither, and Settings cannot fix it.
  *  - [SafeDownloadException]: a download failure reduced to allowlisted text. A Graph 401 that
- *    survived a token refresh is the one case only Settings can fix; the flag says so.
+ *    survived a token refresh, or a failure that tells the user to correct the OneDrive base path,
+ *    is a case only Settings can fix; the flags say so.
  *  - [GraphUnauthorizedException]: that same refusal before it was sanitized.
  *
  * A local-folder failure is not decided here: it always routes to the folder picker instead.
  */
 internal fun attachmentFailureNeedsOneDriveSettings(error: Throwable?): Boolean = when (error) {
     is OneDriveAuthException -> error.requiresReauth || error.oauthError == "not_configured"
-    is SafeDownloadException -> error.requiresOneDriveSignIn
+    is SafeDownloadException -> error.requiresOneDriveSignIn || error.requiresOneDrivePathSettings
     is GraphUnauthorizedException -> true
     else -> false
 }

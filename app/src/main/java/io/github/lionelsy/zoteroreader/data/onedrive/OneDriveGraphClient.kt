@@ -108,7 +108,13 @@ internal enum class OneDrivePathError {
     INVALID_ATTACHMENT_KEY,
     EMPTY_FILENAME,
     INVALID_FILENAME_SEGMENT,
-    INVALID_ITEM_ID
+    INVALID_ITEM_ID;
+
+    /** True when the stored OneDrive base path in Settings is what the user must fix. */
+    val isOneDriveBasePathProblem: Boolean
+        get() = this == INVALID_PATH_CHARACTERS ||
+            this == EMPTY_BASE_PATH ||
+            this == PATH_TRAVERSAL_SEGMENT
 }
 
 /**
@@ -574,7 +580,8 @@ internal sealed interface GraphResolveResult {
     data class Error(
         val httpCode: Int?,
         val message: String,
-        val retryAfterSeconds: Long? = null
+        val retryAfterSeconds: Long? = null,
+        val pathError: OneDrivePathError? = null
     ) : GraphResolveResult
 }
 
@@ -740,7 +747,7 @@ class OneDriveGraphClient(
         val safeKey = try {
             OneDrivePathEncoder.validateAttachmentKey(attachment.key)
         } catch (e: InvalidOneDrivePathException) {
-            return GraphResolveResult.Error(null, e.userMessage(strings))
+            return GraphResolveResult.Error(null, e.userMessage(strings), pathError = e.reason)
         } catch (_: IllegalArgumentException) {
             return GraphResolveResult.Error(
                 null,
@@ -753,7 +760,7 @@ class OneDriveGraphClient(
             val directUrl = try {
                 buildDirectItemUrl(basePath, safeKey, normalizedFilename)
             } catch (e: InvalidOneDrivePathException) {
-                return GraphResolveResult.Error(null, e.userMessage(strings))
+                return GraphResolveResult.Error(null, e.userMessage(strings), pathError = e.reason)
             } catch (_: IllegalArgumentException) {
                 return GraphResolveResult.Error(
                     null,
@@ -779,7 +786,7 @@ class OneDriveGraphClient(
         val childrenUrl = try {
             buildChildrenUrl(basePath, safeKey)
         } catch (e: InvalidOneDrivePathException) {
-            return GraphResolveResult.Error(null, e.userMessage(strings))
+            return GraphResolveResult.Error(null, e.userMessage(strings), pathError = e.reason)
         } catch (_: IllegalArgumentException) {
             return GraphResolveResult.Error(
                 null,

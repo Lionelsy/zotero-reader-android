@@ -84,20 +84,28 @@ private fun isKeyFallbackName(candidateName: String, safeKey: String): Boolean {
  *
  * [requiresOneDriveSignIn] is the one fact the message used to be searched for: Graph refused the
  * request although the token had just been refreshed (HTTP 401), which only a new sign-in on the
- * Settings card fixes. It travels as a type so neither language's wording has to be matched.
+ * Settings card fixes. [requiresOneDrivePathSettings] carries the other: the failure tells the
+ * user to correct the OneDrive base path in Settings. They travel as types so neither language's
+ * wording has to be matched.
  */
 class SafeDownloadException(
     message: String,
-    val requiresOneDriveSignIn: Boolean = false
+    val requiresOneDriveSignIn: Boolean = false,
+    val requiresOneDrivePathSettings: Boolean = false
 ) : IOException(message), SafeUserMessageException
 
 /**
  * The failure a caller receives for [t] when [t] itself must not travel: allowlisted text only
- * ([message]), plus whether the Microsoft sign-in was the reason, copied over from the type of
- * [t] and never read from its text.
+ * ([message]), plus whether the Microsoft sign-in or the OneDrive base path in Settings was the
+ * reason, copied over from the type of [t] and never read from its text.
  */
 internal fun safeDownloadException(t: Throwable, message: String): SafeDownloadException =
-    SafeDownloadException(message, requiresOneDriveSignIn = t is GraphUnauthorizedException)
+    SafeDownloadException(
+        message,
+        requiresOneDriveSignIn = t is GraphUnauthorizedException,
+        requiresOneDrivePathSettings = t is InvalidOneDrivePathException &&
+            t.reason.isOneDriveBasePathProblem
+    )
 
 /**
  * Not-found / name-mismatch outcome whose [message] is already user-safe (contract §5.3).
@@ -3518,7 +3526,13 @@ class OneDriveFileManager internal constructor(
                             .ifBlank { strings[R.string.data_onedrive_file_resolve_failed] }
                     }
                     updateState(safeKey, DownloadState.Failed(safeKey, safeErrMsg, isNotFound = false))
-                    return Result.failure(SafeDownloadException(safeErrMsg))
+                    return Result.failure(
+                        SafeDownloadException(
+                            safeErrMsg,
+                            requiresOneDrivePathSettings =
+                                resolveResult.pathError?.isOneDriveBasePathProblem == true
+                        )
+                    )
                 }
             }
 

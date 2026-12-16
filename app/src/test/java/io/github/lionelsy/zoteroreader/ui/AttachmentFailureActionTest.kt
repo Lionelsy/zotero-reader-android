@@ -4,11 +4,13 @@ import io.github.lionelsy.zoteroreader.EnglishTestStrings
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.onedrive.GraphUnauthorizedException
+import io.github.lionelsy.zoteroreader.data.onedrive.InvalidOneDrivePathException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorAttachmentMissingException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorCopyMismatchException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorPermissionRevokedException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorUnavailableException
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthException
+import io.github.lionelsy.zoteroreader.data.onedrive.OneDrivePathError
 import io.github.lionelsy.zoteroreader.data.onedrive.SafeAttachmentNotFoundException
 import io.github.lionelsy.zoteroreader.data.onedrive.SafeDownloadException
 import io.github.lionelsy.zoteroreader.data.onedrive.safeDownloadException
@@ -168,6 +170,23 @@ class AttachmentFailureActionTest {
                 // The fallback text of an expired session; the exception itself passes through typed.
                 "data_onedrive_file_auth_failed_sign_in_again" ->
                     OneDriveAuthException(text, oauthError = "session_expired", requiresReauth = true)
+                // Base-path validation failures localized into messages that point at Settings:
+                // the typed path reason marks them as fixable there.
+                "data_onedrive_graph_invalid_path_characters" ->
+                    safeDownloadException(
+                        InvalidOneDrivePathException(OneDrivePathError.INVALID_PATH_CHARACTERS),
+                        text
+                    )
+                "data_onedrive_graph_empty_base_path" ->
+                    safeDownloadException(
+                        InvalidOneDrivePathException(OneDrivePathError.EMPTY_BASE_PATH),
+                        text
+                    )
+                "data_onedrive_graph_path_traversal_segment" ->
+                    safeDownloadException(
+                        InvalidOneDrivePathException(OneDrivePathError.PATH_TRAVERSAL_SEGMENT),
+                        text
+                    )
                 // Local-folder problems: typed as well, and routed to the folder picker instead of
                 // the OneDrive card, so the OneDrive decision must answer "no" for them.
                 "data_onedrive_file_local_folder_permission_revoked" ->
