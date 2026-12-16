@@ -125,6 +125,7 @@ import io.github.lionelsy.zoteroreader.ui.pdf.PdfPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.buildPdfPickerEntries
 import io.github.lionelsy.zoteroreader.ui.pdf.isBilingualPdf
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfDisplayFilename
+import io.github.lionelsy.zoteroreader.ui.pdf.pdfDisplayNames
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationPageIndex
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveBilingualPair
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
@@ -1411,6 +1412,10 @@ private fun PdfAttachmentsSection(
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
+    val strings = rememberAppStrings()
+    val displayNames = remember(pdfAttachments, strings) {
+        pdfDisplayNames(pdfAttachments, strings)
+    }
     val hasUncachedPdf = pdfAttachments.any { att -> att.key !in offlineAttachmentKeys }
     // The same pair the reader capsule/list uses, so the cards can mark its two sides. Automatic
     // detection is included; the stored row (when effective) wins over it.
@@ -1499,6 +1504,7 @@ private fun PdfAttachmentsSection(
             pdfAttachments.forEach { attachment ->
                 PdfAttachmentCard(
                     attachment = attachment,
+                    displayNameOverride = displayNames[attachment.key],
                     bilingualPair = bilingualPair,
                     pairSide = when {
                         pair.canToggle && pair.original?.key == attachment.key -> PdfPairSide.ORIGINAL
@@ -1531,6 +1537,8 @@ private fun PdfAttachmentsSection(
 @Composable
 private fun PdfAttachmentCard(
     attachment: AttachmentEntity,
+    /** Disambiguated row name when same-named PDFs share an item; null keeps the real filename. */
+    displayNameOverride: String? = null,
     bilingualPair: BilingualPairEntity? = null,
     /** Original / translation role in the effective pair; null for every other PDF. */
     pairSide: PdfPairSide? = null,
@@ -1566,6 +1574,7 @@ private fun PdfAttachmentCard(
         else -> 0L
     }
     val displayName = pdfDisplayFilename(attachment, strings)
+    val resolvedDisplayName = displayNameOverride ?: displayName
     // Roles come from the stored pair only; a one-sided/none row leaves both false.
     val isOriginalSide = bilingualPair?.originalAttachmentKey == attachment.key
     val isTranslationSide = bilingualPair?.bilingualAttachmentKey == attachment.key
@@ -1737,7 +1746,7 @@ private fun PdfAttachmentCard(
                     Spacer(modifier = Modifier.height(4.dp))
 
                     Text(
-                        text = displayName,
+                        text = resolvedDisplayName,
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                         color = colors.onSurface,
                         maxLines = 1,

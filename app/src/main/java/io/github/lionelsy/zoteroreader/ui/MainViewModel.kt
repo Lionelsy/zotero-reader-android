@@ -1650,7 +1650,8 @@ class MainViewModel(
      * failed with [LocalMirrorCopyMismatchException]; the dialog is the only thing that consumes
      * it, so prefetch and cache paths can never trigger the prompt.
      */
-    private val _localCopyMismatchPrompt = MutableStateFlow<LocalCopyMismatchPrompt?>(null)
+    private val _localCopyMismatchPrompt: MutableStateFlow<LocalCopyMismatchPrompt?>
+        get() = pointers.localCopyMismatchPrompt
     val localCopyMismatchPrompt: StateFlow<LocalCopyMismatchPrompt?> =
         _localCopyMismatchPrompt.asStateFlow()
 
@@ -4012,8 +4013,8 @@ class MainViewModel(
     // Manual update check (Settings only; nothing triggers it on its own)
     // -------------------------------------------------------------------------
 
-    private val _updateCheck = MutableStateFlow<UpdateCheckUiState>(UpdateCheckUiState.Idle)
-    val updateCheck: StateFlow<UpdateCheckUiState> = _updateCheck.asStateFlow()
+    private val updateCheckHolder = UpdateCheckStateHolder()
+    val updateCheck: StateFlow<UpdateCheckUiState> = updateCheckHolder.updateCheck
 
     /** The page that lists the releases; safe to open whether or not a check has run. */
     val releasesPageUrl: String
@@ -4025,16 +4026,15 @@ class MainViewModel(
      * quota: a second tap while one is running does nothing.
      */
     fun checkForUpdates() {
-        if (_updateCheck.value is UpdateCheckUiState.Checking) return
-        _updateCheck.value = UpdateCheckUiState.Checking
+        if (!updateCheckHolder.tryStart()) return
         viewModelScope.launch(safeCoroutineHandler) {
-            _updateCheck.value = try {
-                toUpdateCheckUiState(deps.appUpdates.checkForUpdate())
+            try {
+                updateCheckHolder.complete(deps.appUpdates.checkForUpdate())
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (unexpected: Exception) {
                 // The card must never be left saying "checking": whatever this was, it is a failed check.
-                UpdateCheckUiState.Failed(AppUpdateCheckFailure.UNEXPECTED, unexpected.javaClass.simpleName)
+                updateCheckHolder.failUnexpected(unexpected.javaClass.simpleName)
             }
         }
     }

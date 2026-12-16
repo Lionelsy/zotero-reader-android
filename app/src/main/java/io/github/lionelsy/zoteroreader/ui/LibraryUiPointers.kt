@@ -33,6 +33,7 @@ internal class LibraryUiPointers(
     val openNoteLoading = MutableStateFlow<NoteLoadingTarget?>(null)
     val prefetchState = MutableStateFlow<CollectionPrefetchState?>(null)
     val keyValidation = MutableStateFlow<ZoteroKeyValidationUiState>(ZoteroKeyValidationUiState.Idle)
+    val localCopyMismatchPrompt = MutableStateFlow<LocalCopyMismatchPrompt?>(null)
     val oneDriveAuthBrowserLabel = MutableStateFlow<String?>(null)
     val sortOrderState = SortOrderState(initialSortOrder, persistSortOrder)
     val sortOrder: MutableStateFlow<ItemSortOrder> get() = sortOrderState.mutableState
@@ -67,6 +68,7 @@ internal class LibraryUiPointers(
         selectedItemKey.value = null
         openNoteTarget.value = null
         openNoteLoading.value = null
+        localCopyMismatchPrompt.value = null
         // There is no failed attempt to replay after the library was wiped.
         lastRequestedFullSync = null
     }
@@ -85,6 +87,7 @@ internal class LibraryUiPointers(
         failedPdfSwitchKeys.value = emptySet()
         prefetchState.value = null
         keyValidation.value = ZoteroKeyValidationUiState.Idle
+        localCopyMismatchPrompt.value = null
         oneDriveAuthBrowserLabel.value = null
         selectedItemKey.value = null
         openNoteTarget.value = null

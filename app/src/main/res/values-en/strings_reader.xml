@@ -32,6 +32,7 @@
     <string name="reader_pdf_picker_status_last_read">Last read page %1$s</string>
     <string name="reader_pdf_picker_status_offline">Available offline</string>
     <string name="reader_pdf_picker_missing_filename">(attachment %1$s has no filename)</string>
+    <string name="reader_pdf_picker_disambiguated_name">%2$s · %1$s</string>
     <string name="reader_pdf_picker_pair_original">Original</string>
     <string name="reader_pdf_picker_pair_translation">Bilingual translation</string>
     <string name="reader_bilingual_pair_set_original">Set as bilingual pair original</string>

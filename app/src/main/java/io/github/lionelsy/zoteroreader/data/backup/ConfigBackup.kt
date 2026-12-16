@@ -17,6 +17,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.nio.ByteBuffer
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
@@ -423,7 +426,23 @@ object ConfigBackupManager {
             plaintext.fill(0)
         }
         val payload = try {
+            val root = json.parseToJsonElement(text)
+            if (root is JsonObject) {
+                val schemaVersion = root["schemaVersion"]
+                if (schemaVersion == null || schemaVersion is JsonNull) {
+                    throw ConfigBackupException(strings[R.string.settings_backup_schema_missing])
+                }
+                val appPackage = root["appPackage"]
+                if (appPackage == null || appPackage is JsonNull) {
+                    throw ConfigBackupException(strings[R.string.settings_backup_package_missing])
+                }
+                if (appPackage is JsonPrimitive && appPackage.isString && appPackage.content.isBlank()) {
+                    throw ConfigBackupException(strings[R.string.settings_backup_package_missing])
+                }
+            }
             json.decodeFromString<ConfigBackupPayload>(text)
+        } catch (e: ConfigBackupException) {
+            throw e
         } catch (e: SerializationException) {
             throw ConfigBackupException(strings[R.string.settings_backup_unparsable], e)
         } catch (e: IllegalArgumentException) {
@@ -569,7 +588,10 @@ object ConfigBackupManager {
                 strings.format(R.string.settings_backup_schema_unsupported, payload.schemaVersion)
             )
         }
-        if (payload.appPackage.isNotBlank() && payload.appPackage != APP_PACKAGE) {
+        if (payload.appPackage.isBlank()) {
+            throw ConfigBackupException(strings[R.string.settings_backup_package_missing])
+        }
+        if (payload.appPackage != APP_PACKAGE) {
             throw ConfigBackupException(strings[R.string.settings_backup_foreign_package])
         }
         // The export writes an item only when it has a read time and an attachment only when it has

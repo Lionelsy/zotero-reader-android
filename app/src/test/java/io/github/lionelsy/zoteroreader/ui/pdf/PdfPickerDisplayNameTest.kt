@@ -1,5 +1,6 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
+import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import org.junit.Assert.assertEquals
@@ -83,5 +84,90 @@ class PdfPickerDisplayNameTest {
 
         assertEquals(expected, forward.map { it.attachment.key to it.displayName })
         assertEquals(expected, reversed.map { it.attachment.key to it.displayName })
+    }
+
+    @Test
+    fun uniqueFilenamesBlankPlaceholdersAndFilteredRowsKeepTheExistingNames() {
+        val unique = pdfAttachment("UNIQ1234", "Unique.pdf")
+        val blankTrim = pdfAttachment("BLANK1111", "   ")
+        val blankEmpty = pdfAttachment("BLANK2222", "")
+        val deletedSameName = pdfAttachment("DEAD0000", "Unique.pdf").copy(isDeleted = true)
+        val nonPdfSameName = AttachmentEntity(
+            key = "EPUB0000",
+            filename = "Unique.pdf",
+            contentType = "application/epub+zip"
+        )
+
+        val entries = buildPdfPickerEntries(
+            currentAttachment = null,
+            candidates = listOf(unique, blankTrim, blankEmpty, deletedSameName, nonPdfSameName),
+            strings = strings
+        )
+
+        assertEquals(3, entries.size)
+        val names = entries.associate { it.attachment.key to it.displayName }
+        assertEquals("Unique.pdf", names["UNIQ1234"])
+        assertEquals(
+            strings.format(R.string.reader_pdf_picker_missing_filename, "BLANK1111"),
+            names["BLANK1111"]
+        )
+        assertEquals(
+            strings.format(R.string.reader_pdf_picker_missing_filename, "BLANK2222"),
+            names["BLANK2222"]
+        )
+    }
+
+    @Test
+    fun filenamesDifferingOnlyByCaseOrWhitespaceCountAsTheSameName() {
+        val entries = buildPdfPickerEntries(
+            currentAttachment = null,
+            candidates = listOf(
+                pdfAttachment("AAAA1111", "Paper.pdf"),
+                pdfAttachment("BBBB2222", "  paper.PDF ")
+            ),
+            strings = strings
+        ).associateBy { it.attachment.key }
+
+        assertEquals("1111 · Paper.pdf", entries.getValue("AAAA1111").displayName)
+        assertEquals("2222 · paper.PDF", entries.getValue("BBBB2222").displayName)
+    }
+
+    @Test
+    fun collidingShortKeySuffixesGrowUntilUniqueInKeyOrder() {
+        val entries = buildPdfPickerEntries(
+            currentAttachment = null,
+            candidates = listOf(
+                pdfAttachment("BBBB1234", "Paper.pdf"),
+                pdfAttachment("AAAA1234", "Paper.pdf")
+            ),
+            strings = strings
+        )
+
+        assertEquals(
+            listOf("A1234 · Paper.pdf", "B1234 · Paper.pdf"),
+            entries.map { it.displayName }
+        )
+        assertEquals(
+            listOf("AAAA1234", "BBBB1234"),
+            entries.map { it.attachment.key }
+        )
+    }
+
+    @Test
+    fun pdfDisplayNamesIsTheSameMappingPickerAndDetailRowsUse() {
+        val candidates = listOf(
+            pdfAttachment("ABCD1234", "Paper.pdf"),
+            pdfAttachment("WXYZ5678", "Paper.pdf"),
+            pdfAttachment("UNIQ9999", "Unique.pdf")
+        )
+
+        val entries = buildPdfPickerEntries(null, candidates, strings = strings)
+        val names = pdfDisplayNames(candidates, strings)
+
+        assertEquals(names, entries.associate { it.attachment.key to it.displayName })
+        assertEquals(names, pdfDisplayNames(candidates.reversed(), strings))
+        assertEquals("1234 · Paper.pdf", names["ABCD1234"])
+        assertEquals("5678 · Paper.pdf", names["WXYZ5678"])
+        assertEquals("Unique.pdf", names["UNIQ9999"])
     }
 }

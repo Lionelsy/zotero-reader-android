@@ -527,6 +527,9 @@ fun SettingsScreen(
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showClearCredentialsDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
+    var pendingSettingsConfirmation by rememberSaveable {
+        mutableStateOf<SettingsConfirmationAction?>(null)
+    }
 
     // The system owns this choice (Android 13+: LocaleManager.applicationLocales), so it is not
     // in AppPreferences and not in a config backup. Reading it from this Activity's context means
@@ -1236,7 +1239,10 @@ fun SettingsScreen(
                                         if (hasEverSynced) {
                                             ZoteroRefetchBlock(
                                                 enabled = !syncProgress.isRunning && !busy,
-                                                onSyncFull = onSyncFull,
+                                                onRequestRefetchAll = {
+                                                    pendingSettingsConfirmation =
+                                                        SettingsConfirmationAction.REFETCH_ALL
+                                                },
                                                 hintMaxLines = 3,
                                                 modifier = Modifier.fillMaxWidth()
                                             )
@@ -1256,7 +1262,10 @@ fun SettingsScreen(
                                         )
                                         ZoteroRefetchBlock(
                                             enabled = !syncProgress.isRunning && !busy,
-                                            onSyncFull = onSyncFull,
+                                            onRequestRefetchAll = {
+                                                pendingSettingsConfirmation =
+                                                    SettingsConfirmationAction.REFETCH_ALL
+                                            },
                                             hintMaxLines = 2,
                                             modifier = Modifier.weight(0.45f),
                                             horizontalAlignment = Alignment.End
@@ -1398,7 +1407,10 @@ fun SettingsScreen(
                                                     modifier = Modifier.weight(1f)
                                                 )
                                                 TextButton(
-                                                    onClick = onSignOutOneDrive,
+                                                    onClick = {
+                                                        pendingSettingsConfirmation =
+                                                            SettingsConfirmationAction.SIGN_OUT_ONEDRIVE
+                                                    },
                                                     enabled = !busy
                                                 ) {
                                                     Text(
@@ -1429,7 +1441,13 @@ fun SettingsScreen(
                                                 scopeBadge()
                                             }
 
-                                            TextButton(onClick = onSignOutOneDrive, enabled = !busy) {
+                                            TextButton(
+                                                onClick = {
+                                                    pendingSettingsConfirmation =
+                                                        SettingsConfirmationAction.SIGN_OUT_ONEDRIVE
+                                                },
+                                                enabled = !busy
+                                            ) {
                                                 Text(
                                                     text = signOutLabel,
                                                     style = signOutStyle,
@@ -2679,6 +2697,73 @@ fun SettingsScreen(
         )
     }
 
+    // Confirmation for "Re-fetch all" and "Sign out of OneDrive": the button only opens this
+    // dialog, and the action runs once the user confirms. Cancelling or backing out changes
+    // nothing; a sync/clear starting while it is open disables only the confirm button.
+    val settingsConfirmation = SettingsConfirmationState(pending = pendingSettingsConfirmation)
+    settingsConfirmation.pending?.let { action ->
+        val isSignOut = action == SettingsConfirmationAction.SIGN_OUT_ONEDRIVE
+        val title = stringResource(
+            if (isSignOut) R.string.settings_sign_out_confirm_title
+            else R.string.settings_refetch_all_confirm_title
+        )
+        val message = stringResource(
+            if (isSignOut) R.string.settings_sign_out_confirm_message
+            else R.string.settings_refetch_all_confirm_message
+        )
+        val confirmLabel = stringResource(
+            if (isSignOut) R.string.settings_sign_out_confirm_action
+            else R.string.settings_refetch_all_confirm_action
+        )
+        AlertDialog(
+            onDismissRequest = {
+                pendingSettingsConfirmation = settingsConfirmation.cancel().pending
+            },
+            title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+            text = {
+                // The message must stay scrollable at 200% font instead of clipping the buttons.
+                Box(
+                    modifier = Modifier
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingSettingsConfirmation = settingsConfirmation.confirmAndRun(
+                            enabled = !busy,
+                            onRefetchAll = onSyncFull,
+                            onSignOutOneDrive = onSignOutOneDrive
+                        ).pending
+                    },
+                    enabled = !busy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isSignOut) colors.error else colors.primary,
+                        contentColor = if (isSignOut) colors.onError else colors.onPrimary
+                    )
+                ) {
+                    Text(confirmLabel)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingSettingsConfirmation = settingsConfirmation.cancel().pending
+                    }
+                ) {
+                    Text(stringResource(R.string.settings_confirmation_cancel))
+                }
+            }
+        )
+    }
+
     // Offline privacy policy. The body comes from a packaged asset; the summary is only a fallback
     // if packaging ever drops the file, so the entry never opens an empty screen or a web URL.
     if (showPrivacyPolicy) {
@@ -3552,11 +3637,14 @@ private fun ZoteroSyncCounts(
     }
 }
 
-/** Right half of the sync footer: the full re-fetch action and its hint. */
+/**
+ * Right half of the sync footer: the full re-fetch action and its hint. The button only asks for
+ * confirmation; the screen runs [onSyncFull] after the user confirms the dialog.
+ */
 @Composable
 private fun ZoteroRefetchBlock(
     enabled: Boolean,
-    onSyncFull: () -> Unit,
+    onRequestRefetchAll: () -> Unit,
     hintMaxLines: Int,
     modifier: Modifier = Modifier,
     horizontalAlignment: Alignment.Horizontal = Alignment.Start
@@ -3564,7 +3652,7 @@ private fun ZoteroRefetchBlock(
     val colors = MaterialTheme.colorScheme
     Column(modifier = modifier, horizontalAlignment = horizontalAlignment) {
         TextButton(
-            onClick = onSyncFull,
+            onClick = onRequestRefetchAll,
             enabled = enabled
         ) {
             Text(

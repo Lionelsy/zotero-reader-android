@@ -49,6 +49,8 @@
     <string name="settings_backup_unparsable_invalid_payload">The backup contents couldn\'t be parsed and may not be a configuration backup from this app</string>
     <string name="settings_backup_progress_invalid">The reading progress in the backup is invalid and may not come from a backup exported by this app</string>
     <string name="settings_backup_schema_unsupported">Unsupported backup version (%1$s)</string>
+    <string name="settings_backup_schema_missing">This backup is missing its version number and can\'t be imported</string>
+    <string name="settings_backup_package_missing">This backup is missing its app package name and can\'t be imported</string>
     <string name="settings_backup_foreign_package">This backup is from another app and can\'t be imported</string>
     <string name="settings_backup_zotero_key_length_invalid">Unexpected Zotero API key length</string>
     <string name="settings_backup_one_drive_token_length_invalid">Unexpected OneDrive sign-in token length</string>
@@ -326,4 +328,13 @@
     <string name="settings_update_state_failed_no_release">No stable release has been published on GitHub yet.</string>
     <string name="settings_update_state_failed_server">GitHub is not responding as expected right now (%1$s). Try again later, or open the releases page.</string>
     <string name="settings_update_state_failed_unexpected">GitHub returned something this app could not read (%1$s). Open the releases page to look yourself.</string>
+
+    <!-- Confirmation dialogs for "Re-fetch all" and "Sign out of OneDrive" on the Settings screen. -->
+    <string name="settings_refetch_all_confirm_title">Re-fetch all items?</string>
+    <string name="settings_refetch_all_confirm_message">All item, note, and attachment information will be fetched again. This takes longer and uses more data than an incremental sync.</string>
+    <string name="settings_refetch_all_confirm_action">Re-fetch all</string>
+    <string name="settings_sign_out_confirm_title">Sign out of OneDrive?</string>
+    <string name="settings_sign_out_confirm_message">After signing out, you will need to sign in again to download PDFs from the cloud. Your local library, notes, and downloaded PDF cache will be kept.</string>
+    <string name="settings_sign_out_confirm_action">Sign out</string>
+    <string name="settings_confirmation_cancel">Cancel</string>
 </resources>

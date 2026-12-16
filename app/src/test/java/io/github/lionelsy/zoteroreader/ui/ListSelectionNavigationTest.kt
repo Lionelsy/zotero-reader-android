@@ -22,12 +22,12 @@ import org.junit.Test
  *    keep the search term whose results were on screen before;
  *  - a sidebar view switch keeps the term, which is meant to apply to the view selected next.
  *
- * The chip jump is also exercised through the production search pipeline: the typed term is what
- * the debounce turns into the applied term, and after the jump the applied term must be empty at
- * once and must never be replaced by a term that was still waiting for its debounce window.
- *
- * Which callback reaches which action is pinned by `QueryListWiringTest`: a `MainViewModel` cannot
- * be constructed on the JVM (it needs the Application and starts collecting in `init`).
+ * The debounce half drives the pure selection transform and `applySearchDebounce` with a local
+ * `MutableStateFlow` standing in for the debounced query: it writes `jumped.searchQuery` back to
+ * the flow, so it proves the applied term is cleared at once and a term still inside the window
+ * never arrives. It does not exercise the production ViewModel wiring; the callback that reaches
+ * `afterSelectingFilter` is pinned by `QueryListWiringTest`, because a `MainViewModel` cannot be
+ * constructed on the JVM (it needs the Application and starts collecting in `init`).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ListSelectionNavigationTest {
@@ -116,7 +116,7 @@ class ListSelectionNavigationTest {
     }
 
     @Test
-    fun afterAChipJumpTheListResolvesToTheTappedViewAndAPendingTermNeverArrives() = runTest {
+    fun aChipJumpClearsTheAppliedTermAndNeverLetsThePendingDebouncedTermArrive() = runTest {
         val typed = MutableStateFlow("")
         val applied = mutableListOf<String>()
         backgroundScope.launch {
