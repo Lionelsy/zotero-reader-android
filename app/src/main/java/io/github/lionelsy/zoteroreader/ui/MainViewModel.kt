@@ -3241,6 +3241,7 @@ class MainViewModel(
     }
 
     fun togglePdfNightInvert(enabled: Boolean) {
+        if (rejectWhileBusy()) return
         deps.prefs.pdfNightInvert = enabled
     }
 
@@ -4254,10 +4255,12 @@ class MainViewModel(
     }
 
     fun setShowAutoTags(enabled: Boolean) {
+        if (rejectWhileBusy()) return
         deps.prefs.showAutoTags = enabled
     }
 
     fun setSecureScreenEnabled(enabled: Boolean) {
+        if (rejectWhileBusy()) return
         deps.prefs.secureScreenEnabled = enabled
     }
 

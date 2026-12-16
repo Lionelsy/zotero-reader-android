@@ -1952,7 +1952,8 @@ fun SettingsScreen(
                             title = stringResource(R.string.settings_pref_night_invert_title),
                             subtitle = stringResource(R.string.settings_pref_night_invert_subtitle),
                             checked = settings.pdfNightInvert,
-                            onCheckedChange = onTogglePdfNightInvert
+                            onCheckedChange = onTogglePdfNightInvert,
+                            enabled = !busy
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -1961,7 +1962,8 @@ fun SettingsScreen(
                             title = stringResource(R.string.settings_pref_auto_tags_title),
                             subtitle = stringResource(R.string.settings_pref_auto_tags_subtitle),
                             checked = settings.showAutoTags,
-                            onCheckedChange = onToggleShowAutoTags
+                            onCheckedChange = onToggleShowAutoTags,
+                            enabled = !busy
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -1979,7 +1981,8 @@ fun SettingsScreen(
                                     }
                                     applyWindowSecureFlag(context, enabled)
                                 }
-                            }
+                            },
+                            enabled = !busy
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -3063,14 +3066,15 @@ private fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true
 ) {
     val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .clickable { onCheckedChange(!checked) }
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -3090,6 +3094,7 @@ private fun SettingsSwitchRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = colors.onPrimary,
                 checkedTrackColor = colors.primary

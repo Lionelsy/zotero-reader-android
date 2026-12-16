@@ -131,7 +131,10 @@ class ConfigBackupWriteGateInstrumentedTest {
         val oneDriveClientId: String?,
         val oneDriveBasePath: String,
         val localStorageMirrorPath: String,
-        val oneDriveSignInAttemptAt: Long
+        val oneDriveSignInAttemptAt: Long,
+        val pdfNightInvert: Boolean,
+        val showAutoTags: Boolean,
+        val secureScreenEnabled: Boolean
     )
 
     private fun snapshotPrefs(): PrefsSnapshot = PrefsSnapshot(
@@ -142,7 +145,10 @@ class ConfigBackupWriteGateInstrumentedTest {
         oneDriveClientId = app.prefs.oneDriveClientId,
         oneDriveBasePath = app.prefs.oneDriveBasePath,
         localStorageMirrorPath = app.prefs.localStorageMirrorPath,
-        oneDriveSignInAttemptAt = app.prefs.oneDriveSignInAttemptAt
+        oneDriveSignInAttemptAt = app.prefs.oneDriveSignInAttemptAt,
+        pdfNightInvert = app.prefs.pdfNightInvert,
+        showAutoTags = app.prefs.showAutoTags,
+        secureScreenEnabled = app.prefs.secureScreenEnabled
     )
 
     private suspend fun expectSnackbar(viewModel: MainViewModel, expected: String) {
@@ -230,6 +236,15 @@ class ConfigBackupWriteGateInstrumentedTest {
                 clearingBefore,
                 viewModel.isClearingAllData.value
             )
+
+            viewModel.togglePdfNightInvert(!before.pdfNightInvert)
+            expectSnackbar(viewModel, expected)
+
+            viewModel.setShowAutoTags(!before.showAutoTags)
+            expectSnackbar(viewModel, expected)
+
+            viewModel.setSecureScreenEnabled(!before.secureScreenEnabled)
+            expectSnackbar(viewModel, expected)
 
             assertEquals("blocked actions must leave every preference untouched", before, snapshotPrefs())
 
