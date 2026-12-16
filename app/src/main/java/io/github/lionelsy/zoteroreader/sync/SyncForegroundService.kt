@@ -48,11 +48,16 @@ class SyncForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = application as ZoteroOdApplication
+        if (resolveSyncServiceCommand(intent?.action) == SyncServiceCommand.CANCEL) {
+            app.syncController.cancel()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         // Re-register the channel on every start. Creating an existing channel id updates its
         // stored name and description, so after a language change (system or per-app) the
         // notification settings page stops showing the previous language from onCreate time.
         createChannel()
-        val app = application as ZoteroOdApplication
         startForegroundCompat(buildNotification(app.zoteroSync.syncProgress.value))
         observerJob?.cancel()
         observerJob = serviceScope.launch {
@@ -92,7 +97,8 @@ class SyncForegroundService : Service() {
      */
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
     override fun onTimeout(startId: Int, fgsType: Int) {
-        (application as? ZoteroOdApplication)?.syncController?.cancel()
+        (application as? ZoteroOdApplication)?.syncController
+            ?.requestCancel(SyncCancelReason.SYSTEM_TIMEOUT)
         stopSelf(startId)
     }
 
@@ -116,6 +122,13 @@ class SyncForegroundService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val cancelSync = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, SyncForegroundService::class.java)
+                .setAction(SyncNotificationModel.ACTION_CANCEL_SYNC),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val model = SyncNotificationModel.from(progress, ResourceAppStrings(resources))
         return NotificationCompat.Builder(this, SyncNotificationChannelRegistrar.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_sync)
@@ -129,6 +142,7 @@ class SyncForegroundService : Service() {
                 }
             }
             .setContentIntent(openApp)
+            .addAction(0, model.cancelActionLabel, cancelSync)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)

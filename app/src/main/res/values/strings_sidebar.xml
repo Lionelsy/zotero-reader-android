@@ -215,6 +215,7 @@
     <string name="sidebar_list_action_retry">重试</string>
     <!-- Only on the error of an unfinished "re-fetch everything": drops the reminder of it. -->
     <string name="sidebar_list_action_abandon_refetch">放弃重拉</string>
+    <string name="sidebar_list_action_cancel_sync">取消同步</string>
     <string name="sidebar_list_prefetch_progress">离线缓存「%1$s」 %2$s/%3$s</string>
     <string name="sidebar_list_action_cancel_prefetch">取消</string>
     <string name="sidebar_list_item_unread">未读</string>

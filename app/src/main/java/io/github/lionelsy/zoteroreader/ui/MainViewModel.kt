@@ -2149,6 +2149,7 @@ class MainViewModel(
 
     init {
         observeCacheNotices()
+        observeSyncCancellationNotices()
         observeOAuthCallbackResults()
         observeClearAllWipe()
         restoreOneDriveSignInPendingState()
@@ -2171,6 +2172,18 @@ class MainViewModel(
         val source = deps.oneDriveFiles as? CacheNoticeSource ?: return
         viewModelScope.launch(safeCoroutineHandler) {
             relayCacheNotices(source, snackbarQueue, deps.strings)
+        }
+    }
+
+    private fun observeSyncCancellationNotices() {
+        val source = application.syncController
+        viewModelScope.launch(safeCoroutineHandler) {
+            relaySyncCancellationNotices(
+                source = source,
+                queue = snackbarQueue,
+                strings = deps.strings,
+                isClearingAllData = { isClearingAllData.value }
+            )
         }
     }
 
@@ -3853,7 +3866,13 @@ class MainViewModel(
         // result to show the in-app snackbar; leaving the Activity cancels the waiter, not the
         // sync (the foreground service keeps the process alive and the repository checkpoints).
         viewModelScope.launch(safeCoroutineHandler) {
-            val result = runCatching { deferred.await() }.getOrElse { return@launch }
+            val result = try {
+                deferred.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
             result.onSuccess {
                 if (isStaleClearEpoch(startedEpoch)) return@onSuccess
                 emitSnackbar(
@@ -3883,6 +3902,16 @@ class MainViewModel(
                 }
             }
         }
+    }
+
+    /**
+     * Stops the running sync from the in-app strip or the notification action. Refused while a
+     * clear-all is in progress, because the wipe already cancels and joins the sync itself. Not a
+     * write, so this deliberately does not pass through [WriteOperationGate].
+     */
+    fun cancelSync() {
+        if (isClearingAllData.value) return
+        application.syncController.cancel()
     }
 
     /**

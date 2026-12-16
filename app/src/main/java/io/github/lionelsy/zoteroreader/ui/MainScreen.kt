@@ -709,6 +709,7 @@ fun MainScreen(
                 // The persistent error strip retries the FAILED run's mode, not a fresh
                 // incremental pull; the top bar / empty state above stay incremental.
                 onRetrySync = viewModel::retryFailedSync,
+                onCancelSync = viewModel::cancelSync,
                 // Offered only while the error on record is that of a "re-fetch everything" that
                 // did not complete. A routine sync leaves it there, so this is the way to stop
                 // the reminder short of retrying.

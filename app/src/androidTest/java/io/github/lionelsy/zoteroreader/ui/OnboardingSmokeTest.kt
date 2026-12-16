@@ -374,6 +374,7 @@ private fun EmptyLibraryPane(onOpenSettings: () -> Unit) {
         onSortOrderChange = {},
         onSyncClick = {},
         onRetrySync = {},
+        onCancelSync = {},
         onAbandonSync = null,
         onOpenSettings = onOpenSettings,
         onClearFilterToAll = {},

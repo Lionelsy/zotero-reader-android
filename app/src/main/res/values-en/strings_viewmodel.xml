@@ -96,6 +96,8 @@
     <string name="viewmodel_zotero_key_switching_account">Switching account…</string>
     <string name="viewmodel_zotero_key_missing">Set up your Zotero API key in Settings first</string>
     <string name="viewmodel_zotero_sync_failed">Zotero sync failed</string>
+    <string name="viewmodel_zotero_sync_cancelled">Sync canceled. Completed progress is kept.</string>
+    <string name="viewmodel_zotero_sync_timed_out">Sync stopped by the system. Completed progress is kept.</string>
     <string name="viewmodel_action_retry">Retry</string>
     <string name="viewmodel_sync_full_refetch_abandoned">Discarded the unfinished re-fetch. To run it again, use \"%1$s\" in Settings.</string>
 

@@ -229,6 +229,7 @@
     <string name="sidebar_list_action_back_to_all">Back to all</string>
     <string name="sidebar_list_action_retry">Retry</string>
     <string name="sidebar_list_action_abandon_refetch">Discard re-fetch</string>
+    <string name="sidebar_list_action_cancel_sync">Cancel sync</string>
     <string name="sidebar_list_prefetch_progress">Caching \"%1$s\" for offline use %2$s/%3$s</string>
     <string name="sidebar_list_action_cancel_prefetch">Cancel</string>
     <string name="sidebar_list_item_unread">Unread</string>

@@ -135,6 +135,8 @@ fun ItemListPane(
     // Retries the FAILED run with its original type (full stays full); the top-bar action above
     // stays incremental. Required so no caller can silently degrade retry to incremental.
     onRetrySync: () -> Unit,
+    // Stops the running sync from the progress strip. Required so no host can drop the action.
+    onCancelSync: () -> Unit,
     // Drops the reminder of a "re-fetch everything" that did not complete. Non-null only while
     // that is what the error on record is (`MainViewModel.fullRefetchPending`): a routine sync
     // does not finish such a pull. Required (hosts with none pass null) to keep `modifier` first.
@@ -248,6 +250,7 @@ fun ItemListPane(
             prefetchState = prefetchState,
             onCancelPrefetch = onCancelPrefetch,
             onRetrySync = onRetrySync,
+            onCancelSync = onCancelSync,
             onAbandonSync = onAbandonSync
         )
 
@@ -855,6 +858,7 @@ private fun SyncBannerHost(
     prefetchState: CollectionPrefetchState?,
     onCancelPrefetch: () -> Unit,
     onRetrySync: () -> Unit,
+    onCancelSync: () -> Unit,
     onAbandonSync: (() -> Unit)?
 ) {
     val colors = MaterialTheme.colorScheme
@@ -878,7 +882,7 @@ private fun SyncBannerHost(
                 val banner = remember(syncProgress, hasSyncedBefore, strings) {
                     resolveListSyncBanner(syncProgress, hasSyncedBefore, strings)
                 }
-                ListSyncStrip(state = banner)
+                ListSyncStrip(state = banner, onCancelSync = onCancelSync)
             } else if (persistedError != null) {
                 SyncErrorStrip(message = persistedError, onRetry = onRetrySync, onAbandon = onAbandonSync)
             }
@@ -966,7 +970,7 @@ private fun SyncErrorStrip(
 
 /** Text action of a strip under the list's top bar: a 48dp touch target around a short label. */
 @Composable
-private fun SyncStripAction(
+internal fun SyncStripAction(
     label: String,
     onClick: () -> Unit,
     color: Color

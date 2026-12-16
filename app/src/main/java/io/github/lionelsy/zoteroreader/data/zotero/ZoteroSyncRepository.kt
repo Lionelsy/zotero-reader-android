@@ -782,8 +782,19 @@ class ZoteroSyncRepository internal constructor(
                 )
             )
         } catch (e: CancellationException) {
-            // Batches already persisted keep their checkpoint; never leave the UI "running".
-            _syncProgress.value = _syncProgress.value.copy(isRunning = false)
+            // Batches already persisted keep their checkpoint; never leave the UI "running" or
+            // stuck on a retry/cooldown wait this cancelled run will never continue. Keep the
+            // stage as it was: a cancel is not a failure and not a completion.
+            emitBase(
+                _syncProgress.value.copy(
+                    isRunning = false,
+                    errorMessage = null,
+                    message = "",
+                    retryAttempt = 0,
+                    retryDelaySeconds = 0,
+                    cooldownSeconds = 0
+                )
+            )
             throw e
         } catch (e: Throwable) {
             // Keep consecutive-failure counters even for an aborted run, otherwise a malformed

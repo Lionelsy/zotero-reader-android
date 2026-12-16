@@ -123,6 +123,7 @@ private fun ListPane(filter: NavigationFilter, query: String, compact: Boolean) 
             onSortOrderChange = {},
             onSyncClick = {},
             onRetrySync = {},
+            onCancelSync = {},
             onAbandonSync = null,
             onOpenSettings = {},
             onClearFilterToAll = {},

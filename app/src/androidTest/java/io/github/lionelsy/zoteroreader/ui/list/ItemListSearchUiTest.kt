@@ -157,6 +157,7 @@ private fun ListPane(
             onSortOrderChange = {},
             onSyncClick = {},
             onRetrySync = {},
+            onCancelSync = {},
             onAbandonSync = null,
             onOpenSettings = {},
             onClearFilterToAll = {},
