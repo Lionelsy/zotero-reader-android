@@ -338,6 +338,37 @@ class AdaptiveLayoutPolicyTest {
         )
     }
 
+    @Test
+    fun availableWidthBelowTheMediumFloorFallsBackToSinglePane() {
+        // A 600dp/840dp window can report Medium/Expanded while a display cutout and a landscape
+        // side navigation bar leave only 556dp of safe content width. Below the 600dp floor the
+        // two-pane split would squeeze the detail to 247dp, so the workspace must fall back to a
+        // single pane whose detail fills the safe width.
+        val medium = layout(556, WorkspaceWidthClass.Medium)
+        assertEquals(WorkspaceMode.SinglePane, medium.mode)
+        assertEquals(556, medium.detailWidthDp)
+        assertEquals(0, medium.listWidthDp)
+        assertEquals(0, medium.sidebarWidthDp)
+        assertTrue(medium.sidebarAsDrawer)
+        assertFalse(medium.inlineSidebar)
+        assertFalse(medium.canExpandSidebarInline)
+
+        val expanded = layout(556, WorkspaceWidthClass.Expanded)
+        assertEquals(WorkspaceMode.SinglePane, expanded.mode)
+        assertEquals(556, expanded.detailWidthDp)
+        assertEquals(0, expanded.listWidthDp)
+        assertTrue(expanded.sidebarAsDrawer)
+        assertFalse(expanded.inlineSidebar)
+        assertFalse(expanded.canExpandSidebarInline)
+
+        // The floor itself stays two-pane: 599dp falls back, 600dp keeps list 308 / detail 291.
+        assertEquals(WorkspaceMode.SinglePane, layout(599, WorkspaceWidthClass.Medium).mode)
+        val atFloor = layout(600, WorkspaceWidthClass.Medium)
+        assertEquals(WorkspaceMode.TwoPane, atFloor.mode)
+        assertEquals(308, atFloor.listWidthDp)
+        assertEquals(291, atFloor.detailWidthDp)
+    }
+
     private fun widthsOf(resolved: WorkspaceLayout): Pair<Int, Int> =
         resolved.listWidthDp to resolved.detailWidthDp
 }
