@@ -143,6 +143,7 @@ import io.github.lionelsy.zoteroreader.BuildConfig
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.backup.BackupPassphraseStrength
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupDocumentWriter
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupPassphrasePolicy
@@ -3640,16 +3641,17 @@ private fun ConfigBackupCard(
                 onSuccess = { bytes ->
                     runCatching {
                         withContext(Dispatchers.IO) {
-                            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                                out.write(bytes)
-                            } ?: error(strings[R.string.settings_backup_write_selected_failed])
+                            ConfigBackupDocumentWriter(
+                                ContentResolverBackupDocumentIo(context.contentResolver, uri),
+                                strings
+                            ).write(bytes)
                         }
                     }.fold(
                         onSuccess = { strings[R.string.settings_backup_exported] },
                         onFailure = {
-                            strings.format(
+                            it.message ?: strings.format(
                                 R.string.settings_backup_export_failed,
-                                it.message ?: strings[R.string.settings_backup_write_failed_fallback]
+                                strings[R.string.settings_backup_write_failed_fallback]
                             )
                         }
                     )

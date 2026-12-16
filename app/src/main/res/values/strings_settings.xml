@@ -261,6 +261,11 @@
     <string name="settings_backup_encrypt_failed_fallback">无法生成加密备份</string>
     <string name="settings_backup_export_encrypt_failed">导出失败：%1$s</string>
     <string name="settings_backup_export_too_large">备份超过 1 MB，没有导出；请取消勾选阅读进度后再试</string>
+    <string name="settings_backup_export_verify_failed">写入后的文件与导出数据不一致</string>
+    <string name="settings_backup_export_failed_restored">导出失败：%1$s。原文件已恢复为写入前的内容。</string>
+    <string name="settings_backup_export_failed_damaged">导出失败：%1$s。原文件可能已损坏，请不要删除该文件，检查存储空间后重试。</string>
+    <string name="settings_backup_export_target_too_large">所选位置已有文件超过 1 MB，未覆盖；请选择新的文件名。</string>
+    <string name="settings_backup_export_target_unreadable">无法读取所选位置已有的文件，未覆盖；请选择新的文件名。</string>
     <string name="settings_backup_progress_read_failed">无法读取本地阅读进度，未导出备份</string>
     <string name="settings_backup_file_too_large_open">备份文件过大，可能不是本应用的配置备份</string>
     <string name="settings_backup_read_selected_failed">无法读取所选文件</string>

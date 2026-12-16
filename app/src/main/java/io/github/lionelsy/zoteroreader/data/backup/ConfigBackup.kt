@@ -857,6 +857,41 @@ internal object ConfigBackupCrypto {
 
     fun decrypt(encrypted: ByteArray, passphrase: CharArray, strings: AppStrings): ByteArray {
         requireImportPassphrase(passphrase, strings)
+        val header = parseHeader(encrypted, strings)
+        val buffer = header.buffer
+        val salt = ByteArray(SALT_BYTES).also(buffer::get)
+        val iv = ByteArray(IV_BYTES).also(buffer::get)
+        val ciphertext = ByteArray(buffer.remaining()).also(buffer::get)
+        val key = deriveKey(passphrase, salt, header.iterations, strings)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(key, "AES"),
+                GCMParameterSpec(GCM_TAG_BITS, iv)
+            )
+            cipher.doFinal(ciphertext)
+        } catch (e: GeneralSecurityException) {
+            // AEADBadTagException is the normal wrong-passphrase/corruption path. Do not expose
+            // crypto details or distinguish "wrong password" from "modified file".
+            throw ConfigBackupException(strings[R.string.settings_backup_wrong_passphrase_or_corrupt], e)
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    /**
+     * Checks the container header (size, magic, format version and iteration range) without
+     * deriving a key, so a written file can be validated before it is reported as exported.
+     */
+    fun validateContainer(encrypted: ByteArray, strings: AppStrings) {
+        parseHeader(encrypted, strings)
+    }
+
+    private class ParsedHeader(val buffer: ByteBuffer, val iterations: Int)
+
+    /** Returns the buffer positioned at the salt; throws a user-facing header error first. */
+    private fun parseHeader(encrypted: ByteArray, strings: AppStrings): ParsedHeader {
         val headerSize = MAGIC.length + 1 + 4 + SALT_BYTES + IV_BYTES
         if (encrypted.size <= headerSize) {
             throw ConfigBackupException(strings[R.string.settings_backup_container_incomplete])
@@ -874,25 +909,7 @@ internal object ConfigBackupCrypto {
         if (iterations !in MIN_ITERATIONS..MAX_ITERATIONS) {
             throw ConfigBackupException(strings[R.string.settings_backup_header_invalid])
         }
-        val salt = ByteArray(SALT_BYTES).also(buffer::get)
-        val iv = ByteArray(IV_BYTES).also(buffer::get)
-        val ciphertext = ByteArray(buffer.remaining()).also(buffer::get)
-        val key = deriveKey(passphrase, salt, iterations, strings)
-        return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                SecretKeySpec(key, "AES"),
-                GCMParameterSpec(GCM_TAG_BITS, iv)
-            )
-            cipher.doFinal(ciphertext)
-        } catch (e: GeneralSecurityException) {
-            // AEADBadTagException is the normal wrong-passphrase/corruption path. Do not expose
-            // crypto details or distinguish "wrong password" from "modified file".
-            throw ConfigBackupException(strings[R.string.settings_backup_wrong_passphrase_or_corrupt], e)
-        } finally {
-            key.fill(0)
-        }
+        return ParsedHeader(buffer, iterations)
     }
 
     private fun requireExportPassphrase(passphrase: CharArray, strings: AppStrings) {

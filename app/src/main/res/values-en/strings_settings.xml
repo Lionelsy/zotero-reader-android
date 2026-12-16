@@ -262,6 +262,11 @@
     <string name="settings_backup_encrypt_failed_fallback">Couldn\'t create the encrypted backup</string>
     <string name="settings_backup_export_encrypt_failed">Export failed: %1$s</string>
     <string name="settings_backup_export_too_large">The backup is larger than 1 MB and wasn\'t exported; uncheck reading progress and try again</string>
+    <string name="settings_backup_export_verify_failed">The written file does not match the exported data</string>
+    <string name="settings_backup_export_failed_restored">Export failed: %1$s. The original file was restored to its previous content.</string>
+    <string name="settings_backup_export_failed_damaged">Export failed: %1$s. The original file may have been damaged; do not delete it and try again after checking storage space.</string>
+    <string name="settings_backup_export_target_too_large">The selected location already holds a file larger than 1 MB and it was not overwritten; choose a new file name.</string>
+    <string name="settings_backup_export_target_unreadable">The existing file at the selected location could not be read and was not overwritten; choose a new file name.</string>
     <string name="settings_backup_progress_read_failed">Couldn\'t read the local reading progress, so no backup was exported</string>
     <string name="settings_backup_file_too_large_open">The backup file is too large and may not be a configuration backup from this app</string>
     <string name="settings_backup_read_selected_failed">Couldn\'t read the selected file</string>
