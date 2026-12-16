@@ -8,6 +8,7 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -223,6 +224,88 @@ class AppUpdateCheckerTest {
             counting.bytesRead > limit
         )
         assertTrue("the oversized body must be closed", counting.bodyClosed)
+    }
+
+    @Test
+    fun anOversizedCheckReadsTheBodyOffTheCallersThread() {
+        val counting = CountingBodyInterceptor()
+        val client = plainClient().newBuilder()
+            .addInterceptor(counting)
+            .build()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json; charset=utf-8")
+                .setChunkedBody(Buffer().write(ByteArray(5 * 1024 * 1024)), 16 * 1024)
+        )
+        val callerThread = Thread.currentThread().name
+
+        val result = failed(check(checker(client = client)))
+
+        assertEquals(
+            AppUpdateCheckResult.Failed(AppUpdateCheckFailure.UNEXPECTED, "oversized document"),
+            result
+        )
+        assertTrue("expected the body to be read at least once", counting.bytesRead > 0)
+        assertTrue(
+            "the body was read on the caller thread [$callerThread]",
+            counting.firstReadThread != null && counting.firstReadThread != callerThread
+        )
+    }
+
+    @Test
+    fun aDocumentOfExactlyTheLimitIsAccepted_oneByteMoreIsRefused() {
+        val limit = GitHubApiConstants.MAX_RESPONSE_BYTES.toInt()
+        val before = """{"tag_name": "v1.0.2", "body": """ + "\""
+        val after = "\"}"
+        val padding = limit - before.length - after.length
+        val exact = before + "x".repeat(padding) + after
+        val overByOne = before + "x".repeat(padding + 1) + after
+        assertEquals(limit, exact.length)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json; charset=utf-8")
+                .setBody(exact)
+        )
+        assertEquals(
+            AppUpdateCheckResult.Available(AppVersion(1, 0, 2), WEB + "octo/reader/releases/tag/v1.0.2"),
+            check(checker())
+        )
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json; charset=utf-8")
+                .setBody(overByOne)
+        )
+        assertEquals(
+            AppUpdateCheckResult.Failed(AppUpdateCheckFailure.UNEXPECTED, "oversized document"),
+            check(checker())
+        )
+    }
+
+    @Test
+    fun aStreamThatBreaksOffMidBodyIsReportedAsOffline_withOnlyTheExceptionClassAsDetail() {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json; charset=utf-8")
+                .setBody(Buffer().write(ByteArray(64 * 1024)))
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+        )
+
+        val result = failed(check(checker()))
+
+        assertEquals(AppUpdateCheckFailure.OFFLINE, result.reason)
+        assertTrue(
+            "a class name, nothing more: [${result.detail}]",
+            Regex("^[A-Za-z]+(Exception|Error)$").matches(result.detail)
+        )
+        assertFalse(result.detail.contains("localhost"))
+        assertFalse(result.detail.contains("127.0.0.1"))
+        assertFalse(result.detail.contains("tag_name"))
     }
 
     @Test

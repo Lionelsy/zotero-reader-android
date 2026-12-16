@@ -8,6 +8,7 @@ import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.http.GET
 import retrofit2.http.Path
+import retrofit2.http.Streaming
 
 /**
  * Strictly read-only GitHub REST contract for the manual update check: only an explicit tap
@@ -19,9 +20,12 @@ import retrofit2.http.Path
  *   `Authorization` or `Cookie` header it may have inherited.
  * - Redirects are not followed (see [GitHubApiClientFactory]), so the request can never be
  *   replayed against another host.
+ * - The successful response body is handed over as a live stream (`@Streaming`); the caller
+ *   must read it with a byte limit and close it on every path.
  */
 interface GitHubReleasesApi {
 
+    @Streaming
     @GET(GitHubApiConstants.LATEST_RELEASE_PATH)
     suspend fun getLatestRelease(
         @Path("owner") owner: String,
