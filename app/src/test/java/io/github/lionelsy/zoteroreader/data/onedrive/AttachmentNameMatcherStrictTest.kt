@@ -184,13 +184,18 @@ class AttachmentNameMatcherStrictTest {
 
     @Test
     fun localOnlyMirrorRefusalUsesTheSameCandidateMessage() {
+        val exception = LocalMirrorMatchException(
+            reason = AttachmentMatchFailureReason.WRONG_NAME_ONLY,
+            candidateNames = listOf("Paper_v2.pdf"),
+            isPdf = true,
+            strings = strings
+        )
+        assertEquals(
+            wrongNamePdfMessage("Paper_v2.pdf"),
+            exception.message
+        )
         val message = safeDownloadFailureMessage(
-            LocalMirrorMatchException(
-                reason = AttachmentMatchFailureReason.WRONG_NAME_ONLY,
-                candidateNames = listOf("Paper_v2.pdf"),
-                isPdf = true,
-                strings = strings
-            ),
+            exception,
             strings
         )
         assertEquals(

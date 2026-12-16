@@ -102,4 +102,11 @@
     <string name="data_onedrive_graph_match_path_is_folder">OneDrive 路径指向的是文件夹，不是文件</string>
     <string name="data_onedrive_graph_match_attachment_folder_missing">OneDrive 中找不到这个附件所在的文件夹</string>
     <string name="data_onedrive_graph_match_invalid_path">OneDrive 附件路径不合法</string>
+    <string name="data_onedrive_graph_invalid_path_characters">OneDrive 文件夹路径包含不支持的字符，请检查「设置」中的 OneDrive 路径</string>
+    <string name="data_onedrive_graph_empty_base_path">OneDrive 文件夹路径不能为空，请检查「设置」中的 OneDrive 路径</string>
+    <string name="data_onedrive_graph_path_traversal_segment">OneDrive 文件夹路径包含非法的路径跳转段，请检查「设置」中的 OneDrive 路径</string>
+    <string name="data_onedrive_graph_invalid_attachment_key">附件标识无效，无法访问 OneDrive 中的对应文件</string>
+    <string name="data_onedrive_graph_empty_filename">附件文件名为空，无法访问 OneDrive 中的对应文件</string>
+    <string name="data_onedrive_graph_invalid_filename">附件文件名包含不支持的字符，无法访问 OneDrive 中的对应文件</string>
+    <string name="data_onedrive_graph_invalid_item_id">OneDrive 文件标识无效，无法下载</string>
 </resources>
