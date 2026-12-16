@@ -1344,9 +1344,11 @@ abstract class LibraryDao {
      * Same contract as [persistSyncBatch] but also keeps derived state in step with the batch,
      * inside one transaction:
      * - FTS rows for the touched items (and for parents of touched notes) are rebuilt
-     *   incrementally instead of rebuilding the whole index after a sync.
+     *   incrementally instead of rebuilding the whole index after a sync. Parents that notes were
+     *   moved away from are refreshed too so their stale note text is cleared.
      * - Attachment-derived item flags (`hasPdfAttachment`, `hasBilingualDualPdf`, `hasCachedPdf`)
-     *   are refreshed for every item in the batch as well as the parents of touched attachments.
+     *   are refreshed for every item in the batch as well as the parents of touched attachments,
+     *   including the previous parents of attachments moved to another item or to standalone.
      *   A batch can contain the attachment before (or without) a re-delivered parent item, and the
      *   inserted item row starts with all flags false; refreshing only attachment parents would
      *   leave the parent stale until the next unrelated attachment change.
@@ -1363,6 +1365,17 @@ abstract class LibraryDao {
         notes: List<NoteEntity>,
         annotations: List<AnnotationEntity>
     ): List<String> {
+        val previousNoteParents = if (notes.isEmpty()) {
+            emptyList()
+        } else {
+            getNoteParentItemKeysChunked(notes.map { it.key })
+        }
+        val previousAttachmentParents = if (attachments.isEmpty()) {
+            emptyList()
+        } else {
+            getAttachmentsByKeysChunked(attachments.map { it.key })
+                .mapNotNull { it.parentItemKey }
+        }
         val invalidatedPaths = persistSyncBatch(
             items = items,
             itemKeysForRelations = itemKeysForRelations,
@@ -1372,9 +1385,15 @@ abstract class LibraryDao {
             notes = notes,
             annotations = annotations
         )
-        rebuildFtsIndexForItems(itemKeysForRelations + notes.mapNotNull { it.parentItemKey })
+        rebuildFtsIndexForItems(
+            itemKeysForRelations + notes.mapNotNull { it.parentItemKey } + previousNoteParents
+        )
         refreshAttachmentFlagsForItems(
-            (items.map { it.key } + attachments.mapNotNull { it.parentItemKey }).distinct()
+            (
+                items.map { it.key } +
+                    attachments.mapNotNull { it.parentItemKey } +
+                    previousAttachmentParents
+            ).distinct()
         )
         return invalidatedPaths
     }

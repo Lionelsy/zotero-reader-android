@@ -902,6 +902,50 @@ class LibraryDatabaseAndQueryStressTest {
         )
     }
 
+    @Test
+    fun persistSyncBatch_refreshesOldParentFlagsWhenAttachmentBecomesStandalone() = runBlocking {
+        val dao = CursorWindowGuardedLibraryDao()
+        dao.persistSyncBatchAndMaintainDerivedState(
+            items = listOf(
+                ItemEntity(key = "OLD_P", itemType = "journalArticle", title = "Old Parent")
+            ),
+            itemKeysForRelations = emptyList(),
+            collectionRefs = emptyList(),
+            tags = emptyList(),
+            attachments = listOf(
+                AttachmentEntity(
+                    key = "ATT_MOVE",
+                    parentItemKey = "OLD_P",
+                    filename = "paper.pdf",
+                    contentType = "application/pdf"
+                )
+            ),
+            notes = emptyList(),
+            annotations = emptyList()
+        )
+        dao.refreshedFlagKeys.clear()
+
+        dao.persistSyncBatchAndMaintainDerivedState(
+            items = emptyList(),
+            itemKeysForRelations = emptyList(),
+            collectionRefs = emptyList(),
+            tags = emptyList(),
+            attachments = listOf(
+                AttachmentEntity(
+                    key = "ATT_MOVE",
+                    parentItemKey = null,
+                    filename = "paper.pdf",
+                    contentType = "application/pdf"
+                )
+            ),
+            notes = emptyList(),
+            annotations = emptyList()
+        )
+
+        assertNull(dao.attachments.getValue("ATT_MOVE").parentItemKey)
+        assertEquals(listOf("OLD_P"), dao.refreshedFlagKeys)
+    }
+
     // -------------------------------------------------------------------------
     // Non-Destructive Room Migration v2 -> v3 Contract Tests
     // -------------------------------------------------------------------------
