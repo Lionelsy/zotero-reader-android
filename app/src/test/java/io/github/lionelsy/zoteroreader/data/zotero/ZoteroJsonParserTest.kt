@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.data.zotero
 
 import io.github.lionelsy.zoteroreader.data.db.NoteStoredNotice
+import io.github.lionelsy.zoteroreader.domain.BilingualPdfDetector
 import kotlinx.serialization.builtins.serializer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -265,6 +266,53 @@ class ZoteroJsonParserTest {
         val orig = byKey.getValue("ATTORIG1")
         assertFalse(orig.isBilingualDual)
         assertTrue(orig.isPdf())
+    }
+
+    @Test
+    fun parseItemsBatch_bilingualFlagMatchesSharedDetectorForUntaggedFilenames() {
+        val filenames = listOf(
+            "Paper_zh-CN_dual.pdf",
+            "Paper_zh-CN_dual (1).pdf",
+            "Paper_zh-CN_dual_v2.pdf",
+            "Paper_zh-CN_dual.mono.pdf",
+            "Paper_ZH-CN_DUAL.PDF",
+            "Paper.pdf",
+            "Paper_original.pdf"
+        )
+        val json = filenames.mapIndexed { index, filename ->
+            """
+              {
+                "key": "ATTB${index + 1}",
+                "version": ${100 + index},
+                "data": {
+                  "key": "ATTB${index + 1}",
+                  "itemType": "attachment",
+                  "parentItem": "PREPR001",
+                  "linkMode": "imported_file",
+                  "title": "$filename",
+                  "filename": "$filename",
+                  "contentType": "application/pdf",
+                  "tags": []
+                }
+              }
+            """.trimIndent()
+        }.joinToString(",\n").let { "[\n$it\n]" }
+
+        val batch = ZoteroJsonParser.parseItemsBatch(json)
+        assertEquals(filenames.size, batch.attachments.size)
+        val byFilename = batch.attachments.associateBy { it.filename }
+
+        for (filename in filenames) {
+            val attachment = byFilename.getValue(filename)
+            assertTrue(
+                "Parser flag must match the shared detector for $filename",
+                attachment.isBilingualDual ==
+                    BilingualPdfDetector.isBilingualDual(filename, emptyList())
+            )
+        }
+        assertTrue(byFilename.getValue("Paper_zh-CN_dual (1).pdf").isBilingualDual)
+        assertTrue(byFilename.getValue("Paper_zh-CN_dual_v2.pdf").isBilingualDual)
+        assertFalse(byFilename.getValue("Paper.pdf").isBilingualDual)
     }
 
     @Test
