@@ -38,9 +38,14 @@
         <item quantity="one">%1$s failed</item>
         <item quantity="other">%1$s failed</item>
     </plurals>
+    <plurals name="viewmodel_prefetch_summary_skipped_limit">
+        <item quantity="one">%1$s skipped because of the cache limit</item>
+        <item quantity="other">%1$s skipped because of the cache limit</item>
+    </plurals>
     <string name="viewmodel_prefetch_summary_separator">"; "</string>
     <string name="viewmodel_prefetch_summary_header">\"%1$s\" %2$s</string>
     <string name="viewmodel_prefetch_limit_prompt">\"%1$s\" has PDF files to download: %2$s (about %3$s), which exceeds the available cache space of %4$s. Only files that fit will be cached; the rest will be skipped.</string>
+    <string name="viewmodel_prefetch_limit_continue">Continue</string>
 
     <!-- Generic recovery notice and list/detail load failures -->
     <string name="viewmodel_coroutine_recovered">Something went wrong, but it\'s been recovered. If this keeps happening, check the diagnostics in Settings.</string>

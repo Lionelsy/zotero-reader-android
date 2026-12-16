@@ -32,9 +32,13 @@
     <plurals name="viewmodel_prefetch_summary_failed">
         <item quantity="other">失败 %1$s 个</item>
     </plurals>
+    <plurals name="viewmodel_prefetch_summary_skipped_limit">
+        <item quantity="other">因缓存上限跳过 %1$s 个</item>
+    </plurals>
     <string name="viewmodel_prefetch_summary_separator">；</string>
     <string name="viewmodel_prefetch_summary_header">「%1$s」%2$s</string>
     <string name="viewmodel_prefetch_limit_prompt">「%1$s」有 %2$s 份 PDF 待下载，预计需要 %3$s，超过当前缓存可用空间 %4$s；将只缓存能放下的文件，其余会跳过</string>
+    <string name="viewmodel_prefetch_limit_continue">继续缓存</string>
 
     <!-- 通用恢复提示与列表/详情加载失败 -->
     <string name="viewmodel_coroutine_recovered">出了点问题，已恢复；若反复出现请到「设置」查看诊断信息</string>

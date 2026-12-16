@@ -110,6 +110,12 @@ import java.io.File
  * ============================================================================
  */
 
+/**
+ * Cache-limit sentinel meaning "unlimited" (1 TB). Settings and the prefetch preflight share this
+ * one value so a stored limit at or above it is never treated as a finite budget.
+ */
+const val UNLIMITED_CACHE_LIMIT_BYTES: Long = 1024L * 1024L * 1024L * 1024L
+
 object OAuthConstants {
     const val REDIRECT_SCHEME = "zoterood"
     const val REDIRECT_HOST = "oauth"

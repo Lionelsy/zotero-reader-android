@@ -46,6 +46,7 @@ import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthException
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
 import io.github.lionelsy.zoteroreader.data.onedrive.OfflineCacheProbe
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchPlan
+import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchPreflightService
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReport
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReportService
 import io.github.lionelsy.zoteroreader.data.onedrive.SafeDownloadException
@@ -68,7 +69,9 @@ import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
 import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
+import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.list.ListLoadGate
 import io.github.lionelsy.zoteroreader.ui.list.ListSource
 import io.github.lionelsy.zoteroreader.ui.list.Preordered
@@ -873,6 +876,9 @@ data class UiSnackbar(
 /** Topic of the "finishing OneDrive sign-in" message, withdrawn once the sign-in has a result. */
 private const val OAUTH_PROCESSING_TOPIC = "oauth-processing"
 
+/** Topic of the over-limit prefetch prompt, withdrawn when a library reset or new prefetch starts. */
+private const val PREFETCH_LIMIT_PROMPT_TOPIC = "prefetch-limit-prompt"
+
 /** Longer than this is not read within the short snackbar duration, in any language. */
 const val SNACKBAR_LONG_MESSAGE_CHARACTERS = 120
 
@@ -1241,6 +1247,15 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
         if (report.failed > 0) {
             add(strings.plural(R.plurals.viewmodel_prefetch_summary_failed, report.failed, report.failed))
         }
+        if (report.skippedOverLimit > 0) {
+            add(
+                strings.plural(
+                    R.plurals.viewmodel_prefetch_summary_skipped_limit,
+                    report.skippedOverLimit,
+                    report.skippedOverLimit
+                )
+            )
+        }
     }
     return strings.format(
         R.string.viewmodel_prefetch_summary_header,
@@ -1258,7 +1273,13 @@ internal fun prefetchLimitPromptMessage(
     collectionName: String,
     plan: PrefetchPlan,
     strings: AppStrings
-): String = ""
+): String = strings.format(
+    R.string.viewmodel_prefetch_limit_prompt,
+    collectionName,
+    plan.toCacheCount,
+    formatBytes(plan.estimatedDownloadBytes),
+    formatBytes(plan.availableCacheBytes)
+)
 
 /**
  * The user's own sign-out of OneDrive, and what to tell them about it.
@@ -1586,7 +1607,10 @@ class MainViewModel(
         bumpClearEpoch = { clearEpoch.incrementAndGet() },
         endOneDriveSignIn = { endOneDriveSignInPending() },
         cancelOAuthCallbacks = { application.cancelOAuthCallbacks() },
-        resetLibraryPointers = { pointers.resetForClearAll() },
+        resetLibraryPointers = {
+            snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
+            pointers.resetForClearAll()
+        },
         emitSnackbar = { message -> emitSnackbar(message) }
     )
 
@@ -3662,82 +3686,176 @@ class MainViewModel(
     fun prefetchCollection(collectionKey: String, collectionName: String) {
         if (rejectWhileBusy()) return
         if (!isOneDriveOrMirrorConfigured()) {
-            if (settings.value.localStorageMirrorPath.isNotBlank()) {
-                showLocalFolderUnavailable(localFolderStatus.value)
-            } else {
-                showOneDriveNotReady()
-            }
+            showPrefetchSourceUnavailable()
             return
         }
-        if (_prefetchState.value != null) {
+        if (isPrefetchBusy()) {
             emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
             return
         }
         val startedEpoch = clearEpoch.get()
-        val protectedKey = _pdfSession.value?.activeAttachment?.key
+        // A newly requested prefetch supersedes an unanswered over-limit prompt.
+        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         val job = launchClearableWriter(name = "pdf-prefetch:$collectionKey") {
-            _prefetchState.value = CollectionPrefetchState(
-                collectionKey = collectionKey,
-                collectionName = collectionName,
-                completed = 0,
-                total = 0
-            )
-            val onProgress: (Int, Int) -> Unit = { completed, total ->
-                // A cancelled prefetch can still be finishing its current attachment; never
-                // let that late callback put the progress card back after the wipe.
-                if (!isStaleClearEpoch(startedEpoch)) {
-                    _prefetchState.value = CollectionPrefetchState(
+            val preflight = deps.pdfCache as? PrefetchPreflightService
+            val plan = preflight?.let { service ->
+                try {
+                    service.planPrefetch(
                         collectionKey = collectionKey,
-                        collectionName = collectionName,
-                        completed = completed,
-                        total = total
-                    )
-                }
-            }
-            val reportService = deps.pdfCache as? PrefetchReportService
-            val result: Result<PrefetchReport> = if (reportService != null) {
-                reportService.prefetchCollectionWithReport(
-                    collectionKey = collectionKey,
-                    includeSubcollections = true,
-                    protectedAttachmentKey = protectedKey,
-                    // Same source decision as `resolveAttachmentFile`: a folder without a OneDrive
-                    // source is the batch's only source (PrefetchReportService.localOnly).
-                    localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
-                    onProgress = onProgress
-                )
-            } else {
-                deps.pdfCache.prefetchCollection(
-                    collectionKey = collectionKey,
-                    includeSubcollections = true,
-                    onProgress = onProgress
-                ).map { count ->
-                    // Unknown breakdown for a plain service: report the terminal count it returned
-                    // as retained cache and leave eviction/failure unreported.
-                    PrefetchReport(
-                        retainedCache = count,
-                        mirrored = 0,
-                        evicted = 0,
-                        failed = 0,
-                        total = count
-                    )
+                        includeSubcollections = true,
+                        localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
+                    ).getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
                 }
             }
             if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
-            _prefetchState.value = null
-            result.onSuccess { report ->
-                if (isStaleClearEpoch(startedEpoch)) return@onSuccess
-                emitSnackbar(prefetchSummary(collectionName, report, deps.strings))
-                refreshCacheStats()
-                refreshOfflineTruth()
-            }.onFailure { error ->
-                if (error !is CancellationException && !isStaleClearEpoch(startedEpoch)) {
-                    showAttachmentFailure(prefix = deps.strings[R.string.viewmodel_prefetch_failed], error = error)
-                }
+            if (plan != null && plan.exceedsCacheLimit) {
+                snackbarQueue.enqueue(
+                    UiSnackbar(
+                        message = prefetchLimitPromptMessage(collectionName, plan, deps.strings),
+                        actionLabel = deps.strings[R.string.viewmodel_prefetch_limit_continue],
+                        action = {
+                            startConfirmedPrefetch(
+                                collectionKey = collectionKey,
+                                collectionName = collectionName,
+                                startedEpoch = startedEpoch,
+                                maxNewCacheBytes = plan.downloadBudgetBytes
+                            )
+                        },
+                        persistent = true,
+                        mustRead = true,
+                        topic = PREFETCH_LIMIT_PROMPT_TOPIC
+                    )
+                )
+                return@launchClearableWriter
             }
+            runPrefetchCollection(
+                collectionKey = collectionKey,
+                collectionName = collectionName,
+                startedEpoch = startedEpoch,
+                maxNewCacheBytes = plan?.downloadBudgetBytes
+            )
         }
         activePrefetchJob = job
         job.invokeOnCompletion {
             if (activePrefetchJob === job) activePrefetchJob = null
+        }
+    }
+
+    private fun isPrefetchBusy(): Boolean =
+        _prefetchState.value != null || activePrefetchJob?.isActive == true
+
+    private fun showPrefetchSourceUnavailable() {
+        if (settings.value.localStorageMirrorPath.isNotBlank()) {
+            showLocalFolderUnavailable(localFolderStatus.value)
+        } else {
+            showOneDriveNotReady()
+        }
+    }
+
+    /**
+     * Runs the prefetch the user confirmed after the over-limit prompt. The prompt may have waited
+     * a long time, so the clear generation, busy gate and configured source are checked again.
+     */
+    private fun startConfirmedPrefetch(
+        collectionKey: String,
+        collectionName: String,
+        startedEpoch: Long,
+        maxNewCacheBytes: Long?
+    ) {
+        if (isStaleClearEpoch(startedEpoch)) return
+        if (rejectWhileBusy()) return
+        if (!isOneDriveOrMirrorConfigured()) {
+            showPrefetchSourceUnavailable()
+            return
+        }
+        if (isPrefetchBusy()) {
+            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
+            return
+        }
+        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
+        val job = launchClearableWriter(name = "pdf-prefetch:$collectionKey") {
+            runPrefetchCollection(
+                collectionKey = collectionKey,
+                collectionName = collectionName,
+                startedEpoch = startedEpoch,
+                maxNewCacheBytes = maxNewCacheBytes
+            )
+        }
+        activePrefetchJob = job
+        job.invokeOnCompletion {
+            if (activePrefetchJob === job) activePrefetchJob = null
+        }
+    }
+
+    private suspend fun runPrefetchCollection(
+        collectionKey: String,
+        collectionName: String,
+        startedEpoch: Long,
+        maxNewCacheBytes: Long?
+    ) {
+        val protectedKey = _pdfSession.value?.activeAttachment?.key
+        _prefetchState.value = CollectionPrefetchState(
+            collectionKey = collectionKey,
+            collectionName = collectionName,
+            completed = 0,
+            total = 0
+        )
+        val onProgress: (Int, Int) -> Unit = { completed, total ->
+            // A cancelled prefetch can still be finishing its current attachment; never
+            // let that late callback put the progress card back after the wipe.
+            if (!isStaleClearEpoch(startedEpoch)) {
+                _prefetchState.value = CollectionPrefetchState(
+                    collectionKey = collectionKey,
+                    collectionName = collectionName,
+                    completed = completed,
+                    total = total
+                )
+            }
+        }
+        val reportService = deps.pdfCache as? PrefetchReportService
+        val result: Result<PrefetchReport> = if (reportService != null) {
+            reportService.prefetchCollectionWithReport(
+                collectionKey = collectionKey,
+                includeSubcollections = true,
+                protectedAttachmentKey = protectedKey,
+                // Same source decision as `resolveAttachmentFile`: a folder without a OneDrive
+                // source is the batch's only source (PrefetchReportService.localOnly).
+                localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
+                maxNewCacheBytes = maxNewCacheBytes,
+                onProgress = onProgress
+            )
+        } else {
+            deps.pdfCache.prefetchCollection(
+                collectionKey = collectionKey,
+                includeSubcollections = true,
+                onProgress = onProgress
+            ).map { count ->
+                // Unknown breakdown for a plain service: report the terminal count it returned
+                // as retained cache and leave eviction/failure unreported.
+                PrefetchReport(
+                    retainedCache = count,
+                    mirrored = 0,
+                    evicted = 0,
+                    failed = 0,
+                    total = count
+                )
+            }
+        }
+        if (isStaleClearEpoch(startedEpoch)) return
+        _prefetchState.value = null
+        result.onSuccess { report ->
+            if (isStaleClearEpoch(startedEpoch)) return@onSuccess
+            emitSnackbar(prefetchSummary(collectionName, report, deps.strings))
+            refreshCacheStats()
+            refreshOfflineTruth()
+        }.onFailure { error ->
+            if (error !is CancellationException && !isStaleClearEpoch(startedEpoch)) {
+                showAttachmentFailure(prefix = deps.strings[R.string.viewmodel_prefetch_failed], error = error)
+            }
         }
     }
 
@@ -4292,6 +4410,7 @@ class MainViewModel(
      * Main dispatcher only (the coordinator and the job maps are not thread-safe).
      */
     private fun resetSelectionAndReaderSession() {
+        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         pointers.resetSelectionAndReaderSession()
     }
 
@@ -4792,7 +4911,7 @@ class MainViewModel(
     companion object {
         private const val MAX_COLLECTION_TREE_DEPTH = 32
         private const val ONE_DRIVE_SIGN_IN_POLL_INTERVAL_MS = 5_000L
-        const val UNLIMITED_CACHE_BYTES: Long = 1024L * 1024L * 1024L * 1024L // 1 TB sentinel
+        const val UNLIMITED_CACHE_BYTES: Long = UNLIMITED_CACHE_LIMIT_BYTES // 1 TB sentinel
 
         /**
          * Guidance shown when a PDF action needs OneDrive but no usable source is configured.
