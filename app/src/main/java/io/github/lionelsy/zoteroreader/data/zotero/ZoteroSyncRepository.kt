@@ -675,8 +675,6 @@ class ZoteroSyncRepository internal constructor(
                 libraryDao.rebuildFtsIndex()
             }
 
-            prefs.parseFailureCounts = parseFailureCounts
-
             // 5. Final commit: only a completed run updates "last successful sync".
             val now = clock()
             val uncappedFinalLibraryVersion = maxOf(
@@ -761,7 +759,6 @@ class ZoteroSyncRepository internal constructor(
         } catch (e: Throwable) {
             // Keep consecutive-failure counters even for an aborted run, otherwise a malformed
             // record could never reach the quarantine threshold when the sync fails elsewhere.
-            prefs.parseFailureCounts = parseFailureCounts
             val safeMessage = buildSafeSyncErrorMessage(
                 e = e,
                 apiKey = apiKey,
@@ -825,6 +822,13 @@ class ZoteroSyncRepository internal constructor(
                 ZoteroSyncException(safeMessage)
             )
             return Result.failure(ZoteroSyncException(userFacing, cause = null))
+        } finally {
+            // Persist from one place for every outcome, including cancellation: a cancelled run
+            // keeps its committed batches, so it must keep their consecutive parse-failure
+            // counters too (and drop the ones it parsed fine), or a malformed record could never
+            // reach the quarantine threshold when the sync is cancelled. The setter is a plain
+            // store write, so it still runs after cancellation and before the mutex is released.
+            prefs.parseFailureCounts = parseFailureCounts
         }
     }
 
