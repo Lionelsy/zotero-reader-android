@@ -3640,6 +3640,138 @@ class ZoteroSyncRepositoryTest {
         )
     }
 
+    @Test
+    fun syncLibrary_cancelDuringRetryWaitClearsRetryOverlayAndDoesNotRetryAgain() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CANCEL_RETRY_WAIT"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 7
+            )
+        )
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(
+            maxRetries = 3,
+            minDelayMs = 30_000L,
+            baseDelayMs = 30_000L,
+            maxDelayMs = 30_000L,
+            minRequestIntervalMs = 0L,
+            maxServerHintSeconds = 60L
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(503)
+                .addHeader("Retry-After", "30")
+                .setBody("server busy")
+        )
+
+        var returnedResult: Result<SyncOutcome>? = null
+        var thrown: Throwable? = null
+        val job = launch(Dispatchers.IO) {
+            try {
+                returnedResult = repo.syncLibraryWithResult(forceFullSync = false)
+            } catch (e: Throwable) {
+                thrown = e
+                throw e
+            }
+        }
+        withTimeout(5_000L) {
+            while (
+                repo.syncProgress.value.retryAttempt != 1 ||
+                repo.syncProgress.value.retryDelaySeconds != 30
+            ) {
+                delay(10L)
+            }
+        }
+        withTimeout(5_000L) { job.cancelAndJoin() }
+
+        assertTrue("The cancelled sync must be a cancelled Job", job.isCancelled)
+        assertTrue(
+            "Cancellation must propagate through the repository, got: $thrown",
+            thrown is CancellationException
+        )
+        assertNull("A cancelled run must never hand back a sync Result", returnedResult)
+        assertEquals("Cancellation must not let the retry escape", 1, server.requestCount)
+
+        val progress = repo.syncProgress.value
+        assertFalse("Cancel must not leave the run marked as running", progress.isRunning)
+        assertNull("User-initiated cancel is not an error", progress.errorMessage)
+        assertEquals("Cancel must clear the retry attempt overlay", 0, progress.retryAttempt)
+        assertEquals("Cancel must clear the retry delay overlay", 0, progress.retryDelaySeconds)
+        assertEquals("Cancel must clear the cooldown overlay", 0, progress.cooldownSeconds)
+        assertEquals("Cancel must clear the retry message", "", progress.message)
+
+        val state = dao.getSyncState()!!
+        assertNull(state.lastError)
+        assertEquals("A cancelled run must not advance the library watermark", 100L, state.libraryVersion)
+        assertEquals(100L, state.lastCollectionVersion)
+        assertEquals(5_000L, state.lastSyncTimestamp)
+    }
+
+    @Test
+    fun syncLibrary_cancelDuringCooldownWaitClearsCooldownOverlay() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CANCEL_COOLDOWN_WAIT"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 7
+            )
+        )
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(
+            minRequestIntervalMs = 0L,
+            maxServerHintSeconds = 60L
+        )
+        server.enqueue(jsonResponse(300, "[]").addHeader("Backoff", "30"))
+
+        var returnedResult: Result<SyncOutcome>? = null
+        var thrown: Throwable? = null
+        val job = launch(Dispatchers.IO) {
+            try {
+                returnedResult = repo.syncLibraryWithResult(forceFullSync = false)
+            } catch (e: Throwable) {
+                thrown = e
+                throw e
+            }
+        }
+        withTimeout(5_000L) {
+            while (repo.syncProgress.value.cooldownSeconds != 30) {
+                delay(10L)
+            }
+        }
+        withTimeout(5_000L) { job.cancelAndJoin() }
+
+        assertTrue("The cancelled sync must be a cancelled Job", job.isCancelled)
+        assertTrue(
+            "Cancellation must propagate through the repository, got: $thrown",
+            thrown is CancellationException
+        )
+        assertNull("A cancelled run must never hand back a sync Result", returnedResult)
+        assertEquals("Cancellation must not let the next request escape", 1, server.requestCount)
+
+        val progress = repo.syncProgress.value
+        assertFalse("Cancel must not leave the run marked as running", progress.isRunning)
+        assertEquals("Cancel must clear the cooldown overlay", 0, progress.cooldownSeconds)
+        assertEquals("Cancel must clear the retry attempt overlay", 0, progress.retryAttempt)
+        assertEquals("Cancel must clear the retry delay overlay", 0, progress.retryDelaySeconds)
+        assertEquals("Cancel must clear the cooldown message", "", progress.message)
+        assertNull("User-initiated cancel is not an error", progress.errorMessage)
+
+        val state = dao.getSyncState()!!
+        assertNull(state.lastError)
+        assertEquals("A cancelled run must not advance the library watermark", 100L, state.libraryVersion)
+        assertEquals(100L, state.lastCollectionVersion)
+        assertEquals(5_000L, state.lastSyncTimestamp)
+    }
+
     // -------------------------------------------------------------------------
     // Shared Test Fixtures
     // -------------------------------------------------------------------------
