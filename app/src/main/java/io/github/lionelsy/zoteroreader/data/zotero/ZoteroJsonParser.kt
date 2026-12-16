@@ -38,7 +38,6 @@ object ZoteroJsonParser {
         coerceInputValues = true
     }
 
-    private const val BILINGUAL_FILENAME_SUBSTRING = "_zh-CN_dual"
     private const val DEFAULT_NOTE_TITLE_MAX_LEN = 120
     internal const val INVALID_USER_ID_ERROR = "Zotero key response missing valid userID"
     internal const val MAX_NOTE_PLAIN_TEXT_UTF8_BYTES = 200_000
@@ -522,8 +521,7 @@ object ZoteroJsonParser {
             json.encodeToString(ListSerializer(String.serializer()), tagNames)
         }
 
-        val isBilingualDual = BilingualPdfDetector.isBilingualDual(filename, tagNames) ||
-            filename.contains(BILINGUAL_FILENAME_SUBSTRING, ignoreCase = true)
+        val isBilingualDual = BilingualPdfDetector.isBilingualDual(filename, tagNames)
 
         return AttachmentEntity(
             key = key,

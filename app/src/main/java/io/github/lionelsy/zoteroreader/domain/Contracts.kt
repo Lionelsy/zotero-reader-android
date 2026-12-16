@@ -127,10 +127,14 @@ object OAuthConstants {
 
 /**
  * Shared detection rule for BabelDOC bilingual dual-column PDFs.
+ *
+ * [DUAL_FILENAME_MARKER] is the single filename marker used by both sync parsing and the PDF
+ * reader. It matches as a case-insensitive substring anywhere in the filename, so suffixes
+ * such as browser duplicates or version tags after the marker still count.
  */
 object BilingualPdfDetector {
     const val BABELDOC_TAG = "BabelDOC_translated"
-    const val DUAL_FILENAME_MARKER = "_zh-CN_dual.pdf"
+    const val DUAL_FILENAME_MARKER = "_zh-CN_dual"
 
     fun isBilingualDual(filename: String?, tags: Collection<String>): Boolean {
         val matchesTag = tags.any { it.equals(BABELDOC_TAG, ignoreCase = true) }
