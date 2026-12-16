@@ -274,4 +274,38 @@ class DownloadCancelCommitWindowTest {
         val leftovers = File(cacheDir, key).listFiles().orEmpty()
         assertTrue("the wiped key directory is left empty: ${leftovers.toList()}", leftovers.isEmpty())
     }
+
+    @Test
+    fun cancellingAMismatchRedownloadAfterCommitKeepsCopyAndReturnsCancelled() = runBlocking {
+        registerAttachment(md5Of(zoteroBytes))
+        enqueueDownload(zoteroBytes)
+
+        val result = runStalledAtCheckpoint(
+            checkpoint = DownloadCommitCheckpoint.FILE_REPLACED,
+            whileStalled = { fileManager.cancelDownload(key) }
+        ) {
+            fileManager.redownloadAttachment(currentRow())
+        }
+
+        val target = File(File(cacheDir, key), "Paper.pdf").canonicalFile
+        assertTrue("a cancelled redownload fails instead of opening", result.isFailure)
+        assertTrue(
+            "a cancelled redownload reports DownloadCancelledException: ${result.exceptionOrNull()}",
+            result.exceptionOrNull() is DownloadCancelledException
+        )
+        assertTrue("the committed copy must survive the cancel: $target", target.exists())
+        assertArrayEquals("the committed copy is the downloaded bytes", zoteroBytes, target.readBytes())
+        assertEquals(
+            "the cache row keeps pointing at the committed file",
+            target.path,
+            currentRow().localCachePath
+        )
+        assertNull("a cancelled redownload publishes no Cached state", fileManager.downloadStates.value[key])
+
+        val requestsBeforeNextOpen = server.requestCount
+        val reopened = fileManager.ensureCachedAttachmentForReader(currentRow())
+        assertTrue("the next reader open is served from the kept copy: ${reopened.exceptionOrNull()}", reopened.isSuccess)
+        assertArrayEquals(zoteroBytes, reopened.getOrThrow().readBytes())
+        assertEquals("the next reader open must not download again", requestsBeforeNextOpen, server.requestCount)
+    }
 }
