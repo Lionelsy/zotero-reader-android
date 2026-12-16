@@ -64,6 +64,7 @@
     <string name="reader_note_web_view_empty_note">(Empty note)</string>
     <string name="reader_note_web_view_plain_text_fallback_notice">Rich-text rendering isn\'t available right now. Switched to plain text.</string>
     <string name="reader_note_web_view_default_title">Academic note</string>
+    <string name="reader_note_web_view_loading">Loading note…</string>
     <string name="reader_note_web_view_back">Back</string>
     <string name="reader_note_web_view_updated_at">Updated %1$s</string>
     <string name="reader_note_web_view_oversized_plain_text_html">&lt;p&gt;%1$s&lt;/p&gt;&lt;p style=\"opacity:0.65;\"&gt;(This note is too long. Switched to safe plain text)&lt;/p&gt;</string>

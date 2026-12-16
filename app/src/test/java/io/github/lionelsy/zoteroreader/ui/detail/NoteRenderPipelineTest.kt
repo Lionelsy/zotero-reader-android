@@ -153,6 +153,22 @@ class NoteRenderPipelineTest {
     }
 
     @Test
+    fun loadingPlaceholderShowsEscapedLoadingTextAndKeepsCsp() {
+        val placeholder = buildNoteLoadingPlaceholderHtml(
+            isDarkTheme = false,
+            isCompactPreview = false,
+            usePaperBackground = true,
+            loadingText = "正在加载笔记… <script>"
+        )
+        assertTrue(placeholder.contains("Content-Security-Policy"))
+        assertTrue(placeholder.contains("default-src 'none'"))
+        assertTrue(placeholder.contains("正在加载笔记… &lt;script&gt;"))
+        assertFalse(placeholder.contains("<script>"))
+        assertTrue(placeholder.contains("#5D6470"))
+        assertTrue(placeholder.contains("text-align:center"))
+    }
+
+    @Test
     fun noteDarkThemePrefersAnExplicitOverrideOverTheAppTheme() {
         assertTrue(resolveNoteDarkTheme(darkThemeOverride = true, appDarkTheme = false))
         assertTrue(resolveNoteDarkTheme(darkThemeOverride = true, appDarkTheme = true))

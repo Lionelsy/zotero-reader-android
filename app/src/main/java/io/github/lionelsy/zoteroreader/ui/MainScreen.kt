@@ -86,6 +86,7 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
+import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteLoading
 import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteReader
 import io.github.lionelsy.zoteroreader.ui.detail.ItemDetailPane
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
@@ -361,6 +362,7 @@ fun MainScreen(
     val showSettings by viewModel.showSettings.collectAsStateWithLifecycle()
     val isSidebarVisibleOnExpanded by viewModel.isSidebarVisibleOnExpanded.collectAsStateWithLifecycle()
     val openNoteTarget by viewModel.openNoteTarget.collectAsStateWithLifecycle()
+    val openNoteLoading by viewModel.openNoteLoading.collectAsStateWithLifecycle()
     val openPdfState by viewModel.openPdfState.collectAsStateWithLifecycle()
     val settingsFocus by viewModel.settingsFocus.collectAsStateWithLifecycle()
     // Real local-folder readability, probed on IO by the ViewModel. A non-blank path alone is not
@@ -417,9 +419,11 @@ fun MainScreen(
     var pdfReaderWasOpen by remember { mutableStateOf(false) }
 
     val noteTarget = openNoteTarget
+    val noteLoading = openNoteLoading
+    val noteOpen = noteTarget != null || noteLoading != null
     val pdfState = openPdfState
     val topReaderOverlay = ReaderOverlayFocusPolicy.topOverlay(
-        noteOpen = noteTarget != null,
+        noteOpen = noteOpen,
         pdfOpen = pdfState != null
     )
 
@@ -440,6 +444,8 @@ fun MainScreen(
             focusManager.clearFocus(force = true)
             return@LaunchedEffect
         }
+        // Still showing the loading placeholder: the reader is still open, so keep focus cleared.
+        if (noteLoading != null) return@LaunchedEffect
         if (!noteReaderWasOpen) return@LaunchedEffect
         noteReaderWasOpen = false
         // A PDF reader may still sit above the workspace; do not focus through it.
@@ -448,6 +454,29 @@ fun MainScreen(
         // recorded row (annotation jump, rotation, deleted card); its focusTarget is not focusable,
         // so it can only route into the pane's first child at best. The target is cleared only
         // after the request, so the requester is still attached to the card when focus moves.
+        val returnToTriggerCard = noteReturnTarget != null
+        withFrameNanos { }
+        if (returnToTriggerCard) {
+            runCatching { noteReturnFocusRequester.requestFocus() }
+        } else {
+            focusPane(noteTriggerSurface)
+        }
+        noteReturnTarget = null
+    }
+
+    LaunchedEffect(noteLoading != null) {
+        if (noteLoading != null) {
+            noteReaderWasOpen = true
+            // The loading placeholder is already the full-screen note overlay: drop the workspace
+            // search focus and IME before it is painted.
+            focusManager.clearFocus(force = true)
+            return@LaunchedEffect
+        }
+        // A loaded target takes over the reader session and returns focus through its own effect.
+        if (noteTarget != null) return@LaunchedEffect
+        if (!noteReaderWasOpen) return@LaunchedEffect
+        noteReaderWasOpen = false
+        if (pdfState != null) return@LaunchedEffect
         val returnToTriggerCard = noteReturnTarget != null
         withFrameNanos { }
         if (returnToTriggerCard) {
@@ -468,6 +497,7 @@ fun MainScreen(
         pdfReaderWasOpen = false
         // Symmetric with the note path: a note reader may still sit above the workspace.
         if (noteTarget != null) return@LaunchedEffect
+        if (noteLoading != null) return@LaunchedEffect
         val returnToTriggerRow = pdfReturnAttachmentKey != null
         withFrameNanos { }
         if (returnToTriggerRow) {
@@ -1030,13 +1060,13 @@ fun MainScreen(
                 else -> {
                     val showCompactDetail = selectedItemKey != null && activeFilter !is NavigationFilter.AllNotes
 
-                    BackHandler(enabled = showCompactDetail && !showSettings && openNoteTarget == null && openPdfState == null) {
+                    BackHandler(enabled = showCompactDetail && !showSettings && !noteOpen && openPdfState == null) {
                         viewModel.selectItem(null)
                     }
 
                     ModalNavigationDrawer(
                         drawerState = drawerState,
-                        gesturesEnabled = !showCompactDetail && !showSettings && openNoteTarget == null && openPdfState == null,
+                        gesturesEnabled = !showCompactDetail && !showSettings && !noteOpen && openPdfState == null,
                         drawerContent = {
                             ModalDrawerSheet(
                                 drawerShape = RectangleShape,
@@ -1074,7 +1104,7 @@ fun MainScreen(
         // =====================================================================
         // Full-Screen Overlay 1: Book-Grade Note Reader
         // =====================================================================
-        if (noteTarget != null) {
+        if (noteOpen) {
             BackHandler(enabled = openPdfState == null && !showSettings) {
                 viewModel.closeNote()
             }
@@ -1083,13 +1113,20 @@ fun MainScreen(
                 isTopOverlay = topReaderOverlay == ReaderOverlayKind.Note,
                 modifier = Modifier.fillMaxSize()
             ) {
-                FullScreenNoteReader(
-                    note = noteTarget.note,
-                    parentItemTitle = noteTarget.parentItemTitle,
-                    onClose = viewModel::closeNote,
-                    onOpenExternalUrl = { url -> viewModel.openExternalUrl(context, url) },
-                    modifier = Modifier.fillMaxSize()
-                )
+                when {
+                    noteLoading != null -> FullScreenNoteLoading(
+                        parentItemTitle = noteLoading.parentItemTitle,
+                        onClose = viewModel::closeNote,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    noteTarget != null -> FullScreenNoteReader(
+                        note = noteTarget.note,
+                        parentItemTitle = noteTarget.parentItemTitle,
+                        onClose = viewModel::closeNote,
+                        onOpenExternalUrl = { url -> viewModel.openExternalUrl(context, url) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
 

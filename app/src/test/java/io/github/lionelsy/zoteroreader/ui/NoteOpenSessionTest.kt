@@ -152,7 +152,8 @@ class NoteOpenSessionTest {
 
             runCurrent()
             assertEquals("A must not start loading after it was superseded", listOf("B"), loader.calls)
-            assertEquals(listOf("A", "B"), harness.loadCalls)
+            // A's job was cancelled before it started, so its load wrapper never ran either.
+            assertEquals(listOf("B"), harness.loadCalls)
 
             gateB.complete(NoteEntity(key = "B", title = "Note B"))
             runCurrent()

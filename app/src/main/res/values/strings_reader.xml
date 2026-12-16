@@ -61,6 +61,7 @@
     <string name="reader_note_web_view_empty_note">（空笔记）</string>
     <string name="reader_note_web_view_plain_text_fallback_notice">排版组件暂不可用，已切换为纯文本显示。</string>
     <string name="reader_note_web_view_default_title">学术笔记</string>
+    <string name="reader_note_web_view_loading">正在加载笔记…</string>
     <string name="reader_note_web_view_back">返回</string>
     <string name="reader_note_web_view_updated_at">更新于 %1$s</string>
     <string name="reader_note_web_view_oversized_plain_text_html">&lt;p&gt;%1$s&lt;/p&gt;&lt;p style=\"opacity:0.65;\"&gt;（笔记内容过长，已切换安全纯文本显示）&lt;/p&gt;</string>

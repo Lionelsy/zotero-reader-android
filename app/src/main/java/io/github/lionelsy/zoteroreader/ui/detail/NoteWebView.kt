@@ -37,6 +37,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,6 +58,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -139,8 +143,14 @@ fun NoteWebView(
     val renderStart = remember(renderKey) { renderCoordinator.begin(renderKey) }
     var lastReadyDocument by remember { mutableStateOf<Ready?>(null) }
     var lastDisplayedHtml by remember { mutableStateOf<String?>(null) }
-    val loadingPlaceholderHtml = remember(isDark, isCompactPreview, usePaperBackground) {
-        buildNoteLoadingPlaceholderHtml(isDark, isCompactPreview, usePaperBackground)
+    val loadingText = strings[R.string.reader_note_web_view_loading]
+    val loadingPlaceholderHtml = remember(isDark, isCompactPreview, usePaperBackground, loadingText) {
+        buildNoteLoadingPlaceholderHtml(
+            isDarkTheme = isDark,
+            isCompactPreview = isCompactPreview,
+            usePaperBackground = usePaperBackground,
+            loadingText = loadingText
+        )
     }
     val styledDocument = when (renderStart) {
         is Ready -> renderStart.html
@@ -958,6 +968,98 @@ internal fun resolveSafeNoteHtml(htmlContent: String?, plainText: String?): Stri
     val rawPlain = plainText.orEmpty()
     if (rawPlain.isBlank()) return ""
     return "<p>${escapeHtml(rawPlain.take(MAX_FALLBACK_PLAIN_CHARS))}</p>"
+}
+
+/**
+ * Full-screen loading placeholder shown from the tap on a note until its row is read and the
+ * rich-text document is ready. It keeps the reader header (back button and parent item) so the
+ * overlay is clearly the note reader rather than an empty screen, and exposes the loading state as
+ * a polite live region for TalkBack.
+ */
+@Composable
+fun FullScreenNoteLoading(
+    parentItemTitle: String?,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    val extended = ZoteroStudyTheme.extendedColors
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(extended.notePaperSurface)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onClose) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = stringResource(R.string.reader_note_web_view_back),
+                    tint = colors.onSurface
+                )
+            }
+            Spacer(modifier = Modifier.width(4.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.reader_note_web_view_default_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!parentItemTitle.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                            contentDescription = null,
+                            tint = colors.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = parentItemTitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .semantics { liveRegion = LiveRegionMode.Polite },
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            CircularProgressIndicator(
+                color = colors.primary,
+                strokeWidth = 3.dp,
+                modifier = Modifier.size(30.dp)
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = stringResource(R.string.reader_note_web_view_loading),
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.onSurfaceVariant
+            )
+        }
+    }
 }
 
 /**

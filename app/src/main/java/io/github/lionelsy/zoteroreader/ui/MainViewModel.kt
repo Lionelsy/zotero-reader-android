@@ -1591,6 +1591,8 @@ class MainViewModel(
 
     private val _openNoteTarget: MutableStateFlow<NoteViewerTarget?> get() = pointers.openNoteTarget
     val openNoteTarget: StateFlow<NoteViewerTarget?> = pointers.openNoteTarget.asStateFlow()
+    private val _openNoteLoading: MutableStateFlow<NoteLoadingTarget?> get() = pointers.openNoteLoading
+    val openNoteLoading: StateFlow<NoteLoadingTarget?> = pointers.openNoteLoading.asStateFlow()
 
     private val _pdfSession: MutableStateFlow<PdfDocumentSession?> get() = pointers.pdfSession
     private val _pdfSwitchProgress: MutableStateFlow<PdfSwitchProgress?> get() = pointers.pdfSwitchProgress
@@ -1760,10 +1762,7 @@ class MainViewModel(
         bumpClearEpoch = { clearEpoch.incrementAndGet() },
         endOneDriveSignIn = { endOneDriveSignInPending() },
         cancelOAuthCallbacks = { application.cancelOAuthCallbacks() },
-        resetLibraryPointers = {
-            snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
-            pointers.resetForClearAll()
-        },
+        resetLibraryPointers = { resetLibraryPointersForClearAll() },
         emitSnackbar = { message -> emitSnackbar(message) }
     )
 
@@ -1791,6 +1790,22 @@ class MainViewModel(
      * too.
      */
     val isClearingAllData: StateFlow<Boolean> = clearAllHandoff.isClearingAllData
+
+    /**
+     * Owns the full-screen note open path: a newer request invalidates and cancels the previous
+     * read, and only the newest request may publish loading state, a note target or the
+     * unavailable notice. Main dispatcher only.
+     */
+    private val noteOpenSession = NoteOpenSession(
+        launch = { block -> viewModelScope.launch(safeCoroutineHandler) { block() } },
+        loadNote = ::loadNoteSafely,
+        currentEpoch = { clearEpoch.get() },
+        isStaleEpoch = ::isStaleClearEpoch,
+        isBlocked = { isClearingAllData.value },
+        publishLoading = { _openNoteLoading.value = it },
+        publishTarget = { _openNoteTarget.value = it },
+        publishUnavailable = { emitSnackbar(deps.strings[R.string.viewmodel_note_unavailable]) }
+    )
 
     // -------------------------------------------------------------------------
     // Reactive Flows from Preferences, Services & Room
@@ -2746,28 +2761,16 @@ class MainViewModel(
     }
 
     fun openNote(note: NoteEntity, parentItemTitle: String?) {
-        _openNoteTarget.value = NoteViewerTarget(note = note, parentItemTitle = parentItemTitle)
+        noteOpenSession.showDirect(note, parentItemTitle)
     }
 
     /**
      * Loads a single note via [io.github.lionelsy.zoteroreader.data.db.LibraryDao.loadNoteSafely] (chunked
-     * `SUBSTR` for >350 KB rows) before opening the full-screen note reader.
+     * `SUBSTR` for >350 KB rows) before opening the full-screen note reader. A newer call cancels
+     * the previous load and discards its result, so rapid taps only open the last requested note.
      */
     fun openNoteByKey(noteKey: String, parentItemTitle: String?) {
-        if (noteKey.isBlank()) return
-        if (isClearingAllData.value) return
-        val startedEpoch = clearEpoch.get()
-        viewModelScope.launch(safeCoroutineHandler) {
-            val loaded = loadNoteSafely(noteKey)
-            // The note row may have been deleted by the wipe while it was loading; never reopen
-            // the viewer on a note that no longer exists in the cleared library.
-            if (isStaleClearEpoch(startedEpoch)) return@launch
-            if (loaded != null) {
-                _openNoteTarget.value = NoteViewerTarget(note = loaded, parentItemTitle = parentItemTitle)
-            } else {
-                emitSnackbar(deps.strings[R.string.viewmodel_note_unavailable])
-            }
-        }
+        noteOpenSession.open(noteKey, parentItemTitle)
     }
 
     /**
@@ -2778,13 +2781,16 @@ class MainViewModel(
         if (noteKey.isBlank()) return null
         return withContext(Dispatchers.IO) {
             runCatching { libraryDao.loadNoteSafely(noteKey, deps.strings) }
-                .onFailure { SafeCrashRecorder.recordNonFatal("load_note_safely", it) }
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    SafeCrashRecorder.recordNonFatal("load_note_safely", error)
+                }
                 .getOrNull()
         }
     }
 
     fun closeNote() {
-        _openNoteTarget.value = null
+        noteOpenSession.close()
     }
 
     fun toggleItemReadStatus(item: ItemEntity) {
@@ -4747,8 +4753,15 @@ class MainViewModel(
      * Main dispatcher only (the coordinator and the job maps are not thread-safe).
      */
     private fun resetSelectionAndReaderSession() {
+        noteOpenSession.reset()
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         pointers.resetSelectionAndReaderSession()
+    }
+
+    private fun resetLibraryPointersForClearAll() {
+        noteOpenSession.reset()
+        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
+        pointers.resetForClearAll()
     }
 
     fun setShowAutoTags(enabled: Boolean) {

@@ -120,7 +120,8 @@ internal class NoteRenderCoordinator(private val cache: NoteDocumentCache) {
 internal fun buildNoteLoadingPlaceholderHtml(
     isDarkTheme: Boolean,
     isCompactPreview: Boolean,
-    usePaperBackground: Boolean
+    usePaperBackground: Boolean,
+    loadingText: String = ""
 ): String {
     val background = when {
         isDarkTheme && usePaperBackground -> "#15181E"
@@ -128,14 +129,26 @@ internal fun buildNoteLoadingPlaceholderHtml(
         usePaperBackground -> "#FFFEFB"
         else -> "#FFFFFF"
     }
+    val textSecondary = if (isDarkTheme) "#949CA9" else "#5D6470"
     val maxWidth = if (isCompactPreview) "100%" else "720px"
     val padding = if (isCompactPreview) "12px 14px 16px 14px" else "22px 22px 48px 22px"
+    val body = if (loadingText.isEmpty()) {
+        "<div style=\"max-width:$maxWidth;margin:0 auto;padding:$padding;min-height:1px;\"></div>"
+    } else {
+        val textTopPadding = if (isCompactPreview) "24px" else "120px"
+        "<div style=\"max-width:$maxWidth;margin:0 auto;padding:$padding;min-height:1px;\">" +
+            "<div style=\"padding-top:$textTopPadding;text-align:center;" +
+            "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;" +
+            "font-size:14px;line-height:1.5;color:$textSecondary;\">" +
+            escapeHtml(loadingText) +
+            "</div></div>"
+    }
     return "<!DOCTYPE html><html><head><meta charset=\"utf-8\" />" +
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; " +
         "img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; " +
         "frame-src 'none'; object-src 'none'\" />" +
         "<meta name=\"referrer\" content=\"no-referrer\" /></head>" +
         "<body style=\"margin:0;padding:0;background-color:$background;\">" +
-        "<div style=\"max-width:$maxWidth;margin:0 auto;padding:$padding;min-height:1px;\"></div>" +
+        body +
         "</body></html>"
 }
