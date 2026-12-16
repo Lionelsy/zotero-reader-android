@@ -161,6 +161,7 @@
 
     <!-- main 输入区共享的固定提示 -->
     <string name="viewmodel_clearing_in_progress">正在清除本地数据，请稍候…</string>
+    <string name="viewmodel_config_backup_in_progress">正在导入或备份配置，完成后再试</string>
     <string name="viewmodel_config_import_account_mismatch">这个备份属于另一个 Zotero 账号，需要先确认才会清除本地数据；请重新导入并确认</string>
     <string name="viewmodel_detail_selection_loading">正在加载所选文献，请稍后再试</string>
     <string name="viewmodel_annotation_attachment_unavailable">批注所属 PDF 不可用</string>

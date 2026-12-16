@@ -443,12 +443,19 @@ object ConfigBackupManager {
         val zotero = payload.zotero
         val restoredZotero = !zotero?.apiKey.isNullOrBlank()
         if (restoredZotero) {
+            // The Key is the identity anchor, but a new Key must never be paired with the previous
+            // account's userId: the next sync would run as the new account against the old
+            // account's watermark and rows. Clear the old account fields first, write the new Key,
+            // and write userId last. Any interrupted prefix then leaves either no userId — the
+            // next sync asks /keys/current and self-heals — or the complete new identity.
+            prefs.zoteroUserId = null
+            prefs.zoteroUsername = null
             prefs.zoteroApiKey = zotero?.apiKey
             // The Key is the identity anchor. Clear stale account fields when the backup does not
             // carry them, otherwise a restored Key could be paired with the previous account name.
-            prefs.zoteroUserId = zotero?.userId
             prefs.zoteroUsername = zotero?.username
             prefs.zoteroReadOnlyVerified = zotero?.readOnlyVerified == true
+            prefs.zoteroUserId = zotero?.userId
         }
 
         val oneDrive = payload.oneDrive

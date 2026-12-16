@@ -2277,9 +2277,10 @@ class MainViewModel(
 
     /** Called after the authorize intent was successfully handed to a browser. */
     fun onOneDriveAuthorizeLaunched(browserLabel: String?) {
-        // The browser hand-off may race a clear-all: do not re-arm the pending-sign-in state (and
-        // its 15-minute forged-callback window) after the credentials/PKCE were wiped.
-        if (isClearingAllData.value) return
+        // The browser hand-off may race a clear-all or a config-backup action: do not re-arm the
+        // pending-sign-in state (and its 15-minute forged-callback window) after the credentials
+        // were wiped or while an import may replace them.
+        if (writeBlockReason() != null) return
         _oneDriveAuthBrowserLabel.value = browserLabel?.takeIf { it.isNotBlank() }
         // Lets the exported redirect activity distinguish a genuine late/expired callback from a
         // forged custom-scheme intent launched by another app while no sign-in was attempted.
@@ -2331,7 +2332,7 @@ class MainViewModel(
      * state/TTL/one-time rules as a real redirect. The pasted text itself never leaves the app.
      */
     fun completeOneDriveSignInFromPastedUrl(raw: String) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         if (raw.isBlank()) {
             emitSnackbar(deps.strings[R.string.viewmodel_onedrive_paste_link_hint])
             return
@@ -2671,7 +2672,7 @@ class MainViewModel(
         allPdfAttachments: List<AttachmentEntity>,
         initialPageOverride: Int?
     ) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         if (!isAttachmentReallyOffline(attachment) && !isAnyPdfSourceUsable()) {
             return
         }
@@ -2808,7 +2809,7 @@ class MainViewModel(
     fun openUnverifiedLocalCopyAnyway() {
         val prompt = _localCopyMismatchPrompt.value ?: return
         _localCopyMismatchPrompt.value = null
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         val manager = deps.oneDriveFiles as? OneDriveFileManager
         if (manager == null) {
             showAttachmentFailure(
@@ -3014,7 +3015,7 @@ class MainViewModel(
      * the page the user was reading with the annotation's page number.
      */
     fun switchPdfAttachmentInReader(targetAttachment: AttachmentEntity, targetPageIndex: Int) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         val currentSession = _pdfSession.value ?: return
         if (currentSession.activeAttachment.key == targetAttachment.key) return
         // Ignore duplicate taps while already streaming the same target PDF.
@@ -3288,7 +3289,7 @@ class MainViewModel(
         title: String? = null,
         useChooser: Boolean = false
     ) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         // Same stale-selection gate as opening in the built-in reader: the attachment card may
         // have been rendered for the previous paper.
         if (!detailActionGateAllows(
@@ -3327,7 +3328,7 @@ class MainViewModel(
         title: String? = null,
         useChooser: Boolean = false
     ) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         val startedEpoch = clearEpoch.get()
         launchClearableWriter(name = "external-preview") {
             // Stage external mirror files inside files/pdf_cache/external_preview/ on Dispatchers.IO
@@ -3368,7 +3369,7 @@ class MainViewModel(
     }
 
     fun redownloadAttachment(attachment: AttachmentEntity) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         val oneDriveSource = hasOneDriveSource()
         val localSource = hasLocalFolderSource()
         if (!oneDriveSource && !localSource) {
@@ -3458,7 +3459,7 @@ class MainViewModel(
     }
 
     fun removeAttachmentCache(attachment: AttachmentEntity) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         viewModelScope.launch(safeCoroutineHandler) {
             val removed = deps.pdfCache.removeAttachmentCache(attachment.key)
             if (removed) {
@@ -3482,7 +3483,7 @@ class MainViewModel(
         attachment: AttachmentEntity,
         side: BilingualPairSide
     ) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         if (attachment.isDeleted || !attachment.isPdf() || attachment.parentItemKey != item.key) return
         val startedEpoch = clearEpoch.get()
         // A pairing write can repopulate the library after a wipe, so it goes through the same
@@ -3532,7 +3533,7 @@ class MainViewModel(
 
     /** Removes the item's manual pair so the filename-based automatic rule applies again. */
     fun clearBilingualPair(item: ItemEntity) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         val startedEpoch = clearEpoch.get()
         launchClearableWriter(name = "bilingual-pair-clear:${item.key}") {
             val hadPair = withContext(Dispatchers.IO) {
@@ -3631,7 +3632,7 @@ class MainViewModel(
     }
 
     fun prefetchCollection(collectionKey: String, collectionName: String) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         if (!isOneDriveOrMirrorConfigured()) {
             if (settings.value.localStorageMirrorPath.isNotBlank()) {
                 showLocalFolderUnavailable(localFolderStatus.value)
@@ -3724,7 +3725,7 @@ class MainViewModel(
     // -------------------------------------------------------------------------
 
     fun validateAndSaveZoteroApiKey(rawApiKey: String) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         if (syncProgress.value.isRunning) {
             emitSnackbar(deps.strings[R.string.viewmodel_zotero_key_change_blocked_sync])
             return
@@ -3804,7 +3805,7 @@ class MainViewModel(
     fun confirmZoteroAccountSwitch() {
         val pending = _zoteroKeyValidation.value
             as? ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation ?: return
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         if (syncProgress.value.isRunning) {
             // The library cannot be cleared under a running sync; the confirmation is dropped so a
             // later tap cannot apply it to a library a sync has since rewritten.
@@ -3830,10 +3831,7 @@ class MainViewModel(
     }
 
     fun syncLibrary(forceFullSync: Boolean = false) {
-        if (isClearingAllData.value) {
-            emitSnackbar(deps.strings[R.string.viewmodel_clearing_in_progress])
-            return
-        }
+        if (rejectWhileBusy()) return
         if (syncProgress.value.isRunning) return
         if (!settings.value.hasZoteroApiKey) {
             emitSnackbar(deps.strings[R.string.viewmodel_zotero_key_missing])
@@ -3919,7 +3917,7 @@ class MainViewModel(
      * then, so a tap that found nothing to drop promises nothing.
      */
     fun abandonFullRefetch() {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         // The strip is not on screen while a sync runs; this also covers a tap that raced one.
         if (syncProgress.value.isRunning) return
         val startedEpoch = clearEpoch.get()
@@ -3938,7 +3936,7 @@ class MainViewModel(
     }
 
     fun saveOneDriveConfig(clientId: String, basePath: String, localMirrorPath: String) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         deps.prefs.oneDriveClientId = clientId.trim().ifEmpty { null }
         deps.prefs.oneDriveBasePath = basePath
         val plan = planOneDriveConfigSave(
@@ -3962,7 +3960,7 @@ class MainViewModel(
      * the app cannot read.
      */
     fun updateLocalMirrorPath(mirrorPathOrTreeUri: String) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         val trimmed = mirrorPathOrTreeUri.trim()
         val previous = deps.prefs.localStorageMirrorPath
         val updateId = localFolderProbe.begin()
@@ -4040,8 +4038,8 @@ class MainViewModel(
     fun buildOneDriveSignInIntent(clientId: String): Result<Intent> {
         // Return the reason instead of also emitting a snackbar: the caller already surfaces
         // `Result.failure` messages, and a double snackbar would be noise.
-        if (isClearingAllData.value) {
-            return Result.failure(IllegalStateException(deps.strings[R.string.viewmodel_clearing_in_progress]))
+        writeBlockReason()?.let { reason ->
+            return Result.failure(IllegalStateException(reason))
         }
         val trimmed = clientId.trim()
         if (trimmed.isEmpty()) {
@@ -4062,7 +4060,7 @@ class MainViewModel(
     }
 
     fun signOutOneDrive() {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         endOneDriveSignInPending()
         viewModelScope.launch(safeCoroutineHandler) {
             enqueueOneDriveSignOutNotice(deps.oneDriveAuth, deps.strings, snackbarQueue)
@@ -4212,21 +4210,26 @@ class MainViewModel(
      * switch, and mirrors what the repository does when a foreign Key is saved.
      */
     private suspend fun dropPreviousAccountLocalData() {
-        // The user has agreed to the wipe: drop every pointer into the old library before its rows
-        // go, on the main dispatcher the reader coordinator is documented for, so no frame shows a
-        // selection whose item is gone and no late reader request republishes a deleted file.
-        dropPreviousAccountLocalDataForImport(
-            mainDispatcher = Dispatchers.Main.immediate,
-            resetSelectionAndReaderSession = ::resetSelectionAndReaderSession,
-            clearLibraryRows = { libraryDao.clearAllLibraryData() },
-            // Staged imported progress describes rows of the library that just went; the account
-            // check before every use is the real guard, this only keeps the file from lingering.
-            discardStagedProgress = { application.readingProgressRestore.discardPending() },
-            clearParseFailureCounts = { deps.prefs.parseFailureCounts = emptyMap() },
-            // The sync state row is gone, and with it the error this record described.
-            clearPendingFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch = false },
-            clearPdfCache = { deps.pdfCache.clearAllCache() }
-        )
+        // Hold the sync repository's mutex for the whole wipe: a sync already in flight finishes
+        // first, so its watermark and rows cannot land after the clear, and no sync can start from
+        // this ViewModel while the config-backup action is busy.
+        deps.zoteroSync.withSyncLock {
+            // The user has agreed to the wipe: drop every pointer into the old library before its rows
+            // go, on the main dispatcher the reader coordinator is documented for, so no frame shows a
+            // selection whose item is gone and no late reader request republishes a deleted file.
+            dropPreviousAccountLocalDataForImport(
+                mainDispatcher = Dispatchers.Main.immediate,
+                resetSelectionAndReaderSession = ::resetSelectionAndReaderSession,
+                clearLibraryRows = { libraryDao.clearAllLibraryData() },
+                // Staged imported progress describes rows of the library that just went; the account
+                // check before every use is the real guard, this only keeps the file from lingering.
+                discardStagedProgress = { application.readingProgressRestore.discardPending() },
+                clearParseFailureCounts = { deps.prefs.parseFailureCounts = emptyMap() },
+                // The sync state row is gone, and with it the error this record described.
+                clearPendingFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch = false },
+                clearPdfCache = { deps.pdfCache.clearAllCache() }
+            )
+        }
     }
 
     /**
@@ -4256,7 +4259,7 @@ class MainViewModel(
     }
 
     fun setCacheLimitBytes(limitBytes: Long) {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         viewModelScope.launch(safeCoroutineHandler) {
             deps.prefs.cacheLimitBytes = limitBytes
             val evicted = deps.pdfCache.evictIfNeeded()
@@ -4274,7 +4277,7 @@ class MainViewModel(
     }
 
     fun clearAllPdfCache() {
-        if (rejectWhileClearing()) return
+        if (rejectWhileBusy()) return
         viewModelScope.launch(safeCoroutineHandler) {
             val deleted = deps.pdfCache.clearAllCache()
             refreshCacheStats()
@@ -4307,6 +4310,12 @@ class MainViewModel(
      * finds the generation already bumped.
      */
     fun clearAllCredentials() {
+        // An import/export is writing credentials and configuration; let it finish before a wipe
+        // can start. A wipe already in progress keeps the handoff's own silent return below.
+        if (_configBackupBusy.value) {
+            emitSnackbar(deps.strings[R.string.viewmodel_config_backup_in_progress])
+            return
+        }
         // The handoff resets every library pointer through LibraryUiPointers.resetForClearAll(),
         // which calls lastReadAtWrites.cancel() so no pending pause write races the wipe.
         clearAllHandoff.clearAllCredentials()
@@ -4417,12 +4426,18 @@ class MainViewModel(
     }
 
     /**
-     * Entry-point gate for every action that can start a writer. Returns true (and explains why)
-     * when the ViewModel is between "clear all" start and wipe completion.
+     * Entry-point gate for every action that can start a writer: explains why the action must wait
+     * while a clear-all or a config-backup action is running, or returns null when it may proceed.
      */
-    private fun rejectWhileClearing(): Boolean {
-        if (!isClearingAllData.value) return false
-        emitSnackbar(deps.strings[R.string.viewmodel_clearing_in_progress])
+    private fun writeBlockReason(): String? = WriteOperationGate.blockReason(
+        isClearing = isClearingAllData.value,
+        configBackupBusy = _configBackupBusy.value,
+        strings = deps.strings
+    )
+
+    private fun rejectWhileBusy(): Boolean {
+        val reason = writeBlockReason() ?: return false
+        emitSnackbar(reason)
         return true
     }
 

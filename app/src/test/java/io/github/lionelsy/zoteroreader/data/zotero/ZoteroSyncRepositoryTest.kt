@@ -42,6 +42,8 @@ import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeySaveOutcome
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -57,8 +59,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.logging.HttpLoggingInterceptor
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -76,6 +80,8 @@ import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -1013,6 +1019,70 @@ class ZoteroSyncRepositoryTest {
             "The record describes the sync state of the account that was cleared",
             prefs.lastSyncFailureWasFullRefetch
         )
+    }
+
+    @Test
+    fun withSyncLock_waitsForAnInFlightSync_thenClearsTheLibraryAfterItCommits() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_SYNC_LOCK"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val events = CopyOnWriteArrayList<String>()
+        val requestArrived = CompletableDeferred<Unit>()
+        val responseGate = CountDownLatch(1)
+        val itemRequests = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requestArrived.complete(Unit)
+                responseGate.await(5, TimeUnit.SECONDS)
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when {
+                    path.endsWith("/deleted") -> emptyDeletedResponse(100)
+                    path.endsWith("/items") && itemRequests.incrementAndGet() > 1 ->
+                        jsonResponse(100, batchBody(listOf("ITEM0001" to 100)))
+                    path.endsWith("/items") -> jsonResponse(100, """{"ITEM0001": 100}""")
+                    else -> jsonResponse(100, "[]")
+                }
+            }
+        }
+        val repo = createRepository(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            onSyncCompleted = { events += "sync-committed" }
+        )
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        val syncJob = async { repo.syncLibrary(forceFullSync = false) }
+        withTimeout(5_000L) { requestArrived.await() }
+        // UNDISPATCHED runs until the first suspension: the lock is held by the in-flight sync,
+        // so the wipe must suspend here instead of touching the library while sync is still open.
+        val clearJob = async(start = CoroutineStart.UNDISPATCHED) {
+            repo.withSyncLock {
+                events += "cleared"
+                dao.clearAllLibraryData()
+                prefs.parseFailureCounts = emptyMap()
+                prefs.lastSyncFailureWasFullRefetch = false
+            }
+        }
+        val clearedWhileSyncWasBlocked = events.contains("cleared")
+        responseGate.countDown()
+        val syncResult = syncJob.await()
+        clearJob.await()
+
+        assertTrue("Sync must succeed: ${syncResult.exceptionOrNull()}", syncResult.isSuccess)
+        assertFalse(
+            "the wipe must wait for the in-flight sync to release the lock",
+            clearedWhileSyncWasBlocked
+        )
+        assertEquals(listOf("sync-committed", "cleared"), events.toList())
+        assertTrue("the library dropped after the sync must stay empty", dao.items.isEmpty())
+        assertNull("the wipe takes the sync state with it", dao.getSyncState())
     }
 
     @Test

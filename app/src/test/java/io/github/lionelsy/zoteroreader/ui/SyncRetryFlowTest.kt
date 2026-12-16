@@ -323,7 +323,12 @@ class SyncRetryFlowTest {
         )
         val wipe = drop.indexOf("libraryDao.clearAllLibraryData()")
         val record = drop.indexOf("deps.prefs.lastSyncFailureWasFullRefetch = false")
+        val syncLock = drop.indexOf("deps.zoteroSync.withSyncLock {")
         assertTrue(wipe >= 0)
+        assertTrue(
+            "the wipe must run under the sync repository's mutex so a running sync finishes first",
+            syncLock in 0 until wipe
+        )
         assertTrue(
             "the sync state is deleted with the library; its retry record must go too, and only " +
                 "once the rows are gone",
@@ -406,7 +411,7 @@ class SyncRetryFlowTest {
             "    fun abandonFullRefetch() {",
             "    fun saveOneDriveConfig("
         )
-        val refuseClearing = abandon.indexOf("if (rejectWhileClearing()) return")
+        val refuseClearing = abandon.indexOf("if (rejectWhileBusy()) return")
         val refuseRunning = abandon.indexOf("if (syncProgress.value.isRunning) return")
         val launch = abandon.indexOf("launchClearableWriter(name = \"full-refetch-abandon\") {")
         assertTrue(refuseClearing >= 0)

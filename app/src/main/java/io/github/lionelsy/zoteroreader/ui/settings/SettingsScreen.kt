@@ -433,9 +433,9 @@ fun SettingsScreen(
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     // Every control that can write credentials, configuration, folder grants or cache state is
-    // disabled while a sync or a clear-all runs. A clear must not have new writers starting after
-    // its "stop existing writers" phase.
-    val busy = isSyncing || isClearingAllData
+    // disabled while a sync, a clear-all or a config-backup action runs. A clear must not have new
+    // writers starting after its "stop existing writers" phase.
+    val busy = isSyncing || isClearingAllData || configBackupBusy
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
@@ -2343,7 +2343,7 @@ fun SettingsScreen(
                 ) {
                     item(key = "section_config_backup") {
                         ConfigBackupCard(
-                            enabled = !busy && !configBackupBusy,
+                            enabled = !busy,
                             onExport = onExportConfigBackup,
                             onInspect = onInspectConfigBackup,
                             onApply = onApplyConfigBackup,

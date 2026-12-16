@@ -287,6 +287,16 @@ interface ZoteroSyncService {
     suspend fun syncLibrary(forceFullSync: Boolean = false): Result<Unit>
 
     /**
+     * Runs [block] while holding the same mutex that serializes [syncLibrary], [verifyApiKey],
+     * [saveVerifiedApiKey] and [abandonPendingFullRefetch]. Used when a configuration import drops
+     * the previous account's local data, so no sync can write a stale watermark or rows after the
+     * wipe, and the wipe waits for a run that is already in flight.
+     *
+     * [block] must not call back into this service: the mutex is not reentrant.
+     */
+    suspend fun <T> withSyncLock(block: suspend () -> T): T
+
+    /**
      * The user gives up on a "re-fetch everything" that did not complete: its error stops being
      * shown, and later runs are no longer reported as that pull's. Nothing is rolled back. The
      * batches it persisted stay, and a full pull can be started again at any time.

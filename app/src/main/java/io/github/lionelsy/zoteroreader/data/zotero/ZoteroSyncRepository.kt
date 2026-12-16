@@ -316,6 +316,9 @@ class ZoteroSyncRepository internal constructor(
     override suspend fun syncLibrary(forceFullSync: Boolean): Result<Unit> =
         syncLibraryWithResult(forceFullSync).map { }
 
+    override suspend fun <T> withSyncLock(block: suspend () -> T): T =
+        syncMutex.withLock { block() }
+
     /**
      * Runs a (possibly incremental) sync and returns structured statistics for this run.
      *
