@@ -1387,6 +1387,7 @@ class ZoteroSyncRepository internal constructor(
      */
     private suspend fun awaitRequestSlot() {
         val policy = retryPolicy
+        var cooldownWaitNanos = 0L
         val waitMs = requestGate.withLock {
             val now = nanoTime()
             val earliest = maxOf(
@@ -1394,10 +1395,20 @@ class ZoteroSyncRepository internal constructor(
                 pausedUntilNanos
             )
             lastRequestAtNanos = maxOf(now, earliest)
+            cooldownWaitNanos = if (pausedUntilNanos > now) pausedUntilNanos - now else 0L
             (earliest - now) / MS_TO_NS
+        }
+        if (cooldownWaitNanos > 0L) {
+            // A stage line emitted after the response replaced the overlay; keep the
+            // server-requested pause visible for the whole delay instead of looking frozen.
+            emitCooldownOverlay(waitMs.coerceAtLeast(1L))
         }
         if (waitMs > 0L) {
             delay(waitMs)
+        }
+        if (cooldownWaitNanos > 0L) {
+            // The wait is over; the next request may show its stage line again.
+            _syncProgress.value = baseProgress
         }
     }
 
