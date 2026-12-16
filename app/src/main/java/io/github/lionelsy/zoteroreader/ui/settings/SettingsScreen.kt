@@ -30,22 +30,17 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -167,6 +162,7 @@ import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import io.github.lionelsy.zoteroreader.ui.UpdateCheckUiState
 import io.github.lionelsy.zoteroreader.ui.ZoteroKeyValidationUiState
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
+import io.github.lionelsy.zoteroreader.ui.horizontalSafeDrawingPadding
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
@@ -786,7 +782,7 @@ fun SettingsScreen(
             .background(colors.background)
             .statusBarsPadding()
             // Keep the settings header and cards clear of landscape cutouts and side bars.
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .horizontalSafeDrawingPadding()
     ) {
         // Top Bar
         Row(
@@ -2784,9 +2780,7 @@ fun SettingsScreen(
                         .statusBarsPadding()
                         .navigationBarsPadding()
                         // The dialog is its own window, outside the Settings root insets.
-                        .windowInsetsPadding(
-                            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
-                        )
+                        .horizontalSafeDrawingPadding()
                 ) {
                     Row(
                         modifier = Modifier
@@ -2936,9 +2930,7 @@ fun SettingsScreen(
                         .statusBarsPadding()
                         .navigationBarsPadding()
                         // The dialog is its own window, outside the Settings root insets.
-                        .windowInsetsPadding(
-                            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
-                        )
+                        .horizontalSafeDrawingPadding()
                 ) {
                     val openDocument = selectedLicenseDocument
                     Row(

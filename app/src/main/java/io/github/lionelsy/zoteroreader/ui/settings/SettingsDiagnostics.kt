@@ -15,9 +15,18 @@ internal object SettingsDiagnosticsCopy {
     /** Returns the entries safe to display and export: sanitized again, blank entries dropped. */
     fun displayEntries(entries: List<String>): List<String> =
         entries.asSequence()
-            .map { entry -> SafeCrashRecorder.sanitize(entry) }
+            .map { entry -> SafeCrashRecorder.sanitizeForDisplay(entry) }
             .filter { entry -> entry.isNotBlank() }
             .toList()
+
+    /**
+     * Sanitized last-crash text for the diagnostics card and export, or null when the stored
+     * report is blank. Uses the registered explicit secrets as well as the generic patterns.
+     */
+    fun crashReportForDisplay(raw: String?): String? =
+        raw
+            ?.let { report -> SafeCrashRecorder.sanitizeForDisplay(report) }
+            ?.takeIf { report -> report.isNotBlank() }
 
     /** Localized summary of how many recent non-fatal entries are recorded. */
     fun nonFatalSummary(entries: List<String>, strings: AppStrings): String =
@@ -37,9 +46,7 @@ internal object SettingsDiagnosticsCopy {
         strings: AppStrings
     ): String {
         val nonFatals = displayEntries(recentNonFatals)
-        val crash = lastCrash
-            ?.let { report -> SafeCrashRecorder.sanitize(report) }
-            ?.takeIf { report -> report.isNotBlank() }
+        val crash = crashReportForDisplay(lastCrash)
         if (nonFatals.isEmpty() && crash == null) return ""
 
         val sections = buildList {
@@ -64,7 +71,7 @@ internal object SettingsDiagnosticsCopy {
         }
         val combined = sections.joinToString("\n\n")
         return CrashSanitizer.truncateUtf8(
-            SafeCrashRecorder.sanitize(combined),
+            SafeCrashRecorder.sanitizeForDisplay(combined),
             SafeCrashRecorder.MAX_REPORT_BYTES
         )
     }

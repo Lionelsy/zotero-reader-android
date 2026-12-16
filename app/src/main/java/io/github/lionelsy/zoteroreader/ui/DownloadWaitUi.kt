@@ -28,6 +28,40 @@ internal fun resolveDownloadWaitLabel(
     return if (stillWaiting) waitNotice.label(strings) else null
 }
 
+/**
+ * Detail-row wait label for [attachmentKey], looked up from the host's wait-notice map. Returns
+ * null when that attachment has no active wait notice or is in a terminal state.
+ */
+internal fun detailDownloadWaitLabel(
+    attachmentKey: String,
+    downloadState: DownloadState?,
+    waitNotices: Map<String, DownloadWaitNotice>,
+    strings: AppStrings
+): String? = resolveDownloadWaitLabel(
+    downloadState,
+    waitNotices[attachmentKey],
+    strings
+)
+
+/**
+ * Reader switch-overlay status for [targetAttachmentKey], looked up from the host's wait-notice
+ * map. A wait notice wins over byte progress so the reason and countdown are shown.
+ */
+internal fun pdfSwitchDownloadWaitStatus(
+    targetAttachmentKey: String,
+    targetLabel: String,
+    downloadState: DownloadState?,
+    waitNotices: Map<String, DownloadWaitNotice>,
+    fromLocalFolder: Boolean,
+    strings: AppStrings
+): String = pdfSwitchDownloadStatusText(
+    targetLabel = targetLabel,
+    downloadState = downloadState,
+    waitNotice = waitNotices[targetAttachmentKey],
+    fromLocalFolder = fromLocalFolder,
+    strings = strings
+)
+
 internal fun pdfSwitchDownloadStatusText(
     targetLabel: String,
     downloadState: DownloadState?,

@@ -54,6 +54,7 @@ class DetailTouchTargetUiTest {
                 ItemDetailPane(
                     itemDetails = null,
                     downloadStates = emptyMap(),
+                    downloadWaitNotices = emptyMap(),
                     showAutoTags = false,
                     showBackButton = true,
                     onBack = {},
@@ -149,6 +150,7 @@ class DetailTouchTargetUiTest {
                 ItemDetailPane(
                     itemDetails = ItemDetailsState(core = core, noteSummaries = emptyList()),
                     downloadStates = emptyMap(),
+                    downloadWaitNotices = emptyMap(),
                     showAutoTags = false,
                     showBackButton = true,
                     onBack = {},

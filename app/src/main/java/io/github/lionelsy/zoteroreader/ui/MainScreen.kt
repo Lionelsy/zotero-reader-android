@@ -16,8 +16,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,14 +23,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -967,7 +962,7 @@ fun MainScreen(
                 // Keep the whole workspace (panes, drawer, headers) inside the safe horizontal
                 // area so landscape display cutouts and side navigation bars never cover it. The
                 // background is painted by the root Box above and still fills the full screen.
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .horizontalSafeDrawingPadding()
                 .then(
                     if (topReaderOverlay != null || showSettings) {
                         // An overlay is painted on top, but a still-composed workspace would remain
@@ -1301,7 +1296,6 @@ fun MainScreen(
                     }
                     if (switchingTarget != null) {
                         val dlState = downloadStates[switchingTarget.targetAttachment.key]
-                        val waitNotice = downloadWaitNotices[switchingTarget.targetAttachment.key]
                         val overlayTopPadding = if (isExpandedScreen && !pdfState.session.showSplitNotes) {
                             68.dp
                         } else {
@@ -1311,16 +1305,15 @@ fun MainScreen(
                             targetLabel = switchingTarget.targetAttachment.filename
                                 .ifBlank { switchingTarget.targetAttachment.title }
                                 .ifBlank { strings[R.string.viewmodel_pdf_switch_unnamed_target] },
+                            targetAttachmentKey = switchingTarget.targetAttachment.key,
                             downloadState = dlState,
-                            waitNotice = waitNotice,
+                            downloadWaitNotices = downloadWaitNotices,
                             fromLocalFolder = switchingTarget.fromLocalFolder,
                             onCancel = viewModel::cancelPdfAttachmentSwitch,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .statusBarsPadding()
-                                .windowInsetsPadding(
-                                    WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
-                                )
+                                .horizontalSafeDrawingPadding()
                                 .padding(top = overlayTopPadding, start = 16.dp, end = 16.dp)
                         )
                     }
@@ -1337,7 +1330,7 @@ fun MainScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .imePadding()
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .horizontalSafeDrawingPadding()
                 .padding(horizontal = 16.dp, vertical = 20.dp)
         ) { data ->
             Snackbar(
@@ -1487,8 +1480,9 @@ private fun OverlayAccessibilityBoundary(
 @Composable
 private fun PdfSwitchDownloadOverlay(
     targetLabel: String,
+    targetAttachmentKey: String,
     downloadState: DownloadState?,
-    waitNotice: DownloadWaitNotice?,
+    downloadWaitNotices: Map<String, DownloadWaitNotice>,
     fromLocalFolder: Boolean,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
@@ -1514,27 +1508,14 @@ private fun PdfSwitchDownloadOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                val statusText = if (waitNotice != null || downloadState is DownloadState.Downloading) {
-                    pdfSwitchDownloadStatusText(
-                        targetLabel = targetLabel,
-                        downloadState = downloadState,
-                        waitNotice = waitNotice,
-                        fromLocalFolder = fromLocalFolder,
-                        strings = strings
-                    )
-                } else if (fromLocalFolder) {
-                    // A configured local folder is tried before Graph; do not describe that read
-                    // as a OneDrive transfer.
-                    strings.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel)
-                } else {
-                    pdfSwitchDownloadStatusText(
-                        targetLabel = targetLabel,
-                        downloadState = downloadState,
-                        waitNotice = waitNotice,
-                        fromLocalFolder = fromLocalFolder,
-                        strings = strings
-                    )
-                }
+                val statusText = pdfSwitchDownloadWaitStatus(
+                    targetAttachmentKey = targetAttachmentKey,
+                    targetLabel = targetLabel,
+                    downloadState = downloadState,
+                    waitNotices = downloadWaitNotices,
+                    fromLocalFolder = fromLocalFolder,
+                    strings = strings
+                )
                 Text(
                     text = statusText,
                     style = MaterialTheme.typography.labelMedium.tabular(),

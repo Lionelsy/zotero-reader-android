@@ -238,6 +238,15 @@ class SafeCrashRecorderTest {
             assertTrue("the nested record must still be written", nested.contains("java.lang.IllegalStateException"))
             assertFalse("the outer record must still be redacted", outer.contains(fakeKey))
             assertTrue(outer.contains("java.lang.IllegalStateException"))
+            // Display/export runs the sanitizer again once the credentials are readable, so the
+            // bare value recorded during the re-entrant call never reaches the screen.
+            SafeCrashRecorder.setExtraSecretsProvider { listOf(fakeKey) }
+            val displayedNested = SafeCrashRecorder.sanitizeForDisplay(nested)
+            assertFalse(
+                "the nested record must be redacted for display once credentials are readable",
+                displayedNested.contains(fakeKey)
+            )
+            assertTrue(displayedNested.contains("[REDACTED]"))
         } finally {
             SafeCrashRecorder.setExtraSecretsProvider(null)
         }
@@ -256,6 +265,41 @@ class SafeCrashRecorderTest {
             val latest = SafeCrashRecorder.getRecentNonFatals().last()
             assertTrue(latest.contains("java.lang.IllegalArgumentException"))
             assertTrue(latest.contains("sync failed while reading preferences"))
+        } finally {
+            SafeCrashRecorder.setExtraSecretsProvider(null)
+        }
+    }
+
+    @Test
+    fun readLastCrashForDisplay_redactsRegisteredBareCredentialsAndGenericSecrets() {
+        val bareKey = "LEGACY_BARE_ZOTERO_KEY_97531"
+        val bareAccess = "LEGACY_BARE_ACCESS_TOKEN_86420"
+        val email = "legacy.owner@example.org"
+        val crashFile = File(tempFolder.root, "legacy_last_crash.txt")
+        crashFile.writeText(
+            listOf(
+                "ZoteroOD Crash Report (Sanitized)",
+                "java.lang.IllegalStateException: failed with $bareKey and $bareAccess for $email",
+                "at io.example.Legacy.run(Legacy.kt:1)"
+            ).joinToString("\n")
+        )
+        try {
+            SafeCrashRecorder.setExtraSecretsProvider { listOf(bareKey, bareAccess) }
+
+            val display = SafeCrashRecorder.readLastCrashForDisplay(crashFile)
+
+            assertNotNull(display)
+            assertFalse(display!!.contains(bareKey))
+            assertFalse(display.contains(bareAccess))
+            assertFalse(display.contains(email))
+            assertTrue(display.contains("[REDACTED]"))
+            assertTrue(display.contains("java.lang.IllegalStateException"))
+            assertTrue(display.contains("io.example.Legacy.run"))
+            assertNull(
+                SafeCrashRecorder.readLastCrashForDisplay(
+                    File(tempFolder.root, "missing_last_crash.txt")
+                )
+            )
         } finally {
             SafeCrashRecorder.setExtraSecretsProvider(null)
         }

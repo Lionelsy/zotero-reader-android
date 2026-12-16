@@ -6,6 +6,7 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -166,6 +167,49 @@ class SettingsDiagnosticsTest {
                 "redaction placeholders must not be wrapped again",
                 exported.contains("[REDACTED]]")
             )
+        }
+    }
+
+    @Test
+    fun displayAndExportStripRegisteredBareCredentialsFromNonFatalsAndLastCrash() {
+        val bareKey = "SETTINGS_BARE_ZOTERO_KEY_13579"
+        val bareAccess = "SETTINGS_BARE_ACCESS_TOKEN_24680"
+        val barePkce = "SETTINGS_BARE_PKCE_11223"
+        try {
+            SafeCrashRecorder.setExtraSecretsProvider { listOf(bareKey, bareAccess, barePkce) }
+
+            val rawEntries = listOf(
+                "2026-12-16T10:00:00Z [keystore_init_first] java.lang.IllegalStateException: " +
+                    "encrypted store failed with $bareKey",
+                "2026-12-16T10:00:01Z [warmup_prefs] java.lang.IllegalStateException: " +
+                    "token $bareAccess state $barePkce"
+            )
+            val displayed = SettingsDiagnosticsCopy.displayEntries(rawEntries)
+            assertEquals(2, displayed.size)
+            val joined = displayed.joinToString("\n")
+            listOf(bareKey, bareAccess, barePkce).forEach { secret ->
+                assertFalse("display must redact bare credential $secret\n$joined", joined.contains(secret))
+            }
+            assertTrue(joined.contains("[REDACTED]"))
+            assertTrue(joined.contains("[keystore_init_first]"))
+            assertTrue(joined.contains("[warmup_prefs]"))
+
+            val lastCrash = "Crash report\njava.lang.IllegalStateException: crash with " +
+                "$bareKey and $bareAccess"
+            val exported = SettingsDiagnosticsCopy.exportText(rawEntries, lastCrash, chinese)
+            listOf(bareKey, bareAccess, barePkce).forEach { secret ->
+                assertFalse("export must redact bare credential $secret\n$exported", exported.contains(secret))
+            }
+            assertTrue(exported.contains("java.lang.IllegalStateException"))
+            assertTrue(exported.contains(chinese[R.string.settings_diagnostics_last_crash_title]))
+
+            val crashDisplay = SettingsDiagnosticsCopy.crashReportForDisplay(lastCrash)
+            assertTrue(crashDisplay != null)
+            assertFalse(crashDisplay!!.contains(bareKey))
+            assertFalse(crashDisplay.contains(bareAccess))
+            assertNull(SettingsDiagnosticsCopy.crashReportForDisplay("  \n\t "))
+        } finally {
+            SafeCrashRecorder.setExtraSecretsProvider(null)
         }
     }
 

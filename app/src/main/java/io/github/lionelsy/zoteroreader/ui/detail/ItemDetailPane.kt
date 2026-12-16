@@ -119,6 +119,7 @@ import io.github.lionelsy.zoteroreader.ui.DetailLookup
 import io.github.lionelsy.zoteroreader.ui.DetailPaneState
 import io.github.lionelsy.zoteroreader.ui.ItemDetailsState
 import io.github.lionelsy.zoteroreader.ui.attachmentDownloadingStatusText
+import io.github.lionelsy.zoteroreader.ui.detailDownloadWaitLabel
 import io.github.lionelsy.zoteroreader.ui.detailPaneState
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfPairSide
@@ -129,7 +130,6 @@ import io.github.lionelsy.zoteroreader.ui.pdf.pdfDisplayNames
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationPageIndex
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveBilingualPair
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
-import io.github.lionelsy.zoteroreader.ui.resolveDownloadWaitLabel
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiTerms
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
@@ -150,6 +150,7 @@ import kotlin.math.roundToInt
 fun ItemDetailPane(
     itemDetails: ItemDetailsState?,
     downloadStates: Map<String, DownloadState>,
+    downloadWaitNotices: Map<String, DownloadWaitNotice>,
     showAutoTags: Boolean,
     showBackButton: Boolean,
     onBack: () -> Unit,
@@ -178,7 +179,6 @@ fun ItemDetailPane(
      * the only evidence for "已离线"; a `DownloadState.Cached` or a non-null DB path alone is not.
      */
     offlineAttachmentKeys: Set<String> = emptySet(),
-    downloadWaitNotices: Map<String, DownloadWaitNotice> = emptyMap(),
     onOpenSettings: (() -> Unit)? = null,
     detailListState: LazyListState = rememberLazyListState(),
     onOpenAnnotationInPdf: ((annotation: AnnotationEntity, pageIndex: Int) -> Unit)? = null,
@@ -1395,7 +1395,7 @@ private fun PdfAttachmentsSection(
     pdfAttachments: List<AttachmentEntity>,
     bilingualPair: BilingualPairEntity? = null,
     downloadStates: Map<String, DownloadState>,
-    downloadWaitNotices: Map<String, DownloadWaitNotice> = emptyMap(),
+    downloadWaitNotices: Map<String, DownloadWaitNotice>,
     isOneDriveReady: Boolean = true,
     offlineAttachmentKeys: Set<String> = emptySet(),
     onOpenSettings: (() -> Unit)? = null,
@@ -1512,7 +1512,7 @@ private fun PdfAttachmentsSection(
                         else -> null
                     },
                     downloadState = downloadStates[attachment.key] ?: DownloadState.Idle,
-                    downloadWaitNotice = downloadWaitNotices[attachment.key],
+                    downloadWaitNotices = downloadWaitNotices,
                     isOneDriveReady = isOneDriveReady,
                     isOffline = attachment.key in offlineAttachmentKeys,
                     onOpenSettings = onOpenSettings,
@@ -1543,7 +1543,7 @@ private fun PdfAttachmentCard(
     /** Original / translation role in the effective pair; null for every other PDF. */
     pairSide: PdfPairSide? = null,
     downloadState: DownloadState,
-    downloadWaitNotice: DownloadWaitNotice? = null,
+    downloadWaitNotices: Map<String, DownloadWaitNotice>,
     isOneDriveReady: Boolean = true,
     isOffline: Boolean,
     onOpenSettings: (() -> Unit)? = null,
@@ -1982,10 +1982,11 @@ private fun PdfAttachmentCard(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            val sizeLabel = resolveDownloadWaitLabel(
-                                downloadState,
-                                downloadWaitNotice,
-                                strings
+                            val sizeLabel = detailDownloadWaitLabel(
+                                attachmentKey = attachment.key,
+                                downloadState = downloadState,
+                                waitNotices = downloadWaitNotices,
+                                strings = strings
                             ) ?: attachmentDownloadingStatusText(dl, strings)
                             Text(
                                 text = sizeLabel,

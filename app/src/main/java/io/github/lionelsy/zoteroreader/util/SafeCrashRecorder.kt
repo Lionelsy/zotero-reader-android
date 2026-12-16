@@ -242,7 +242,7 @@ object SafeCrashRecorder {
 
     fun readLastCrash(context: Context): String? {
         val appContext = context.applicationContext ?: context
-        return readLastCrash(File(appContext.filesDir, CRASH_FILE_NAME))
+        return readLastCrashForDisplay(File(appContext.filesDir, CRASH_FILE_NAME))
     }
 
     fun clearLastCrash(context: Context): Boolean {
@@ -262,6 +262,16 @@ object SafeCrashRecorder {
         bounded.takeIf { it.isNotBlank() }
     }.getOrNull()
 
+    /**
+     * Reads a stored crash report and strips both generic patterns and the registered explicit
+     * secrets before the Settings card displays or copies it. Historical files written before a
+     * credential was registered, or while the preferences were uninitialized, are covered here.
+     */
+    fun readLastCrashForDisplay(crashFile: File): String? =
+        readLastCrash(crashFile)
+            ?.let { raw -> sanitizeForDisplay(raw) }
+            ?.takeIf { report -> report.isNotBlank() }
+
     fun clearLastCrash(crashFile: File): Boolean = runCatching {
         val tempFile = File(crashFile.parentFile, "${crashFile.name}.tmp")
         if (tempFile.exists()) {
@@ -272,6 +282,14 @@ object SafeCrashRecorder {
 
     fun sanitize(raw: String, extraSecrets: Collection<String> = emptyList()): String =
         CrashSanitizer.sanitize(raw, extraSecrets)
+
+    /**
+     * Sanitizes diagnostics for display/export with both the generic patterns and the app's
+     * registered explicit secret provider, so bare credentials recorded during provider re-entry
+     * or before preferences were ready are removed as well.
+     */
+    fun sanitizeForDisplay(raw: String): String =
+        CrashSanitizer.sanitize(raw, currentExtraSecrets())
 
     fun formatCrashReport(
         threadName: String,

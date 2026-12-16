@@ -1172,6 +1172,19 @@ class AppPreferences internal constructor(
             }
         }
 
+    /**
+     * Every stored credential that the generic crash sanitizer cannot recognise by shape. Handed
+     * to [io.github.lionelsy.zoteroreader.util.SafeCrashRecorder] so recorded and displayed
+     * diagnostics strip the exact values, including access tokens and pending OAuth material.
+     */
+    internal fun diagnosticsSecretValues(): List<String> = listOfNotNull(
+        zoteroApiKey,
+        oneDriveAccessToken,
+        oneDriveRefreshToken,
+        oneDrivePkceCodeVerifier,
+        oneDriveOAuthState
+    ).filter { value -> value.isNotBlank() }
+
     // -------------------------------------------------------------------------
     // Non-Sensitive User Preferences (Standard SharedPreferences)
     // -------------------------------------------------------------------------

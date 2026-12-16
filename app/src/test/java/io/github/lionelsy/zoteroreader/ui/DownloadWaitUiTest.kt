@@ -294,6 +294,117 @@ class DownloadWaitUiTest {
     }
 
     @Test
+    fun detailAndOverlayLookUpWaitNoticesByAttachmentAndShowCountdownFromLiveMap() {
+        val source = WaitNoticeService()
+        val notices = downloadWaitNoticesOf(source)
+        val downloading = DownloadState.Downloading("ATT1", 0L, -1L)
+        val overlayTarget = "PDF 2"
+
+        source.notices.value = mapOf(
+            "ATT1" to notice(
+                key = "ATT1",
+                reason = DownloadWaitReason.THROTTLED,
+                remainingMillis = 3_000L
+            )
+        )
+
+        assertEquals(
+            "OneDrive 请求过于频繁，约 3 秒后自动重试",
+            detailDownloadWaitLabel("ATT1", downloading, notices.value, chinese)
+        )
+        assertEquals(
+            "OneDrive is receiving too many requests; retrying automatically in about 3 seconds",
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = "ATT1",
+                targetLabel = overlayTarget,
+                downloadState = downloading,
+                waitNotices = notices.value,
+                fromLocalFolder = false,
+                strings = english
+            )
+        )
+
+        source.notices.value = mapOf(
+            "ATT1" to notice(
+                key = "ATT1",
+                reason = DownloadWaitReason.THROTTLED,
+                remainingMillis = 1_000L
+            )
+        )
+        assertEquals(
+            "OneDrive 请求过于频繁，约 1 秒后自动重试",
+            detailDownloadWaitLabel("ATT1", downloading, notices.value, chinese)
+        )
+        assertEquals(
+            "OneDrive 请求过于频繁，约 1 秒后自动重试",
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = "ATT1",
+                targetLabel = overlayTarget,
+                downloadState = downloading,
+                waitNotices = notices.value,
+                fromLocalFolder = true,
+                strings = chinese
+            )
+        )
+
+        source.notices.value = mapOf(
+            "ATT1" to notice(
+                key = "ATT1",
+                reason = DownloadWaitReason.TRANSIENT,
+                remainingMillis = 2_000L
+            )
+        )
+        assertEquals(
+            "OneDrive 传输中断，约 2 秒后自动重试",
+            detailDownloadWaitLabel("ATT1", downloading, notices.value, chinese)
+        )
+        assertEquals(
+            "OneDrive transfer interrupted; retrying automatically in about 2 seconds",
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = "ATT1",
+                targetLabel = overlayTarget,
+                downloadState = downloading,
+                waitNotices = notices.value,
+                fromLocalFolder = false,
+                strings = english
+            )
+        )
+
+        // Another attachment ignores ATT1's notice and keeps its own progress / local wording.
+        assertNull(detailDownloadWaitLabel("ATT2", downloading, notices.value, chinese))
+        assertEquals(
+            chinese.format(R.string.viewmodel_pdf_switch_downloading, overlayTarget, "0 B"),
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = "ATT2",
+                targetLabel = overlayTarget,
+                downloadState = DownloadState.Downloading("ATT2", 0L, -1L),
+                waitNotices = notices.value,
+                fromLocalFolder = false,
+                strings = chinese
+            )
+        )
+        assertEquals(
+            chinese.format(R.string.viewmodel_pdf_switch_reading_local, overlayTarget),
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = "ATT2",
+                targetLabel = overlayTarget,
+                downloadState = null,
+                waitNotices = notices.value,
+                fromLocalFolder = true,
+                strings = chinese
+            )
+        )
+        assertNull(
+            detailDownloadWaitLabel(
+                "ATT1",
+                DownloadState.Cached("ATT1", File("/tmp/att1.pdf"), 123L),
+                notices.value,
+                chinese
+            )
+        )
+    }
+
+    @Test
     fun detailLocalCopyProgressAndCancelLabelsRenderInBothLanguages() {
         assertEquals(
             "复制中 42%",

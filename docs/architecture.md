@@ -212,7 +212,7 @@ FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`
 这些是代码层不变量，不等于已经通过安全审计或设备验证。
 
 - **Zotero 只读**：只声明 GET；应用层与网络层两道拦截器都拒绝其他方法；host pin；禁用重定向。Key 不落明文、不写日志。
-- **诊断脱敏**：`SafeCrashRecorder` 的全局崩溃处理器和 `recordNonFatal` 共用同一个晚绑定的额外敏感值提供器（`extraSecretsProvider`，由 `ZoteroOdApplication` 提供 Zotero API Key 与 OneDrive refresh token），所以非致命异常摘要进入内存历史前也会按同一组值脱敏；提供器自身抛错时按空集合继续记录。
+- **诊断脱敏**：`SafeCrashRecorder` 的全局崩溃处理器、`recordNonFatal` 和设置页的诊断展示/导出共用同一个晚绑定的额外敏感值提供器（`extraSecretsProvider`，由 `ZoteroOdApplication` 经 `AppPreferences.diagnosticsSecretValues()` 提供 Zotero API Key、OneDrive access/refresh token、待回调 PKCE verifier 与 OAuth state），所以非致命异常摘要进入内存历史前也会按同一组值脱敏；展示或复制前（包括最近非致命列表、导出文本和历史 `last_crash.txt` 的崩溃卡片）会再次按同一提供器脱敏，覆盖 provider 重入或偏好尚未就绪时记录的裸值；提供器自身抛错时按空集合继续记录。
 - **OneDrive 只读**：Graph 客户端在应用层和网络层各一道 `GraphReadOnlyInterceptor`，联网前拒绝非 GET；只有令牌端点的 POST 走单独客户端。预签名下载 URL 不带 Bearer，跨源重定向剥离 Authorization，拒绝 HTTPS→HTTP。
 - **OneDrive 最小权限**：登录固定走 `consumers` 端点，界面不显示租户类型，只申请 `Files.Read`、`User.Read`、`offline_access`。待回调的 PKCE 会话 10 分钟有效，PKCE 为 S256 且一次性消费，`state` 用常量时间比较；浏览器回调和“粘贴回调”走同一套校验。换浏览器会重新生成 state 与 PKCE，旧回调作废。要换 Microsoft 账号时不要先退出登录，直接点“重新登录”，界面会用 `prompt=select_account` 强制选择账号。
 - **令牌响应的 scope 白名单**：响应里出现三项之外的任何 scope 就不保存、不使用这组令牌；旧版本留下的过宽授权会在管理器创建时或取令牌前被丢弃。
@@ -243,11 +243,23 @@ CI 的 `check.yml` 在每次 push/PR 上跑 `:app:testDebugUnitTest :app:lintRel
 - **附件匹配与缓存**：`AttachmentNameMatcherStrictTest` 是 R1/R2/R3/R4/歧义/空集的表驱动测试；`OneDriveGraphClientTest` 守精确路径、404 回退、失败无下载；`OneDriveFileManagerAttachmentMatchTest` 守旧缓存复用、定向失效和保留阅读进度；`PdfCacheManagerTest`、`OfflineTruthTest` 守 LRU、删除范围和离线判定。
 - **数据库**：`Migration2To3ExecutionTest`、`Migration3To4ExecutionTest` 用桌面 SQLite JDBC 执行迁移，`LibraryDatabaseAndQueryStressTest` 守查询与规模；这能抓 SQL 语法和 FTS 回填错误，但不能替代设备上的 Room 迁移执行。
 - **清除全部数据**：`ClearAllDataControllerTest`、`ClearAllWipeOrderTest` 守应用级所有权、顺序和续做语义；`ClearAllOwnershipContractTest`、`ClearAllDataFlowTest` 守 ViewModel 不再自己擦除。
-- **PDF 与 UI 逻辑**：`PdfReaderLogicTest` 守双语文档配对、页码迁移、picker 文件名；`PdfSplitNoteBodyControllerTest` 守“切 chip 不读正文、展开只读一条”；`AdaptiveLayoutPolicyTest` 守 600/840/1002dp 分档。
+- **PDF 与 UI 逻辑**：`PdfReaderLogicTest` 守双语文档配对、页码迁移、picker 文件名；`PdfSplitNoteBodyControllerTest` 守“切 chip 不读正文、展开只读一条”；`AdaptiveLayoutPolicyTest` 守 600/840/1002dp 分档；`SafeDrawingInsetsPolicyTest` 守横向安全区只保留左右两侧 inset 且在根修饰符上生效。
 - **更新检查**：`AppUpdateCheckerTest`、`GitHubClientGuardTest`、`GitHubReleaseParserTest` 与 `AppUpdateContractTest` 一起守“只有设置按钮能触发、匿名、只读、不安装”。
 - **国际化与文案**：`ResourceParityTest`、`HardcodedUiTextTest`、`StringResourceCallSiteTest` 等守中英资源、占位符和硬编码界面文案。
 
 其中一批 `*ContractTest` 只读源码文本，证明的是“文件里写了什么”，不是运行时行为。新行为多数只有 JVM 测试；PR 中要区分“JVM 通过”“仪器测试编译通过”和“设备实测”三种证据，设备项没跑就标未覆盖。
+
+### 横屏挖孔与侧边导航栏（模拟器人工验证）
+
+`SafeDrawingInsetsPolicyTest` 只验证横向 safe drawing 策略只保留左右两侧、以及根修饰符对非零横向 inset 会加上 padding；工作区、PDF 阅读器、全屏笔记阅读器、设置页及其全屏对话框共用 `Modifier.horizontalSafeDrawingPadding()`。真实挖孔和侧边导航栏是否遮挡仍要在模拟器上人工确认，JVM 测试不能代替：
+
+1. 在 Android Studio Device Manager 新建或编辑 API 30+ 的 AVD，在 Show Advanced Settings 里把 Display cutout 设为 Corner 或 Tall；分别用三键导航和手势导航各跑一遍，平板尺寸的 AVD 另测 600dp/840dp/1002dp 分档。
+2. 启动后固定横屏（关闭自动旋转并切到横向）：
+   `adb shell settings put system accelerometer_rotation 0`
+   `adb shell settings put system user_rotation 1`（反向横屏用 `user_rotation 3`；恢复竖屏用 `0`）。
+   也可用模拟器工具栏的旋转按钮。需要切换挖孔样式时用 `adb shell cmd overlay list | grep cutout` 查看，启用 `com.android.internal.display.cutout.emulation.tall` 之类的覆盖层后重启 Activity 或 System UI。
+3. 中英文界面各检查：工作区列表/详情（含抽屉与弹出提示）、PDF 阅读器（含切换 PDF 的浮层）、全屏笔记阅读器、设置页以及全屏隐私政策和许可对话框；确认标题、返回按钮、列表行、PDF 画布与控件、设置卡片和按钮都不被挖孔或侧边导航栏覆盖，背景仍铺满全屏；转回竖屏后选中项与滚动位置保持。
+4. 在 `docs/releasing.md` §9 的横屏条目下记录 AVD 名称、API 级别、挖孔与导航配置、语言和结果；没跑就写未验证，不能用 JVM 测试结果顶替设备记录。
 
 项目没有声明 `abiFilters`，native 库按四个 ABI 全量打包；当前唯一的 native 依赖是 `libandroidx.graphics.path.so`。以后引入新的 native 依赖时，四 ABI 全量打包会成倍放大体积，需要重新评估 `abiFilters`、App Bundle 或按 ABI 分包，而不是假定当前体积不变。
 
