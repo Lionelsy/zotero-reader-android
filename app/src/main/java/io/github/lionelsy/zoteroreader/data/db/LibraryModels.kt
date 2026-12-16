@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.room.Embedded
 import androidx.room.Junction
 import androidx.room.Relation
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -324,7 +325,8 @@ internal class LastReadAtWriteCoalescer(
     private val scope: CoroutineScope,
     private val pauseMillis: Long = LAST_READ_AT_PAUSE_MILLIS,
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val write: suspend (itemKey: String, timestamp: Long) -> Unit
+    private val write: suspend (itemKey: String, timestamp: Long) -> Unit,
+    private val errorHandler: CoroutineExceptionHandler = CoroutineExceptionHandler { _, _ -> }
 ) {
     private var pauseJob: Job? = null
     private var activeItemKey: String? = null
