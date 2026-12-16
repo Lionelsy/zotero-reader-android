@@ -543,43 +543,7 @@ fun SettingsScreen(
     var clientIdTouched by remember { mutableStateOf(false) }
     var showClientIdRequired by remember { mutableStateOf(false) }
     var showPrivacyPolicy by remember { mutableStateOf(false) }
-    var privacyPolicyText by remember { mutableStateOf<String?>(null) }
-    var privacyPolicyError by remember { mutableStateOf<String?>(null) }
-    var privacyReloadToken by remember { mutableStateOf(0) }
     var showLicenses by remember { mutableStateOf(false) }
-    var selectedLicenseDocument by remember { mutableStateOf<LicenseDocument?>(null) }
-    var licenseText by remember { mutableStateOf<String?>(null) }
-    var licenseError by remember { mutableStateOf<String?>(null) }
-    var licenseReloadToken by remember { mutableStateOf(0) }
-
-    // The full policy ships inside the APK. Load it on a background thread only when the user opens
-    // the sheet; if the asset is missing (build packaging error), show the built-in summary with a
-    // retry instead of an empty screen.
-    LaunchedEffect(showPrivacyPolicy, privacyReloadToken) {
-        if (!showPrivacyPolicy || privacyPolicyText != null) return@LaunchedEffect
-        privacyPolicyError = null
-        val loaded = readPackagedAsset(context, PRIVACY_POLICY_ASSET)
-        loaded.onSuccess { privacyPolicyText = it }
-        loaded.onFailure {
-            privacyPolicyError = it.message?.takeIf { message -> message.isNotBlank() }
-                ?: it.javaClass.simpleName
-        }
-    }
-
-    // License texts are packaged assets too. Opening one never touches the network; a missing or
-    // unreadable file shows the exact asset path and a retry instead of an empty reader.
-    LaunchedEffect(showLicenses, selectedLicenseDocument, licenseReloadToken) {
-        if (!showLicenses) return@LaunchedEffect
-        val document = selectedLicenseDocument ?: return@LaunchedEffect
-        licenseError = null
-        val loaded = readPackagedAsset(context, "$LICENSES_ASSET_DIR/${document.assetName}")
-        loaded.onSuccess { licenseText = it }
-        loaded.onFailure {
-            licenseText = null
-            licenseError = it.message?.takeIf { message -> message.isNotBlank() }
-                ?: it.javaClass.simpleName
-        }
-    }
 
     // Expanding the paste-callback fallback should put the caret in the field and scroll it above
     // the IME; otherwise the keyboard covers the field on short screens.
@@ -2497,9 +2461,6 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                         OutlinedButton(
                             onClick = {
-                                selectedLicenseDocument = null
-                                licenseText = null
-                                licenseError = null
                                 showLicenses = true
                             },
                             shape = RoundedCornerShape(10.dp),
@@ -2698,64 +2659,18 @@ fun SettingsScreen(
     // nothing; a sync/clear starting while it is open disables only the confirm button.
     val settingsConfirmation = SettingsConfirmationState(pending = pendingSettingsConfirmation)
     settingsConfirmation.pending?.let { action ->
-        val isSignOut = action == SettingsConfirmationAction.SIGN_OUT_ONEDRIVE
-        val title = stringResource(
-            if (isSignOut) R.string.settings_sign_out_confirm_title
-            else R.string.settings_refetch_all_confirm_title
-        )
-        val message = stringResource(
-            if (isSignOut) R.string.settings_sign_out_confirm_message
-            else R.string.settings_refetch_all_confirm_message
-        )
-        val confirmLabel = stringResource(
-            if (isSignOut) R.string.settings_sign_out_confirm_action
-            else R.string.settings_refetch_all_confirm_action
-        )
-        AlertDialog(
-            onDismissRequest = {
+        SettingsConfirmationDialog(
+            action = action,
+            busy = busy,
+            onDismiss = {
                 pendingSettingsConfirmation = settingsConfirmation.cancel().pending
             },
-            title = { Text(title, style = MaterialTheme.typography.titleMedium) },
-            text = {
-                // The message must stay scrollable at 200% font instead of clipping the buttons.
-                Box(
-                    modifier = Modifier
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Text(
-                        text = message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingSettingsConfirmation = settingsConfirmation.confirmAndRun(
-                            enabled = !busy,
-                            onRefetchAll = onSyncFull,
-                            onSignOutOneDrive = onSignOutOneDrive
-                        ).pending
-                    },
+            onConfirm = {
+                pendingSettingsConfirmation = settingsConfirmation.confirmAndRun(
                     enabled = !busy,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isSignOut) colors.error else colors.primary,
-                        contentColor = if (isSignOut) colors.onError else colors.onPrimary
-                    )
-                ) {
-                    Text(confirmLabel)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        pendingSettingsConfirmation = settingsConfirmation.cancel().pending
-                    }
-                ) {
-                    Text(stringResource(R.string.settings_confirmation_cancel))
-                }
+                    onRefetchAll = onSyncFull,
+                    onSignOutOneDrive = onSignOutOneDrive
+                ).pending
             }
         )
     }
@@ -2763,374 +2678,419 @@ fun SettingsScreen(
     // Offline privacy policy. The body comes from a packaged asset; the summary is only a fallback
     // if packaging ever drops the file, so the entry never opens an empty screen or a web URL.
     if (showPrivacyPolicy) {
-        Dialog(
-            onDismissRequest = { showPrivacyPolicy = false },
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false
-            )
+        SettingsPrivacyPolicyDialog(onClose = { showPrivacyPolicy = false })
+    }
+
+    // Offline open-source licenses. Every document is a packaged asset under assets/licenses/;
+    // this dialog never opens a browser and never performs a network request.
+    if (showLicenses) {
+        SettingsLicensesDialog(onClose = { showLicenses = false })
+    }
+}
+
+@Composable
+private fun SettingsPrivacyPolicyDialog(onClose: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val extended = ZoteroStudyTheme.extendedColors
+    val context = LocalContext.current
+    var privacyPolicyText by remember { mutableStateOf<String?>(null) }
+    var privacyPolicyError by remember { mutableStateOf<String?>(null) }
+    var privacyReloadToken by remember { mutableStateOf(0) }
+
+    LaunchedEffect(privacyReloadToken) {
+        if (privacyPolicyText != null) return@LaunchedEffect
+        privacyPolicyError = null
+        val loaded = readPackagedAsset(context, PRIVACY_POLICY_ASSET)
+        loaded.onSuccess { privacyPolicyText = it }
+        loaded.onFailure {
+            privacyPolicyError = it.message?.takeIf { message -> message.isNotBlank() }
+                ?: it.javaClass.simpleName
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = colors.background
         ) {
-            Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = colors.background
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    // The dialog is its own window, outside the Settings root insets.
+                    .horizontalSafeDrawingPadding()
             ) {
-                Column(
+                Row(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
-                        // The dialog is its own window, outside the Settings root insets.
-                        .horizontalSafeDrawingPadding()
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
+                    IconButton(onClick = onClose) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.privacy_policy_close),
+                            tint = colors.onSurface
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.privacy_policy_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = colors.onBackground
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_privacy_dialog_subtitle),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+
+                val policyError = privacyPolicyError
+                when {
+                    policyError != null -> Column(
                         modifier = Modifier
+                            .weight(1f)
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .verticalScroll(rememberScrollState())
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        IconButton(onClick = { showPrivacyPolicy = false }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = stringResource(R.string.privacy_policy_close),
-                                tint = colors.onSurface
-                            )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = extended.warningBg,
+                            border = BorderStroke(1.dp, extended.warningBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = extended.warningText,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.settings_privacy_load_failed,
+                                        policyError
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extended.warningText
+                                )
+                            }
                         }
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_privacy_policy_body),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_privacy_repo_note),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                privacyPolicyText = null
+                                privacyPolicyError = null
+                                privacyReloadToken += 1
+                            },
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(stringResource(R.string.settings_privacy_retry))
+                        }
+                    }
+                    privacyPolicyText == null -> Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = stringResource(R.string.privacy_policy_title),
-                                style = MaterialTheme.typography.titleLarge,
-                                color = colors.onBackground
-                            )
-                            Text(
-                                text = stringResource(R.string.settings_privacy_dialog_subtitle),
+                                text = stringResource(R.string.settings_privacy_loading),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.onSurfaceVariant
                             )
                         }
                     }
-
-                    HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
-
-                    val policyError = privacyPolicyError
-                    when {
-                        policyError != null -> Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                                .padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = extended.warningBg,
-                                border = BorderStroke(1.dp, extended.warningBorder),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.Top,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.WarningAmber,
-                                        contentDescription = null,
-                                        tint = extended.warningText,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = stringResource(
-                                            R.string.settings_privacy_load_failed,
-                                            policyError
-                                        ),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = extended.warningText
-                                    )
-                                }
-                            }
+                    else -> Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp, vertical = 16.dp)
+                    ) {
+                        SelectionContainer {
                             Text(
-                                text = stringResource(R.string.settings_privacy_policy_body),
+                                text = privacyPolicyText.orEmpty(),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurface
                             )
-                            Text(
-                                text = stringResource(R.string.settings_privacy_repo_note),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant
-                            )
-                            OutlinedButton(
-                                onClick = {
-                                    privacyPolicyText = null
-                                    privacyPolicyError = null
-                                    privacyReloadToken += 1
-                                },
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(stringResource(R.string.settings_privacy_retry))
-                            }
-                        }
-                        privacyPolicyText == null -> Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator(modifier = Modifier.size(28.dp))
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Text(
-                                    text = stringResource(R.string.settings_privacy_loading),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.onSurfaceVariant
-                                )
-                            }
-                        }
-                        else -> Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 20.dp, vertical = 16.dp)
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    text = privacyPolicyText.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.onSurface
-                                )
-                            }
                         }
                     }
                 }
             }
         }
     }
+}
 
-    // Offline open-source licenses. Every document is a packaged asset under assets/licenses/;
-    // this dialog never opens a browser and never performs a network request.
-    if (showLicenses) {
-        Dialog(
-            onDismissRequest = {
-                showLicenses = false
-                selectedLicenseDocument = null
-            },
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false
-            )
+@Composable
+private fun SettingsLicensesDialog(onClose: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val extended = ZoteroStudyTheme.extendedColors
+    val context = LocalContext.current
+    var selectedLicenseDocument by remember { mutableStateOf<LicenseDocument?>(null) }
+    var licenseText by remember { mutableStateOf<String?>(null) }
+    var licenseError by remember { mutableStateOf<String?>(null) }
+    var licenseReloadToken by remember { mutableStateOf(0) }
+
+    LaunchedEffect(selectedLicenseDocument, licenseReloadToken) {
+        val document = selectedLicenseDocument ?: return@LaunchedEffect
+        licenseError = null
+        val loaded = readPackagedAsset(context, "$LICENSES_ASSET_DIR/${document.assetName}")
+        loaded.onSuccess { licenseText = it }
+        loaded.onFailure {
+            licenseText = null
+            licenseError = it.message?.takeIf { message -> message.isNotBlank() }
+                ?: it.javaClass.simpleName
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = colors.background
         ) {
-            Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = colors.background
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    // The dialog is its own window, outside the Settings root insets.
+                    .horizontalSafeDrawingPadding()
             ) {
-                Column(
+                val openDocument = selectedLicenseDocument
+                Row(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
-                        // The dialog is its own window, outside the Settings root insets.
-                        .horizontalSafeDrawingPadding()
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val openDocument = selectedLicenseDocument
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    IconButton(
+                        onClick = {
+                            if (openDocument == null) {
+                                onClose()
+                            } else {
+                                selectedLicenseDocument = null
+                                licenseText = null
+                                licenseError = null
+                            }
+                        }
                     ) {
-                        IconButton(
-                            onClick = {
-                                if (openDocument == null) {
-                                    showLicenses = false
-                                } else {
-                                    selectedLicenseDocument = null
-                                    licenseText = null
-                                    licenseError = null
+                        Icon(
+                            imageVector = if (openDocument == null) {
+                                Icons.Rounded.Close
+                            } else {
+                                Icons.AutoMirrored.Rounded.ArrowBack
+                            },
+                            contentDescription = if (openDocument == null) {
+                                stringResource(R.string.settings_licenses_close_content_description)
+                            } else {
+                                stringResource(R.string.settings_licenses_back_content_description)
+                            },
+                            tint = colors.onSurface
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when {
+                                openDocument == null ->
+                                    stringResource(R.string.settings_licenses_dialog_title)
+                                openDocument.titleRes != null ->
+                                    stringResource(openDocument.titleRes!!)
+                                else ->
+                                    openDocument.title.orEmpty()
+                            },
+                            style = MaterialTheme.typography.titleLarge,
+                            color = colors.onBackground
+                        )
+                        Text(
+                            text = openDocument?.let { "assets/licenses/${it.assetName}" }
+                                ?: stringResource(R.string.settings_licenses_dialog_subtitle),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+
+                when {
+                    openDocument == null -> Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 18.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.settings_licenses_intro),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant
+                        )
+                        LICENSE_DOCUMENTS.forEach { document ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = colors.surface,
+                                border = BorderStroke(1.dp, extended.hairlineDivider),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedLicenseDocument = document
+                                        licenseText = null
+                                        licenseError = null
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Info,
+                                        contentDescription = null,
+                                        tint = colors.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = when {
+                                                document.titleRes != null ->
+                                                    stringResource(document.titleRes!!)
+                                                else ->
+                                                    document.title.orEmpty()
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.onSurface
+                                        )
+                                        Text(
+                                            text = stringResource(document.subtitleRes),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.onSurfaceVariant
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                        contentDescription = null,
+                                        tint = colors.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                 }
                             }
-                        ) {
-                            Icon(
-                                imageVector = if (openDocument == null) {
-                                    Icons.Rounded.Close
-                                } else {
-                                    Icons.AutoMirrored.Rounded.ArrowBack
-                                },
-                                contentDescription = if (openDocument == null) {
-                                    stringResource(R.string.settings_licenses_close_content_description)
-                                } else {
-                                    stringResource(R.string.settings_licenses_back_content_description)
-                                },
-                                tint = colors.onSurface
-                            )
                         }
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                    }
+                    licenseError != null -> Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = extended.warningBg,
+                            border = BorderStroke(1.dp, extended.warningBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = extended.warningText,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.settings_license_load_failed,
+                                        licenseError ?: "null",
+                                        openDocument.assetName
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extended.warningText
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                licenseText = null
+                                licenseError = null
+                                licenseReloadToken += 1
+                            },
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(stringResource(R.string.settings_license_retry))
+                        }
+                    }
+                    licenseText == null -> Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = when {
-                                    openDocument == null ->
-                                        stringResource(R.string.settings_licenses_dialog_title)
-                                    openDocument.titleRes != null ->
-                                        stringResource(openDocument.titleRes!!)
-                                    else ->
-                                        openDocument.title.orEmpty()
-                                },
-                                style = MaterialTheme.typography.titleLarge,
-                                color = colors.onBackground
-                            )
-                            Text(
-                                text = openDocument?.let { "assets/licenses/${it.assetName}" }
-                                    ?: stringResource(R.string.settings_licenses_dialog_subtitle),
+                                text = stringResource(R.string.settings_license_loading),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.onSurfaceVariant
                             )
                         }
                     }
-
-                    HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
-
-                    when {
-                        openDocument == null -> Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 18.dp, vertical = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
+                    else -> Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp, vertical = 16.dp)
+                    ) {
+                        SelectionContainer {
                             Text(
-                                text = stringResource(R.string.settings_licenses_intro),
+                                text = licenseText.orEmpty(),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = colors.onSurfaceVariant
+                                color = colors.onSurface
                             )
-                            LICENSE_DOCUMENTS.forEach { document ->
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = colors.surface,
-                                    border = BorderStroke(1.dp, extended.hairlineDivider),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            selectedLicenseDocument = document
-                                            licenseText = null
-                                            licenseError = null
-                                        }
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Info,
-                                            contentDescription = null,
-                                            tint = colors.primary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = when {
-                                                    document.titleRes != null ->
-                                                        stringResource(document.titleRes!!)
-                                                    else ->
-                                                        document.title.orEmpty()
-                                                },
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = colors.onSurface
-                                            )
-                                            Text(
-                                                text = stringResource(document.subtitleRes),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = colors.onSurfaceVariant
-                                            )
-                                        }
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                            contentDescription = null,
-                                            tint = colors.onSurfaceVariant,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        licenseError != null -> Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                                .padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = extended.warningBg,
-                                border = BorderStroke(1.dp, extended.warningBorder),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.Top,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.WarningAmber,
-                                        contentDescription = null,
-                                        tint = extended.warningText,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = stringResource(
-                                            R.string.settings_license_load_failed,
-                                            licenseError ?: "null",
-                                            openDocument.assetName
-                                        ),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = extended.warningText
-                                    )
-                                }
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    licenseText = null
-                                    licenseError = null
-                                    licenseReloadToken += 1
-                                },
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(stringResource(R.string.settings_license_retry))
-                            }
-                        }
-                        licenseText == null -> Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator(modifier = Modifier.size(28.dp))
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Text(
-                                    text = stringResource(R.string.settings_license_loading),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.onSurfaceVariant
-                                )
-                            }
-                        }
-                        else -> Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 20.dp, vertical = 16.dp)
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    text = licenseText.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.onSurface
-                                )
-                            }
                         }
                     }
                 }
@@ -3148,6 +3108,64 @@ private suspend fun readPackagedAsset(context: Context, assetPath: String): Resu
                 .use { it.readText() }
         }
     }
+
+@Composable
+private fun SettingsConfirmationDialog(
+    action: SettingsConfirmationAction,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val isSignOut = action == SettingsConfirmationAction.SIGN_OUT_ONEDRIVE
+    val title = stringResource(
+        if (isSignOut) R.string.settings_sign_out_confirm_title
+        else R.string.settings_refetch_all_confirm_title
+    )
+    val message = stringResource(
+        if (isSignOut) R.string.settings_sign_out_confirm_message
+        else R.string.settings_refetch_all_confirm_message
+    )
+    val confirmLabel = stringResource(
+        if (isSignOut) R.string.settings_sign_out_confirm_action
+        else R.string.settings_refetch_all_confirm_action
+    )
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        text = {
+            // The message must stay scrollable at 200% font instead of clipping the buttons.
+            Box(
+                modifier = Modifier
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                enabled = !busy,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isSignOut) colors.error else colors.primary,
+                    contentColor = if (isSignOut) colors.onError else colors.onPrimary
+                )
+            ) {
+                Text(confirmLabel)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.settings_confirmation_cancel))
+            }
+        }
+    )
+}
 
 @Composable
 internal fun SettingsCard(
