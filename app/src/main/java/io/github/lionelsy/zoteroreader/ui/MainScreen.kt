@@ -1478,7 +1478,7 @@ private fun OverlayAccessibilityBoundary(
 }
 
 @Composable
-private fun PdfSwitchDownloadOverlay(
+internal fun PdfSwitchDownloadOverlay(
     targetLabel: String,
     targetAttachmentKey: String,
     downloadState: DownloadState?,
