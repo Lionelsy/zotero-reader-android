@@ -207,10 +207,42 @@ class Md5MismatchAcceptanceTest {
         assertEquals(0, server.requestCount)
         assertEquals(listOf(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY), fileManager.cacheNotices.value.map { it.kind })
 
-        // Every such open says so again.
+        // A second stale open while the notice is still pending is deduplicated by attachment
+        // and kind: it does not stack another entry.
+        val pending = fileManager.cacheNotices.value.single()
         assertTrue(fileManager.ensureCachedAttachment(currentRow()).isSuccess)
-        assertEquals(2, fileManager.cacheNotices.value.size)
-        assertTrue(fileManager.cacheNotices.value.all { it.kind == CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY })
+        assertEquals(1, fileManager.cacheNotices.value.size)
+        assertEquals(pending, fileManager.cacheNotices.value.single())
+
+        // Once consumed, a later stale open announces it again.
+        fileManager.consumeNotice(pending.id)
+        assertTrue(fileManager.ensureCachedAttachment(currentRow()).isSuccess)
+        val reposted = fileManager.cacheNotices.value.single()
+        assertEquals(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY, reposted.kind)
+        assertTrue(reposted.id > pending.id)
+    }
+
+    @Test
+    fun differentKindsForTheSameAttachmentAreNotDeduplicatedTogether() = runBlocking {
+        val file = seedStaleCopy(md5Of(zoteroBytes))
+        online = false
+        assertTrue(fileManager.ensureCachedAttachment(currentRow()).isSuccess)
+        assertEquals(
+            listOf(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY),
+            fileManager.cacheNotices.value.map { it.kind }
+        )
+
+        online = true
+        enqueueDownload(remoteBytes)
+        val refreshed = fileManager.ensureCachedAttachment(currentRow())
+        assertTrue("refresh: ${refreshed.exceptionOrNull()}", refreshed.isSuccess)
+        assertArrayEquals(remoteBytes, file.readBytes())
+        assertEquals(
+            listOf(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY, CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+            fileManager.cacheNotices.value.map { it.kind }
+        )
+        assertTrue(fileManager.cacheNotices.value.all { it.attachmentKey == key })
+        assertEquals(2, fileManager.cacheNotices.value.map { it.id }.distinct().size)
     }
 
     @Test
@@ -276,6 +308,28 @@ class Md5MismatchAcceptanceTest {
     }
 
     @Test
+    fun aPrefetchsFirstDownloadOfAMismatchingFileIsAnnouncedToo() = runBlocking {
+        val zoteroMd5 = md5Of(zoteroBytes)
+        registerAttachment(zoteroMd5)
+        enqueueDownload(remoteBytes)
+
+        val result = fileManager.ensureCachedForPrefetch(currentRow(), emptySet())
+        assertTrue("prefetch download: ${result.exceptionOrNull()}", result.isSuccess)
+        assertArrayEquals(remoteBytes, result.getOrThrow().readBytes())
+        assertEquals(2, server.requestCount)
+        assertEquals("a prefetch must not look like a read", 0L, currentRow().lastOpenedAt)
+        assertEquals(
+            listOf(CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+            fileManager.cacheNotices.value.map { it.kind }
+        )
+        assertEquals(key, fileManager.cacheNotices.value.single().attachmentKey)
+        assertEquals(
+            AcceptedMd5Mismatch(zoteroMd5, md5Of(remoteBytes)),
+            parseAcceptedMd5Mismatch(currentRow().remoteETag)
+        )
+    }
+
+    @Test
     fun successfulRefreshReplacesTheOldCopy() = runBlocking {
         val file = seedStaleCopy(md5Of(zoteroBytes))
         enqueueDownload(zoteroBytes)
@@ -335,6 +389,22 @@ class Md5MismatchAcceptanceTest {
     }
 
     @Test
+    fun unknownAnnouncedSizeIsNotTreatedAsATruncatedDownload() = runBlocking {
+        val zoteroMd5 = md5Of(zoteroBytes)
+        registerAttachment(zoteroMd5)
+        enqueueDownload(zoteroBytes, announcedSize = 0L)
+
+        val result = fileManager.ensureCachedAttachment(currentRow())
+        assertTrue("unknown size is not a truncation: ${result.exceptionOrNull()}", result.isSuccess)
+        assertArrayEquals(zoteroBytes, result.getOrThrow().readBytes())
+        assertEquals("one lookup and one download, no replay", 2, server.requestCount)
+        val target = File(File(cacheDir, key), "Paper.pdf").canonicalFile
+        assertEquals(target.path, currentRow().localCachePath)
+        assertEquals(zoteroBytes.size.toLong(), currentRow().cachedSizeBytes)
+        assertTrue(fileManager.cacheNotices.value.isEmpty())
+    }
+
+    @Test
     fun matchingMd5BehavesAsBefore() = runBlocking {
         registerAttachment(md5Of(zoteroBytes))
         enqueueDownload(zoteroBytes)
@@ -366,6 +436,35 @@ class Md5MismatchAcceptanceTest {
     }
 
     @Test
+    fun pendingNoticesForEveryAttachmentStayUntilConsumed() = runBlocking {
+        val zoteroMd5 = md5Of(zoteroBytes)
+        repeat(10) { index ->
+            val noticeKey = "MD5BND%02d".format(index + 1)
+            metadata.putAttachment(
+                AttachmentEntity(
+                    key = noticeKey,
+                    parentItemKey = "ITEM_$noticeKey",
+                    filename = "Paper.pdf",
+                    contentType = "application/pdf",
+                    md5 = zoteroMd5
+                )
+            )
+            enqueueDownload(remoteBytes)
+            val result = fileManager.ensureCachedAttachment(metadata.attachments.getValue(noticeKey))
+            assertTrue("download ${index + 1}: ${result.exceptionOrNull()}", result.isSuccess)
+        }
+
+        val pending = fileManager.cacheNotices.value
+        assertEquals("every pending notice is kept until consumed", 10, pending.size)
+        assertEquals((1L..10L).toList(), pending.map { it.id })
+        assertEquals(
+            (1..10).map { "MD5BND%02d".format(it) },
+            pending.map { it.attachmentKey }
+        )
+        assertTrue(pending.all { it.kind == CacheNoticeKind.MD5_MISMATCH_ACCEPTED })
+    }
+
+    @Test
     fun noticesStayUntilConsumedAndDoNotComeBack() = runBlocking {
         registerAttachment(md5Of(zoteroBytes))
         enqueueDownload(remoteBytes)
@@ -374,7 +473,9 @@ class Md5MismatchAcceptanceTest {
         // Not consumed: still there however often it is read.
         val notice = fileManager.cacheNotices.value.single()
         assertEquals(notice, fileManager.cacheNotices.value.single())
-        assertTrue(notice.message.isNotBlank())
+        assertEquals(CacheNoticeKind.MD5_MISMATCH_ACCEPTED, notice.kind)
+        assertEquals(key, notice.attachmentKey)
+        assertTrue(notice.id > 0L)
 
         fileManager.consumeNotice(notice.id + 1_000L)
         assertEquals("an unknown id changes nothing", 1, fileManager.cacheNotices.value.size)

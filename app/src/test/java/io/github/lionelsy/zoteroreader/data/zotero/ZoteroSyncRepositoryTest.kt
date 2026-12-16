@@ -42,6 +42,8 @@ import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeySaveOutcome
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -57,8 +59,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.logging.HttpLoggingInterceptor
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -76,6 +80,8 @@ import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -103,7 +109,8 @@ class ZoteroSyncRepositoryTest {
 
     private fun createRepository(
         client: OkHttpClient = OkHttpClient(),
-        onSyncCompleted: (suspend () -> Unit)? = null
+        onSyncCompleted: (suspend () -> Unit)? = null,
+        topFirstEnabled: Boolean = false
     ): ZoteroSyncRepository = ZoteroSyncRepository(
         libraryDao = dao,
         prefs = prefs,
@@ -111,6 +118,7 @@ class ZoteroSyncRepositoryTest {
         baseUrl = server.url("/").toString(),
         clock = { fakeNow },
         onSyncCompleted = onSyncCompleted,
+        topFirstEnabled = topFirstEnabled,
         strings = strings
     )
 
@@ -1016,6 +1024,70 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun withSyncLock_waitsForAnInFlightSync_thenClearsTheLibraryAfterItCommits() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_SYNC_LOCK"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val events = CopyOnWriteArrayList<String>()
+        val requestArrived = CompletableDeferred<Unit>()
+        val responseGate = CountDownLatch(1)
+        val itemRequests = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requestArrived.complete(Unit)
+                responseGate.await(5, TimeUnit.SECONDS)
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when {
+                    path.endsWith("/deleted") -> emptyDeletedResponse(100)
+                    path.endsWith("/items") && itemRequests.incrementAndGet() > 1 ->
+                        jsonResponse(100, batchBody(listOf("ITEM0001" to 100)))
+                    path.endsWith("/items") -> jsonResponse(100, """{"ITEM0001": 100}""")
+                    else -> jsonResponse(100, "[]")
+                }
+            }
+        }
+        val repo = createRepository(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            onSyncCompleted = { events += "sync-committed" }
+        )
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        val syncJob = async { repo.syncLibrary(forceFullSync = false) }
+        withTimeout(5_000L) { requestArrived.await() }
+        // UNDISPATCHED runs until the first suspension: the lock is held by the in-flight sync,
+        // so the wipe must suspend here instead of touching the library while sync is still open.
+        val clearJob = async(start = CoroutineStart.UNDISPATCHED) {
+            repo.withSyncLock {
+                events += "cleared"
+                dao.clearAllLibraryData()
+                prefs.parseFailureCounts = emptyMap()
+                prefs.lastSyncFailureWasFullRefetch = false
+            }
+        }
+        val clearedWhileSyncWasBlocked = events.contains("cleared")
+        responseGate.countDown()
+        val syncResult = syncJob.await()
+        clearJob.await()
+
+        assertTrue("Sync must succeed: ${syncResult.exceptionOrNull()}", syncResult.isSuccess)
+        assertFalse(
+            "the wipe must wait for the in-flight sync to release the lock",
+            clearedWhileSyncWasBlocked
+        )
+        assertEquals(listOf("sync-committed", "cleared"), events.toList())
+        assertTrue("the library dropped after the sync must stay empty", dao.items.isEmpty())
+        assertNull("the wipe takes the sync state with it", dao.getSyncState())
+    }
+
+    @Test
     fun saveVerifiedApiKey_sameAccountOrFirstKey_needsNoConfirmationAndClearsNothing() = runBlocking {
         var cacheCleared = 0
         val repo = ZoteroSyncRepository(
@@ -1699,6 +1771,170 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun syncLibrary_longSuccessBackoffIsRememberedAndBlocksTheNextAttempt() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_LONG_BACKOFF"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(
+            minDelayMs = 10L,
+            baseDelayMs = 10L,
+            maxDelayMs = 100L,
+            maxServerHintSeconds = 5L,
+            minRequestIntervalMs = 0L
+        )
+        var fakeNanos = 0L
+        repo.nanoTime = { fakeNanos }
+
+        server.enqueue(jsonResponse(200, "[]").addHeader("Backoff", "120"))
+        val first = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue(first.isFailure)
+        assertEquals(1, server.requestCount)
+        assertEquals(
+            strings[R.string.data_zotero_sync_cooldown_too_long],
+            dao.getSyncState()!!.lastError
+        )
+
+        // Still well inside the 120s the server asked for: the next attempt must fail fast
+        // without issuing a request, and report the remaining time.
+        fakeNanos += 30_000L * 1_000_000L
+        fakeNow += 30_000L
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val second = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Second attempt must fail during the cooldown: $second", second.isFailure)
+        assertEquals("Cooldown must not issue any request", 1, server.requestCount)
+        val message = second.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Expected remaining cooldown in message, got: $message", message.contains("90"))
+        assertTrue(
+            "Expected the sync-failed prefix, got: $message",
+            message.startsWith(strings.raw(R.string.data_zotero_sync_failed).substringBefore("%1\$s"))
+        )
+        val progress = repo.syncProgress.value
+        assertEquals(SyncStage.ERROR, progress.stage)
+        assertFalse(progress.isRunning)
+        assertEquals(message, progress.message)
+        assertEquals(message, progress.errorMessage)
+        assertEquals(
+            "Early exit must not overwrite the first failure's reason",
+            strings[R.string.data_zotero_sync_cooldown_too_long],
+            dao.getSyncState()!!.lastError
+        )
+
+        // Once the server's requested wait has elapsed the next run is allowed through.
+        fakeNanos += 91_000L * 1_000_000L
+        fakeNow += 91_000L
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val third = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Run after the cooldown must succeed: ${third.exceptionOrNull()}", third.isSuccess)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun syncLibrary_longRetryAfterOn429IsRememberedAndBlocksTheNextAttempt() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_LONG_RETRY_AFTER"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(
+            minDelayMs = 10L,
+            baseDelayMs = 10L,
+            maxDelayMs = 100L,
+            maxServerHintSeconds = 5L,
+            minRequestIntervalMs = 0L
+        )
+        var fakeNanos = 0L
+        repo.nanoTime = { fakeNanos }
+
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, """{"R000": 150}"""))
+        server.enqueue(
+            MockResponse().setResponseCode(429).addHeader("Retry-After", "120").setBody("slow down")
+        )
+
+        val first = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue(first.isFailure)
+        assertEquals(4, server.requestCount)
+        assertEquals(
+            strings[R.string.data_zotero_sync_http_rate_limited],
+            dao.getSyncState()!!.lastError
+        )
+
+        fakeNanos += 10_000L * 1_000_000L
+        fakeNow += 10_000L
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val second = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Second attempt must fail during the cooldown: $second", second.isFailure)
+        assertEquals("Cooldown must not issue any request", 4, server.requestCount)
+        val message = second.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Expected remaining cooldown in message, got: $message", message.contains("110"))
+        assertTrue(
+            "Expected the sync-failed prefix, got: $message",
+            message.startsWith(strings.raw(R.string.data_zotero_sync_failed).substringBefore("%1\$s"))
+        )
+        val progress = repo.syncProgress.value
+        assertEquals(SyncStage.ERROR, progress.stage)
+        assertFalse(progress.isRunning)
+        assertEquals(message, progress.message)
+        assertEquals(message, progress.errorMessage)
+        assertEquals(
+            "Early exit must not overwrite the first failure's reason",
+            strings[R.string.data_zotero_sync_http_rate_limited],
+            dao.getSyncState()!!.lastError
+        )
+
+        fakeNanos += 111_000L * 1_000_000L
+        fakeNow += 111_000L
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val third = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Run after the cooldown must succeed: ${third.exceptionOrNull()}", third.isSuccess)
+        assertEquals(7, server.requestCount)
+    }
+
+    @Test
+    fun syncLibrary_serverHintAtCeilingIsNotRememberedAsLongCooldown() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_BACKOFF_AT_CEILING"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(
+            minDelayMs = 10L,
+            baseDelayMs = 10L,
+            maxDelayMs = 100L,
+            maxServerHintSeconds = 1L,
+            minRequestIntervalMs = 0L
+        )
+
+        server.enqueue(jsonResponse(150, "[]").addHeader("Backoff", "1"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val first = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Hint at the ceiling must be accepted: ${first.exceptionOrNull()}", first.isSuccess)
+        assertEquals(3, server.requestCount)
+
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val second = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue(
+            "Hint at the ceiling must not block the next run: ${second.exceptionOrNull()}",
+            second.isSuccess
+        )
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
     fun syncLibrary_networkFailureMidway_savesCheckpointAndResumesWithoutRefetch() = runBlocking {
         prefs.zoteroApiKey = "RO_KEY_RESUME"
         prefs.zoteroUserId = "123456"
@@ -2048,6 +2284,106 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun syncLibrary_movingNoteToAnotherParentRefreshesOldParentFts() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_MOVE_NOTE"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        enqueueFullSyncResponses()
+        assertTrue(repo.syncLibrary().isSuccess)
+        repeat(5) { server.takeRequest(5, TimeUnit.SECONDS) }
+        assertTrue(
+            dao.ftsEntries.single { it.itemKey == "ITEM0001" }.notesText.contains("动态草稿调度")
+        )
+
+        runIncrementalSync(
+            repo = repo,
+            version = 200,
+            versionsBody = """{"ITEM0002": 200}""",
+            batchJson = """[{"key":"ITEM0002","version":200,"data":{"key":"ITEM0002","version":200,"itemType":"journalArticle","title":"Second Paper"}}]"""
+        )
+
+        runIncrementalSync(
+            repo = repo,
+            version = 201,
+            versionsBody = """{"NOTE0001": 201}""",
+            batchJson = """[{"key":"NOTE0001","version":201,"data":{"key":"NOTE0001","version":201,"itemType":"note","parentItem":"ITEM0002","note":"<h2>Claude 精读笔记</h2><p>核心思想：动态草稿调度。</p>","dateAdded":"2025-02-20T00:00:00Z","dateModified":"2025-02-20T01:00:00Z"}}]"""
+        )
+
+        val oldParentFts = dao.ftsEntries.single { it.itemKey == "ITEM0001" }
+        assertFalse(
+            "Moving a note away must clear its text from the old parent's FTS row; got ${oldParentFts.notesText}",
+            oldParentFts.notesText.contains("动态草稿调度")
+        )
+        val newParentFts = dao.ftsEntries.single { it.itemKey == "ITEM0002" }
+        assertTrue(
+            "The new parent's FTS row must index the moved note; got ${newParentFts.notesText}",
+            newParentFts.notesText.contains("动态草稿调度")
+        )
+        assertIncrementalFtsMatchesFullRebuild()
+    }
+
+    @Test
+    fun syncLibrary_movingAttachmentsToAnotherParentRefreshesOldParentFlags() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_MOVE_ATT"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        enqueueFullSyncResponses()
+        assertTrue(repo.syncLibrary().isSuccess)
+        repeat(5) { server.takeRequest(5, TimeUnit.SECONDS) }
+
+        val cachedPath =
+            "/data/user/0/io.github.lionelsy.zoteroreader/files/pdf_cache/ATTORIG1/Shin_2025.pdf"
+        dao.updateAttachmentCache("ATTORIG1", cachedPath, "\"e2\"", 2000L, 30L)
+        dao.refreshItemAttachmentFlags("ITEM0001")
+        val seededParent = dao.items.getValue("ITEM0001")
+        assertTrue(seededParent.hasPdfAttachment)
+        assertTrue(seededParent.hasBilingualDualPdf)
+        assertTrue(seededParent.hasCachedPdf)
+
+        runIncrementalSync(
+            repo = repo,
+            version = 200,
+            versionsBody = """{"ITEM0002": 200}""",
+            batchJson = """[{"key":"ITEM0002","version":200,"data":{"key":"ITEM0002","version":200,"itemType":"journalArticle","title":"Second Paper"}}]"""
+        )
+
+        runIncrementalSync(
+            repo = repo,
+            version = 201,
+            versionsBody = """{"ATTORIG1": 201, "ATTDUAL1": 201}""",
+            batchJson = """
+                [
+                  {"key":"ATTORIG1","version":201,"data":{"key":"ATTORIG1","version":201,"itemType":"attachment","parentItem":"ITEM0002","linkMode":"imported_url","title":"Full Text PDF","filename":"Shin_2025.pdf","contentType":"application/pdf","tags":[]}},
+                  {"key":"ATTDUAL1","version":201,"data":{"key":"ATTDUAL1","version":201,"itemType":"attachment","parentItem":"ITEM0002","linkMode":"imported_file","title":"双语对照 PDF","filename":"Shin_2025_zh-CN_dual.pdf","contentType":"application/pdf","md5":"initial_md5_v100","mtime":1740000000000,"tags":[{"tag":"BabelDOC_translated"}]}}
+                ]
+            """.trimIndent()
+        )
+
+        val oldParent = dao.items.getValue("ITEM0001")
+        assertFalse(
+            "Old parent must lose hasPdfAttachment after all attachments move away",
+            oldParent.hasPdfAttachment
+        )
+        assertFalse(
+            "Old parent must lose hasBilingualDualPdf after the dual attachment moves away",
+            oldParent.hasBilingualDualPdf
+        )
+        assertFalse(
+            "Old parent must lose hasCachedPdf after the cached attachment moves away",
+            oldParent.hasCachedPdf
+        )
+        val newParent = dao.items.getValue("ITEM0002")
+        assertTrue("New parent must gain hasPdfAttachment", newParent.hasPdfAttachment)
+        assertTrue("New parent must gain hasBilingualDualPdf", newParent.hasBilingualDualPdf)
+        assertTrue("New parent must gain hasCachedPdf", newParent.hasCachedPdf)
+        assertEquals(cachedPath, dao.attachments.getValue("ATTORIG1").localCachePath)
+    }
+
+    @Test
     fun syncLibrary_zeroChangeIncrementalSkipsDerivedWorkAndSaysUpToDate() = runBlocking {
         prefs.zoteroApiKey = "RO_KEY_NOOP"
         prefs.zoteroUserId = "123456"
@@ -2330,6 +2666,121 @@ class ZoteroSyncRepositoryTest {
                 strings.plural(R.plurals.data_zotero_sync_skipped_suffix, 1, 1),
             thirdProgress.message
         )
+    }
+
+    @Test
+    fun syncLibrary_topFirstPrefetchIgnoresMalformedRecordAndLeavesItToTheAuthoritativeBatches() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_TOP_FIRST"
+        prefs.zoteroUserId = "123456"
+        val healthyKeys = (1..499).map { "ITEM" + it.toString().padStart(4, '0') }
+        val versionsJson = buildString {
+            append("{\"BROKEN1\":10")
+            for (key in healthyKeys) append(",\"$key\":100")
+            append("}")
+        }
+        val firstTopPageBody = buildString {
+            append("[{\"key\":\"BROKEN1\",\"version\":10}")
+            for (key in healthyKeys.take(99)) append(",").append(minimalItemJson(key, 100))
+            append("]")
+        }
+        val secondTopPageBody = "[${minimalItemJson("ITEM0100", 100)}]"
+        val topRequests = CopyOnWriteArrayList<RecordedRequest>()
+        val batchKeyLists = CopyOnWriteArrayList<List<String>>()
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl
+                val path = url?.encodedPath.orEmpty()
+                return when {
+                    path.endsWith("/collections") -> jsonResponse(100, "[]")
+                    path.endsWith("/deleted") -> emptyDeletedResponse(100)
+                    path.endsWith("/items/top") -> {
+                        topRequests.add(request)
+                        when (url?.queryParameter("start")) {
+                            "0" -> jsonResponse(100, firstTopPageBody)
+                                .addHeader("Total-Results", "101")
+                            "100" -> jsonResponse(100, secondTopPageBody)
+                                .addHeader("Total-Results", "101")
+                            else -> jsonResponse(100, "[]")
+                                .addHeader("Total-Results", "101")
+                        }
+                    }
+                    path.endsWith("/items") -> {
+                        if (url?.queryParameter("format") == "versions") {
+                            jsonResponse(100, versionsJson)
+                        } else {
+                            val itemKeys = url?.queryParameter("itemKey").orEmpty()
+                            if (itemKeys.isEmpty()) {
+                                MockResponse().setResponseCode(400).setBody("unexpected item request")
+                            } else {
+                                val keys = itemKeys.split(",")
+                                batchKeyLists.add(keys)
+                                val body = keys.joinToString(prefix = "[", postfix = "]") { key ->
+                                    if (key == "BROKEN1") {
+                                        """{"key":"BROKEN1","version":10}"""
+                                    } else {
+                                        minimalItemJson(key, 100)
+                                    }
+                                }
+                                jsonResponse(100, body)
+                            }
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(400)
+                        .setBody("unexpected request: ${request.path}")
+                }
+            }
+        }
+
+        val repo = createRepository(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            topFirstEnabled = true
+        )
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        val outcome = repo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
+
+        // The prefetch ran and advanced its offset by the raw element count, including the failed
+        // record: using parsed.items.size would have requested start=99 instead of start=100.
+        assertEquals(listOf("0", "100"), topRequests.map { it.requestUrl?.queryParameter("start") })
+        for (request in topRequests) {
+            assertEquals("0", request.requestUrl?.queryParameter("since"))
+            assertEquals("100", request.requestUrl?.queryParameter("limit"))
+            assertEquals("1", request.requestUrl?.queryParameter("includeTrashed"))
+        }
+
+        // The prefetch persists only healthy siblings from each page and keeps paging after the
+        // malformed record; then the authoritative loop persists one batch per 50-key chunk.
+        assertEquals(12, dao.persistedItemKeyBatches.size)
+        assertEquals(healthyKeys.take(99), dao.persistedItemKeyBatches[0])
+        assertEquals(listOf("ITEM0100"), dao.persistedItemKeyBatches[1])
+        assertFalse(dao.persistedItemKeyBatches[0].contains("BROKEN1"))
+
+        // The authoritative loop re-fetches every key from the version list, including BROKEN1.
+        assertEquals(10, batchKeyLists.size)
+        assertTrue(batchKeyLists.all { it.size == 50 })
+        assertEquals(500, batchKeyLists.flatten().size)
+        assertEquals(setOf("BROKEN1") + healthyKeys.toSet(), batchKeyLists.flatten().toSet())
+        assertTrue(
+            "the malformed key is fetched again by the authoritative loop",
+            batchKeyLists.first().contains("BROKEN1")
+        )
+
+        assertEquals(500, outcome.changedTotal)
+        assertEquals(500, outcome.processedCount)
+        assertEquals(499, outcome.papersChanged)
+        assertEquals(0, outcome.skippedParseCount)
+        // The malformed record's version 10 holds the watermark at 9 on its first failure, and
+        // the failure is counted once by the authoritative batch: the prefetch neither advanced
+        // the checkpoint nor counted a skip.
+        assertEquals(9L, outcome.toVersion)
+        assertEquals(9L, dao.getSyncState()!!.libraryVersion)
+        assertEquals(499, dao.items.size)
+        assertFalse(dao.items.containsKey("BROKEN1"))
+        assertEquals(mapOf("BROKEN1" to 1), prefs.parseFailureCounts)
+        val progress = repo.syncProgress.value
+        assertEquals(SyncStage.COMPLETED, progress.stage)
+        assertEquals(0, progress.skippedParseCount)
     }
 
     // -------------------------------------------------------------------------
@@ -3029,6 +3480,166 @@ class ZoteroSyncRepositoryTest {
         assertEquals(0, dao.rebuildFtsCalls)
     }
 
+    @Test
+    fun syncLibrary_cancelledMidRunPersistsParseFailureCount() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CANCEL_PARSE"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        // Batch 1 has 50 keys, versions 110..159: version 110 is malformed and the 49 others are
+        // healthy. One key (version 160) remains for a second batch that is never requested.
+        val versionEntries = mutableListOf("BROKEN1" to 110)
+        for (version in 111..160) versionEntries += "K$version" to version
+        val versionsJson = versionEntries.joinToString(prefix = "{", postfix = "}") { (key, version) ->
+            "\"$key\": $version"
+        }
+        val firstBatchJson = mutableListOf("""{"key":"BROKEN1","version":110}""")
+        for (version in 111..159) firstBatchJson += minimalItemJson("K$version", version)
+
+        server.enqueue(jsonResponse(100, "[]")) // collections
+        server.enqueue(emptyDeletedResponse(300)) // /deleted
+        server.enqueue(jsonResponse(300, versionsJson)) // changed keys
+        // The first batch asks for a 30s cooldown, so the next request parks in a cancellable
+        // `delay`; cancelling there lets the test finish without waiting for the cooldown.
+        server.enqueue(
+            jsonResponse(300, firstBatchJson.joinToString(prefix = "[", postfix = "]"))
+                .addHeader("Backoff", "30")
+        )
+
+        var syncReturnedNormally = false
+        var thrown: Throwable? = null
+        val job = launch(Dispatchers.IO) {
+            try {
+                repo.syncLibraryWithResult(forceFullSync = false)
+                syncReturnedNormally = true
+            } catch (e: Throwable) {
+                thrown = e
+                throw e
+            }
+        }
+        // Progress moves only after the batch transaction and its watermarks are persisted.
+        withTimeout(10_000L) { while (repo.syncProgress.value.currentCount < 50) delay(10L) }
+        withTimeout(10_000L) { job.cancelAndJoin() }
+
+        assertTrue("The cancelled sync must be a cancelled Job", job.isCancelled)
+        assertTrue(
+            "Cancellation must propagate through the repository, got: $thrown",
+            thrown is CancellationException
+        )
+        assertFalse("A cancelled run must never hand back a sync Result", syncReturnedNormally)
+        assertEquals("Cancellation must not let the second batch escape", 4, server.requestCount)
+
+        val state = dao.getSyncState()!!
+        assertEquals(
+            "The first batch keeps its failure-capped checkpoint",
+            109L,
+            state.libraryVersion
+        )
+        assertEquals(100L, state.lastCollectionVersion)
+        assertEquals(
+            "A cancelled run must not claim a successful sync timestamp",
+            5_000L,
+            state.lastSyncTimestamp
+        )
+        assertNull(state.lastError)
+        assertEquals("Only the healthy records of the first batch are persisted", 49, dao.items.size)
+        assertFalse(dao.items.containsKey("BROKEN1"))
+
+        val progress = repo.syncProgress.value
+        assertFalse("Cancel must not leave the run marked as running", progress.isRunning)
+        assertNull("User-initiated cancel is not an error", progress.errorMessage)
+        assertEquals(
+            "Cancelling after a persisted batch must keep that batch's parse-failure count",
+            mapOf("BROKEN1" to 1),
+            prefs.parseFailureCounts
+        )
+    }
+
+    @Test
+    fun syncLibrary_cancelledMidRunPersistsClearedParseFailureCounts() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_CANCEL_PARSE_CLEAR"
+        prefs.zoteroUserId = "123456"
+        prefs.parseFailureCounts = mapOf("K111" to 2, "OUTSIDE1" to 1)
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        // Batch 1 has 50 healthy keys, versions 110..159; one key (version 160) remains for a
+        // second batch that is never requested. K111 was in the failure streak and now parses;
+        // OUTSIDE1 is untouched by this run.
+        val versionsJson = (110..160).joinToString(prefix = "{", postfix = "}") { version ->
+            "\"K$version\": $version"
+        }
+        val firstBatchJson = (110..159).joinToString(prefix = "[", postfix = "]") { version ->
+            minimalItemJson("K$version", version)
+        }
+
+        server.enqueue(jsonResponse(100, "[]")) // collections
+        server.enqueue(emptyDeletedResponse(300)) // /deleted
+        server.enqueue(jsonResponse(300, versionsJson)) // changed keys
+        server.enqueue(jsonResponse(300, firstBatchJson).addHeader("Backoff", "30"))
+
+        var syncReturnedNormally = false
+        var thrown: Throwable? = null
+        val job = launch(Dispatchers.IO) {
+            try {
+                repo.syncLibraryWithResult(forceFullSync = false)
+                syncReturnedNormally = true
+            } catch (e: Throwable) {
+                thrown = e
+                throw e
+            }
+        }
+        withTimeout(10_000L) { while (repo.syncProgress.value.currentCount < 50) delay(10L) }
+        withTimeout(10_000L) { job.cancelAndJoin() }
+
+        assertTrue("The cancelled sync must be a cancelled Job", job.isCancelled)
+        assertTrue(
+            "Cancellation must propagate through the repository, got: $thrown",
+            thrown is CancellationException
+        )
+        assertFalse("A cancelled run must never hand back a sync Result", syncReturnedNormally)
+        assertEquals("Cancellation must not let the second batch escape", 4, server.requestCount)
+
+        val state = dao.getSyncState()!!
+        assertEquals("The healthy first batch advances the watermark", 159L, state.libraryVersion)
+        assertEquals(100L, state.lastCollectionVersion)
+        assertEquals(
+            "A cancelled run must not claim a successful sync timestamp",
+            5_000L,
+            state.lastSyncTimestamp
+        )
+        assertNull(state.lastError)
+        assertEquals("All records of the first batch are persisted", 50, dao.items.size)
+
+        val progress = repo.syncProgress.value
+        assertFalse("Cancel must not leave the run marked as running", progress.isRunning)
+        assertNull("User-initiated cancel is not an error", progress.errorMessage)
+        assertEquals(
+            "Cancelling after a persisted batch must keep the cleared streak on record",
+            mapOf("OUTSIDE1" to 1),
+            prefs.parseFailureCounts
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Shared Test Fixtures
     // -------------------------------------------------------------------------
@@ -3296,6 +3907,7 @@ class ZoteroSyncRepositoryTest {
         val bilingualPairs = LinkedHashMap<String, BilingualPairEntity>()
         val annotations = LinkedHashMap<String, AnnotationEntity>()
         val ftsEntries = mutableListOf<ItemFtsEntity>()
+        val persistedItemKeyBatches = CopyOnWriteArrayList<List<String>>()
         var syncState: SyncStateEntity? = null
         var getAllActiveItemsCalls: Int = 0
         var getAllActiveNotesCalls: Int = 0
@@ -3846,6 +4458,16 @@ class ZoteroSyncRepositoryTest {
             )
         }
 
+        override suspend fun toggleItemRead(itemKey: String, lastReadAt: Long): Int {
+            val existing = items[itemKey] ?: return 0
+            val nextRead = !existing.isRead
+            items[itemKey] = existing.copy(
+                isRead = nextRead,
+                lastReadAt = if (nextRead) lastReadAt else existing.lastReadAt
+            )
+            return 1
+        }
+
         override suspend fun refreshItemAttachmentFlags(itemKey: String) {
             val existing = items[itemKey] ?: return
             val activeAtts = attachments.values.filter { it.parentItemKey == itemKey && !it.isDeleted }
@@ -3861,10 +4483,31 @@ class ZoteroSyncRepositoryTest {
             items.keys.toList().forEach { refreshItemAttachmentFlags(it) }
         }
 
-        // The real `refreshAttachmentFlagsForItems` / `rebuildFtsIndexForItems` /
-        // `persistSyncBatchAndMaintainDerivedState` implementations are inherited from
-        // [LibraryDao] so the incremental-vs-full FTS equivalence test exercises real code;
-        // only their abstract primitives are faked below.
+        // The real `refreshAttachmentFlagsForItems` / `rebuildFtsIndexForItems`
+        // implementations are inherited from [LibraryDao] so the incremental-vs-full FTS
+        // equivalence test exercises real code; only their abstract primitives are faked below.
+        // `persistSyncBatchAndMaintainDerivedState` runs the inherited implementation after
+        // recording which item keys each batch persisted.
+        override suspend fun persistSyncBatchAndMaintainDerivedState(
+            items: List<ItemEntity>,
+            itemKeysForRelations: List<String>,
+            collectionRefs: List<ItemCollectionCrossRef>,
+            tags: List<ItemTagEntity>,
+            attachments: List<AttachmentEntity>,
+            notes: List<NoteEntity>,
+            annotations: List<AnnotationEntity>
+        ): List<String> {
+            persistedItemKeyBatches.add(items.map { it.key })
+            return super.persistSyncBatchAndMaintainDerivedState(
+                items = items,
+                itemKeysForRelations = itemKeysForRelations,
+                collectionRefs = collectionRefs,
+                tags = tags,
+                attachments = attachments,
+                notes = notes,
+                annotations = annotations
+            )
+        }
 
         override suspend fun deleteFtsEntriesForItemsChunk(itemKeys: List<String>) {
             require(itemKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${itemKeys.size}" }

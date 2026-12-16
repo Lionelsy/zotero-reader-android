@@ -91,6 +91,9 @@
     <string name="data_zotero_sync_top_items_prefetching">正在先载入论文列表，随后同步笔记与附件…</string>
     <string name="data_zotero_sync_cooldown">Zotero 服务器请求冷却中…</string>
     <string name="data_zotero_sync_cooldown_too_long">Zotero 服务器请求冷却时间过长，请稍后重试</string>
+    <plurals name="data_zotero_sync_cooldown_remaining">
+        <item quantity="other">Zotero 服务器要求冷却，请在 %1$s 秒后再试</item>
+    </plurals>
     <plurals name="data_zotero_sync_retry_rate_limited">
         <item quantity="other">Zotero 请求过于频繁，%1$s 秒后自动重试（第 %2$s/%3$s 次）</item>
     </plurals>

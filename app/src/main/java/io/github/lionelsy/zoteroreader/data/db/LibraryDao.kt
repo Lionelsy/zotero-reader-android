@@ -968,6 +968,15 @@ abstract class LibraryDao {
     )
     abstract suspend fun markItemRead(itemKey: String, isRead: Boolean, lastReadAt: Long = 0L)
 
+    /**
+     * Flips the item's local read flag in one statement. `isRead = 0` reads the row's value
+     * *before* the update, so only a row that was unread gets `lastReadAt`; marking unread keeps
+     * the timestamp, like [markItemRead]. A key the library no longer has updates nothing and is
+     * not recreated.
+     */
+    @Query(TOGGLE_ITEM_READ_STATUS_SQL)
+    abstract suspend fun toggleItemRead(itemKey: String, lastReadAt: Long): Int
+
     @Query(
         """
         UPDATE items SET
@@ -1335,9 +1344,11 @@ abstract class LibraryDao {
      * Same contract as [persistSyncBatch] but also keeps derived state in step with the batch,
      * inside one transaction:
      * - FTS rows for the touched items (and for parents of touched notes) are rebuilt
-     *   incrementally instead of rebuilding the whole index after a sync.
+     *   incrementally instead of rebuilding the whole index after a sync. Parents that notes were
+     *   moved away from are refreshed too so their stale note text is cleared.
      * - Attachment-derived item flags (`hasPdfAttachment`, `hasBilingualDualPdf`, `hasCachedPdf`)
-     *   are refreshed for every item in the batch as well as the parents of touched attachments.
+     *   are refreshed for every item in the batch as well as the parents of touched attachments,
+     *   including the previous parents of attachments moved to another item or to standalone.
      *   A batch can contain the attachment before (or without) a re-delivered parent item, and the
      *   inserted item row starts with all flags false; refreshing only attachment parents would
      *   leave the parent stale until the next unrelated attachment change.
@@ -1354,6 +1365,17 @@ abstract class LibraryDao {
         notes: List<NoteEntity>,
         annotations: List<AnnotationEntity>
     ): List<String> {
+        val previousNoteParents = if (notes.isEmpty()) {
+            emptyList()
+        } else {
+            getNoteParentItemKeysChunked(notes.map { it.key })
+        }
+        val previousAttachmentParents = if (attachments.isEmpty()) {
+            emptyList()
+        } else {
+            getAttachmentsByKeysChunked(attachments.map { it.key })
+                .mapNotNull { it.parentItemKey }
+        }
         val invalidatedPaths = persistSyncBatch(
             items = items,
             itemKeysForRelations = itemKeysForRelations,
@@ -1363,9 +1385,15 @@ abstract class LibraryDao {
             notes = notes,
             annotations = annotations
         )
-        rebuildFtsIndexForItems(itemKeysForRelations + notes.mapNotNull { it.parentItemKey })
+        rebuildFtsIndexForItems(
+            itemKeysForRelations + notes.mapNotNull { it.parentItemKey } + previousNoteParents
+        )
         refreshAttachmentFlagsForItems(
-            (items.map { it.key } + attachments.mapNotNull { it.parentItemKey }).distinct()
+            (
+                items.map { it.key } +
+                    attachments.mapNotNull { it.parentItemKey } +
+                    previousAttachmentParents
+            ).distinct()
         )
         return invalidatedPaths
     }
@@ -1802,6 +1830,19 @@ abstract class LibraryDao {
             UPDATE items
             SET isRead = :isRead, lastReadAt = :lastReadAt
             WHERE `key` = :itemKey AND lastReadAt = 0
+        """
+
+        /**
+         * Exact statement behind [toggleItemRead]. Kept as a `const` (referenced by the `@Query`)
+         * so [io.github.lionelsy.zoteroreader.data.db.ItemReadToggleSqlTest] can run the same SQL
+         * on sqlite-jdbc: two taps must flip the row's current value twice, not write a value the
+         * pane rendered before the first write.
+         */
+        internal const val TOGGLE_ITEM_READ_STATUS_SQL = """
+            UPDATE items
+            SET isRead = NOT isRead,
+                lastReadAt = CASE WHEN isRead = 0 THEN :lastReadAt ELSE lastReadAt END
+            WHERE `key` = :itemKey
         """
 
         /**

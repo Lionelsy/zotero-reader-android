@@ -20,6 +20,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.backup.BackupPassphraseStrength
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
@@ -52,6 +54,23 @@ internal object ConfigBackupDisclosureCopy {
         R.string.settings_backup_import_effects,
         ZoteroAccountSwitchCopy.clearedLocalData(strings)
     )
+}
+
+/**
+ * Wording of the real-time passphrase strength hint shown under the export passphrase field.
+ * Kept here so the Compose dialog and the JVM copy tests expand the same resource sentences.
+ */
+internal object ConfigBackupPassphraseCopy {
+    fun strengthHint(strength: BackupPassphraseStrength, strings: AppStrings): String =
+        when (strength) {
+            BackupPassphraseStrength.WEAK -> strings.format(
+                R.string.settings_backup_passphrase_strength_weak,
+                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
+            )
+            BackupPassphraseStrength.FAIR -> strings[R.string.settings_backup_passphrase_strength_fair]
+            BackupPassphraseStrength.STRONG ->
+                strings[R.string.settings_backup_passphrase_strength_strong]
+        }
 }
 
 /**

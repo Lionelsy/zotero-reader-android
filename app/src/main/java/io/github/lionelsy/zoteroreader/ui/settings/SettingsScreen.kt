@@ -142,8 +142,11 @@ import androidx.compose.ui.window.DialogProperties
 import io.github.lionelsy.zoteroreader.BuildConfig
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.backup.BackupPassphraseStrength
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupDocumentWriter
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupPassphrasePolicy
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
@@ -433,9 +436,9 @@ fun SettingsScreen(
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     // Every control that can write credentials, configuration, folder grants or cache state is
-    // disabled while a sync or a clear-all runs. A clear must not have new writers starting after
-    // its "stop existing writers" phase.
-    val busy = isSyncing || isClearingAllData
+    // disabled while a sync, a clear-all or a config-backup action runs. A clear must not have new
+    // writers starting after its "stop existing writers" phase.
+    val busy = isSyncing || isClearingAllData || configBackupBusy
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
@@ -1949,7 +1952,8 @@ fun SettingsScreen(
                             title = stringResource(R.string.settings_pref_night_invert_title),
                             subtitle = stringResource(R.string.settings_pref_night_invert_subtitle),
                             checked = settings.pdfNightInvert,
-                            onCheckedChange = onTogglePdfNightInvert
+                            onCheckedChange = onTogglePdfNightInvert,
+                            enabled = !busy
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -1958,7 +1962,8 @@ fun SettingsScreen(
                             title = stringResource(R.string.settings_pref_auto_tags_title),
                             subtitle = stringResource(R.string.settings_pref_auto_tags_subtitle),
                             checked = settings.showAutoTags,
-                            onCheckedChange = onToggleShowAutoTags
+                            onCheckedChange = onToggleShowAutoTags,
+                            enabled = !busy
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -1976,7 +1981,8 @@ fun SettingsScreen(
                                     }
                                     applyWindowSecureFlag(context, enabled)
                                 }
-                            }
+                            },
+                            enabled = !busy
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -2343,7 +2349,7 @@ fun SettingsScreen(
                 ) {
                     item(key = "section_config_backup") {
                         ConfigBackupCard(
-                            enabled = !busy && !configBackupBusy,
+                            enabled = !busy,
                             onExport = onExportConfigBackup,
                             onInspect = onInspectConfigBackup,
                             onApply = onApplyConfigBackup,
@@ -3060,14 +3066,15 @@ private fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true
 ) {
     val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .clickable { onCheckedChange(!checked) }
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -3087,6 +3094,7 @@ private fun SettingsSwitchRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = colors.onPrimary,
                 checkedTrackColor = colors.primary
@@ -3638,16 +3646,17 @@ private fun ConfigBackupCard(
                 onSuccess = { bytes ->
                     runCatching {
                         withContext(Dispatchers.IO) {
-                            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                                out.write(bytes)
-                            } ?: error(strings[R.string.settings_backup_write_selected_failed])
+                            ConfigBackupDocumentWriter(
+                                ContentResolverBackupDocumentIo(context.contentResolver, uri),
+                                strings
+                            ).write(bytes)
                         }
                     }.fold(
                         onSuccess = { strings[R.string.settings_backup_exported] },
                         onFailure = {
-                            strings.format(
+                            it.message ?: strings.format(
                                 R.string.settings_backup_export_failed,
-                                it.message ?: strings[R.string.settings_backup_write_failed_fallback]
+                                strings[R.string.settings_backup_write_failed_fallback]
                             )
                         }
                     )
@@ -3837,7 +3846,7 @@ private fun ConfigBackupCard(
         Text(
             text = stringResource(
                 R.string.settings_backup_passphrase_hint,
-                ConfigBackupManager.MIN_PASSPHRASE_LENGTH
+                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
             ),
             style = MaterialTheme.typography.labelSmall,
             color = colors.onSurfaceVariant
@@ -3876,6 +3885,11 @@ private fun ConfigBackupCard(
     // The confirmation replaces the import dialog rather than stacking a second dialog on it.
     mode?.takeIf { accountSwitch == null }?.let { currentMode ->
         val isExport = currentMode == ConfigBackupMode.EXPORT
+        val minPassphraseLength = if (isExport) {
+            ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
+        } else {
+            ConfigBackupManager.IMPORT_MIN_PASSPHRASE_LENGTH
+        }
         AlertDialog(
             onDismissRequest = { closeDialog() },
             title = {
@@ -3930,7 +3944,7 @@ private fun ConfigBackupCard(
                             Text(
                                 stringResource(
                                     R.string.settings_backup_passphrase_label,
-                                    ConfigBackupManager.MIN_PASSPHRASE_LENGTH
+                                    minPassphraseLength
                                 )
                             )
                         },
@@ -3950,6 +3964,16 @@ private fun ConfigBackupCard(
                     )
 
                     if (isExport) {
+                        val strength = ConfigBackupPassphrasePolicy.strength(passphrase)
+                        Text(
+                            text = ConfigBackupPassphraseCopy.strengthHint(strength, strings),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (strength == BackupPassphraseStrength.WEAK) {
+                                colors.error
+                            } else {
+                                colors.onSurfaceVariant
+                            }
+                        )
                         OutlinedTextField(
                             value = confirmPassphrase,
                             onValueChange = {
@@ -4037,16 +4061,20 @@ private fun ConfigBackupCard(
                 Button(
                     onClick = {
                         val pass = passphrase
-                        if (pass.length < ConfigBackupManager.MIN_PASSPHRASE_LENGTH) {
+                        if (pass.length < minPassphraseLength) {
                             backupError = strings.format(
                                 R.string.settings_backup_passphrase_too_short_dialog,
-                                ConfigBackupManager.MIN_PASSPHRASE_LENGTH
+                                minPassphraseLength
                             )
                             return@Button
                         }
                         if (isExport) {
                             if (pass != confirmPassphrase) {
                                 backupError = strings[R.string.settings_backup_passphrase_mismatch]
+                                return@Button
+                            }
+                            if (ConfigBackupPassphrasePolicy.isDegenerate(pass)) {
+                                backupError = strings[R.string.settings_backup_passphrase_too_weak]
                                 return@Button
                             }
                             pendingExportPassphrase = pass.toCharArray()
@@ -4095,7 +4123,7 @@ private fun ConfigBackupCard(
                         }
                     },
                     enabled = !working &&
-                        passphrase.length >= ConfigBackupManager.MIN_PASSPHRASE_LENGTH &&
+                        passphrase.length >= minPassphraseLength &&
                         (!isExport || passphrase == confirmPassphrase),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.primary)
                 ) {

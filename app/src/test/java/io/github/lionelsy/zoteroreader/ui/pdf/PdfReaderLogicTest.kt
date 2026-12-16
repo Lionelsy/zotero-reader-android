@@ -112,6 +112,75 @@ class PdfReaderLogicTest {
     }
 
     @Test
+    fun isBilingualPdf_detectsDownloadedAndVersionSuffixedDualFilenames() {
+        val downloaded = pdfAttachment(
+            "DUAL1",
+            filename = "Paper_zh-CN_dual (1).pdf",
+            bilingual = false
+        )
+        val versioned = pdfAttachment(
+            "DUAL2",
+            filename = "Paper_zh-CN_dual_v2.pdf",
+            bilingual = false
+        )
+
+        assertTrue(
+            "A browser-duplicated dual filename is still the bilingual side",
+            isBilingualPdf(downloaded)
+        )
+        assertTrue(
+            "A version suffix after the marker must not hide the bilingual side",
+            isBilingualPdf(versioned)
+        )
+    }
+
+    @Test
+    fun resolveBilingualTargets_downloadedDualFilenamePairsWithOrdinaryPdf() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val dual = pdfAttachment(
+            "DUAL",
+            filename = "Paper_zh-CN_dual (1).pdf",
+            bilingual = false
+        )
+        val candidates = listOf(original, dual)
+
+        val fromOriginal = resolveBilingualTargets(original, candidates)
+        assertEquals("ORIG", fromOriginal.original?.key)
+        assertEquals("DUAL", fromOriginal.bilingual?.key)
+        assertTrue(fromOriginal.canToggle)
+
+        val fromDual = resolveBilingualTargets(dual, candidates)
+        assertEquals("ORIG", fromDual.original?.key)
+        assertEquals("DUAL", fromDual.bilingual?.key)
+        assertTrue(fromDual.canToggle)
+    }
+
+    @Test
+    fun resolveBilingualPair_downloadedAndVersionedDualFilenamePairsWithOrdinaryPdf() {
+        val original = pdfAttachment("ORIG", filename = "Paper.pdf")
+        val downloaded = pdfAttachment(
+            "DUAL1",
+            filename = "Paper_zh-CN_dual (1).pdf",
+            bilingual = false
+        )
+        val versioned = pdfAttachment(
+            "DUAL2",
+            filename = "Paper_zh-CN_dual_v2.pdf",
+            bilingual = false
+        )
+
+        val downloadedPair = resolveBilingualPair(listOf(original, downloaded))
+        assertEquals("ORIG", downloadedPair.original?.key)
+        assertEquals("DUAL1", downloadedPair.bilingual?.key)
+        assertTrue(downloadedPair.canToggle)
+
+        val versionedPair = resolveBilingualPair(listOf(original, versioned))
+        assertEquals("ORIG", versionedPair.original?.key)
+        assertEquals("DUAL2", versionedPair.bilingual?.key)
+        assertTrue(versionedPair.canToggle)
+    }
+
+    @Test
     fun resolveBilingualTargets_currentPlusOneBilingual_isAPair() {
         val current = pdfAttachment("CURRENT", filename = "Paper.pdf")
         val bilingual = pdfAttachment("BI", filename = "x_zh-CN_dual.pdf")

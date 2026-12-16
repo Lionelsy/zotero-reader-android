@@ -44,7 +44,7 @@ jobs:
         run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
 
       # A checkout that loses mode bits would fail with "Permission denied" on ./gradlew;
-      # docker-build.sh applies the same guard (docker-build.sh:40-43).
+      # docker-build.sh applies the same exec-bit guard.
       - name: Ensure Gradle Wrapper is executable
         run: chmod +x ./gradlew
 

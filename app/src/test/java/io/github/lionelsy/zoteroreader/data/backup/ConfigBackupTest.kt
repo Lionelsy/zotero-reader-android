@@ -5,7 +5,12 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.GeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.InMemorySecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.prefs.SecretStore
+import io.github.lionelsy.zoteroreader.domain.AppStrings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -82,6 +87,85 @@ class ConfigBackupTest {
         assertTrue(prefs.showAutoTags)
         assertTrue(prefs.pdfNightInvert)
         assertTrue(prefs.screenProtectionEnabled)
+    }
+
+    @Test
+    fun apply_neverLeavesTheNewKeyPairedWithThePreviousAccountsUserId() {
+        var recorder: AccountSnapshotRecorder? = null
+        val prefs = AppPreferences.createForTesting(
+            secretStore = RecordingSecretStore(strings, onWrite = { recorder?.onSecretWrite() }),
+            generalStore = RecordingGeneralPrefsStore(
+                beforeWrite = { recorder?.beforeGeneralWrite() },
+                afterWrite = { recorder?.afterGeneralWrite() }
+            ),
+            strings = strings
+        )
+        prefs.zoteroApiKey = "KEY_ALICE"
+        prefs.zoteroUserId = "111"
+        prefs.zoteroUsername = "alice"
+        prefs.zoteroReadOnlyVerified = false
+        val activeRecorder = AccountSnapshotRecorder(prefs).also { it.start() }
+        recorder = activeRecorder
+
+        val report = ConfigBackupManager.apply(
+            prefs,
+            zoteroBackup(apiKey = "KEY_BOB", userId = "222", username = "bob"),
+            strings
+        )
+        activeRecorder.finish()
+
+        assertTrue(report.restoredZotero)
+        assertTrue(
+            "the apply step must have written at least one field",
+            activeRecorder.snapshots.isNotEmpty()
+        )
+        val pairedWithOldUser = activeRecorder.snapshots.filter {
+            it.apiKey == "KEY_BOB" && it.userId == "111"
+        }
+        assertTrue(
+            "the new API Key was durable while the previous account's userId was still configured: " +
+                pairedWithOldUser,
+            pairedWithOldUser.isEmpty()
+        )
+        val incompleteIdentity = activeRecorder.snapshots.filter {
+            it.apiKey == "KEY_BOB" && it.userId != null && !it.isCompleteNewAccount()
+        }
+        assertTrue(
+            "the new API Key appeared without either no userId or the complete new account: " +
+                incompleteIdentity,
+            incompleteIdentity.isEmpty()
+        )
+        assertEquals("KEY_BOB", prefs.zoteroApiKey)
+        assertEquals("222", prefs.zoteroUserId)
+        assertEquals("bob", prefs.zoteroUsername)
+        assertTrue(prefs.zoteroReadOnlyVerified)
+    }
+
+    @Test
+    fun apply_whenWritingTheNewUserIdFails_leavesNoPairingWithTheOldAccount() {
+        val prefs = AppPreferences.createForTesting(
+            secretStore = RecordingSecretStore(strings, onWrite = {}),
+            generalStore = RecordingGeneralPrefsStore(failOnPutStringValue = "222"),
+            strings = strings
+        )
+        prefs.zoteroApiKey = "KEY_ALICE"
+        prefs.zoteroUserId = "111"
+        prefs.zoteroUsername = "alice"
+        prefs.zoteroReadOnlyVerified = false
+
+        assertThrows(IllegalStateException::class.java) {
+            ConfigBackupManager.apply(
+                prefs,
+                zoteroBackup(apiKey = "KEY_BOB", userId = "222", username = "bob"),
+                strings
+            )
+        }
+
+        assertEquals("KEY_BOB", prefs.zoteroApiKey)
+        assertNull(
+            "the previous account's userId must not stay paired with the new API Key",
+            prefs.zoteroUserId
+        )
     }
 
     @Test
@@ -504,6 +588,140 @@ class ConfigBackupTest {
         prefs.pdfNightInvert,
         prefs.screenProtectionEnabled
     )
+
+    private fun zoteroBackup(
+        apiKey: String,
+        userId: String,
+        username: String
+    ) = samplePayload().copy(
+        zotero = ZoteroConfigBackup(
+            apiKey = apiKey,
+            userId = userId,
+            username = username,
+            readOnlyVerified = true
+        ),
+        oneDrive = null,
+        preferences = null
+    )
+
+    private data class AccountState(
+        val apiKey: String?,
+        val userId: String?,
+        val username: String?,
+        val readOnlyVerified: Boolean
+    ) {
+        fun isCompleteNewAccount(): Boolean =
+            userId == "222" && username == "bob" && readOnlyVerified
+    }
+
+    /**
+     * Samples the account fields after every write. Secret writes are wrapped by the resilient
+     * store, so they are sampled at the next safe point: before the next general preference write,
+     * which still sees the state right after the secret write and before that general write.
+     */
+    private class AccountSnapshotRecorder(private val prefs: AppPreferences) {
+        val snapshots = mutableListOf<AccountState>()
+        private var recording = false
+        private var deferredSecretWrites = 0
+
+        fun start() {
+            snapshots.clear()
+            deferredSecretWrites = 0
+            recording = true
+        }
+
+        fun onSecretWrite() {
+            if (recording) deferredSecretWrites++
+        }
+
+        fun beforeGeneralWrite() {
+            if (!recording) return
+            repeat(deferredSecretWrites) { snapshots += read() }
+            deferredSecretWrites = 0
+        }
+
+        fun afterGeneralWrite() {
+            if (recording) snapshots += read()
+        }
+
+        fun finish() {
+            beforeGeneralWrite()
+            recording = false
+        }
+
+        private fun read() = AccountState(
+            apiKey = prefs.zoteroApiKey,
+            userId = prefs.zoteroUserId,
+            username = prefs.zoteroUsername,
+            readOnlyVerified = prefs.zoteroReadOnlyVerified
+        )
+    }
+
+    private class RecordingSecretStore(
+        override val strings: AppStrings,
+        private val onWrite: () -> Unit
+    ) : SecretStore {
+        private val base = InMemorySecretStore(strings)
+        override val isHardwareBackedPersistent: Boolean = true
+
+        override fun getString(key: String): String? = base.getString(key)
+
+        override fun putString(key: String, value: String?) {
+            base.putString(key, value)
+            onWrite()
+        }
+
+        override fun getLong(key: String, defaultValue: Long): Long =
+            base.getLong(key, defaultValue)
+
+        override fun putLong(key: String, value: Long) = base.putLong(key, value)
+
+        override fun removeKeys(vararg keys: String) {
+            base.removeKeys(*keys)
+            onWrite()
+        }
+
+        override fun clearAll() = base.clearAll()
+    }
+
+    private class RecordingGeneralPrefsStore(
+        private val failOnPutStringValue: String? = null,
+        private val beforeWrite: () -> Unit = {},
+        private val afterWrite: () -> Unit = {}
+    ) : GeneralPrefsStore {
+        private val base = InMemoryGeneralPrefsStore()
+
+        override fun getString(key: String): String? = base.getString(key)
+
+        override fun putString(key: String, value: String?) {
+            beforeWrite()
+            if (failOnPutStringValue != null && value == failOnPutStringValue) {
+                throw IllegalStateException("refusing to persist $value")
+            }
+            base.putString(key, value)
+            afterWrite()
+        }
+
+        override fun getLong(key: String, defaultValue: Long): Long =
+            base.getLong(key, defaultValue)
+
+        override fun putLong(key: String, value: Long) = base.putLong(key, value)
+
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+            base.getBoolean(key, defaultValue)
+
+        override fun putBoolean(key: String, value: Boolean) {
+            beforeWrite()
+            base.putBoolean(key, value)
+            afterWrite()
+        }
+
+        override fun removeKeys(vararg keys: String) {
+            beforeWrite()
+            base.removeKeys(*keys)
+            afterWrite()
+        }
+    }
 
     private fun samplePayload() = ConfigBackupPayload(
         schemaVersion = ConfigBackupManager.SCHEMA_VERSION,

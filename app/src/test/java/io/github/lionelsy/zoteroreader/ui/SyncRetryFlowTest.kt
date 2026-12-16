@@ -406,7 +406,7 @@ class SyncRetryFlowTest {
             "    fun abandonFullRefetch() {",
             "    fun saveOneDriveConfig("
         )
-        val refuseClearing = abandon.indexOf("if (rejectWhileClearing()) return")
+        val refuseClearing = abandon.indexOf("if (rejectWhileBusy()) return")
         val refuseRunning = abandon.indexOf("if (syncProgress.value.isRunning) return")
         val launch = abandon.indexOf("launchClearableWriter(name = \"full-refetch-abandon\") {")
         assertTrue(refuseClearing >= 0)

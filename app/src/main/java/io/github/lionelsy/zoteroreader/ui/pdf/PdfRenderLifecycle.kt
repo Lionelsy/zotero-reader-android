@@ -109,17 +109,23 @@ internal class PdfNearbyProbeStart private constructor(val pageIndex: Int) {
             firstVisibleItemIndex: Int,
             layoutInfo: LazyListLayoutInfo,
             pageCount: Int,
-            isTwoPageSpread: Boolean
+            isTwoPageSpread: Boolean,
+            zoomScale: Float = 1f,
+            zoomOffsetY: Float = 0f,
+            anchorPageIndex: Int = -1
         ): PdfNearbyProbeStart {
             val centeredRowIndex = resolveCenteredRowIndex(
                 firstVisibleItemIndex = firstVisibleItemIndex,
-                layoutInfo = layoutInfo
+                layoutInfo = layoutInfo,
+                zoomScale = zoomScale,
+                zoomOffsetY = zoomOffsetY
             )
             return PdfNearbyProbeStart(
                 resolveCurrentPageIndex(
                     centeredRowIndex = centeredRowIndex,
                     pageCount = pageCount,
-                    isTwoPageSpread = isTwoPageSpread
+                    isTwoPageSpread = isTwoPageSpread,
+                    anchorPageIndex = anchorPageIndex
                 )
             )
         }
@@ -346,51 +352,86 @@ internal fun planPrefetchActions(
 /**
  * Resolves the row covering the vertical center of the viewport, falling back to
  * [firstVisibleItemIndex] when no row is laid out yet.
+ *
+ * The viewer zooms and pans the list with a graphics layer around the viewport center, so the
+ * screen-space center maps back to the unscaled layout coordinate
+ * `layoutCenterY - zoomOffsetY / zoomScale`. The row that actually contains that point wins over
+ * a shorter neighbouring row whose own center happens to be nearer; only when the point falls
+ * between rows does the nearest row center decide. Non-finite or non-positive zoom values fall
+ * back to an untransformed 1x viewport.
  */
 internal fun resolveCenteredRowIndex(
     firstVisibleItemIndex: Int,
-    layoutInfo: LazyListLayoutInfo
+    layoutInfo: LazyListLayoutInfo,
+    zoomScale: Float = 1f,
+    zoomOffsetY: Float = 0f
 ): Int {
     val visibleRows = layoutInfo.visibleItemsInfo
     if (visibleRows.isEmpty()) return firstVisibleItemIndex
-    val viewportCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
+    val layoutCenterY = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2f
+    val safeScale = if (zoomScale.isFinite() && zoomScale > 0f) zoomScale else 1f
+    val safeOffsetY = if (zoomOffsetY.isFinite()) zoomOffsetY else 0f
+    val visibleCenterY = layoutCenterY - safeOffsetY / safeScale
+    val containingRow = visibleRows.firstOrNull { row ->
+        row.size > 0 && visibleCenterY >= row.offset && visibleCenterY < row.offset + row.size
+    }
+    if (containingRow != null) return containingRow.index
     return visibleRows.minByOrNull { row ->
-        val rowCenter = row.offset + row.size / 2
-        abs(rowCenter - viewportCenter)
+        val rowCenter = row.offset + row.size / 2f
+        abs(rowCenter - visibleCenterY)
     }?.index ?: firstVisibleItemIndex
 }
 
 /**
  * Maps the row covering the viewport center to the 0-based page index. In two-page spread mode
  * each row holds two pages, and the result is clamped to the document.
+ *
+ * [anchorPageIndex] keeps the explicit open/jump target page while that page belongs to the
+ * centered spread row: landing on or jumping to an odd page in a spread therefore reports the
+ * original page instead of degrading to the left page. Leaving the row reports that row's left
+ * page, while the anchor itself stays put, so scrolling back to the anchored row reports the
+ * original page again. The default `-1` means no anchor and matches the left-page behaviour.
  */
 internal fun resolveCurrentPageIndex(
     centeredRowIndex: Int,
     pageCount: Int,
-    isTwoPageSpread: Boolean
+    isTwoPageSpread: Boolean,
+    anchorPageIndex: Int = -1
 ): Int {
     if (pageCount <= 0) return 0
-    val rawPage = if (isTwoPageSpread) centeredRowIndex * 2 else centeredRowIndex
-    return rawPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+    val lastPage = (pageCount - 1).coerceAtLeast(0)
+    if (!isTwoPageSpread) return centeredRowIndex.coerceIn(0, lastPage)
+    val rawLeftPage = centeredRowIndex * 2
+    if (anchorPageIndex in rawLeftPage..(rawLeftPage + 1) && anchorPageIndex in 0..lastPage) {
+        return anchorPageIndex
+    }
+    return rawLeftPage.coerceIn(0, lastPage)
 }
 
 /**
  * Background metric probing starts at the page under the viewport center instead of sweeping
- * from cover 0.
+ * from cover 0. Zoom/pan and the spread anchor use the same defaults as the viewer's page
+ * resolution so the probe and the recorded page agree.
  */
 internal suspend fun probeNearbyMetricsForViewport(
     firstVisibleItemIndex: Int,
     layoutInfo: LazyListLayoutInfo,
     pageCount: Int,
     isTwoPageSpread: Boolean,
-    probeHandle: PdfMetricProbeHandle
+    probeHandle: PdfMetricProbeHandle,
+    zoomScale: Float = 1f,
+    zoomOffsetY: Float = 0f,
+    anchorPageIndex: Int = -1
 ) {
     probeHandle.probeNearbyPageMetrics(
         PdfNearbyProbeStart.fromViewport(
             firstVisibleItemIndex = firstVisibleItemIndex,
             layoutInfo = layoutInfo,
             pageCount = pageCount,
-            isTwoPageSpread = isTwoPageSpread
+            isTwoPageSpread = isTwoPageSpread,
+            zoomScale = zoomScale,
+            zoomOffsetY = zoomOffsetY,
+            anchorPageIndex = anchorPageIndex
         )
     )
 }
@@ -403,14 +444,20 @@ internal suspend fun probeNearbyMetricsForListState(
     listState: LazyListState,
     pageCount: Int,
     isTwoPageSpread: Boolean,
-    probeHandle: PdfMetricProbeHandle
+    probeHandle: PdfMetricProbeHandle,
+    zoomScale: Float = 1f,
+    zoomOffsetY: Float = 0f,
+    anchorPageIndex: Int = -1
 ) {
     probeNearbyMetricsForViewport(
         firstVisibleItemIndex = listState.firstVisibleItemIndex,
         layoutInfo = listState.layoutInfo,
         pageCount = pageCount,
         isTwoPageSpread = isTwoPageSpread,
-        probeHandle = probeHandle
+        probeHandle = probeHandle,
+        zoomScale = zoomScale,
+        zoomOffsetY = zoomOffsetY,
+        anchorPageIndex = anchorPageIndex
     )
 }
 

@@ -36,6 +36,13 @@ internal fun safGrantsToRelease(savedMirrorUri: String, persisted: List<SafGrant
     return releases.map { (uri, flags) -> uri to flags }
 }
 
+/** Carries out the release decision; a grant the system no longer knows costs nothing to drop. */
+private fun releasePersistedSafGrants(resolver: ContentResolver, releases: List<Pair<String, Int>>) {
+    for ((uri, flags) in releases) {
+        runCatching { resolver.releasePersistableUriPermission(Uri.parse(uri), flags) }
+    }
+}
+
 /**
  * Releases every persisted SAF grant the app holds: the saved mirror's, and any other (a folder
  * picked earlier and replaced, whose grant the system never took back). The wipe calls this only
@@ -44,7 +51,19 @@ internal fun safGrantsToRelease(savedMirrorUri: String, persisted: List<SafGrant
 internal fun releaseAllPersistedSafPermissions(resolver: ContentResolver, savedMirrorUri: String) {
     val persisted = runCatching { resolver.persistedUriPermissions }.getOrNull().orEmpty()
     val grants = persisted.map { SafGrant(it.uri.toString(), it.isReadPermission, it.isWritePermission) }
-    for ((uri, flags) in safGrantsToRelease(savedMirrorUri, grants)) {
-        runCatching { resolver.releasePersistableUriPermission(Uri.parse(uri), flags) }
-    }
+    releasePersistedSafGrants(resolver, safGrantsToRelease(savedMirrorUri, grants))
+}
+
+/**
+ * Releases the one read grant taken for a freshly picked mirror folder that the probe rejected.
+ *
+ * The rejected pick never becomes the configured folder, so nothing else may be released: only
+ * that URI, and only the read flag the mirror takes. Reuses [safGrantsToRelease] so a plain path
+ * and the scheme check follow the same rules as the wipe.
+ */
+internal fun releasePersistedSafGrant(resolver: ContentResolver, uriString: String) {
+    releasePersistedSafGrants(
+        resolver,
+        safGrantsToRelease(savedMirrorUri = uriString, persisted = emptyList())
+    )
 }

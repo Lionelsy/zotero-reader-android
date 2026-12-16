@@ -5,6 +5,8 @@ import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckResult
 import io.github.lionelsy.zoteroreader.domain.AppUpdateService
 import io.github.lionelsy.zoteroreader.domain.AppVersion
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -75,7 +77,11 @@ class AppUpdateChecker(
     override val releasesPageUrl: String
         get() = "$webBase$owner/$repo/releases/"
 
-    override suspend fun checkForUpdate(): AppUpdateCheckResult {
+    override suspend fun checkForUpdate(): AppUpdateCheckResult = withContext(Dispatchers.IO) {
+        performCheck()
+    }
+
+    private suspend fun performCheck(): AppUpdateCheckResult {
         val running = AppVersion.parse(currentVersion())
             ?: return AppUpdateCheckResult.Failed(AppUpdateCheckFailure.UNEXPECTED, "installed version")
         val response = try {
@@ -93,8 +99,16 @@ class AppUpdateChecker(
         }
         val body = response.body()
             ?: return AppUpdateCheckResult.Failed(AppUpdateCheckFailure.UNEXPECTED, status)
-        val text = readBounded(body, GitHubApiConstants.MAX_RESPONSE_BYTES)
-            ?: return AppUpdateCheckResult.Failed(AppUpdateCheckFailure.UNEXPECTED, "oversized document")
+        val text = try {
+            readBounded(body, GitHubApiConstants.MAX_RESPONSE_BYTES)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (offline: IOException) {
+            return AppUpdateCheckResult.Failed(AppUpdateCheckFailure.OFFLINE, offline.javaClass.simpleName)
+        }
+        if (text == null) {
+            return AppUpdateCheckResult.Failed(AppUpdateCheckFailure.UNEXPECTED, "oversized document")
+        }
         val release = parseLatestRelease(text)
             ?: return AppUpdateCheckResult.Failed(AppUpdateCheckFailure.UNEXPECTED, status)
         if (release.prerelease || release.draft) {
@@ -124,15 +138,14 @@ class AppUpdateChecker(
         }
     }
 
-    private fun readBounded(body: ResponseBody, maxBytes: Long): String? {
-        val source = body.source()
+    private fun readBounded(body: ResponseBody, maxBytes: Long): String? = body.use { stream ->
+        val source = stream.source()
         source.request(maxBytes + 1)
         if (source.buffer.size > maxBytes) {
-            body.close()
-            return null
+            return@use null
         }
-        val charset = body.contentType()?.charset() ?: Charsets.UTF_8
-        return source.buffer.readString(charset)
+        val charset = stream.contentType()?.charset() ?: Charsets.UTF_8
+        source.buffer.readString(charset)
     }
 
     private fun normalizeWebBaseUrl(webBaseUrl: String): String {

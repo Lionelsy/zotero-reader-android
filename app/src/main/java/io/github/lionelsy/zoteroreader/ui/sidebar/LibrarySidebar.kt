@@ -526,6 +526,7 @@ private fun QuickViewRow(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
+        Spacer(modifier = Modifier.width(8.dp))
         Text(
             text = count.toString(),
             style = MaterialTheme.typography.labelMedium.tabular(),
@@ -630,6 +631,10 @@ private fun CollectionTreeRow(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
+
+        if (prefetchProgressText != null || node.recursiveItemCount > 0) {
+            Spacer(modifier = Modifier.width(8.dp))
+        }
 
         if (prefetchProgressText != null) {
             Text(

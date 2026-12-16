@@ -63,6 +63,52 @@ class ItemListFtsSearchSqlTest {
         }
     }
 
+    @Test
+    fun simpleTokenizerTreatsChineseRunsAsSingleTokensSoInnerSubstringsMissFts() {
+        withDatabase { connection ->
+            val creators = threeAuthors()
+            insertItem(
+                connection,
+                "ITEM_LEARNING",
+                creators,
+                dateModified = "2024-01-01",
+                title = "基于深度学习的目标检测"
+            )
+            insertFts(connection, "ITEM_LEARNING", creators, title = "基于深度学习的目标检测")
+
+            assertEquals(
+                "a word inside a continuous Chinese run is not a prefix of the indexed token",
+                emptyList<String>(),
+                search(connection, "深度学习").map { it.item.key }
+            )
+            assertEquals(
+                "only a prefix of the whole run matches through the FTS index",
+                listOf("ITEM_LEARNING"),
+                search(connection, "基于").map { it.item.key }
+            )
+
+            insertItem(
+                connection,
+                "ITEM_FULLWIDTH_COLON",
+                creators,
+                dateModified = "2024-01-02",
+                title = "深度学习：原理"
+            )
+            insertFts(connection, "ITEM_FULLWIDTH_COLON", creators, title = "深度学习：原理")
+
+            assertEquals(
+                "the simple tokenizer does not split at a full-width colon, so the suffix is not a prefix",
+                emptyList<String>(),
+                search(connection, "原理").map { it.item.key }
+            )
+            assertEquals(
+                "a prefix of the token that includes the full-width colon still matches",
+                listOf("ITEM_FULLWIDTH_COLON"),
+                search(connection, "深度学习").map { it.item.key }
+            )
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
@@ -101,17 +147,19 @@ class ItemListFtsSearchSqlTest {
         creatorsJson: String,
         dateModified: String,
         deleted: Int = 0,
-        isTrashed: Int = 0
+        isTrashed: Int = 0,
+        title: String = "A paper"
     ) {
         connection.prepareStatement(
             "INSERT INTO items (`key`, itemType, title, creatorsJson, creatorsSummary, dateModified, " +
-                "deleted, isTrashed) VALUES (?, 'journalArticle', 'A paper', ?, 'Shin et al.', ?, ?, ?)"
+                "deleted, isTrashed) VALUES (?, 'journalArticle', ?, ?, 'Shin et al.', ?, ?, ?)"
         ).use { statement ->
             statement.setString(1, key)
-            statement.setString(2, creatorsJson)
-            statement.setString(3, dateModified)
-            statement.setInt(4, deleted)
-            statement.setInt(5, isTrashed)
+            statement.setString(2, title)
+            statement.setString(3, creatorsJson)
+            statement.setString(4, dateModified)
+            statement.setInt(5, deleted)
+            statement.setInt(6, isTrashed)
             statement.executeUpdate()
         }
     }

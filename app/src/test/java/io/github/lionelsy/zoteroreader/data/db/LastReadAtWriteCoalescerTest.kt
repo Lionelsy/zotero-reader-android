@@ -1,12 +1,21 @@
 package io.github.lionelsy.zoteroreader.data.db
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
 
 /**
  * Virtual-time tests for [LastReadAtWriteCoalescer]: page changes alone must never write
@@ -173,4 +182,174 @@ class LastReadAtWriteCoalescerTest {
         runCurrent()
         assertEquals("the pause fires exactly once", 1, writes.size)
     }
+
+    @Test
+    fun throwingWriteDoesNotEscalateToTheBareScope() = runTest {
+        val scopeErrors = mutableListOf<Throwable>()
+        val scope = bareScope(testScheduler, scopeErrors)
+        try {
+            val coalescer = LastReadAtWriteCoalescer(
+                scope = scope,
+                pauseMillis = 30_000L,
+                clock = { testScheduler.currentTime },
+                write = { _, _ -> throw IOException("No space left on device") }
+            )
+
+            try {
+                coalescer.onLeft("ITEM1")
+                runCurrent()
+            } catch (escaped: Throwable) {
+                fail("write failure escaped the coalescer: $escaped")
+            }
+
+            assertTrue(
+                "a handled write failure must not reach the bare scope",
+                scopeErrors.isEmpty()
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun failedPauseWriteIsReportedToTheHandlerAndTheCoalescerStaysUsable() = runTest {
+        val scopeErrors = mutableListOf<Throwable>()
+        val reported = mutableListOf<Throwable>()
+        val scope = bareScope(testScheduler, scopeErrors)
+        try {
+            val boom = IOException("No space left on device")
+            val writes = mutableListOf<Pair<String, Long>>()
+            var attempts = 0
+            val coalescer = LastReadAtWriteCoalescer(
+                scope = scope,
+                pauseMillis = 30_000L,
+                clock = { testScheduler.currentTime },
+                write = { key, timestamp ->
+                    attempts += 1
+                    if (attempts == 1) throw boom
+                    writes += key to timestamp
+                },
+                errorHandler = CoroutineExceptionHandler { _, throwable -> reported += throwable }
+            )
+
+            coalescer.onOpened("ITEM1")
+            coalescer.onPageSettled("ITEM1")
+            advanceTimeBy(30_000)
+            runCurrent()
+
+            assertEquals(listOf<Throwable>(boom), reported)
+            assertTrue(
+                "the failed write must not escape to the bare scope",
+                scopeErrors.isEmpty()
+            )
+            assertTrue("the failed pause write must not count as a success", writes.isEmpty())
+
+            coalescer.onPageSettled("ITEM1")
+            advanceTimeBy(30_000)
+            runCurrent()
+
+            assertEquals(listOf("ITEM1" to 60_000L), writes)
+            assertEquals("the failure is reported once, not on every later write", 1, reported.size)
+            assertTrue(scopeErrors.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun failedLeaveFlushIsReportedToTheHandler() = runTest {
+        val scopeErrors = mutableListOf<Throwable>()
+        val reported = mutableListOf<Throwable>()
+        val scope = bareScope(testScheduler, scopeErrors)
+        try {
+            val boom = IOException("No space left on device")
+            val coalescer = LastReadAtWriteCoalescer(
+                scope = scope,
+                pauseMillis = 30_000L,
+                clock = { testScheduler.currentTime },
+                write = { _, _ -> throw boom },
+                errorHandler = CoroutineExceptionHandler { _, throwable -> reported += throwable }
+            )
+
+            coalescer.onOpened("ITEM1")
+            coalescer.onLeft("ITEM1")
+            runCurrent()
+
+            assertEquals(listOf<Throwable>(boom), reported)
+            assertTrue(
+                "the failed leave flush must not escape to the bare scope",
+                scopeErrors.isEmpty()
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun failedSupersededSessionFlushIsReportedToTheHandler() = runTest {
+        val scopeErrors = mutableListOf<Throwable>()
+        val reported = mutableListOf<Throwable>()
+        val scope = bareScope(testScheduler, scopeErrors)
+        try {
+            val boom = IOException("No space left on device")
+            val attempted = mutableListOf<String>()
+            val coalescer = LastReadAtWriteCoalescer(
+                scope = scope,
+                pauseMillis = 30_000L,
+                clock = { testScheduler.currentTime },
+                write = { key, _ ->
+                    attempted += key
+                    throw boom
+                },
+                errorHandler = CoroutineExceptionHandler { _, throwable -> reported += throwable }
+            )
+
+            coalescer.onOpened("ITEM1")
+            coalescer.onOpened("ITEM2")
+            runCurrent()
+
+            assertEquals(listOf("ITEM1"), attempted)
+            assertEquals(listOf<Throwable>(boom), reported)
+            assertTrue(
+                "the failed superseded-session flush must not escape to the bare scope",
+                scopeErrors.isEmpty()
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cancellingDuringAWriteIsNotReportedAsAnError() = runTest {
+        val scopeErrors = mutableListOf<Throwable>()
+        val reported = mutableListOf<Throwable>()
+        val scope = bareScope(testScheduler, scopeErrors)
+        try {
+            val coalescer = LastReadAtWriteCoalescer(
+                scope = scope,
+                pauseMillis = 30_000L,
+                clock = { testScheduler.currentTime },
+                write = { _, _ -> throw CancellationException("scope cancelled") },
+                errorHandler = CoroutineExceptionHandler { _, throwable -> reported += throwable }
+            )
+
+            coalescer.onOpened("ITEM1")
+            coalescer.onLeft("ITEM1")
+            runCurrent()
+
+            assertTrue("cancellation must not be reported as an error", reported.isEmpty())
+            assertTrue("cancellation must not escape to the bare scope", scopeErrors.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun bareScope(
+        scheduler: TestCoroutineScheduler,
+        scopeErrors: MutableList<Throwable>
+    ): CoroutineScope = CoroutineScope(
+        SupervisorJob() +
+            StandardTestDispatcher(scheduler) +
+            CoroutineExceptionHandler { _, throwable -> scopeErrors += throwable }
+    )
 }

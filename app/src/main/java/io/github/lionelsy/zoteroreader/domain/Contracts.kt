@@ -127,10 +127,14 @@ object OAuthConstants {
 
 /**
  * Shared detection rule for BabelDOC bilingual dual-column PDFs.
+ *
+ * [DUAL_FILENAME_MARKER] is the single filename marker used by both sync parsing and the PDF
+ * reader. It matches as a case-insensitive substring anywhere in the filename, so suffixes
+ * such as browser duplicates or version tags after the marker still count.
  */
 object BilingualPdfDetector {
     const val BABELDOC_TAG = "BabelDOC_translated"
-    const val DUAL_FILENAME_MARKER = "_zh-CN_dual.pdf"
+    const val DUAL_FILENAME_MARKER = "_zh-CN_dual"
 
     fun isBilingualDual(filename: String?, tags: Collection<String>): Boolean {
         val matchesTag = tags.any { it.equals(BABELDOC_TAG, ignoreCase = true) }
@@ -285,6 +289,16 @@ interface ZoteroSyncService {
      * the error stays on record and "Retry" replays the pull from the beginning.
      */
     suspend fun syncLibrary(forceFullSync: Boolean = false): Result<Unit>
+
+    /**
+     * Runs [block] while holding the same mutex that serializes [syncLibrary], [verifyApiKey],
+     * [saveVerifiedApiKey] and [abandonPendingFullRefetch]. Used when a configuration import drops
+     * the previous account's local data, so no sync can write a stale watermark or rows after the
+     * wipe, and the wipe waits for a run that is already in flight.
+     *
+     * [block] must not call back into this service: the mutex is not reentrant.
+     */
+    suspend fun <T> withSyncLock(block: suspend () -> T): T
 
     /**
      * The user gives up on a "re-fetch everything" that did not complete: its error stops being
@@ -536,7 +550,8 @@ interface OneDriveFileService {
     suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File>
 
     /**
-     * Cancels an active download for [attachmentKey], if any.
+     * Cancels an active download for [attachmentKey], if any. A download whose file has already
+     * been completely written over the cached copy is kept and only no longer opened.
      */
     fun cancelDownload(attachmentKey: String)
 }
@@ -559,16 +574,19 @@ enum class CacheNoticeKind {
 /**
  * One pending message about a cached copy that contradicts Zotero's record. It stays in
  * [CacheNoticeSource.cacheNotices] until [CacheNoticeSource.consumeNotice] removes it.
- * [message] is already localized.
+ * The wording is rendered by the UI from [kind] in the current language.
  */
 data class CacheNotice(
     val id: Long,
     val attachmentKey: String,
-    val kind: CacheNoticeKind,
-    val message: String
+    val kind: CacheNoticeKind
 )
 
-/** Observable queue of [CacheNotice]s. Implemented by the OneDrive file manager. */
+/**
+ * Observable queue of [CacheNotice]s. Implemented by the OneDrive file manager. A notice that is
+ * still pending is not posted again for the same attachment key and kind; a notice is also
+ * removed once [consumeNotice] is called for it.
+ */
 interface CacheNoticeSource {
     /** Pending notices, oldest first. A notice is never dropped before it is consumed. */
     val cacheNotices: StateFlow<List<CacheNotice>>

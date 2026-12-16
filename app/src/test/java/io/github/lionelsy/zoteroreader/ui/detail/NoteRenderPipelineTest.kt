@@ -151,4 +151,39 @@ class NoteRenderPipelineTest {
         assertTrue(placeholder.contains("#15181E"))
         assertFalse(placeholder.contains("editorial-root"))
     }
+
+    @Test
+    fun noteDarkThemePrefersAnExplicitOverrideOverTheAppTheme() {
+        assertTrue(resolveNoteDarkTheme(darkThemeOverride = true, appDarkTheme = false))
+        assertTrue(resolveNoteDarkTheme(darkThemeOverride = true, appDarkTheme = true))
+        assertFalse(resolveNoteDarkTheme(darkThemeOverride = false, appDarkTheme = true))
+        assertFalse(resolveNoteDarkTheme(darkThemeOverride = false, appDarkTheme = false))
+        assertTrue(resolveNoteDarkTheme(darkThemeOverride = null, appDarkTheme = true))
+        assertFalse(resolveNoteDarkTheme(darkThemeOverride = null, appDarkTheme = false))
+    }
+
+    @Test
+    fun switchingLocalDarkThemeGivesTheSameNoteADistinctRenderKey() {
+        val lightKey = key(dark = resolveNoteDarkTheme(null, false))
+        val darkKey = key(dark = resolveNoteDarkTheme(null, true))
+
+        assertNotEquals("a theme switch must miss the old cached document", lightKey, darkKey)
+        assertEquals(key(dark = false), lightKey)
+        assertEquals(key(dark = true), darkKey)
+        assertFalse(lightKey.isDarkTheme)
+        assertTrue(darkKey.isDarkTheme)
+
+        // An explicit override keeps the same key across app-theme switches and maps onto the
+        // matching local-theme key.
+        assertEquals(
+            key(dark = resolveNoteDarkTheme(true, false)),
+            key(dark = resolveNoteDarkTheme(true, true))
+        )
+        assertEquals(
+            key(dark = resolveNoteDarkTheme(false, false)),
+            key(dark = resolveNoteDarkTheme(false, true))
+        )
+        assertEquals(darkKey, key(dark = resolveNoteDarkTheme(true, false)))
+        assertEquals(lightKey, key(dark = resolveNoteDarkTheme(false, true)))
+    }
 }

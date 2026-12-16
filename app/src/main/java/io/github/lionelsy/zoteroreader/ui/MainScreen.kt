@@ -521,12 +521,14 @@ fun MainScreen(
                 viewModel.emitSnackbar(strings[result.messageRes])
         }
     }
-    // Same write gate as the Settings card: no new folder grant may start while a sync or a
-    // clear-all is running (the clear-all also releases every grant, so a late pick must not
-    // leave an OS permission behind).
+    // Same write gate as the Settings card: no new folder grant may start while a sync, a
+    // clear-all or a config-backup action is running (the clear-all also releases every grant, so
+    // a late pick must not leave an OS permission behind).
     val pickLocalFolder: () -> Unit = {
         if (viewModel.syncProgress.value.isRunning || viewModel.isClearingAllData.value) {
             viewModel.emitSnackbar(strings[R.string.viewmodel_local_folder_busy])
+        } else if (viewModel.configBackupBusy.value) {
+            viewModel.emitSnackbar(strings[R.string.viewmodel_config_backup_in_progress])
         } else {
             localFolderPicker.launch(null)
         }
@@ -724,9 +726,11 @@ fun MainScreen(
                         isOneDriveReady || viewModel.oneDriveSignInPending.value ->
                             viewModel.openSettingsFor(SettingsFocus.ONEDRIVE)
                         // Mirrors the Settings card's write gate: no new OAuth session while a
-                        // sync or a clear-all is running.
+                        // sync, a clear-all or a config-backup action is running.
                         viewModel.syncProgress.value.isRunning || viewModel.isClearingAllData.value ->
                             viewModel.emitSnackbar(strings[R.string.viewmodel_onedrive_busy_connect])
+                        viewModel.configBackupBusy.value ->
+                            viewModel.emitSnackbar(strings[R.string.viewmodel_config_backup_in_progress])
                         settings.oneDriveClientId.isNullOrBlank() -> {
                             viewModel.emitSnackbar(
                                 strings[R.string.viewmodel_onedrive_client_id_missing]

@@ -175,6 +175,7 @@ class ZoteroSyncRepository internal constructor(
     private val requestGate = Mutex()
     private var lastRequestAtNanos = 0L
     private var pausedUntilNanos = 0L
+    private var longServerHintUntilNanos: Long? = null
 
     /**
      * Step 1 of a Key change. Asks Zotero whose Key this is and what it may read and reports the
@@ -316,6 +317,9 @@ class ZoteroSyncRepository internal constructor(
     override suspend fun syncLibrary(forceFullSync: Boolean): Result<Unit> =
         syncLibraryWithResult(forceFullSync).map { }
 
+    override suspend fun <T> withSyncLock(block: suspend () -> T): T =
+        syncMutex.withLock { block() }
+
     /**
      * Runs a (possibly incremental) sync and returns structured statistics for this run.
      *
@@ -385,6 +389,34 @@ class ZoteroSyncRepository internal constructor(
                 )
             )
             return Result.failure(IllegalStateException(message))
+        }
+
+        // A previous run received a Backoff/Retry-After hint above the accepted ceiling. Fail
+        // fast until that cooldown elapses instead of hitting the server again immediately.
+        val remainingCooldownSeconds = remainingLongServerHintSeconds()
+        if (remainingCooldownSeconds > 0L) {
+            val seconds = remainingCooldownSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val message = strings.format(
+                R.string.data_zotero_sync_failed,
+                strings.plural(
+                    R.plurals.data_zotero_sync_cooldown_remaining,
+                    seconds,
+                    formatCount(seconds)
+                )
+            )
+            emitBase(
+                SyncProgress(
+                    isRunning = false,
+                    stage = SyncStage.ERROR,
+                    message = message,
+                    lastSyncedAt = previousLastSyncedAt,
+                    errorMessage = message,
+                    isFullSync = isFullSync,
+                    fromVersion = floorLibraryVersion,
+                    toVersion = floorLibraryVersion
+                )
+            )
+            return Result.failure(ZoteroSyncException(message))
         }
 
         val run = SyncRunState(
@@ -672,8 +704,6 @@ class ZoteroSyncRepository internal constructor(
                 libraryDao.rebuildFtsIndex()
             }
 
-            prefs.parseFailureCounts = parseFailureCounts
-
             // 5. Final commit: only a completed run updates "last successful sync".
             val now = clock()
             val uncappedFinalLibraryVersion = maxOf(
@@ -758,7 +788,6 @@ class ZoteroSyncRepository internal constructor(
         } catch (e: Throwable) {
             // Keep consecutive-failure counters even for an aborted run, otherwise a malformed
             // record could never reach the quarantine threshold when the sync fails elsewhere.
-            prefs.parseFailureCounts = parseFailureCounts
             val safeMessage = buildSafeSyncErrorMessage(
                 e = e,
                 apiKey = apiKey,
@@ -822,6 +851,13 @@ class ZoteroSyncRepository internal constructor(
                 ZoteroSyncException(safeMessage)
             )
             return Result.failure(ZoteroSyncException(userFacing, cause = null))
+        } finally {
+            // Persist from one place for every outcome, including cancellation: a cancelled run
+            // keeps its committed batches, so it must keep their consecutive parse-failure
+            // counters too (and drop the ones it parsed fine), or a malformed record could never
+            // reach the quarantine threshold when the sync is cancelled. The setter is a plain
+            // store write, so it still runs after cancellation and before the mutex is released.
+            prefs.parseFailureCounts = parseFailureCounts
         }
     }
 
@@ -1354,6 +1390,35 @@ class ZoteroSyncRepository internal constructor(
         }
     }
 
+    /** Remembers a server hint beyond the accepted ceiling so the next run cannot hit early. */
+    private suspend fun rememberLongServerHint(seconds: Long) {
+        if (seconds <= 0L) return
+        val nanosPerSecond = 1_000L * MS_TO_NS
+        val durationNanos = seconds.coerceAtMost(Long.MAX_VALUE / nanosPerSecond) * nanosPerSecond
+        requestGate.withLock {
+            val now = nanoTime()
+            val until = if (now > Long.MAX_VALUE - durationNanos) {
+                Long.MAX_VALUE
+            } else {
+                now + durationNanos
+            }
+            val existing = longServerHintUntilNanos
+            longServerHintUntilNanos = if (existing == null) until else maxOf(existing, until)
+        }
+    }
+
+    /** Whole seconds left on the remembered long cooldown, rounded up; 0 once it has elapsed. */
+    private suspend fun remainingLongServerHintSeconds(): Long = requestGate.withLock {
+        val deadline = longServerHintUntilNanos ?: return@withLock 0L
+        val remainingNanos = deadline - nanoTime()
+        if (remainingNanos <= 0L) {
+            longServerHintUntilNanos = null
+            0L
+        } else {
+            (remainingNanos - 1L) / (1_000L * MS_TO_NS) + 1L
+        }
+    }
+
     private fun emitRetryOverlay(attempt: Int, waitMs: Long, text: String) {
         _syncProgress.value = baseProgress.copy(
             message = text,
@@ -1399,6 +1464,7 @@ class ZoteroSyncRepository internal constructor(
                     // is not silently shortened (that could hit the server early) — fail the
                     // run so the caller retries later instead.
                     if (successBackoff > retryPolicy.maxServerHintSeconds) {
+                        rememberLongServerHint(successBackoff)
                         response.body()?.close()
                         throw ZoteroSyncException(strings[R.string.data_zotero_sync_cooldown_too_long])
                     }
@@ -1430,6 +1496,9 @@ class ZoteroSyncRepository internal constructor(
             }
             val retryable = code == null || code in RETRYABLE_HTTP_CODES
             val hintTooLong = hintSeconds != null && hintSeconds > retryPolicy.maxServerHintSeconds
+            if (hintTooLong && hintSeconds != null) {
+                rememberLongServerHint(hintSeconds)
+            }
             if (firstFailureAtNanos < 0L) {
                 firstFailureAtNanos = nanoTime()
             }

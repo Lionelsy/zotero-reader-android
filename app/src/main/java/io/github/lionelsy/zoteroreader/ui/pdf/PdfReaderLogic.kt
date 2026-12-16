@@ -1158,13 +1158,58 @@ internal data class PdfPageFlushKey(
     val reloadToken: Long
 )
 
-/** Flushes the live page through the attachment's frozen callback when the renderer had pages. */
+/**
+ * Whether progress reported by [activeRenderer] may be persisted. A renderer may only write
+ * progress after its initial landing scroll has settled: before that, the current page index
+ * still belongs to the placeholder layout and would overwrite the saved page with 0. Identity
+ * comparison makes every new renderer (reload, retry, attachment switch) wait again.
+ */
+internal fun shouldPersistPdfProgress(
+    pageCount: Int,
+    activeRenderer: Any?,
+    settledRenderer: Any?
+): Boolean = pageCount > 0 && activeRenderer != null && activeRenderer === settledRenderer
+
+/**
+ * Page the reader opens the target attachment on, and whether it must carry the current reading
+ * position across. A source whose renderer has not settled its initial landing scroll has no
+ * reading position to transfer: its page index is still the placeholder 0, so the target opens
+ * at [targetSavedPage] and receives nothing, like an unrelated or unknown-count source.
+ */
+internal fun resolvePdfViewerSwitchPage(
+    isProvenPair: Boolean,
+    sourcePageIndex: Int,
+    sourceTotalPages: Int,
+    activeRenderer: Any?,
+    settledRenderer: Any?,
+    targetSavedPage: Int
+): PdfBilingualSwitchPage {
+    return resolveBilingualSwitchPage(
+        isProvenPair = isProvenPair,
+        sourcePageIndex = sourcePageIndex,
+        sourceTotalPages = if (
+            shouldPersistPdfProgress(sourceTotalPages, activeRenderer, settledRenderer)
+        ) {
+            sourceTotalPages
+        } else {
+            0
+        },
+        targetSavedPage = targetSavedPage
+    )
+}
+
+/**
+ * Flushes the live page through the attachment's frozen callback only once the renderer has
+ * pages and its initial landing scroll has settled.
+ */
 internal fun flushLivePdfPage(
     pageCount: Int,
     currentPageIndex: Int,
+    activeRenderer: Any?,
+    settledRenderer: Any?,
     onPageChanged: (Int, Int) -> Unit
 ) {
-    if (pageCount > 0) {
+    if (shouldPersistPdfProgress(pageCount, activeRenderer, settledRenderer)) {
         onPageChanged(currentPageIndex, pageCount)
     }
 }

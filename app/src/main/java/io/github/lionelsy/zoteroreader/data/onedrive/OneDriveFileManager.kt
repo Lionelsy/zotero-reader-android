@@ -773,6 +773,15 @@ interface DownloadQuiescer {
     fun activeOperationKeys(): List<String>
 }
 
+/** Points in the download commit where tests may pause the operation (see `onDownloadCommitCheckpoint`). */
+internal enum class DownloadCommitCheckpoint {
+    /** The staged file has atomically replaced the cached target; the metadata row is not written yet. */
+    FILE_REPLACED,
+
+    /** The metadata row now points at the committed target. */
+    CACHE_POINTER_WRITTEN
+}
+
 /**
  * One in-flight [OneDriveFileManager.ensureCachedAttachment] / [redownloadAttachment] call,
  * including its wait for the per-key mutex. A cancelled operation must not write cache metadata or
@@ -786,6 +795,11 @@ internal class ActiveOperation(
 
     @Volatile
     var isCancelled: Boolean = false
+        private set
+
+    /** Whether a cancel discards a file that this operation already committed to the cache. */
+    @Volatile
+    var discardsCommittedFileOnCancel: Boolean = false
         private set
 
     @Volatile
@@ -806,6 +820,12 @@ internal class ActiveOperation(
         partFile?.let { file ->
             runCatching { if (file.exists()) file.delete() }
         }
+    }
+
+    /** Cancels for a cache wipe or clear-all, which must remove an already committed file too. */
+    fun cancelForCacheWipe() {
+        discardsCommittedFileOnCancel = true
+        cancel()
     }
 
     fun finish() {
@@ -1291,6 +1311,9 @@ class OneDriveFileManager internal constructor(
     /** Test hook: invoked on the IO dispatcher right before a full-file digest read starts. */
     internal var onDigestReadStarted: ((File) -> Unit)? = null
 
+    /** Test hook: invoked at the commit points of a completed download, inside the IO section. */
+    internal var onDownloadCommitCheckpoint: ((DownloadCommitCheckpoint) -> Unit)? = null
+
     /**
      * Upper bound for a single `Retry-After` wait on a Graph 429/503 answer. A server-requested
      * wait longer than this is never shortened: the retry is abandoned and the throttled failure
@@ -1324,12 +1347,16 @@ class OneDriveFileManager internal constructor(
     }
 
     private fun postNotice(attachmentKey: String, kind: CacheNoticeKind) {
-        val message = when (kind) {
-            CacheNoticeKind.MD5_MISMATCH_ACCEPTED -> strings[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
-            CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY -> strings[R.string.data_onedrive_file_notice_opened_possibly_stale]
+        _cacheNotices.update { current ->
+            // The same attachment + kind is one pending notice: repeated offline opens of the
+            // same stale copy must not stack copies in the queue. Once consumed, a later open may
+            // post it again.
+            if (current.any { it.attachmentKey == attachmentKey && it.kind == kind }) {
+                current
+            } else {
+                current + CacheNotice(nextNoticeId.getAndIncrement(), attachmentKey, kind)
+            }
         }
-        val notice = CacheNotice(nextNoticeId.getAndIncrement(), attachmentKey, kind, message)
-        _cacheNotices.update { current -> current + notice }
     }
 
     /** Last successful resolution per attachment, for prefetch accounting only. */
@@ -1908,7 +1935,7 @@ class OneDriveFileManager internal constructor(
     }
 
     override fun cancelAllDownloads() {
-        activeOperationsSnapshot().forEach { it.cancel() }
+        activeOperationsSnapshot().forEach { it.cancelForCacheWipe() }
         activeDownloads.values.toList().forEach { it.cancel() }
     }
 
@@ -3261,6 +3288,7 @@ class OneDriveFileManager internal constructor(
             committedTarget = targetFile
             // A freshly written file must never be validated against a memo entry for an older copy.
             invalidateCachedDigest(targetFile.absolutePath)
+            onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.FILE_REPLACED)
 
             // Remove the previous cached file for this key if the remote filename changed. Like
             // the sibling sweep below, deletion is confined to this attachment's key directory
@@ -3290,8 +3318,13 @@ class OneDriveFileManager internal constructor(
                 }
             }
 
-            // A cancel/clear that landed during the move/sweep must not publish a cache pointer.
-            if (handle.isCancelled || operation.isCancelled) {
+            // A cache wipe that landed during the move/sweep must not publish a cache pointer.
+            // A user cancel keeps the committed copy for the next open, so the row is brought in
+            // line with the kept file below before the cancel is reported; otherwise a renamed
+            // remote file would become an orphan the next open cannot find.
+            if ((handle.isCancelled || operation.isCancelled) &&
+                operation.discardsCommittedFileOnCancel
+            ) {
                 throw DownloadCancelledException(safeKey)
             }
 
@@ -3310,13 +3343,20 @@ class OneDriveFileManager internal constructor(
                 lastOpenedAt = now
             )
             attachment.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+            onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN)
 
             if (handle.isCancelled || operation.isCancelled) {
-                // The clear/cancel raced the commit above. Remove both the pointer and the file so
-                // a download that outlived the wipe cannot resurrect the cached attachment.
-                rollbackCommittedCachePointer(safeKey, targetFile.absolutePath, attachment.parentItemKey)
-                cleanupFileQuietly(targetFile)
-                committedTarget = null
+                if (operation.discardsCommittedFileOnCancel) {
+                    // The clear/cancel raced the commit above. Remove both the pointer and the
+                    // file so a download that outlived the wipe cannot resurrect the cached
+                    // attachment.
+                    rollbackCommittedCachePointer(safeKey, targetFile.absolutePath, attachment.parentItemKey)
+                } else if (acceptedMismatch) {
+                    // The row now records the accepted mismatch, so a later open hits it without
+                    // downloading again; announce it now or the user would never see it.
+                    Log.w(TAG, "Downloaded PDF MD5 differs from Zotero's record; accepting it")
+                    postNotice(safeKey, CacheNoticeKind.MD5_MISMATCH_ACCEPTED)
+                }
                 throw DownloadCancelledException(safeKey)
             }
             committedTarget = null
@@ -3357,25 +3397,27 @@ class OneDriveFileManager internal constructor(
             Result.success(targetFile)
         } catch (cancelled: DownloadCancelledException) {
             cleanupFileQuietly(partFile)
-            cleanupFileQuietly(committedTarget)
+            cleanupCommittedTargetOnCancel(operation, committedTarget)
             PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
             updateState(safeKey, DownloadState.Idle)
             Result.failure(cancelled)
         } catch (ce: CancellationException) {
             handle.cancel()
             cleanupFileQuietly(partFile)
-            cleanupFileQuietly(committedTarget)
+            cleanupCommittedTargetOnCancel(operation, committedTarget)
             PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
             updateState(safeKey, DownloadState.Idle)
             throw ce
         } catch (ioe: IOException) {
             cleanupFileQuietly(partFile)
-            cleanupFileQuietly(committedTarget)
-            PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
             if (handle.isCancelled || operation.isCancelled) {
+                cleanupCommittedTargetOnCancel(operation, committedTarget)
+                PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
                 updateState(safeKey, DownloadState.Idle)
                 Result.failure(DownloadCancelledException(safeKey))
             } else {
+                cleanupFileQuietly(committedTarget)
+                PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
                 SafeCrashRecorder.recordNonFatal("onedrive_download_io", ioe)
                 runCatching { Log.w(TAG, "OneDrive download I/O failed: ${ioe.javaClass.simpleName}") }
                 val msg = safeDownloadFailureMessage(ioe, strings)
@@ -3515,6 +3557,20 @@ class OneDriveFileManager internal constructor(
         if (file == null) return
         runCatching {
             if (file.exists()) file.delete()
+        }
+    }
+
+    /**
+     * Handles a file this operation already moved over the cached copy when the operation ends
+     * cancelled. A cache wipe or clear-all discards it; a user cancel keeps it for the next open,
+     * which simply does not happen now.
+     */
+    private fun cleanupCommittedTargetOnCancel(operation: ActiveOperation, committedTarget: File?) {
+        if (committedTarget == null) return
+        if (operation.discardsCommittedFileOnCancel) {
+            cleanupFileQuietly(committedTarget)
+        } else {
+            runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_cancel_kept_committed_copy") }
         }
     }
 

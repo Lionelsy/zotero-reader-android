@@ -24,7 +24,6 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -174,6 +173,7 @@ import io.github.lionelsy.zoteroreader.ui.theme.BilingualAmberDark
 import io.github.lionelsy.zoteroreader.ui.theme.BilingualAmberLight
 import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberDark
 import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberLight
+import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -343,13 +343,60 @@ internal object PdfSplitLayoutPolicy {
         previousRowIndex: Int,
         wasTwoPageSpread: Boolean,
         nowTwoPageSpread: Boolean,
-        totalPages: Int
+        totalPages: Int,
+        anchorPageIndex: Int = -1
     ): Int {
         if (totalPages <= 0) return 0
-        val page = (if (wasTwoPageSpread) previousRowIndex * 2 else previousRowIndex)
-            .coerceIn(0, totalPages - 1)
+        val leftPage = if (wasTwoPageSpread) previousRowIndex * 2 else previousRowIndex
+        val anchoredPage = if (
+            wasTwoPageSpread &&
+            !nowTwoPageSpread &&
+            anchorPageIndex in 0 until totalPages &&
+            anchorPageIndex / 2 == previousRowIndex
+        ) {
+            anchorPageIndex
+        } else {
+            leftPage
+        }
+        val page = anchoredPage.coerceIn(0, totalPages - 1)
         return (if (nowTwoPageSpread) page / 2 else page)
             .coerceIn(0, maxRowIndex(nowTwoPageSpread, totalPages))
+    }
+
+    /** Target row and spread anchor carried across an effective spread-mode flip. */
+    data class ModeSwitchPlan(
+        val targetRow: Int,
+        val anchorPageIndex: Int
+    )
+
+    /**
+     * Plans the scroll and anchor for a mode flip. Entering the spread anchors the current
+     * single-page row as a page so toggling at an odd page keeps that page; leaving the spread
+     * converts the row (preferring the anchored right page when it belongs to the row) into the
+     * single page row, which is also the new anchor. Staying in the same mode keeps the anchor.
+     */
+    fun planModeSwitch(
+        previousRowIndex: Int,
+        wasTwoPageSpread: Boolean,
+        nowTwoPageSpread: Boolean,
+        totalPages: Int,
+        anchorPageIndex: Int = -1
+    ): ModeSwitchPlan {
+        if (totalPages <= 0) return ModeSwitchPlan(targetRow = 0, anchorPageIndex = -1)
+        val targetRow = rowForModeSwitch(
+            previousRowIndex = previousRowIndex,
+            wasTwoPageSpread = wasTwoPageSpread,
+            nowTwoPageSpread = nowTwoPageSpread,
+            totalPages = totalPages,
+            anchorPageIndex = anchorPageIndex
+        )
+        val nextAnchor = when {
+            !wasTwoPageSpread && nowTwoPageSpread ->
+                previousRowIndex.coerceIn(0, totalPages - 1)
+            wasTwoPageSpread && !nowTwoPageSpread -> targetRow
+            else -> anchorPageIndex
+        }
+        return ModeSwitchPlan(targetRow = targetRow, anchorPageIndex = nextAnchor)
     }
 }
 
@@ -415,9 +462,7 @@ fun PdfViewerScreen(
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
     val strings = rememberAppStrings()
-    val view = LocalView.current
     val density = LocalDensity.current
-    val systemDarkTheme = isSystemInDarkTheme()
 
     // Track internal night-invert fallback if caller does not drive it externally.
     var localNightInvert by rememberSaveable { mutableStateOf(nightInvert) }
@@ -427,17 +472,8 @@ fun PdfViewerScreen(
     val effectiveNightInvert = if (onToggleNightInvert != null) nightInvert else localNightInvert
 
     // Keep system status/navigation bar icons legible against the PDF reader's nightInvert surface,
-    // and restore system theme appearance cleanly when closing the reader.
-    DisposableEffect(view, effectiveNightInvert, systemDarkTheme) {
-        val window = view.context.findActivityWindow()
-        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
-        controller?.isAppearanceLightStatusBars = !effectiveNightInvert
-        controller?.isAppearanceLightNavigationBars = !effectiveNightInvert
-        onDispose {
-            controller?.isAppearanceLightStatusBars = !systemDarkTheme
-            controller?.isAppearanceLightNavigationBars = !systemDarkTheme
-        }
-    }
+    // and restore the app theme's appearance cleanly when closing the reader.
+    PdfSystemBarAppearanceEffect(nightInvert = effectiveNightInvert)
 
     // Foldable expanded-screen modes: two-page spread & left-PDF/right-notes split pane.
     // isTwoPageSpread is the user's saved choice, not the rendered mode: a narrow window (folded
@@ -523,6 +559,9 @@ fun PdfViewerScreen(
     var loadState by remember { mutableStateOf<PdfDocumentLoadState>(PdfDocumentLoadState.Loading) }
     val renderLifecycle = remember { PdfDocumentRenderLifecycle<PdfPageRenderer> { it.close() } }
     val activeRenderer = (loadState as? PdfDocumentLoadState.Ready)?.renderer
+    // Renderer whose initial landing scroll has finished. Progress may only be written while this
+    // is still the active renderer; every new renderer waits for its own scroll.
+    var settledInitialScrollRenderer by remember { mutableStateOf<PdfPageRenderer?>(null) }
 
     // Latest callbacks for safe flush in DisposableEffect.
     val latestOnPageChanged by rememberUpdatedState(onPageChanged)
@@ -625,6 +664,10 @@ fun PdfViewerScreen(
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var zoomAnimJob by remember { mutableStateOf<Job?>(null) }
     var isZoomInteracting by remember { mutableStateOf(false) }
+    // Explicit open/jump page inside a spread row. Deliberately not keyed by the attachment:
+    // during the attachment-switch composition the old anchor must survive so the flush effect
+    // still writes the old page, and the new renderer's landing overwrites it afterwards.
+    var spreadAnchorPage by remember { mutableIntStateOf(-1) }
 
     // Debounce zoom settling to trigger high-DPI bitmap re-render. Tier upgrades are held back
     // while a pinch is still in flight so a continuous gesture never queues a render per frame.
@@ -647,6 +690,11 @@ fun PdfViewerScreen(
         splitNotesVisible = showNotesPane
     )
     val pageCount = activeRenderer?.pageCount ?: 0
+    val pageProgressPersistable = shouldPersistPdfProgress(
+        pageCount = pageCount,
+        activeRenderer = activeRenderer,
+        settledRenderer = settledInitialScrollRenderer
+    )
 
     // Row index under the vertical center: the page row in single-page mode, the spread row in
     // two-page mode. The row is mode-independent; only the mapping below depends on the spread.
@@ -654,18 +702,26 @@ fun PdfViewerScreen(
         derivedStateOf {
             resolveCenteredRowIndex(
                 firstVisibleItemIndex = listState.firstVisibleItemIndex,
-                layoutInfo = listState.layoutInfo
+                layoutInfo = listState.layoutInfo,
+                zoomScale = scale,
+                zoomOffsetY = offsetY
             )
         }
     }
 
     // Derive current 0-based page index accurately from the item covering the vertical center.
-    val currentPageIndex by remember(centeredRowIndex, pageCount, effectiveTwoPageSpread) {
+    val currentPageIndex by remember(
+        centeredRowIndex,
+        pageCount,
+        effectiveTwoPageSpread,
+        spreadAnchorPage
+    ) {
         derivedStateOf {
             resolveCurrentPageIndex(
                 centeredRowIndex = centeredRowIndex,
                 pageCount = pageCount,
-                isTwoPageSpread = effectiveTwoPageSpread
+                isTwoPageSpread = effectiveTwoPageSpread,
+                anchorPageIndex = spreadAnchorPage
             )
         }
     }
@@ -681,7 +737,10 @@ fun PdfViewerScreen(
             listState = listState,
             pageCount = pageCount,
             isTwoPageSpread = effectiveTwoPageSpread,
-            probeHandle = PdfPageRendererMetricProbe(renderer)
+            probeHandle = PdfPageRendererMetricProbe(renderer),
+            zoomScale = scale,
+            zoomOffsetY = offsetY,
+            anchorPageIndex = spreadAnchorPage
         )
     }
 
@@ -711,10 +770,14 @@ fun PdfViewerScreen(
             pendingPageTransfer = null
         }
         val destinationPage = landing.pageIndex
+        spreadAnchorPage = destinationPage
 
         val maxRow = if (effectiveTwoPageSpread) ((total + 1) / 2 - 1).coerceAtLeast(0) else (total - 1).coerceAtLeast(0)
         val targetRow = (if (effectiveTwoPageSpread) destinationPage / 2 else destinationPage).coerceIn(0, maxRow)
         listState.scrollToItem(targetRow)
+        // Only a completed scroll marks the renderer as settled; cancellation inside scrollToItem
+        // leaves progress persistence disabled.
+        settledInitialScrollRenderer = renderer
     }
 
     // Preserve the page when the effective spread mode flips (toggle, fold, or the split notes
@@ -727,14 +790,15 @@ fun PdfViewerScreen(
         val wasTwoPageSpread = previousTwoPageSpread
         previousTwoPageSpread = effectiveTwoPageSpread
         if (wasTwoPageSpread == effectiveTwoPageSpread || pageCount <= 0) return@LaunchedEffect
-        listState.scrollToItem(
-            PdfSplitLayoutPolicy.rowForModeSwitch(
-                previousRowIndex = centeredRowIndex,
-                wasTwoPageSpread = wasTwoPageSpread,
-                nowTwoPageSpread = effectiveTwoPageSpread,
-                totalPages = pageCount
-            )
+        val plan = PdfSplitLayoutPolicy.planModeSwitch(
+            previousRowIndex = centeredRowIndex,
+            wasTwoPageSpread = wasTwoPageSpread,
+            nowTwoPageSpread = effectiveTwoPageSpread,
+            totalPages = pageCount,
+            anchorPageIndex = spreadAnchorPage
         )
+        spreadAnchorPage = plan.anchorPageIndex
+        listState.scrollToItem(plan.targetRow)
     }
 
     // Debounced persistence of reading progress into Room via onPageChanged. The last written
@@ -742,9 +806,12 @@ fun PdfViewerScreen(
     // (every write invalidates all list/note flows behind the reader).
     var lastPersistedPage by remember(currentAttachment.key) { mutableIntStateOf(-1) }
     var lastPersistedTotal by remember(currentAttachment.key) { mutableIntStateOf(-1) }
-    LaunchedEffect(currentAttachment.key, currentPageIndex, pageCount) {
-        if (pageCount <= 0) return@LaunchedEffect
+    LaunchedEffect(currentAttachment.key, currentPageIndex, pageCount, pageProgressPersistable) {
+        if (!pageProgressPersistable) return@LaunchedEffect
         delay(PAGE_SAVE_DEBOUNCE_MS)
+        if (!shouldPersistPdfProgress(pageCount, activeRenderer, settledInitialScrollRenderer)) {
+            return@LaunchedEffect
+        }
         if (currentPageIndex == lastPersistedPage && pageCount == lastPersistedTotal) return@LaunchedEffect
         lastPersistedPage = currentPageIndex
         lastPersistedTotal = pageCount
@@ -759,6 +826,8 @@ fun PdfViewerScreen(
     // above is still pending, so the reopened document resumes exactly where reading stopped.
     val latestCurrentPage by rememberUpdatedState(currentPageIndex)
     val latestPageCount by rememberUpdatedState(pageCount)
+    val latestActiveRenderer by rememberUpdatedState(activeRenderer)
+    val latestSettledRenderer by rememberUpdatedState(settledInitialScrollRenderer)
     val flushCallbackForAttachment = remember(currentAttachment.key) { onPageChanged }
     DisposableEffect(
         PdfPageFlushKey(
@@ -771,6 +840,8 @@ fun PdfViewerScreen(
             flushLivePdfPage(
                 pageCount = latestPageCount,
                 currentPageIndex = latestCurrentPage,
+                activeRenderer = latestActiveRenderer,
+                settledRenderer = latestSettledRenderer,
                 onPageChanged = flushCallbackForAttachment
             )
         }
@@ -820,6 +891,7 @@ fun PdfViewerScreen(
     fun jumpToPage(pageIndex: Int) {
         if (pageCount <= 0) return
         val clampedPage = pageIndex.coerceIn(0, pageCount - 1)
+        spreadAnchorPage = clampedPage
         val maxRow = if (effectiveTwoPageSpread) ((pageCount + 1) / 2 - 1).coerceAtLeast(0) else (pageCount - 1).coerceAtLeast(0)
         val targetRow = (if (effectiveTwoPageSpread) clampedPage / 2 else clampedPage).coerceIn(0, maxRow)
         coroutineScope.launch {
@@ -846,10 +918,12 @@ fun PdfViewerScreen(
             candidates = pdfCandidates,
             manualPair = manualBilingualPair
         )
-        val switchPage = resolveBilingualSwitchPage(
+        val switchPage = resolvePdfViewerSwitchPage(
             isProvenPair = isBilingualPair,
             sourcePageIndex = currentPageIndex,
             sourceTotalPages = pageCount,
+            activeRenderer = activeRenderer,
+            settledRenderer = settledInitialScrollRenderer,
             targetSavedPage = target.lastReadPage.coerceAtLeast(0)
         )
         if (switchPage.transfersPage) {
@@ -881,7 +955,7 @@ fun PdfViewerScreen(
         switchUiState.requestSwitch(target.key)
         // Flush the current page into the ViewModel session first: switching persists the source
         // attachment's progress from the live session, and the tap may arrive inside the debounce.
-        if (pageCount > 0) {
+        if (pageProgressPersistable) {
             latestOnPageChanged(currentPageIndex, pageCount)
         }
         onSwitchAttachmentWithPage?.invoke(target, pageIndex.coerceAtLeast(0))
@@ -3413,6 +3487,46 @@ private fun pdfReaderAccent(nightInvert: Boolean): Color =
 
 private fun pdfReaderOnAccent(nightInvert: Boolean): Color =
     if (nightInvert) AcademicOnNavyDark else AcademicOnNavyLight
+
+/** Light/dark system-bar icon appearance while the PDF reader is visible and after it leaves. */
+internal data class PdfSystemBarAppearance(
+    val whileReaderVisible: Boolean,
+    val afterReaderLeaves: Boolean
+)
+
+/**
+ * The reader's night-invert surface owns the system-bar icons while it is open; closing it
+ * restores the icon polarity of the active app theme rather than the system configuration.
+ */
+internal fun resolvePdfSystemBarAppearance(
+    nightInvert: Boolean,
+    darkTheme: Boolean
+): PdfSystemBarAppearance = PdfSystemBarAppearance(
+    whileReaderVisible = !nightInvert,
+    afterReaderLeaves = !darkTheme
+)
+
+/**
+ * Keeps system status/navigation bar icons legible against the PDF reader's nightInvert surface,
+ * and restores the app theme's appearance cleanly when closing the reader.
+ */
+@Composable
+internal fun PdfSystemBarAppearanceEffect(nightInvert: Boolean) {
+    val view = LocalView.current
+    val darkTheme = LocalDarkTheme.current
+    val appearance = resolvePdfSystemBarAppearance(nightInvert, darkTheme)
+    DisposableEffect(view, nightInvert, darkTheme) {
+        val controller = view.context.findActivityWindow()?.let {
+            WindowCompat.getInsetsController(it, view)
+        }
+        controller?.isAppearanceLightStatusBars = appearance.whileReaderVisible
+        controller?.isAppearanceLightNavigationBars = appearance.whileReaderVisible
+        onDispose {
+            controller?.isAppearanceLightStatusBars = appearance.afterReaderLeaves
+            controller?.isAppearanceLightNavigationBars = appearance.afterReaderLeaves
+        }
+    }
+}
 
 private fun Context.findActivityWindow(): Window? {
     var current: Context? = this

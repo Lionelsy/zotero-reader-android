@@ -297,8 +297,17 @@ class ConfigBackupDisclosureContractTest {
             signature.contains("configBackupBusy: Boolean = false")
         )
         assertTrue(
+            "the shared busy state must include a config-backup action that outlived its rebuild",
+            settings.contains("val busy = isSyncing || isClearingAllData || configBackupBusy")
+        )
+        val cardCall = blockBetween(
+            settings,
+            "ConfigBackupCard(",
+            "onExport = onExportConfigBackup"
+        )
+        assertTrue(
             "a rebuilt card must not offer a second import or export while the first still runs",
-            settings.contains("enabled = !busy && !configBackupBusy")
+            cardCall.contains("enabled = !busy,")
         )
 
         val card = blockBetween(

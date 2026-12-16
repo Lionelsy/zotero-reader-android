@@ -169,6 +169,7 @@
 
     <!-- Fixed hints shared with the main input area -->
     <string name="viewmodel_clearing_in_progress">Clearing local data. One moment…</string>
+    <string name="viewmodel_config_backup_in_progress">A configuration backup is in progress. Try again after it finishes.</string>
     <string name="viewmodel_config_import_account_mismatch">This backup belongs to a different Zotero account. Local data is only cleared after you confirm; import it again and confirm.</string>
     <string name="viewmodel_detail_selection_loading">Loading the selected item. Try again later.</string>
     <string name="viewmodel_annotation_attachment_unavailable">The PDF for this annotation is unavailable</string>

@@ -750,6 +750,202 @@ class LibraryDatabaseAndQueryStressTest {
         )
     }
 
+    @Test
+    fun persistSyncBatch_clearsMovedNotesTextFromOldParentsFtsRow() = runBlocking {
+        val dao = CursorWindowGuardedLibraryDao()
+        dao.upsertBlocking(
+            items = listOf(
+                ItemEntity(key = "OLD_P", itemType = "journalArticle", title = "Old Parent"),
+                ItemEntity(key = "NEW_P", itemType = "journalArticle", title = "New Parent")
+            ),
+            notes = listOf(
+                NoteEntity(
+                    key = "NOTE_MOVE",
+                    parentItemKey = "OLD_P",
+                    title = "Moving Note",
+                    plainText = "movedword body"
+                ),
+                NoteEntity(
+                    key = "NOTE_STAY",
+                    parentItemKey = "OLD_P",
+                    title = "Staying Note",
+                    plainText = "stayword body"
+                )
+            )
+        )
+        dao.rebuildFtsIndex()
+        val seededOldParent = dao.ftsEntries.first { it.itemKey == "OLD_P" }
+        assertTrue(seededOldParent.notesText.contains("movedword"))
+        assertTrue(seededOldParent.notesText.contains("stayword"))
+
+        dao.persistSyncBatchAndMaintainDerivedState(
+            items = emptyList(),
+            itemKeysForRelations = emptyList(),
+            collectionRefs = emptyList(),
+            tags = emptyList(),
+            attachments = emptyList(),
+            notes = listOf(
+                NoteEntity(
+                    key = "NOTE_MOVE",
+                    parentItemKey = "NEW_P",
+                    title = "Moving Note",
+                    plainText = "movedword body"
+                )
+            ),
+            annotations = emptyList()
+        )
+
+        val oldParentFts = dao.ftsEntries.first { it.itemKey == "OLD_P" }
+        assertFalse(
+            "Moving a note away must clear its text from the old parent's FTS row; got ${oldParentFts.notesText}",
+            oldParentFts.notesText.contains("movedword")
+        )
+        assertTrue(
+            "The old parent's FTS row must still index the note that stayed; got ${oldParentFts.notesText}",
+            oldParentFts.notesText.contains("stayword")
+        )
+        assertTrue(
+            "The new parent's FTS row must index the moved note",
+            dao.ftsEntries.first { it.itemKey == "NEW_P" }.notesText.contains("movedword")
+        )
+    }
+
+    @Test
+    fun persistSyncBatch_clearsMovedNoteTextFromOldParentFtsRowWhenNoteBecomesStandalone() = runBlocking {
+        val dao = CursorWindowGuardedLibraryDao()
+        dao.upsertBlocking(
+            items = listOf(ItemEntity(key = "OLD_P", itemType = "journalArticle", title = "Old Parent")),
+            notes = listOf(
+                NoteEntity(
+                    key = "NOTE_MOVE",
+                    parentItemKey = "OLD_P",
+                    title = "Moving Note",
+                    plainText = "standaloneword body"
+                )
+            )
+        )
+        dao.rebuildFtsIndex()
+        assertTrue(dao.ftsEntries.first { it.itemKey == "OLD_P" }.notesText.contains("standaloneword"))
+
+        dao.persistSyncBatchAndMaintainDerivedState(
+            items = emptyList(),
+            itemKeysForRelations = emptyList(),
+            collectionRefs = emptyList(),
+            tags = emptyList(),
+            attachments = emptyList(),
+            notes = listOf(
+                NoteEntity(
+                    key = "NOTE_MOVE",
+                    parentItemKey = null,
+                    title = "Moving Note",
+                    plainText = "standaloneword body"
+                )
+            ),
+            annotations = emptyList()
+        )
+
+        val oldParentFts = dao.ftsEntries.first { it.itemKey == "OLD_P" }
+        assertFalse(
+            "Moving a note to standalone must clear its text from the old parent's FTS row; got ${oldParentFts.notesText}",
+            oldParentFts.notesText.contains("standaloneword")
+        )
+    }
+
+    @Test
+    fun persistSyncBatch_refreshesOldParentFlagsWhenAttachmentMoves() = runBlocking {
+        val dao = CursorWindowGuardedLibraryDao()
+        dao.persistSyncBatchAndMaintainDerivedState(
+            items = listOf(
+                ItemEntity(key = "OLD_P", itemType = "journalArticle", title = "Old Parent"),
+                ItemEntity(key = "NEW_P", itemType = "journalArticle", title = "New Parent")
+            ),
+            itemKeysForRelations = emptyList(),
+            collectionRefs = emptyList(),
+            tags = emptyList(),
+            attachments = listOf(
+                AttachmentEntity(
+                    key = "ATT_MOVE",
+                    parentItemKey = "OLD_P",
+                    filename = "paper.pdf",
+                    contentType = "application/pdf"
+                )
+            ),
+            notes = emptyList(),
+            annotations = emptyList()
+        )
+        dao.refreshedFlagKeys.clear()
+
+        dao.persistSyncBatchAndMaintainDerivedState(
+            items = emptyList(),
+            itemKeysForRelations = emptyList(),
+            collectionRefs = emptyList(),
+            tags = emptyList(),
+            attachments = listOf(
+                AttachmentEntity(
+                    key = "ATT_MOVE",
+                    parentItemKey = "NEW_P",
+                    filename = "paper.pdf",
+                    contentType = "application/pdf"
+                )
+            ),
+            notes = emptyList(),
+            annotations = emptyList()
+        )
+
+        assertTrue(
+            "Moving an attachment away must refresh the old parent's attachment flags; got ${dao.refreshedFlagKeys}",
+            dao.refreshedFlagKeys.contains("OLD_P")
+        )
+        assertTrue(
+            "The new attachment parent must still be refreshed; got ${dao.refreshedFlagKeys}",
+            dao.refreshedFlagKeys.contains("NEW_P")
+        )
+    }
+
+    @Test
+    fun persistSyncBatch_refreshesOldParentFlagsWhenAttachmentBecomesStandalone() = runBlocking {
+        val dao = CursorWindowGuardedLibraryDao()
+        dao.persistSyncBatchAndMaintainDerivedState(
+            items = listOf(
+                ItemEntity(key = "OLD_P", itemType = "journalArticle", title = "Old Parent")
+            ),
+            itemKeysForRelations = emptyList(),
+            collectionRefs = emptyList(),
+            tags = emptyList(),
+            attachments = listOf(
+                AttachmentEntity(
+                    key = "ATT_MOVE",
+                    parentItemKey = "OLD_P",
+                    filename = "paper.pdf",
+                    contentType = "application/pdf"
+                )
+            ),
+            notes = emptyList(),
+            annotations = emptyList()
+        )
+        dao.refreshedFlagKeys.clear()
+
+        dao.persistSyncBatchAndMaintainDerivedState(
+            items = emptyList(),
+            itemKeysForRelations = emptyList(),
+            collectionRefs = emptyList(),
+            tags = emptyList(),
+            attachments = listOf(
+                AttachmentEntity(
+                    key = "ATT_MOVE",
+                    parentItemKey = null,
+                    filename = "paper.pdf",
+                    contentType = "application/pdf"
+                )
+            ),
+            notes = emptyList(),
+            annotations = emptyList()
+        )
+
+        assertNull(dao.attachments.getValue("ATT_MOVE").parentItemKey)
+        assertEquals(listOf("OLD_P"), dao.refreshedFlagKeys)
+    }
+
     // -------------------------------------------------------------------------
     // Non-Destructive Room Migration v2 -> v3 Contract Tests
     // -------------------------------------------------------------------------
@@ -1692,6 +1888,8 @@ class LibraryDatabaseAndQueryStressTest {
         }
 
         override suspend fun markItemRead(itemKey: String, isRead: Boolean, lastReadAt: Long) = Unit
+
+        override suspend fun toggleItemRead(itemKey: String, lastReadAt: Long): Int = 0
 
         override suspend fun refreshItemAttachmentFlags(itemKey: String) {
             refreshedFlagKeys.add(itemKey)

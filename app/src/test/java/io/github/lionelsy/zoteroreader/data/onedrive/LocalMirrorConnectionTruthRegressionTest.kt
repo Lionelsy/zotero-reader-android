@@ -22,6 +22,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 /**
  * Supplement to [LocalMirrorGrantPolicyTest]: no non-accessible probe result may ever become
@@ -275,7 +276,8 @@ class LocalMirrorConnectionTruthRegressionTest {
         assertEquals("content://picked/tree", plan.persistedPath)
         assertTrue(plan.snackbar is LocalMirrorUpdateSnackbar.Connected)
 
-        // A newer pick while the probe runs supersedes it: no release, no persistence decision.
+        // A newer pick while the probe runs supersedes it: the changed pick's grant is released
+        // and no persistence decision is made.
         val supersedingGate = LocalMirrorProbeGate()
         val oldPick = supersedingGate.begin()
         val supersedingEvents = mutableListOf<String>()
@@ -289,15 +291,88 @@ class LocalMirrorConnectionTruthRegressionTest {
                 supersedingGate.begin()
                 LocalMirrorStatus.SafAccessible("内部存储/Zotero")
             },
-            releaseSafGrant = { supersedingEvents += "release" },
+            releaseSafGrant = { supersedingEvents += "release:$it" },
             isClearing = { true },
             strings = strings
         )
         assertEquals(LocalMirrorProbeOutcome.Superseded, superseded)
         assertEquals(
-            "the stale guard wins over the clearing guard and runs before any decision",
-            listOf("probe"),
+            "the stale guard wins over the clearing guard and still releases the changed pick's grant",
+            listOf("probe", "release:content://picked/tree"),
             supersedingEvents
+        )
+
+        // A superseded re-pick of the already configured folder keeps its live grant.
+        val sameFolderGate = LocalMirrorProbeGate()
+        val sameFolderEvents = mutableListOf<String>()
+        val sameFolderSuperseded = probeLocalMirrorUpdate(
+            gate = sameFolderGate,
+            updateId = sameFolderGate.begin(),
+            requestedPath = "content://configured/tree",
+            previousPath = " content://configured/tree ",
+            probeStatus = {
+                sameFolderEvents += "probe"
+                sameFolderGate.begin()
+                LocalMirrorStatus.SafAccessible("内部存储/Zotero")
+            },
+            releaseSafGrant = { sameFolderEvents += "release:$it" },
+            isClearing = { false },
+            strings = strings
+        )
+        assertEquals(LocalMirrorProbeOutcome.Superseded, sameFolderSuperseded)
+        assertEquals(
+            "re-picking the configured folder must not release its live grant when superseded",
+            listOf("probe"),
+            sameFolderEvents
+        )
+
+        // A probe that throws releases the changed pick's just-taken grant and persists nothing.
+        val failingGate = LocalMirrorProbeGate()
+        val failingEvents = mutableListOf<String>()
+        val failure = runCatching {
+            probeLocalMirrorUpdate(
+                gate = failingGate,
+                updateId = failingGate.begin(),
+                requestedPath = "content://picked/tree",
+                previousPath = "content://old/tree",
+                probeStatus = {
+                    failingEvents += "probe:$it"
+                    throw IOException("probe failed")
+                },
+                releaseSafGrant = { failingEvents += "release:$it" },
+                isClearing = { false },
+                strings = strings
+            )
+        }.exceptionOrNull()
+        assertTrue("the probe exception must still reach the caller", failure is IOException)
+        assertEquals(
+            "a probe failure must release the grant taken for the new SAF folder",
+            listOf("probe:content://picked/tree", "release:content://picked/tree"),
+            failingEvents
+        )
+
+        val directFailureGate = LocalMirrorProbeGate()
+        val directFailureEvents = mutableListOf<String>()
+        val directFailure = runCatching {
+            probeLocalMirrorUpdate(
+                gate = directFailureGate,
+                updateId = directFailureGate.begin(),
+                requestedPath = "/storage/emulated/0/Zotero",
+                previousPath = "content://old/tree",
+                probeStatus = {
+                    directFailureEvents += "probe"
+                    throw IOException("direct probe failed")
+                },
+                releaseSafGrant = { directFailureEvents += "release:$it" },
+                isClearing = { false },
+                strings = strings
+            )
+        }.exceptionOrNull()
+        assertTrue(directFailure is IOException)
+        assertEquals(
+            "a failed direct-folder probe has no SAF grant to release",
+            listOf("probe"),
+            directFailureEvents
         )
 
         // A wipe during the probe releases the just-taken grant and never persists.
@@ -350,6 +425,130 @@ class LocalMirrorConnectionTruthRegressionTest {
         assertEquals(LocalMirrorProbeDecision.Stale, gate.applyDecision(updateId - 1, clearing = true))
         assertEquals(LocalMirrorProbeDecision.AbortAndRelease, gate.applyDecision(updateId, clearing = true))
         assertEquals(LocalMirrorProbeDecision.Apply, gate.applyDecision(updateId, clearing = false))
+    }
+
+    @Test
+    fun aRejectedNewSafFolderReleasesTheGrantJustTakenForIt() = runBlocking {
+        listOf(
+            LocalMirrorStatus.SafPermissionRevoked("内部存储/Zotero"),
+            LocalMirrorStatus.SafUnavailable("内部存储/Zotero")
+        ).forEach { status ->
+            val gate = LocalMirrorProbeGate()
+            val events = mutableListOf<String>()
+            val outcome = probeLocalMirrorUpdate(
+                gate = gate,
+                updateId = gate.begin(),
+                requestedPath = "  content://picked/tree  ",
+                previousPath = "content://configured/tree",
+                probeStatus = {
+                    events += "probe:$it"
+                    status
+                },
+                releaseSafGrant = { events += "release:$it" },
+                isClearing = { false },
+                strings = strings
+            )
+            assertTrue(
+                "$status must still decide so the caller shows the rejection",
+                outcome is LocalMirrorProbeOutcome.Decided
+            )
+            val plan = (outcome as LocalMirrorProbeOutcome.Decided).plan
+            assertNull("a rejected new folder must not be persisted", plan.persistedPath)
+            assertNull("the configured folder keeps its grant", plan.releasePreviousPath)
+            assertTrue(
+                "$status must stay rejected, got ${plan.snackbar}",
+                plan.snackbar is LocalMirrorUpdateSnackbar.Rejected
+            )
+            assertEquals(
+                "$status must release the grant taken for the rejected folder",
+                listOf(
+                    "probe:content://picked/tree",
+                    "release:content://picked/tree"
+                ),
+                events
+            )
+        }
+    }
+
+    @Test
+    fun rePickingTheConfiguredSafFolderRejectedKeepsItsGrant() = runBlocking {
+        val gate = LocalMirrorProbeGate()
+        val releaseEvents = mutableListOf<String>()
+        val outcome = probeLocalMirrorUpdate(
+            gate = gate,
+            updateId = gate.begin(),
+            requestedPath = "content://configured/tree",
+            previousPath = " content://configured/tree ",
+            probeStatus = { LocalMirrorStatus.SafUnavailable("内部存储/Zotero") },
+            releaseSafGrant = { releaseEvents += "release:$it" },
+            isClearing = { false },
+            strings = strings
+        )
+        assertTrue(outcome is LocalMirrorProbeOutcome.Decided)
+        val plan = (outcome as LocalMirrorProbeOutcome.Decided).plan
+        assertNull(plan.persistedPath)
+        assertNull(plan.releasePreviousPath)
+        assertTrue(plan.snackbar is LocalMirrorUpdateSnackbar.Rejected)
+        assertEquals(
+            "re-picking the configured folder must not release its live grant",
+            emptyList<String>(),
+            releaseEvents
+        )
+    }
+
+    @Test
+    fun aRejectedDirectFolderReleasesNoSafGrant() = runBlocking {
+        val gate = LocalMirrorProbeGate()
+        val releaseEvents = mutableListOf<String>()
+        val requested = "/storage/emulated/0/Zotero"
+        val outcome = probeLocalMirrorUpdate(
+            gate = gate,
+            updateId = gate.begin(),
+            requestedPath = requested,
+            previousPath = "content://configured/tree",
+            probeStatus = { LocalMirrorStatus.DirectUnreadable(requested) },
+            releaseSafGrant = { releaseEvents += "release:$it" },
+            isClearing = { false },
+            strings = strings
+        )
+        assertTrue(outcome is LocalMirrorProbeOutcome.Decided)
+        val plan = (outcome as LocalMirrorProbeOutcome.Decided).plan
+        assertNull(plan.persistedPath)
+        assertNull(plan.releasePreviousPath)
+        assertTrue(plan.snackbar is LocalMirrorUpdateSnackbar.Rejected)
+        assertEquals(
+            "a rejected direct folder has no SAF grant to release",
+            emptyList<String>(),
+            releaseEvents
+        )
+    }
+
+    @Test
+    fun theRejectedGrantDecisionReleasesOnlyAChangedSafPick() {
+        assertEquals(
+            "a changed SAF pick gives its just-taken grant back",
+            "content://picked/tree",
+            rejectedSafGrantToRelease("  content://picked/tree  ", "content://configured/tree")
+        )
+        assertEquals(
+            "the scheme check is case-insensitive like the take",
+            "CONTENT://picked/tree",
+            rejectedSafGrantToRelease("CONTENT://picked/tree", "")
+        )
+        assertEquals(
+            "a configured direct path never covers the new SAF pick's grant",
+            "content://picked/tree",
+            rejectedSafGrantToRelease("content://picked/tree", "/storage/emulated/0/Zotero")
+        )
+        assertNull(
+            "re-picking the configured folder keeps its live grant",
+            rejectedSafGrantToRelease("content://configured/tree", " content://configured/tree ")
+        )
+        assertNull(
+            "a direct folder holds no SAF grant",
+            rejectedSafGrantToRelease("/storage/emulated/0/Zotero", "content://configured/tree")
+        )
+        assertNull(rejectedSafGrantToRelease("   ", "content://configured/tree"))
     }
 
     @Test
