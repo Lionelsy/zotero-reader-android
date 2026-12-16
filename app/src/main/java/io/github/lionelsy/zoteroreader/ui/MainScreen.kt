@@ -1548,7 +1548,7 @@ private fun PdfSwitchDownloadOverlay(
 
             Spacer(modifier = Modifier.height(7.dp))
 
-            val progress = dl?.progress
+            val progress = (downloadState as? DownloadState.Downloading)?.progress
             if (progress != null) {
                 LinearProgressIndicator(
                     progress = { progress },
