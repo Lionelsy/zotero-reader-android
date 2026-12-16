@@ -3,6 +3,8 @@ package io.github.lionelsy.zoteroreader.ui.settings
 import android.content.ContentResolver
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupDocumentIo
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupExistingContent
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupTargetUntouchedException
@@ -12,8 +14,10 @@ import java.io.InputStream
 
 /**
  * SAF adapter for [ConfigBackupDocumentIo]: bounded reads through `openInputStream` and a
- * truncating write through `openFileDescriptor("wt")` whose descriptor is fsynced before close.
- * A provider that cannot open `"wt"` is reported as untouched instead of falling back to `"w"`.
+ * truncating write through `openFileDescriptor("wt")` whose regular-file descriptor is fsynced
+ * before close. Stream or pipe backed providers are not fsynced: their descriptors reject
+ * `fsync`, which would turn a completed export into a failed one. A provider that cannot open
+ * `"wt"` is reported as untouched instead of falling back to `"w"`.
  */
 internal class ContentResolverBackupDocumentIo(
     private val resolver: ContentResolver,
@@ -35,11 +39,7 @@ internal class ContentResolverBackupDocumentIo(
         } catch (e: Exception) {
             throw ConfigBackupTargetUntouchedException(e)
         } ?: throw ConfigBackupTargetUntouchedException(IOException())
-        ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
-            output.write(bytes)
-            output.flush()
-            descriptor.fileDescriptor.sync()
-        }
+        writeBackupDescriptor(descriptor, bytes)
     }
 
     override fun readBack(maxBytes: Int): ByteArray =
@@ -75,5 +75,22 @@ internal class ContentResolverBackupDocumentIo(
 
     private companion object {
         const val BUFFER_BYTES = 64 * 1024
+    }
+}
+
+/**
+ * Writes [bytes] through a descriptor opened for truncating writes. Only a regular file descriptor
+ * is fsynced: providers that back a document with a pipe or stream reject `fsync` with
+ * `SyncFailedException`, although all bytes were written.
+ */
+internal fun writeBackupDescriptor(descriptor: ParcelFileDescriptor, bytes: ByteArray) {
+    ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
+        output.write(bytes)
+        output.flush()
+        val fileDescriptor = descriptor.fileDescriptor
+        val mode = runCatching { Os.fstat(fileDescriptor).st_mode }.getOrNull() ?: return
+        if (OsConstants.S_ISREG(mode.toInt())) {
+            fileDescriptor.sync()
+        }
     }
 }
