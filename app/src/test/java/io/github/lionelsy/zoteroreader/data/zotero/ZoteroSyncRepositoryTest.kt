@@ -1769,6 +1769,170 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun syncLibrary_longSuccessBackoffIsRememberedAndBlocksTheNextAttempt() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_LONG_BACKOFF"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(
+            minDelayMs = 10L,
+            baseDelayMs = 10L,
+            maxDelayMs = 100L,
+            maxServerHintSeconds = 5L,
+            minRequestIntervalMs = 0L
+        )
+        var fakeNanos = 0L
+        repo.nanoTime = { fakeNanos }
+
+        server.enqueue(jsonResponse(200, "[]").addHeader("Backoff", "120"))
+        val first = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue(first.isFailure)
+        assertEquals(1, server.requestCount)
+        assertEquals(
+            strings[R.string.data_zotero_sync_cooldown_too_long],
+            dao.getSyncState()!!.lastError
+        )
+
+        // Still well inside the 120s the server asked for: the next attempt must fail fast
+        // without issuing a request, and report the remaining time.
+        fakeNanos += 30_000L * 1_000_000L
+        fakeNow += 30_000L
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val second = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Second attempt must fail during the cooldown: $second", second.isFailure)
+        assertEquals("Cooldown must not issue any request", 1, server.requestCount)
+        val message = second.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Expected remaining cooldown in message, got: $message", message.contains("90"))
+        assertTrue(
+            "Expected the sync-failed prefix, got: $message",
+            message.startsWith(strings.raw(R.string.data_zotero_sync_failed).substringBefore("%1\$s"))
+        )
+        val progress = repo.syncProgress.value
+        assertEquals(SyncStage.ERROR, progress.stage)
+        assertFalse(progress.isRunning)
+        assertEquals(message, progress.message)
+        assertEquals(message, progress.errorMessage)
+        assertEquals(
+            "Early exit must not overwrite the first failure's reason",
+            strings[R.string.data_zotero_sync_cooldown_too_long],
+            dao.getSyncState()!!.lastError
+        )
+
+        // Once the server's requested wait has elapsed the next run is allowed through.
+        fakeNanos += 91_000L * 1_000_000L
+        fakeNow += 91_000L
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val third = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Run after the cooldown must succeed: ${third.exceptionOrNull()}", third.isSuccess)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun syncLibrary_longRetryAfterOn429IsRememberedAndBlocksTheNextAttempt() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_LONG_RETRY_AFTER"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(
+            minDelayMs = 10L,
+            baseDelayMs = 10L,
+            maxDelayMs = 100L,
+            maxServerHintSeconds = 5L,
+            minRequestIntervalMs = 0L
+        )
+        var fakeNanos = 0L
+        repo.nanoTime = { fakeNanos }
+
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, """{"R000": 150}"""))
+        server.enqueue(
+            MockResponse().setResponseCode(429).addHeader("Retry-After", "120").setBody("slow down")
+        )
+
+        val first = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue(first.isFailure)
+        assertEquals(4, server.requestCount)
+        assertEquals(
+            strings[R.string.data_zotero_sync_http_rate_limited],
+            dao.getSyncState()!!.lastError
+        )
+
+        fakeNanos += 10_000L * 1_000_000L
+        fakeNow += 10_000L
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val second = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Second attempt must fail during the cooldown: $second", second.isFailure)
+        assertEquals("Cooldown must not issue any request", 4, server.requestCount)
+        val message = second.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Expected remaining cooldown in message, got: $message", message.contains("110"))
+        assertTrue(
+            "Expected the sync-failed prefix, got: $message",
+            message.startsWith(strings.raw(R.string.data_zotero_sync_failed).substringBefore("%1\$s"))
+        )
+        val progress = repo.syncProgress.value
+        assertEquals(SyncStage.ERROR, progress.stage)
+        assertFalse(progress.isRunning)
+        assertEquals(message, progress.message)
+        assertEquals(message, progress.errorMessage)
+        assertEquals(
+            "Early exit must not overwrite the first failure's reason",
+            strings[R.string.data_zotero_sync_http_rate_limited],
+            dao.getSyncState()!!.lastError
+        )
+
+        fakeNanos += 111_000L * 1_000_000L
+        fakeNow += 111_000L
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val third = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Run after the cooldown must succeed: ${third.exceptionOrNull()}", third.isSuccess)
+        assertEquals(7, server.requestCount)
+    }
+
+    @Test
+    fun syncLibrary_serverHintAtCeilingIsNotRememberedAsLongCooldown() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_BACKOFF_AT_CEILING"
+        prefs.zoteroUserId = "123456"
+        val repo = createRepository(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        repo.retryPolicy = SyncRetryPolicy(
+            minDelayMs = 10L,
+            baseDelayMs = 10L,
+            maxDelayMs = 100L,
+            maxServerHintSeconds = 1L,
+            minRequestIntervalMs = 0L
+        )
+
+        server.enqueue(jsonResponse(150, "[]").addHeader("Backoff", "1"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val first = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("Hint at the ceiling must be accepted: ${first.exceptionOrNull()}", first.isSuccess)
+        assertEquals(3, server.requestCount)
+
+        server.enqueue(jsonResponse(150, "[]"))
+        server.enqueue(emptyDeletedResponse(150))
+        server.enqueue(jsonResponse(150, "{}"))
+
+        val second = repo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue(
+            "Hint at the ceiling must not block the next run: ${second.exceptionOrNull()}",
+            second.isSuccess
+        )
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
     fun syncLibrary_networkFailureMidway_savesCheckpointAndResumesWithoutRefetch() = runBlocking {
         prefs.zoteroApiKey = "RO_KEY_RESUME"
         prefs.zoteroUserId = "123456"
