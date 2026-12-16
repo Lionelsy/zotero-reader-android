@@ -1213,6 +1213,90 @@ internal suspend fun publishOpenedPdfSessionFlow(
 }
 
 /**
+ * Result of the copy-mismatch redownload source selection: the winning result and the label shown
+ * in the reload success/failure copy.
+ */
+internal data class RedownloadSourceOutcome(
+    val result: Result<File>,
+    val sourceLabel: String
+)
+
+/**
+ * Picks the source for "改从 OneDrive 重新下载" without touching Android state: when OneDrive is
+ * configured it is tried first; a non-cancelled OneDrive failure may fall back to a readable
+ * local mirror, while local-only setups never contact OneDrive.
+ */
+internal suspend fun redownloadAttachmentFromSources(
+    attachment: AttachmentEntity,
+    oneDriveSource: Boolean,
+    localSource: Boolean,
+    redownloadFromOneDrive: suspend (AttachmentEntity) -> Result<File>,
+    ensureLocalMirror: suspend (AttachmentEntity) -> Result<File>,
+    strings: AppStrings
+): RedownloadSourceOutcome {
+    if (oneDriveSource) {
+        val remoteResult = redownloadFromOneDrive(attachment)
+        val remoteFailure = remoteResult.exceptionOrNull()
+        if (remoteResult.isSuccess) {
+            return RedownloadSourceOutcome(remoteResult, "OneDrive")
+        }
+        if (localSource && remoteFailure !is CancellationException) {
+            val localResult = ensureLocalMirror(attachment)
+            if (localResult.isSuccess) {
+                return RedownloadSourceOutcome(
+                    localResult,
+                    strings[R.string.viewmodel_attachment_source_local_folder]
+                )
+            }
+        }
+        return RedownloadSourceOutcome(remoteResult, "OneDrive")
+    }
+    val localResult = ensureLocalMirror(attachment)
+    return RedownloadSourceOutcome(
+        localResult,
+        strings[R.string.viewmodel_attachment_source_local_folder_mirror]
+    )
+}
+
+/**
+ * Completes a copy-mismatch redownload. Seam scaffold with the existing behavior: an unsuccessful
+ * result is reported through [reportFailure] (unless cancelled or stale), while the success path
+ * does not publish an opened session yet.
+ */
+@Suppress("UNUSED_PARAMETER")
+internal suspend fun completeMismatchRedownload(
+    redownload: suspend () -> RedownloadSourceOutcome,
+    isStaleEpoch: () -> Boolean,
+    readerCoordinator: ReaderRequestCoordinator,
+    request: ReaderRequestCoordinator.Request,
+    publishOpened: (File) -> Unit,
+    reportFailure: (String, Throwable) -> Unit
+) {
+    val outcome = redownload()
+    outcome.result.onFailure { error ->
+        if (error !is CancellationException && !isStaleEpoch()) {
+            reportFailure(outcome.sourceLabel, error)
+        }
+    }
+}
+
+/** Session for a fresh reader open after the copy-mismatch redownload, keeping its target page. */
+internal fun openedPdfSessionAfterMismatchRedownload(
+    prompt: LocalCopyMismatchPrompt,
+    freshAttachment: AttachmentEntity,
+    filePath: String,
+    alternateAttachments: List<AttachmentEntity>,
+    showTwoPageSpread: Boolean
+): PdfDocumentSession = openedPdfSession(
+    item = prompt.item,
+    attachment = freshAttachment,
+    filePath = filePath,
+    alternateAttachments = alternateAttachments,
+    landingPage = prompt.initialPageOverride,
+    showTwoPageSpread = showTwoPageSpread
+)
+
+/**
  * Where an open still in flight will land. A second request for the same attachment does not
  * restart that open (see [ReaderRequestCoordinator.inFlightFor]); one that names a page (an
  * annotation's "定位") only refines this value, so the reader lands on the annotation instead of on
