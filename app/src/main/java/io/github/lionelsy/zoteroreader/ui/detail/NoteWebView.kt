@@ -72,6 +72,8 @@ import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -125,21 +127,50 @@ fun NoteWebView(
     val latestOpenUrl = rememberUpdatedState(onOpenExternalUrl)
     val latestOverflowCallback = rememberUpdatedState(onCompactOverflowChanged)
     val strings = rememberAppStrings()
-    val styledDocument = remember(htmlContent, isDark, isCompactPreview, usePaperBackground, strings) {
-        buildEditorialNoteHtml(
-            rawHtml = htmlContent,
-            isDarkTheme = isDark,
-            isCompactPreview = isCompactPreview,
-            usePaperBackground = usePaperBackground,
-            strings = strings
-        )
+    val renderKey = noteRenderKeyFor(
+        rawHtml = htmlContent,
+        isDarkTheme = isDark,
+        isCompactPreview = isCompactPreview,
+        usePaperBackground = usePaperBackground,
+        strings = strings
+    )
+    val renderCache = remember { NoteDocumentCache() }
+    val renderCoordinator = remember { NoteRenderCoordinator(renderCache) }
+    val renderStart = remember(renderKey) { renderCoordinator.begin(renderKey) }
+    var lastReadyDocument by remember { mutableStateOf<Ready?>(null) }
+    var lastDisplayedHtml by remember { mutableStateOf<String?>(null) }
+    val loadingPlaceholderHtml = remember(isDark, isCompactPreview, usePaperBackground) {
+        buildNoteLoadingPlaceholderHtml(isDark, isCompactPreview, usePaperBackground)
+    }
+    val styledDocument = when (renderStart) {
+        is Ready -> renderStart.html
+        is Loading -> renderCoordinator.currentDocument(lastReadyDocument, renderKey)
+            ?: lastDisplayedHtml
+            ?: loadingPlaceholderHtml
+    }
+    LaunchedEffect(renderKey, renderStart) {
+        when (val start = renderStart) {
+            is Ready -> {
+                lastReadyDocument = start
+                lastDisplayedHtml = start.html
+            }
+            is Loading -> {
+                val rendered = withContext(Dispatchers.Default) {
+                    renderNoteDocument(renderKey)
+                }
+                if (renderCoordinator.commit(start.token, renderKey, rendered)) {
+                    lastReadyDocument = Ready(renderKey, rendered)
+                    lastDisplayedHtml = rendered
+                }
+            }
+        }
     }
 
     var webViewInitFailed by remember { mutableStateOf(false) }
     // Retries are capped so a renderer that dies on every rebuild cannot loop. The generation
     // counter is part of the AndroidView key: it makes a rebuild happen even when the failure
     // state and the document are unchanged.
-    var retryAttemptsUsed by remember { mutableIntStateOf(0) }
+    var retryState by remember { mutableStateOf(NoteWebViewRetryState()) }
     var rebuildGeneration by remember { mutableIntStateOf(0) }
 
     // For inline compact previews inside LazyColumn, auto-size tightly to rendered content height
@@ -172,9 +203,9 @@ fun NoteWebView(
             rawHtml = htmlContent,
             isCompactPreview = isCompactPreview,
             usePaperBackground = usePaperBackground,
-            retryPlan = noteWebViewRetryPlan(retryAttemptsUsed),
+            retryPlan = retryState.plan,
             onRetry = {
-                retryAttemptsUsed += 1
+                retryState = retryState.afterRetryRequested()
                 rebuildGeneration += 1
                 webViewInitFailed = false
             },
@@ -278,22 +309,33 @@ fun NoteWebView(
                                 request: WebResourceRequest?
                             ): Boolean {
                                 val url = request?.url?.toString().orEmpty()
-                                // Require an explicit user gesture so <meta http-equiv="refresh"> or any
-                                // automated redirect can never silently launch the external browser.
-                                if (shouldOpenNoteLinkExternally(request?.hasGesture() == true, url)) {
-                                    latestOpenUrl.value(url)
+                                return when (noteLinkNavigationFor(request?.hasGesture() == true, url)) {
+                                    NoteLinkNavigation.ALLOW_IN_PAGE_ANCHOR -> false
+                                    NoteLinkNavigation.OPEN_EXTERNAL -> {
+                                        latestOpenUrl.value(url)
+                                        true
+                                    }
+                                    NoteLinkNavigation.BLOCK -> true
                                 }
-                                // Never navigate away inside the note WebView.
-                                return true
                             }
 
                             @Deprecated("Deprecated in Java")
                             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                                return true
+                                return when (noteLinkNavigationFor(hasGesture = false, rawUrl = url)) {
+                                    NoteLinkNavigation.ALLOW_IN_PAGE_ANCHOR -> false
+                                    NoteLinkNavigation.OPEN_EXTERNAL,
+                                    NoteLinkNavigation.BLOCK -> true
+                                }
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
+                                // A finished page clears the crash marker only; it must not
+                                // restore the retry budget, or a renderer that finishes and then
+                                // crashes on every rebuild could retry forever.
+                                if (!holder.isReleased) {
+                                    retryState = retryState.afterPageFinished()
+                                }
                                 if (isCompactPreview && view != null && !holder.isReleased) {
                                     holder.pendingMeasureRunnable?.let { view.removeCallbacks(it) }
                                     val measureHeight = Runnable {
@@ -338,6 +380,7 @@ fun NoteWebView(
                                     view?.removeCallbacks(runnable)
                                 }
                                 holder.pendingMeasureRunnable = null
+                                retryState = retryState.afterRenderProcessGone()
                                 webViewInitFailed = true
                                 return true
                             }
@@ -521,6 +564,28 @@ internal fun noteWebViewRetryPlan(attemptsUsed: Int): NoteWebViewRetryPlan {
     }
 }
 
+/**
+ * Retry state for one [NoteWebView] instance. Every retry spends the capped budget; a page that
+ * finishes after a crash or init retry only clears the recovery marker, so a renderer that
+ * finishes and then crashes on every rebuild still stops at the cap.
+ */
+internal data class NoteWebViewRetryState(
+    val retryAttemptsUsed: Int = 0,
+    val awaitingRenderRecovery: Boolean = false
+) {
+    val plan: NoteWebViewRetryPlan
+        get() = noteWebViewRetryPlan(retryAttemptsUsed)
+
+    fun afterRetryRequested(): NoteWebViewRetryState =
+        copy(retryAttemptsUsed = retryAttemptsUsed.coerceAtLeast(0) + 1)
+
+    fun afterRenderProcessGone(): NoteWebViewRetryState =
+        copy(awaitingRenderRecovery = true)
+
+    fun afterPageFinished(): NoteWebViewRetryState =
+        if (awaitingRenderRecovery) copy(awaitingRenderRecovery = false) else this
+}
+
 @Composable
 private fun NotePlainTextFallbackView(
     rawHtml: String,
@@ -612,9 +677,7 @@ private fun NotePlainTextFallbackView(
 
 private const val NOTE_BASE_URL = "https://zoterood.local/"
 private const val NOTE_SYNTHETIC_HOST = "zoterood.local"
-private const val MAX_NOTE_HTML_SANITIZE_CHARS = 1_048_576
-private const val MAX_FALLBACK_PLAIN_CHARS = 200_000
-private const val MAX_SANITIZE_PASSES = 6
+private const val MAX_NOTE_LINK_URL_CHARS = 4096
 
 /**
  * Bounds for [noteWebViewTextZoomPercent]. Android's accessibility font scale tops out at 2.0
@@ -795,6 +858,51 @@ internal fun shouldAllowNoteSubresource(urlString: String?, isForMainFrame: Bool
 internal fun shouldOpenNoteLinkExternally(hasGesture: Boolean, rawUrl: String?): Boolean =
     hasGesture && isSafeNoteExternalNavigationUrl(rawUrl)
 
+/** Action chosen for a navigation request originating from the note WebView. */
+internal enum class NoteLinkNavigation {
+    ALLOW_IN_PAGE_ANCHOR,
+    OPEN_EXTERNAL,
+    BLOCK
+}
+
+/**
+ * Returns the normalized in-page fragment (`#name`) when [rawUrl] is either a raw fragment or the
+ * exact same-origin absolute form `https://zoterood.local/#name`. Only the root path is accepted
+ * and no query, userinfo, or port is permitted. Returns null for everything else.
+ */
+internal fun noteInPageAnchorFragment(rawUrl: String?): String? {
+    val url = rawUrl ?: return null
+    if (url.isEmpty() || url.length > MAX_NOTE_LINK_URL_CHARS) return null
+    if (url.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return null
+    if (url.startsWith("#")) {
+        return url.takeIf { isSafeNoteInPageAnchorFragment(it) }
+    }
+    if (!url.startsWith("https://", ignoreCase = true)) return null
+    val rest = url.substring(8)
+    val slash = rest.indexOf('/')
+    if (slash <= 0) return null
+    val authority = rest.substring(0, slash)
+    if (!authority.equals(NOTE_SYNTHETIC_HOST, ignoreCase = true)) return null
+    val pathAndFragment = rest.substring(slash)
+    if (!pathAndFragment.startsWith("/#")) return null
+    val fragment = pathAndFragment.substring(1)
+    return fragment.takeIf { isSafeNoteInPageAnchorFragment(it) }
+}
+
+internal fun isSafeNoteInPageAnchorNavigation(url: String?): Boolean =
+    noteInPageAnchorFragment(url) != null
+
+/**
+ * Chooses the WebView behavior for a link: same-document fragments stay inside the note without
+ * requiring a gesture (they trigger no network); external links still need both a gesture and a
+ * safe URL; everything else is blocked.
+ */
+internal fun noteLinkNavigationFor(hasGesture: Boolean, rawUrl: String?): NoteLinkNavigation = when {
+    isSafeNoteInPageAnchorNavigation(rawUrl) -> NoteLinkNavigation.ALLOW_IN_PAGE_ANCHOR
+    shouldOpenNoteLinkExternally(hasGesture, rawUrl) -> NoteLinkNavigation.OPEN_EXTERNAL
+    else -> NoteLinkNavigation.BLOCK
+}
+
 /**
  * Validates that a user-tapped link inside a note is a real external `http://` / `https://` URL
  * or a safe `mailto:` link (never the synthetic `zoterood.local` host, never embedded credentials,
@@ -953,376 +1061,7 @@ fun FullScreenNoteReader(
     }
 }
 
-private val HTML_COMMENT_REGEX = Regex("""<!--[\s\S]*?-->""")
-private val DANGEROUS_BLOCK_REGEX = Regex(
-    """<(script|style|iframe|object|embed|applet|frame|frameset|noscript|template|svg|math|title|head|canvas|video|audio|dialog|textarea|select|option|optgroup|button)\b[^>]*>[\s\S]*?</\1\s*>""",
-    RegexOption.IGNORE_CASE
-)
-private val DANGEROUS_TAG_REGEX = Regex(
-    """</?(script|style|iframe|object|embed|applet|frame|frameset|form|input|button|textarea|select|option|optgroup|meta|link|base|noscript|template|svg|math|title|head|canvas|video|audio|source|track|dialog|map|area|param)\b[^>]*>""",
-    RegexOption.IGNORE_CASE
-)
-private val UNCLOSED_DANGEROUS_TAG_REGEX = Regex(
-    """<(script|style|iframe|object|embed|form|meta|link|base|svg)\b[^<>]*$""",
-    RegexOption.IGNORE_CASE
-)
-private val CSS_IMPORT_REGEX = Regex("""@import\b[^;]*;?""", RegexOption.IGNORE_CASE)
-private val CSS_REMOTE_URL_REGEX = Regex("""url\(\s*['"]?\s*(?:https?:|//|file:|content:|javascript:)[^)]*\)""", RegexOption.IGNORE_CASE)
-private val INLINE_EVENT_REGEX = Regex("""(?<=[\s/])on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", RegexOption.IGNORE_CASE)
-private val DANGEROUS_ATTR_REGEX = Regex(
-    """(?<=[\s/])(?:srcdoc|formaction|xlink:href|action|background|poster|ping|dynsrc|lowsrc|srcset)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
-    RegexOption.IGNORE_CASE
-)
-private val HREF_ATTR_REGEX = Regex(
-    """(?<=[\s/])href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
-    RegexOption.IGNORE_CASE
-)
-private val SRC_ATTR_REGEX = Regex(
-    """(?<=[\s/])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
-    RegexOption.IGNORE_CASE
-)
-private val STYLE_ATTR_REGEX = Regex(
-    """(?<=[\s/])style\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
-    RegexOption.IGNORE_CASE
-)
-private val SAFE_CSS_VALUE_REGEX = Regex("""^[A-Za-z0-9#%.,()\s-]+$""")
-private val UNSAFE_CSS_TOKEN_REGEX = Regex("""(?:url|expression|import|behavior|javascript|vbscript)""", RegexOption.IGNORE_CASE)
-private val ALLOWED_INLINE_STYLE_PROPERTIES = setOf(
-    "color",
-    "background-color",
-    "font-weight",
-    "font-style",
-    "text-decoration",
-    "text-decoration-line",
-    "text-align",
-    "font-size",
-    "vertical-align",
-    // Table / block fidelity: these are inert layout declarations (no positioning, no external
-    // resources). Zotero table cells frequently carry border/padding/white-space inline styles.
-    "border",
-    "border-collapse",
-    "border-color",
-    "border-style",
-    "border-width",
-    "padding",
-    "padding-left",
-    "padding-right",
-    "padding-top",
-    "padding-bottom",
-    "margin",
-    "margin-left",
-    "margin-right",
-    "margin-top",
-    "margin-bottom",
-    "white-space",
-    "word-break",
-    "line-height",
-    "text-indent"
-)
-private const val MAX_INLINE_STYLE_VALUE_CHARS = 80
-
-// A real tag segment; quoted attribute values may themselves contain `>`. Text such as
-// "a < b and action = c > d" is deliberately left alone (see isRealHtmlTag).
-private val HTML_TAG_SEGMENT_REGEX = Regex("""<(?:[^>"']|"[^"]*"|'[^']*')*>""")
-private val RGB_COLOR_REGEX = Regex(
-    """rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*(?:0|1|0?\.\d+)\s*)?\)""",
-    RegexOption.IGNORE_CASE
-)
-private val HEX_COLOR_REGEX = Regex("""#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})""")
-
-private const val DARK_THEME_MIN_READABLE_TEXT_LUMINANCE = 0.32
-private const val DARK_THEME_LIGHT_BACKGROUND_LUMINANCE = 0.55
-private const val DARK_THEME_NEUTRAL_BACKGROUND_LUMINANCE = 0.78
-private const val DARK_THEME_MAX_NEUTRAL_CHROMA = 0.08
-private const val DARK_THEME_DARK_BACKGROUND_LUMINANCE = 0.22
-private const val DARK_THEME_FORCED_TEXT_COLOR = "#181A1F"
-private const val DARK_THEME_FORCED_LIGHT_TEXT_COLOR = "#F5F7FA"
-
 private val HTML_TAG_STRIP_REGEX = Regex("""<[^>]+>""")
-private val NUMERIC_CHAR_ENTITY_REGEX = Regex("""&#(?:x([0-9a-fA-F]+)|(\d+));?""")
-
-/**
- * Filters an inline `style="..."` value against a strict property & syntax allowlist so Zotero
- * highlights (`color`, `background-color`, `font-weight`, table borders/padding, etc.) remain
- * intact while CSS tracking (`url(...)`), `expression(...)`, and clickjacking (`position:fixed`,
- * `z-index`, `opacity`) are stripped.
- *
- * When [darkTheme] is true, near-black author text is dropped (it would be invisible on the dark
- * note surface) and light backgrounds keep their tint but force dark text, so Zotero highlight
- * colors survive instead of turning into blank-looking prose.
- */
-internal fun filterSafeInlineStyle(rawStyle: String, darkTheme: Boolean = false): String {
-    if (rawStyle.isBlank()) return ""
-    val decoded = decodeMinimalEntities(rawStyle)
-        .replace("\u0000", "")
-        .replace(CSS_IMPORT_REGEX, "")
-        .replace(CSS_REMOTE_URL_REGEX, "none")
-    val kept = LinkedHashMap<String, String>()
-    for (declaration in decoded.split(';')) {
-        val colonIdx = declaration.indexOf(':')
-        if (colonIdx <= 0) continue
-        val prop = declaration.substring(0, colonIdx).trim().lowercase(Locale.US)
-        if (prop !in ALLOWED_INLINE_STYLE_PROPERTIES) continue
-        val value = declaration.substring(colonIdx + 1).trim()
-        if (value.isEmpty() || value.length > MAX_INLINE_STYLE_VALUE_CHARS) continue
-        if (!SAFE_CSS_VALUE_REGEX.matches(value)) continue
-        if (UNSAFE_CSS_TOKEN_REGEX.containsMatchIn(value)) continue
-        kept[prop] = value
-    }
-    if (darkTheme) applyDarkThemeContrast(kept)
-    if (kept.isEmpty()) return ""
-    return kept.entries.joinToString(";") { "${it.key}:${it.value}" }
-}
-
-private data class CssRgb(val red: Int, val green: Int, val blue: Int) {
-    /** Perceived luminance in 0..1 (sRGB-weighted, sufficient for contrast decisions). */
-    val luminance: Double
-        get() = (0.299 * red + 0.587 * green + 0.114 * blue) / 255.0
-
-    /** Max-minus-min channel spread; near 0 for white/grey/black. */
-    val chroma: Double
-        get() = (maxOf(red, green, blue) - minOf(red, green, blue)) / 255.0
-}
-
-private fun parseCssColor(raw: String): CssRgb? {
-    val value = raw.trim()
-    RGB_COLOR_REGEX.matchEntire(value)?.let { match ->
-        val red = match.groupValues[1].toIntOrNull() ?: return null
-        val green = match.groupValues[2].toIntOrNull() ?: return null
-        val blue = match.groupValues[3].toIntOrNull() ?: return null
-        return if (red in 0..255 && green in 0..255 && blue in 0..255) {
-            CssRgb(red, green, blue)
-        } else {
-            null
-        }
-    }
-    HEX_COLOR_REGEX.matchEntire(value)?.let { match ->
-        val hex = match.groupValues[1]
-        return when (hex.length) {
-            3 -> CssRgb(
-                red = hex[0].digitToInt(16) * 17,
-                green = hex[1].digitToInt(16) * 17,
-                blue = hex[2].digitToInt(16) * 17
-            )
-            6 -> CssRgb(
-                red = hex.substring(0, 2).toIntOrNull(16) ?: return null,
-                green = hex.substring(2, 4).toIntOrNull(16) ?: return null,
-                blue = hex.substring(4, 6).toIntOrNull(16) ?: return null
-            )
-            else -> null
-        }
-    }
-    return when (value.lowercase(Locale.US)) {
-        "white" -> CssRgb(255, 255, 255)
-        "black" -> CssRgb(0, 0, 0)
-        "yellow" -> CssRgb(255, 212, 0)
-        else -> null
-    }
-}
-
-/**
- * Repairs author colors that only make sense on a white page:
- * - pale/neutral backgrounds (white, light grey) are dropped so the dark surface shows through;
- * - colored pale highlights (Zotero yellow/pink/green) are kept with forced dark text;
- * - near-black text without a light background is dropped so the theme text color applies;
- * - near-black text on a near-black background is flipped to light text.
- */
-private fun applyDarkThemeContrast(declarations: MutableMap<String, String>) {
-    val background = declarations["background-color"]?.let(::parseCssColor)
-    val foreground = declarations["color"]?.let(::parseCssColor)
-    when {
-        background != null && background.luminance >= DARK_THEME_LIGHT_BACKGROUND_LUMINANCE -> {
-            val isNeutralLight = background.chroma <= DARK_THEME_MAX_NEUTRAL_CHROMA &&
-                background.luminance >= DARK_THEME_NEUTRAL_BACKGROUND_LUMINANCE
-            if (isNeutralLight) {
-                declarations.remove("background-color")
-                if (foreground != null &&
-                    foreground.luminance < DARK_THEME_MIN_READABLE_TEXT_LUMINANCE
-                ) {
-                    declarations.remove("color")
-                }
-            } else {
-                declarations["color"] = DARK_THEME_FORCED_TEXT_COLOR
-            }
-        }
-        background != null &&
-            background.luminance <= DARK_THEME_DARK_BACKGROUND_LUMINANCE &&
-            foreground != null &&
-            foreground.luminance < DARK_THEME_MIN_READABLE_TEXT_LUMINANCE -> {
-            declarations["color"] = DARK_THEME_FORCED_LIGHT_TEXT_COLOR
-        }
-        foreground != null && foreground.luminance < DARK_THEME_MIN_READABLE_TEXT_LUMINANCE -> {
-            declarations.remove("color")
-        }
-    }
-}
-
-/**
- * Multi-pass convergent HTML sanitizer for Zotero academic notes.
- * Converges up to [MAX_SANITIZE_PASSES] iterations so nested obfuscations such as
- * `<scr<script></script>ipt>` or `<me<script></script>ta http-equiv="refresh">` cannot reassemble.
- *
- * Attribute-level filtering runs only inside real tag segments; text nodes are never rewritten, so
- * prose such as `action = verify` or `background = none` is not mistaken for markup. When
- * [darkTheme] is true, inline colors are additionally contrast-checked for the dark note surface.
- */
-internal fun sanitizeNoteHtml(
-    rawHtml: String,
-    darkTheme: Boolean = false,
-    strings: AppStrings
-): String {
-    if (rawHtml.isEmpty()) return ""
-    if (rawHtml.length > MAX_NOTE_HTML_SANITIZE_CHARS) {
-        val snippet = rawHtml.take(MAX_FALLBACK_PLAIN_CHARS)
-        return strings.format(
-            R.string.reader_note_web_view_oversized_plain_text_html,
-            escapeHtml(snippet)
-        )
-    }
-
-    var current = rawHtml.replace("\u0000", "")
-    repeat(MAX_SANITIZE_PASSES) {
-        val next = current
-            .replace(HTML_COMMENT_REGEX, "")
-            .replace(DANGEROUS_BLOCK_REGEX, "")
-            .replace(DANGEROUS_TAG_REGEX, "")
-            .replace(UNCLOSED_DANGEROUS_TAG_REGEX, "")
-            .let { sanitizeTagAttributes(it, darkTheme) }
-
-        if (next == current) return current
-        current = next
-    }
-    return current
-}
-
-/**
- * Applies attribute, URL and inline-CSS filtering to tag segments only. Text between tags is
- * copied verbatim (Zotero notes routinely contain formulas, code and prose that resemble markup).
- */
-internal fun sanitizeTagAttributes(html: String, darkTheme: Boolean): String {
-    if (html.indexOf('<') < 0) return html
-    val output = StringBuilder(html.length)
-    var cursor = 0
-    for (match in HTML_TAG_SEGMENT_REGEX.findAll(html)) {
-        if (match.range.first > cursor) {
-            output.append(html, cursor, match.range.first)
-        }
-        val segment = match.value
-        output.append(if (isRealHtmlTag(segment)) sanitizeTagSegment(segment, darkTheme) else segment)
-        cursor = match.range.last + 1
-    }
-    if (cursor < html.length) {
-        output.append(html, cursor, html.length)
-    }
-    return output.toString()
-}
-
-private fun isRealHtmlTag(segment: String): Boolean {
-    if (segment.length < 3 || segment[0] != '<') return false
-    var index = 1
-    if (segment[index] == '/') index++
-    if (index >= segment.length) return false
-    val first = segment[index]
-    return (first in 'a'..'z') || (first in 'A'..'Z')
-}
-
-private fun sanitizeTagSegment(tag: String, darkTheme: Boolean): String {
-    return tag
-        .replace(INLINE_EVENT_REGEX, "")
-        .replace(DANGEROUS_ATTR_REGEX, "")
-        .replace(HREF_ATTR_REGEX) { match ->
-            val rawHref = match.groupValues[1].ifEmpty {
-                match.groupValues[2].ifEmpty { match.groupValues[3] }
-            }
-            val safeHref = normalizedAllowedNoteHref(rawHref)
-            if (safeHref != null) {
-                "href=\"${escapeAttrValue(safeHref)}\""
-            } else {
-                ""
-            }
-        }
-        .replace(SRC_ATTR_REGEX) { match ->
-            val rawSrc = match.groupValues[1].ifEmpty {
-                match.groupValues[2].ifEmpty { match.groupValues[3] }
-            }
-            if (isAllowedInlineImageSrc(rawSrc)) {
-                "src=\"${escapeAttrValue(rawSrc.trim())}\""
-            } else {
-                ""
-            }
-        }
-        .replace(STYLE_ATTR_REGEX) { match ->
-            val rawStyle = match.groupValues[1].ifEmpty {
-                match.groupValues[2].ifEmpty { match.groupValues[3] }
-            }
-            val filtered = filterSafeInlineStyle(rawStyle, darkTheme)
-            if (filtered.isNotEmpty()) "style=\"$filtered\"" else ""
-        }
-}
-
-/**
- * Returns the href to store for [rawHref], or null when the click gate would reject it.
- *
- * The stored value is the normalized one, not the raw attribute: whitespace is removed before
- * validation, and writing the raw value would leave a link that passed here but that
- * [isSafeNoteExternalNavigationUrl] rejects when tapped. A `mailto:` is returned as the opener's
- * normalized form, so what the note displays is exactly what the mail intent receives.
- */
-private fun normalizedAllowedNoteHref(rawHref: String): String? {
-    val normalized = decodeMinimalEntities(rawHref)
-        .filterNot { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
-    if (normalized.isEmpty() || normalized.length > 4096) return null
-    val lower = normalized.lowercase(Locale.US)
-    return when {
-        lower.startsWith("https://") || lower.startsWith("http://") ->
-            normalized.takeIf { isSafeNoteExternalNavigationUrl(it) }
-        lower.startsWith("mailto:") -> ExternalPdfOpener.normalizeSafeMailtoUrl(normalized)
-        else -> null
-    }
-}
-
-private fun isAllowedInlineImageSrc(rawSrc: String): Boolean {
-    val normalized = decodeMinimalEntities(rawSrc)
-        .filterNot { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
-    if (normalized.isEmpty()) return false
-    val lower = normalized.lowercase(Locale.US)
-    if (!lower.startsWith("data:image/")) return false
-    if (lower.startsWith("data:image/svg")) return false
-    return true
-}
-
-private fun decodeMinimalEntities(input: String): String {
-    if (!input.contains('&')) return input
-    val withNamed = input
-        .replace("&colon;", ":", ignoreCase = true)
-        .replace("&tab;", "\t", ignoreCase = true)
-        .replace("&newline;", "\n", ignoreCase = true)
-        .replace("&amp;", "&", ignoreCase = true)
-        .replace("&quot;", "\"", ignoreCase = true)
-        .replace("&#39;", "'", ignoreCase = true)
-        .replace("&apos;", "'", ignoreCase = true)
-    return NUMERIC_CHAR_ENTITY_REGEX.replace(withNamed) { match ->
-        val hex = match.groupValues[1]
-        val dec = match.groupValues[2]
-        val codePoint = when {
-            hex.isNotEmpty() -> hex.toIntOrNull(16)
-            dec.isNotEmpty() -> dec.toIntOrNull(10)
-            else -> null
-        }
-        if (codePoint != null && codePoint in 1..0x10FFFF && Character.isValidCodePoint(codePoint)) {
-            String(Character.toChars(codePoint))
-        } else {
-            ""
-        }
-    }
-}
-
-private fun escapeAttrValue(value: String): String {
-    return value
-        .replace("\"", "&quot;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-}
 
 internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): String {
     val visibleHtml = rawHtml.take(MAX_FALLBACK_PLAIN_CHARS)
