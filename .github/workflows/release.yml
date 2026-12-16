@@ -69,7 +69,7 @@ jobs:
           echo "Tag ${GITHUB_REF_NAME} matches versionName ${version_name}."
 
       # A checkout that loses mode bits would fail with "Permission denied" on ./gradlew;
-      # docker-build.sh applies the same guard (docker-build.sh:40-43).
+      # docker-build.sh applies the same exec-bit guard.
       - name: Ensure Gradle Wrapper is executable
         run: chmod +x ./gradlew
 

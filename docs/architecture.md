@@ -48,7 +48,7 @@ SAF 镜像 / Microsoft Graph ──► files/pdf_cache/<附件Key>/ ──► Pd
 
 - `executeWithRetry` 处理 429/500/502/503/504 与网络 I/O；`Retry-After`/`Backoff` 优先于本地指数退避。默认最多 6 次重试、单次逻辑请求 180 秒预算；服务端提示超过 60 秒时直接失败，不会把等待缩短后再提前请求。成功响应上的 `Backoff` 也会被遵守，过长同样失败。请求之间保持最小间隔，并严格串行。
 - 失败不会回滚已提交的批次。增量同步的进度是检查点，重启后从已保存水位继续。
-- “重新拉取全部”的批次不推进水位，进度不是检查点；它失败后重试从版本 0 开始。失败提示会明说这一点。仓库还把“这次失败属于全量重拉”写到偏好里，错误文字写成功后才写这条记录，所以进程重启后错误条上的“重试”仍会重放全量。
+- “重新拉取全部”从版本 0 重放 collections、`/deleted` 和条目，但不重置、也不后退已有水位：开始时把已有的 `libraryVersion` 当作检查点公式中的 `floor`，批次仍按 `max(floor, min(下一个未持久化版本 - 1, 本轮上限))` 计算并单调合并，同时受解析失败上限约束。未处理剩余记录的版本都不高于 `floor` 时水位停在 `floor`；下一批版本高于 `floor` 或处理到末尾时检查点继续上升；成功结束时最终水位可以升到本轮 `min(LMV(/deleted), LMV(/items))`。失败不回滚已提交批次推进过的水位，但它的进度不是可续跑的检查点，失败后重试仍从版本 0 重放全量，失败提示会明说这一点。仓库还把“这次失败属于全量重拉”写到偏好里，错误文字写成功后才写这条记录，所以进程重启后错误条上的“重试”仍会重放全量。
 - 一次未完成的全量重拉不会自己消失：之后的普通同步成功后，错误文字会换成不带原因和计数的“重新拉取尚未完成”，用户必须在列表错误条上点“放弃重拉”才能清除提醒；已写入的内容不回退。这条记录也会在全量重拉重试成功、换 Zotero 账号、导入另一账号的配置备份清库和“清除全部数据”时清除；普通同步成功则保留。
 
 ### 2.4 换账号与界面读路径
@@ -79,7 +79,7 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 ### 2.7 笔记渲染
 
-笔记从同步写入的 `notes.htmlContent` 到显示，最后一环由 `NoteWebView` 完成：它在关闭 JavaScript、拦截远程子资源的前提下渲染，详情页、PDF 分屏和「全部笔记」共用它。三条与用户可见行为有关的规则：
+笔记从同步写入的 `notes.htmlContent` 到显示有两条路径。详情页的 `EmbeddedNoteCard` 是 Compose 纯文本预览，不是 WebView：它只使用 `NoteSummaryRow.previewText`（`LibraryDao` 对 `notes.plainText` 的 `SUBSTR(..., 1, 500)` 投影，不读取 `htmlContent`）；折叠时显示前 480 字符并压缩空白、最多 3 行，展开时显示去掉首尾空白的纯文本（空白时显示无预览文案）、最多 12 行，再由「全屏」按钮打开完整阅读器。完整 HTML 渲染由 `NoteWebView` 完成：它在关闭 JavaScript、拦截远程子资源的前提下渲染，只用于全屏笔记阅读器 `FullScreenNoteReader`（详情页和「全部笔记」都会打开它）以及 PDF 阅读器的分屏笔记栏（点「展开正文」后）。三条与用户可见行为有关的规则：
 
 - **超大笔记的提示。** `ZoteroJsonParser` 在笔记超过约 1 MB 时先移除内嵌 base64 图片，仍然超限再按 UTF-8 字节截断尾部。两种情况下写进 `htmlContent` 的是语言中立的空段落标记（`NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER` 与 `TRUNCATED_END_MARKER`，形如 `<p data-zoterood-note-notice="..."></p>`），不是句子：标记不含任何一种语言的文字，并能原样通过 `sanitizeNoteHtml`（HTML 注释会被清洗掉）。显示时 `localizeNoteNotices` 在清洗之后把标记换成当前界面语言的文案；旧版本存进 `htmlContent` 的两条中文提示也在这一步按原文识别并替换，不回填数据库。
 - **排版失败后的重试。** WebView 初始化失败或渲染进程退出时，`NoteWebView` 改用纯文本视图。纯文本视图按 `noteWebViewRetryPlan` 的结论显示「重试加载排版」：每次点击把代次计数加一、以新键重建 WebView，而不是只重排纯文本；最多 `MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS`（2）次，之后不再显示按钮，避免反复失败的渲染器陷入循环。
@@ -105,7 +105,7 @@ SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退�
 
 传输优先使用 Graph 返回的预签名 `@microsoft.graph.downloadUrl`；该 URL 必须是 HTTPS 公网域名，不能是 IP 字面量、localhost、内网后缀或含内嵌凭据。预签名请求不带 Bearer；过期时回退到带 Bearer 的 `/me/drive/items/{id}/content`。下载按块写 `.part`，可取消，可感知“清除全部数据”；瞬态 I/O 失败整文件重试，每次重试先删 `.part`，不使用 Range 续传。
 
-缓存根目录固定为 `filesDir/pdf_cache`，布局是 `pdf_cache/<附件Key>/<sanitized filename>`。`PdfCacheEvictor` 按 `lastOpenedAt` 从旧到新淘汰，从未打开过的预取文件排在最前；当前阅读的附件通过 `protectedAttachmentKeys` 跳过本轮清理，因此一轮淘汰可能暂时高于上限，但不会删掉正在看的 PDF。默认上限 2 GB，设置页可选 500 MB / 1 GB / 2 GB / 5 GB / 不限。
+缓存根目录固定为 `filesDir/pdf_cache`，布局是 `pdf_cache/<附件Key>/<sanitized filename>`；另有 `pdf_cache/external_preview/<sanitized filename>`，存放“用其他应用打开”时对位于 `files/pdf_cache/` 之外的本地镜像文件制作的只读预览副本（`ExternalPdfOpener.prepareShareableFile` 写入，因为 `file_paths.xml` 只暴露 `files/pdf_cache/`），每次暂存会清理该目录中更早的副本。这个目录不是隐藏目录，会计入 `PdfCacheEvictor.scanCachedFiles` 与缓存统计，超限时作为没有附件元数据的孤儿文件优先淘汰；清空缓存和“清除全部数据”会随 `pdf_cache` 一并删除它。`PdfCacheEvictor` 按 `lastOpenedAt` 从旧到新淘汰，从未打开过的预取文件排在最前；当前阅读的附件通过 `protectedAttachmentKeys` 跳过本轮清理，因此一轮淘汰可能暂时高于上限，但不会删掉正在看的 PDF。默认上限 2 GB，设置页可选 500 MB / 1 GB / 2 GB / 5 GB / 不限。
 
 缓存扫描不认 `.part`，所以进程在下载或 SAF 复制途中被结束时，残留的 `.part` 既不计入统计也不受上限约束。`OneDriveFileManager` 实现 `OrphanPartSweeper`：`ZoteroOdApplication` 在启动时、`PdfCacheManager.getCacheStats` 在测量缓存前调用 `sweepOrphanPartFiles`，删除 `pdf_cache` 下超过 `ORPHAN_PART_MIN_AGE_MS`（10 分钟）且所属附件没有在途操作的 `.part` 文件；`pdf_cache` 以外的目录不动。
 
@@ -177,7 +177,7 @@ MD5 不符时不删除文件。这份副本作为“可能过期的副本”留�
 
 同一文献有多份 PDF 时，详情页和阅读器不会默认打开第一份。详情页在候选数 ≥2 时打开显式列表；阅读器更多菜单也逐行列出。每行使用真实的 `attachment.filename`（为空时用可识别占位），并标记当前、下载中、下载失败或上次阅读页，**不得用 Zotero 标题冒充文件名**。
 
-“原版 / 双语”快捷切换的配对来源有两条：用户手动指定优先，其后才是文件名自动判断。`resolveBilingualPair`（PDF 列表）与 `resolveBilingualTargets`（当前附件的切换）都按这个顺序取值。自动规则仍是排除文件名像补充材料的 PDF 后，恰好一份双语 PDF 加恰好一份普通 PDF；自动判断下补充材料不会被选为任何一方，也不占普通 PDF 的名额；两份普通 PDF、多个双语副本或缺少一方时不出现开关，不猜配对。手动配对存在 `bilingual_pairs` 表：主键是文献键，`originalAttachmentKey` 与 `bilingualAttachmentKey` 各存一个附件键，可以只填一边。它只在两边都指向该文献下现存、未删除的 PDF 且不是同一份文件时生效，生效后优先于自动规则，文件名不再参与判断，改名不会破坏配对。只填一边、附件被删除或键不再对得上时视为无效，回到自动规则；解析过程不改写这一行，下一次设置配对时才会丢弃已不存在的附件键再写回。详情页的附件菜单负责设置与清除，详情页和阅读器的 PDF 列表用同一个 `resolveBilingualPair` 标出「原版」「双语译文」。
+“原版 / 双语”快捷切换的配对来源有两条：用户手动指定优先，其后才是文件名自动判断。`resolveBilingualPair`（PDF 列表）与 `resolveBilingualTargets`（当前附件的切换）都按这个顺序取值。自动规则仍是排除文件名像补充材料的 PDF 后，恰好一份双语 PDF 加恰好一份普通 PDF；自动判断下补充材料不会被选为任何一方，也不占普通 PDF 的名额；两份普通 PDF、多个双语副本或缺少一方时不出现开关，不猜配对。这里的“双语 PDF”由 `BilingualPdfDetector.isBilingualDual` 统一判定：文件名包含 `BilingualPdfDetector.DUAL_FILENAME_MARKER`（`_zh-CN_dual`，大小写不敏感的任意位置子串，`Paper_zh-CN_dual (1).pdf`、`Paper_zh-CN_dual_v2.pdf` 这类副本或版本后缀都算），或带 `BabelDOC_translated` 标签（忽略大小写）；同步解析 `ZoteroJsonParser` 与阅读器 `PdfReaderLogic` 共用这一判定和同一个常量，没有第二套文件名标记。手动配对存在 `bilingual_pairs` 表：主键是文献键，`originalAttachmentKey` 与 `bilingualAttachmentKey` 各存一个附件键，可以只填一边。它只在两边都指向该文献下现存、未删除的 PDF 且不是同一份文件时生效，生效后优先于自动规则，文件名不再参与判断，改名不会破坏配对。只填一边、附件被删除或键不再对得上时视为无效，回到自动规则；解析过程不改写这一行，下一次设置配对时才会丢弃已不存在的附件键再写回。详情页的附件菜单负责设置与清除，详情页和阅读器的 PDF 列表用同一个 `resolveBilingualPair` 标出「原版」「双语译文」。
 
 无论配对来自手动还是自动，阅读器的切换都要求当前附件是配对的一方；打开第三份 PDF 时不显示这对切换，但详情页与阅读器的 PDF 列表仍会标出配对的两侧。页码迁移只对 `isProvenBilingualPairSwitch` 为真的两侧（即生效配对的两侧）执行；不是这两侧的文件使用目标附件自己的 `lastReadPage`——自动判断时补充材料、扫描件或其他版次都在这类文件里，而手动配对把它们设为一方后，它们就是配对的两侧，页码照常迁移。
 
@@ -197,9 +197,9 @@ FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`
 
 “清除全部数据”由 `sync/ClearAllDataController` 在应用级作用域执行，不随发起它的 Activity 或 ViewModel 取消。顺序固定：停本 ViewModel 的写入方 → 停同步并等待结束 → 等待在途的 OAuth 回调 → 释放全部 SAF 持久授权（含历史授权）→ 清空 PDF 缓存 → 清空本地文库 → 文库确实清掉后，退出 OneDrive、清凭据。
 
-**清掉的内容**：Zotero API Key、用户 ID/用户名；OneDrive 的 access token、refresh token、账号资料、scope 状态、PKCE/state；OneDrive Client ID、base path、本地文件夹路径；`pdf_cache` 下的全部文件及附件缓存列；`items`/`collections`/`notes`/`annotations`/`attachments`/标签/关系/FTS/`sync_state`；解析失败计数和“上次失败是全量重拉”的记录。清库后还会做 WAL checkpoint 和 `VACUUM`。只在本机删除，不调用 Microsoft 的撤销端点。
+**清掉的内容**：Zotero API Key、用户 ID/用户名；OneDrive 的 access token、refresh token、账号资料、scope 状态、PKCE/state；OneDrive Client ID、base path、本地文件夹路径；`pdf_cache` 下的全部文件及附件缓存列；`items`/`collections`/`notes`/`annotations`/`attachments`/标签/关系/FTS/`sync_state`；解析失败计数、列表排序偏好 `itemSortOrder`（恢复为默认的按添加日期倒序）和“上次失败是全量重拉”的记录。清库后还会做 WAL checkpoint 和 `VACUUM`。只在本机删除，不调用 Microsoft 的撤销端点。
 
-**保留的内容**：阅读偏好（缓存上限、夜间反色、屏幕保护、自动标签、折叠/固定分组等）；`filesDir/last_crash.txt`（脱敏后的崩溃记录，不在擦除目标里）；用户自己通过 SAF 保存的配置备份文件；用户本地文件夹里的原始文件。应用只删除自己私有目录中的 PDF 缓存，绝不会去用户授权目录里删文件。
+**保留的内容**：阅读偏好（缓存上限、夜间反色、屏幕保护、自动标签、折叠/固定分组等，不含列表排序偏好）；`filesDir/last_crash.txt`（脱敏后的崩溃记录，不在擦除目标里）；用户自己通过 SAF 保存的配置备份文件；用户本地文件夹里的原始文件。应用只删除自己私有目录中的 PDF 缓存，绝不会去用户授权目录里删文件。
 
 凭据最后清，是因为凭据里带着 Zotero 用户 ID；这个 ID 既是“保存另一个账号的 Key 时要先确认”的依据，也是确认后清掉旧文库的依据。先清凭据会留下一个窗口：旧账号的文库还在设备上，却又能保存另一个账号的 Key，绕过换账号确认。因此文库没清掉时，凭据（和用户 ID）保留，账号切换保护仍然有效。
 
