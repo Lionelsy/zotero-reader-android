@@ -391,11 +391,13 @@ fun MainScreen(
     val detailListState = rememberLazyListState()
     val sidebarListState = rememberLazyListState()
     // Which list each list scroll position belongs to (see [ListScrollAnchor]). Hoisted like the
-    // states themselves, as plain remember: a compact list<->detail or fold swap re-creates the
-    // list pane's composition with the same list, and that must neither look like a filter change
-    // nor throw the restored position away.
-    val itemScrollAnchor = remember { ListScrollAnchor() }
-    val noteScrollAnchor = remember { ListScrollAnchor() }
+    // states themselves and saved with them: a compact list<->detail or fold swap re-creates the
+    // list pane's composition with the same list, which must neither look like a filter change nor
+    // throw the restored position away. After process death the ViewModel resets the filter to the
+    // default list, so the saved anchor carries the list the restored position belongs to and the
+    // first list shown is a change that scrolls it to the top.
+    val itemScrollAnchor = rememberSaveable(saver = ListScrollAnchorSaver) { ListScrollAnchor() }
+    val noteScrollAnchor = rememberSaveable(saver = ListScrollAnchorSaver) { ListScrollAnchor() }
     val detailStateHolder = rememberSaveableStateHolder()
     var lastDetailItemKey by rememberSaveable { mutableStateOf<String?>(null) }
 

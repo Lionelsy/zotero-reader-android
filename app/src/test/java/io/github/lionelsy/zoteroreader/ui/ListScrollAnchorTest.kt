@@ -125,7 +125,8 @@ class ListScrollAnchorTest {
     @Test
     fun aRecreatedAnchorDoesNotMistakeTheSameListForAChange() {
         // Rotation, a fold or a layout swap re-creates the pane's composition; the anchor is what
-        // the root remembers. A fresh anchor (process death) is asked about the first list it sees.
+        // the root remembers. A fresh anchor (cold start, no saved state) is asked about the first
+        // list it sees; process death saves and restores the anchor instead.
         val first = ListScrollAnchor()
         first.accept(collection)
 

@@ -296,7 +296,9 @@ internal fun decodeListQueryKey(encoded: List<String>): ListQueryKey? {
 
 internal val ListScrollAnchorSaver: Saver<ListScrollAnchor, List<String>> = Saver(
     save = { anchor -> anchor.savedKey()?.let(::encodeListQueryKey).orEmpty() },
-    restore = { _ -> ListScrollAnchor() }
+    restore = { saved ->
+        ListScrollAnchor(saved.takeIf { it.isNotEmpty() }?.let(::decodeListQueryKey))
+    }
 )
 
 data class SidebarCounts(

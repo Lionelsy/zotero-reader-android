@@ -177,6 +177,67 @@ class ListScrollResetContractTest {
     }
 
     @Test
+    fun processDeathAfterSearchClearsTermAndStartsAtTop() {
+        val previousKey = ListQueryKey(
+            NavigationFilter.AllItems,
+            "attention",
+            ItemSortOrder.TITLE_ASC
+        )
+        val anchorBeforeDeath = ListScrollAnchor()
+        anchorBeforeDeath.accept(previousKey)
+        val saved = saveScrollAnchor(anchorBeforeDeath)
+        assertNotNull("the searched list is saved for restoration", saved)
+
+        val restoredAnchor = ListScrollAnchorSaver.restore(saved!!)
+        assertNotNull("the saved anchor is restored", restoredAnchor)
+        val restoredList = LazyListState(
+            firstVisibleItemIndex = 30,
+            firstVisibleItemScrollOffset = 8
+        )
+        val resetKey = ListQueryKey(
+            NavigationFilter.AllItems,
+            "",
+            ItemSortOrder.TITLE_ASC
+        )
+        applyListScrollKeyChange(restoredAnchor!!, resetKey, restoredList)
+
+        assertEquals(
+            "a search cleared by process death starts the default list at its top",
+            0,
+            restoredList.firstVisibleItemIndex
+        )
+        assertEquals(0, restoredList.firstVisibleItemScrollOffset)
+    }
+
+    @Test
+    fun processDeathOnDefaultAllItemsKeepsRestoredPosition() {
+        val key = ListQueryKey(
+            NavigationFilter.AllItems,
+            "",
+            ItemSortOrder.DATE_ADDED_DESC
+        )
+        val anchorBeforeDeath = ListScrollAnchor()
+        anchorBeforeDeath.accept(key)
+        val saved = saveScrollAnchor(anchorBeforeDeath)
+        assertNotNull("the default list is saved for restoration", saved)
+
+        val restoredAnchor = ListScrollAnchorSaver.restore(saved!!)
+        assertNotNull("the saved anchor is restored", restoredAnchor)
+        val restoredList = LazyListState(
+            firstVisibleItemIndex = 40,
+            firstVisibleItemScrollOffset = 16
+        )
+        applyListScrollKeyChange(restoredAnchor!!, key, restoredList)
+
+        assertEquals(
+            "the same default list keeps its restored position after process death",
+            40,
+            restoredList.firstVisibleItemIndex
+        )
+        assertEquals(16, restoredList.firstVisibleItemScrollOffset)
+    }
+
+    @Test
     fun theSortOrderIsPartOfTheItemsKey_andOfNoOther() {
         val key = ListQueryKey(NavigationFilter.AllItems, "attention")
         val snapshot = RowsSnapshot(
