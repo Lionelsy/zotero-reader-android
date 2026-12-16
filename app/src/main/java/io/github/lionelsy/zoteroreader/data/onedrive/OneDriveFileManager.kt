@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -2723,41 +2724,50 @@ class OneDriveFileManager internal constructor(
             }
         }
 
-        ensureOperationActive(operation, safeKey)
-        // `0L` keeps the recorded open time when this is a prefetch, not a read.
-        val now = if (recordOpen) clock() else 0L
-        runCatching {
-            metadataStore.updateAttachmentCache(
-                attachmentKey = safeKey,
-                localCachePath = targetFile.absolutePath,
-                remoteETag = "$SAF_ETAG_PREFIX${matchedDoc.lastModified}:${matchedDoc.sizeBytes}",
-                cachedSizeBytes = targetFile.length(),
-                lastOpenedAt = now
-            )
-            attachment.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
-            // Coalesced with other commits: a batch of SAF copies must not walk all of
-            // pdf_cache/ after every single file.
-            val outcome = PdfCacheEvictor.evictAfterCommit(
-                cacheRootDir = cacheRootDir,
-                metadataStore = metadataStore,
-                limitBytes = cacheLimitProvider(),
-                protectedAttachmentKey = safeKey,
-                committedBytes = targetFile.length(),
-                additionalProtectedAttachmentKeys = protectedAttachmentKeys
-            )
-            outcome?.let { invalidateCachedStates(it.evictedKeys) }
+        try {
+            ensureOperationActive(operation, safeKey)
+            // `0L` keeps the recorded open time when this is a prefetch, not a read.
+            val now = if (recordOpen) clock() else 0L
+            runCatching {
+                metadataStore.updateAttachmentCache(
+                    attachmentKey = safeKey,
+                    localCachePath = targetFile.absolutePath,
+                    remoteETag = "$SAF_ETAG_PREFIX${matchedDoc.lastModified}:${matchedDoc.sizeBytes}",
+                    cachedSizeBytes = targetFile.length(),
+                    lastOpenedAt = now
+                )
+                attachment.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
+                // Coalesced with other commits: a batch of SAF copies must not walk all of
+                // pdf_cache/ after every single file.
+                val outcome = PdfCacheEvictor.evictAfterCommit(
+                    cacheRootDir = cacheRootDir,
+                    metadataStore = metadataStore,
+                    limitBytes = cacheLimitProvider(),
+                    protectedAttachmentKey = safeKey,
+                    committedBytes = targetFile.length(),
+                    additionalProtectedAttachmentKeys = protectedAttachmentKeys
+                )
+                outcome?.let { invalidateCachedStates(it.evictedKeys) }
+            }
+            onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN)
+            if (operation.isCancelled || !currentCoroutineContext().isActive) {
+                // The clear or cancel raced this commit: remove the pointer and the staged copy,
+                // never leave a cache entry pointing at a file the wipe was supposed to delete.
+                rollbackCommittedCachePointer(safeKey, targetFile.absolutePath, attachment.parentItemKey)
+                cleanupFileQuietly(targetFile)
+                throw DownloadCancelledException(safeKey)
+            }
+            if (!alreadyFresh) {
+                prefetchBudget?.consume(targetFile.length())
+            }
+            return targetFile
+        } catch (t: Throwable) {
+            // [stageMirrorCopy] publishes `Cached` before the resolver writes the cache metadata.
+            // A cancel or failure on the way out must remove that state, or it would point at a
+            // file this resolver rolls back and deletes.
+            updateState(safeKey, DownloadState.Idle)
+            throw t
         }
-        if (operation.isCancelled) {
-            // The clear raced this commit: remove the pointer and the staged copy, never leave a
-            // cache entry pointing at a file the wipe was supposed to delete.
-            rollbackCommittedCachePointer(safeKey, targetFile.absolutePath, attachment.parentItemKey)
-            cleanupFileQuietly(targetFile)
-            throw DownloadCancelledException(safeKey)
-        }
-        if (!alreadyFresh) {
-            prefetchBudget?.consume(targetFile.length())
-        }
-        return targetFile
     }
 
     /**

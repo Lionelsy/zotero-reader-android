@@ -5,7 +5,12 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.DownloadState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -18,6 +23,8 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Quality backlog onedrive-3, SAF wiring half. The SAF staging decision is judged by
@@ -242,4 +249,57 @@ class SafMirrorStagingContractTest {
         assertEquals(freshBytes.size.toLong(), downloading.totalBytes)
         assertNull("a mismatching SAF copy must converge to Idle", manager.downloadStates.value["KEY00001"])
     }
+
+    @Test
+    fun cancellingTheCallerJobDuringTheSafMetadataCommitLeavesNoCachedStateForTheRolledBackFile() =
+        runBlocking {
+            val key = "KEY00001"
+            val attachment = pdfAttachment(key)
+            metadata.putAttachment(attachment)
+            manager.progressStateIntervalMs = 0L
+            manager.safDocumentAccess = fakeAccess(bytes = freshBytes)
+            val reached = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            manager.onDownloadCommitCheckpoint = { checkpoint ->
+                if (checkpoint == DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN) {
+                    reached.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+            }
+            val outcome = CompletableDeferred<Result<File>>()
+            val job = launch(Dispatchers.IO) {
+                val result: Result<File> = try {
+                    manager.ensureLocalMirrorAttachment(attachment)
+                } catch (ce: CancellationException) {
+                    Result.failure(ce)
+                }
+                outcome.complete(result)
+            }
+            try {
+                assertTrue(
+                    "the SAF resolver did not reach the metadata commit window",
+                    reached.await(5, TimeUnit.SECONDS)
+                )
+                job.cancel()
+            } finally {
+                release.countDown()
+            }
+            withTimeout(5_000L) { job.join() }
+            manager.onDownloadCommitCheckpoint = null
+
+            val result = outcome.await()
+            val target = File(File(cacheDir, key), "Paper.pdf")
+            assertTrue("a cancelled SAF open must fail instead of opening", result.isFailure)
+            assertTrue(
+                "a cancelled SAF open reports DownloadCancelledException: ${result.exceptionOrNull()}",
+                result.exceptionOrNull() is DownloadCancelledException
+            )
+            assertFalse("the rolled-back copy must be deleted: $target", target.exists())
+            assertNull(
+                "the rolled-back cache pointer must be cleared",
+                metadata.getAttachmentByKey(key)?.localCachePath
+            )
+            val state = manager.downloadStates.value[key]
+            assertNull("no Cached state may point at the deleted file, got $state", state)
+        }
 }
