@@ -30,7 +30,7 @@ class DownloadCancelRefreshTest {
 
     private class RecordingCancelService : OneDriveFileService, ScopedDownloadCanceller {
         override val downloadStates: StateFlow<Map<String, DownloadState>> =
-            MutableStateFlow(emptyMap())
+            MutableStateFlow<Map<String, DownloadState>>(emptyMap())
 
         val events = mutableListOf<String>()
         val cancelOperationJobs = mutableListOf<Job>()
@@ -64,7 +64,7 @@ class DownloadCancelRefreshTest {
 
     private class PlainCancelService : OneDriveFileService {
         override val downloadStates: StateFlow<Map<String, DownloadState>> =
-            MutableStateFlow(emptyMap())
+            MutableStateFlow<Map<String, DownloadState>>(emptyMap())
 
         val cancelDownloadCalls = mutableListOf<String>()
 
