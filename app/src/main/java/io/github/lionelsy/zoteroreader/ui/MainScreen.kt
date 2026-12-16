@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,11 +25,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -204,6 +209,10 @@ internal object AdaptiveLayoutPolicy {
         sidebarRequested: Boolean
     ): WorkspaceLayout {
         val width = availableWidthDp.coerceAtLeast(0)
+        // The size class describes the window, not the safe content area: a landscape cutout and
+        // a side navigation bar can leave a Medium/Expanded window below the 600dp floor. Two
+        // panes there would squeeze the detail, so fall back to the single-pane layout.
+        if (width < MEDIUM_MIN_WIDTH_DP) return singlePane(width)
         return when (widthClass) {
             WorkspaceWidthClass.Compact -> singlePane(width)
 
@@ -584,8 +593,6 @@ fun MainScreen(
     )
 
     val isExpandedScreen = windowWidthSizeClass == WindowWidthSizeClass.Expanded
-    val isMediumScreen = windowWidthSizeClass == WindowWidthSizeClass.Medium
-    val isCompactScreen = windowWidthSizeClass == WindowWidthSizeClass.Compact
 
     val extended = ZoteroStudyTheme.extendedColors
     val colors = MaterialTheme.colorScheme
@@ -725,7 +732,7 @@ fun MainScreen(
                 // Only offer the inline expansion when a third column actually fits beside a
                 // readable detail; otherwise the drawer button above is the sidebar route.
                 showExpandSidebarButton = workspace.canExpandSidebarInline && !workspace.inlineSidebar,
-                showSelectionIndicator = !isCompactScreen,
+                showSelectionIndicator = workspace.mode != WorkspaceMode.SinglePane,
                 onOpenDrawerOrSidebar = {
                     if (workspace.canExpandSidebarInline && !workspace.inlineSidebar) {
                         viewModel.toggleExpandedSidebar()
@@ -870,13 +877,13 @@ fun MainScreen(
                 onToggleReadStatus = viewModel::toggleItemReadStatus,
                 onSelectCollection = { collection ->
                     viewModel.selectCollectionByEntity(collection)
-                    if (isCompactScreen) {
+                    if (showBack) {
                         viewModel.selectItem(null)
                     }
                 },
                 onSelectTag = { tag ->
                     viewModel.selectTag(tag)
-                    if (isCompactScreen) {
+                    if (showBack) {
                         viewModel.selectItem(null)
                     }
                 },
@@ -955,6 +962,10 @@ fun MainScreen(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
+                // Keep the whole workspace (panes, drawer, headers) inside the safe horizontal
+                // area so landscape display cutouts and side navigation bars never cover it. The
+                // background is painted by the root Box above and still fills the full screen.
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                 .then(
                     if (topReaderOverlay != null || showSettings) {
                         // An overlay is painted on top, but a still-composed workspace would remain
@@ -1019,9 +1030,10 @@ fun MainScreen(
                     }
                 }
 
-                // Medium (600dp..839dp) — and Expanded when three columns would squeeze the
-                // detail. Same list/detail split; the sidebar is a slide-over drawer.
-                isExpandedScreen || isMediumScreen -> {
+                // Two-pane — Medium, and Expanded when three columns would squeeze the detail
+                // or the safe width fell below the Medium floor. Same list/detail split; the
+                // sidebar is a slide-over drawer.
+                workspace.mode == WorkspaceMode.TwoPane -> {
                     ModalNavigationDrawer(
                         drawerState = drawerState,
                         drawerContent = {
@@ -1058,7 +1070,8 @@ fun MainScreen(
                     }
                 }
 
-                // Compact Outer Screen (< 600dp): Slide-Over Drawer + Single Pane (List -> Detail)
+                // Single pane — Compact (< 600dp), or any window whose safe width after cutouts
+                // and side bars falls below the Medium floor. Slide-Over Drawer + List -> Detail.
                 else -> {
                     val showCompactDetail = selectedItemKey != null && activeFilter !is NavigationFilter.AllNotes
 
@@ -1303,6 +1316,9 @@ fun MainScreen(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .statusBarsPadding()
+                                .windowInsetsPadding(
+                                    WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
+                                )
                                 .padding(top = overlayTopPadding, start = 16.dp, end = 16.dp)
                         )
                     }
@@ -1319,6 +1335,7 @@ fun MainScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .imePadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                 .padding(horizontal = 16.dp, vertical = 20.dp)
         ) { data ->
             Snackbar(
