@@ -209,20 +209,31 @@ class AttachmentSourceWiringTest {
     fun localSourceSwitchOverlayDoesNotClaimAOneDriveDownload() {
         val mainScreen = source("ui/MainScreen.kt")
         val viewModel = source("ui/MainViewModel.kt")
+        val downloadWaitUi = source("ui/DownloadWaitUi.kt")
 
         assertTrue(
             "the progress carries whether a local source may serve the switch",
             viewModel.contains("fromLocalFolder = hasLocalFolderSource()")
         )
         assertTrue(
+            "the overlay must route its status through the shared wait/local lookup",
+            mainScreen.contains("pdfSwitchDownloadWaitStatus(") &&
+                mainScreen.contains("fromLocalFolder = fromLocalFolder")
+        )
+        assertTrue(
             "the overlay must name the local read",
-            mainScreen.contains("R.string.viewmodel_pdf_switch_reading_local") &&
+            downloadWaitUi.contains("R.string.viewmodel_pdf_switch_reading_local") &&
                 strings.format(R.string.viewmodel_pdf_switch_reading_local, "paper.pdf")
                     .contains("正在读取本地副本")
         )
         assertTrue(
             "the overlay must only say OneDrive when no local source is configured",
-            mainScreen.contains("} else if (fromLocalFolder) {")
+            downloadWaitUi.contains(
+                "fromLocalFolder -> strings.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel)"
+            ) &&
+                downloadWaitUi.contains(
+                    "else -> strings.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel)"
+                )
         )
     }
 
@@ -386,18 +397,34 @@ class AttachmentSourceWiringTest {
         assertTrue("the crash recorder must be installed at startup", start >= 0)
         assertTrue("the install block must end before the next startup step", end > start)
         val provider = application.substring(start, end)
-
         assertTrue(
-            "the Zotero API Key must be redacted from diagnostics",
-            provider.contains("prefs.zoteroApiKey")
+            "the install must register the late-bound credential provider",
+            provider.contains("currentCrashSanitizerSecrets(prefsDelegate)")
+        )
+
+        val resolver = blockAfter(
+            application,
+            "internal fun currentCrashSanitizerSecrets(",
+            maxChars = 1_000
         )
         assertTrue(
-            "the OneDrive refresh token must be redacted from diagnostics too",
-            provider.contains("prefs.oneDriveRefreshToken")
+            "the provider must supply every stored credential",
+            resolver.contains("diagnosticsSecretValues()")
         )
         assertTrue(
             "the provider must not force a preferences init that is recording its own failure",
-            provider.contains("prefsDelegate.isInitialized()")
+            resolver.contains("prefsDelegate.isInitialized()")
+        )
+
+        val prefs = source("data/prefs/AppPreferences.kt")
+        val stored = blockAfter(prefs, "internal fun diagnosticsSecretValues()", maxChars = 1_000)
+        assertTrue(
+            "the Zotero API Key must be redacted from diagnostics",
+            stored.contains("zoteroApiKey")
+        )
+        assertTrue(
+            "the OneDrive refresh token must be redacted from diagnostics too",
+            stored.contains("oneDriveRefreshToken")
         )
     }
 

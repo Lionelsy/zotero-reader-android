@@ -296,7 +296,7 @@ class PdfAccessibilityContractTest {
     @Test
     fun pdfSwitchOverlayAnnouncesItsStateAndKeeps48DpCancel() {
         val main = source("ui/MainScreen.kt")
-        val overlay = blockAfter(main, "private fun PdfSwitchDownloadOverlay(", maxChars = 4_000)
+        val overlay = blockAfter(main, "internal fun PdfSwitchDownloadOverlay(", maxChars = 4_000)
 
         assertTrue(
             "the download/switch status must be a live region so TalkBack announces it",

@@ -2,6 +2,8 @@ package io.github.lionelsy.zoteroreader.ui
 
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.InspectableValue
+import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import org.junit.Assert.assertEquals
@@ -48,53 +50,65 @@ class SafeDrawingInsetsPolicyTest {
 
     @Test
     fun horizontalSafeDrawingPaddingAddsAPaddingModifierForNonZeroHorizontalInsets() {
-        val modifier = Modifier.horizontalSafeDrawingPadding(landscapeCutoutAndSideBar)
+        val previousInspectorState = isDebugInspectorInfoEnabled
+        isDebugInspectorInfoEnabled = true
+        try {
+            val modifier = Modifier.horizontalSafeDrawingPadding(landscapeCutoutAndSideBar)
 
-        assertNotSame(
-            "non-zero horizontal safe drawing insets must apply a padding modifier",
-            Modifier,
-            modifier
-        )
-
-        val applied = appliedWindowInsets(modifier)
-        assertTrue(
-            "the padding modifier must carry its window insets",
-            applied.isNotEmpty()
-        )
-        assertTrue(
-            "the carried insets must keep the 44/48 horizontal sides and drop vertical bars",
-            applied.all { carried ->
-                carried.getLeft(density, LayoutDirection.Ltr) == 44 &&
-                    carried.getRight(density, LayoutDirection.Ltr) == 48 &&
-                    carried.getTop(density) == 0 &&
-                    carried.getBottom(density) == 0
-            }
-        )
-
-        val verticalOnly = appliedWindowInsets(
-            Modifier.horizontalSafeDrawingPadding(
-                WindowInsets(left = 0, top = 120, right = 0, bottom = 60)
+            assertNotSame(
+                "non-zero horizontal safe drawing insets must apply a padding modifier",
+                Modifier,
+                modifier
             )
-        )
-        assertTrue(
-            "vertical-only insets must not pad any side",
-            verticalOnly.all { carried ->
-                carried.getLeft(density, LayoutDirection.Ltr) == 0 &&
-                    carried.getRight(density, LayoutDirection.Ltr) == 0 &&
-                    carried.getTop(density) == 0 &&
-                    carried.getBottom(density) == 0
-            }
-        )
+
+            val applied = appliedWindowInsets(modifier)
+            assertTrue(
+                "the padding modifier must carry its window insets",
+                applied.isNotEmpty()
+            )
+            assertTrue(
+                "the carried insets must keep the 44/48 horizontal sides and drop vertical bars",
+                applied.all { carried ->
+                    carried.getLeft(density, LayoutDirection.Ltr) == 44 &&
+                        carried.getRight(density, LayoutDirection.Ltr) == 48 &&
+                        carried.getTop(density) == 0 &&
+                        carried.getBottom(density) == 0
+                }
+            )
+
+            val verticalOnly = appliedWindowInsets(
+                Modifier.horizontalSafeDrawingPadding(
+                    WindowInsets(left = 0, top = 120, right = 0, bottom = 60)
+                )
+            )
+            assertTrue(
+                "vertical-only insets must not pad any side",
+                verticalOnly.all { carried ->
+                    carried.getLeft(density, LayoutDirection.Ltr) == 0 &&
+                        carried.getRight(density, LayoutDirection.Ltr) == 0 &&
+                        carried.getTop(density) == 0 &&
+                        carried.getBottom(density) == 0
+                }
+            )
+        } finally {
+            isDebugInspectorInfoEnabled = previousInspectorState
+        }
     }
 
     /**
      * The window-insets argument a modifier chain carries. Compose keeps it in an internal
-     * padding element, so read it from the element rather than from the rendered frame: this
-     * still exercises the real modifier factory and checks the values it pads with.
+     * padding element, so read it from the element's inspector info (or fields) rather than from
+     * the rendered frame: this still exercises the real modifier factory and checks the values
+     * it pads with.
      */
     private fun appliedWindowInsets(modifier: Modifier): List<WindowInsets> {
         val found = mutableListOf<WindowInsets>()
         modifier.foldIn(Unit) { _, element ->
+            if (element is InspectableValue) {
+                element.inspectableElements.forEach { value ->
+                    (value.value as? WindowInsets)?.let(found::add)
+                }
+            }
             var type: Class<*>? = element.javaClass
             while (type != null && type != Any::class.java) {
                 for (field in type.declaredFields) {
