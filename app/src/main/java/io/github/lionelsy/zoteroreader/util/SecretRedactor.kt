@@ -68,8 +68,11 @@ object SecretRedactor {
      * (attachment filenames commonly contain them); a closing parenthesis is only consumed when
      * followed by another non-whitespace path character, preserving surrounding parentheses.
      * Colons terminate the path so diagnostic reasons such as ": open failed: EACCES" survive.
+     * A complete redaction placeholder is consumed as one unit so a query value redacted before
+     * the path runs (e.g. `?access_token=[REDACTED]`) does not leave a trailing bracket behind.
      */
-    private const val PATH_TAIL = """(?:[^\r\n"'<>\]|:()]|\(|\)(?=[^\s"'<>\]|:]))+"""
+    private const val PATH_TAIL =
+        """(?:\[REDACTED(?:_[A-Z0-9]+)?\]|[^\r\n"'<>\]|:()]|\(|\)(?=[^\s"'<>\]|:]))+"""
 
     private val CONTENT_URI_REGEX = Regex(
         """(?i)\bcontent://$PATH_TAIL"""
@@ -106,12 +109,9 @@ object SecretRedactor {
         if (raw.isNullOrEmpty()) return ""
         var sanitized = stripSecrets(raw, extraSecrets)
         sanitized = DATA_BASE64_REGEX.replace(sanitized, "data:$REDACTED_BASE64")
-        sanitized = CONTENT_URI_REGEX.replace(sanitized, REDACTED_PATH)
-        sanitized = ONEDRIVE_GRAPH_PATH_REGEX.replace(sanitized) { match ->
-            "${match.groupValues[1]}$REDACTED_PATH"
-        }
-        sanitized = ANDROID_PATH_REGEX.replace(sanitized, REDACTED_PATH)
-        sanitized = ONEDRIVE_RELATIVE_PATH_REGEX.replace(sanitized, REDACTED_PATH)
+        // Headers, credentials and key-value secrets run before path redaction: a path token
+        // allows spaces, so it could otherwise swallow a following `api_key: value` key name and
+        // hide the secret from the key-value rules.
         sanitized = HEADER_LINE_REGEX.replace(sanitized) { match ->
             "${match.groupValues[1]}$REDACTED"
         }
@@ -123,14 +123,20 @@ object SecretRedactor {
             "${match.groupValues[1]} $REDACTED"
         }
         sanitized = JWT_REGEX.replace(sanitized, REDACTED_JWT)
-        sanitized = QUERY_PARAM_REGEX.replace(sanitized) { match ->
-            "${match.groupValues[1]}$REDACTED"
-        }
         sanitized = JSON_SECRET_REGEX.replace(sanitized) { match ->
             "${match.groupValues[1]}\"$REDACTED\""
         }
         sanitized = KV_SECRET_REGEX.replace(sanitized) { match ->
             "${match.groupValues[1]}${match.groupValues[2]}$REDACTED"
+        }
+        sanitized = CONTENT_URI_REGEX.replace(sanitized, REDACTED_PATH)
+        sanitized = ONEDRIVE_GRAPH_PATH_REGEX.replace(sanitized) { match ->
+            "${match.groupValues[1]}$REDACTED_PATH"
+        }
+        sanitized = ANDROID_PATH_REGEX.replace(sanitized, REDACTED_PATH)
+        sanitized = ONEDRIVE_RELATIVE_PATH_REGEX.replace(sanitized, REDACTED_PATH)
+        sanitized = QUERY_PARAM_REGEX.replace(sanitized) { match ->
+            "${match.groupValues[1]}$REDACTED"
         }
         sanitized = EMAIL_REGEX.replace(sanitized, REDACTED_EMAIL)
         return sanitized

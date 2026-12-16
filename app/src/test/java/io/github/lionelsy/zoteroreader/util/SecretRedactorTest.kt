@@ -331,4 +331,28 @@ class SecretRedactorTest {
         assertFalse(redacted.contains("select=id"))
         assertEquals(redacted, SecretRedactor.redactText(redacted))
     }
+
+    @Test
+    fun redactText_redactsKeyValueSecretsAfterAPathWithoutSwallowingTheKey() {
+        val redacted = SecretRedactor.redactText(
+            "failed /storage/emulated/0/a.pdf api_key: SECRET"
+        )
+        assertFalse("the secret after the path must not survive", redacted.contains("SECRET"))
+        assertTrue(redacted.startsWith("failed [REDACTED_PATH]"))
+        assertTrue(redacted.contains("[REDACTED]"))
+
+        val relative = SecretRedactor.redactText(
+            "failed Zotero/storage/KEY1/a.pdf access_token: TOKEN123"
+        )
+        assertFalse(relative.contains("TOKEN123"))
+        assertTrue(relative.startsWith("failed [REDACTED_PATH]"))
+        assertTrue(relative.contains("[REDACTED]"))
+
+        val uriWithKey = SecretRedactor.redactText(
+            "content://com.android.externalstorage.documents/tree/primary%3AZotero?access_token=SECRET123"
+        )
+        assertFalse(uriWithKey.contains("SECRET123"))
+        assertFalse(uriWithKey.contains("[REDACTED_PATH]]"))
+        assertEquals("[REDACTED_PATH]", uriWithKey)
+    }
 }
