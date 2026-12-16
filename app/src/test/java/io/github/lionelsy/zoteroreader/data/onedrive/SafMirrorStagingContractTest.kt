@@ -291,8 +291,8 @@ class SafMirrorStagingContractTest {
             val target = File(File(cacheDir, key), "Paper.pdf")
             assertTrue("a cancelled SAF open must fail instead of opening", result.isFailure)
             assertTrue(
-                "a cancelled SAF open reports DownloadCancelledException: ${result.exceptionOrNull()}",
-                result.exceptionOrNull() is DownloadCancelledException
+                "a cancelled SAF open reports a cancellation: ${result.exceptionOrNull()}",
+                result.exceptionOrNull() is CancellationException
             )
             assertFalse("the rolled-back copy must be deleted: $target", target.exists())
             assertNull(

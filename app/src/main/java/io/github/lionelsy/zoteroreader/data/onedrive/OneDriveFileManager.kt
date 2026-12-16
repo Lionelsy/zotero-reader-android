@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -2753,8 +2754,15 @@ class OneDriveFileManager internal constructor(
             if (operation.isCancelled || !currentCoroutineContext().isActive) {
                 // The clear or cancel raced this commit: remove the pointer and the staged copy,
                 // never leave a cache entry pointing at a file the wipe was supposed to delete.
-                rollbackCommittedCachePointer(safeKey, targetFile.absolutePath, attachment.parentItemKey)
-                cleanupFileQuietly(targetFile)
+                // The rollback is non-cancellable so a suspended metadata write cannot drop it.
+                withContext(NonCancellable) {
+                    rollbackCommittedCachePointer(
+                        safeKey,
+                        targetFile.absolutePath,
+                        attachment.parentItemKey
+                    )
+                    cleanupFileQuietly(targetFile)
+                }
                 throw DownloadCancelledException(safeKey)
             }
             if (!alreadyFresh) {
