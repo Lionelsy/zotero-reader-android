@@ -276,6 +276,85 @@ class SafeCrashRecorderTest {
     }
 
     @Test
+    fun recordNonFatal_keepsOnlyNewestFiveInOldToNewOrderWithRedactedMessages() {
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        val tags = listOf(
+            "keystore_init_retry",
+            "warmup_prefs",
+            "keystore_init_retry",
+            "warmup_prefs",
+            "keystore_init_retry",
+            "warmup_prefs"
+        )
+
+        tags.forEachIndexed { index, tag ->
+            val step = index + 1
+            val token = "RING_TOKEN_$step"
+            val email = "ring.user$step@example.test"
+            val path = "/storage/emulated/0/Zotero/ring_private_$step.pdf"
+            val failure = if (step % 2 == 0) {
+                IllegalStateException(
+                    "warmup step $step with Authorization: Bearer $token for $email at $path"
+                )
+            } else {
+                RuntimeException(
+                    "keystore step $step with Authorization: Bearer $token for $email at $path"
+                )
+            }
+            SafeCrashRecorder.recordNonFatal(tag, failure)
+        }
+
+        val entries = SafeCrashRecorder.getRecentNonFatals()
+
+        assertEquals("the ring buffer keeps only the newest five entries", 5, entries.size)
+        assertEquals(
+            listOf("2", "3", "4", "5", "6"),
+            entries.map { entry ->
+                Regex("""\bstep (\d+)\b""").find(entry)?.groupValues?.get(1)
+                    ?: error("missing step marker in entry: $entry")
+            }
+        )
+        assertEquals(
+            listOf(
+                "warmup_prefs",
+                "keystore_init_retry",
+                "warmup_prefs",
+                "keystore_init_retry",
+                "warmup_prefs"
+            ),
+            entries.map { entry ->
+                listOf("keystore_init_retry", "warmup_prefs").firstOrNull { tag ->
+                    entry.contains("[$tag]")
+                } ?: error("missing tag in entry: $entry")
+            }
+        )
+        entries.forEachIndexed { index, entry ->
+            val step = index + 2
+            val expectedType = if (step % 2 == 0) {
+                "java.lang.IllegalStateException"
+            } else {
+                "java.lang.RuntimeException"
+            }
+            assertTrue("entry must keep its exception type: $entry", entry.contains(expectedType))
+            assertTrue("entry must keep its redacted message: $entry", entry.contains("step $step"))
+            assertTrue("entry must keep a redaction marker: $entry", entry.contains("[REDACTED]"))
+            assertTrue("entry must redact the path: $entry", entry.contains("[REDACTED_PATH]"))
+            assertFalse(
+                "entry must not contain the bearer token: $entry",
+                entry.contains("RING_TOKEN_$step")
+            )
+            assertFalse(
+                "entry must not contain the email: $entry",
+                entry.contains("ring.user$step@example.test")
+            )
+            assertFalse(
+                "entry must not contain the device path: $entry",
+                entry.contains("/storage/emulated/0")
+            )
+        }
+    }
+
+    @Test
     fun secretRedactor_userFacingAllowsOnlySafeExceptions() {
         assertEquals(
             "安全提示",

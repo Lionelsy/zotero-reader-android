@@ -393,6 +393,12 @@ object SafeCrashRecorder {
         }
     }
 
+    internal fun clearRecentNonFatalsForTest() {
+        synchronized(nonFatalLock) {
+            recentNonFatals.clear()
+        }
+    }
+
     private fun snapshotBreadcrumbs(): List<String> = synchronized(breadcrumbLock) {
         breadcrumbs.toList()
     }

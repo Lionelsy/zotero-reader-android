@@ -253,6 +253,13 @@
     <string name="settings_crash_copy">复制诊断信息</string>
     <string name="settings_crash_clear">清除</string>
 
+    <string name="settings_diagnostics_copy_feedback">已复制脱敏技术诊断信息（不含 Key、令牌、邮箱与设备路径）</string>
+    <string name="settings_diagnostics_non_fatal_title">近期非致命错误</string>
+    <string name="settings_diagnostics_non_fatal_empty">暂无记录</string>
+    <string name="settings_diagnostics_non_fatal_count">已记录 %1$s 条</string>
+    <string name="settings_diagnostics_last_crash_title">上次崩溃记录</string>
+    <string name="settings_diagnostics_copy_action">复制技术诊断信息</string>
+
     <string name="settings_backup_working_checking">正在解密并检查…</string>
     <string name="settings_backup_write_selected_failed">无法写入所选文件</string>
     <string name="settings_backup_exported">配置已加密导出，请把文件和密码分开保存</string>

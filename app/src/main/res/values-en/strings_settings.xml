@@ -254,6 +254,13 @@
     <string name="settings_crash_copy">Copy diagnostics</string>
     <string name="settings_crash_clear">Clear</string>
 
+    <string name="settings_diagnostics_copy_feedback">Redacted technical diagnostics copied (no API keys, tokens, email addresses, or device paths)</string>
+    <string name="settings_diagnostics_non_fatal_title">Recent non-fatal errors</string>
+    <string name="settings_diagnostics_non_fatal_empty">None recorded</string>
+    <string name="settings_diagnostics_non_fatal_count">%1$s recorded</string>
+    <string name="settings_diagnostics_last_crash_title">Last crash report</string>
+    <string name="settings_diagnostics_copy_action">Copy technical diagnostics</string>
+
     <string name="settings_backup_working_checking">Decrypting and checking…</string>
     <string name="settings_backup_write_selected_failed">Couldn\'t write the selected file</string>
     <string name="settings_backup_exported">Configuration exported with encryption. Keep the file and password in separate places.</string>
