@@ -110,14 +110,33 @@ class AttachmentSourceWiringTest {
     fun redownloadReachesOneDriveWhenBothSourcesAreConfigured() {
         val viewModel = source("ui/MainViewModel.kt")
         val block = blockAfter(viewModel, "fun redownloadAttachment(", maxChars = 5_000)
+        val helper = blockAfter(
+            viewModel,
+            "private suspend fun redownloadAttachmentFromConfiguredSources(",
+            maxChars = 2_000
+        )
+        val rule = blockAfter(
+            viewModel,
+            "internal suspend fun redownloadAttachmentFromSources(",
+            maxChars = 2_500
+        )
 
         assertTrue(
-            "an explicit 重新下载 must try the OneDrive copy first when configured",
-            block.contains("val remoteResult = deps.oneDriveFiles.redownloadAttachment(attachment)")
+            "an explicit 重新下载 must resolve its source through the shared configured-source helper",
+            block.contains("redownloadAttachmentFromConfiguredSources(")
+        )
+        assertTrue(
+            "the configured-source helper must try the OneDrive copy first when configured",
+            helper.contains("deps.oneDriveFiles.redownloadAttachment(target)") &&
+                helper.contains("redownloadAttachmentFromSources(")
         )
         assertTrue(
             "a folder-only setup must still re-read the local folder",
-            block.contains("sourceLabel = deps.strings[R.string.viewmodel_attachment_source_local_folder_mirror]")
+            helper.contains("ensureLocalMirrorAttachment(target)")
+        )
+        assertTrue(
+            "the shared source rule must keep the folder-only mirror label",
+            rule.contains("strings[R.string.viewmodel_attachment_source_local_folder_mirror]")
         )
     }
 
@@ -232,10 +251,34 @@ class AttachmentSourceWiringTest {
             openAnywayBlock.contains("publishOpenedPdfSession(")
         )
 
-        val redownloadBlock = blockAfter(viewModel, "fun redownloadLocalCopyMismatch(", maxChars = 600)
+        val redownloadBlock = blockAfter(viewModel, "fun redownloadLocalCopyMismatch(", maxChars = 3_700)
         assertTrue(
-            "改从 OneDrive 重新下载 must reuse the Graph-first redownload",
-            redownloadBlock.contains("redownloadAttachment(prompt.attachment)")
+            "改从 OneDrive 重新下载 must use the shared configured-source redownload",
+            redownloadBlock.contains("redownloadAttachmentFromConfiguredSources(")
+        )
+        assertTrue(
+            "a successful redownload must publish the target PDF through a reader open request",
+            redownloadBlock.contains("completeMismatchRedownload(") &&
+                redownloadBlock.contains("publishOpenedPdfSession(") &&
+                redownloadBlock.contains("openedPdfSessionAfterMismatchRedownload(")
+        )
+        assertTrue(
+            "the redownload open must use the reader request and clear-epoch gates",
+            redownloadBlock.contains("beginReaderRequest(") &&
+                redownloadBlock.contains("isStaleClearEpoch(startedEpoch)")
+        )
+        assertTrue(
+            "the redownload open must be tracked and cancellable like an ordinary open",
+            redownloadBlock.contains("launchClearableWriter(") &&
+                redownloadBlock.contains("activeOpenAttachmentJobs[prompt.attachment.key] = job")
+        )
+        assertTrue(
+            "a failed redownload must keep the reload-failure report",
+            redownloadBlock.contains("R.string.viewmodel_attachment_reload_failed")
+        )
+        assertFalse(
+            "the mismatch action must not stop at the reloaded hint",
+            redownloadBlock.contains("viewmodel_attachment_reloaded")
         )
         assertTrue(
             "取消/返回 must clear the prompt",

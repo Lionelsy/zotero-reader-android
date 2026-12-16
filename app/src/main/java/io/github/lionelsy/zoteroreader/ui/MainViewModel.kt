@@ -1259,22 +1259,30 @@ internal suspend fun redownloadAttachmentFromSources(
 }
 
 /**
- * Completes a copy-mismatch redownload. Seam scaffold with the existing behavior: an unsuccessful
- * result is reported through [reportFailure] (unless cancelled or stale), while the success path
- * does not publish an opened session yet.
+ * Completes a copy-mismatch redownload. A successful download opens the document through
+ * [publishOpened] once the request is still current and no clear started; a failed one is
+ * reported through [reportFailure] under the same gates. Cancellation results (including a
+ * download cancelled after its commit) are neither opened nor reported, and a cancellation thrown
+ * by [redownload] keeps propagating.
  */
-@Suppress("UNUSED_PARAMETER")
 internal suspend fun completeMismatchRedownload(
     redownload: suspend () -> RedownloadSourceOutcome,
     isStaleEpoch: () -> Boolean,
     readerCoordinator: ReaderRequestCoordinator,
     request: ReaderRequestCoordinator.Request,
-    publishOpened: (File) -> Unit,
+    publishOpened: suspend (File) -> Unit,
     reportFailure: (String, Throwable) -> Unit
 ) {
     val outcome = redownload()
-    outcome.result.onFailure { error ->
-        if (error !is CancellationException && !isStaleEpoch()) {
+    outcome.result.onSuccess { file ->
+        if (!isStaleEpoch() && readerCoordinator.isCurrent(request)) {
+            publishOpened(file)
+        }
+    }.onFailure { error ->
+        if (error !is CancellationException &&
+            !isStaleEpoch() &&
+            readerCoordinator.isCurrent(request)
+        ) {
             reportFailure(outcome.sourceLabel, error)
         }
     }
@@ -2881,8 +2889,8 @@ class MainViewModel(
 
     /**
      * Publishes the reader session for a resolved [file], once [request] still owns the open and
-     * no clear started meanwhile. Shared by an ordinary open and the copy-mismatch dialog's
-     * "仍打开", which differ only in how [file] was obtained.
+     * no clear started meanwhile. Shared by an ordinary open, the copy-mismatch dialog's "仍打开"
+     * and its "改从 OneDrive 重新下载", which differ only in how [file] was obtained.
      */
     private suspend fun publishOpenedPdfSession(
         request: ReaderRequestCoordinator.Request,
@@ -2891,7 +2899,21 @@ class MainViewModel(
         attachment: AttachmentEntity,
         allPdfAttachments: List<AttachmentEntity>,
         file: File,
-        landing: OpenLandingPage
+        landing: OpenLandingPage,
+        buildSession: (
+            freshAttachment: AttachmentEntity,
+            refreshedAlternates: List<AttachmentEntity>,
+            filePath: String
+        ) -> PdfDocumentSession = { freshAttachment, refreshedAlternates, filePath ->
+            openedPdfSession(
+                item = item,
+                attachment = freshAttachment,
+                filePath = filePath,
+                alternateAttachments = refreshedAlternates,
+                landingPage = landing.page,
+                showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
+            )
+        }
     ) {
         val published = publishOpenedPdfSessionFlow(
             readerCoordinator = readerCoordinator,
@@ -2915,13 +2937,10 @@ class MainViewModel(
                 _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - key
             },
             writeSession = { freshAttachment, refreshedAlternates ->
-                _pdfSession.value = openedPdfSession(
-                    item = item,
-                    attachment = freshAttachment,
-                    filePath = file.absolutePath,
-                    alternateAttachments = refreshedAlternates,
-                    landingPage = landing.page,
-                    showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
+                _pdfSession.value = buildSession(
+                    freshAttachment,
+                    refreshedAlternates,
+                    file.absolutePath
                 )
             }
         )
@@ -3001,14 +3020,89 @@ class MainViewModel(
     }
 
     /**
-     * "改从 OneDrive 重新下载" on the copy-mismatch dialog. Delegates to the existing
-     * [redownloadAttachment], whose first step is a Graph download and therefore never re-reads
-     * the local folder.
+     * "改从 OneDrive 重新下载" on the copy-mismatch dialog. Downloads the attachment through the
+     * configured sources and, on success, opens the target PDF directly through the reader's own
+     * request and clear-epoch gates instead of only showing the reloaded hint. Failure keeps the
+     * reload-failure report; cancelling the download neither opens the PDF nor reports a failure.
      */
     fun redownloadLocalCopyMismatch() {
         val prompt = _localCopyMismatchPrompt.value ?: return
         _localCopyMismatchPrompt.value = null
-        redownloadAttachment(prompt.attachment)
+        if (rejectWhileBusy()) return
+        val oneDriveSource = hasOneDriveSource()
+        val localSource = hasLocalFolderSource()
+        if (!oneDriveSource && !localSource) {
+            if (settings.value.localStorageMirrorPath.isNotBlank()) {
+                showLocalFolderUnavailable(localFolderStatus.value)
+            } else {
+                showOneDriveNotReady()
+            }
+            return
+        }
+        val startedEpoch = clearEpoch.get()
+        val request = beginReaderRequest(
+            kind = ReaderRequestCoordinator.Kind.OPEN,
+            attachmentKey = prompt.attachment.key
+        )
+        val landing = OpenLandingPage(prompt.initialPageOverride)
+        activeOpenLandingPages[prompt.attachment.key] = landing
+        val job = launchClearableWriter(
+            name = "pdf-redownload-mismatch:${prompt.attachment.key}",
+            attachmentKey = prompt.attachment.key
+        ) {
+            try {
+                completeMismatchRedownload(
+                    redownload = {
+                        redownloadAttachmentFromConfiguredSources(
+                            attachment = prompt.attachment,
+                            oneDriveSource = oneDriveSource,
+                            localSource = localSource
+                        )
+                    },
+                    isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
+                    readerCoordinator = readerCoordinator,
+                    request = request,
+                    publishOpened = { file ->
+                        publishOpenedPdfSession(
+                            request = request,
+                            startedEpoch = startedEpoch,
+                            item = prompt.item,
+                            attachment = prompt.attachment,
+                            allPdfAttachments = prompt.allPdfAttachments,
+                            file = file,
+                            landing = landing,
+                            buildSession = { freshAttachment, refreshedAlternates, filePath ->
+                                openedPdfSessionAfterMismatchRedownload(
+                                    prompt = prompt,
+                                    freshAttachment = freshAttachment,
+                                    filePath = filePath,
+                                    alternateAttachments = refreshedAlternates,
+                                    showTwoPageSpread = pdfTwoPageSpreadByItem[prompt.item.key] == true
+                                )
+                            }
+                        )
+                    },
+                    reportFailure = { sourceLabel, error ->
+                        showAttachmentFailure(
+                            prefix = deps.strings.format(
+                                R.string.viewmodel_attachment_reload_failed,
+                                sourceLabel
+                            ),
+                            error = error
+                        )
+                    }
+                )
+            } finally {
+                readerCoordinator.finish(request)
+            }
+        }
+        activeOpenAttachmentJobs[prompt.attachment.key] = job
+        job.invokeOnCompletion {
+            if (activeOpenAttachmentJobs[prompt.attachment.key] === job) {
+                activeOpenAttachmentJobs.remove(prompt.attachment.key)
+                activeOpenLandingPages.remove(prompt.attachment.key)
+            }
+        }
     }
 
     fun dismissLocalCopyMismatch() {
@@ -3525,43 +3619,13 @@ class MainViewModel(
             name = "pdf-redownload:${attachment.key}",
             attachmentKey = attachment.key
         ) {
-            val result: Result<File>
-            val sourceLabel: String
-            if (oneDriveSource) {
-                val remoteResult = deps.oneDriveFiles.redownloadAttachment(attachment)
-                val remoteFailure = remoteResult.exceptionOrNull()
-                if (remoteResult.isSuccess) {
-                    result = remoteResult
-                    sourceLabel = "OneDrive"
-                } else if (localSource && remoteFailure !is CancellationException) {
-                    // The OneDrive copy is unavailable (deleted, renamed, network); a readable
-                    // local file is still a legitimate fallback. A revoked folder never gets here
-                    // because localSource is the probed status.
-                    val manager = deps.oneDriveFiles as? OneDriveFileManager
-                    val localResult = manager?.ensureLocalMirrorAttachment(attachment)
-                        ?: Result.failure(
-                            LocalMirrorUnavailableException(settings.value.localStorageMirrorPath, deps.strings)
-                        )
-                    if (localResult.isSuccess) {
-                        result = localResult
-                        sourceLabel = deps.strings[R.string.viewmodel_attachment_source_local_folder]
-                    } else {
-                        result = remoteResult
-                        sourceLabel = "OneDrive"
-                    }
-                } else {
-                    result = remoteResult
-                    sourceLabel = "OneDrive"
-                }
-            } else {
-                val manager = deps.oneDriveFiles as? OneDriveFileManager
-                result = manager?.ensureLocalMirrorAttachment(attachment)
-                    ?: Result.failure(
-                        LocalMirrorUnavailableException(settings.value.localStorageMirrorPath, deps.strings)
-                    )
-                sourceLabel = deps.strings[R.string.viewmodel_attachment_source_local_folder_mirror]
-            }
-            result.onSuccess { file ->
+            val outcome = redownloadAttachmentFromConfiguredSources(
+                attachment = attachment,
+                oneDriveSource = oneDriveSource,
+                localSource = localSource
+            )
+            val sourceLabel = outcome.sourceLabel
+            outcome.result.onSuccess { file ->
                 if (isStaleClearEpoch(startedEpoch)) return@onSuccess
                 // Re-open the document in the active reader. The returned File is authoritative:
                 // a redownload may land under a different name/path, so the session must follow
@@ -3593,6 +3657,33 @@ class MainViewModel(
             }
         }
     }
+
+    /**
+     * Resolves the configured source selection for a redownload: OneDrive first when configured,
+     * falling back to a readable local mirror only on a non-cancelled OneDrive failure, and never
+     * touching OneDrive from a folder-only setup.
+     */
+    private suspend fun redownloadAttachmentFromConfiguredSources(
+        attachment: AttachmentEntity,
+        oneDriveSource: Boolean,
+        localSource: Boolean
+    ): RedownloadSourceOutcome = redownloadAttachmentFromSources(
+        attachment = attachment,
+        oneDriveSource = oneDriveSource,
+        localSource = localSource,
+        redownloadFromOneDrive = { target -> deps.oneDriveFiles.redownloadAttachment(target) },
+        ensureLocalMirror = { target ->
+            val manager = deps.oneDriveFiles as? OneDriveFileManager
+            manager?.ensureLocalMirrorAttachment(target)
+                ?: Result.failure(
+                    LocalMirrorUnavailableException(
+                        settings.value.localStorageMirrorPath,
+                        deps.strings
+                    )
+                )
+        },
+        strings = deps.strings
+    )
 
     fun removeAttachmentCache(attachment: AttachmentEntity) {
         if (rejectWhileBusy()) return
