@@ -160,7 +160,7 @@ class ConfigBackupWriteGateInstrumentedTest {
     }
 
     @Test
-    fun aConfigBackupActionBlocksEveryOtherWriterUntilItEnds() = runBlocking {
+    fun aConfigBackupActionBlocksEveryOtherWriterUntilItEnds() = runBlocking<Unit> {
         val sync = RecordingSyncService()
         val auth = RecordingAuthService(app.oneDriveAuth)
         val viewModel = MainViewModel(Dependencies(app, sync, auth), app)

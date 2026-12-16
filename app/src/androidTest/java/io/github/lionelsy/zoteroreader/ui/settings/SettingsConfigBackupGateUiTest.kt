@@ -1,10 +1,10 @@
 package io.github.lionelsy.zoteroreader.ui.settings
 
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -85,8 +85,9 @@ class SettingsConfigBackupGateUiTest {
             app.getString(R.string.settings_pref_auto_tags_title),
             app.getString(R.string.settings_pref_secure_screen_title)
         ).forEach { title ->
-            composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(title))
-            composeRule.onNodeWithText(title).assertIsNotEnabled()
+            val switch = hasText(title) and hasClickAction()
+            composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(switch)
+            composeRule.onNode(switch).assertIsNotEnabled()
         }
     }
 }
