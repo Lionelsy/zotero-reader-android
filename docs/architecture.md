@@ -251,7 +251,7 @@ CI 的 `check.yml` 在每次 push/PR 上跑 `:app:testDebugUnitTest :app:lintRel
 
 ### 横屏挖孔与侧边导航栏（模拟器人工验证）
 
-`SafeDrawingInsetsPolicyTest` 只验证横向 safe drawing 策略只保留左右两侧、以及根修饰符对非零横向 inset 会加上 padding；工作区、PDF 阅读器、全屏笔记阅读器、设置页及其全屏对话框共用 `Modifier.horizontalSafeDrawingPadding()`。真实挖孔和侧边导航栏是否遮挡仍要在模拟器上人工确认，JVM 测试不能代替：
+`SafeDrawingInsetsPolicyTest` 验证横向 safe drawing 策略只保留左右两侧、去掉上下两侧，并检查根修饰符实际携带的 inset 数值只有左右 44/48；`OnboardingSmokeTest` 在设置页根上注入合成的横屏挖孔（左 44dp）和侧边导航栏（右 48dp）inset，断言真实设置页的返回按钮与列表都落在左右安全区内。工作区、PDF 阅读器、全屏笔记阅读器、设置页及其全屏对话框共用 `Modifier.horizontalSafeDrawingPadding()`。真实挖孔和侧边导航栏是否遮挡仍要在模拟器上人工确认，JVM 测试与合成 inset 的布局测试不能代替：
 
 1. 在 Android Studio Device Manager 新建或编辑 API 30+ 的 AVD，在 Show Advanced Settings 里把 Display cutout 设为 Corner 或 Tall；分别用三键导航和手势导航各跑一遍，平板尺寸的 AVD 另测 600dp/840dp/1002dp 分档。
 2. 启动后固定横屏（关闭自动旋转并切到横向）：
