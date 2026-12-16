@@ -89,24 +89,41 @@ class PdfPickerDisplayNameTest {
     @Test
     fun uniqueFilenamesBlankPlaceholdersAndFilteredRowsKeepTheExistingNames() {
         val unique = pdfAttachment("UNIQ1234", "Unique.pdf")
+        val contentTypePdf = AttachmentEntity(
+            key = "CONTENT1",
+            filename = "Paper",
+            contentType = "application/pdf"
+        )
         val blankTrim = pdfAttachment("BLANK1111", "   ")
         val blankEmpty = pdfAttachment("BLANK2222", "")
         val deletedSameName = pdfAttachment("DEAD0000", "Unique.pdf").copy(isDeleted = true)
         val nonPdfSameName = AttachmentEntity(
-            key = "EPUB0000",
-            filename = "Unique.pdf",
-            contentType = "application/epub+zip"
+            key = "TEXT0000",
+            filename = "Paper",
+            contentType = "text/plain"
         )
 
         val entries = buildPdfPickerEntries(
             currentAttachment = null,
-            candidates = listOf(unique, blankTrim, blankEmpty, deletedSameName, nonPdfSameName),
+            candidates = listOf(
+                unique,
+                contentTypePdf,
+                blankTrim,
+                blankEmpty,
+                deletedSameName,
+                nonPdfSameName
+            ),
             strings = strings
         )
 
-        assertEquals(3, entries.size)
+        assertEquals(4, entries.size)
         val names = entries.associate { it.attachment.key to it.displayName }
         assertEquals("Unique.pdf", names["UNIQ1234"])
+        assertEquals(
+            "a non-PDF attachment with the same filename must not trigger disambiguation",
+            "Paper",
+            names["CONTENT1"]
+        )
         assertEquals(
             strings.format(R.string.reader_pdf_picker_missing_filename, "BLANK1111"),
             names["BLANK1111"]
