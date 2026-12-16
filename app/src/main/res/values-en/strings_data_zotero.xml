@@ -104,6 +104,10 @@
     <string name="data_zotero_sync_top_items_prefetching">Loading the list of papers first, then syncing notes and attachments…</string>
     <string name="data_zotero_sync_cooldown">Zotero server cooling down…</string>
     <string name="data_zotero_sync_cooldown_too_long">The Zotero server\'s cooldown is taking too long. Try again later.</string>
+    <plurals name="data_zotero_sync_cooldown_remaining">
+        <item quantity="one">The Zotero server asked for a cooldown. Try again in %1$s second.</item>
+        <item quantity="other">The Zotero server asked for a cooldown. Try again in %1$s seconds.</item>
+    </plurals>
     <plurals name="data_zotero_sync_retry_rate_limited">
         <item quantity="one">Zotero is receiving too many requests. Retrying automatically in %1$s second (attempt %2$s of %3$s)</item>
         <item quantity="other">Zotero is receiving too many requests. Retrying automatically in %1$s seconds (attempt %2$s of %3$s)</item>
