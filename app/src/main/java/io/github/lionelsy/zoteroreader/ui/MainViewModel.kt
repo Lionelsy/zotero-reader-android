@@ -45,6 +45,7 @@ import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorUpdateSnackbar
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthException
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
 import io.github.lionelsy.zoteroreader.data.onedrive.OfflineCacheProbe
+import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchPlan
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReport
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReportService
 import io.github.lionelsy.zoteroreader.data.onedrive.SafeDownloadException
@@ -1247,6 +1248,17 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
         parts.joinToString(strings[R.string.viewmodel_prefetch_summary_separator])
     )
 }
+
+/**
+ * User-facing prompt shown before a prefetch whose estimated download volume exceeds the cache
+ * budget; the completed message fills R.string.viewmodel_prefetch_limit_prompt with the
+ * collection name, [PrefetchPlan.toCacheCount], and the formatted estimated and available sizes.
+ */
+internal fun prefetchLimitPromptMessage(
+    collectionName: String,
+    plan: PrefetchPlan,
+    strings: AppStrings
+): String = ""
 
 /**
  * The user's own sign-out of OneDrive, and what to tell them about it.

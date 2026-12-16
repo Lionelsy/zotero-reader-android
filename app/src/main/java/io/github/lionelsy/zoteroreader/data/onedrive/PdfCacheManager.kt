@@ -30,17 +30,47 @@ const val DEFAULT_PREFETCH_QUIESCE_TIMEOUT_MS = 10_000L
  * `successCount` during the loop is not a terminal number because the final bounded LRU pass can
  * still evict files that were downloaded earlier in the same run.
  *
- * Invariant: `available + evicted + failed == total`.
+ * Invariant: `available + evicted + failed + skippedOverLimit == total`.
  */
 data class PrefetchReport(
     val retainedCache: Int,
     val mirrored: Int,
     val evicted: Int,
     val failed: Int,
-    val total: Int
+    val total: Int,
+    val skippedOverLimit: Int = 0
 ) {
     /** Attachments that can actually be opened offline right now. */
     val available: Int get() = retainedCache + mirrored
+}
+
+/**
+ * Pre-download estimate for one collection prefetch, used to warn the user before a batch that
+ * would exceed the cache budget starts downloading.
+ */
+data class PrefetchPlan(
+    val totalCount: Int,
+    val alreadyCachedCount: Int,
+    val toCacheCount: Int,
+    val estimatedDownloadBytes: Long,
+    val currentCacheBytes: Long,
+    val cacheLimitBytes: Long,
+    val availableCacheBytes: Long,
+    val exceedsCacheLimit: Boolean,
+    val downloadBudgetBytes: Long?
+)
+
+/**
+ * Optional preflight contract implemented by [PdfCacheManager]: estimates whether a collection
+ * prefetch fits the cache budget before any download starts. Hosts treat a missing implementation
+ * or a failed estimate as fail-open.
+ */
+interface PrefetchPreflightService {
+    suspend fun planPrefetch(
+        collectionKey: String,
+        includeSubcollections: Boolean,
+        localOnly: Boolean = false
+    ): Result<PrefetchPlan>
 }
 
 /**
@@ -61,6 +91,7 @@ interface PrefetchReportService {
         includeSubcollections: Boolean,
         protectedAttachmentKey: String?,
         localOnly: Boolean = false,
+        maxNewCacheBytes: Long? = null,
         onProgress: (completed: Int, total: Int) -> Unit
     ): Result<PrefetchReport>
 }
@@ -228,7 +259,7 @@ class PdfCacheManager internal constructor(
     private val prefs: AppPreferences,
     private val fileService: OneDriveFileService,
     private val strings: AppStrings
-) : PdfCacheService, PrefetchReportService, OfflineCacheProbe {
+) : PdfCacheService, PrefetchReportService, PrefetchPreflightService, OfflineCacheProbe {
 
     constructor(
         context: Context,
@@ -504,11 +535,20 @@ class PdfCacheManager internal constructor(
         onProgress = onProgress
     ).map { it.available }
 
+    override suspend fun planPrefetch(
+        collectionKey: String,
+        includeSubcollections: Boolean,
+        localOnly: Boolean
+    ): Result<PrefetchPlan> = Result.failure(
+        UnsupportedOperationException("Prefetch preflight is not implemented yet")
+    )
+
     override suspend fun prefetchCollectionWithReport(
         collectionKey: String,
         includeSubcollections: Boolean,
         protectedAttachmentKey: String?,
         localOnly: Boolean,
+        maxNewCacheBytes: Long?,
         onProgress: (completed: Int, total: Int) -> Unit
     ): Result<PrefetchReport> = withContext(ioDispatcher) {
         val prefetch = ActivePrefetch(currentCoroutineContext()[Job])

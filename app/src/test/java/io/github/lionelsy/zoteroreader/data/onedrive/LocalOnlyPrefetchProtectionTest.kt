@@ -58,7 +58,8 @@ class LocalOnlyPrefetchProtectionTest {
 
         override suspend fun ensureCachedForPrefetch(
             attachment: AttachmentEntity,
-            protectedAttachmentKeys: Set<String>
+            protectedAttachmentKeys: Set<String>,
+            prefetchBudget: Long?
         ): Result<File> = error("a folder-only prefetch must not use ensureCachedForPrefetch")
 
         override suspend fun ensureLocalMirrorForPrefetch(

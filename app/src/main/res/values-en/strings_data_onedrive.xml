@@ -61,6 +61,7 @@
     <string name="data_onedrive_file_network_failed">The network connection failed or timed out. Try again later.</string>
     <string name="data_onedrive_file_invalid_attachment_path">The attachment path parameter is invalid, so it can\'t be downloaded</string>
     <string name="data_onedrive_file_download_failed_retry_unknown">OneDrive download failed. Try again later.</string>
+    <string name="data_onedrive_file_storage_insufficient">Not enough storage space to download this PDF. Free up some space and try again.</string>
     <string name="data_onedrive_file_mirror_grant_missing">The system didn\'t grant persistent read access to the folder \"%1$s\". The previous PDF source is still in use. Re-select the folder or sign in to OneDrive instead.</string>
     <string name="data_onedrive_file_mirror_unavailable">The folder \"%1$s\" can\'t be accessed right now (access is still granted, but its provider is unavailable or the folder has moved). The previous PDF source is still in use. Re-select the folder or sign in to OneDrive instead.</string>
     <string name="data_onedrive_file_mirror_direct_unreadable">The system doesn\'t allow reading \"%1$s\". The previous PDF source is still in use. Re-select the folder or sign in to OneDrive instead.</string>

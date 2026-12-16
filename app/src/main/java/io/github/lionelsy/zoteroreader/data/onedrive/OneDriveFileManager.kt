@@ -487,7 +487,8 @@ interface PrefetchFileResolver {
     /** Local folder, then app cache, then OneDrive; never records a read. */
     suspend fun ensureCachedForPrefetch(
         attachment: AttachmentEntity,
-        protectedAttachmentKeys: Set<String>
+        protectedAttachmentKeys: Set<String>,
+        prefetchBudget: Long? = null
     ): Result<File>
 
     /**
@@ -1299,6 +1300,13 @@ class OneDriveFileManager internal constructor(
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
     internal var cacheLimitProvider: () -> Long = { prefs.cacheLimitBytes }
 
+    /**
+     * Test seam for free space on the cache volume, in bytes. `null` leaves the real volume's
+     * usable space in charge; a non-null provider lets the download path be tested before the
+     * body request without filling a disk.
+     */
+    internal var availableDiskSpaceProvider: (() -> Long)? = null
+
     /** SAF access seam; plain JVM tests inject a fake document source. */
     internal var safDocumentAccess: SafMirrorDocumentAccess = DefaultSafMirrorDocumentAccess()
 
@@ -1405,7 +1413,8 @@ class OneDriveFileManager internal constructor(
 
     override suspend fun ensureCachedForPrefetch(
         attachment: AttachmentEntity,
-        protectedAttachmentKeys: Set<String>
+        protectedAttachmentKeys: Set<String>,
+        prefetchBudget: Long?
     ): Result<File> = resolveCachedAttachment(
         attachment = attachment,
         recordOpen = false,
