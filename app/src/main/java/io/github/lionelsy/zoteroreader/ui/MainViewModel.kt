@@ -58,6 +58,7 @@ import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckFailure
 import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckResult
+import io.github.lionelsy.zoteroreader.domain.CacheNoticeSource
 import io.github.lionelsy.zoteroreader.domain.CacheStats
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
@@ -2145,6 +2146,7 @@ class MainViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     init {
+        observeCacheNotices()
         observeOAuthCallbackResults()
         observeClearAllWipe()
         restoreOneDriveSignInPendingState()
@@ -2160,6 +2162,13 @@ class MainViewModel(
                     refreshLocalFolderStatus()
                     refreshOfflineTruth()
                 }
+        }
+    }
+
+    private fun observeCacheNotices() {
+        val source = deps.oneDriveFiles as? CacheNoticeSource ?: return
+        viewModelScope.launch(safeCoroutineHandler) {
+            relayCacheNotices(source, snackbarQueue, deps.strings)
         }
     }
 

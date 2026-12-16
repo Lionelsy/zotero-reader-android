@@ -536,7 +536,8 @@ interface OneDriveFileService {
     suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File>
 
     /**
-     * Cancels an active download for [attachmentKey], if any.
+     * Cancels an active download for [attachmentKey], if any. A download whose file has already
+     * been completely written over the cached copy is kept and only no longer opened.
      */
     fun cancelDownload(attachmentKey: String)
 }
@@ -567,9 +568,13 @@ data class CacheNotice(
     val kind: CacheNoticeKind
 )
 
-/** Observable queue of [CacheNotice]s. Implemented by the OneDrive file manager. */
+/**
+ * Observable queue of [CacheNotice]s. Implemented by the OneDrive file manager. Pending notices are
+ * bounded; past the limit the oldest are dropped. A notice is also removed once [consumeNotice]
+ * is called for it.
+ */
 interface CacheNoticeSource {
-    /** Pending notices, oldest first. A notice is never dropped before it is consumed. */
+    /** Pending notices, oldest first, capped by the producer. */
     val cacheNotices: StateFlow<List<CacheNotice>>
 
     /** Removes the notice with [id]; unknown ids are ignored. */

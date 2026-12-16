@@ -797,6 +797,11 @@ internal class ActiveOperation(
     var isCancelled: Boolean = false
         private set
 
+    /** Whether a cancel discards a file that this operation already committed to the cache. */
+    @Volatile
+    var discardsCommittedFileOnCancel: Boolean = false
+        private set
+
     @Volatile
     private var downloadHandle: ActiveDownloadHandle? = null
 
@@ -815,6 +820,12 @@ internal class ActiveOperation(
         partFile?.let { file ->
             runCatching { if (file.exists()) file.delete() }
         }
+    }
+
+    /** Cancels for a cache wipe or clear-all, which must remove an already committed file too. */
+    fun cancelForCacheWipe() {
+        discardsCommittedFileOnCancel = true
+        cancel()
     }
 
     fun finish() {
@@ -1337,7 +1348,9 @@ class OneDriveFileManager internal constructor(
 
     private fun postNotice(attachmentKey: String, kind: CacheNoticeKind) {
         val notice = CacheNotice(nextNoticeId.getAndIncrement(), attachmentKey, kind)
-        _cacheNotices.update { current -> current + notice }
+        _cacheNotices.update { current ->
+            (current + notice).takeLast(MAX_PENDING_CACHE_NOTICES)
+        }
     }
 
     /** Last successful resolution per attachment, for prefetch accounting only. */
@@ -1916,7 +1929,7 @@ class OneDriveFileManager internal constructor(
     }
 
     override fun cancelAllDownloads() {
-        activeOperationsSnapshot().forEach { it.cancel() }
+        activeOperationsSnapshot().forEach { it.cancelForCacheWipe() }
         activeDownloads.values.toList().forEach { it.cancel() }
     }
 
@@ -3322,11 +3335,17 @@ class OneDriveFileManager internal constructor(
             onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN)
 
             if (handle.isCancelled || operation.isCancelled) {
-                // The clear/cancel raced the commit above. Remove both the pointer and the file so
-                // a download that outlived the wipe cannot resurrect the cached attachment.
-                rollbackCommittedCachePointer(safeKey, targetFile.absolutePath, attachment.parentItemKey)
-                cleanupFileQuietly(targetFile)
-                committedTarget = null
+                if (operation.discardsCommittedFileOnCancel) {
+                    // The clear/cancel raced the commit above. Remove both the pointer and the
+                    // file so a download that outlived the wipe cannot resurrect the cached
+                    // attachment.
+                    rollbackCommittedCachePointer(safeKey, targetFile.absolutePath, attachment.parentItemKey)
+                } else if (acceptedMismatch) {
+                    // The row now records the accepted mismatch, so a later open hits it without
+                    // downloading again; announce it now or the user would never see it.
+                    Log.w(TAG, "Downloaded PDF MD5 differs from Zotero's record; accepting it")
+                    postNotice(safeKey, CacheNoticeKind.MD5_MISMATCH_ACCEPTED)
+                }
                 throw DownloadCancelledException(safeKey)
             }
             committedTarget = null
@@ -3367,25 +3386,27 @@ class OneDriveFileManager internal constructor(
             Result.success(targetFile)
         } catch (cancelled: DownloadCancelledException) {
             cleanupFileQuietly(partFile)
-            cleanupFileQuietly(committedTarget)
+            cleanupCommittedTargetOnCancel(operation, committedTarget)
             PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
             updateState(safeKey, DownloadState.Idle)
             Result.failure(cancelled)
         } catch (ce: CancellationException) {
             handle.cancel()
             cleanupFileQuietly(partFile)
-            cleanupFileQuietly(committedTarget)
+            cleanupCommittedTargetOnCancel(operation, committedTarget)
             PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
             updateState(safeKey, DownloadState.Idle)
             throw ce
         } catch (ioe: IOException) {
             cleanupFileQuietly(partFile)
-            cleanupFileQuietly(committedTarget)
-            PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
             if (handle.isCancelled || operation.isCancelled) {
+                cleanupCommittedTargetOnCancel(operation, committedTarget)
+                PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
                 updateState(safeKey, DownloadState.Idle)
                 Result.failure(DownloadCancelledException(safeKey))
             } else {
+                cleanupFileQuietly(committedTarget)
+                PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, attachmentDir)
                 SafeCrashRecorder.recordNonFatal("onedrive_download_io", ioe)
                 runCatching { Log.w(TAG, "OneDrive download I/O failed: ${ioe.javaClass.simpleName}") }
                 val msg = safeDownloadFailureMessage(ioe, strings)
@@ -3528,6 +3549,20 @@ class OneDriveFileManager internal constructor(
         }
     }
 
+    /**
+     * Handles a file this operation already moved over the cached copy when the operation ends
+     * cancelled. A cache wipe or clear-all discards it; a user cancel keeps it for the next open,
+     * which simply does not happen now.
+     */
+    private fun cleanupCommittedTargetOnCancel(operation: ActiveOperation, committedTarget: File?) {
+        if (committedTarget == null) return
+        if (operation.discardsCommittedFileOnCancel) {
+            cleanupFileQuietly(committedTarget)
+        } else {
+            runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_cancel_kept_committed_copy") }
+        }
+    }
+
     companion object {
         private const val TAG = "OneDriveFileManager"
         private val MD5_HEX_REGEX = Regex("^[0-9a-fA-F]{32}$")
@@ -3535,7 +3570,11 @@ class OneDriveFileManager internal constructor(
         /** Subdirectory of the app cache that holds "仍打开" copies; never `pdf_cache/`. */
         internal const val UNVERIFIED_LOCAL_COPY_DIR_NAME = "unverified_local_copies"
 
-        /** Pending cache notices kept while no UI consumer drains them; the oldest go first. */
+        /**
+         * Pending cache notices kept while no UI consumer drains them; the oldest go first. The
+         * snackbar shows one message at a time, so a bounded backlog is all the UI can reach and
+         * the queue must not grow without limit when nothing collects it.
+         */
         internal const val MAX_PENDING_CACHE_NOTICES = 8
 
         /** Total attempts per download (1 initial + 1 whole-file replay) for transient failures. */
