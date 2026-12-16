@@ -319,6 +319,12 @@ internal const val LAST_READ_AT_PAUSE_MILLIS = 30_000L
  *   new page change restarts it, so continuous scrolling yields at most one write per pause.
  * - leave — [onLeft] flushes immediately and cancels the pending pause so it cannot double-write.
  *
+ * Every write runs in its own coroutine on [scope] with [errorHandler] installed, so a failing
+ * [write] (or [clock] read) is reported there instead of escaping to the scope's uncaught-exception
+ * handler, which would crash the app. Cancellation is not an error: a cancelled write is dropped
+ * silently and never reaches [errorHandler]. The default handler consumes failures and returns, so
+ * a caller that does not care about reporting still cannot crash from this class.
+ *
  * Pure coroutine logic (no DAO/Room dependency) so it is unit-testable with a virtual clock.
  */
 internal class LastReadAtWriteCoalescer(
@@ -340,7 +346,7 @@ internal class LastReadAtWriteCoalescer(
         if (previous != null && previous != itemKey) {
             // A different item superseded the old session without an explicit close: flush the
             // old item once so opening another paper cannot lose its last-read timestamp.
-            scope.launch { write(previous, clock()) }
+            scope.launch(errorHandler) { write(previous, clock()) }
         }
     }
 
@@ -348,7 +354,7 @@ internal class LastReadAtWriteCoalescer(
     fun onPageSettled(itemKey: String) {
         activeItemKey = itemKey
         pauseJob?.cancel()
-        pauseJob = scope.launch {
+        pauseJob = scope.launch(errorHandler) {
             delay(pauseMillis)
             write(itemKey, clock())
         }
@@ -361,7 +367,7 @@ internal class LastReadAtWriteCoalescer(
     fun onLeft(itemKey: String? = activeItemKey) {
         val key = itemKey ?: return
         cancel()
-        scope.launch { write(key, clock()) }
+        scope.launch(errorHandler) { write(key, clock()) }
     }
 
     /** Drops the pending pause without writing (clear-all / teardown). */

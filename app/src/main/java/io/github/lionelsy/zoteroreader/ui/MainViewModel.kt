@@ -1333,6 +1333,13 @@ class MainViewModel(
 
     private val libraryDao = deps.database.libraryDao()
 
+    private val safeCoroutineHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            SafeCrashRecorder.recordNonFatal("viewmodel_coroutine", throwable)
+            emitSnackbar(deps.strings[R.string.viewmodel_coroutine_recovered])
+        }
+    }
+
     /**
      * Owns `items.lastReadAt` during a reading session. Page changes persist only
      * `attachments.lastReadPage`; the list-level timestamp is written on open (in
@@ -1341,7 +1348,8 @@ class MainViewModel(
      */
     private val lastReadAtWrites = LastReadAtWriteCoalescer(
         scope = viewModelScope,
-        write = { itemKey, timestamp -> persistItemLastReadAt(itemKey, timestamp) }
+        write = { itemKey, timestamp -> persistItemLastReadAt(itemKey, timestamp) },
+        errorHandler = safeCoroutineHandler
     )
 
     /**
@@ -1358,13 +1366,6 @@ class MainViewModel(
         initialSortOrder = deps.prefs.itemSortOrder,
         persistSortOrder = { order -> deps.prefs.itemSortOrder = order }
     )
-
-    private val safeCoroutineHandler = CoroutineExceptionHandler { _, throwable ->
-        if (throwable !is CancellationException) {
-            SafeCrashRecorder.recordNonFatal("viewmodel_coroutine", throwable)
-            emitSnackbar(deps.strings[R.string.viewmodel_coroutine_recovered])
-        }
-    }
 
     // -------------------------------------------------------------------------
     // Core Navigation, Filter, Search & UI Overlay State
