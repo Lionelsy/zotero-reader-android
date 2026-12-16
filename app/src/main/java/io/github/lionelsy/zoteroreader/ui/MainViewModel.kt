@@ -3,6 +3,7 @@ package io.github.lionelsy.zoteroreader.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.runtime.saveable.Saver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -241,10 +242,14 @@ data class DisplayedList<out T>(val key: ListQueryKey, val rows: List<T>)
  * [accept] is true exactly when [key] is another list than the remembered one. The first key is
  * only remembered, never a change: a composition that is created or recreated showing the same
  * list (cold start, rotation, a fold, a layout swap, a pane that comes back) keeps its restored
- * or current scroll position.
+ * or current scroll position. A restored anchor carries the [initialKey] saved with the scroll
+ * position, so the first list shown after restoration is only a change when its key differs.
  */
-internal class ListScrollAnchor {
-    private var key: ListQueryKey? = null
+internal class ListScrollAnchor(initialKey: ListQueryKey? = null) {
+    private var key: ListQueryKey? = initialKey
+
+    /** The list key a saved anchor carries, if any. */
+    internal fun savedKey(): ListQueryKey? = key
 
     /** Remembers [key]; returns whether it is a different list than the one remembered before. */
     fun accept(key: ListQueryKey): Boolean {
@@ -253,6 +258,46 @@ internal class ListScrollAnchor {
         return previous != null && previous != key
     }
 }
+
+internal fun encodeListQueryKey(key: ListQueryKey): List<String> {
+    val (kind, arg1, arg2) = when (val filter = key.filter) {
+        NavigationFilter.AllItems -> Triple("all_items", "", "")
+        NavigationFilter.Unread -> Triple("unread", "", "")
+        NavigationFilter.RecentlyRead -> Triple("recently_read", "", "")
+        NavigationFilter.CachedOffline -> Triple("cached_offline", "", "")
+        NavigationFilter.AllNotes -> Triple("all_notes", "", "")
+        is NavigationFilter.Collection ->
+            Triple("collection", filter.collectionKey, filter.collectionName)
+        is NavigationFilter.Tag -> Triple("tag", filter.tag, "")
+    }
+    return listOf("1", kind, arg1, arg2, key.query, key.sort?.name.orEmpty())
+}
+
+internal fun decodeListQueryKey(encoded: List<String>): ListQueryKey? {
+    if (encoded.size != 6 || encoded[0] != "1") return null
+    val filter = when (encoded[1]) {
+        "all_items" -> NavigationFilter.AllItems
+        "unread" -> NavigationFilter.Unread
+        "recently_read" -> NavigationFilter.RecentlyRead
+        "cached_offline" -> NavigationFilter.CachedOffline
+        "all_notes" -> NavigationFilter.AllNotes
+        "collection" -> NavigationFilter.Collection(encoded[2], encoded[3])
+        "tag" -> NavigationFilter.Tag(encoded[2])
+        else -> return null
+    }
+    val sortToken = encoded[5]
+    val sort = if (sortToken.isEmpty()) {
+        null
+    } else {
+        ItemSortOrder.entries.firstOrNull { it.name == sortToken } ?: return null
+    }
+    return ListQueryKey(filter, encoded[4], sort)
+}
+
+internal val ListScrollAnchorSaver: Saver<ListScrollAnchor, List<String>> = Saver(
+    save = { anchor -> anchor.savedKey()?.let(::encodeListQueryKey).orEmpty() },
+    restore = { _ -> ListScrollAnchor() }
+)
 
 data class SidebarCounts(
     val allItems: Int = 0,

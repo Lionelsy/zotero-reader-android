@@ -1,9 +1,11 @@
 package io.github.lionelsy.zoteroreader.ui
 
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.saveable.SaverScope
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -26,6 +28,9 @@ class ListScrollAnchorTest {
     private val collection = ListQueryKey(NavigationFilter.Collection("C1", "Reading"), "")
     private val searchA = ListQueryKey(NavigationFilter.AllItems, "attention")
     private val searchB = ListQueryKey(NavigationFilter.AllItems, "attention is")
+
+    private fun saveAnchor(anchor: ListScrollAnchor): List<String>? =
+        with(ListScrollAnchorSaver) { with(SaverScope { true }) { save(anchor) } }
 
     @Test
     fun theFirstListIsOnlyRemembered_soAColdStartKeepsItsRestoredPosition() {
@@ -162,5 +167,83 @@ class ListScrollAnchorTest {
 
         assertEquals(0, state.firstVisibleItemIndex)
         assertEquals(0, state.firstVisibleItemScrollOffset)
+    }
+
+    @Test
+    fun theAnchorSaverRoundTripsEveryFilterQueryAndSort() {
+        val filters = listOf(
+            NavigationFilter.AllItems,
+            NavigationFilter.Unread,
+            NavigationFilter.RecentlyRead,
+            NavigationFilter.CachedOffline,
+            NavigationFilter.AllNotes,
+            NavigationFilter.Collection("C1", "Reading"),
+            NavigationFilter.Tag("Reading")
+        )
+        val queries = listOf("", "attention", "attention is")
+        val sorts = listOf(
+            null,
+            ItemSortOrder.DATE_ADDED_DESC,
+            ItemSortOrder.YEAR_DESC,
+            ItemSortOrder.TITLE_ASC
+        )
+        val otherKey = ListQueryKey(
+            NavigationFilter.Tag("__other__"),
+            "__other__",
+            ItemSortOrder.YEAR_DESC
+        )
+        assertNull("a fresh anchor remembers no list", ListScrollAnchor().savedKey())
+
+        for (filter in filters) {
+            for (query in queries) {
+                for (sort in sorts) {
+                    val key = ListQueryKey(filter, query, sort)
+                    val encoded = encodeListQueryKey(key)
+                    assertTrue("$key encodes to a saved list", encoded.isNotEmpty())
+                    assertEquals("the encoding round-trips $key", key, decodeListQueryKey(encoded))
+
+                    val anchor = ListScrollAnchor()
+                    assertFalse(anchor.accept(key))
+                    assertEquals("the anchor saves the list it last saw", key, anchor.savedKey())
+                    val saved = saveAnchor(anchor)
+                    assertNotNull("a shown list is saved", saved)
+                    val restored = ListScrollAnchorSaver.restore(saved!!)
+                    assertNotNull("a saved anchor is restored", restored)
+                    assertFalse("the same list after restore is not a change", restored!!.accept(key))
+                    assertTrue("another list after restore is a change", restored.accept(otherKey))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun anAnchorSeededWithItsListKeyKeepsThatListAndDetectsAnother() {
+        val key = ListQueryKey(NavigationFilter.Unread, "attention", ItemSortOrder.YEAR_DESC)
+        val anchor = ListScrollAnchor(key)
+
+        assertEquals("the seeded list key is what a save would carry", key, anchor.savedKey())
+        assertFalse("the seeded list is not a change", anchor.accept(key))
+        assertEquals(key, anchor.savedKey())
+
+        val other = ListQueryKey(NavigationFilter.AllItems, "", ItemSortOrder.YEAR_DESC)
+        assertTrue("another list is a change after a seeded restore", anchor.accept(other))
+        assertEquals(other, anchor.savedKey())
+    }
+
+    @Test
+    fun malformedSavedAnchorRestoresWithoutAListKey() {
+        val key = ListQueryKey(NavigationFilter.Tag("Reading"), "attention", ItemSortOrder.TITLE_ASC)
+        val encoded = encodeListQueryKey(key)
+        assertNull("an empty encoding is no list key", decodeListQueryKey(emptyList()))
+        assertNull("a truncated encoding is no list key", decodeListQueryKey(encoded.dropLast(1)))
+        assertNull("an extended encoding is no list key", decodeListQueryKey(encoded + "extra"))
+
+        val coldAnchor = ListScrollAnchorSaver.restore(emptyList())
+        assertNotNull("an empty save restores an anchor", coldAnchor)
+        assertNull("the cold anchor remembers no list", coldAnchor!!.savedKey())
+
+        val malformedAnchor = ListScrollAnchorSaver.restore(encoded.dropLast(1))
+        assertNotNull("a malformed save restores an anchor", malformedAnchor)
+        assertNull("a malformed save restores no list key", malformedAnchor!!.savedKey())
     }
 }

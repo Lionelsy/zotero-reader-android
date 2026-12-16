@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui
 
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.saveable.SaverScope
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
@@ -24,6 +25,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -50,6 +52,9 @@ class ListScrollResetContractTest {
         year = "",
         dateAdded = dateAdded
     )
+
+    private fun saveScrollAnchor(anchor: ListScrollAnchor): List<String>? =
+        with(ListScrollAnchorSaver) { with(SaverScope { true }) { save(anchor) } }
 
     @Test
     fun eachListScrollsToTheTopOnlyWhenItsOwnKeyChanges() {
@@ -93,6 +98,81 @@ class ListScrollResetContractTest {
             "the item list is untouched by a notes-list change",
             10,
             freshItemState.firstVisibleItemIndex
+        )
+    }
+
+    @Test
+    fun processDeathWithResetFilterStartsTheRestoredListAtItsTop() {
+        val previousKey = ListQueryKey(
+            NavigationFilter.Collection("C1", "Reading"),
+            "attention",
+            ItemSortOrder.DATE_ADDED_DESC
+        )
+        val listBeforeDeath = LazyListState(
+            firstVisibleItemIndex = 40,
+            firstVisibleItemScrollOffset = 16
+        )
+        val anchorBeforeDeath = ListScrollAnchor()
+        applyListScrollKeyChange(anchorBeforeDeath, previousKey, listBeforeDeath)
+        assertEquals("the first list is only remembered", 40, listBeforeDeath.firstVisibleItemIndex)
+        assertEquals(16, listBeforeDeath.firstVisibleItemScrollOffset)
+
+        val saved = saveScrollAnchor(anchorBeforeDeath)
+        assertNotNull("the shown list is saved for restoration", saved)
+
+        val restoredAnchor = ListScrollAnchorSaver.restore(saved!!)
+        assertNotNull("the saved anchor is restored", restoredAnchor)
+        val restoredList = LazyListState(
+            firstVisibleItemIndex = 40,
+            firstVisibleItemScrollOffset = 16
+        )
+        val resetKey = ListQueryKey(
+            NavigationFilter.AllItems,
+            "",
+            ItemSortOrder.DATE_ADDED_DESC
+        )
+        applyListScrollKeyChange(restoredAnchor!!, resetKey, restoredList)
+
+        assertEquals(
+            "a filter reset by process death starts the default list at its top",
+            0,
+            restoredList.firstVisibleItemIndex
+        )
+        assertEquals(0, restoredList.firstVisibleItemScrollOffset)
+    }
+
+    @Test
+    fun rotationOrLayoutSwapRestoresTheSameListKeyAndKeepsThePosition() {
+        val key = ListQueryKey(
+            NavigationFilter.Collection("C1", "Reading"),
+            "attention",
+            ItemSortOrder.TITLE_ASC
+        )
+        val anchorBeforeChange = ListScrollAnchor()
+        anchorBeforeChange.accept(key)
+        val saved = saveScrollAnchor(anchorBeforeChange)
+        assertNotNull("the shown list is saved for restoration", saved)
+
+        val restoredAnchor = ListScrollAnchorSaver.restore(saved!!)
+        assertNotNull("the saved anchor is restored", restoredAnchor)
+        val restoredList = LazyListState(
+            firstVisibleItemIndex = 40,
+            firstVisibleItemScrollOffset = 16
+        )
+        applyListScrollKeyChange(restoredAnchor!!, key, restoredList)
+
+        assertEquals(
+            "the same list keeps its position across a configuration change",
+            40,
+            restoredList.firstVisibleItemIndex
+        )
+        assertEquals(16, restoredList.firstVisibleItemScrollOffset)
+
+        val swappedAnchor = ListScrollAnchor(key)
+        assertEquals("a swapped-in anchor remembers the same list", key, swappedAnchor.savedKey())
+        assertFalse(
+            "showing the same list after a layout swap is not a change",
+            swappedAnchor.accept(key)
         )
     }
 
