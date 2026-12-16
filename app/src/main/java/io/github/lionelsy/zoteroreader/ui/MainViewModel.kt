@@ -51,6 +51,7 @@ import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchPreflightService
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReport
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReportService
 import io.github.lionelsy.zoteroreader.data.onedrive.SafeDownloadException
+import io.github.lionelsy.zoteroreader.data.onedrive.ScopedDownloadCanceller
 import io.github.lionelsy.zoteroreader.data.onedrive.isOfflineTruth
 import io.github.lionelsy.zoteroreader.data.onedrive.localMirrorGrantToTake
 import io.github.lionelsy.zoteroreader.data.onedrive.planLocalMirrorClear
@@ -1187,35 +1188,45 @@ internal suspend fun commitSwitchedSessionWhenStillCurrent(
 }
 
 /**
- * Red-phase seam: cancels the download for [attachmentKey] owned by [ownerJob]. Temporary
- * behavior delegates to the whole-key [OneDriveFileService.cancelDownload].
+ * Cancels the download for [attachmentKey] owned by [ownerJob] without touching other operations
+ * queued or running for the same attachment. A non-scoped service (test double or legacy
+ * implementation) falls back to the whole-key [OneDriveFileService.cancelDownload].
  */
-@Suppress("UNUSED_PARAMETER")
 internal fun cancelOwnedDownloadOperation(
     files: OneDriveFileService,
     attachmentKey: String,
     ownerJob: Job?
 ): Boolean {
-    files.cancelDownload(attachmentKey)
-    return true
+    val scoped = files as? ScopedDownloadCanceller
+    if (scoped == null) {
+        files.cancelDownload(attachmentKey)
+        return true
+    }
+    return if (ownerJob != null) {
+        scoped.cancelOperation(attachmentKey, ownerJob)
+    } else {
+        scoped.cancelActiveDownload(attachmentKey)
+    }
 }
 
 /**
- * Red-phase seam: resolves the job that owns [request]. Temporary behavior cannot attribute a job
- * yet and returns null.
+ * Resolves the job that owns [request]: a reader open is owned by the open job registered for its
+ * attachment, and an in-reader switch by the active switch job.
  */
-@Suppress("UNUSED_PARAMETER")
 internal fun ownerJobForReaderRequest(
     request: ReaderRequestCoordinator.Request,
     activeOpenAttachmentJobs: Map<String, Job>,
     activePdfSwitchJob: Job?
-): Job? = null
+): Job? = when (request.kind) {
+    ReaderRequestCoordinator.Kind.OPEN -> activeOpenAttachmentJobs[request.attachmentKey]
+    ReaderRequestCoordinator.Kind.SWITCH -> activePdfSwitchJob
+}
 
 /**
- * Red-phase seam: refreshes offline truth after the download for [attachmentKey] stopped.
- * Temporary behavior refreshes immediately without waiting for [ownerJob] or [quiescer].
+ * Refreshes offline truth once the cancelled download for [attachmentKey] has actually stopped:
+ * waits for [ownerJob] to finish (including any commit-window cleanup), or falls back to a bounded
+ * [DownloadQuiescer.awaitDownloadIdle] wait, and then invokes [refresh] exactly once.
  */
-@Suppress("UNUSED_PARAMETER")
 internal suspend fun refreshOfflineTruthAfterDownloadStops(
     ownerJob: Job?,
     quiescer: DownloadQuiescer?,
@@ -1223,6 +1234,14 @@ internal suspend fun refreshOfflineTruthAfterDownloadStops(
     timeoutMillis: Long = 2_000L,
     refresh: () -> Unit
 ) {
+    when {
+        ownerJob != null -> ownerJob.join()
+        quiescer != null && attachmentKey != null -> {
+            withTimeoutOrNull(timeoutMillis) {
+                quiescer.awaitDownloadIdle(attachmentKey, timeoutMillis)
+            }
+        }
+    }
     refresh()
 }
 
@@ -3169,6 +3188,27 @@ class MainViewModel(
     }
 
     /**
+     * Recomputes offline truth immediately and once more after the cancelled download has fully
+     * stopped. A cancel that lands inside the commit window keeps the committed copy and only
+     * writes its cache pointer while unwinding, so the post-stop probe is what turns its badge
+     * "offline" without adding any new source of truth.
+     */
+    private fun scheduleOfflineTruthRefresh(ownerJob: Job?, attachmentKey: String?) {
+        refreshCacheStats()
+        refreshOfflineTruth()
+        viewModelScope.launch(safeCoroutineHandler) {
+            refreshOfflineTruthAfterDownloadStops(
+                ownerJob = ownerJob,
+                quiescer = deps.oneDriveFiles as? DownloadQuiescer,
+                attachmentKey = attachmentKey
+            ) {
+                refreshCacheStats()
+                refreshOfflineTruth()
+            }
+        }
+    }
+
+    /**
      * Supersedes every older open/switch request and aborts its blocking download. Returns the new
      * request token; only that token may publish a session or the switch overlay.
      */
@@ -3181,9 +3221,20 @@ class MainViewModel(
             kind = kind,
             attachmentKey = attachmentKey,
             cancelPreviousDownload = { previous ->
-                // `Job.cancel()` alone cannot stop a blocking OkHttp/SAF read; the service-level
-                // cancel is what makes the abandoned download stop copying bytes.
-                deps.oneDriveFiles.cancelDownload(previous.attachmentKey)
+                // `Job.cancel()` alone cannot stop a blocking OkHttp/SAF read; cancelling only the
+                // superseded request's owned operation stops that copy without touching another
+                // operation (e.g. a prefetch) queued for the same attachment.
+                val ownerJob = ownerJobForReaderRequest(
+                    request = previous,
+                    activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                    activePdfSwitchJob = activePdfSwitchJob
+                )
+                cancelOwnedDownloadOperation(
+                    files = deps.oneDriveFiles,
+                    attachmentKey = previous.attachmentKey,
+                    ownerJob = ownerJob
+                )
+                scheduleOfflineTruthRefresh(ownerJob, previous.attachmentKey)
             },
             beforeBegin = {
                 activePdfSwitchJob?.cancel()
@@ -3460,14 +3511,29 @@ class MainViewModel(
         // Invalidate the attempt *before* cancelling anything: any late return from this job sees a
         // stale token, so it can neither publish the target session nor clear a newer attempt's
         // progress. Cancelling the service download is what actually stops a blocking copy.
+        var cancelledSwitchJob: Job? = null
         cancelPdfSwitchRequest(
             readerCoordinator = readerCoordinator,
             cancelJob = {
-                activePdfSwitchJob?.cancel()
+                val job = activePdfSwitchJob
+                cancelledSwitchJob = job
+                job?.cancel()
                 activePdfSwitchJob = null
             },
             cancelDownload = { request ->
-                request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }
+                request?.let {
+                    val ownerJob = ownerJobForReaderRequest(
+                        request = it,
+                        activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                        activePdfSwitchJob = cancelledSwitchJob
+                    )
+                    cancelOwnedDownloadOperation(
+                        files = deps.oneDriveFiles,
+                        attachmentKey = it.attachmentKey,
+                        ownerJob = ownerJob
+                    )
+                    scheduleOfflineTruthRefresh(ownerJob, it.attachmentKey)
+                }
             },
             clearOverlay = { _pdfSwitchProgress.value = null }
         )
@@ -3529,6 +3595,15 @@ class MainViewModel(
         // Capture the session owner before the session is dropped: leaving the reader flushes
         // `items.lastReadAt` once (the "leave" event) instead of writing it on every page.
         val closingItemKey = _pdfSession.value?.itemKey
+        // The request and its owning job must be captured before cancelJobs clears the maps.
+        val closingRequest = readerCoordinator.currentRequest()
+        val closingOwnerJob = closingRequest?.let {
+            ownerJobForReaderRequest(
+                request = it,
+                activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                activePdfSwitchJob = activePdfSwitchJob
+            )
+        }
         // Invalidate any in-flight open/switch first so a late completion cannot repopulate the
         // session after this call, then stop the job and the blocking download it owns.
         closePdfReaderRequest(
@@ -3540,7 +3615,23 @@ class MainViewModel(
                 activeOpenAttachmentJobs.clear()
             },
             cancelDownload = { request ->
-                request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }
+                request?.let {
+                    val ownerJob = if (it == closingRequest) {
+                        closingOwnerJob
+                    } else {
+                        ownerJobForReaderRequest(
+                            request = it,
+                            activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                            activePdfSwitchJob = activePdfSwitchJob
+                        )
+                    }
+                    cancelOwnedDownloadOperation(
+                        files = deps.oneDriveFiles,
+                        attachmentKey = it.attachmentKey,
+                        ownerJob = ownerJob
+                    )
+                    scheduleOfflineTruthRefresh(ownerJob, it.attachmentKey)
+                }
             },
             clearSession = {
                 _pdfSwitchProgress.value = null
@@ -3730,6 +3821,9 @@ class MainViewModel(
     fun removeAttachmentCache(attachment: AttachmentEntity) {
         if (rejectWhileBusy()) return
         viewModelScope.launch(safeCoroutineHandler) {
+            // Removing the cache is deliberately a whole-key cancel boundary: the file and cache
+            // pointer must not be re-created by another queued operation for the same attachment
+            // while the deletion runs, so PdfCacheManager cancels and quiesces the whole key first.
             val removed = deps.pdfCache.removeAttachmentCache(attachment.key)
             if (removed) {
                 emitSnackbar(deps.strings[R.string.viewmodel_pdf_cache_removed])
@@ -3846,7 +3940,16 @@ class MainViewModel(
             activeOpenAttachmentJobs.remove(attachmentKey)
             activeOpenLandingPages.remove(attachmentKey)
         }
-        deps.oneDriveFiles.cancelDownload(attachmentKey)
+        // Only this open's owned operation (or, with no open job, the transfer currently on the
+        // wire) stops; another operation queued for the same attachment keeps running.
+        cancelOwnedDownloadOperation(
+            files = deps.oneDriveFiles,
+            attachmentKey = attachmentKey,
+            ownerJob = job
+        )
+        refreshCacheStats()
+        refreshOfflineTruth()
+        scheduleOfflineTruthRefresh(job, attachmentKey)
     }
 
     // -------------------------------------------------------------------------
@@ -4085,9 +4188,18 @@ class MainViewModel(
     }
 
     fun cancelCollectionPrefetch() {
-        activePrefetchJob?.cancel()
+        val job = activePrefetchJob
+        if (job != null) {
+            // Stop only the operations owned by this prefetch job; a reader open queued behind one
+            // of its downloads for the same attachment stays alive.
+            (deps.oneDriveFiles as? ScopedDownloadCanceller)?.cancelOperationsOwnedBy(job)
+        }
+        job?.cancel()
         activePrefetchJob = null
         _prefetchState.value = null
+        refreshCacheStats()
+        refreshOfflineTruth()
+        scheduleOfflineTruthRefresh(job, null)
         emitSnackbar(deps.strings[R.string.viewmodel_prefetch_cancelled])
     }
 

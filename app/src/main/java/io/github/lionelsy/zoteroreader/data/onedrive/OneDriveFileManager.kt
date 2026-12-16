@@ -857,9 +857,6 @@ interface DownloadQuiescer {
  * Scoped cancellation contract implemented by [OneDriveFileManager]. Unlike
  * [OneDriveFileService.cancelDownload], which cancels every operation for a key, these methods
  * stop only the operation identified by its owning coroutine job or the current transfer handle.
- *
- * Temporary red-phase seam: the implementation currently delegates to the whole-key
- * [OneDriveFileService.cancelDownload].
  */
 interface ScopedDownloadCanceller {
     /** Cancels only the operation for [attachmentKey] registered by [ownerJob], queued included. */
@@ -868,7 +865,7 @@ interface ScopedDownloadCanceller {
     /** Cancels only the transfer currently holding the download handle for [attachmentKey]. */
     fun cancelActiveDownload(attachmentKey: String): Boolean
 
-    /** Cancels every operation owned by [ownerJob] across attachment keys. */
+    /** Cancels every operation owned by [ownerJob] (or its coroutine children) across keys. */
     fun cancelOperationsOwnedBy(ownerJob: Job): Int
 }
 
@@ -913,6 +910,9 @@ internal class ActiveOperation(
         // Cancellation may have arrived before the handle existed; propagate it now.
         if (isCancelled) handle.cancel()
     }
+
+    /** The transfer handle currently attached to this operation, if it reached the download step. */
+    fun currentDownloadHandle(): ActiveDownloadHandle? = downloadHandle
 
     fun cancel() {
         isCancelled = true
@@ -2069,9 +2069,7 @@ class OneDriveFileManager internal constructor(
     }
 
     override fun cancelDownload(attachmentKey: String) {
-        val safeKey = runCatching {
-            OneDrivePathEncoder.validateAttachmentKey(attachmentKey)
-        }.getOrDefault(attachmentKey.trim())
+        val safeKey = normalizeCancelKey(attachmentKey)
 
         val handle = activeDownloads.remove(safeKey)
         handle?.cancel()
@@ -2090,24 +2088,96 @@ class OneDriveFileManager internal constructor(
         }
     }
 
-    // Temporary red-phase seam: scoped cancellation delegates to the whole-key cancel.
     override fun cancelOperation(attachmentKey: String, ownerJob: Job): Boolean {
-        cancelDownload(attachmentKey)
+        val safeKey = normalizeCancelKey(attachmentKey)
+        val (targets, hasOtherOperations) = synchronized(operationLock) {
+            val keyOperations = activeOperations.filter { it.attachmentKey == safeKey }
+            val matching = keyOperations.filter { it.ownerJob === ownerJob }
+            matching to keyOperations.any { it !in matching }
+        }
+        if (targets.isEmpty()) return false
+        cancelScopedOperations(safeKey, targets, hasOtherOperations)
         return true
     }
 
     override fun cancelActiveDownload(attachmentKey: String): Boolean {
-        cancelDownload(attachmentKey)
+        val safeKey = normalizeCancelKey(attachmentKey)
+        val handle = activeDownloads[safeKey]
+        val (targets, hasOtherOperations) = synchronized(operationLock) {
+            val keyOperations = activeOperations.filter { it.attachmentKey == safeKey }
+            val matching = if (handle == null) {
+                emptyList()
+            } else {
+                keyOperations.filter { it.currentDownloadHandle() === handle }
+            }
+            matching to keyOperations.any { it !in matching }
+        }
+        if (targets.isNotEmpty()) {
+            cancelScopedOperations(safeKey, targets, hasOtherOperations)
+            return true
+        }
+        if (handle == null) return false
+        // The handle was published just before the operation attached it; stopping the handle still
+        // aborts the transfer without touching other queued operations for the key.
+        activeDownloads.remove(safeKey, handle)
+        handle.cancel()
+        if (!hasOtherOperations) {
+            updateState(safeKey, DownloadState.Idle)
+        }
+        Log.d(TAG, "Cancelled active OneDrive transfer")
         return true
     }
 
     override fun cancelOperationsOwnedBy(ownerJob: Job): Int {
-        val keys = activeOperationsSnapshot()
-            .filter { it.ownerJob === ownerJob }
-            .map { it.attachmentKey }
-            .distinct()
-        keys.forEach { cancelDownload(it) }
-        return keys.size
+        val operationsByKey = synchronized(operationLock) {
+            activeOperations.toList().groupBy { it.attachmentKey }
+        }
+        var cancelledCount = 0
+        operationsByKey.forEach { (safeKey, keyOperations) ->
+            val targets = keyOperations.filter { operationOwnedBy(it.ownerJob, ownerJob) }
+            if (targets.isEmpty()) return@forEach
+            val hasOtherOperations = keyOperations.any { it !in targets }
+            cancelScopedOperations(safeKey, targets, hasOtherOperations)
+            cancelledCount += targets.size
+        }
+        return cancelledCount
+    }
+
+    private fun normalizeCancelKey(attachmentKey: String): String = runCatching {
+        OneDrivePathEncoder.validateAttachmentKey(attachmentKey)
+    }.getOrDefault(attachmentKey.trim())
+
+    /** True when [operationJob] is [ownerJob] itself or a structured coroutine child of it. */
+    private fun operationOwnedBy(operationJob: Job?, ownerJob: Job): Boolean {
+        if (operationJob == null) return false
+        if (operationJob === ownerJob) return true
+        val pending = ArrayDeque<Job>()
+        pending.addLast(ownerJob)
+        while (pending.isNotEmpty()) {
+            val current = pending.removeLast()
+            if (current === operationJob) return true
+            current.children.forEach { child -> pending.addLast(child) }
+        }
+        return false
+    }
+
+    /**
+     * Cancels only [targets] for [safeKey]. The transfer handle is dropped only when it belongs to
+     * a cancelled target, and `Idle` is published only when no other operation still owned the key
+     * when the targets were chosen, so cancelling a queued operation never hides the active one.
+     */
+    private fun cancelScopedOperations(
+        safeKey: String,
+        targets: List<ActiveOperation>,
+        hasOtherOperations: Boolean
+    ) {
+        val targetHandles = targets.mapNotNull { it.currentDownloadHandle() }.distinct()
+        targets.forEach { it.cancel() }
+        targetHandles.forEach { handle -> activeDownloads.remove(safeKey, handle) }
+        if (!hasOtherOperations) {
+            updateState(safeKey, DownloadState.Idle)
+        }
+        Log.d(TAG, "Cancelled scoped OneDrive download")
     }
 
     // -------------------------------------------------------------------------

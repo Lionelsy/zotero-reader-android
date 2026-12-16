@@ -225,4 +225,27 @@ class DownloadCancelRefreshTest {
         withTimeout(2_000L) { worker.join() }
         assertEquals("refresh exactly once after the quiesce wait", 1, refreshes)
     }
+
+    @Test
+    fun refreshAfterDownloadStopsRefreshesOnceEvenWhenTheQuiesceWaitTimesOut() = runBlocking {
+        val quiescer = GatedQuiescer()
+        var refreshes = 0
+        val worker = launch {
+            refreshOfflineTruthAfterDownloadStops(
+                ownerJob = null,
+                quiescer = quiescer,
+                attachmentKey = "KEY3",
+                timeoutMillis = 150L
+            ) { refreshes++ }
+        }
+
+        withTimeout(2_000L) { worker.join() }
+
+        assertEquals("a timed-out quiesce wait still refreshes exactly once", 1, refreshes)
+        assertEquals(
+            "the wait must be bounded by the requested timeout",
+            listOf("KEY3" to 150L),
+            quiescer.awaitCalls
+        )
+    }
 }

@@ -12,6 +12,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -22,6 +23,7 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -267,6 +269,160 @@ class DownloadCancelScopeTest {
                 manager.cancelOperationsOwnedBy(activeJob)
             )
         }
+    }
+
+    @Test
+    fun cancellingWithAnUnrelatedJobReportsNoHitAndLeavesTheActiveDownloadRunning() = runBlocking {
+        val activeStarted = CountDownLatch(1)
+        val releaseActive = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return if (path.startsWith("/download/active")) {
+                    activeStarted.countDown()
+                    releaseActive.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(activeBytes))
+                } else {
+                    metadataResponse("/download/active", activeBytes.size)
+                }
+            }
+        }
+
+        val activeOutcome = CompletableDeferred<Result<File>>()
+        val activeJob = launch(Dispatchers.IO) {
+            activeOutcome.complete(captureOutcome { fileManager.ensureCachedAttachment(attachment()) })
+        }
+        assertTrue("the active download must reach the server", activeStarted.await(5, TimeUnit.SECONDS))
+        try {
+            assertFalse(
+                "an unrelated job owns no operation for the key",
+                fileManager.cancelOperation(key, Job())
+            )
+            assertNotNull(
+                "an unmatched scoped cancel must not clear the active download state",
+                fileManager.downloadStates.value[key]
+            )
+        } finally {
+            releaseActive.countDown()
+        }
+
+        withTimeout(5_000L) { activeJob.join() }
+        val activeResult = activeOutcome.await()
+        assertTrue(
+            "the active download must still succeed: ${activeResult.exceptionOrNull()}",
+            activeResult.isSuccess
+        )
+        assertTrue(
+            "the active download publishes Cached: ${fileManager.downloadStates.value[key]}",
+            fileManager.downloadStates.value[key] is DownloadState.Cached
+        )
+    }
+
+    @Test
+    fun cancellingOperationsOwnedByAParentJobStopsAChildCoroutineOperation() = runBlocking {
+        val activeStarted = CountDownLatch(1)
+        val metadataRequests = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/download/active") -> {
+                        activeStarted.countDown()
+                        MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                    }
+                    path.startsWith("/download/queued") ->
+                        MockResponse().setResponseCode(200).setBody(Buffer().write(queuedBytes))
+                    else -> {
+                        val index = metadataRequests.getAndIncrement()
+                        if (index == 0) {
+                            metadataResponse("/download/active", activeBytes.size)
+                        } else {
+                            metadataResponse("/download/queued", queuedBytes.size)
+                        }
+                    }
+                }
+            }
+        }
+
+        val activeOutcome = CompletableDeferred<Result<File>>()
+        val activeJob = launch(Dispatchers.IO) {
+            withContext(Dispatchers.Default) {
+                activeOutcome.complete(captureOutcome { fileManager.ensureCachedAttachment(attachment()) })
+            }
+        }
+        assertTrue("the active download must reach the server", activeStarted.await(5, TimeUnit.SECONDS))
+        val queuedOutcome = CompletableDeferred<Result<File>>()
+        val queuedJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            queuedOutcome.complete(captureOutcome { fileManager.ensureCachedAttachment(attachment()) })
+        }
+
+        assertEquals(
+            "the parent job owns the child coroutine's operation",
+            1,
+            fileManager.cancelOperationsOwnedBy(activeJob)
+        )
+        withTimeout(5_000L) { activeJob.join() }
+        withTimeout(5_000L) { queuedJob.join() }
+
+        assertTrue("the child operation must be cancelled", activeOutcome.await().isFailure)
+        val queuedResult = queuedOutcome.await()
+        assertTrue(
+            "a queued operation owned by another job must survive: ${queuedResult.exceptionOrNull()}",
+            queuedResult.isSuccess
+        )
+        val target = File(File(cacheDir, key), "Paper.pdf").canonicalFile
+        assertTrue("the queued download must land on disk: $target", target.exists())
+        assertArrayEquals(queuedBytes, target.readBytes())
+        assertTrue(
+            "the queued download publishes Cached: ${fileManager.downloadStates.value[key]}",
+            fileManager.downloadStates.value[key] is DownloadState.Cached
+        )
+    }
+
+    @Test
+    fun cancellingTheActiveOperationAtTheCommitWindowKeepsTheCommittedCopyAsOfflineTruth() = runBlocking {
+        server.enqueue(metadataResponse("/download/commit", activeBytes.size))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(activeBytes)))
+        val reached = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        fileManager.onDownloadCommitCheckpoint = { checkpoint ->
+            if (checkpoint == DownloadCommitCheckpoint.FILE_REPLACED) {
+                reached.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+        }
+
+        val outcome = CompletableDeferred<Result<File>>()
+        val operationJob = launch(Dispatchers.IO) {
+            outcome.complete(captureOutcome { fileManager.ensureCachedAttachment(attachment()) })
+        }
+        try {
+            assertTrue("download did not reach the commit window", reached.await(5, TimeUnit.SECONDS))
+            assertTrue(
+                "cancelOperation must hit the committing operation",
+                fileManager.cancelOperation(key, operationJob)
+            )
+        } finally {
+            release.countDown()
+        }
+        withTimeout(5_000L) { operationJob.join() }
+        fileManager.onDownloadCommitCheckpoint = null
+
+        val result = outcome.await()
+        assertTrue("a cancelled open must fail instead of opening", result.isFailure)
+        val target = File(File(cacheDir, key), "Paper.pdf").canonicalFile
+        assertTrue("the committed copy must survive the scoped cancel: $target", target.exists())
+        assertArrayEquals(activeBytes, target.readBytes())
+        assertEquals(
+            "the committed row must point at the kept copy",
+            target.path,
+            attachment().localCachePath
+        )
+        assertTrue(
+            "the kept copy and its committed row are offline truth after the scoped cancel",
+            isOfflineTruth(attachment(), cacheDir)
+        )
+        assertNull("a cancelled open publishes no download state", fileManager.downloadStates.value[key])
     }
 
     @Test
