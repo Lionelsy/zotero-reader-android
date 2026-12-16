@@ -8,10 +8,9 @@ import org.junit.Test
  * wider stand-in for Roboto, at titleSmall (14sp, letterSpacing 0.1sp); 200% text doubles them.
  *
  * The inline sidebar is 252dp (`MainScreen.kt`, THREE_PANE_SIDEBAR_WIDTH_DP). Its LazyColumn pads
- * 12dp each side (`LibrarySidebar.kt:149`), a quick-view row pads 10dp each side
- * (`LibrarySidebar.kt:499`), and the row spends 18dp on the icon plus a 10dp spacer
- * (`LibrarySidebar.kt:506,508`) and the count's own width. A four-digit count ("1,234") is ~60dp
- * at 200% text, leaving ~120dp for the label.
+ * 12dp each side, a quick-view row pads 10dp each side, and the row spends 18dp on the icon, a
+ * 10dp spacer and 8dp before the count. A four-digit count ("1,234") is ~60dp at 200% text,
+ * leaving ~112dp for the label.
  */
 class SidebarWidthModelTest {
 
@@ -20,11 +19,12 @@ class SidebarWidthModelTest {
     private val rowPaddingDp = 10f
     private val iconDp = 18f
     private val iconGapDp = 10f
+    private val countGapDp = 8f
     private val countAt2x = 60.1f // "1,234" at labelMedium 200%
 
     private val labelColumnAt2x =
         sidebarWidthDp - 2f * listContentPaddingDp - 2f * rowPaddingDp -
-            iconDp - iconGapDp - countAt2x
+            iconDp - iconGapDp - countGapDp - countAt2x
 
     // Arial advances of the five English quick-view labels at 200% text.
     private val recently = 110.3f
@@ -60,7 +60,7 @@ class SidebarWidthModelTest {
         val countAt1x = 13.3f // "12" at labelMedium
         val labelColumnAt1x =
             sidebarWidthDp - 2f * listContentPaddingDp - 2f * rowPaddingDp -
-                iconDp - iconGapDp - countAt1x
+                iconDp - iconGapDp - countGapDp - countAt1x
         // "最近阅读": four Han characters, one em square each at titleSmall (Arial has no Chinese
         // glyphs to measure), letter spacing included.
         val recentlyZh = 56.4f

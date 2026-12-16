@@ -1,6 +1,8 @@
 package io.github.lionelsy.zoteroreader.ui.sidebar
 
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -27,6 +29,7 @@ import io.github.lionelsy.zoteroreader.ui.CollectionTreeNode
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.SidebarCounts
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -189,6 +192,59 @@ class SidebarAccessibilityUiTest {
     }
 
     @Test
+    fun theQuickViewAndCollectionRowsKeepAGapBeforeTheirCount() {
+        val collectionName = "Computer vision"
+        val quickViewCount = 73
+        val collectionCount = 86
+        composeRule.setContent {
+            Sidebar(
+                activeFilter = NavigationFilter.AllItems,
+                collections = listOf(
+                    collectionNode("COLLECTION_1", collectionName).copy(
+                        recursiveItemCount = collectionCount
+                    )
+                ),
+                counts = SidebarCounts(
+                    allItems = 12,
+                    unread = 3,
+                    recentlyRead = 2,
+                    cached = quickViewCount,
+                    allNotes = 4
+                ),
+                modifier = Modifier.width(252.dp)
+            )
+        }
+
+        assertGapBeforeCount(
+            label = text(R.string.sidebar_library_nav_cached_offline),
+            count = quickViewCount.toString(),
+            row = "quick-view"
+        )
+
+        reveal(hasText(collectionName))
+        assertGapBeforeCount(
+            label = collectionName,
+            count = collectionCount.toString(),
+            row = "collection"
+        )
+    }
+
+    private fun assertGapBeforeCount(label: String, count: String, row: String) {
+        val labelNode = composeRule
+            .onNodeWithText(label, useUnmergedTree = true)
+            .fetchSemanticsNode()
+        val countNode = composeRule
+            .onNodeWithText(count, useUnmergedTree = true)
+            .fetchSemanticsNode()
+        val gapDp = (countNode.boundsInRoot.left - labelNode.boundsInRoot.right) /
+            labelNode.layoutInfo.density.density
+        assertTrue(
+            "the $row name and its count must keep at least 8dp between them, got ${gapDp}dp",
+            gapDp >= 8f - 0.5f
+        )
+    }
+
+    @Test
     fun thePrefetchAndClearTagSearchButtonsClearTheMinimumTouchTarget() {
         composeRule.setContent {
             Sidebar(
@@ -228,14 +284,22 @@ private fun Sidebar(
     activeFilter: NavigationFilter,
     collections: List<CollectionTreeNode> = emptyList(),
     tags: List<TagWithCount> = emptyList(),
+    counts: SidebarCounts = SidebarCounts(
+        allItems = 12,
+        unread = 3,
+        recentlyRead = 2,
+        cached = 1,
+        allNotes = 4
+    ),
     showAutoTags: Boolean = false,
     showCollapseButton: Boolean = false,
-    tagFilterQuery: String = ""
+    tagFilterQuery: String = "",
+    modifier: Modifier = Modifier
 ) {
     ZoteroStudyTheme(darkTheme = false) {
         LibrarySidebar(
             activeFilter = activeFilter,
-            counts = SidebarCounts(allItems = 12, unread = 3, recentlyRead = 2, cached = 1, allNotes = 4),
+            counts = counts,
             collections = collections,
             tags = tags,
             showAutoTags = showAutoTags,
@@ -252,7 +316,8 @@ private fun Sidebar(
             onCancelPrefetch = {},
             onToggleShowAutoTags = {},
             onTagFilterQueryChange = {},
-            onOpenSettings = {}
+            onOpenSettings = {},
+            modifier = modifier
         )
     }
 }
