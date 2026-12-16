@@ -161,10 +161,23 @@ internal fun localMirrorGrantToTake(requestedPath: String): String? {
 }
 
 /**
+ * The grant a rejected pick must give back: the one just taken for its SAF tree, unless the pick
+ * is the folder already configured. Re-picking the configured folder keeps its live grant, and a
+ * direct path has no grant to release.
+ */
+internal fun rejectedSafGrantToRelease(requestedPath: String, previousPath: String): String? {
+    val trimmed = requestedPath.trim()
+    return trimmed.takeIf {
+        it != previousPath.trim() && it.startsWith("content://", ignoreCase = true)
+    }
+}
+
+/**
  * Runs one local-mirror probe in the required order: probe readability, then check the
  * stale/clearing guards before deciding what to persist. A superseded pick or a wipe during the
  * probe never produces a persistence plan. The caller takes the SAF grant synchronously before
- * launching this probe, so a wipe cannot outrun the grant.
+ * launching this probe, so a wipe cannot outrun the grant; a rejected pick releases the grant just
+ * taken for it (unless it re-picked the configured folder) before the rejection is returned.
  */
 internal suspend fun probeLocalMirrorUpdate(
     gate: LocalMirrorProbeGate,
@@ -187,12 +200,18 @@ internal suspend fun probeLocalMirrorUpdate(
             releaseSafGrant(trimmed)
             LocalMirrorProbeOutcome.AbortedForClear
         }
-        LocalMirrorProbeDecision.Apply -> LocalMirrorProbeOutcome.Decided(
-            planLocalMirrorUpdate(
-                outcome = decideLocalMirrorUpdate(trimmed, status, strings),
-                requestedPath = trimmed,
-                previousPath = previousPath
+        LocalMirrorProbeDecision.Apply -> {
+            val outcome = decideLocalMirrorUpdate(trimmed, status, strings)
+            if (outcome is LocalMirrorUpdateOutcome.Rejected) {
+                rejectedSafGrantToRelease(trimmed, previousPath)?.let { releaseSafGrant(it) }
+            }
+            LocalMirrorProbeOutcome.Decided(
+                planLocalMirrorUpdate(
+                    outcome = outcome,
+                    requestedPath = trimmed,
+                    previousPath = previousPath
+                )
             )
-        )
+        }
     }
 }

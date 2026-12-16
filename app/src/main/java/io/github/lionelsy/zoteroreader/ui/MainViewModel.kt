@@ -98,6 +98,7 @@ import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
 import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
 import io.github.lionelsy.zoteroreader.sync.asClearAllDataOwner
+import io.github.lionelsy.zoteroreader.sync.releasePersistedSafGrant
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.SecretRedactor
@@ -3958,7 +3959,8 @@ class MainViewModel(
      * `takePersistableUriPermission` may fail (revoked provider, OEM restriction) and a non-empty
      * path alone is *not* a connection. On failure the previous configuration is kept and a
      * recoverable message points back at the folder picker; no "已连接" is ever shown for a folder
-     * the app cannot read.
+     * the app cannot read. A rejected folder's just-taken grant is released again (unless the pick
+     * re-picked the configured folder), while the previous configuration keeps its own grant.
      */
     fun updateLocalMirrorPath(mirrorPathOrTreeUri: String) {
         if (rejectWhileBusy()) return
@@ -4416,14 +4418,8 @@ class MainViewModel(
     }
 
     private fun releasePersistedSafPermission(uriString: String) {
-        if (!uriString.startsWith("content://", ignoreCase = true)) return
         val resolver = runCatching { application.contentResolver }.getOrNull() ?: return
-        runCatching {
-            resolver.releasePersistableUriPermission(
-                Uri.parse(uriString),
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        }
+        releasePersistedSafGrant(resolver, uriString)
     }
 
     /**

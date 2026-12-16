@@ -449,6 +449,34 @@ class LocalMirrorConnectionTruthRegressionTest {
     }
 
     @Test
+    fun theRejectedGrantDecisionReleasesOnlyAChangedSafPick() {
+        assertEquals(
+            "a changed SAF pick gives its just-taken grant back",
+            "content://picked/tree",
+            rejectedSafGrantToRelease("  content://picked/tree  ", "content://configured/tree")
+        )
+        assertEquals(
+            "the scheme check is case-insensitive like the take",
+            "CONTENT://picked/tree",
+            rejectedSafGrantToRelease("CONTENT://picked/tree", "")
+        )
+        assertEquals(
+            "a configured direct path never covers the new SAF pick's grant",
+            "content://picked/tree",
+            rejectedSafGrantToRelease("content://picked/tree", "/storage/emulated/0/Zotero")
+        )
+        assertNull(
+            "re-picking the configured folder keeps its live grant",
+            rejectedSafGrantToRelease("content://configured/tree", " content://configured/tree ")
+        )
+        assertNull(
+            "a direct folder holds no SAF grant",
+            rejectedSafGrantToRelease("/storage/emulated/0/Zotero", "content://configured/tree")
+        )
+        assertNull(rejectedSafGrantToRelease("   ", "content://configured/tree"))
+    }
+
+    @Test
     fun savingOneDriveConfigAddsItsOwnConfigurationLineOnceAfterTheFolderHandOff() {
         val validGuid = "12345678-1234-1234-1234-123456789abc"
         val changed = planOneDriveConfigSave(
