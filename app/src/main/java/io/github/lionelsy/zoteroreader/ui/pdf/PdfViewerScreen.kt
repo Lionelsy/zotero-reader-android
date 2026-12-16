@@ -24,7 +24,6 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -174,6 +173,7 @@ import io.github.lionelsy.zoteroreader.ui.theme.BilingualAmberDark
 import io.github.lionelsy.zoteroreader.ui.theme.BilingualAmberLight
 import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberDark
 import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberLight
+import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -462,9 +462,7 @@ fun PdfViewerScreen(
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
     val strings = rememberAppStrings()
-    val view = LocalView.current
     val density = LocalDensity.current
-    val systemDarkTheme = isSystemInDarkTheme()
 
     // Track internal night-invert fallback if caller does not drive it externally.
     var localNightInvert by rememberSaveable { mutableStateOf(nightInvert) }
@@ -474,17 +472,8 @@ fun PdfViewerScreen(
     val effectiveNightInvert = if (onToggleNightInvert != null) nightInvert else localNightInvert
 
     // Keep system status/navigation bar icons legible against the PDF reader's nightInvert surface,
-    // and restore system theme appearance cleanly when closing the reader.
-    DisposableEffect(view, effectiveNightInvert, systemDarkTheme) {
-        val window = view.context.findActivityWindow()
-        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
-        controller?.isAppearanceLightStatusBars = !effectiveNightInvert
-        controller?.isAppearanceLightNavigationBars = !effectiveNightInvert
-        onDispose {
-            controller?.isAppearanceLightStatusBars = !systemDarkTheme
-            controller?.isAppearanceLightNavigationBars = !systemDarkTheme
-        }
-    }
+    // and restore the app theme's appearance cleanly when closing the reader.
+    PdfSystemBarAppearanceEffect(nightInvert = effectiveNightInvert)
 
     // Foldable expanded-screen modes: two-page spread & left-PDF/right-notes split pane.
     // isTwoPageSpread is the user's saved choice, not the rendered mode: a narrow window (folded
@@ -3498,6 +3487,46 @@ private fun pdfReaderAccent(nightInvert: Boolean): Color =
 
 private fun pdfReaderOnAccent(nightInvert: Boolean): Color =
     if (nightInvert) AcademicOnNavyDark else AcademicOnNavyLight
+
+/** Light/dark system-bar icon appearance while the PDF reader is visible and after it leaves. */
+internal data class PdfSystemBarAppearance(
+    val whileReaderVisible: Boolean,
+    val afterReaderLeaves: Boolean
+)
+
+/**
+ * The reader's night-invert surface owns the system-bar icons while it is open; closing it
+ * restores the icon polarity of the active app theme rather than the system configuration.
+ */
+internal fun resolvePdfSystemBarAppearance(
+    nightInvert: Boolean,
+    darkTheme: Boolean
+): PdfSystemBarAppearance = PdfSystemBarAppearance(
+    whileReaderVisible = !nightInvert,
+    afterReaderLeaves = !darkTheme
+)
+
+/**
+ * Keeps system status/navigation bar icons legible against the PDF reader's nightInvert surface,
+ * and restores the app theme's appearance cleanly when closing the reader.
+ */
+@Composable
+internal fun PdfSystemBarAppearanceEffect(nightInvert: Boolean) {
+    val view = LocalView.current
+    val darkTheme = LocalDarkTheme.current
+    val appearance = resolvePdfSystemBarAppearance(nightInvert, darkTheme)
+    DisposableEffect(view, nightInvert, darkTheme) {
+        val controller = view.context.findActivityWindow()?.let {
+            WindowCompat.getInsetsController(it, view)
+        }
+        controller?.isAppearanceLightStatusBars = appearance.whileReaderVisible
+        controller?.isAppearanceLightNavigationBars = appearance.whileReaderVisible
+        onDispose {
+            controller?.isAppearanceLightStatusBars = appearance.afterReaderLeaves
+            controller?.isAppearanceLightNavigationBars = appearance.afterReaderLeaves
+        }
+    }
+}
 
 private fun Context.findActivityWindow(): Window? {
     var current: Context? = this

@@ -15,7 +15,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -68,6 +67,7 @@ import io.github.lionelsy.zoteroreader.data.db.NoteStoredNotice
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
+import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
@@ -121,7 +121,7 @@ fun NoteWebView(
      */
     fontScale: Float? = null
 ) {
-    val isDark = darkThemeOverride ?: isSystemInDarkTheme()
+    val isDark = resolveNoteDarkTheme(darkThemeOverride, LocalDarkTheme.current)
     val effectiveFontScale = fontScale ?: LocalDensity.current.fontScale
     val textZoomPercent = noteWebViewTextZoomPercent(effectiveFontScale)
     val latestOpenUrl = rememberUpdatedState(onOpenExternalUrl)
@@ -939,6 +939,14 @@ private fun blockedWebResourceResponse(): WebResourceResponse {
         ByteArrayInputStream(ByteArray(0))
     )
 }
+
+/**
+ * Picks the note document theme: an explicit override wins (the PDF split-notes pane mirrors
+ * its night-invert toggle), otherwise the note follows the app theme supplied by [LocalDarkTheme]
+ * rather than querying the system configuration directly.
+ */
+internal fun resolveNoteDarkTheme(darkThemeOverride: Boolean?, appDarkTheme: Boolean): Boolean =
+    darkThemeOverride ?: appDarkTheme
 
 /**
  * Resolves safe HTML content for a Zotero note, falling back cleanly to escaped plain text

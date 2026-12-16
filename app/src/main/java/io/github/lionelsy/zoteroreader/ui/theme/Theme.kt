@@ -102,6 +102,14 @@ val LocalStudyColors = staticCompositionLocalOf { LightStudyExtendedColors }
  */
 val LocalHighContrast = staticCompositionLocalOf { false }
 
+/**
+ * Mirrors the [ZoteroStudyTheme] `darkTheme` flag. Screens, notes and the PDF reader read the
+ * active app theme from here instead of querying the system directly, so a future manual
+ * light/dark/system setting only needs to resolve the flag once in [ZoteroStudyTheme].
+ * Defaults to `false` to match the light fallback of [LocalStudyColors] / [LocalHighContrast].
+ */
+val LocalDarkTheme = staticCompositionLocalOf { false }
+
 object ZoteroStudyTheme {
     val extendedColors: StudyExtendedColors
         @Composable
@@ -143,7 +151,8 @@ fun ZoteroStudyTheme(
 
     CompositionLocalProvider(
         LocalStudyColors provides extended,
-        LocalHighContrast provides highContrast
+        LocalHighContrast provides highContrast,
+        LocalDarkTheme provides darkTheme
     ) {
         MaterialTheme(
             colorScheme = colorScheme,
