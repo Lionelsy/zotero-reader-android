@@ -102,16 +102,31 @@ object SyncCopy {
             ""
         }
 
-    private fun skippedParseSuffix(progress: SyncProgress, strings: AppStrings): String =
-        if (progress.skippedParseCount > 0) {
+    private fun skippedParseSuffix(progress: SyncProgress, strings: AppStrings): String {
+        val skipped = progress.skippedParseCount.coerceAtLeast(0)
+        return if (skipped > 0) {
             strings.plural(
                 R.plurals.sidebar_sync_copy_skipped_parse_suffix,
-                progress.skippedParseCount,
-                UiCopy.formatCount(progress.skippedParseCount)
+                skipped,
+                UiCopy.formatCount(skipped)
             )
         } else {
             ""
         }
+    }
+
+    private fun pendingParseSuffix(progress: SyncProgress, strings: AppStrings): String {
+        val pending = progress.pendingParseCount.coerceAtLeast(0)
+        return if (pending > 0) {
+            strings.plural(
+                R.plurals.sidebar_sync_copy_pending_parse_suffix,
+                pending,
+                UiCopy.formatCount(pending)
+            )
+        } else {
+            ""
+        }
+    }
 
     /**
      * One-line progress caption built only from structured fields.
@@ -129,6 +144,12 @@ object SyncCopy {
     ): String {
         val current = UiCopy.formatCount(progress.currentCount)
         val total = UiCopy.formatCount(progress.totalCount)
+        val replayed = progress.replayedDuplicateCount.coerceAtLeast(0)
+        val effectiveCurrentCount = (progress.currentCount - replayed).coerceAtLeast(0)
+        val effectiveCurrent = UiCopy.formatCount(effectiveCurrentCount)
+        val effectiveTotalCount = (progress.totalCount - replayed).coerceAtLeast(0)
+        val effectiveTotal = UiCopy.formatCount(effectiveTotalCount)
+        val pendingSuffix = pendingParseSuffix(progress, strings)
         // Retry state is orthogonal to the stage: a 429/503 can arrive while fetching collections,
         // deletions or an item batch. Keeping it stage-independent also stops every retry being
         // mislabelled as a network problem when the server actually asked us to back off.
@@ -167,27 +188,27 @@ object SyncCopy {
                     strings[R.string.sidebar_sync_copy_collections]
                 }
             SyncStage.FETCHING_ITEMS -> when {
-                progress.totalCount <= 0 -> strings[R.string.sidebar_sync_copy_checking_updates]
+                effectiveTotalCount <= 0 -> strings[R.string.sidebar_sync_copy_checking_updates]
                 !hasSyncedBefore -> strings.format(
                     R.string.sidebar_sync_copy_first_sync_progress,
-                    current,
-                    total
-                ) + deletionSuffix(progress, strings)
+                    effectiveCurrent,
+                    effectiveTotal
+                ) + deletionSuffix(progress, strings) + pendingSuffix
                 progress.isFullSync || fullSyncRequested ->
                     strings.format(
                         R.string.sidebar_sync_copy_full_sync_progress,
-                        current,
-                        total
-                    ) + deletionSuffix(progress, strings)
+                        effectiveCurrent,
+                        effectiveTotal
+                    ) + deletionSuffix(progress, strings) + pendingSuffix
                 else -> {
                     val breakdown = changeBreakdown(progress, strings).orEmpty()
                     strings.plural(
                         R.plurals.sidebar_sync_copy_incremental_progress,
-                        progress.totalCount,
-                        total,
+                        effectiveTotalCount,
+                        effectiveTotal,
                         breakdown,
-                        current
-                    ) + deletionSuffix(progress, strings)
+                        effectiveCurrent
+                    ) + deletionSuffix(progress, strings) + pendingSuffix
                 }
             }
             SyncStage.FETCHING_DELETED -> strings[R.string.sidebar_sync_copy_fetching_deleted]
@@ -203,35 +224,51 @@ object SyncCopy {
         hasSyncedBefore: Boolean = true,
         strings: AppStrings
     ): String {
-        val updated = (progress.totalCount - progress.skippedParseCount).coerceAtLeast(0)
+        val replayed = progress.replayedDuplicateCount.coerceAtLeast(0)
+        val pending = progress.pendingParseCount.coerceAtLeast(0)
+        val skipped = progress.skippedParseCount.coerceAtLeast(0)
+        val deletedCount = progress.deletedCount
+        val updated = (progress.totalCount - replayed - pending - skipped).coerceAtLeast(0)
         val updatedTotal = UiCopy.formatCount(updated)
-        val deleted = UiCopy.formatCount(progress.deletedCount)
+        val deleted = UiCopy.formatCount(deletedCount)
+        val deletionSuffix = deletionSuffix(progress, strings)
+        val skippedSuffix = skippedParseSuffix(progress, strings)
+        val pendingSuffix = pendingParseSuffix(progress, strings)
         return when {
-            progress.totalCount <= 0 && progress.deletedCount <= 0 &&
-                progress.skippedParseCount <= 0 -> strings[R.string.sidebar_sync_copy_up_to_date]
+            updated <= 0 && deletedCount <= 0 && pending <= 0 && skipped <= 0 ->
+                strings[R.string.sidebar_sync_copy_up_to_date]
             // A skip-only run is not "up to date": the warning must survive.
-            updated <= 0 && progress.deletedCount <= 0 ->
-                strings.plural(
-                    R.plurals.sidebar_sync_copy_completion_skipped_parse,
-                    progress.skippedParseCount,
-                    UiCopy.formatCount(progress.skippedParseCount)
-                )
+            updated <= 0 && deletedCount <= 0 && pending <= 0 -> strings.plural(
+                R.plurals.sidebar_sync_copy_completion_skipped_parse,
+                skipped,
+                UiCopy.formatCount(skipped)
+            )
+            updated <= 0 && deletedCount <= 0 && skipped <= 0 -> strings.plural(
+                R.plurals.sidebar_sync_copy_completion_pending_parse,
+                pending,
+                UiCopy.formatCount(pending)
+            )
+            updated <= 0 && deletedCount <= 0 -> strings.plural(
+                R.plurals.sidebar_sync_copy_completion_skipped_parse,
+                skipped,
+                UiCopy.formatCount(skipped)
+            ) + pendingSuffix
             // A deletion-only run still changed the local library; "已是最新" would hide it.
             updated <= 0 -> strings.plural(
                 R.plurals.sidebar_sync_copy_completion_deleted,
-                progress.deletedCount,
+                deletedCount,
                 deleted
-            ) + skippedParseSuffix(progress, strings)
+            ) + skippedSuffix + pendingSuffix
             !hasSyncedBefore -> strings.plural(
                 R.plurals.sidebar_sync_copy_completion_first_sync,
                 updated,
                 updatedTotal
-            ) + deletionSuffix(progress, strings) + skippedParseSuffix(progress, strings)
+            ) + deletionSuffix + skippedSuffix + pendingSuffix
             forceFullSync || progress.isFullSync -> strings.plural(
                 R.plurals.sidebar_sync_copy_completion_full_sync,
                 updated,
                 updatedTotal
-            ) + deletionSuffix(progress, strings) + skippedParseSuffix(progress, strings)
+            ) + deletionSuffix + skippedSuffix + pendingSuffix
             else -> {
                 val breakdown = changeBreakdown(progress, strings).orEmpty()
                 strings.plural(
@@ -239,7 +276,7 @@ object SyncCopy {
                     updated,
                     updatedTotal,
                     breakdown
-                ) + deletionSuffix(progress, strings) + skippedParseSuffix(progress, strings)
+                ) + deletionSuffix + skippedSuffix + pendingSuffix
             }
         }
     }

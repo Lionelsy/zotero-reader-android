@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -71,9 +72,14 @@ class DetailOpenRequestContractTest {
             "    private fun beginReaderRequest(",
             "    /** Publishes the overlay only when [request] still owns the switch. */"
         )
-        assertTrue(
-            "a request for another attachment must still stop the superseded download",
+        assertFalse(
+            "a request for another attachment must not whole-key cancel the superseded download",
             beginFunction.contains("deps.oneDriveFiles.cancelDownload(previous.attachmentKey)")
+        )
+        assertTrue(
+            "a request for another attachment must still stop the superseded owned operation",
+            beginFunction.contains("cancelOwnedDownloadOperation(") &&
+                beginFunction.contains("ownerJobForReaderRequest(")
         )
     }
 

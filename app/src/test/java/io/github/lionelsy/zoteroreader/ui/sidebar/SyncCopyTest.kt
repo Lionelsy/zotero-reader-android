@@ -1,5 +1,6 @@
 package io.github.lionelsy.zoteroreader.ui.sidebar
 
+import io.github.lionelsy.zoteroreader.EnglishTestStrings
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -231,6 +232,259 @@ class SyncCopyTest {
                 lastSyncTimestamp = 0L,
                 strings = strings
             ).role
+        )
+    }
+
+    @Test
+    fun progressLine_excludesReplayedDuplicatesFromChangeCountAndProcessedDenominator() {
+        val english = EnglishTestStrings()
+        val progress = SyncProgress(
+            isRunning = true,
+            stage = SyncStage.FETCHING_ITEMS,
+            currentCount = 6,
+            totalCount = 7,
+            papersChanged = 2,
+            notesChanged = 1,
+            replayedDuplicateCount = 4
+        )
+
+        assertEquals(
+            "正在同步 3 处变更（论文 2 · 笔记 1） · 已处理 2 / 3",
+            SyncCopy.progressLine(progress, strings = strings)
+        )
+        assertEquals(
+            "Syncing 3 changes (Papers 2 · Notes 1) · 2 / 3 processed",
+            SyncCopy.progressLine(progress, strings = english)
+        )
+    }
+
+    @Test
+    fun progressLine_subtractsReplayedDuplicatesFromProcessedCount() {
+        val english = EnglishTestStrings()
+        val progress = SyncProgress(
+            isRunning = true,
+            stage = SyncStage.FETCHING_ITEMS,
+            currentCount = 2,
+            totalCount = 2,
+            papersChanged = 1,
+            pendingParseCount = 1,
+            replayedDuplicateCount = 1
+        )
+
+        assertEquals(
+            "正在同步 1 处变更（论文 1） · 已处理 1 / 1，另有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.progressLine(progress, strings = strings)
+        )
+        assertEquals(
+            "Syncing 1 change (Papers 1) · 1 / 1 processed, " +
+                "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.progressLine(progress, strings = english)
+        )
+    }
+
+    @Test
+    fun progressLine_subtractsReplayedDuplicatesFromFirstAndFullSyncProcessedCount() {
+        val english = EnglishTestStrings()
+        val replayed = SyncProgress(
+            isRunning = true,
+            stage = SyncStage.FETCHING_ITEMS,
+            currentCount = 4,
+            totalCount = 5,
+            replayedDuplicateCount = 2
+        )
+
+        assertEquals(
+            "首次同步 · 已处理 2 / 3 条",
+            SyncCopy.progressLine(replayed, hasSyncedBefore = false, strings = strings)
+        )
+        assertEquals(
+            "First sync · 2 / 3 processed",
+            SyncCopy.progressLine(replayed, hasSyncedBefore = false, strings = english)
+        )
+
+        val full = replayed.copy(isFullSync = true)
+        assertEquals(
+            "正在重新拉取整个文库 · 已处理 2 / 3 条",
+            SyncCopy.progressLine(full, strings = strings)
+        )
+        assertEquals(
+            "Re-fetching the entire library · 2 / 3 processed",
+            SyncCopy.progressLine(full, strings = english)
+        )
+    }
+
+    @Test
+    fun progressLine_showsPendingParseWeakHintInBothLanguages() {
+        val english = EnglishTestStrings()
+        val progress = SyncProgress(
+            isRunning = true,
+            stage = SyncStage.FETCHING_ITEMS,
+            currentCount = 3,
+            totalCount = 10,
+            papersChanged = 4,
+            notesChanged = 2,
+            pendingParseCount = 1
+        )
+
+        assertEquals(
+            "正在同步 10 处变更（论文 4 · 笔记 2） · 已处理 3 / 10，另有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.progressLine(progress, strings = strings)
+        )
+        assertEquals(
+            "Syncing 10 changes (Papers 4 · Notes 2) · 3 / 10 processed, " +
+                "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.progressLine(progress, strings = english)
+        )
+    }
+
+    @Test
+    fun completionMessage_rendersPendingParseCombinationsInBothLanguages() {
+        val english = EnglishTestStrings()
+
+        val pendingOnly = SyncProgress(
+            stage = SyncStage.COMPLETED,
+            totalCount = 0,
+            pendingParseCount = 1
+        )
+        assertEquals(
+            "有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.completionMessage(pendingOnly, forceFullSync = false, strings = strings)
+        )
+        assertEquals(
+            "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.completionMessage(pendingOnly, forceFullSync = false, strings = english)
+        )
+        val pendingOnlyPlural = pendingOnly.copy(pendingParseCount = 2)
+        assertEquals(
+            "有 2 条记录解析失败，将在下次同步重试",
+            SyncCopy.completionMessage(pendingOnlyPlural, forceFullSync = false, strings = strings)
+        )
+        assertEquals(
+            "2 records failed to parse and will be retried on the next sync",
+            SyncCopy.completionMessage(pendingOnlyPlural, forceFullSync = false, strings = english)
+        )
+
+        val pendingWithSkipped = SyncProgress(
+            stage = SyncStage.COMPLETED,
+            totalCount = 0,
+            skippedParseCount = 2,
+            pendingParseCount = 1
+        )
+        assertEquals(
+            "已跳过 2 条无法解析的记录，另有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.completionMessage(pendingWithSkipped, forceFullSync = false, strings = strings)
+        )
+        assertEquals(
+            "Skipped 2 records that couldn't be parsed, " +
+                "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.completionMessage(pendingWithSkipped, forceFullSync = false, strings = english)
+        )
+
+        val deletedWithPending = SyncProgress(
+            stage = SyncStage.COMPLETED,
+            totalCount = 0,
+            deletedCount = 3,
+            pendingParseCount = 1
+        )
+        assertEquals(
+            "已清理 3 处删除记录，另有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.completionMessage(deletedWithPending, forceFullSync = false, strings = strings)
+        )
+        assertEquals(
+            "Cleaned up 3 deleted records, " +
+                "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.completionMessage(deletedWithPending, forceFullSync = false, strings = english)
+        )
+
+        val firstWithPending = SyncProgress(
+            stage = SyncStage.COMPLETED,
+            totalCount = 12,
+            pendingParseCount = 1
+        )
+        assertEquals(
+            "首次同步完成（11 条），另有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.completionMessage(
+                firstWithPending,
+                forceFullSync = false,
+                hasSyncedBefore = false,
+                strings = strings
+            )
+        )
+        assertEquals(
+            "First sync finished (11 items), " +
+                "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.completionMessage(
+                firstWithPending,
+                forceFullSync = false,
+                hasSyncedBefore = false,
+                strings = english
+            )
+        )
+
+        val fullWithPending = firstWithPending.copy(isFullSync = true)
+        assertEquals(
+            "已重新拉取整个文库（11 条），另有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.completionMessage(fullWithPending, forceFullSync = true, strings = strings)
+        )
+        assertEquals(
+            "Re-fetched the entire library (11 items), " +
+                "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.completionMessage(fullWithPending, forceFullSync = true, strings = english)
+        )
+
+        val incrementalWithPendingAndSkipped = SyncProgress(
+            stage = SyncStage.COMPLETED,
+            totalCount = 8,
+            papersChanged = 3,
+            notesChanged = 2,
+            deletedCount = 1,
+            skippedParseCount = 2,
+            pendingParseCount = 1
+        )
+        assertEquals(
+            "已更新 5 处变更（论文 3 · 笔记 2），已清理 1 处删除记录，" +
+                "已跳过 2 条无法解析的记录，另有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.completionMessage(
+                incrementalWithPendingAndSkipped,
+                forceFullSync = false,
+                strings = strings
+            )
+        )
+        assertEquals(
+            "Updated 5 changes (Papers 3 · Notes 2), cleaned up 1 deleted record, " +
+                "skipped 2 records that couldn't be parsed, " +
+                "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.completionMessage(
+                incrementalWithPendingAndSkipped,
+                forceFullSync = false,
+                strings = english
+            )
+        )
+
+        val incrementalWithReplayed = SyncProgress(
+            stage = SyncStage.COMPLETED,
+            totalCount = 10,
+            papersChanged = 3,
+            notesChanged = 2,
+            pendingParseCount = 1,
+            replayedDuplicateCount = 4
+        )
+        assertEquals(
+            "已更新 5 处变更（论文 3 · 笔记 2），另有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.completionMessage(
+                incrementalWithReplayed,
+                forceFullSync = false,
+                strings = strings
+            )
+        )
+        assertEquals(
+            "Updated 5 changes (Papers 3 · Notes 2), " +
+                "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.completionMessage(
+                incrementalWithReplayed,
+                forceFullSync = false,
+                strings = english
+            )
         )
     }
 }

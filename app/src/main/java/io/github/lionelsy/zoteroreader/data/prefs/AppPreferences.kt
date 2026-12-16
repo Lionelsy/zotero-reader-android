@@ -1172,6 +1172,19 @@ class AppPreferences internal constructor(
             }
         }
 
+    /**
+     * Every stored credential that the generic crash sanitizer cannot recognise by shape. Handed
+     * to [io.github.lionelsy.zoteroreader.util.SafeCrashRecorder] so recorded and displayed
+     * diagnostics strip the exact values, including access tokens and pending OAuth material.
+     */
+    internal fun diagnosticsSecretValues(): List<String> = listOfNotNull(
+        zoteroApiKey,
+        oneDriveAccessToken,
+        oneDriveRefreshToken,
+        oneDrivePkceCodeVerifier,
+        oneDriveOAuthState
+    ).filter { value -> value.isNotBlank() }
+
     // -------------------------------------------------------------------------
     // Non-Sensitive User Preferences (Standard SharedPreferences)
     // -------------------------------------------------------------------------
@@ -1332,6 +1345,13 @@ class AppPreferences internal constructor(
         get() = decodeFailureCounts(generalStore.getString(KEY_PARSE_FAILURE_COUNTS))
         set(value) {
             generalStore.putString(KEY_PARSE_FAILURE_COUNTS, encodeFailureCounts(value))
+        }
+
+    /** Highest applied version kept while a parse failure still pins the watermark. */
+    var parseFailureAppliedThroughVersion: Long
+        get() = generalStore.getLong(KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION, 0L)
+        set(value) {
+            generalStore.putLong(KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION, value.coerceAtLeast(0L))
         }
 
     /**
@@ -1504,6 +1524,7 @@ class AppPreferences internal constructor(
             KEY_ZOTERO_USERNAME,
             KEY_ZOTERO_READ_ONLY_VERIFIED,
             KEY_PARSE_FAILURE_COUNTS,
+            KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION,
             // Describes the sync error of the library this wipe deletes; it must not outlive it.
             KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH,
             // The list order belongs to the library being deleted; the next one starts default.
@@ -1719,6 +1740,8 @@ class AppPreferences internal constructor(
         private const val KEY_ZOTERO_USERNAME = "zotero_username"
         private const val KEY_ZOTERO_READ_ONLY_VERIFIED = "zotero_read_only_verified"
         private const val KEY_PARSE_FAILURE_COUNTS = "zotero_parse_failure_counts"
+        private const val KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION =
+            "zotero_parse_failure_applied_through_version"
         private const val KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH = "zotero_last_sync_failure_was_full_refetch"
         private const val KEY_ONEDRIVE_CLIENT_ID = "onedrive_client_id"
         private const val KEY_ONEDRIVE_BASE_PATH = "onedrive_base_path"

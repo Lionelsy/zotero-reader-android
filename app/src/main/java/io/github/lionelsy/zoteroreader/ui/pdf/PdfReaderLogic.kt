@@ -522,7 +522,64 @@ internal fun pdfDisplayFilename(attachment: AttachmentEntity, strings: AppString
     }
 
 /**
- * Builds every PDF row in a stable, case-insensitive filename order. Sorting is independent of
+ * Display names for every visible PDF attachment. A filename shared by more than one PDF is
+ * prefixed with a short suffix of the attachment key — at most the last four characters, grown on
+ * collision — so two same-named files stay distinguishable even when the single-line row
+ * ellipsizes its tail. Unique filenames and blank-filename placeholders stay unchanged.
+ */
+internal fun pdfDisplayNames(
+    attachments: List<AttachmentEntity>,
+    strings: AppStrings
+): Map<String, String> {
+    val visible = attachments
+        .filter { !it.isDeleted && it.isPdf() }
+        .distinctBy { it.key }
+    val byFilename = visible
+        .filter { it.filename.isNotBlank() }
+        .groupBy { it.filename.trim().lowercase() }
+    val names = LinkedHashMap<String, String>(visible.size)
+    visible.forEach { attachment ->
+        val baseName = pdfDisplayFilename(attachment, strings)
+        val group = if (attachment.filename.isNotBlank()) {
+            byFilename[attachment.filename.trim().lowercase()]
+        } else {
+            null
+        }
+        names[attachment.key] = if (group != null && group.size > 1) {
+            strings.format(
+                R.string.reader_pdf_picker_disambiguated_name,
+                baseName,
+                disambiguationSuffix(attachment, group)
+            )
+        } else {
+            baseName
+        }
+    }
+    return names
+}
+
+private fun disambiguationSuffix(
+    attachment: AttachmentEntity,
+    group: List<AttachmentEntity>
+): String {
+    val key = attachment.key.trim().ifEmpty { attachment.key }
+    val otherKeys = group
+        .filter { it.key != attachment.key }
+        .map { it.key.trim().ifEmpty { it.key } }
+        .sorted()
+    var length = key.length.coerceAtMost(4).coerceAtLeast(1)
+    while (length < key.length) {
+        val suffix = key.takeLast(length)
+        if (otherKeys.none { it.takeLast(length) == suffix }) return suffix
+        length++
+    }
+    if (otherKeys.any { it == key }) return attachment.key
+    return key.takeLast(length)
+}
+
+/**
+ * Builds every PDF row in a stable, case-insensitive filename order, then by attachment key so
+ * same-named PDFs keep one fixed order regardless of input order. Sorting is independent of
  * `activeAttachments` (which may put the bilingual copy first), so the picker cannot inherit a
  * hidden preference. No entry is dropped and no target is guessed.
  */
@@ -538,18 +595,20 @@ internal fun buildPdfPickerEntries(
     val currentKey = currentAttachment?.key
     val pairOriginalKey = bilingualPair?.takeIf { it.canToggle }?.original?.key
     val pairBilingualKey = bilingualPair?.takeIf { it.canToggle }?.bilingual?.key
-    return candidates
+    val visible = candidates
         .filter { !it.isDeleted && it.isPdf() }
         .distinctBy { it.key }
         .sortedWith(
-            compareBy(String.CASE_INSENSITIVE_ORDER) { attachment ->
+            compareBy(String.CASE_INSENSITIVE_ORDER) { attachment: AttachmentEntity ->
                 attachment.filename.trim().ifBlank { attachment.key }
-            }
+            }.thenBy { it.key }
         )
+    val displayNames = pdfDisplayNames(visible, strings)
+    return visible
         .map { attachment ->
             PdfPickerEntry(
                 attachment = attachment,
-                displayName = pdfDisplayFilename(attachment, strings),
+                displayName = displayNames[attachment.key] ?: pdfDisplayFilename(attachment, strings),
                 isCurrent = attachment.key == currentKey,
                 isBilingual = isBilingualPdf(attachment),
                 isDownloading = attachment.key in downloadingKeys,

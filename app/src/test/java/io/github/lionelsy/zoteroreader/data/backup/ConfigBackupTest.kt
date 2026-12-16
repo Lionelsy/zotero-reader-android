@@ -181,6 +181,84 @@ class ConfigBackupTest {
     }
 
     @Test
+    fun decode_rejectsABackupWithoutASchemaVersion() {
+        assertDecodeRejected(
+            """{"appPackage":"${ConfigBackupManager.APP_PACKAGE}"}""",
+            "备份缺少版本号，不能导入"
+        )
+    }
+
+    @Test
+    fun decode_rejectsABackupWithANullSchemaVersion() {
+        assertDecodeRejected(
+            """{"schemaVersion":null,"appPackage":"${ConfigBackupManager.APP_PACKAGE}"}""",
+            "备份缺少版本号，不能导入"
+        )
+    }
+
+    @Test
+    fun decode_rejectsABackupWithoutAnAppPackage() {
+        assertDecodeRejected(
+            """{"schemaVersion":2}""",
+            "备份缺少应用包名，不能导入"
+        )
+    }
+
+    @Test
+    fun decode_rejectsABackupWithANullAppPackage() {
+        assertDecodeRejected(
+            """{"schemaVersion":2,"appPackage":null}""",
+            "备份缺少应用包名，不能导入"
+        )
+    }
+
+    @Test
+    fun decode_rejectsABackupWithABlankAppPackage() {
+        assertDecodeRejected(
+            """{"schemaVersion":2,"appPackage":"   "}""",
+            "备份缺少应用包名，不能导入"
+        )
+    }
+
+    @Test
+    fun encode_rejectsABackupWithABlankAppPackage() {
+        val failure = assertThrows(ConfigBackupException::class.java) {
+            ConfigBackupManager.encode(
+                samplePayload().copy(appPackage = " "),
+                passphrase,
+                strings
+            )
+        }
+        assertEquals("备份缺少应用包名，不能导入", failure.message)
+    }
+
+    @Test
+    fun apply_rejectsABackupWithABlankAppPackage() {
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val failure = assertThrows(ConfigBackupException::class.java) {
+            ConfigBackupManager.apply(
+                prefs,
+                samplePayload().copy(appPackage = " "),
+                strings
+            )
+        }
+        assertEquals("备份缺少应用包名，不能导入", failure.message)
+    }
+
+    @Test
+    fun planImport_rejectsABackupWithABlankAppPackage() {
+        val failure = assertThrows(ConfigBackupException::class.java) {
+            ConfigBackupManager.planImport(
+                currentUserId = "12345",
+                currentUsername = "test-user",
+                payload = samplePayload().copy(appPackage = " "),
+                strings = strings
+            )
+        }
+        assertEquals("备份缺少应用包名，不能导入", failure.message)
+    }
+
+    @Test
     fun apply_signedOutBackupDoesNotChangeALiveOneDriveSession() {
         val prefs = AppPreferences.createForTesting(strings = ResourceFileAppStrings())
         prefs.oneDriveClientId = "current-client"
@@ -551,6 +629,18 @@ class ConfigBackupTest {
         // configuration restore, exactly like a version 1 backup.
         assertEquals(without, with)
         assertEquals(deviceConfiguration(withoutProgress), deviceConfiguration(withProgress))
+    }
+
+    private fun assertDecodeRejected(json: String, expectedMessage: String) {
+        val encrypted = ConfigBackupCrypto.encrypt(
+            json.toByteArray(Charsets.UTF_8),
+            passphrase,
+            strings
+        )
+        val failure = assertThrows(ConfigBackupException::class.java) {
+            ConfigBackupManager.decode(encrypted, passphrase, strings)
+        }
+        assertEquals(expectedMessage, failure.message)
     }
 
     private fun plaintextOf(payload: ConfigBackupPayload): String =

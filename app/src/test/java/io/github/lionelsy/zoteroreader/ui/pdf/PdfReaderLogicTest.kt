@@ -399,30 +399,41 @@ class PdfReaderLogicTest {
     }
 
     @Test
-    fun manualPair_survivesRenamingEitherFile() {
+    fun manualPair_survivesRenamingEitherOrBothFiles() {
         val original = pdfAttachment("ORIG", filename = "Paper.pdf", parentItemKey = "ITEM")
         val translation = pdfAttachment("TRANS", filename = "Paper_translated.pdf", parentItemKey = "ITEM")
         val pair = manualPair(originalKey = "ORIG", translationKey = "TRANS")
-
-        val renamedOriginal = original.copy(filename = "renamed-original.pdf")
-        val renamedTranslation = translation.copy(filename = "renamed-translation.pdf")
-        val targets = resolveBilingualTargets(
-            renamedOriginal,
-            listOf(renamedOriginal, renamedTranslation),
-            pair
-        )
-
-        assertTrue("the stored keys, not the filenames, define the pair", targets.canToggle)
-        assertEquals("ORIG", targets.original?.key)
-        assertEquals("TRANS", targets.bilingual?.key)
-        assertTrue(
-            isProvenBilingualPairSwitch(
-                renamedOriginal,
-                renamedTranslation,
-                listOf(renamedOriginal, renamedTranslation),
-                pair
+        val renames = listOf(
+            "only the original renamed" to (
+                original.copy(filename = "renamed-original.pdf") to translation
+            ),
+            "only the translation renamed" to (
+                original to translation.copy(filename = "renamed-translation.pdf")
+            ),
+            "both renamed" to (
+                original.copy(filename = "renamed-original.pdf") to
+                    translation.copy(filename = "renamed-translation.pdf")
             )
         )
+
+        renames.forEach { (label, pairAttachments) ->
+            val (renamedOriginal, renamedTranslation) = pairAttachments
+            val candidates = listOf(renamedOriginal, renamedTranslation)
+            listOf(
+                "original side" to (renamedOriginal to renamedTranslation),
+                "translation side" to (renamedTranslation to renamedOriginal)
+            ).forEach { (side, sides) ->
+                val (current, target) = sides
+                val targets = resolveBilingualTargets(current, candidates, pair)
+                assertTrue("$label / $side: the stored keys, not the filenames, define the pair", targets.canToggle)
+                assertEquals("$label / $side: original", "ORIG", targets.original?.key)
+                assertEquals("$label / $side: bilingual", "TRANS", targets.bilingual?.key)
+                assertTrue(
+                    "$label / $side: page may transfer between the proven pair",
+                    isProvenBilingualPairSwitch(current, target, candidates, pair)
+                )
+            }
+        }
     }
 
     @Test

@@ -10,6 +10,7 @@ import io.github.lionelsy.zoteroreader.domain.CacheStats
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
+import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -25,22 +26,59 @@ import java.io.File
 /** Upper bound for waiting on cooperative prefetch cancellation before a cache wipe. */
 const val DEFAULT_PREFETCH_QUIESCE_TIMEOUT_MS = 10_000L
 
+/** Fallback per-PDF estimate for prefetch preflight when a row has no recorded size yet. */
+internal const val DEFAULT_ESTIMATED_PREFETCH_PDF_BYTES = 10L * 1024L * 1024L
+
 /**
  * Final result of one collection prefetch. Only [available] may be reported as "已离线缓存";
  * `successCount` during the loop is not a terminal number because the final bounded LRU pass can
  * still evict files that were downloaded earlier in the same run.
  *
- * Invariant: `available + evicted + failed == total`.
+ * Invariant: `available + evicted + failed + skippedOverLimit == total`.
  */
 data class PrefetchReport(
     val retainedCache: Int,
     val mirrored: Int,
     val evicted: Int,
     val failed: Int,
-    val total: Int
+    val total: Int,
+    val skippedOverLimit: Int = 0
 ) {
     /** Attachments that can actually be opened offline right now. */
     val available: Int get() = retainedCache + mirrored
+}
+
+/**
+ * Pre-download estimate for one collection prefetch, used to warn the user before a batch that
+ * would exceed the cache budget starts downloading.
+ *
+ * [alreadyCachedCount] counts attachments that need no download: a usable app-cache copy or a
+ * file read in place from a configured direct local folder. [toCacheCount] counts attachments
+ * that can write new bytes into the app cache, and [estimatedDownloadBytes] estimates only those.
+ */
+data class PrefetchPlan(
+    val totalCount: Int,
+    val alreadyCachedCount: Int,
+    val toCacheCount: Int,
+    val estimatedDownloadBytes: Long,
+    val currentCacheBytes: Long,
+    val cacheLimitBytes: Long,
+    val availableCacheBytes: Long,
+    val exceedsCacheLimit: Boolean,
+    val downloadBudgetBytes: Long?
+)
+
+/**
+ * Optional preflight contract implemented by [PdfCacheManager]: estimates whether a collection
+ * prefetch fits the cache budget before any download starts. Hosts treat a missing implementation
+ * or a failed estimate as fail-open.
+ */
+interface PrefetchPreflightService {
+    suspend fun planPrefetch(
+        collectionKey: String,
+        includeSubcollections: Boolean,
+        localOnly: Boolean = false
+    ): Result<PrefetchPlan>
 }
 
 /**
@@ -61,6 +99,7 @@ interface PrefetchReportService {
         includeSubcollections: Boolean,
         protectedAttachmentKey: String?,
         localOnly: Boolean = false,
+        maxNewCacheBytes: Long? = null,
         onProgress: (completed: Int, total: Int) -> Unit
     ): Result<PrefetchReport>
 }
@@ -228,7 +267,7 @@ class PdfCacheManager internal constructor(
     private val prefs: AppPreferences,
     private val fileService: OneDriveFileService,
     private val strings: AppStrings
-) : PdfCacheService, PrefetchReportService, OfflineCacheProbe {
+) : PdfCacheService, PrefetchReportService, PrefetchPreflightService, OfflineCacheProbe {
 
     constructor(
         context: Context,
@@ -246,6 +285,13 @@ class PdfCacheManager internal constructor(
 
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
     internal var cacheLimitProvider: () -> Long = { prefs.cacheLimitBytes }
+
+    /**
+     * Per-PDF estimate used by [planPrefetch] for attachments without a recorded size. Ten
+     * megabytes is a deliberately conservative approximation: the preflight warns early rather
+     * than promising a precise download total.
+     */
+    internal var estimatedPdfBytes: Long = DEFAULT_ESTIMATED_PREFETCH_PDF_BYTES
 
     private class ActivePrefetch(val job: Job?) {
         val done = CompletableDeferred<Unit>()
@@ -504,11 +550,110 @@ class PdfCacheManager internal constructor(
         onProgress = onProgress
     ).map { it.available }
 
+    override suspend fun planPrefetch(
+        collectionKey: String,
+        includeSubcollections: Boolean,
+        localOnly: Boolean
+    ): Result<PrefetchPlan> = withContext(ioDispatcher) {
+        try {
+            val trimmedKey = collectionKey.trim()
+            if (trimmedKey.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Collection key must not be empty"))
+            }
+
+            val collectionKeys = if (includeSubcollections) {
+                metadataStore.getCollectionTreeKeys(trimmedKey).ifEmpty { listOf(trimmedKey) }
+            } else {
+                listOf(trimmedKey)
+            }
+            val pdfAttachments = metadataStore.getPdfAttachmentsInCollections(collectionKeys)
+
+            val mirrorPath = prefs.localStorageMirrorPath
+            val directMirror = mirrorPath.isNotBlank() &&
+                !mirrorPath.startsWith("content://", ignoreCase = true)
+            val directMirrorRoot = if (directMirror) {
+                File(mirrorPath).takeIf { it.exists() && it.isDirectory && it.canRead() }
+            } else {
+                null
+            }
+            var alreadyCachedCount = 0
+            var toCacheCount = 0
+            var estimatedDownloadBytes = 0L
+            for (attachment in pdfAttachments) {
+                currentCoroutineContext().ensureActive()
+                val candidate = inspectCachedCandidate(
+                    attachment = attachment,
+                    cacheRootDir = cacheRootDir,
+                    rawPath = attachment.localCachePath
+                )
+                if (candidate is CachedCandidateCheck.Usable) {
+                    alreadyCachedCount++
+                    continue
+                }
+                val mirrorFile = directMirrorRoot?.let { mirrorRoot ->
+                    runCatching { OneDrivePathEncoder.validateAttachmentKey(attachment.key) }
+                        .getOrNull()
+                        ?.let { safeKey -> locateDirectMirrorFile(mirrorRoot, safeKey, attachment) }
+                }
+                if (mirrorFile != null) {
+                    // A directly readable local-folder file is resolved in place: the prefetch
+                    // writes nothing to the app cache and consumes no download budget.
+                    alreadyCachedCount++
+                    continue
+                }
+                if (directMirror && (directMirrorRoot == null || localOnly)) {
+                    // A folder-only direct-folder prefetch never writes app-cache bytes, and an
+                    // unreadable configured folder fails before any download: a missing file is
+                    // not a pending download and must not trigger the over-limit prompt.
+                    continue
+                }
+                toCacheCount++
+                val estimate = attachment.cachedSizeBytes
+                    .takeIf { it > 0L }
+                    ?: estimatedPdfBytes.coerceAtLeast(0L)
+                estimatedDownloadBytes = if (estimate > Long.MAX_VALUE - estimatedDownloadBytes) {
+                    Long.MAX_VALUE
+                } else {
+                    estimatedDownloadBytes + estimate
+                }
+            }
+
+            val currentCacheBytes = PdfCacheEvictor.scanCachedFiles(cacheRootDir).totalBytes
+            val limitBytes = cacheLimitProvider()
+            val isUnlimited = limitBytes <= 0L || limitBytes >= UNLIMITED_CACHE_LIMIT_BYTES
+            val availableCacheBytes = if (isUnlimited) {
+                Long.MAX_VALUE
+            } else {
+                (limitBytes - currentCacheBytes).coerceAtLeast(0L)
+            }
+            val exceedsCacheLimit = !isUnlimited && estimatedDownloadBytes > availableCacheBytes
+
+            Result.success(
+                PrefetchPlan(
+                    totalCount = pdfAttachments.size,
+                    alreadyCachedCount = alreadyCachedCount,
+                    toCacheCount = toCacheCount,
+                    estimatedDownloadBytes = estimatedDownloadBytes,
+                    currentCacheBytes = currentCacheBytes,
+                    cacheLimitBytes = limitBytes,
+                    availableCacheBytes = availableCacheBytes,
+                    exceedsCacheLimit = exceedsCacheLimit,
+                    downloadBudgetBytes = if (isUnlimited) null else availableCacheBytes
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
     override suspend fun prefetchCollectionWithReport(
         collectionKey: String,
         includeSubcollections: Boolean,
         protectedAttachmentKey: String?,
         localOnly: Boolean,
+        maxNewCacheBytes: Long?,
         onProgress: (completed: Int, total: Int) -> Unit
     ): Result<PrefetchReport> = withContext(ioDispatcher) {
         val prefetch = ActivePrefetch(currentCoroutineContext()[Job])
@@ -539,8 +684,25 @@ class PdfCacheManager internal constructor(
             // A real file service resolves a prefetch without recording a read; a plain
             // `OneDriveFileService` (test double) only has `ensureCachedAttachment`.
             val prefetchResolver = fileService as? PrefetchFileResolver
+            val budgetedResolver = prefetchResolver as? BudgetedPrefetchFileResolver
+            // The caller's ceiling may come from a preflight snapshot taken before a long
+            // confirmation wait. Clamp it to the cache space free right now so the batch cannot
+            // overflow the limit and let LRU evict files this same batch just downloaded.
+            val effectiveMaxNewCacheBytes = maxNewCacheBytes?.let { requested ->
+                val limitBytes = cacheLimitProvider()
+                val isUnlimited = limitBytes <= 0L || limitBytes >= UNLIMITED_CACHE_LIMIT_BYTES
+                if (isUnlimited) {
+                    requested
+                } else {
+                    val currentCacheBytes = PdfCacheEvictor.scanCachedFiles(cacheRootDir).totalBytes
+                    val freeNow = (limitBytes - currentCacheBytes).coerceAtLeast(0L)
+                    minOf(requested, freeNow)
+                }
+            }
+            val downloadBudget = effectiveMaxNewCacheBytes?.let(::PrefetchDownloadBudget)
             val readerKeys = setOfNotNull(protectedAttachmentKey)
             val resolved = LinkedHashMap<String, Pair<File, AttachmentResolutionSource>>()
+            val skippedKeys = LinkedHashSet<String>()
             var completedCount = 0
             var lastFailure: Throwable? = null
 
@@ -551,8 +713,20 @@ class PdfCacheManager internal constructor(
                         prefetchResolver == null -> fileService.ensureCachedAttachment(attachment)
                         // Folder-only setup: same source as the reader open, and OneDrive (which is
                         // not configured) is never asked.
+                        localOnly && downloadBudget != null && budgetedResolver != null ->
+                            budgetedResolver.ensureLocalMirrorForPrefetch(
+                                attachment,
+                                readerKeys,
+                                downloadBudget
+                            )
                         localOnly -> prefetchResolver.ensureLocalMirrorForPrefetch(attachment, readerKeys)
-                        else -> prefetchResolver.ensureCachedForPrefetch(attachment, readerKeys)
+                        downloadBudget != null && budgetedResolver != null ->
+                            budgetedResolver.ensureCachedForPrefetch(attachment, readerKeys, downloadBudget)
+                        else -> prefetchResolver.ensureCachedForPrefetch(
+                            attachment,
+                            readerKeys,
+                            prefetchBudget = downloadBudget?.remainingBytes
+                        )
                     }
                 } catch (ce: CancellationException) {
                     // A service-level clear/cancel is reported as a cancellation value so the
@@ -572,6 +746,14 @@ class PdfCacheManager internal constructor(
                     // the whole batch instead of walking the remaining attachments.
                     if (failure is CancellationException) {
                         return@withContext Result.failure(failure)
+                    }
+                    if (failure is PrefetchBudgetExceededException) {
+                        // The attachment does not fit the remaining budget: skip it without a
+                        // download and without treating it as a batch failure.
+                        skippedKeys.add(attachment.key)
+                        completedCount++
+                        onProgress(completedCount, total)
+                        continue
                     }
                     lastFailure = failure
                 }
@@ -606,7 +788,12 @@ class PdfCacheManager internal constructor(
             var mirrored = 0
             var evicted = 0
             var failed = 0
+            var skippedOverLimit = 0
             for (attachment in pdfAttachments) {
+                if (attachment.key in skippedKeys) {
+                    skippedOverLimit++
+                    continue
+                }
                 val entry = resolved[attachment.key]
                 val file = entry?.first
                 val stillThere = isReadableLocalFile(file) &&
@@ -625,7 +812,8 @@ class PdfCacheManager internal constructor(
                 mirrored = mirrored,
                 evicted = evicted,
                 failed = failed,
-                total = total
+                total = total,
+                skippedOverLimit = skippedOverLimit
             )
 
             // A batch whose usable result is empty is a failure, not "0 cached".

@@ -546,6 +546,8 @@ class AppPreferencesClearTest {
         // Left by a "re-fetch everything" that did not complete, next to the sync error of the
         // library this wipe deletes.
         prefs.lastSyncFailureWasFullRefetch = true
+        prefs.parseFailureCounts = mapOf("BROKEN1" to 1)
+        prefs.parseFailureAppliedThroughVersion = 110L
 
         val result = prefs.clearAllSecrets()
 
@@ -559,6 +561,12 @@ class AppPreferencesClearTest {
         assertNull(prefs.oneDriveAccountEmail)
         assertNull(prefs.oneDriveAccountDisplayName)
         assertNull(prefs.oneDriveClientId)
+        assertTrue("parse-failure streaks belong to the deleted library", prefs.parseFailureCounts.isEmpty())
+        assertEquals(
+            "the applied-through baseline belongs to the deleted library",
+            0L,
+            prefs.parseFailureAppliedThroughVersion
+        )
         assertFalse(
             "the sync error of the deleted library is gone, so its retry record must be too",
             prefs.lastSyncFailureWasFullRefetch

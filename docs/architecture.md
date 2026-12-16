@@ -91,11 +91,13 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 `OneDriveFileManager.resolveCachedAttachment` 固定按三步解析，前一步命中就不发网络请求：`resolveLocalMirrorFile`（只读本地副本，普通路径或 SAF tree URI）→ `resolveExistingCachedFile`（`files/pdf_cache/<附件Key>/` 中通过名称与 MD5 核对的副本）→ `downloadFromOneDriveLocked`（Graph 按需下载）。
 
+本地文件夹与 OneDrive 同时配置时，本地匹配被拒绝（如 `LocalMirrorMatchException` 的 `WRONG_NAME_ONLY` 及实际候选）只记录原因，仍继续尝试已校验的 `pdf_cache` 副本和 OneDrive：OneDrive 成功就使用下载的文件；OneDrive 失败（取消与预取预算跳过除外）时返回该 `LocalMirrorMatchException`，异常与 `DownloadState.Failed` 文案使用本地匹配原因和候选文件名，OneDrive 的失败作为 suppressed 保留用于诊断，不被通用 OneDrive 错误覆盖。
+
 普通目录镜像按 `<mirrorRoot>/<附件Key>/<filename>` 找精确名；找不到时只接受唯一的 NFC/大小写等价候选（R1/R2），多候选视为歧义并跳过镜像。它原地只读打开，不复制进 `pdf_cache`，所以不计入缓存统计，也不被 LRU 删除；预取和普通打开都不会在用户目录里创建、改名或删除文件。SAF 镜像则复制进 `pdf_cache`、写缓存元数据、计入缓存统计并参与 LRU，因此界面文案必须区分两种镜像，不能笼统说“本地文件夹不占空间”。
 
 SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退共用 `AttachmentNameMatcher` 选唯一候选，选中后复制到应用私有的 `pdf_cache/<附件Key>/` 再交给渲染器；复制先写 `.part`。有 Zotero MD5 时由 MD5 决定是否替换；没有 MD5 且现有副本来自 OneDrive（`remoteETag` 非空且非 `saf:`）时直接保留现有副本、不暂存，以保护用户“重新下载”修好的文件；没有现有副本时，提供方声明的大小不符也仍会接受。所有写操作都只发生在 `pdf_cache`。
 
-校验不一致的副本不会保留为 `pdf_cache` 的缓存副本：SAF 复制先写 `pdf_cache/<附件Key>/<文件名>.<随机>.part`，MD5 不一致时删除该 `.part` 并抛 `LocalMirrorCopyMismatchException`。阅读器的主打开入口（`resolveAttachmentFile` 的两条路径：配置了 OneDrive 时的 `ensureCachedAttachmentForReader`、只配置本地文件夹时的 `ensureLocalMirrorAttachment`）把该异常交给 `MainViewModel`，由它弹对话框；已有通过校验的 `pdf_cache` 副本时缓存先返回，也不会弹。OneDrive 与本地文件夹同时配置时，阅读器内切换 PDF 和用外部阅读器打开走 `ensureCachedAttachment`，不弹这个对话框，仍按原来的顺序使用已校验的缓存或从 OneDrive 下载；只配置本地文件夹时没有回退，这两个入口保持原来的文件夹错误提示。“仍打开”调用 `openUnverifiedLocalCopy`，把同一份 SAF 文档复制到 `cacheDir/unverified_local_copies/<附件Key>/` 再交给阅读器：这份临时副本不写附件表的缓存路径和 ETag、不计入缓存统计、不参与 LRU、不进“已缓存离线”，普通打开路径从不读它，所以下次打开会重新校验；清空缓存和“清除全部数据”会一并删除它。“改从 OneDrive 重新下载”只在有 OneDrive 来源时出现，复用 `redownloadAttachment`，第一步就是 Graph 下载，不重读本地文件夹。预取不弹这个对话框：配置了 OneDrive 时（`ensureCachedForPrefetch`）把不一致当成“没有可用的镜像文件”，继续沿用缓存或 Graph 的旧回退；只配置本地文件夹时（`ensureLocalMirrorForPrefetch`）记为失败。可直接读取的普通目录镜像本来就不做 MD5 比较，所以不会出现这个对话框。
+校验不一致的副本不会保留为 `pdf_cache` 的缓存副本：SAF 复制先写 `pdf_cache/<附件Key>/<文件名>.<随机>.part`，MD5 不一致时删除该 `.part` 并抛 `LocalMirrorCopyMismatchException`。阅读器的主打开入口（`resolveAttachmentFile` 的两条路径：配置了 OneDrive 时的 `ensureCachedAttachmentForReader`、只配置本地文件夹时的 `ensureLocalMirrorAttachment`）把该异常交给 `MainViewModel`，由它弹对话框；已有通过校验的 `pdf_cache` 副本时缓存先返回，也不会弹。OneDrive 与本地文件夹同时配置时，阅读器内切换 PDF 和用外部阅读器打开走 `ensureCachedAttachment`，不弹这个对话框，仍按原来的顺序使用已校验的缓存或从 OneDrive 下载；只配置本地文件夹时没有回退，这两个入口保持原来的文件夹错误提示。“仍打开”调用 `openUnverifiedLocalCopy`，把同一份 SAF 文档复制到 `cacheDir/unverified_local_copies/<附件Key>/` 再交给阅读器：这份临时副本不写附件表的缓存路径和 ETag、不计入缓存统计、不参与 LRU、不进“已缓存离线”，普通打开路径从不读它，所以下次打开会重新校验；清空缓存和“清除全部数据”会一并删除它。“改从 OneDrive 重新下载”只在有 OneDrive 来源时出现，走与“重新下载”相同的来源选择（OneDrive 优先，OneDrive 失败且非取消、本地文件夹可读时回退本地镜像）；下载成功后直接发布目标 PDF 的阅读器会话，沿用这次打开的目标页码、跟随下载返回的文件路径并刷新已读与缓存状态，不再只弹“已重新读取”提示；失败仍显示“重新读取失败”提示，取消对话框不开始下载，取消下载（包括文件已提交后才取消的窄窗口）不打开 PDF，已提交的副本按原语义保留给下次打开复用。预取不弹这个对话框：配置了 OneDrive 时（`ensureCachedForPrefetch`）把不一致当成“没有可用的镜像文件”，继续沿用缓存或 Graph 的旧回退；只配置本地文件夹时（`ensureLocalMirrorForPrefetch`）记为失败。可直接读取的普通目录镜像本来就不做 MD5 比较，所以不会出现这个对话框。
 
 本地来源不可用时，镜像根目录不存在、不是目录或不可读、权限被撤销，都会返回带类型的可恢复错误，不会改走 OneDrive；只配置本地文件夹时，附件缺失或为空也一样。权限失效时先只用已复制到 `pdf_cache` 的副本；没有副本就提示重新选择文件夹，而不是改从 Graph 下载。附件菜单里主动点“重新下载”才直接走 OneDrive。
 
@@ -175,7 +177,7 @@ MD5 不符时不删除文件。这份副本作为“可能过期的副本”留�
 
 ### 4.4 多 PDF 与双语配对
 
-同一文献有多份 PDF 时，详情页和阅读器不会默认打开第一份。详情页在候选数 ≥2 时打开显式列表；阅读器更多菜单也逐行列出。每行使用真实的 `attachment.filename`（为空时用可识别占位），并标记当前、下载中、下载失败或上次阅读页，**不得用 Zotero 标题冒充文件名**。
+同一文献有多份 PDF 时，详情页和阅读器不会默认打开第一份。详情页在候选数 ≥2 时打开显式列表；阅读器更多菜单也逐行列出。每行使用真实的 `attachment.filename`（为空时用可识别占位），并标记当前、下载中、下载失败或上次阅读页，**不得用 Zotero 标题冒充文件名**。两份或多份 PDF 的文件名在忽略首尾空白与大小写后相同（或仅大小写不同）时，在真实文件名前加短附件 key 前缀区分（取 key 末尾最多 4 个字符，碰撞时加长，如 `1234 · Paper.pdf`），让单行省略时区分信息仍在行首可见；前缀只用于区分、不替代真实文件名，唯一文件名和空文件名占位保持原样，详情页附件卡与两处列表共用同一映射，列表按文件名与附件 key 稳定排序。§4.2 的匹配失败候选提示与“不提供手动路径映射或手动候选选择”的边界保持不变。
 
 “原版 / 双语”快捷切换的配对来源有两条：用户手动指定优先，其后才是文件名自动判断。`resolveBilingualPair`（PDF 列表）与 `resolveBilingualTargets`（当前附件的切换）都按这个顺序取值。自动规则仍是排除文件名像补充材料的 PDF 后，恰好一份双语 PDF 加恰好一份普通 PDF；自动判断下补充材料不会被选为任何一方，也不占普通 PDF 的名额；两份普通 PDF、多个双语副本或缺少一方时不出现开关，不猜配对。这里的“双语 PDF”由 `BilingualPdfDetector.isBilingualDual` 统一判定：文件名包含 `BilingualPdfDetector.DUAL_FILENAME_MARKER`（`_zh-CN_dual`，大小写不敏感的任意位置子串，`Paper_zh-CN_dual (1).pdf`、`Paper_zh-CN_dual_v2.pdf` 这类副本或版本后缀都算），或带 `BabelDOC_translated` 标签（忽略大小写）；同步解析 `ZoteroJsonParser` 与阅读器 `PdfReaderLogic` 共用这一判定和同一个常量，没有第二套文件名标记。手动配对存在 `bilingual_pairs` 表：主键是文献键，`originalAttachmentKey` 与 `bilingualAttachmentKey` 各存一个附件键，可以只填一边。它只在两边都指向该文献下现存、未删除的 PDF 且不是同一份文件时生效，生效后优先于自动规则，文件名不再参与判断，改名不会破坏配对。只填一边、附件被删除或键不再对得上时视为无效，回到自动规则；解析过程不改写这一行，下一次设置配对时才会丢弃已不存在的附件键再写回。详情页的附件菜单负责设置与清除，详情页和阅读器的 PDF 列表用同一个 `resolveBilingualPair` 标出「原版」「双语译文」。
 
@@ -210,7 +212,7 @@ FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`
 这些是代码层不变量，不等于已经通过安全审计或设备验证。
 
 - **Zotero 只读**：只声明 GET；应用层与网络层两道拦截器都拒绝其他方法；host pin；禁用重定向。Key 不落明文、不写日志。
-- **诊断脱敏**：`SafeCrashRecorder` 的全局崩溃处理器和 `recordNonFatal` 共用同一个晚绑定的额外敏感值提供器（`extraSecretsProvider`，由 `ZoteroOdApplication` 提供 Zotero API Key 与 OneDrive refresh token），所以非致命异常摘要进入内存历史前也会按同一组值脱敏；提供器自身抛错时按空集合继续记录。
+- **诊断脱敏**：`SafeCrashRecorder` 的全局崩溃处理器、`recordNonFatal` 和设置页的诊断展示/导出共用同一个晚绑定的额外敏感值提供器（`extraSecretsProvider`，由 `ZoteroOdApplication` 经 `AppPreferences.diagnosticsSecretValues()` 提供 Zotero API Key、OneDrive access/refresh token、待回调 PKCE verifier 与 OAuth state），所以非致命异常摘要进入内存历史前也会按同一组值脱敏；展示或复制前（包括最近非致命列表、导出文本和历史 `last_crash.txt` 的崩溃卡片）会再次按同一提供器脱敏，覆盖 provider 重入或偏好尚未就绪时记录的裸值；提供器自身抛错时按空集合继续记录。
 - **OneDrive 只读**：Graph 客户端在应用层和网络层各一道 `GraphReadOnlyInterceptor`，联网前拒绝非 GET；只有令牌端点的 POST 走单独客户端。预签名下载 URL 不带 Bearer，跨源重定向剥离 Authorization，拒绝 HTTPS→HTTP。
 - **OneDrive 最小权限**：登录固定走 `consumers` 端点，界面不显示租户类型，只申请 `Files.Read`、`User.Read`、`offline_access`。待回调的 PKCE 会话 10 分钟有效，PKCE 为 S256 且一次性消费，`state` 用常量时间比较；浏览器回调和“粘贴回调”走同一套校验。换浏览器会重新生成 state 与 PKCE，旧回调作废。要换 Microsoft 账号时不要先退出登录，直接点“重新登录”，界面会用 `prompt=select_account` 强制选择账号。
 - **令牌响应的 scope 白名单**：响应里出现三项之外的任何 scope 就不保存、不使用这组令牌；旧版本留下的过宽授权会在管理器创建时或取令牌前被丢弃。
@@ -241,11 +243,23 @@ CI 的 `check.yml` 在每次 push/PR 上跑 `:app:testDebugUnitTest :app:lintRel
 - **附件匹配与缓存**：`AttachmentNameMatcherStrictTest` 是 R1/R2/R3/R4/歧义/空集的表驱动测试；`OneDriveGraphClientTest` 守精确路径、404 回退、失败无下载；`OneDriveFileManagerAttachmentMatchTest` 守旧缓存复用、定向失效和保留阅读进度；`PdfCacheManagerTest`、`OfflineTruthTest` 守 LRU、删除范围和离线判定。
 - **数据库**：`Migration2To3ExecutionTest`、`Migration3To4ExecutionTest` 用桌面 SQLite JDBC 执行迁移，`LibraryDatabaseAndQueryStressTest` 守查询与规模；这能抓 SQL 语法和 FTS 回填错误，但不能替代设备上的 Room 迁移执行。
 - **清除全部数据**：`ClearAllDataControllerTest`、`ClearAllWipeOrderTest` 守应用级所有权、顺序和续做语义；`ClearAllOwnershipContractTest`、`ClearAllDataFlowTest` 守 ViewModel 不再自己擦除。
-- **PDF 与 UI 逻辑**：`PdfReaderLogicTest` 守双语文档配对、页码迁移、picker 文件名；`PdfSplitNoteBodyControllerTest` 守“切 chip 不读正文、展开只读一条”；`AdaptiveLayoutPolicyTest` 守 600/840/1002dp 分档。
+- **PDF 与 UI 逻辑**：`PdfReaderLogicTest` 守双语文档配对、页码迁移、picker 文件名；`PdfSplitNoteBodyControllerTest` 守“切 chip 不读正文、展开只读一条”；`AdaptiveLayoutPolicyTest` 守 600/840/1002dp 分档；`SafeDrawingInsetsPolicyTest` 守横向安全区只保留左右两侧 inset 且在根修饰符上生效。
 - **更新检查**：`AppUpdateCheckerTest`、`GitHubClientGuardTest`、`GitHubReleaseParserTest` 与 `AppUpdateContractTest` 一起守“只有设置按钮能触发、匿名、只读、不安装”。
 - **国际化与文案**：`ResourceParityTest`、`HardcodedUiTextTest`、`StringResourceCallSiteTest` 等守中英资源、占位符和硬编码界面文案。
 
 其中一批 `*ContractTest` 只读源码文本，证明的是“文件里写了什么”，不是运行时行为。新行为多数只有 JVM 测试；PR 中要区分“JVM 通过”“仪器测试编译通过”和“设备实测”三种证据，设备项没跑就标未覆盖。
+
+### 横屏挖孔与侧边导航栏（模拟器人工验证）
+
+`SafeDrawingInsetsPolicyTest` 验证横向 safe drawing 策略只保留左右两侧、去掉上下两侧，并检查根修饰符实际携带的 inset 数值只有左右 44/48；`OnboardingSmokeTest` 在设置页根上注入合成的横屏挖孔（左 44dp）和侧边导航栏（右 48dp）inset，断言真实设置页的返回按钮与列表都落在左右安全区内。工作区、PDF 阅读器、全屏笔记阅读器、设置页及其全屏对话框共用 `Modifier.horizontalSafeDrawingPadding()`。真实挖孔和侧边导航栏是否遮挡仍要在模拟器上人工确认，JVM 测试与合成 inset 的布局测试不能代替：
+
+1. 在 Android Studio Device Manager 新建或编辑 API 30+ 的 AVD，在 Show Advanced Settings 里把 Display cutout 设为 Corner 或 Tall；分别用三键导航和手势导航各跑一遍，平板尺寸的 AVD 另测 600dp/840dp/1002dp 分档。
+2. 启动后固定横屏（关闭自动旋转并切到横向）：
+   `adb shell settings put system accelerometer_rotation 0`
+   `adb shell settings put system user_rotation 1`（反向横屏用 `user_rotation 3`；恢复竖屏用 `0`）。
+   也可用模拟器工具栏的旋转按钮。需要切换挖孔样式时用 `adb shell cmd overlay list | grep cutout` 查看，启用 `com.android.internal.display.cutout.emulation.tall` 之类的覆盖层后重启 Activity 或 System UI。
+3. 中英文界面各检查：工作区列表/详情（含抽屉与弹出提示）、PDF 阅读器（含切换 PDF 的浮层）、全屏笔记阅读器、设置页以及全屏隐私政策和许可对话框；确认标题、返回按钮、列表行、PDF 画布与控件、设置卡片和按钮都不被挖孔或侧边导航栏覆盖，背景仍铺满全屏；转回竖屏后选中项与滚动位置保持。
+4. 在 `docs/releasing.md` §9 的横屏条目下记录 AVD 名称、API 级别、挖孔与导航配置、语言和结果；没跑就写未验证，不能用 JVM 测试结果顶替设备记录。
 
 项目没有声明 `abiFilters`，native 库按四个 ABI 全量打包；当前唯一的 native 依赖是 `libandroidx.graphics.path.so`。以后引入新的 native 依赖时，四 ABI 全量打包会成倍放大体积，需要重新评估 `abiFilters`、App Bundle 或按 ABI 分包，而不是假定当前体积不变。
 

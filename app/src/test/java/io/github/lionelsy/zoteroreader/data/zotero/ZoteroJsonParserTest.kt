@@ -688,6 +688,14 @@ class ZoteroJsonParserTest {
         assertTrue(note.htmlContent.toByteArray(Charsets.UTF_8).size <= ZoteroJsonParser.MAX_STORED_NOTE_HTML_UTF8_BYTES)
         assertTrue(note.plainText.toByteArray(Charsets.UTF_8).size <= ZoteroJsonParser.MAX_NOTE_PLAIN_TEXT_UTF8_BYTES)
         assertTrue(note.htmlContent.contains(NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER))
+        assertEquals(
+            """<p data-zoterood-note-notice="oversized-inline-images"></p>""",
+            NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER
+        )
+        assertFalse(
+            "the stored row must keep the language-neutral marker, not the old Chinese sentence",
+            note.htmlContent.contains("部分超大内嵌图片")
+        )
         assertTrue("Expected linear-time parsing (<5000ms), took ${elapsedMs}ms", elapsedMs < 5_000L)
     }
 
@@ -722,6 +730,14 @@ class ZoteroJsonParserTest {
         assertFalse("UTF-8 truncation must not produce replacement chars", note.htmlContent.contains('\uFFFD'))
         assertFalse("UTF-8 truncation must not produce replacement chars", note.plainText.contains('\uFFFD'))
         assertTrue(note.htmlContent.contains(NoteStoredNotice.TRUNCATED_END_MARKER))
+        assertEquals(
+            """<p data-zoterood-note-notice="truncated-end"></p>""",
+            NoteStoredNotice.TRUNCATED_END_MARKER
+        )
+        assertFalse(
+            "the stored row must keep the language-neutral marker, not the old Chinese sentence",
+            note.htmlContent.contains("笔记内容过大")
+        )
 
         val keyInfo = ZoteroJsonParser.parseKeyInfo(
             """{"key":"PLAIN_SECRET_ZOTERO_KEY_9876","userID":12345,"username":"alice","access":{"user":{"library":true,"write":false}}}"""

@@ -4,13 +4,17 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -33,6 +37,8 @@ class ListSyncStripLiveRegionUiTest {
     @Test
     fun theSyncStripTextIsAPoliteLiveRegion() {
         val status = app.getString(R.string.sidebar_sync_copy_checking_updates)
+        val cancelLabel = app.getString(R.string.sidebar_list_action_cancel_sync)
+        var cancelled = false
 
         composeRule.setContent {
             ZoteroStudyTheme(darkTheme = false) {
@@ -41,7 +47,8 @@ class ListSyncStripLiveRegionUiTest {
                         isRunning = true,
                         text = status,
                         fraction = 0.4f
-                    )
+                    ),
+                    onCancelSync = { cancelled = true }
                 )
             }
         }
@@ -54,5 +61,12 @@ class ListSyncStripLiveRegionUiTest {
                     LiveRegionMode.Polite
                 )
             )
+
+        composeRule
+            .onNodeWithText(cancelLabel)
+            .assertIsDisplayed()
+            .assertHasClickAction()
+            .performClick()
+        assertTrue("The strip's cancel action must reach the host", cancelled)
     }
 }

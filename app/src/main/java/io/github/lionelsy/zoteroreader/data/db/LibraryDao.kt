@@ -450,6 +450,20 @@ abstract class LibraryDao {
     @Query("SELECT * FROM notes WHERE `key` = :noteKey LIMIT 1")
     abstract suspend fun getNoteByKeyDirect(noteKey: String): NoteEntity?
 
+    @Query("SELECT `key`, version FROM notes WHERE `key` IN (:keys)")
+    abstract suspend fun getNoteVersionsByKeys(keys: List<String>): List<SyncedRecordKeyVersion>
+
+    open suspend fun getNoteVersionsByKeysChunked(keys: List<String>): List<SyncedRecordKeyVersion> {
+        val uniqueKeys = keys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) return getNoteVersionsByKeys(uniqueKeys)
+        val result = ArrayList<SyncedRecordKeyVersion>(uniqueKeys.size)
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            result.addAll(getNoteVersionsByKeys(chunk))
+        }
+        return result
+    }
+
     @Query("SELECT SUBSTR(htmlContent, :offset, :length) FROM notes WHERE `key` = :noteKey LIMIT 1")
     abstract suspend fun getNoteHtmlChunk(noteKey: String, offset: Int, length: Int): String?
 
@@ -907,6 +921,22 @@ abstract class LibraryDao {
         """
     )
     abstract fun observeAnnotationsForItem(itemKey: String): Flow<List<AnnotationEntity>>
+
+    @Query("SELECT `key`, version FROM annotations WHERE `key` IN (:keys)")
+    abstract suspend fun getAnnotationVersionsByKeys(keys: List<String>): List<SyncedRecordKeyVersion>
+
+    open suspend fun getAnnotationVersionsByKeysChunked(
+        keys: List<String>
+    ): List<SyncedRecordKeyVersion> {
+        val uniqueKeys = keys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) return getAnnotationVersionsByKeys(uniqueKeys)
+        val result = ArrayList<SyncedRecordKeyVersion>(uniqueKeys.size)
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            result.addAll(getAnnotationVersionsByKeys(chunk))
+        }
+        return result
+    }
 
     // -------------------------------------------------------------------------
     // Local Read Status, FTS Projections & Item Attachment Flags

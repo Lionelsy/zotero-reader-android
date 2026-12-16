@@ -5,6 +5,7 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.ui.downloadWaitNoticesOf
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -24,6 +25,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -749,5 +751,19 @@ class DownloadProgressCachePerfTest {
         assertTrue(result.isSuccess)
         val state = manager.downloadStates.value[key]
         assertTrue("terminal state is published immediately, not coalesced", state is DownloadState.Cached)
+    }
+
+    @Test
+    fun realManager_isDownloadWaitNoticeSourceAndExposesWaitNotices() {
+        val manager = manager()
+        assertTrue(
+            "OneDriveFileManager must implement DownloadWaitNoticeSource",
+            manager is DownloadWaitNoticeSource
+        )
+        assertSame(
+            "The UI helper must expose the manager's live wait-notice flow",
+            manager.downloadWaitNotices,
+            downloadWaitNoticesOf(manager)
+        )
     }
 }

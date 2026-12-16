@@ -101,6 +101,48 @@ internal class GraphReadOnlyInterceptor : Interceptor {
     }
 }
 
+internal enum class OneDrivePathError {
+    INVALID_PATH_CHARACTERS,
+    EMPTY_BASE_PATH,
+    PATH_TRAVERSAL_SEGMENT,
+    INVALID_ATTACHMENT_KEY,
+    EMPTY_FILENAME,
+    INVALID_FILENAME_SEGMENT,
+    INVALID_ITEM_ID;
+
+    /** True when the stored OneDrive base path in Settings is what the user must fix. */
+    val isOneDriveBasePathProblem: Boolean
+        get() = this == INVALID_PATH_CHARACTERS ||
+            this == EMPTY_BASE_PATH ||
+            this == PATH_TRAVERSAL_SEGMENT
+}
+
+/**
+ * Path validation failure raised by [OneDrivePathEncoder] and item-id checks. It stays an
+ * [IllegalArgumentException] so existing callers keep their contract, and carries a [reason]
+ * that becomes a localized message only when the failure is shown to the user.
+ */
+internal class InvalidOneDrivePathException(
+    val reason: OneDrivePathError
+) : IllegalArgumentException(reason.name) {
+    fun userMessage(strings: AppStrings): String = when (reason) {
+        OneDrivePathError.INVALID_PATH_CHARACTERS ->
+            strings[R.string.data_onedrive_graph_invalid_path_characters]
+        OneDrivePathError.EMPTY_BASE_PATH ->
+            strings[R.string.data_onedrive_graph_empty_base_path]
+        OneDrivePathError.PATH_TRAVERSAL_SEGMENT ->
+            strings[R.string.data_onedrive_graph_path_traversal_segment]
+        OneDrivePathError.INVALID_ATTACHMENT_KEY ->
+            strings[R.string.data_onedrive_graph_invalid_attachment_key]
+        OneDrivePathError.EMPTY_FILENAME ->
+            strings[R.string.data_onedrive_graph_empty_filename]
+        OneDrivePathError.INVALID_FILENAME_SEGMENT ->
+            strings[R.string.data_onedrive_graph_invalid_filename]
+        OneDrivePathError.INVALID_ITEM_ID ->
+            strings[R.string.data_onedrive_graph_invalid_item_id]
+    }
+}
+
 /**
  * RFC 3986 path-segment encoder and anti-path-traversal validator for Microsoft Graph OneDrive
  * path-based addressing (`root:/{segment1}/{segment2}`) and local cache file safety.
@@ -142,13 +184,17 @@ object OneDrivePathEncoder {
      * Rejects path traversal segments (`.`, `..`), backslashes, and null bytes.
      */
     fun encodeRelativePath(relativePath: String): String {
-        require(!relativePath.contains('\u0000') && !relativePath.contains('\\')) {
-            "Invalid characters in OneDrive path"
+        if (relativePath.contains('\u0000') || relativePath.contains('\\')) {
+            throw InvalidOneDrivePathException(OneDrivePathError.INVALID_PATH_CHARACTERS)
         }
         val segments = relativePath.trim().trim('/').split('/').filter { it.isNotEmpty() }
-        require(segments.isNotEmpty()) { "OneDrive base path must not be empty" }
+        if (segments.isEmpty()) {
+            throw InvalidOneDrivePathException(OneDrivePathError.EMPTY_BASE_PATH)
+        }
         return segments.joinToString("/") { seg ->
-            require(seg != "." && seg != "..") { "Path traversal segment is not allowed: $seg" }
+            if (seg == "." || seg == "..") {
+                throw InvalidOneDrivePathException(OneDrivePathError.PATH_TRAVERSAL_SEGMENT)
+            }
             encodeSegment(seg)
         }
     }
@@ -158,8 +204,8 @@ object OneDrivePathEncoder {
      */
     fun validateAttachmentKey(attachmentKey: String): String {
         val trimmed = attachmentKey.trim()
-        require(trimmed.isNotEmpty() && SAFE_KEY_REGEX.matches(trimmed)) {
-            "Invalid attachment key for path addressing"
+        if (trimmed.isEmpty() || !SAFE_KEY_REGEX.matches(trimmed)) {
+            throw InvalidOneDrivePathException(OneDrivePathError.INVALID_ATTACHMENT_KEY)
         }
         return trimmed
     }
@@ -170,15 +216,16 @@ object OneDrivePathEncoder {
      */
     fun validateRemoteFilename(filename: String): String {
         val trimmed = filename.trim()
-        require(trimmed.isNotEmpty()) { "Filename must not be empty" }
-        require(
-            trimmed != "." &&
-                trimmed != ".." &&
-                !trimmed.contains('/') &&
-                !trimmed.contains('\\') &&
-                !trimmed.contains('\u0000')
+        if (trimmed.isEmpty()) {
+            throw InvalidOneDrivePathException(OneDrivePathError.EMPTY_FILENAME)
+        }
+        if (trimmed == "." ||
+            trimmed == ".." ||
+            trimmed.contains('/') ||
+            trimmed.contains('\\') ||
+            trimmed.contains('\u0000')
         ) {
-            "Invalid filename segment"
+            throw InvalidOneDrivePathException(OneDrivePathError.INVALID_FILENAME_SEGMENT)
         }
         return trimmed
     }
@@ -533,7 +580,8 @@ internal sealed interface GraphResolveResult {
     data class Error(
         val httpCode: Int?,
         val message: String,
-        val retryAfterSeconds: Long? = null
+        val retryAfterSeconds: Long? = null,
+        val pathError: OneDrivePathError? = null
     ) : GraphResolveResult
 }
 
@@ -675,14 +723,15 @@ class OneDriveGraphClient(
 
     internal fun buildItemContentUrl(itemId: String): String {
         val trimmed = itemId.trim()
-        require(
-            trimmed.isNotEmpty() &&
-                trimmed != "." &&
-                trimmed != ".." &&
-                !trimmed.contains('/') &&
-                !trimmed.contains('\\') &&
-                !trimmed.contains('\u0000')
-        ) { "Invalid OneDrive item ID" }
+        if (trimmed.isEmpty() ||
+            trimmed == "." ||
+            trimmed == ".." ||
+            trimmed.contains('/') ||
+            trimmed.contains('\\') ||
+            trimmed.contains('\u0000')
+        ) {
+            throw InvalidOneDrivePathException(OneDrivePathError.INVALID_ITEM_ID)
+        }
         return "${v1BaseUrl}me/drive/items/${OneDrivePathEncoder.encodeSegment(trimmed)}/content"
     }
 
@@ -697,16 +746,26 @@ class OneDriveGraphClient(
     ): GraphResolveResult {
         val safeKey = try {
             OneDrivePathEncoder.validateAttachmentKey(attachment.key)
-        } catch (e: IllegalArgumentException) {
-            return GraphResolveResult.Error(null, e.message ?: "Invalid attachment key")
+        } catch (e: InvalidOneDrivePathException) {
+            return GraphResolveResult.Error(null, e.userMessage(strings), pathError = e.reason)
+        } catch (_: IllegalArgumentException) {
+            return GraphResolveResult.Error(
+                null,
+                strings[R.string.data_onedrive_graph_match_invalid_path]
+            )
         }
 
         val normalizedFilename = attachment.filename.trim()
         if (normalizedFilename.isNotEmpty()) {
             val directUrl = try {
                 buildDirectItemUrl(basePath, safeKey, normalizedFilename)
-            } catch (e: IllegalArgumentException) {
-                return GraphResolveResult.Error(null, e.message ?: "Invalid remote path")
+            } catch (e: InvalidOneDrivePathException) {
+                return GraphResolveResult.Error(null, e.userMessage(strings), pathError = e.reason)
+            } catch (_: IllegalArgumentException) {
+                return GraphResolveResult.Error(
+                    null,
+                    strings[R.string.data_onedrive_graph_match_invalid_path]
+                )
             }
 
             when (val directResult = fetchSingleItem(directUrl, accessToken, handle)) {
@@ -726,8 +785,13 @@ class OneDriveGraphClient(
 
         val childrenUrl = try {
             buildChildrenUrl(basePath, safeKey)
-        } catch (e: IllegalArgumentException) {
-            return GraphResolveResult.Error(null, e.message ?: "Invalid folder path")
+        } catch (e: InvalidOneDrivePathException) {
+            return GraphResolveResult.Error(null, e.userMessage(strings), pathError = e.reason)
+        } catch (_: IllegalArgumentException) {
+            return GraphResolveResult.Error(
+                null,
+                strings[R.string.data_onedrive_graph_match_invalid_path]
+            )
         }
 
         return fetchBestChild(childrenUrl, accessToken, attachment, handle)

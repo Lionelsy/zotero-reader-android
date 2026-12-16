@@ -110,14 +110,33 @@ class AttachmentSourceWiringTest {
     fun redownloadReachesOneDriveWhenBothSourcesAreConfigured() {
         val viewModel = source("ui/MainViewModel.kt")
         val block = blockAfter(viewModel, "fun redownloadAttachment(", maxChars = 5_000)
+        val helper = blockAfter(
+            viewModel,
+            "private suspend fun redownloadAttachmentFromConfiguredSources(",
+            maxChars = 2_000
+        )
+        val rule = blockAfter(
+            viewModel,
+            "internal suspend fun redownloadAttachmentFromSources(",
+            maxChars = 2_500
+        )
 
         assertTrue(
-            "an explicit 重新下载 must try the OneDrive copy first when configured",
-            block.contains("val remoteResult = deps.oneDriveFiles.redownloadAttachment(attachment)")
+            "an explicit 重新下载 must resolve its source through the shared configured-source helper",
+            block.contains("redownloadAttachmentFromConfiguredSources(")
+        )
+        assertTrue(
+            "the configured-source helper must try the OneDrive copy first when configured",
+            helper.contains("deps.oneDriveFiles.redownloadAttachment(target)") &&
+                helper.contains("redownloadAttachmentFromSources(")
         )
         assertTrue(
             "a folder-only setup must still re-read the local folder",
-            block.contains("sourceLabel = deps.strings[R.string.viewmodel_attachment_source_local_folder_mirror]")
+            helper.contains("ensureLocalMirrorAttachment(target)")
+        )
+        assertTrue(
+            "the shared source rule must keep the folder-only mirror label",
+            rule.contains("strings[R.string.viewmodel_attachment_source_local_folder_mirror]")
         )
     }
 
@@ -190,20 +209,31 @@ class AttachmentSourceWiringTest {
     fun localSourceSwitchOverlayDoesNotClaimAOneDriveDownload() {
         val mainScreen = source("ui/MainScreen.kt")
         val viewModel = source("ui/MainViewModel.kt")
+        val downloadWaitUi = source("ui/DownloadWaitUi.kt")
 
         assertTrue(
             "the progress carries whether a local source may serve the switch",
             viewModel.contains("fromLocalFolder = hasLocalFolderSource()")
         )
         assertTrue(
+            "the overlay must route its status through the shared wait/local lookup",
+            mainScreen.contains("pdfSwitchDownloadWaitStatus(") &&
+                mainScreen.contains("fromLocalFolder = fromLocalFolder")
+        )
+        assertTrue(
             "the overlay must name the local read",
-            mainScreen.contains("R.string.viewmodel_pdf_switch_reading_local") &&
+            downloadWaitUi.contains("R.string.viewmodel_pdf_switch_reading_local") &&
                 strings.format(R.string.viewmodel_pdf_switch_reading_local, "paper.pdf")
                     .contains("正在读取本地副本")
         )
         assertTrue(
             "the overlay must only say OneDrive when no local source is configured",
-            mainScreen.contains("} else if (fromLocalFolder) {")
+            downloadWaitUi.contains(
+                "fromLocalFolder -> strings.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel)"
+            ) &&
+                downloadWaitUi.contains(
+                    "else -> strings.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel)"
+                )
         )
     }
 
@@ -232,10 +262,34 @@ class AttachmentSourceWiringTest {
             openAnywayBlock.contains("publishOpenedPdfSession(")
         )
 
-        val redownloadBlock = blockAfter(viewModel, "fun redownloadLocalCopyMismatch(", maxChars = 600)
+        val redownloadBlock = blockAfter(viewModel, "fun redownloadLocalCopyMismatch(", maxChars = 3_700)
         assertTrue(
-            "改从 OneDrive 重新下载 must reuse the Graph-first redownload",
-            redownloadBlock.contains("redownloadAttachment(prompt.attachment)")
+            "改从 OneDrive 重新下载 must use the shared configured-source redownload",
+            redownloadBlock.contains("redownloadAttachmentFromConfiguredSources(")
+        )
+        assertTrue(
+            "a successful redownload must publish the target PDF through a reader open request",
+            redownloadBlock.contains("completeMismatchRedownload(") &&
+                redownloadBlock.contains("publishOpenedPdfSession(") &&
+                redownloadBlock.contains("openedPdfSessionAfterMismatchRedownload(")
+        )
+        assertTrue(
+            "the redownload open must use the reader request and clear-epoch gates",
+            redownloadBlock.contains("beginReaderRequest(") &&
+                redownloadBlock.contains("isStaleClearEpoch(startedEpoch)")
+        )
+        assertTrue(
+            "the redownload open must be tracked and cancellable like an ordinary open",
+            redownloadBlock.contains("launchClearableWriter(") &&
+                redownloadBlock.contains("activeOpenAttachmentJobs[prompt.attachment.key] = job")
+        )
+        assertTrue(
+            "a failed redownload must keep the reload-failure report",
+            redownloadBlock.contains("R.string.viewmodel_attachment_reload_failed")
+        )
+        assertFalse(
+            "the mismatch action must not stop at the reloaded hint",
+            redownloadBlock.contains("viewmodel_attachment_reloaded")
         )
         assertTrue(
             "取消/返回 must clear the prompt",
@@ -343,18 +397,34 @@ class AttachmentSourceWiringTest {
         assertTrue("the crash recorder must be installed at startup", start >= 0)
         assertTrue("the install block must end before the next startup step", end > start)
         val provider = application.substring(start, end)
-
         assertTrue(
-            "the Zotero API Key must be redacted from diagnostics",
-            provider.contains("prefs.zoteroApiKey")
+            "the install must register the late-bound credential provider",
+            provider.contains("currentCrashSanitizerSecrets(prefsDelegate)")
+        )
+
+        val resolver = blockAfter(
+            application,
+            "internal fun currentCrashSanitizerSecrets(",
+            maxChars = 1_000
         )
         assertTrue(
-            "the OneDrive refresh token must be redacted from diagnostics too",
-            provider.contains("prefs.oneDriveRefreshToken")
+            "the provider must supply every stored credential",
+            resolver.contains("diagnosticsSecretValues()")
         )
         assertTrue(
             "the provider must not force a preferences init that is recording its own failure",
-            provider.contains("prefsDelegate.isInitialized()")
+            resolver.contains("prefsDelegate.isInitialized()")
+        )
+
+        val prefs = source("data/prefs/AppPreferences.kt")
+        val stored = blockAfter(prefs, "internal fun diagnosticsSecretValues()", maxChars = 1_000)
+        assertTrue(
+            "the Zotero API Key must be redacted from diagnostics",
+            stored.contains("zoteroApiKey")
+        )
+        assertTrue(
+            "the OneDrive refresh token must be redacted from diagnostics too",
+            stored.contains("oneDriveRefreshToken")
         )
     }
 

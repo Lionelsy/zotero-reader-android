@@ -49,6 +49,15 @@ data class ReadingProgressAttachmentRow(
     val totalPages: Int
 )
 
+/**
+ * Lightweight key/version pair for one persisted sync record. Replay deduplication checks these
+ * rows instead of loading potentially large note or item payloads.
+ */
+data class SyncedRecordKeyVersion(
+    val key: String,
+    val version: Long
+)
+
 data class NoteWithItemInfo(
     @Embedded val note: NoteEntity,
     val parentItemTitle: String?

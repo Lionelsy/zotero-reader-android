@@ -111,18 +111,22 @@ import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.ui.AdaptiveLayoutPolicy
 import io.github.lionelsy.zoteroreader.ui.DetailLookup
 import io.github.lionelsy.zoteroreader.ui.DetailPaneState
 import io.github.lionelsy.zoteroreader.ui.ItemDetailsState
+import io.github.lionelsy.zoteroreader.ui.attachmentDownloadingStatusText
+import io.github.lionelsy.zoteroreader.ui.detailDownloadWaitLabel
 import io.github.lionelsy.zoteroreader.ui.detailPaneState
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.buildPdfPickerEntries
 import io.github.lionelsy.zoteroreader.ui.pdf.isBilingualPdf
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfDisplayFilename
+import io.github.lionelsy.zoteroreader.ui.pdf.pdfDisplayNames
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationPageIndex
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveBilingualPair
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
@@ -146,6 +150,7 @@ import kotlin.math.roundToInt
 fun ItemDetailPane(
     itemDetails: ItemDetailsState?,
     downloadStates: Map<String, DownloadState>,
+    downloadWaitNotices: Map<String, DownloadWaitNotice>,
     showAutoTags: Boolean,
     showBackButton: Boolean,
     onBack: () -> Unit,
@@ -611,6 +616,7 @@ fun ItemDetailPane(
                         pdfAttachments = pdfAttachments,
                         bilingualPair = effectiveBilingualPair,
                         downloadStates = downloadStates,
+                        downloadWaitNotices = downloadWaitNotices,
                         isOneDriveReady = isOneDriveReady,
                         offlineAttachmentKeys = offlineAttachmentKeys,
                         onOpenSettings = onOpenSettings,
@@ -979,11 +985,26 @@ private fun DetailTopBar(
                             }
                         }
                         val readLabel = when {
-                            onlyDownload != null && onlyDownload.progress != null -> stringResource(
-                                R.string.reader_item_detail_downloading_percent,
-                                ((onlyDownload.progress ?: 0f) * 100f).roundToInt().toString()
-                            )
-                            onlyDownload != null -> stringResource(R.string.reader_pdf_picker_status_downloading)
+                            onlyDownload != null && onlyDownload.progress != null -> {
+                                val percent =
+                                    ((onlyDownload.progress ?: 0f) * 100f).roundToInt().toString()
+                                if (onlyDownload.isLocalCopy) {
+                                    stringResource(
+                                        R.string.reader_item_detail_copying_local_percent,
+                                        percent
+                                    )
+                                } else {
+                                    stringResource(
+                                        R.string.reader_item_detail_downloading_percent,
+                                        percent
+                                    )
+                                }
+                            }
+                            onlyDownload != null -> if (onlyDownload.isLocalCopy) {
+                                stringResource(R.string.reader_pdf_picker_status_copying)
+                            } else {
+                                stringResource(R.string.reader_pdf_picker_status_downloading)
+                            }
                             onlyPdf.lastReadPage > 0 -> stringResource(
                                 R.string.reader_item_detail_continue_reading_page,
                                 onlyPdf.lastReadPage + 1
@@ -1374,6 +1395,7 @@ private fun PdfAttachmentsSection(
     pdfAttachments: List<AttachmentEntity>,
     bilingualPair: BilingualPairEntity? = null,
     downloadStates: Map<String, DownloadState>,
+    downloadWaitNotices: Map<String, DownloadWaitNotice>,
     isOneDriveReady: Boolean = true,
     offlineAttachmentKeys: Set<String> = emptySet(),
     onOpenSettings: (() -> Unit)? = null,
@@ -1390,6 +1412,10 @@ private fun PdfAttachmentsSection(
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
+    val strings = rememberAppStrings()
+    val displayNames = remember(pdfAttachments, strings) {
+        pdfDisplayNames(pdfAttachments, strings)
+    }
     val hasUncachedPdf = pdfAttachments.any { att -> att.key !in offlineAttachmentKeys }
     // The same pair the reader capsule/list uses, so the cards can mark its two sides. Automatic
     // detection is included; the stored row (when effective) wins over it.
@@ -1478,6 +1504,7 @@ private fun PdfAttachmentsSection(
             pdfAttachments.forEach { attachment ->
                 PdfAttachmentCard(
                     attachment = attachment,
+                    displayNameOverride = displayNames[attachment.key],
                     bilingualPair = bilingualPair,
                     pairSide = when {
                         pair.canToggle && pair.original?.key == attachment.key -> PdfPairSide.ORIGINAL
@@ -1485,6 +1512,7 @@ private fun PdfAttachmentsSection(
                         else -> null
                     },
                     downloadState = downloadStates[attachment.key] ?: DownloadState.Idle,
+                    downloadWaitNotices = downloadWaitNotices,
                     isOneDriveReady = isOneDriveReady,
                     isOffline = attachment.key in offlineAttachmentKeys,
                     onOpenSettings = onOpenSettings,
@@ -1509,10 +1537,13 @@ private fun PdfAttachmentsSection(
 @Composable
 private fun PdfAttachmentCard(
     attachment: AttachmentEntity,
+    /** Disambiguated row name when same-named PDFs share an item; null keeps the real filename. */
+    displayNameOverride: String? = null,
     bilingualPair: BilingualPairEntity? = null,
     /** Original / translation role in the effective pair; null for every other PDF. */
     pairSide: PdfPairSide? = null,
     downloadState: DownloadState,
+    downloadWaitNotices: Map<String, DownloadWaitNotice>,
     isOneDriveReady: Boolean = true,
     isOffline: Boolean,
     onOpenSettings: (() -> Unit)? = null,
@@ -1543,6 +1574,7 @@ private fun PdfAttachmentCard(
         else -> 0L
     }
     val displayName = pdfDisplayFilename(attachment, strings)
+    val resolvedDisplayName = displayNameOverride ?: displayName
     // Roles come from the stored pair only; a one-sided/none row leaves both false.
     val isOriginalSide = bilingualPair?.originalAttachmentKey == attachment.key
     val isTranslationSide = bilingualPair?.bilingualAttachmentKey == attachment.key
@@ -1714,7 +1746,7 @@ private fun PdfAttachmentCard(
                     Spacer(modifier = Modifier.height(4.dp))
 
                     Text(
-                        text = displayName,
+                        text = resolvedDisplayName,
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                         color = colors.onSurface,
                         maxLines = 1,
@@ -1948,27 +1980,25 @@ private fun PdfAttachmentCard(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            val sizeLabel = if (dl.totalBytes > 0L) {
-                                stringResource(
-                                    R.string.reader_item_detail_downloading_total,
-                                    formatBytes(dl.bytesRead),
-                                    formatBytes(dl.totalBytes)
-                                )
-                            } else {
-                                stringResource(
-                                    R.string.reader_item_detail_downloading,
-                                    formatBytes(dl.bytesRead)
-                                )
-                            }
+                            val sizeLabel = detailDownloadWaitLabel(
+                                attachmentKey = attachment.key,
+                                downloadState = downloadState,
+                                waitNotices = downloadWaitNotices,
+                                strings = strings
+                            ) ?: attachmentDownloadingStatusText(dl, strings)
                             Text(
                                 text = sizeLabel,
                                 style = MaterialTheme.typography.labelSmall.tabular(),
-                                color = colors.primary
+                                color = colors.primary,
+                                modifier = Modifier.weight(1f)
                             )
-                            val cancelDownloadDescription =
+                            val cancelDownloadDescription = if (dl.isLocalCopy) {
+                                stringResource(R.string.reader_item_detail_cancel_copy)
+                            } else {
                                 stringResource(R.string.reader_item_detail_cancel_download)
+                            }
                             Row(
                                 modifier = Modifier
                                     // 36dp measured under the 48dp accessibility layout target;

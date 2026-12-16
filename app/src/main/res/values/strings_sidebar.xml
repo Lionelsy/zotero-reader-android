@@ -129,6 +129,12 @@
     <plurals name="sidebar_sync_copy_skipped_parse_suffix">
         <item quantity="other">，已跳过 %1$s 条无法解析的记录</item>
     </plurals>
+    <plurals name="sidebar_sync_copy_pending_parse_suffix">
+        <item quantity="other">，另有 %1$s 条记录解析失败，将在下次同步重试</item>
+    </plurals>
+    <plurals name="sidebar_sync_copy_completion_pending_parse">
+        <item quantity="other">有 %1$s 条记录解析失败，将在下次同步重试</item>
+    </plurals>
     <plurals name="sidebar_sync_copy_retry_with_countdown">
         <item quantity="other">正在重试（第 %1$s 次），%2$s 秒后继续…</item>
     </plurals>
@@ -215,6 +221,7 @@
     <string name="sidebar_list_action_retry">重试</string>
     <!-- Only on the error of an unfinished "re-fetch everything": drops the reminder of it. -->
     <string name="sidebar_list_action_abandon_refetch">放弃重拉</string>
+    <string name="sidebar_list_action_cancel_sync">取消同步</string>
     <string name="sidebar_list_prefetch_progress">离线缓存「%1$s」 %2$s/%3$s</string>
     <string name="sidebar_list_action_cancel_prefetch">取消</string>
     <string name="sidebar_list_item_unread">未读</string>

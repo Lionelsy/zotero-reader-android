@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.ui.list
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -9,12 +10,15 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
@@ -83,10 +87,11 @@ private fun SyncProgressBar(
     }
 }
 
-/** Slim sync strip under the filter breadcrumb: bar plus a single, ellipsized status line. */
+/** Slim sync strip under the filter breadcrumb: bar plus a status line with a cancel action. */
 @Composable
 internal fun ListSyncStrip(
     state: ListSyncBannerState,
+    onCancelSync: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = MaterialTheme.colorScheme
@@ -101,17 +106,29 @@ internal fun ListSyncStrip(
                 .fillMaxWidth()
                 .height(2.dp)
         )
-        Text(
-            text = state.text,
-            style = MaterialTheme.typography.labelSmall.tabular(),
-            color = colors.primary,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            // The line changes as the sync advances; making it a polite live region lets TalkBack
-            // announce the new stage without the user swiping back to the strip.
+        Row(
             modifier = Modifier
-                .padding(horizontal = 14.dp, vertical = 5.dp)
-                .semantics { liveRegion = LiveRegionMode.Polite }
-        )
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = state.text,
+                style = MaterialTheme.typography.labelSmall.tabular(),
+                color = colors.primary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                // The line changes as the sync advances; making it a polite live region lets
+                // TalkBack announce the new stage without the user swiping back to the strip.
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+            )
+            SyncStripAction(
+                label = stringResource(R.string.sidebar_list_action_cancel_sync),
+                onClick = onCancelSync,
+                color = colors.primary
+            )
+        }
     }
 }

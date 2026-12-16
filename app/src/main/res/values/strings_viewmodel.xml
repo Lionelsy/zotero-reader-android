@@ -32,8 +32,13 @@
     <plurals name="viewmodel_prefetch_summary_failed">
         <item quantity="other">失败 %1$s 个</item>
     </plurals>
+    <plurals name="viewmodel_prefetch_summary_skipped_limit">
+        <item quantity="other">因缓存上限跳过 %1$s 个</item>
+    </plurals>
     <string name="viewmodel_prefetch_summary_separator">；</string>
     <string name="viewmodel_prefetch_summary_header">「%1$s」%2$s</string>
+    <string name="viewmodel_prefetch_limit_prompt">「%1$s」有 %2$s 份 PDF 待下载，预计需要 %3$s，超过当前缓存可用空间 %4$s；将只缓存能放下的文件，其余会跳过</string>
+    <string name="viewmodel_prefetch_limit_continue">继续缓存</string>
 
     <!-- 通用恢复提示与列表/详情加载失败 -->
     <string name="viewmodel_coroutine_recovered">出了点问题，已恢复；若反复出现请到「设置」查看诊断信息</string>
@@ -90,6 +95,8 @@
     <string name="viewmodel_zotero_key_switching_account">正在切换账号…</string>
     <string name="viewmodel_zotero_key_missing">请先在设置中配置 Zotero API Key</string>
     <string name="viewmodel_zotero_sync_failed">Zotero 同步失败</string>
+    <string name="viewmodel_zotero_sync_cancelled">已取消同步，已完成的进度会保留</string>
+    <string name="viewmodel_zotero_sync_timed_out">同步已被系统停止，已完成的进度会保留</string>
     <string name="viewmodel_action_retry">重试</string>
     <!-- %1$s: the Settings action that starts a full pull (settings_sync_full_again) -->
     <string name="viewmodel_sync_full_refetch_abandoned">已放弃未完成的全量重拉；需要时可在设置里点「%1$s」</string>
@@ -194,6 +201,8 @@
     <string name="viewmodel_pdf_switch_unnamed_target">另一个 PDF</string>
     <string name="viewmodel_pdf_switch_downloading_total">正在下载%1$s · %2$s / %3$s</string>
     <string name="viewmodel_pdf_switch_downloading">正在下载%1$s · %2$s</string>
+    <string name="viewmodel_pdf_switch_copying_local_total">正在复制%1$s到本地 · %2$s / %3$s</string>
+    <string name="viewmodel_pdf_switch_copying_local">正在复制%1$s到本地 · %2$s</string>
     <string name="viewmodel_pdf_switch_reading_local">正在读取本地副本%1$s…</string>
     <string name="viewmodel_pdf_switch_fetching_onedrive">正在从 OneDrive 获取%1$s…</string>
     <string name="viewmodel_pdf_switch_cancel">取消切换</string>

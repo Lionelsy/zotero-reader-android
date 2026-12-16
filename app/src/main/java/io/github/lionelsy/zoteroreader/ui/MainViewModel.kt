@@ -3,6 +3,7 @@ package io.github.lionelsy.zoteroreader.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.runtime.saveable.Saver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -32,7 +33,9 @@ import io.github.lionelsy.zoteroreader.data.db.TagWithCount
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportOutcome
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadQuiescer
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadStateSynchronizer
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
 import io.github.lionelsy.zoteroreader.data.onedrive.GraphUnauthorizedException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorAttachmentMissingException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorCopyMismatchException
@@ -45,9 +48,12 @@ import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorUpdateSnackbar
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthException
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
 import io.github.lionelsy.zoteroreader.data.onedrive.OfflineCacheProbe
+import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchPlan
+import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchPreflightService
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReport
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReportService
 import io.github.lionelsy.zoteroreader.data.onedrive.SafeDownloadException
+import io.github.lionelsy.zoteroreader.data.onedrive.ScopedDownloadCanceller
 import io.github.lionelsy.zoteroreader.data.onedrive.isOfflineTruth
 import io.github.lionelsy.zoteroreader.data.onedrive.localMirrorGrantToTake
 import io.github.lionelsy.zoteroreader.data.onedrive.planLocalMirrorClear
@@ -64,10 +70,13 @@ import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
+import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.list.ListLoadGate
 import io.github.lionelsy.zoteroreader.ui.list.ListSource
 import io.github.lionelsy.zoteroreader.ui.list.Preordered
@@ -233,10 +242,14 @@ data class DisplayedList<out T>(val key: ListQueryKey, val rows: List<T>)
  * [accept] is true exactly when [key] is another list than the remembered one. The first key is
  * only remembered, never a change: a composition that is created or recreated showing the same
  * list (cold start, rotation, a fold, a layout swap, a pane that comes back) keeps its restored
- * or current scroll position.
+ * or current scroll position. A restored anchor carries the [initialKey] saved with the scroll
+ * position, so the first list shown after restoration is only a change when its key differs.
  */
-internal class ListScrollAnchor {
-    private var key: ListQueryKey? = null
+internal class ListScrollAnchor(initialKey: ListQueryKey? = null) {
+    private var key: ListQueryKey? = initialKey
+
+    /** The list key a saved anchor carries, if any. */
+    internal fun savedKey(): ListQueryKey? = key
 
     /** Remembers [key]; returns whether it is a different list than the one remembered before. */
     fun accept(key: ListQueryKey): Boolean {
@@ -245,6 +258,48 @@ internal class ListScrollAnchor {
         return previous != null && previous != key
     }
 }
+
+internal fun encodeListQueryKey(key: ListQueryKey): List<String> {
+    val (kind, arg1, arg2) = when (val filter = key.filter) {
+        NavigationFilter.AllItems -> Triple("all_items", "", "")
+        NavigationFilter.Unread -> Triple("unread", "", "")
+        NavigationFilter.RecentlyRead -> Triple("recently_read", "", "")
+        NavigationFilter.CachedOffline -> Triple("cached_offline", "", "")
+        NavigationFilter.AllNotes -> Triple("all_notes", "", "")
+        is NavigationFilter.Collection ->
+            Triple("collection", filter.collectionKey, filter.collectionName)
+        is NavigationFilter.Tag -> Triple("tag", filter.tag, "")
+    }
+    return listOf("1", kind, arg1, arg2, key.query, key.sort?.name.orEmpty())
+}
+
+internal fun decodeListQueryKey(encoded: List<String>): ListQueryKey? {
+    if (encoded.size != 6 || encoded[0] != "1") return null
+    val filter = when (encoded[1]) {
+        "all_items" -> NavigationFilter.AllItems
+        "unread" -> NavigationFilter.Unread
+        "recently_read" -> NavigationFilter.RecentlyRead
+        "cached_offline" -> NavigationFilter.CachedOffline
+        "all_notes" -> NavigationFilter.AllNotes
+        "collection" -> NavigationFilter.Collection(encoded[2], encoded[3])
+        "tag" -> NavigationFilter.Tag(encoded[2])
+        else -> return null
+    }
+    val sortToken = encoded[5]
+    val sort = if (sortToken.isEmpty()) {
+        null
+    } else {
+        ItemSortOrder.entries.firstOrNull { it.name == sortToken } ?: return null
+    }
+    return ListQueryKey(filter, encoded[4], sort)
+}
+
+internal val ListScrollAnchorSaver: Saver<ListScrollAnchor, List<String>> = Saver(
+    save = { anchor -> anchor.savedKey()?.let(::encodeListQueryKey).orEmpty() },
+    restore = { saved ->
+        ListScrollAnchor(saved.takeIf { it.isNotEmpty() }?.let(::decodeListQueryKey))
+    }
+)
 
 data class SidebarCounts(
     val allItems: Int = 0,
@@ -626,14 +681,15 @@ internal fun detailPaneHostState(
  *    or OneDrive is not configured at all. A network or server failure while a token is refreshed
  *    has neither, and Settings cannot fix it.
  *  - [SafeDownloadException]: a download failure reduced to allowlisted text. A Graph 401 that
- *    survived a token refresh is the one case only Settings can fix; the flag says so.
+ *    survived a token refresh, or a failure that tells the user to correct the OneDrive base path,
+ *    is a case only Settings can fix; the flags say so.
  *  - [GraphUnauthorizedException]: that same refusal before it was sanitized.
  *
  * A local-folder failure is not decided here: it always routes to the folder picker instead.
  */
 internal fun attachmentFailureNeedsOneDriveSettings(error: Throwable?): Boolean = when (error) {
     is OneDriveAuthException -> error.requiresReauth || error.oauthError == "not_configured"
-    is SafeDownloadException -> error.requiresOneDriveSignIn
+    is SafeDownloadException -> error.requiresOneDriveSignIn || error.requiresOneDrivePathSettings
     is GraphUnauthorizedException -> true
     else -> false
 }
@@ -871,6 +927,9 @@ data class UiSnackbar(
 
 /** Topic of the "finishing OneDrive sign-in" message, withdrawn once the sign-in has a result. */
 private const val OAUTH_PROCESSING_TOPIC = "oauth-processing"
+
+/** Topic of the over-limit prefetch prompt, withdrawn when a library reset or new prefetch starts. */
+private const val PREFETCH_LIMIT_PROMPT_TOPIC = "prefetch-limit-prompt"
 
 /** Longer than this is not read within the short snackbar duration, in any language. */
 const val SNACKBAR_LONG_MESSAGE_CHARACTERS = 120
@@ -1178,6 +1237,64 @@ internal suspend fun commitSwitchedSessionWhenStillCurrent(
 }
 
 /**
+ * Cancels the download for [attachmentKey] owned by [ownerJob] without touching other operations
+ * queued or running for the same attachment. A non-scoped service (test double or legacy
+ * implementation) falls back to the whole-key [OneDriveFileService.cancelDownload].
+ */
+internal fun cancelOwnedDownloadOperation(
+    files: OneDriveFileService,
+    attachmentKey: String,
+    ownerJob: Job?
+): Boolean {
+    val scoped = files as? ScopedDownloadCanceller
+    if (scoped == null) {
+        files.cancelDownload(attachmentKey)
+        return true
+    }
+    return if (ownerJob != null) {
+        scoped.cancelOperation(attachmentKey, ownerJob)
+    } else {
+        scoped.cancelActiveDownload(attachmentKey)
+    }
+}
+
+/**
+ * Resolves the job that owns [request]: a reader open is owned by the open job registered for its
+ * attachment, and an in-reader switch by the active switch job.
+ */
+internal fun ownerJobForReaderRequest(
+    request: ReaderRequestCoordinator.Request,
+    activeOpenAttachmentJobs: Map<String, Job>,
+    activePdfSwitchJob: Job?
+): Job? = when (request.kind) {
+    ReaderRequestCoordinator.Kind.OPEN -> activeOpenAttachmentJobs[request.attachmentKey]
+    ReaderRequestCoordinator.Kind.SWITCH -> activePdfSwitchJob
+}
+
+/**
+ * Refreshes offline truth once the cancelled download for [attachmentKey] has actually stopped:
+ * waits for [ownerJob] to finish (including any commit-window cleanup), or falls back to a bounded
+ * [DownloadQuiescer.awaitDownloadIdle] wait, and then invokes [refresh] exactly once.
+ */
+internal suspend fun refreshOfflineTruthAfterDownloadStops(
+    ownerJob: Job?,
+    quiescer: DownloadQuiescer?,
+    attachmentKey: String?,
+    timeoutMillis: Long = 2_000L,
+    refresh: () -> Unit
+) {
+    when {
+        ownerJob != null -> ownerJob.join()
+        quiescer != null && attachmentKey != null -> {
+            withTimeoutOrNull(timeoutMillis) {
+                quiescer.awaitDownloadIdle(attachmentKey, timeoutMillis)
+            }
+        }
+    }
+    refresh()
+}
+
+/**
  * Publishes an opened PDF's session only while [request] is current and no clear started, both
  * before and after the blocking refresh. A stale open leaves the overlay and session untouched.
  */
@@ -1204,6 +1321,98 @@ internal suspend fun publishOpenedPdfSessionFlow(
     writeSession(freshAttachment, refreshedAlternates)
     return true
 }
+
+/**
+ * Result of the copy-mismatch redownload source selection: the winning result and the label shown
+ * in the reload success/failure copy.
+ */
+internal data class RedownloadSourceOutcome(
+    val result: Result<File>,
+    val sourceLabel: String
+)
+
+/**
+ * Picks the source for "改从 OneDrive 重新下载" without touching Android state: when OneDrive is
+ * configured it is tried first; a non-cancelled OneDrive failure may fall back to a readable
+ * local mirror, while local-only setups never contact OneDrive.
+ */
+internal suspend fun redownloadAttachmentFromSources(
+    attachment: AttachmentEntity,
+    oneDriveSource: Boolean,
+    localSource: Boolean,
+    redownloadFromOneDrive: suspend (AttachmentEntity) -> Result<File>,
+    ensureLocalMirror: suspend (AttachmentEntity) -> Result<File>,
+    strings: AppStrings
+): RedownloadSourceOutcome {
+    if (oneDriveSource) {
+        val remoteResult = redownloadFromOneDrive(attachment)
+        val remoteFailure = remoteResult.exceptionOrNull()
+        if (remoteResult.isSuccess) {
+            return RedownloadSourceOutcome(remoteResult, "OneDrive")
+        }
+        if (localSource && remoteFailure !is CancellationException) {
+            val localResult = ensureLocalMirror(attachment)
+            if (localResult.isSuccess) {
+                return RedownloadSourceOutcome(
+                    localResult,
+                    strings[R.string.viewmodel_attachment_source_local_folder]
+                )
+            }
+        }
+        return RedownloadSourceOutcome(remoteResult, "OneDrive")
+    }
+    val localResult = ensureLocalMirror(attachment)
+    return RedownloadSourceOutcome(
+        localResult,
+        strings[R.string.viewmodel_attachment_source_local_folder_mirror]
+    )
+}
+
+/**
+ * Completes a copy-mismatch redownload. A successful download opens the document through
+ * [publishOpened] once the request is still current and no clear started; a failed one is
+ * reported through [reportFailure] under the same gates. Cancellation results (including a
+ * download cancelled after its commit) are neither opened nor reported, and a cancellation thrown
+ * by [redownload] keeps propagating.
+ */
+internal suspend fun completeMismatchRedownload(
+    redownload: suspend () -> RedownloadSourceOutcome,
+    isStaleEpoch: () -> Boolean,
+    readerCoordinator: ReaderRequestCoordinator,
+    request: ReaderRequestCoordinator.Request,
+    publishOpened: suspend (File) -> Unit,
+    reportFailure: (String, Throwable) -> Unit
+) {
+    val outcome = redownload()
+    outcome.result.onSuccess { file ->
+        if (!isStaleEpoch() && readerCoordinator.isCurrent(request)) {
+            publishOpened(file)
+        }
+    }.onFailure { error ->
+        if (error !is CancellationException &&
+            !isStaleEpoch() &&
+            readerCoordinator.isCurrent(request)
+        ) {
+            reportFailure(outcome.sourceLabel, error)
+        }
+    }
+}
+
+/** Session for a fresh reader open after the copy-mismatch redownload, keeping its target page. */
+internal fun openedPdfSessionAfterMismatchRedownload(
+    prompt: LocalCopyMismatchPrompt,
+    freshAttachment: AttachmentEntity,
+    filePath: String,
+    alternateAttachments: List<AttachmentEntity>,
+    showTwoPageSpread: Boolean
+): PdfDocumentSession = openedPdfSession(
+    item = prompt.item,
+    attachment = freshAttachment,
+    filePath = filePath,
+    alternateAttachments = alternateAttachments,
+    landingPage = prompt.initialPageOverride,
+    showTwoPageSpread = showTwoPageSpread
+)
 
 /**
  * Where an open still in flight will land. A second request for the same attachment does not
@@ -1240,6 +1449,15 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
         if (report.failed > 0) {
             add(strings.plural(R.plurals.viewmodel_prefetch_summary_failed, report.failed, report.failed))
         }
+        if (report.skippedOverLimit > 0) {
+            add(
+                strings.plural(
+                    R.plurals.viewmodel_prefetch_summary_skipped_limit,
+                    report.skippedOverLimit,
+                    report.skippedOverLimit
+                )
+            )
+        }
     }
     return strings.format(
         R.string.viewmodel_prefetch_summary_header,
@@ -1247,6 +1465,23 @@ internal fun prefetchSummary(collectionName: String, report: PrefetchReport, str
         parts.joinToString(strings[R.string.viewmodel_prefetch_summary_separator])
     )
 }
+
+/**
+ * User-facing prompt shown before a prefetch whose estimated download volume exceeds the cache
+ * budget; the completed message fills R.string.viewmodel_prefetch_limit_prompt with the
+ * collection name, [PrefetchPlan.toCacheCount], and the formatted estimated and available sizes.
+ */
+internal fun prefetchLimitPromptMessage(
+    collectionName: String,
+    plan: PrefetchPlan,
+    strings: AppStrings
+): String = strings.format(
+    R.string.viewmodel_prefetch_limit_prompt,
+    collectionName,
+    plan.toCacheCount,
+    formatBytes(plan.estimatedDownloadBytes),
+    formatBytes(plan.availableCacheBytes)
+)
 
 /**
  * The user's own sign-out of OneDrive, and what to tell them about it.
@@ -1405,6 +1640,8 @@ class MainViewModel(
 
     private val _openNoteTarget: MutableStateFlow<NoteViewerTarget?> get() = pointers.openNoteTarget
     val openNoteTarget: StateFlow<NoteViewerTarget?> = pointers.openNoteTarget.asStateFlow()
+    private val _openNoteLoading: MutableStateFlow<NoteLoadingTarget?> get() = pointers.openNoteLoading
+    val openNoteLoading: StateFlow<NoteLoadingTarget?> = pointers.openNoteLoading.asStateFlow()
 
     private val _pdfSession: MutableStateFlow<PdfDocumentSession?> get() = pointers.pdfSession
     private val _pdfSwitchProgress: MutableStateFlow<PdfSwitchProgress?> get() = pointers.pdfSwitchProgress
@@ -1414,7 +1651,8 @@ class MainViewModel(
      * failed with [LocalMirrorCopyMismatchException]; the dialog is the only thing that consumes
      * it, so prefetch and cache paths can never trigger the prompt.
      */
-    private val _localCopyMismatchPrompt = MutableStateFlow<LocalCopyMismatchPrompt?>(null)
+    private val _localCopyMismatchPrompt: MutableStateFlow<LocalCopyMismatchPrompt?>
+        get() = pointers.localCopyMismatchPrompt
     val localCopyMismatchPrompt: StateFlow<LocalCopyMismatchPrompt?> =
         _localCopyMismatchPrompt.asStateFlow()
 
@@ -1574,7 +1812,7 @@ class MainViewModel(
         bumpClearEpoch = { clearEpoch.incrementAndGet() },
         endOneDriveSignIn = { endOneDriveSignInPending() },
         cancelOAuthCallbacks = { application.cancelOAuthCallbacks() },
-        resetLibraryPointers = { pointers.resetForClearAll() },
+        resetLibraryPointers = { resetLibraryPointersForClearAll() },
         emitSnackbar = { message -> emitSnackbar(message) }
     )
 
@@ -1603,6 +1841,22 @@ class MainViewModel(
      */
     val isClearingAllData: StateFlow<Boolean> = clearAllHandoff.isClearingAllData
 
+    /**
+     * Owns the full-screen note open path: a newer request invalidates and cancels the previous
+     * read, and only the newest request may publish loading state, a note target or the
+     * unavailable notice. Main dispatcher only.
+     */
+    private val noteOpenSession = NoteOpenSession(
+        launch = { block -> viewModelScope.launch(safeCoroutineHandler) { block() } },
+        loadNote = ::loadNoteSafely,
+        currentEpoch = { clearEpoch.get() },
+        isStaleEpoch = ::isStaleClearEpoch,
+        isBlocked = { isClearingAllData.value },
+        publishLoading = { _openNoteLoading.value = it },
+        publishTarget = { _openNoteTarget.value = it },
+        publishUnavailable = { emitSnackbar(deps.strings[R.string.viewmodel_note_unavailable]) }
+    )
+
     // -------------------------------------------------------------------------
     // Reactive Flows from Preferences, Services & Room
     // -------------------------------------------------------------------------
@@ -1611,6 +1865,8 @@ class MainViewModel(
     val syncProgress: StateFlow<SyncProgress> = deps.zoteroSync.syncProgress
     val oneDriveAccount: StateFlow<OneDriveAccountInfo> = deps.oneDriveAuth.accountState
     val downloadStates: StateFlow<Map<String, DownloadState>> = deps.oneDriveFiles.downloadStates
+    val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>> =
+        downloadWaitNoticesOf(deps.oneDriveFiles)
 
     /**
      * Boolean sync gate used to `sample` the list projections only while a sync is running, so a
@@ -2149,6 +2405,7 @@ class MainViewModel(
 
     init {
         observeCacheNotices()
+        observeSyncCancellationNotices()
         observeOAuthCallbackResults()
         observeClearAllWipe()
         restoreOneDriveSignInPendingState()
@@ -2171,6 +2428,18 @@ class MainViewModel(
         val source = deps.oneDriveFiles as? CacheNoticeSource ?: return
         viewModelScope.launch(safeCoroutineHandler) {
             relayCacheNotices(source, snackbarQueue, deps.strings)
+        }
+    }
+
+    private fun observeSyncCancellationNotices() {
+        val source = application.syncController
+        viewModelScope.launch(safeCoroutineHandler) {
+            relaySyncCancellationNotices(
+                source = source,
+                queue = snackbarQueue,
+                strings = deps.strings,
+                isClearingAllData = { isClearingAllData.value }
+            )
         }
     }
 
@@ -2544,28 +2813,16 @@ class MainViewModel(
     }
 
     fun openNote(note: NoteEntity, parentItemTitle: String?) {
-        _openNoteTarget.value = NoteViewerTarget(note = note, parentItemTitle = parentItemTitle)
+        noteOpenSession.showDirect(note, parentItemTitle)
     }
 
     /**
      * Loads a single note via [io.github.lionelsy.zoteroreader.data.db.LibraryDao.loadNoteSafely] (chunked
-     * `SUBSTR` for >350 KB rows) before opening the full-screen note reader.
+     * `SUBSTR` for >350 KB rows) before opening the full-screen note reader. A newer call cancels
+     * the previous load and discards its result, so rapid taps only open the last requested note.
      */
     fun openNoteByKey(noteKey: String, parentItemTitle: String?) {
-        if (noteKey.isBlank()) return
-        if (isClearingAllData.value) return
-        val startedEpoch = clearEpoch.get()
-        viewModelScope.launch(safeCoroutineHandler) {
-            val loaded = loadNoteSafely(noteKey)
-            // The note row may have been deleted by the wipe while it was loading; never reopen
-            // the viewer on a note that no longer exists in the cleared library.
-            if (isStaleClearEpoch(startedEpoch)) return@launch
-            if (loaded != null) {
-                _openNoteTarget.value = NoteViewerTarget(note = loaded, parentItemTitle = parentItemTitle)
-            } else {
-                emitSnackbar(deps.strings[R.string.viewmodel_note_unavailable])
-            }
-        }
+        noteOpenSession.open(noteKey, parentItemTitle)
     }
 
     /**
@@ -2576,13 +2833,16 @@ class MainViewModel(
         if (noteKey.isBlank()) return null
         return withContext(Dispatchers.IO) {
             runCatching { libraryDao.loadNoteSafely(noteKey, deps.strings) }
-                .onFailure { SafeCrashRecorder.recordNonFatal("load_note_safely", it) }
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    SafeCrashRecorder.recordNonFatal("load_note_safely", error)
+                }
                 .getOrNull()
         }
     }
 
     fun closeNote() {
-        _openNoteTarget.value = null
+        noteOpenSession.close()
     }
 
     fun toggleItemReadStatus(item: ItemEntity) {
@@ -2748,8 +3008,8 @@ class MainViewModel(
 
     /**
      * Publishes the reader session for a resolved [file], once [request] still owns the open and
-     * no clear started meanwhile. Shared by an ordinary open and the copy-mismatch dialog's
-     * "仍打开", which differ only in how [file] was obtained.
+     * no clear started meanwhile. Shared by an ordinary open, the copy-mismatch dialog's "仍打开"
+     * and its "改从 OneDrive 重新下载", which differ only in how [file] was obtained.
      */
     private suspend fun publishOpenedPdfSession(
         request: ReaderRequestCoordinator.Request,
@@ -2758,7 +3018,21 @@ class MainViewModel(
         attachment: AttachmentEntity,
         allPdfAttachments: List<AttachmentEntity>,
         file: File,
-        landing: OpenLandingPage
+        landing: OpenLandingPage,
+        buildSession: (
+            freshAttachment: AttachmentEntity,
+            refreshedAlternates: List<AttachmentEntity>,
+            filePath: String
+        ) -> PdfDocumentSession = { freshAttachment, refreshedAlternates, filePath ->
+            openedPdfSession(
+                item = item,
+                attachment = freshAttachment,
+                filePath = filePath,
+                alternateAttachments = refreshedAlternates,
+                landingPage = landing.page,
+                showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
+            )
+        }
     ) {
         val published = publishOpenedPdfSessionFlow(
             readerCoordinator = readerCoordinator,
@@ -2782,13 +3056,10 @@ class MainViewModel(
                 _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - key
             },
             writeSession = { freshAttachment, refreshedAlternates ->
-                _pdfSession.value = openedPdfSession(
-                    item = item,
-                    attachment = freshAttachment,
-                    filePath = file.absolutePath,
-                    alternateAttachments = refreshedAlternates,
-                    landingPage = landing.page,
-                    showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
+                _pdfSession.value = buildSession(
+                    freshAttachment,
+                    refreshedAlternates,
+                    file.absolutePath
                 )
             }
         )
@@ -2868,14 +3139,89 @@ class MainViewModel(
     }
 
     /**
-     * "改从 OneDrive 重新下载" on the copy-mismatch dialog. Delegates to the existing
-     * [redownloadAttachment], whose first step is a Graph download and therefore never re-reads
-     * the local folder.
+     * "改从 OneDrive 重新下载" on the copy-mismatch dialog. Downloads the attachment through the
+     * configured sources and, on success, opens the target PDF directly through the reader's own
+     * request and clear-epoch gates instead of only showing the reloaded hint. Failure keeps the
+     * reload-failure report; cancelling the download neither opens the PDF nor reports a failure.
      */
     fun redownloadLocalCopyMismatch() {
         val prompt = _localCopyMismatchPrompt.value ?: return
         _localCopyMismatchPrompt.value = null
-        redownloadAttachment(prompt.attachment)
+        if (rejectWhileBusy()) return
+        val oneDriveSource = hasOneDriveSource()
+        val localSource = hasLocalFolderSource()
+        if (!oneDriveSource && !localSource) {
+            if (settings.value.localStorageMirrorPath.isNotBlank()) {
+                showLocalFolderUnavailable(localFolderStatus.value)
+            } else {
+                showOneDriveNotReady()
+            }
+            return
+        }
+        val startedEpoch = clearEpoch.get()
+        val request = beginReaderRequest(
+            kind = ReaderRequestCoordinator.Kind.OPEN,
+            attachmentKey = prompt.attachment.key
+        )
+        val landing = OpenLandingPage(prompt.initialPageOverride)
+        activeOpenLandingPages[prompt.attachment.key] = landing
+        val job = launchClearableWriter(
+            name = "pdf-redownload-mismatch:${prompt.attachment.key}",
+            attachmentKey = prompt.attachment.key
+        ) {
+            try {
+                completeMismatchRedownload(
+                    redownload = {
+                        redownloadAttachmentFromConfiguredSources(
+                            attachment = prompt.attachment,
+                            oneDriveSource = oneDriveSource,
+                            localSource = localSource
+                        )
+                    },
+                    isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
+                    readerCoordinator = readerCoordinator,
+                    request = request,
+                    publishOpened = { file ->
+                        publishOpenedPdfSession(
+                            request = request,
+                            startedEpoch = startedEpoch,
+                            item = prompt.item,
+                            attachment = prompt.attachment,
+                            allPdfAttachments = prompt.allPdfAttachments,
+                            file = file,
+                            landing = landing,
+                            buildSession = { freshAttachment, refreshedAlternates, filePath ->
+                                openedPdfSessionAfterMismatchRedownload(
+                                    prompt = prompt,
+                                    freshAttachment = freshAttachment,
+                                    filePath = filePath,
+                                    alternateAttachments = refreshedAlternates,
+                                    showTwoPageSpread = pdfTwoPageSpreadByItem[prompt.item.key] == true
+                                )
+                            }
+                        )
+                    },
+                    reportFailure = { sourceLabel, error ->
+                        showAttachmentFailure(
+                            prefix = deps.strings.format(
+                                R.string.viewmodel_attachment_reload_failed,
+                                sourceLabel
+                            ),
+                            error = error
+                        )
+                    }
+                )
+            } finally {
+                readerCoordinator.finish(request)
+            }
+        }
+        activeOpenAttachmentJobs[prompt.attachment.key] = job
+        job.invokeOnCompletion {
+            if (activeOpenAttachmentJobs[prompt.attachment.key] === job) {
+                activeOpenAttachmentJobs.remove(prompt.attachment.key)
+                activeOpenLandingPages.remove(prompt.attachment.key)
+            }
+        }
     }
 
     fun dismissLocalCopyMismatch() {
@@ -2900,6 +3246,27 @@ class MainViewModel(
     }
 
     /**
+     * Recomputes offline truth immediately and once more after the cancelled download has fully
+     * stopped. A cancel that lands inside the commit window keeps the committed copy and only
+     * writes its cache pointer while unwinding, so the post-stop probe is what turns its badge
+     * "offline" without adding any new source of truth.
+     */
+    private fun scheduleOfflineTruthRefresh(ownerJob: Job?, attachmentKey: String?) {
+        refreshCacheStats()
+        refreshOfflineTruth()
+        viewModelScope.launch(safeCoroutineHandler) {
+            refreshOfflineTruthAfterDownloadStops(
+                ownerJob = ownerJob,
+                quiescer = deps.oneDriveFiles as? DownloadQuiescer,
+                attachmentKey = attachmentKey
+            ) {
+                refreshCacheStats()
+                refreshOfflineTruth()
+            }
+        }
+    }
+
+    /**
      * Supersedes every older open/switch request and aborts its blocking download. Returns the new
      * request token; only that token may publish a session or the switch overlay.
      */
@@ -2912,9 +3279,20 @@ class MainViewModel(
             kind = kind,
             attachmentKey = attachmentKey,
             cancelPreviousDownload = { previous ->
-                // `Job.cancel()` alone cannot stop a blocking OkHttp/SAF read; the service-level
-                // cancel is what makes the abandoned download stop copying bytes.
-                deps.oneDriveFiles.cancelDownload(previous.attachmentKey)
+                // `Job.cancel()` alone cannot stop a blocking OkHttp/SAF read; cancelling only the
+                // superseded request's owned operation stops that copy without touching another
+                // operation (e.g. a prefetch) queued for the same attachment.
+                val ownerJob = ownerJobForReaderRequest(
+                    request = previous,
+                    activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                    activePdfSwitchJob = activePdfSwitchJob
+                )
+                cancelOwnedDownloadOperation(
+                    files = deps.oneDriveFiles,
+                    attachmentKey = previous.attachmentKey,
+                    ownerJob = ownerJob
+                )
+                scheduleOfflineTruthRefresh(ownerJob, previous.attachmentKey)
             },
             beforeBegin = {
                 activePdfSwitchJob?.cancel()
@@ -3191,14 +3569,29 @@ class MainViewModel(
         // Invalidate the attempt *before* cancelling anything: any late return from this job sees a
         // stale token, so it can neither publish the target session nor clear a newer attempt's
         // progress. Cancelling the service download is what actually stops a blocking copy.
+        var cancelledSwitchJob: Job? = null
         cancelPdfSwitchRequest(
             readerCoordinator = readerCoordinator,
             cancelJob = {
-                activePdfSwitchJob?.cancel()
+                val job = activePdfSwitchJob
+                cancelledSwitchJob = job
+                job?.cancel()
                 activePdfSwitchJob = null
             },
             cancelDownload = { request ->
-                request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }
+                request?.let {
+                    val ownerJob = ownerJobForReaderRequest(
+                        request = it,
+                        activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                        activePdfSwitchJob = cancelledSwitchJob
+                    )
+                    cancelOwnedDownloadOperation(
+                        files = deps.oneDriveFiles,
+                        attachmentKey = it.attachmentKey,
+                        ownerJob = ownerJob
+                    )
+                    scheduleOfflineTruthRefresh(ownerJob, it.attachmentKey)
+                }
             },
             clearOverlay = { _pdfSwitchProgress.value = null }
         )
@@ -3260,6 +3653,15 @@ class MainViewModel(
         // Capture the session owner before the session is dropped: leaving the reader flushes
         // `items.lastReadAt` once (the "leave" event) instead of writing it on every page.
         val closingItemKey = _pdfSession.value?.itemKey
+        // The request and its owning job must be captured before cancelJobs clears the maps.
+        val closingRequest = readerCoordinator.currentRequest()
+        val closingOwnerJob = closingRequest?.let {
+            ownerJobForReaderRequest(
+                request = it,
+                activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                activePdfSwitchJob = activePdfSwitchJob
+            )
+        }
         // Invalidate any in-flight open/switch first so a late completion cannot repopulate the
         // session after this call, then stop the job and the blocking download it owns.
         closePdfReaderRequest(
@@ -3271,7 +3673,23 @@ class MainViewModel(
                 activeOpenAttachmentJobs.clear()
             },
             cancelDownload = { request ->
-                request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }
+                request?.let {
+                    val ownerJob = if (it == closingRequest) {
+                        closingOwnerJob
+                    } else {
+                        ownerJobForReaderRequest(
+                            request = it,
+                            activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                            activePdfSwitchJob = activePdfSwitchJob
+                        )
+                    }
+                    cancelOwnedDownloadOperation(
+                        files = deps.oneDriveFiles,
+                        attachmentKey = it.attachmentKey,
+                        ownerJob = ownerJob
+                    )
+                    scheduleOfflineTruthRefresh(ownerJob, it.attachmentKey)
+                }
             },
             clearSession = {
                 _pdfSwitchProgress.value = null
@@ -3392,43 +3810,13 @@ class MainViewModel(
             name = "pdf-redownload:${attachment.key}",
             attachmentKey = attachment.key
         ) {
-            val result: Result<File>
-            val sourceLabel: String
-            if (oneDriveSource) {
-                val remoteResult = deps.oneDriveFiles.redownloadAttachment(attachment)
-                val remoteFailure = remoteResult.exceptionOrNull()
-                if (remoteResult.isSuccess) {
-                    result = remoteResult
-                    sourceLabel = "OneDrive"
-                } else if (localSource && remoteFailure !is CancellationException) {
-                    // The OneDrive copy is unavailable (deleted, renamed, network); a readable
-                    // local file is still a legitimate fallback. A revoked folder never gets here
-                    // because localSource is the probed status.
-                    val manager = deps.oneDriveFiles as? OneDriveFileManager
-                    val localResult = manager?.ensureLocalMirrorAttachment(attachment)
-                        ?: Result.failure(
-                            LocalMirrorUnavailableException(settings.value.localStorageMirrorPath, deps.strings)
-                        )
-                    if (localResult.isSuccess) {
-                        result = localResult
-                        sourceLabel = deps.strings[R.string.viewmodel_attachment_source_local_folder]
-                    } else {
-                        result = remoteResult
-                        sourceLabel = "OneDrive"
-                    }
-                } else {
-                    result = remoteResult
-                    sourceLabel = "OneDrive"
-                }
-            } else {
-                val manager = deps.oneDriveFiles as? OneDriveFileManager
-                result = manager?.ensureLocalMirrorAttachment(attachment)
-                    ?: Result.failure(
-                        LocalMirrorUnavailableException(settings.value.localStorageMirrorPath, deps.strings)
-                    )
-                sourceLabel = deps.strings[R.string.viewmodel_attachment_source_local_folder_mirror]
-            }
-            result.onSuccess { file ->
+            val outcome = redownloadAttachmentFromConfiguredSources(
+                attachment = attachment,
+                oneDriveSource = oneDriveSource,
+                localSource = localSource
+            )
+            val sourceLabel = outcome.sourceLabel
+            outcome.result.onSuccess { file ->
                 if (isStaleClearEpoch(startedEpoch)) return@onSuccess
                 // Re-open the document in the active reader. The returned File is authoritative:
                 // a redownload may land under a different name/path, so the session must follow
@@ -3461,9 +3849,39 @@ class MainViewModel(
         }
     }
 
+    /**
+     * Resolves the configured source selection for a redownload: OneDrive first when configured,
+     * falling back to a readable local mirror only on a non-cancelled OneDrive failure, and never
+     * touching OneDrive from a folder-only setup.
+     */
+    private suspend fun redownloadAttachmentFromConfiguredSources(
+        attachment: AttachmentEntity,
+        oneDriveSource: Boolean,
+        localSource: Boolean
+    ): RedownloadSourceOutcome = redownloadAttachmentFromSources(
+        attachment = attachment,
+        oneDriveSource = oneDriveSource,
+        localSource = localSource,
+        redownloadFromOneDrive = { target -> deps.oneDriveFiles.redownloadAttachment(target) },
+        ensureLocalMirror = { target ->
+            val manager = deps.oneDriveFiles as? OneDriveFileManager
+            manager?.ensureLocalMirrorAttachment(target)
+                ?: Result.failure(
+                    LocalMirrorUnavailableException(
+                        settings.value.localStorageMirrorPath,
+                        deps.strings
+                    )
+                )
+        },
+        strings = deps.strings
+    )
+
     fun removeAttachmentCache(attachment: AttachmentEntity) {
         if (rejectWhileBusy()) return
         viewModelScope.launch(safeCoroutineHandler) {
+            // Removing the cache is deliberately a whole-key cancel boundary: the file and cache
+            // pointer must not be re-created by another queued operation for the same attachment
+            // while the deletion runs, so PdfCacheManager cancels and quiesces the whole key first.
             val removed = deps.pdfCache.removeAttachmentCache(attachment.key)
             if (removed) {
                 emitSnackbar(deps.strings[R.string.viewmodel_pdf_cache_removed])
@@ -3580,15 +3998,24 @@ class MainViewModel(
             activeOpenAttachmentJobs.remove(attachmentKey)
             activeOpenLandingPages.remove(attachmentKey)
         }
-        deps.oneDriveFiles.cancelDownload(attachmentKey)
+        // Only this open's owned operation (or, with no open job, the transfer currently on the
+        // wire) stops; another operation queued for the same attachment keeps running.
+        cancelOwnedDownloadOperation(
+            files = deps.oneDriveFiles,
+            attachmentKey = attachmentKey,
+            ownerJob = job
+        )
+        refreshCacheStats()
+        refreshOfflineTruth()
+        scheduleOfflineTruthRefresh(job, attachmentKey)
     }
 
     // -------------------------------------------------------------------------
     // Manual update check (Settings only; nothing triggers it on its own)
     // -------------------------------------------------------------------------
 
-    private val _updateCheck = MutableStateFlow<UpdateCheckUiState>(UpdateCheckUiState.Idle)
-    val updateCheck: StateFlow<UpdateCheckUiState> = _updateCheck.asStateFlow()
+    private val updateCheckHolder = UpdateCheckStateHolder()
+    val updateCheck: StateFlow<UpdateCheckUiState> = updateCheckHolder.updateCheck
 
     /** The page that lists the releases; safe to open whether or not a check has run. */
     val releasesPageUrl: String
@@ -3600,16 +4027,15 @@ class MainViewModel(
      * quota: a second tap while one is running does nothing.
      */
     fun checkForUpdates() {
-        if (_updateCheck.value is UpdateCheckUiState.Checking) return
-        _updateCheck.value = UpdateCheckUiState.Checking
+        if (!updateCheckHolder.tryStart()) return
         viewModelScope.launch(safeCoroutineHandler) {
-            _updateCheck.value = try {
-                toUpdateCheckUiState(deps.appUpdates.checkForUpdate())
+            try {
+                updateCheckHolder.complete(deps.appUpdates.checkForUpdate())
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (unexpected: Exception) {
                 // The card must never be left saying "checking": whatever this was, it is a failed check.
-                UpdateCheckUiState.Failed(AppUpdateCheckFailure.UNEXPECTED, unexpected.javaClass.simpleName)
+                updateCheckHolder.failUnexpected(unexpected.javaClass.simpleName)
             }
         }
     }
@@ -3637,78 +4063,45 @@ class MainViewModel(
     fun prefetchCollection(collectionKey: String, collectionName: String) {
         if (rejectWhileBusy()) return
         if (!isOneDriveOrMirrorConfigured()) {
-            if (settings.value.localStorageMirrorPath.isNotBlank()) {
-                showLocalFolderUnavailable(localFolderStatus.value)
-            } else {
-                showOneDriveNotReady()
-            }
+            showPrefetchSourceUnavailable()
             return
         }
-        if (_prefetchState.value != null) {
+        if (isPrefetchBusy()) {
             emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
             return
         }
         val startedEpoch = clearEpoch.get()
-        val protectedKey = _pdfSession.value?.activeAttachment?.key
+        // A newly requested prefetch supersedes an unanswered over-limit prompt.
+        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         val job = launchClearableWriter(name = "pdf-prefetch:$collectionKey") {
-            _prefetchState.value = CollectionPrefetchState(
+            val plan = planPrefetchOrNull(collectionKey)
+            if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
+            if (plan != null && plan.exceedsCacheLimit) {
+                snackbarQueue.enqueue(
+                    UiSnackbar(
+                        message = prefetchLimitPromptMessage(collectionName, plan, deps.strings),
+                        actionLabel = deps.strings[R.string.viewmodel_prefetch_limit_continue],
+                        action = {
+                            startConfirmedPrefetch(
+                                collectionKey = collectionKey,
+                                collectionName = collectionName,
+                                startedEpoch = startedEpoch,
+                                maxNewCacheBytes = plan.downloadBudgetBytes
+                            )
+                        },
+                        persistent = true,
+                        mustRead = true,
+                        topic = PREFETCH_LIMIT_PROMPT_TOPIC
+                    )
+                )
+                return@launchClearableWriter
+            }
+            runPrefetchCollection(
                 collectionKey = collectionKey,
                 collectionName = collectionName,
-                completed = 0,
-                total = 0
+                startedEpoch = startedEpoch,
+                maxNewCacheBytes = plan?.downloadBudgetBytes
             )
-            val onProgress: (Int, Int) -> Unit = { completed, total ->
-                // A cancelled prefetch can still be finishing its current attachment; never
-                // let that late callback put the progress card back after the wipe.
-                if (!isStaleClearEpoch(startedEpoch)) {
-                    _prefetchState.value = CollectionPrefetchState(
-                        collectionKey = collectionKey,
-                        collectionName = collectionName,
-                        completed = completed,
-                        total = total
-                    )
-                }
-            }
-            val reportService = deps.pdfCache as? PrefetchReportService
-            val result: Result<PrefetchReport> = if (reportService != null) {
-                reportService.prefetchCollectionWithReport(
-                    collectionKey = collectionKey,
-                    includeSubcollections = true,
-                    protectedAttachmentKey = protectedKey,
-                    // Same source decision as `resolveAttachmentFile`: a folder without a OneDrive
-                    // source is the batch's only source (PrefetchReportService.localOnly).
-                    localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
-                    onProgress = onProgress
-                )
-            } else {
-                deps.pdfCache.prefetchCollection(
-                    collectionKey = collectionKey,
-                    includeSubcollections = true,
-                    onProgress = onProgress
-                ).map { count ->
-                    // Unknown breakdown for a plain service: report the terminal count it returned
-                    // as retained cache and leave eviction/failure unreported.
-                    PrefetchReport(
-                        retainedCache = count,
-                        mirrored = 0,
-                        evicted = 0,
-                        failed = 0,
-                        total = count
-                    )
-                }
-            }
-            if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
-            _prefetchState.value = null
-            result.onSuccess { report ->
-                if (isStaleClearEpoch(startedEpoch)) return@onSuccess
-                emitSnackbar(prefetchSummary(collectionName, report, deps.strings))
-                refreshCacheStats()
-                refreshOfflineTruth()
-            }.onFailure { error ->
-                if (error !is CancellationException && !isStaleClearEpoch(startedEpoch)) {
-                    showAttachmentFailure(prefix = deps.strings[R.string.viewmodel_prefetch_failed], error = error)
-                }
-            }
         }
         activePrefetchJob = job
         job.invokeOnCompletion {
@@ -3716,10 +4109,154 @@ class MainViewModel(
         }
     }
 
+    private fun isPrefetchBusy(): Boolean =
+        _prefetchState.value != null || activePrefetchJob?.isActive == true
+
+    private fun showPrefetchSourceUnavailable() {
+        if (settings.value.localStorageMirrorPath.isNotBlank()) {
+            showLocalFolderUnavailable(localFolderStatus.value)
+        } else {
+            showOneDriveNotReady()
+        }
+    }
+
+    private suspend fun planPrefetchOrNull(collectionKey: String): PrefetchPlan? {
+        val preflight = deps.pdfCache as? PrefetchPreflightService ?: return null
+        return try {
+            preflight.planPrefetch(
+                collectionKey = collectionKey,
+                includeSubcollections = true,
+                localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
+            ).getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Runs the prefetch the user confirmed after the over-limit prompt. The prompt may have waited
+     * a long time, so the clear generation, busy gate, configured source and remaining cache
+     * budget are checked again before anything downloads.
+     */
+    private fun startConfirmedPrefetch(
+        collectionKey: String,
+        collectionName: String,
+        startedEpoch: Long,
+        maxNewCacheBytes: Long?
+    ) {
+        if (isStaleClearEpoch(startedEpoch)) return
+        if (rejectWhileBusy()) return
+        if (!isOneDriveOrMirrorConfigured()) {
+            showPrefetchSourceUnavailable()
+            return
+        }
+        if (isPrefetchBusy()) {
+            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
+            return
+        }
+        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
+        val job = launchClearableWriter(name = "pdf-prefetch:$collectionKey") {
+            // The cache may have grown while the prompt waited; recompute the plan so the batch is
+            // bounded by the space free now instead of the snapshot shown when it was queued.
+            val freshPlan = planPrefetchOrNull(collectionKey)
+            if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
+            val freshBudget = if (freshPlan != null) freshPlan.downloadBudgetBytes else maxNewCacheBytes
+            runPrefetchCollection(
+                collectionKey = collectionKey,
+                collectionName = collectionName,
+                startedEpoch = startedEpoch,
+                maxNewCacheBytes = freshBudget
+            )
+        }
+        activePrefetchJob = job
+        job.invokeOnCompletion {
+            if (activePrefetchJob === job) activePrefetchJob = null
+        }
+    }
+
+    private suspend fun runPrefetchCollection(
+        collectionKey: String,
+        collectionName: String,
+        startedEpoch: Long,
+        maxNewCacheBytes: Long?
+    ) {
+        val protectedKey = _pdfSession.value?.activeAttachment?.key
+        _prefetchState.value = CollectionPrefetchState(
+            collectionKey = collectionKey,
+            collectionName = collectionName,
+            completed = 0,
+            total = 0
+        )
+        val onProgress: (Int, Int) -> Unit = { completed, total ->
+            // A cancelled prefetch can still be finishing its current attachment; never
+            // let that late callback put the progress card back after the wipe.
+            if (!isStaleClearEpoch(startedEpoch)) {
+                _prefetchState.value = CollectionPrefetchState(
+                    collectionKey = collectionKey,
+                    collectionName = collectionName,
+                    completed = completed,
+                    total = total
+                )
+            }
+        }
+        val reportService = deps.pdfCache as? PrefetchReportService
+        val result: Result<PrefetchReport> = if (reportService != null) {
+            reportService.prefetchCollectionWithReport(
+                collectionKey = collectionKey,
+                includeSubcollections = true,
+                protectedAttachmentKey = protectedKey,
+                // Same source decision as `resolveAttachmentFile`: a folder without a OneDrive
+                // source is the batch's only source (PrefetchReportService.localOnly).
+                localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
+                maxNewCacheBytes = maxNewCacheBytes,
+                onProgress = onProgress
+            )
+        } else {
+            deps.pdfCache.prefetchCollection(
+                collectionKey = collectionKey,
+                includeSubcollections = true,
+                onProgress = onProgress
+            ).map { count ->
+                // Unknown breakdown for a plain service: report the terminal count it returned
+                // as retained cache and leave eviction/failure unreported.
+                PrefetchReport(
+                    retainedCache = count,
+                    mirrored = 0,
+                    evicted = 0,
+                    failed = 0,
+                    total = count
+                )
+            }
+        }
+        if (isStaleClearEpoch(startedEpoch)) return
+        _prefetchState.value = null
+        result.onSuccess { report ->
+            if (isStaleClearEpoch(startedEpoch)) return@onSuccess
+            emitSnackbar(prefetchSummary(collectionName, report, deps.strings))
+            refreshCacheStats()
+            refreshOfflineTruth()
+        }.onFailure { error ->
+            if (error !is CancellationException && !isStaleClearEpoch(startedEpoch)) {
+                showAttachmentFailure(prefix = deps.strings[R.string.viewmodel_prefetch_failed], error = error)
+            }
+        }
+    }
+
     fun cancelCollectionPrefetch() {
-        activePrefetchJob?.cancel()
+        val job = activePrefetchJob
+        if (job != null) {
+            // Stop only the operations owned by this prefetch job; a reader open queued behind one
+            // of its downloads for the same attachment stays alive.
+            (deps.oneDriveFiles as? ScopedDownloadCanceller)?.cancelOperationsOwnedBy(job)
+        }
+        job?.cancel()
         activePrefetchJob = null
         _prefetchState.value = null
+        refreshCacheStats()
+        refreshOfflineTruth()
+        scheduleOfflineTruthRefresh(job, null)
         emitSnackbar(deps.strings[R.string.viewmodel_prefetch_cancelled])
     }
 
@@ -3853,7 +4390,13 @@ class MainViewModel(
         // result to show the in-app snackbar; leaving the Activity cancels the waiter, not the
         // sync (the foreground service keeps the process alive and the repository checkpoints).
         viewModelScope.launch(safeCoroutineHandler) {
-            val result = runCatching { deferred.await() }.getOrElse { return@launch }
+            val result = try {
+                deferred.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
             result.onSuccess {
                 if (isStaleClearEpoch(startedEpoch)) return@onSuccess
                 emitSnackbar(
@@ -3883,6 +4426,16 @@ class MainViewModel(
                 }
             }
         }
+    }
+
+    /**
+     * Stops the running sync from the in-app strip or the notification action. Refused while a
+     * clear-all is in progress, because the wipe already cancels and joins the sync itself. Not a
+     * write, so this deliberately does not pass through [WriteOperationGate].
+     */
+    fun cancelSync() {
+        if (isClearingAllData.value) return
+        application.syncController.cancel()
     }
 
     /**
@@ -4228,7 +4781,10 @@ class MainViewModel(
                 // Staged imported progress describes rows of the library that just went; the account
                 // check before every use is the real guard, this only keeps the file from lingering.
                 discardStagedProgress = { application.readingProgressRestore.discardPending() },
-                clearParseFailureCounts = { deps.prefs.parseFailureCounts = emptyMap() },
+                clearParseFailureCounts = {
+                    deps.prefs.parseFailureCounts = emptyMap()
+                    deps.prefs.parseFailureAppliedThroughVersion = 0L
+                },
                 // The sync state row is gone, and with it the error this record described.
                 clearPendingFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch = false },
                 clearPdfCache = { deps.pdfCache.clearAllCache() }
@@ -4251,7 +4807,15 @@ class MainViewModel(
      * Main dispatcher only (the coordinator and the job maps are not thread-safe).
      */
     private fun resetSelectionAndReaderSession() {
+        noteOpenSession.reset()
+        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         pointers.resetSelectionAndReaderSession()
+    }
+
+    private fun resetLibraryPointersForClearAll() {
+        noteOpenSession.reset()
+        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
+        pointers.resetForClearAll()
     }
 
     fun setShowAutoTags(enabled: Boolean) {
@@ -4751,7 +5315,7 @@ class MainViewModel(
     companion object {
         private const val MAX_COLLECTION_TREE_DEPTH = 32
         private const val ONE_DRIVE_SIGN_IN_POLL_INTERVAL_MS = 5_000L
-        const val UNLIMITED_CACHE_BYTES: Long = 1024L * 1024L * 1024L * 1024L // 1 TB sentinel
+        const val UNLIMITED_CACHE_BYTES: Long = UNLIMITED_CACHE_LIMIT_BYTES // 1 TB sentinel
 
         /**
          * Guidance shown when a PDF action needs OneDrive but no usable source is configured.

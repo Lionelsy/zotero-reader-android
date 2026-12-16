@@ -1,14 +1,21 @@
 package io.github.lionelsy.zoteroreader.ui.detail
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -19,8 +26,12 @@ import io.github.lionelsy.zoteroreader.data.db.AttachmentWithAnnotations
 import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitReason
+import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.ui.DetailLookup
 import io.github.lionelsy.zoteroreader.ui.ItemDetailsState
+import io.github.lionelsy.zoteroreader.ui.PdfSwitchDownloadOverlay
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -54,6 +65,7 @@ class DetailTouchTargetUiTest {
                 ItemDetailPane(
                     itemDetails = null,
                     downloadStates = emptyMap(),
+                    downloadWaitNotices = emptyMap(),
                     showAutoTags = false,
                     showBackButton = true,
                     onBack = {},
@@ -123,6 +135,25 @@ class DetailTouchTargetUiTest {
 
     @Test
     fun theBackAndAttachmentMenuActionsClearTheMinimumTouchTarget() {
+        fun waitNotice(
+            key: String,
+            reason: DownloadWaitReason,
+            remainingMillis: Long
+        ) = DownloadWaitNotice(
+            attachmentKey = key,
+            reason = reason,
+            attempt = 1,
+            totalMillis = remainingMillis,
+            remainingMillis = remainingMillis
+        )
+
+        fun waitLabel(reasonRes: Int, seconds: Int): String = app.resources.getQuantityString(
+            R.plurals.data_onedrive_file_wait_label,
+            seconds,
+            app.getString(reasonRes),
+            seconds.toString()
+        )
+
         val core = ItemCoreDetails(
             item = ItemEntity(
                 key = "ITEM_1",
@@ -144,28 +175,50 @@ class DetailTouchTargetUiTest {
             tags = emptyList(),
             collections = emptyList()
         )
+        val downloadStates = mutableStateOf<Map<String, DownloadState>>(
+            mapOf("ATT_1" to DownloadState.Downloading("ATT_1", 0L, -1L))
+        )
+        val waitNotices = mutableStateOf<Map<String, DownloadWaitNotice>>(
+            mapOf(
+                "ATT_1" to waitNotice("ATT_1", DownloadWaitReason.THROTTLED, 3_000L),
+                "ATT_2" to waitNotice("ATT_2", DownloadWaitReason.TRANSIENT, 2_000L)
+            )
+        )
         composeRule.setContent {
             ZoteroStudyTheme(darkTheme = false) {
-                ItemDetailPane(
-                    itemDetails = ItemDetailsState(core = core, noteSummaries = emptyList()),
-                    downloadStates = emptyMap(),
-                    showAutoTags = false,
-                    showBackButton = true,
-                    onBack = {},
-                    onToggleReadStatus = {},
-                    onSelectCollection = {},
-                    onSelectTag = {},
-                    onOpenUrl = {},
-                    onOpenAttachmentInReader = { _, _, _ -> },
-                    onOpenAttachmentExternal = { _, _ -> },
-                    onRedownloadAttachment = {},
-                    onRemoveAttachmentCache = {},
-                    onCancelDownload = {},
-                    onOpenNoteFullScreen = { _, _ -> },
-                    onLoadNoteContent = { null },
-                    selectedItemKey = "ITEM_1",
-                    detailLookup = DetailLookup.Ready("ITEM_1", core, emptyList<NoteSummaryRow>())
-                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    ItemDetailPane(
+                        itemDetails = ItemDetailsState(core = core, noteSummaries = emptyList()),
+                        downloadStates = downloadStates.value,
+                        downloadWaitNotices = waitNotices.value,
+                        showAutoTags = false,
+                        showBackButton = true,
+                        onBack = {},
+                        onToggleReadStatus = {},
+                        onSelectCollection = {},
+                        onSelectTag = {},
+                        onOpenUrl = {},
+                        onOpenAttachmentInReader = { _, _, _ -> },
+                        onOpenAttachmentExternal = { _, _ -> },
+                        onRedownloadAttachment = {},
+                        onRemoveAttachmentCache = {},
+                        onCancelDownload = {},
+                        onOpenNoteFullScreen = { _, _ -> },
+                        onLoadNoteContent = { null },
+                        modifier = Modifier.fillMaxSize(),
+                        selectedItemKey = "ITEM_1",
+                        detailLookup = DetailLookup.Ready("ITEM_1", core, emptyList<NoteSummaryRow>())
+                    )
+                    PdfSwitchDownloadOverlay(
+                        targetLabel = "PDF 2",
+                        targetAttachmentKey = "ATT_2",
+                        downloadState = DownloadState.Downloading("ATT_2", 0L, -1L),
+                        downloadWaitNotices = waitNotices.value,
+                        fromLocalFolder = false,
+                        onCancel = {},
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    )
+                }
             }
         }
 
@@ -183,5 +236,26 @@ class DetailTouchTargetUiTest {
                     .assertHeightIsAtLeast(48.dp)
             }
         }
+
+        // The detail row shows the wait reason and countdown from the wait-notice map.
+        val detailWait = waitLabel(R.string.data_onedrive_file_wait_reason_throttled, 3)
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(detailWait))
+        composeRule.onNodeWithText(detailWait).assertIsDisplayed()
+
+        // The reader's switch overlay resolves its own attachment key from the same map.
+        val overlayWait = waitLabel(R.string.data_onedrive_file_wait_reason_transient, 2)
+        composeRule.onNodeWithText(overlayWait).assertIsDisplayed()
+
+        // A new notice emission counts down without leaving the old label behind.
+        composeRule.runOnIdle {
+            waitNotices.value = waitNotices.value + (
+                "ATT_1" to waitNotice("ATT_1", DownloadWaitReason.THROTTLED, 1_000L)
+            )
+        }
+        composeRule.waitForIdle()
+        val countedDown = waitLabel(R.string.data_onedrive_file_wait_reason_throttled, 1)
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(countedDown))
+        composeRule.onNodeWithText(countedDown).assertIsDisplayed()
+        composeRule.onNodeWithText(detailWait).assertDoesNotExist()
     }
 }

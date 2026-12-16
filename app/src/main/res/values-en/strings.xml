@@ -17,6 +17,7 @@
     <string name="sync_notification_title">Syncing your Zotero library</string>
     <string name="sync_notification_preparing">Preparing to sync…</string>
     <string name="sync_notification_progress" tools:ignore="PluralsCandidate">%1$d / %2$d processed</string>
+    <string name="sync_notification_action_cancel">Cancel sync</string>
 
     <!-- ===== First-run three-path guide (FirstRunGuideCard) ===== -->
     <!-- 1 required path + 2 optional PDF sources. Do not title it "3 steps": the PDF sources are

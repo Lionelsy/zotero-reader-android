@@ -92,18 +92,12 @@ private enum class OAuthSubmitResult { Accepted, Busy, Rejected }
 class ZoteroOdApplication : Application(), AppDependencies {
 
     override fun onCreate() {
-        // The generic sanitizer cannot know the user's API key, so hand it in as a late-bound
-        // provider; it is only evaluated if a crash is actually recorded. Never force the lazy:
-        // AppPreferences records a Keystore init failure through recordNonFatal while it is being
-        // constructed, and reading it again on that same thread would start a second init. Until
-        // it is ready there is nothing to redact.
-        SafeCrashRecorder.install(this) {
-            if (prefsDelegate.isInitialized()) {
-                listOfNotNull(prefs.zoteroApiKey, prefs.oneDriveRefreshToken)
-            } else {
-                emptyList()
-            }
-        }
+        // The generic sanitizer cannot know the user's credentials, so hand them in as a
+        // late-bound provider; it is only evaluated if a crash or diagnostic display needs it.
+        // Never force the lazy: AppPreferences records a Keystore init failure through
+        // recordNonFatal while it is being constructed, and reading it again on that same thread
+        // would start a second init. Until it is ready there is nothing to redact.
+        SafeCrashRecorder.install(this) { currentCrashSanitizerSecrets(prefsDelegate) }
         SafeCrashRecorder.leaveBreadcrumb("app_onCreate")
         super.onCreate()
         // Nothing heavy on the main thread: prefs/SQLite/network/WebView warm-up all happen on an
@@ -612,6 +606,18 @@ class ZoteroOdApplication : Application(), AppDependencies {
         resetOAuthCallbackStatus()
     }
 }
+
+/**
+ * Explicit credential values for [SafeCrashRecorder], or empty while the preferences are still
+ * uninitialized (including mid-construction, when a Keystore failure is being recorded). Never
+ * forces the lazy delegate.
+ */
+internal fun currentCrashSanitizerSecrets(prefsDelegate: Lazy<AppPreferences>): Collection<String> =
+    if (prefsDelegate.isInitialized()) {
+        prefsDelegate.value.diagnosticsSecretValues()
+    } else {
+        emptyList()
+    }
 
 fun Context.zoteroApplication(): ZoteroOdApplication =
     applicationContext as ZoteroOdApplication

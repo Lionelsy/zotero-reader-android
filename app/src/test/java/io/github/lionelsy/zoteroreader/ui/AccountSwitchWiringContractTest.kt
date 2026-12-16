@@ -21,6 +21,7 @@ import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressStore
 import io.github.lionelsy.zoteroreader.data.backup.ZoteroConfigBackup
 import io.github.lionelsy.zoteroreader.data.backup.readingProgressWiring
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
@@ -816,6 +817,13 @@ class AccountSwitchWiringContractTest {
                 total = 3
             )
             pointers.keyValidation.value = pendingKey
+            pointers.localCopyMismatchPrompt.value = LocalCopyMismatchPrompt(
+                attachment = attachment,
+                item = ItemEntity(key = "ITEM1", itemType = "journalArticle", title = "Paper"),
+                allPdfAttachments = listOf(attachment),
+                initialPageOverride = null,
+                hasOneDriveSource = false
+            )
             pointers.oneDriveAuthBrowserLabel.value = "Edge"
             pointers.sortOrder.value = ItemSortOrder.TITLE_ASC
             pointers.lastRequestedFullSync = true
@@ -838,6 +846,7 @@ class AccountSwitchWiringContractTest {
         assertNull(pointers.selectedItemKey.value)
         assertNull(pointers.openNoteTarget.value)
         assertNull(pointers.prefetchState.value)
+        assertNull(pointers.localCopyMismatchPrompt.value)
         assertNull(pointers.lastRequestedFullSync)
         assertNull(pointers.activePdfSwitchJob)
         assertNull(pointers.activePrefetchJob)
@@ -871,6 +880,7 @@ class AccountSwitchWiringContractTest {
         assertNull(pointers.selectedItemKey.value)
         assertNull(pointers.openNoteTarget.value)
         assertNull(pointers.prefetchState.value)
+        assertNull(pointers.localCopyMismatchPrompt.value)
         assertNull(pointers.lastRequestedFullSync)
         assertEquals(ZoteroKeyValidationUiState.Idle, pointers.keyValidation.value)
         assertNull(pointers.oneDriveAuthBrowserLabel.value)

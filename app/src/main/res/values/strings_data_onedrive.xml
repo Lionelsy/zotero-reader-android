@@ -58,6 +58,7 @@
     <string name="data_onedrive_file_network_failed">网络连接失败或超时，请稍后重试</string>
     <string name="data_onedrive_file_invalid_attachment_path">附件路径参数无效，无法下载</string>
     <string name="data_onedrive_file_download_failed_retry_unknown">OneDrive 下载失败，请稍后重试</string>
+    <string name="data_onedrive_file_storage_insufficient">设备存储空间不足，无法下载这份 PDF；请清理存储空间后重试</string>
     <string name="data_onedrive_file_mirror_grant_missing">系统没有授予文件夹「%1$s」的持久读取权限，仍在使用原来的 PDF 来源。请重新选择文件夹，或改为登录 OneDrive。</string>
     <string name="data_onedrive_file_mirror_unavailable">当前无法访问文件夹「%1$s」（授权仍在，但提供方不可用或文件夹已移动），仍在使用原来的 PDF 来源。请重新选择文件夹，或改为登录 OneDrive。</string>
     <string name="data_onedrive_file_mirror_direct_unreadable">系统不允许读取「%1$s」，仍在使用原来的 PDF 来源。请重新选择文件夹，或改为登录 OneDrive。</string>
@@ -69,7 +70,6 @@
     <string name="data_onedrive_file_mirror_copy_mismatch_exception">本地文件夹中的这份 PDF 与 Zotero 记录的校验和不一致</string>
     <string name="data_onedrive_file_notice_md5_mismatch_accepted">这份 PDF 与 Zotero 记录的校验和不一致，已按原样使用 OneDrive 上的文件，之后不会为此重复下载</string>
     <string name="data_onedrive_file_notice_opened_possibly_stale">无法更新这份 PDF，已打开本机保存的副本，可能不是最新版本</string>
-    <string name="data_onedrive_file_mirror_no_provable_match_exception">本地文件夹中没有可证明匹配的文件</string>
     <string name="data_onedrive_file_wait_reason_throttled">OneDrive 请求过于频繁</string>
     <string name="data_onedrive_file_wait_reason_transient">OneDrive 传输中断</string>
     <plurals name="data_onedrive_file_wait_label">
@@ -101,4 +101,11 @@
     <string name="data_onedrive_graph_match_path_is_folder">OneDrive 路径指向的是文件夹，不是文件</string>
     <string name="data_onedrive_graph_match_attachment_folder_missing">OneDrive 中找不到这个附件所在的文件夹</string>
     <string name="data_onedrive_graph_match_invalid_path">OneDrive 附件路径不合法</string>
+    <string name="data_onedrive_graph_invalid_path_characters">OneDrive 文件夹路径包含不支持的字符，请检查「设置」中的 OneDrive 路径</string>
+    <string name="data_onedrive_graph_empty_base_path">OneDrive 文件夹路径不能为空，请检查「设置」中的 OneDrive 路径</string>
+    <string name="data_onedrive_graph_path_traversal_segment">OneDrive 文件夹路径包含非法的路径跳转段，请检查「设置」中的 OneDrive 路径</string>
+    <string name="data_onedrive_graph_invalid_attachment_key">附件标识无效，无法访问 OneDrive 中的对应文件</string>
+    <string name="data_onedrive_graph_empty_filename">附件文件名为空，无法访问 OneDrive 中的对应文件</string>
+    <string name="data_onedrive_graph_invalid_filename">附件文件名包含不支持的字符，无法访问 OneDrive 中的对应文件</string>
+    <string name="data_onedrive_graph_invalid_item_id">OneDrive 文件标识无效，无法下载</string>
 </resources>

@@ -4,21 +4,27 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.lionelsy.zoteroreader.R
@@ -115,11 +121,24 @@ class OnboardingSmokeTest {
     fun settingsEntryFromListAndFromGuideOpensSettingsScreen() {
         var settingsOpen by mutableStateOf(false)
         composeRule.setContent {
-            ZoteroStudyTheme(darkTheme = false) {
-                if (settingsOpen) {
-                    SampleSettingsScreen(onBack = { settingsOpen = false })
-                } else {
-                    EmptyLibraryPane(onOpenSettings = { settingsOpen = true })
+            val density = LocalDensity.current
+            val landscapeCutoutAndSideBar = with(density) {
+                WindowInsets(
+                    left = 44.dp.roundToPx(),
+                    top = 120.dp.roundToPx(),
+                    right = 48.dp.roundToPx(),
+                    bottom = 60.dp.roundToPx()
+                )
+            }
+            CompositionLocalProvider(
+                LocalHorizontalSafeDrawingInsets provides landscapeCutoutAndSideBar
+            ) {
+                ZoteroStudyTheme(darkTheme = false) {
+                    if (settingsOpen) {
+                        SampleSettingsScreen(onBack = { settingsOpen = false })
+                    } else {
+                        EmptyLibraryPane(onOpenSettings = { settingsOpen = true })
+                    }
                 }
             }
         }
@@ -133,6 +152,28 @@ class OnboardingSmokeTest {
         composeRule.onNodeWithContentDescription(settingsEntry).performClick()
         composeRule.onNodeWithContentDescription(back).assertIsDisplayed()
         composeRule.onAllNodesWithText(text(R.string.settings_title))[0].assertIsDisplayed()
+
+        // With a 44dp cutout on the left and a 48dp side navigation bar on the right, the real
+        // settings page keeps its header and list inside the horizontal safe area.
+        val rootNode = composeRule.onRoot().fetchSemanticsNode()
+        val density = rootNode.layoutInfo.density.density
+        val backLeftDp = composeRule.onNodeWithContentDescription(back)
+            .fetchSemanticsNode().boundsInRoot.left / density
+        val listBounds = composeRule.onNode(hasScrollToNodeAction())
+            .fetchSemanticsNode().boundsInRoot
+        val rightInsetDp = (rootNode.boundsInRoot.right - listBounds.right) / density
+        assertTrue(
+            "the settings header must stay right of the left display cutout, got ${backLeftDp}dp",
+            backLeftDp >= 44f - 0.5f
+        )
+        assertTrue(
+            "the settings list must stay right of the left display cutout, got ${listBounds.left / density}dp",
+            listBounds.left / density >= 44f - 0.5f
+        )
+        assertTrue(
+            "the settings list must stay left of the right side navigation bar, got ${rightInsetDp}dp",
+            rightInsetDp >= 48f - 0.5f
+        )
 
         composeRule.onNodeWithContentDescription(back).performClick()
         composeRule.onNodeWithText(text(R.string.first_run_path_zotero_title))
@@ -374,6 +415,7 @@ private fun EmptyLibraryPane(onOpenSettings: () -> Unit) {
         onSortOrderChange = {},
         onSyncClick = {},
         onRetrySync = {},
+        onCancelSync = {},
         onAbandonSync = null,
         onOpenSettings = onOpenSettings,
         onClearFilterToAll = {},

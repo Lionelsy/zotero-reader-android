@@ -83,12 +83,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
+import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteLoading
 import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteReader
 import io.github.lionelsy.zoteroreader.ui.detail.ItemDetailPane
-import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.list.ItemListPane
 import io.github.lionelsy.zoteroreader.ui.reader.EmbeddedPdfReaderScreen
 import io.github.lionelsy.zoteroreader.ui.settings.LocalFolderPickerResult
@@ -203,6 +204,10 @@ internal object AdaptiveLayoutPolicy {
         sidebarRequested: Boolean
     ): WorkspaceLayout {
         val width = availableWidthDp.coerceAtLeast(0)
+        // The size class describes the window, not the safe content area: a landscape cutout and
+        // a side navigation bar can leave a Medium/Expanded window below the 600dp floor. Two
+        // panes there would squeeze the detail, so fall back to the single-pane layout.
+        if (width < MEDIUM_MIN_WIDTH_DP) return singlePane(width)
         return when (widthClass) {
             WorkspaceWidthClass.Compact -> singlePane(width)
 
@@ -361,6 +366,7 @@ fun MainScreen(
     val showSettings by viewModel.showSettings.collectAsStateWithLifecycle()
     val isSidebarVisibleOnExpanded by viewModel.isSidebarVisibleOnExpanded.collectAsStateWithLifecycle()
     val openNoteTarget by viewModel.openNoteTarget.collectAsStateWithLifecycle()
+    val openNoteLoading by viewModel.openNoteLoading.collectAsStateWithLifecycle()
     val openPdfState by viewModel.openPdfState.collectAsStateWithLifecycle()
     val settingsFocus by viewModel.settingsFocus.collectAsStateWithLifecycle()
     // Real local-folder readability, probed on IO by the ViewModel. A non-blank path alone is not
@@ -380,11 +386,13 @@ fun MainScreen(
     val detailListState = rememberLazyListState()
     val sidebarListState = rememberLazyListState()
     // Which list each list scroll position belongs to (see [ListScrollAnchor]). Hoisted like the
-    // states themselves, as plain remember: a compact list<->detail or fold swap re-creates the
-    // list pane's composition with the same list, and that must neither look like a filter change
-    // nor throw the restored position away.
-    val itemScrollAnchor = remember { ListScrollAnchor() }
-    val noteScrollAnchor = remember { ListScrollAnchor() }
+    // states themselves and saved with them: a compact list<->detail or fold swap re-creates the
+    // list pane's composition with the same list, which must neither look like a filter change nor
+    // throw the restored position away. After process death the ViewModel resets the filter to the
+    // default list, so the saved anchor carries the list the restored position belongs to and the
+    // first list shown is a change that scrolls it to the top.
+    val itemScrollAnchor = rememberSaveable(saver = ListScrollAnchorSaver) { ListScrollAnchor() }
+    val noteScrollAnchor = rememberSaveable(saver = ListScrollAnchorSaver) { ListScrollAnchor() }
     val detailStateHolder = rememberSaveableStateHolder()
     var lastDetailItemKey by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -417,9 +425,11 @@ fun MainScreen(
     var pdfReaderWasOpen by remember { mutableStateOf(false) }
 
     val noteTarget = openNoteTarget
+    val noteLoading = openNoteLoading
+    val noteOpen = noteTarget != null || noteLoading != null
     val pdfState = openPdfState
     val topReaderOverlay = ReaderOverlayFocusPolicy.topOverlay(
-        noteOpen = noteTarget != null,
+        noteOpen = noteOpen,
         pdfOpen = pdfState != null
     )
 
@@ -440,6 +450,8 @@ fun MainScreen(
             focusManager.clearFocus(force = true)
             return@LaunchedEffect
         }
+        // Still showing the loading placeholder: the reader is still open, so keep focus cleared.
+        if (noteLoading != null) return@LaunchedEffect
         if (!noteReaderWasOpen) return@LaunchedEffect
         noteReaderWasOpen = false
         // A PDF reader may still sit above the workspace; do not focus through it.
@@ -448,6 +460,29 @@ fun MainScreen(
         // recorded row (annotation jump, rotation, deleted card); its focusTarget is not focusable,
         // so it can only route into the pane's first child at best. The target is cleared only
         // after the request, so the requester is still attached to the card when focus moves.
+        val returnToTriggerCard = noteReturnTarget != null
+        withFrameNanos { }
+        if (returnToTriggerCard) {
+            runCatching { noteReturnFocusRequester.requestFocus() }
+        } else {
+            focusPane(noteTriggerSurface)
+        }
+        noteReturnTarget = null
+    }
+
+    LaunchedEffect(noteLoading != null) {
+        if (noteLoading != null) {
+            noteReaderWasOpen = true
+            // The loading placeholder is already the full-screen note overlay: drop the workspace
+            // search focus and IME before it is painted.
+            focusManager.clearFocus(force = true)
+            return@LaunchedEffect
+        }
+        // A loaded target takes over the reader session and returns focus through its own effect.
+        if (noteTarget != null) return@LaunchedEffect
+        if (!noteReaderWasOpen) return@LaunchedEffect
+        noteReaderWasOpen = false
+        if (pdfState != null) return@LaunchedEffect
         val returnToTriggerCard = noteReturnTarget != null
         withFrameNanos { }
         if (returnToTriggerCard) {
@@ -468,6 +503,7 @@ fun MainScreen(
         pdfReaderWasOpen = false
         // Symmetric with the note path: a note reader may still sit above the workspace.
         if (noteTarget != null) return@LaunchedEffect
+        if (noteLoading != null) return@LaunchedEffect
         val returnToTriggerRow = pdfReturnAttachmentKey != null
         withFrameNanos { }
         if (returnToTriggerRow) {
@@ -554,8 +590,6 @@ fun MainScreen(
     )
 
     val isExpandedScreen = windowWidthSizeClass == WindowWidthSizeClass.Expanded
-    val isMediumScreen = windowWidthSizeClass == WindowWidthSizeClass.Medium
-    val isCompactScreen = windowWidthSizeClass == WindowWidthSizeClass.Compact
 
     val extended = ZoteroStudyTheme.extendedColors
     val colors = MaterialTheme.colorScheme
@@ -695,7 +729,7 @@ fun MainScreen(
                 // Only offer the inline expansion when a third column actually fits beside a
                 // readable detail; otherwise the drawer button above is the sidebar route.
                 showExpandSidebarButton = workspace.canExpandSidebarInline && !workspace.inlineSidebar,
-                showSelectionIndicator = !isCompactScreen,
+                showSelectionIndicator = workspace.mode != WorkspaceMode.SinglePane,
                 onOpenDrawerOrSidebar = {
                     if (workspace.canExpandSidebarInline && !workspace.inlineSidebar) {
                         viewModel.toggleExpandedSidebar()
@@ -709,6 +743,7 @@ fun MainScreen(
                 // The persistent error strip retries the FAILED run's mode, not a fresh
                 // incremental pull; the top bar / empty state above stay incremental.
                 onRetrySync = viewModel::retryFailedSync,
+                onCancelSync = viewModel::cancelSync,
                 // Offered only while the error on record is that of a "re-fetch everything" that
                 // did not complete. A routine sync leaves it there, so this is the way to stop
                 // the reminder short of retrying.
@@ -803,6 +838,7 @@ fun MainScreen(
             )
             val detailsForSelection = paneState.details
             val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+            val downloadWaitNotices by viewModel.downloadWaitNotices.collectAsStateWithLifecycle()
             val selectedBilingualPair by viewModel.selectedBilingualPair.collectAsStateWithLifecycle()
             val oneDriveAccount by viewModel.oneDriveAccount.collectAsStateWithLifecycle()
             // Mirror the list pane's first-run gate so the detail pane does not tell the user to
@@ -831,19 +867,20 @@ fun MainScreen(
             ItemDetailPane(
                 itemDetails = detailsForSelection,
                 downloadStates = downloadStates,
+                downloadWaitNotices = downloadWaitNotices,
                 showAutoTags = settings.showAutoTags,
                 showBackButton = showBack,
                 onBack = { viewModel.selectItem(null) },
                 onToggleReadStatus = viewModel::toggleItemReadStatus,
                 onSelectCollection = { collection ->
                     viewModel.selectCollectionByEntity(collection)
-                    if (isCompactScreen) {
+                    if (showBack) {
                         viewModel.selectItem(null)
                     }
                 },
                 onSelectTag = { tag ->
                     viewModel.selectTag(tag)
-                    if (isCompactScreen) {
+                    if (showBack) {
                         viewModel.selectItem(null)
                     }
                 },
@@ -922,6 +959,10 @@ fun MainScreen(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
+                // Keep the whole workspace (panes, drawer, headers) inside the safe horizontal
+                // area so landscape display cutouts and side navigation bars never cover it. The
+                // background is painted by the root Box above and still fills the full screen.
+                .horizontalSafeDrawingPadding()
                 .then(
                     if (topReaderOverlay != null || showSettings) {
                         // An overlay is painted on top, but a still-composed workspace would remain
@@ -986,9 +1027,10 @@ fun MainScreen(
                     }
                 }
 
-                // Medium (600dp..839dp) — and Expanded when three columns would squeeze the
-                // detail. Same list/detail split; the sidebar is a slide-over drawer.
-                isExpandedScreen || isMediumScreen -> {
+                // Two-pane — Medium, and Expanded when three columns would squeeze the detail
+                // or the safe width fell below the Medium floor. Same list/detail split; the
+                // sidebar is a slide-over drawer.
+                workspace.mode == WorkspaceMode.TwoPane -> {
                     ModalNavigationDrawer(
                         drawerState = drawerState,
                         drawerContent = {
@@ -1025,17 +1067,18 @@ fun MainScreen(
                     }
                 }
 
-                // Compact Outer Screen (< 600dp): Slide-Over Drawer + Single Pane (List -> Detail)
+                // Single pane — Compact (< 600dp), or any window whose safe width after cutouts
+                // and side bars falls below the Medium floor. Slide-Over Drawer + List -> Detail.
                 else -> {
                     val showCompactDetail = selectedItemKey != null && activeFilter !is NavigationFilter.AllNotes
 
-                    BackHandler(enabled = showCompactDetail && !showSettings && openNoteTarget == null && openPdfState == null) {
+                    BackHandler(enabled = showCompactDetail && !showSettings && !noteOpen && openPdfState == null) {
                         viewModel.selectItem(null)
                     }
 
                     ModalNavigationDrawer(
                         drawerState = drawerState,
-                        gesturesEnabled = !showCompactDetail && !showSettings && openNoteTarget == null && openPdfState == null,
+                        gesturesEnabled = !showCompactDetail && !showSettings && !noteOpen && openPdfState == null,
                         drawerContent = {
                             ModalDrawerSheet(
                                 drawerShape = RectangleShape,
@@ -1073,7 +1116,7 @@ fun MainScreen(
         // =====================================================================
         // Full-Screen Overlay 1: Book-Grade Note Reader
         // =====================================================================
-        if (noteTarget != null) {
+        if (noteOpen) {
             BackHandler(enabled = openPdfState == null && !showSettings) {
                 viewModel.closeNote()
             }
@@ -1082,13 +1125,20 @@ fun MainScreen(
                 isTopOverlay = topReaderOverlay == ReaderOverlayKind.Note,
                 modifier = Modifier.fillMaxSize()
             ) {
-                FullScreenNoteReader(
-                    note = noteTarget.note,
-                    parentItemTitle = noteTarget.parentItemTitle,
-                    onClose = viewModel::closeNote,
-                    onOpenExternalUrl = { url -> viewModel.openExternalUrl(context, url) },
-                    modifier = Modifier.fillMaxSize()
-                )
+                when {
+                    noteLoading != null -> FullScreenNoteLoading(
+                        parentItemTitle = noteLoading.parentItemTitle,
+                        onClose = viewModel::closeNote,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    noteTarget != null -> FullScreenNoteReader(
+                        note = noteTarget.note,
+                        parentItemTitle = noteTarget.parentItemTitle,
+                        onClose = viewModel::closeNote,
+                        onOpenExternalUrl = { url -> viewModel.openExternalUrl(context, url) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
 
@@ -1195,6 +1245,7 @@ fun MainScreen(
                 modifier = Modifier.fillMaxSize()
             ) {
                 val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+                val downloadWaitNotices by viewModel.downloadWaitNotices.collectAsStateWithLifecycle()
 
                 val callbacks = remember(pdfState.session.itemKey, pdfState.session.itemTitle) {
                     PdfReaderUiCallbacks(
@@ -1254,12 +1305,15 @@ fun MainScreen(
                             targetLabel = switchingTarget.targetAttachment.filename
                                 .ifBlank { switchingTarget.targetAttachment.title }
                                 .ifBlank { strings[R.string.viewmodel_pdf_switch_unnamed_target] },
+                            targetAttachmentKey = switchingTarget.targetAttachment.key,
                             downloadState = dlState,
+                            downloadWaitNotices = downloadWaitNotices,
                             fromLocalFolder = switchingTarget.fromLocalFolder,
                             onCancel = viewModel::cancelPdfAttachmentSwitch,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .statusBarsPadding()
+                                .horizontalSafeDrawingPadding()
                                 .padding(top = overlayTopPadding, start = 16.dp, end = 16.dp)
                         )
                     }
@@ -1276,6 +1330,7 @@ fun MainScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .imePadding()
+                .horizontalSafeDrawingPadding()
                 .padding(horizontal = 16.dp, vertical = 20.dp)
         ) { data ->
             Snackbar(
@@ -1423,9 +1478,11 @@ private fun OverlayAccessibilityBoundary(
 }
 
 @Composable
-private fun PdfSwitchDownloadOverlay(
+internal fun PdfSwitchDownloadOverlay(
     targetLabel: String,
+    targetAttachmentKey: String,
     downloadState: DownloadState?,
+    downloadWaitNotices: Map<String, DownloadWaitNotice>,
     fromLocalFolder: Boolean,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
@@ -1433,7 +1490,6 @@ private fun PdfSwitchDownloadOverlay(
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
-    val dl = downloadState as? DownloadState.Downloading
 
     Surface(
         modifier = modifier.widthIn(max = 360.dp),
@@ -1452,26 +1508,14 @@ private fun PdfSwitchDownloadOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                val statusText = if (dl != null && dl.totalBytes > 0L) {
-                    strings.format(
-                        R.string.viewmodel_pdf_switch_downloading_total,
-                        targetLabel,
-                        formatBytes(dl.bytesRead),
-                        formatBytes(dl.totalBytes)
-                    )
-                } else if (dl != null) {
-                    strings.format(
-                        R.string.viewmodel_pdf_switch_downloading,
-                        targetLabel,
-                        formatBytes(dl.bytesRead)
-                    )
-                } else if (fromLocalFolder) {
-                    // A configured local folder is tried before Graph; do not describe that read
-                    // as a OneDrive transfer.
-                    strings.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel)
-                } else {
-                    strings.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel)
-                }
+                val statusText = pdfSwitchDownloadWaitStatus(
+                    targetAttachmentKey = targetAttachmentKey,
+                    targetLabel = targetLabel,
+                    downloadState = downloadState,
+                    waitNotices = downloadWaitNotices,
+                    fromLocalFolder = fromLocalFolder,
+                    strings = strings
+                )
                 Text(
                     text = statusText,
                     style = MaterialTheme.typography.labelMedium.tabular(),
@@ -1504,7 +1548,7 @@ private fun PdfSwitchDownloadOverlay(
 
             Spacer(modifier = Modifier.height(7.dp))
 
-            val progress = dl?.progress
+            val progress = (downloadState as? DownloadState.Downloading)?.progress
             if (progress != null) {
                 LinearProgressIndicator(
                     progress = { progress },

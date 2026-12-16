@@ -84,6 +84,38 @@ class SyncNotificationContractTest {
         )
     }
 
+    @Test
+    fun notificationModelCarriesTheCancelActionInBothLanguages() {
+        val chineseModel = SyncNotificationModel.from(
+            SyncProgress(currentCount = 1, totalCount = 2),
+            LegacyPlaceholderStrings(chinese)
+        )
+        assertEquals(chinese[R.string.sync_notification_action_cancel], chineseModel.cancelActionLabel)
+
+        val englishModel = SyncNotificationModel.from(SyncProgress(), english)
+        assertEquals(english[R.string.sync_notification_action_cancel], englishModel.cancelActionLabel)
+        assertTrue("the cancel action must have a visible label", chineseModel.cancelActionLabel.isNotBlank())
+        assertTrue(
+            "the English action label is not the Chinese one",
+            chineseModel.cancelActionLabel != englishModel.cancelActionLabel
+        )
+    }
+
+    @Test
+    fun onlyTheCancelActionIsRoutedToCancellation() {
+        assertTrue(SyncNotificationModel.ACTION_CANCEL_SYNC.isNotBlank())
+        assertEquals(
+            SyncServiceCommand.CANCEL,
+            resolveSyncServiceCommand(SyncNotificationModel.ACTION_CANCEL_SYNC)
+        )
+        assertEquals(SyncServiceCommand.START, resolveSyncServiceCommand(null))
+        assertEquals(SyncServiceCommand.START, resolveSyncServiceCommand(""))
+        assertEquals(
+            SyncServiceCommand.START,
+            resolveSyncServiceCommand("io.github.lionelsy.zoteroreader.action.OTHER")
+        )
+    }
+
     /**
      * [ResourceFileAppStrings] refuses the pre-existing legacy `%1$d` typed placeholders in
      * `sync_notification_progress` (new resources must use `%1$s`), while Android's

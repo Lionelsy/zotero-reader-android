@@ -163,6 +163,7 @@ import io.github.lionelsy.zoteroreader.ui.detail.NoteWebView
 import io.github.lionelsy.zoteroreader.ui.detail.formatAnnotationTypeLabel
 import io.github.lionelsy.zoteroreader.ui.detail.parseSafeHexColor
 import io.github.lionelsy.zoteroreader.ui.detail.resolveSafeNoteHtml
+import io.github.lionelsy.zoteroreader.ui.horizontalSafeDrawingPadding
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.AcademicNavyDark
@@ -992,6 +993,9 @@ fun PdfViewerScreen(
         modifier = modifier
             .fillMaxSize()
             .background(canvasColor)
+            // Keep the canvas, overlay bars and split notes pane inside the safe horizontal area
+            // so landscape cutouts and side navigation bars never cover the reader.
+            .horizontalSafeDrawingPadding()
     ) {
         // Left (or full-width) PDF reading pane.
         Box(

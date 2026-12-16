@@ -61,6 +61,7 @@
     <string name="data_onedrive_file_network_failed">The network connection failed or timed out. Try again later.</string>
     <string name="data_onedrive_file_invalid_attachment_path">The attachment path parameter is invalid, so it can\'t be downloaded</string>
     <string name="data_onedrive_file_download_failed_retry_unknown">OneDrive download failed. Try again later.</string>
+    <string name="data_onedrive_file_storage_insufficient">Not enough storage space to download this PDF. Free up some space and try again.</string>
     <string name="data_onedrive_file_mirror_grant_missing">The system didn\'t grant persistent read access to the folder \"%1$s\". The previous PDF source is still in use. Re-select the folder or sign in to OneDrive instead.</string>
     <string name="data_onedrive_file_mirror_unavailable">The folder \"%1$s\" can\'t be accessed right now (access is still granted, but its provider is unavailable or the folder has moved). The previous PDF source is still in use. Re-select the folder or sign in to OneDrive instead.</string>
     <string name="data_onedrive_file_mirror_direct_unreadable">The system doesn\'t allow reading \"%1$s\". The previous PDF source is still in use. Re-select the folder or sign in to OneDrive instead.</string>
@@ -72,7 +73,6 @@
     <string name="data_onedrive_file_mirror_copy_mismatch_exception">This PDF in the local folder doesn\'t match the checksum Zotero recorded</string>
     <string name="data_onedrive_file_notice_md5_mismatch_accepted">This PDF doesn\'t match the checksum Zotero recorded. Using the OneDrive file as is; it won\'t be downloaded again while Zotero\'s record stays the same</string>
     <string name="data_onedrive_file_notice_opened_possibly_stale">Couldn\'t refresh this PDF. Opened the copy saved on this device, which may not be the latest version</string>
-    <string name="data_onedrive_file_mirror_no_provable_match_exception">No file in the local folder could be verified as a match</string>
     <string name="data_onedrive_file_wait_reason_throttled">OneDrive is receiving too many requests</string>
     <string name="data_onedrive_file_wait_reason_transient">OneDrive transfer interrupted</string>
     <plurals name="data_onedrive_file_wait_label">
@@ -105,4 +105,11 @@
     <string name="data_onedrive_graph_match_path_is_folder">The OneDrive path points to a folder, not a file</string>
     <string name="data_onedrive_graph_match_attachment_folder_missing">The folder for this attachment wasn\'t found in OneDrive</string>
     <string name="data_onedrive_graph_match_invalid_path">Invalid OneDrive attachment path</string>
+    <string name="data_onedrive_graph_invalid_path_characters">The OneDrive folder path contains unsupported characters. Check the OneDrive path in Settings.</string>
+    <string name="data_onedrive_graph_empty_base_path">The OneDrive folder path can\'t be empty. Check the OneDrive path in Settings.</string>
+    <string name="data_onedrive_graph_path_traversal_segment">The OneDrive folder path contains an invalid traversal segment. Check the OneDrive path in Settings.</string>
+    <string name="data_onedrive_graph_invalid_attachment_key">The attachment key is invalid, so its file in OneDrive can\'t be accessed.</string>
+    <string name="data_onedrive_graph_empty_filename">The attachment file name is empty, so its file in OneDrive can\'t be accessed.</string>
+    <string name="data_onedrive_graph_invalid_filename">The attachment file name contains unsupported characters, so its file in OneDrive can\'t be accessed.</string>
+    <string name="data_onedrive_graph_invalid_item_id">The OneDrive item ID is invalid, so the file can\'t be downloaded.</string>
 </resources>

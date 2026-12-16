@@ -239,4 +239,49 @@ class SettingsCopyResourcesTest {
             strings[R.string.settings_backup_secret_facts_import]
         )
     }
+
+    @Test
+    fun settingsActionConfirmationAndMissingBackupCopyArePinnedInBothLanguages() {
+        assertEquals("备份缺少版本号，不能导入", strings[R.string.settings_backup_schema_missing])
+        assertEquals(
+            "This backup is missing its version number and can't be imported",
+            english[R.string.settings_backup_schema_missing]
+        )
+        assertEquals("备份缺少应用包名，不能导入", strings[R.string.settings_backup_package_missing])
+        assertEquals(
+            "This backup is missing its app package name and can't be imported",
+            english[R.string.settings_backup_package_missing]
+        )
+
+        assertEquals("重新拉取全部？", strings[R.string.settings_refetch_all_confirm_title])
+        assertEquals("Re-fetch all items?", english[R.string.settings_refetch_all_confirm_title])
+        assertEquals(
+            "会重新拉取全部文献、笔记和附件信息，耗时和流量比增量同步多。",
+            strings[R.string.settings_refetch_all_confirm_message]
+        )
+        assertEquals(
+            "All item, note, and attachment information will be fetched again. This takes longer" +
+                " and uses more data than an incremental sync.",
+            english[R.string.settings_refetch_all_confirm_message]
+        )
+        assertEquals("重新拉取全部", strings[R.string.settings_refetch_all_confirm_action])
+        assertEquals("Re-fetch all", english[R.string.settings_refetch_all_confirm_action])
+
+        assertEquals("退出 OneDrive 登录？", strings[R.string.settings_sign_out_confirm_title])
+        assertEquals("Sign out of OneDrive?", english[R.string.settings_sign_out_confirm_title])
+        assertEquals(
+            "退出后需重新登录才能从云端下载 PDF；本地文库、笔记和已下载的 PDF 缓存不会删除。",
+            strings[R.string.settings_sign_out_confirm_message]
+        )
+        assertEquals(
+            "After signing out, you will need to sign in again to download PDFs from the cloud." +
+                " Your local library, notes, and downloaded PDF cache will be kept.",
+            english[R.string.settings_sign_out_confirm_message]
+        )
+        assertEquals("退出登录", strings[R.string.settings_sign_out_confirm_action])
+        assertEquals("Sign out", english[R.string.settings_sign_out_confirm_action])
+
+        assertEquals("取消", strings[R.string.settings_confirmation_cancel])
+        assertEquals("Cancel", english[R.string.settings_confirmation_cancel])
+    }
 }

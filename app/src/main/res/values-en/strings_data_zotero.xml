@@ -74,6 +74,14 @@
         <item quantity="one">, skipped %1$s record that couldn\'t be parsed</item>
         <item quantity="other">, skipped %1$s records that couldn\'t be parsed</item>
     </plurals>
+    <plurals name="data_zotero_sync_pending_parse_suffix">
+        <item quantity="one">, %1$s record failed to parse and will be retried on the next sync</item>
+        <item quantity="other">, %1$s records failed to parse and will be retried on the next sync</item>
+    </plurals>
+    <plurals name="data_zotero_sync_completed_with_pending">
+        <item quantity="one">Sync finished: %1$s record failed to parse and will be retried on the next sync</item>
+        <item quantity="other">Sync finished: %1$s records failed to parse and will be retried on the next sync</item>
+    </plurals>
     <string name="data_zotero_sync_library_up_to_date">The library is up to date</string>
     <plurals name="data_zotero_sync_completed_with_skipped">
         <item quantity="one">Sync finished: %1$s record skipped because it couldn\'t be parsed</item>

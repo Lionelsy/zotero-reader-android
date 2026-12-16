@@ -15,10 +15,12 @@ internal data class SyncNotificationModel(
     val expandable: Boolean,
     val bigText: String,
     val progressPercent: Int,
-    val indeterminate: Boolean
+    val indeterminate: Boolean,
+    val cancelActionLabel: String
 ) {
     companion object {
         const val PROGRESS_MAX = 100
+        const val ACTION_CANCEL_SYNC = "io.github.lionelsy.zoteroreader.action.CANCEL_SYNC"
 
         fun from(progress: SyncProgress, strings: AppStrings): SyncNotificationModel {
             val text = if (progress.totalCount > 0) {
@@ -41,8 +43,23 @@ internal data class SyncNotificationModel(
                 expandable = true,
                 bigText = text,
                 progressPercent = progressPercent,
-                indeterminate = progress.totalCount <= 0
+                indeterminate = progress.totalCount <= 0,
+                cancelActionLabel = strings[R.string.sync_notification_action_cancel]
             )
         }
     }
 }
+
+/** What [SyncForegroundService] should do with an incoming intent. */
+internal enum class SyncServiceCommand {
+    START,
+    CANCEL
+}
+
+/** Routes the service intent action; only the notification's cancel action cancels the run. */
+internal fun resolveSyncServiceCommand(action: String?): SyncServiceCommand =
+    if (action == SyncNotificationModel.ACTION_CANCEL_SYNC) {
+        SyncServiceCommand.CANCEL
+    } else {
+        SyncServiceCommand.START
+    }
