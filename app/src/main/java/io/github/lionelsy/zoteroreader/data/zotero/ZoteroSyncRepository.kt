@@ -1494,7 +1494,8 @@ class ZoteroSyncRepository internal constructor(
                     requestGate.withLock {
                         pausedUntilNanos = nanoTime() + cooldownMs * MS_TO_NS
                     }
-                    emitCooldownOverlay(cooldownMs)
+                    // The overlay is emitted by awaitRequestSlot right before the next request
+                    // actually waits, so the next stage's progress line cannot clear it early.
                 }
                 return response
             }
