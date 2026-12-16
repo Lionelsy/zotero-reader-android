@@ -119,6 +119,31 @@ class ItemListLikeSearchSqlTest {
     }
 
     @Test
+    fun anInnerChineseSubstringIsFoundByTheLikeStatement() {
+        withDatabase { connection ->
+            insertItem(
+                connection,
+                StoredItem(key = "ITEM_INNER_SUBSTRING", title = "基于深度学习的目标检测")
+            )
+            insertItem(
+                connection,
+                StoredItem(key = "ITEM_FULLWIDTH_COLON", title = "深度学习：原理")
+            )
+
+            assertEquals(
+                "LIKE is what finds a substring inside a continuous Chinese title",
+                setOf("ITEM_INNER_SUBSTRING", "ITEM_FULLWIDTH_COLON"),
+                search(connection, "深度学习").toSet()
+            )
+            assertEquals(
+                "a suffix after a full-width colon is matched by LIKE as a plain substring",
+                listOf("ITEM_FULLWIDTH_COLON"),
+                search(connection, "原理")
+            )
+        }
+    }
+
+    @Test
     fun aCitationKeyIsFoundWithItsUnderscores() {
         withDatabase { connection ->
             insertItem(connection, StoredItem(key = "ITEM_BETTER_BIBTEX", title = "A paper", citationKey = "smith_2020_deep"))

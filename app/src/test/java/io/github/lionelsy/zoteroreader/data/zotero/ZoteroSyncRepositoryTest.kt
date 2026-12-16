@@ -109,7 +109,8 @@ class ZoteroSyncRepositoryTest {
 
     private fun createRepository(
         client: OkHttpClient = OkHttpClient(),
-        onSyncCompleted: (suspend () -> Unit)? = null
+        onSyncCompleted: (suspend () -> Unit)? = null,
+        topFirstEnabled: Boolean = false
     ): ZoteroSyncRepository = ZoteroSyncRepository(
         libraryDao = dao,
         prefs = prefs,
@@ -117,6 +118,7 @@ class ZoteroSyncRepositoryTest {
         baseUrl = server.url("/").toString(),
         clock = { fakeNow },
         onSyncCompleted = onSyncCompleted,
+        topFirstEnabled = topFirstEnabled,
         strings = strings
     )
 
@@ -2666,6 +2668,121 @@ class ZoteroSyncRepositoryTest {
         )
     }
 
+    @Test
+    fun syncLibrary_topFirstPrefetchIgnoresMalformedRecordAndLeavesItToTheAuthoritativeBatches() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_TOP_FIRST"
+        prefs.zoteroUserId = "123456"
+        val healthyKeys = (1..499).map { "ITEM" + it.toString().padStart(4, '0') }
+        val versionsJson = buildString {
+            append("{\"BROKEN1\":10")
+            for (key in healthyKeys) append(",\"$key\":100")
+            append("}")
+        }
+        val firstTopPageBody = buildString {
+            append("[{\"key\":\"BROKEN1\",\"version\":10}")
+            for (key in healthyKeys.take(99)) append(",").append(minimalItemJson(key, 100))
+            append("]")
+        }
+        val secondTopPageBody = "[${minimalItemJson("ITEM0100", 100)}]"
+        val topRequests = CopyOnWriteArrayList<RecordedRequest>()
+        val batchKeyLists = CopyOnWriteArrayList<List<String>>()
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl
+                val path = url?.encodedPath.orEmpty()
+                return when {
+                    path.endsWith("/collections") -> jsonResponse(100, "[]")
+                    path.endsWith("/deleted") -> emptyDeletedResponse(100)
+                    path.endsWith("/items/top") -> {
+                        topRequests.add(request)
+                        when (url?.queryParameter("start")) {
+                            "0" -> jsonResponse(100, firstTopPageBody)
+                                .addHeader("Total-Results", "101")
+                            "100" -> jsonResponse(100, secondTopPageBody)
+                                .addHeader("Total-Results", "101")
+                            else -> jsonResponse(100, "[]")
+                                .addHeader("Total-Results", "101")
+                        }
+                    }
+                    path.endsWith("/items") -> {
+                        if (url?.queryParameter("format") == "versions") {
+                            jsonResponse(100, versionsJson)
+                        } else {
+                            val itemKeys = url?.queryParameter("itemKey").orEmpty()
+                            if (itemKeys.isEmpty()) {
+                                MockResponse().setResponseCode(400).setBody("unexpected item request")
+                            } else {
+                                val keys = itemKeys.split(",")
+                                batchKeyLists.add(keys)
+                                val body = keys.joinToString(prefix = "[", postfix = "]") { key ->
+                                    if (key == "BROKEN1") {
+                                        """{"key":"BROKEN1","version":10}"""
+                                    } else {
+                                        minimalItemJson(key, 100)
+                                    }
+                                }
+                                jsonResponse(100, body)
+                            }
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(400)
+                        .setBody("unexpected request: ${request.path}")
+                }
+            }
+        }
+
+        val repo = createRepository(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            topFirstEnabled = true
+        )
+        repo.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+
+        val outcome = repo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
+
+        // The prefetch ran and advanced its offset by the raw element count, including the failed
+        // record: using parsed.items.size would have requested start=99 instead of start=100.
+        assertEquals(listOf("0", "100"), topRequests.map { it.requestUrl?.queryParameter("start") })
+        for (request in topRequests) {
+            assertEquals("0", request.requestUrl?.queryParameter("since"))
+            assertEquals("100", request.requestUrl?.queryParameter("limit"))
+            assertEquals("1", request.requestUrl?.queryParameter("includeTrashed"))
+        }
+
+        // The prefetch persists only healthy siblings from each page and keeps paging after the
+        // malformed record; then the authoritative loop persists one batch per 50-key chunk.
+        assertEquals(12, dao.persistedItemKeyBatches.size)
+        assertEquals(healthyKeys.take(99), dao.persistedItemKeyBatches[0])
+        assertEquals(listOf("ITEM0100"), dao.persistedItemKeyBatches[1])
+        assertFalse(dao.persistedItemKeyBatches[0].contains("BROKEN1"))
+
+        // The authoritative loop re-fetches every key from the version list, including BROKEN1.
+        assertEquals(10, batchKeyLists.size)
+        assertTrue(batchKeyLists.all { it.size == 50 })
+        assertEquals(500, batchKeyLists.flatten().size)
+        assertEquals(setOf("BROKEN1") + healthyKeys.toSet(), batchKeyLists.flatten().toSet())
+        assertTrue(
+            "the malformed key is fetched again by the authoritative loop",
+            batchKeyLists.first().contains("BROKEN1")
+        )
+
+        assertEquals(500, outcome.changedTotal)
+        assertEquals(500, outcome.processedCount)
+        assertEquals(499, outcome.papersChanged)
+        assertEquals(0, outcome.skippedParseCount)
+        // The malformed record's version 10 holds the watermark at 9 on its first failure, and
+        // the failure is counted once by the authoritative batch: the prefetch neither advanced
+        // the checkpoint nor counted a skip.
+        assertEquals(9L, outcome.toVersion)
+        assertEquals(9L, dao.getSyncState()!!.libraryVersion)
+        assertEquals(499, dao.items.size)
+        assertFalse(dao.items.containsKey("BROKEN1"))
+        assertEquals(mapOf("BROKEN1" to 1), prefs.parseFailureCounts)
+        val progress = repo.syncProgress.value
+        assertEquals(SyncStage.COMPLETED, progress.stage)
+        assertEquals(0, progress.skippedParseCount)
+    }
+
     // -------------------------------------------------------------------------
     // Full-sync self-heal & cancellation — a retry must not report false success
     // -------------------------------------------------------------------------
@@ -3790,6 +3907,7 @@ class ZoteroSyncRepositoryTest {
         val bilingualPairs = LinkedHashMap<String, BilingualPairEntity>()
         val annotations = LinkedHashMap<String, AnnotationEntity>()
         val ftsEntries = mutableListOf<ItemFtsEntity>()
+        val persistedItemKeyBatches = CopyOnWriteArrayList<List<String>>()
         var syncState: SyncStateEntity? = null
         var getAllActiveItemsCalls: Int = 0
         var getAllActiveNotesCalls: Int = 0
@@ -4365,10 +4483,31 @@ class ZoteroSyncRepositoryTest {
             items.keys.toList().forEach { refreshItemAttachmentFlags(it) }
         }
 
-        // The real `refreshAttachmentFlagsForItems` / `rebuildFtsIndexForItems` /
-        // `persistSyncBatchAndMaintainDerivedState` implementations are inherited from
-        // [LibraryDao] so the incremental-vs-full FTS equivalence test exercises real code;
-        // only their abstract primitives are faked below.
+        // The real `refreshAttachmentFlagsForItems` / `rebuildFtsIndexForItems`
+        // implementations are inherited from [LibraryDao] so the incremental-vs-full FTS
+        // equivalence test exercises real code; only their abstract primitives are faked below.
+        // `persistSyncBatchAndMaintainDerivedState` runs the inherited implementation after
+        // recording which item keys each batch persisted.
+        override suspend fun persistSyncBatchAndMaintainDerivedState(
+            items: List<ItemEntity>,
+            itemKeysForRelations: List<String>,
+            collectionRefs: List<ItemCollectionCrossRef>,
+            tags: List<ItemTagEntity>,
+            attachments: List<AttachmentEntity>,
+            notes: List<NoteEntity>,
+            annotations: List<AnnotationEntity>
+        ): List<String> {
+            persistedItemKeyBatches.add(items.map { it.key })
+            return super.persistSyncBatchAndMaintainDerivedState(
+                items = items,
+                itemKeysForRelations = itemKeysForRelations,
+                collectionRefs = collectionRefs,
+                tags = tags,
+                attachments = attachments,
+                notes = notes,
+                annotations = annotations
+            )
+        }
 
         override suspend fun deleteFtsEntriesForItemsChunk(itemKeys: List<String>) {
             require(itemKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${itemKeys.size}" }
