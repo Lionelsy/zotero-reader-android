@@ -145,6 +145,8 @@ object SyncCopy {
         val current = UiCopy.formatCount(progress.currentCount)
         val total = UiCopy.formatCount(progress.totalCount)
         val replayed = progress.replayedDuplicateCount.coerceAtLeast(0)
+        val effectiveCurrentCount = (progress.currentCount - replayed).coerceAtLeast(0)
+        val effectiveCurrent = UiCopy.formatCount(effectiveCurrentCount)
         val effectiveTotalCount = (progress.totalCount - replayed).coerceAtLeast(0)
         val effectiveTotal = UiCopy.formatCount(effectiveTotalCount)
         val pendingSuffix = pendingParseSuffix(progress, strings)
@@ -189,13 +191,13 @@ object SyncCopy {
                 effectiveTotalCount <= 0 -> strings[R.string.sidebar_sync_copy_checking_updates]
                 !hasSyncedBefore -> strings.format(
                     R.string.sidebar_sync_copy_first_sync_progress,
-                    current,
+                    effectiveCurrent,
                     effectiveTotal
                 ) + deletionSuffix(progress, strings) + pendingSuffix
                 progress.isFullSync || fullSyncRequested ->
                     strings.format(
                         R.string.sidebar_sync_copy_full_sync_progress,
-                        current,
+                        effectiveCurrent,
                         effectiveTotal
                     ) + deletionSuffix(progress, strings) + pendingSuffix
                 else -> {
@@ -205,7 +207,7 @@ object SyncCopy {
                         effectiveTotalCount,
                         effectiveTotal,
                         breakdown,
-                        current
+                        effectiveCurrent
                     ) + deletionSuffix(progress, strings) + pendingSuffix
                 }
             }

@@ -241,7 +241,7 @@ class SyncCopyTest {
         val progress = SyncProgress(
             isRunning = true,
             stage = SyncStage.FETCHING_ITEMS,
-            currentCount = 2,
+            currentCount = 6,
             totalCount = 7,
             papersChanged = 2,
             notesChanged = 1,
@@ -255,6 +255,61 @@ class SyncCopyTest {
         assertEquals(
             "Syncing 3 changes (Papers 2 · Notes 1) · 2 / 3 processed",
             SyncCopy.progressLine(progress, strings = english)
+        )
+    }
+
+    @Test
+    fun progressLine_subtractsReplayedDuplicatesFromProcessedCount() {
+        val english = EnglishTestStrings()
+        val progress = SyncProgress(
+            isRunning = true,
+            stage = SyncStage.FETCHING_ITEMS,
+            currentCount = 2,
+            totalCount = 2,
+            papersChanged = 1,
+            pendingParseCount = 1,
+            replayedDuplicateCount = 1
+        )
+
+        assertEquals(
+            "正在同步 1 处变更（论文 1） · 已处理 1 / 1，另有 1 条记录解析失败，将在下次同步重试",
+            SyncCopy.progressLine(progress, strings = strings)
+        )
+        assertEquals(
+            "Syncing 1 change (Papers 1) · 1 / 1 processed, " +
+                "1 record failed to parse and will be retried on the next sync",
+            SyncCopy.progressLine(progress, strings = english)
+        )
+    }
+
+    @Test
+    fun progressLine_subtractsReplayedDuplicatesFromFirstAndFullSyncProcessedCount() {
+        val english = EnglishTestStrings()
+        val replayed = SyncProgress(
+            isRunning = true,
+            stage = SyncStage.FETCHING_ITEMS,
+            currentCount = 4,
+            totalCount = 5,
+            replayedDuplicateCount = 2
+        )
+
+        assertEquals(
+            "首次同步 · 已处理 2 / 3 条",
+            SyncCopy.progressLine(replayed, hasSyncedBefore = false, strings = strings)
+        )
+        assertEquals(
+            "First sync · 2 / 3 processed",
+            SyncCopy.progressLine(replayed, hasSyncedBefore = false, strings = english)
+        )
+
+        val full = replayed.copy(isFullSync = true)
+        assertEquals(
+            "正在重新拉取整个文库 · 已处理 2 / 3 条",
+            SyncCopy.progressLine(full, strings = strings)
+        )
+        assertEquals(
+            "Re-fetching the entire library · 2 / 3 processed",
+            SyncCopy.progressLine(full, strings = english)
         )
     }
 

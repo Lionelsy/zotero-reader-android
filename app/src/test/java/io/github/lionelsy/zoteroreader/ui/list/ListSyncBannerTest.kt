@@ -120,7 +120,7 @@ class ListSyncBannerTest {
             SyncProgress(
                 isRunning = true,
                 stage = SyncStage.FETCHING_ITEMS,
-                currentCount = 2,
+                currentCount = 6,
                 totalCount = 7,
                 papersChanged = 2,
                 notesChanged = 1,
@@ -131,6 +131,24 @@ class ListSyncBannerTest {
         )
 
         assertEquals("正在同步 3 处变更（论文 2 · 笔记 1） · 已处理 2 / 3", banner.text)
+    }
+
+    @Test
+    fun runningItemStageDoesNotShowProcessedAboveEffectiveTotal() {
+        val banner = resolveListSyncBanner(
+            SyncProgress(
+                isRunning = true,
+                stage = SyncStage.FETCHING_ITEMS,
+                currentCount = 2,
+                totalCount = 2,
+                papersChanged = 1,
+                replayedDuplicateCount = 1
+            ),
+            hasSyncedBefore = true,
+            strings = strings
+        )
+
+        assertEquals("正在同步 1 处变更（论文 1） · 已处理 1 / 1", banner.text)
     }
 
     @Test
