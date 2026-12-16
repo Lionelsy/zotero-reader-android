@@ -34,6 +34,7 @@ import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadQuiescer
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadStateSynchronizer
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
 import io.github.lionelsy.zoteroreader.data.onedrive.GraphUnauthorizedException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorAttachmentMissingException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorCopyMismatchException
@@ -1815,6 +1816,8 @@ class MainViewModel(
     val syncProgress: StateFlow<SyncProgress> = deps.zoteroSync.syncProgress
     val oneDriveAccount: StateFlow<OneDriveAccountInfo> = deps.oneDriveAuth.accountState
     val downloadStates: StateFlow<Map<String, DownloadState>> = deps.oneDriveFiles.downloadStates
+    val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>> =
+        downloadWaitNoticesOf(deps.oneDriveFiles)
 
     /**
      * Boolean sync gate used to `sample` the list projections only while a sync is running, so a

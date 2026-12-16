@@ -111,6 +111,7 @@ import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.ui.AdaptiveLayoutPolicy
@@ -126,6 +127,7 @@ import io.github.lionelsy.zoteroreader.ui.pdf.pdfDisplayFilename
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationPageIndex
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveBilingualPair
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
+import io.github.lionelsy.zoteroreader.ui.resolveDownloadWaitLabel
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiTerms
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
@@ -174,6 +176,7 @@ fun ItemDetailPane(
      * the only evidence for "已离线"; a `DownloadState.Cached` or a non-null DB path alone is not.
      */
     offlineAttachmentKeys: Set<String> = emptySet(),
+    downloadWaitNotices: Map<String, DownloadWaitNotice> = emptyMap(),
     onOpenSettings: (() -> Unit)? = null,
     detailListState: LazyListState = rememberLazyListState(),
     onOpenAnnotationInPdf: ((annotation: AnnotationEntity, pageIndex: Int) -> Unit)? = null,
@@ -611,6 +614,7 @@ fun ItemDetailPane(
                         pdfAttachments = pdfAttachments,
                         bilingualPair = effectiveBilingualPair,
                         downloadStates = downloadStates,
+                        downloadWaitNotices = downloadWaitNotices,
                         isOneDriveReady = isOneDriveReady,
                         offlineAttachmentKeys = offlineAttachmentKeys,
                         onOpenSettings = onOpenSettings,
@@ -1374,6 +1378,7 @@ private fun PdfAttachmentsSection(
     pdfAttachments: List<AttachmentEntity>,
     bilingualPair: BilingualPairEntity? = null,
     downloadStates: Map<String, DownloadState>,
+    downloadWaitNotices: Map<String, DownloadWaitNotice> = emptyMap(),
     isOneDriveReady: Boolean = true,
     offlineAttachmentKeys: Set<String> = emptySet(),
     onOpenSettings: (() -> Unit)? = null,
@@ -1485,6 +1490,7 @@ private fun PdfAttachmentsSection(
                         else -> null
                     },
                     downloadState = downloadStates[attachment.key] ?: DownloadState.Idle,
+                    downloadWaitNotice = downloadWaitNotices[attachment.key],
                     isOneDriveReady = isOneDriveReady,
                     isOffline = attachment.key in offlineAttachmentKeys,
                     onOpenSettings = onOpenSettings,
@@ -1513,6 +1519,7 @@ private fun PdfAttachmentCard(
     /** Original / translation role in the effective pair; null for every other PDF. */
     pairSide: PdfPairSide? = null,
     downloadState: DownloadState,
+    downloadWaitNotice: DownloadWaitNotice? = null,
     isOneDriveReady: Boolean = true,
     isOffline: Boolean,
     onOpenSettings: (() -> Unit)? = null,
@@ -1948,9 +1955,13 @@ private fun PdfAttachmentCard(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            val sizeLabel = if (dl.totalBytes > 0L) {
+                            val sizeLabel = resolveDownloadWaitLabel(
+                                downloadState,
+                                downloadWaitNotice,
+                                strings
+                            ) ?: if (dl.totalBytes > 0L) {
                                 stringResource(
                                     R.string.reader_item_detail_downloading_total,
                                     formatBytes(dl.bytesRead),
@@ -1965,7 +1976,8 @@ private fun PdfAttachmentCard(
                             Text(
                                 text = sizeLabel,
                                 style = MaterialTheme.typography.labelSmall.tabular(),
-                                color = colors.primary
+                                color = colors.primary,
+                                modifier = Modifier.weight(1f)
                             )
                             val cancelDownloadDescription =
                                 stringResource(R.string.reader_item_detail_cancel_download)

@@ -83,13 +83,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
 import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteLoading
 import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteReader
 import io.github.lionelsy.zoteroreader.ui.detail.ItemDetailPane
-import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.list.ItemListPane
 import io.github.lionelsy.zoteroreader.ui.reader.EmbeddedPdfReaderScreen
 import io.github.lionelsy.zoteroreader.ui.settings.LocalFolderPickerResult
@@ -834,6 +834,7 @@ fun MainScreen(
             )
             val detailsForSelection = paneState.details
             val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+            val downloadWaitNotices by viewModel.downloadWaitNotices.collectAsStateWithLifecycle()
             val selectedBilingualPair by viewModel.selectedBilingualPair.collectAsStateWithLifecycle()
             val oneDriveAccount by viewModel.oneDriveAccount.collectAsStateWithLifecycle()
             // Mirror the list pane's first-run gate so the detail pane does not tell the user to
@@ -862,6 +863,7 @@ fun MainScreen(
             ItemDetailPane(
                 itemDetails = detailsForSelection,
                 downloadStates = downloadStates,
+                downloadWaitNotices = downloadWaitNotices,
                 showAutoTags = settings.showAutoTags,
                 showBackButton = showBack,
                 onBack = { viewModel.selectItem(null) },
@@ -1233,6 +1235,7 @@ fun MainScreen(
                 modifier = Modifier.fillMaxSize()
             ) {
                 val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+                val downloadWaitNotices by viewModel.downloadWaitNotices.collectAsStateWithLifecycle()
 
                 val callbacks = remember(pdfState.session.itemKey, pdfState.session.itemTitle) {
                     PdfReaderUiCallbacks(
@@ -1283,6 +1286,7 @@ fun MainScreen(
                     }
                     if (switchingTarget != null) {
                         val dlState = downloadStates[switchingTarget.targetAttachment.key]
+                        val waitNotice = downloadWaitNotices[switchingTarget.targetAttachment.key]
                         val overlayTopPadding = if (isExpandedScreen && !pdfState.session.showSplitNotes) {
                             68.dp
                         } else {
@@ -1293,6 +1297,7 @@ fun MainScreen(
                                 .ifBlank { switchingTarget.targetAttachment.title }
                                 .ifBlank { strings[R.string.viewmodel_pdf_switch_unnamed_target] },
                             downloadState = dlState,
+                            waitNotice = waitNotice,
                             fromLocalFolder = switchingTarget.fromLocalFolder,
                             onCancel = viewModel::cancelPdfAttachmentSwitch,
                             modifier = Modifier
@@ -1464,6 +1469,7 @@ private fun OverlayAccessibilityBoundary(
 private fun PdfSwitchDownloadOverlay(
     targetLabel: String,
     downloadState: DownloadState?,
+    waitNotice: DownloadWaitNotice?,
     fromLocalFolder: Boolean,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
@@ -1471,7 +1477,6 @@ private fun PdfSwitchDownloadOverlay(
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
-    val dl = downloadState as? DownloadState.Downloading
 
     Surface(
         modifier = modifier.widthIn(max = 360.dp),
@@ -1490,25 +1495,26 @@ private fun PdfSwitchDownloadOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                val statusText = if (dl != null && dl.totalBytes > 0L) {
-                    strings.format(
-                        R.string.viewmodel_pdf_switch_downloading_total,
-                        targetLabel,
-                        formatBytes(dl.bytesRead),
-                        formatBytes(dl.totalBytes)
-                    )
-                } else if (dl != null) {
-                    strings.format(
-                        R.string.viewmodel_pdf_switch_downloading,
-                        targetLabel,
-                        formatBytes(dl.bytesRead)
+                val statusText = if (waitNotice != null || downloadState is DownloadState.Downloading) {
+                    pdfSwitchDownloadStatusText(
+                        targetLabel = targetLabel,
+                        downloadState = downloadState,
+                        waitNotice = waitNotice,
+                        fromLocalFolder = fromLocalFolder,
+                        strings = strings
                     )
                 } else if (fromLocalFolder) {
                     // A configured local folder is tried before Graph; do not describe that read
                     // as a OneDrive transfer.
                     strings.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel)
                 } else {
-                    strings.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel)
+                    pdfSwitchDownloadStatusText(
+                        targetLabel = targetLabel,
+                        downloadState = downloadState,
+                        waitNotice = waitNotice,
+                        fromLocalFolder = fromLocalFolder,
+                        strings = strings
+                    )
                 }
                 Text(
                     text = statusText,

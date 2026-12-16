@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.ui
 
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNoticeSource
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
@@ -12,13 +13,20 @@ import kotlinx.coroutines.flow.StateFlow
 internal fun downloadWaitNoticesOf(
     files: OneDriveFileService
 ): StateFlow<Map<String, DownloadWaitNotice>> =
-    MutableStateFlow<Map<String, DownloadWaitNotice>>(emptyMap())
+    (files as? DownloadWaitNoticeSource)?.downloadWaitNotices
+        ?: MutableStateFlow<Map<String, DownloadWaitNotice>>(emptyMap())
 
 internal fun resolveDownloadWaitLabel(
     downloadState: DownloadState?,
     waitNotice: DownloadWaitNotice?,
     strings: AppStrings
-): String? = null
+): String? {
+    if (waitNotice == null) return null
+    // A missing snapshot (null) may simply mean the state flow has not emitted yet; terminal
+    // states must not keep showing a stale wait notice after the download finished or failed.
+    val stillWaiting = downloadState == null || downloadState is DownloadState.Downloading
+    return if (stillWaiting) waitNotice.label(strings) else null
+}
 
 internal fun pdfSwitchDownloadStatusText(
     targetLabel: String,
@@ -27,6 +35,7 @@ internal fun pdfSwitchDownloadStatusText(
     fromLocalFolder: Boolean,
     strings: AppStrings
 ): String {
+    if (waitNotice != null) return waitNotice.label(strings)
     val dl = downloadState as? DownloadState.Downloading
     return if (dl != null && dl.totalBytes > 0L) {
         strings.format(

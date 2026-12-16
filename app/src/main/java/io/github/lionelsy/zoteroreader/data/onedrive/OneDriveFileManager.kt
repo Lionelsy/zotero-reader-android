@@ -1424,7 +1424,7 @@ class OneDriveFileManager internal constructor(
     unverifiedCopyDirOverride: File? = null
 ) : OneDriveFileService, DownloadQuiescer, ScopedDownloadCanceller, AttachmentResolutionProvenance,
     BudgetedPrefetchFileResolver, DownloadStateSynchronizer, CachedDigestMemoInvalidator,
-    UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource {
+    UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource, DownloadWaitNoticeSource {
 
     constructor(
         context: Context,
@@ -1506,7 +1506,7 @@ class OneDriveFileManager internal constructor(
      * Entries are cleared as soon as the download publishes a terminal state or the wait ends.
      */
     private val _downloadWaitNotices = MutableStateFlow<Map<String, DownloadWaitNotice>>(emptyMap())
-    val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>> =
+    override val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>> =
         _downloadWaitNotices.asStateFlow()
 
     private val _cacheNotices = MutableStateFlow<List<CacheNotice>>(emptyList())
