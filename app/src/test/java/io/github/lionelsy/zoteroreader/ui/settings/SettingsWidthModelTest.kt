@@ -115,6 +115,26 @@ class SettingsWidthModelTest {
     }
 
     @Test
+    fun chineseCacheLimitSegmentsKeepFortyEightDpOnAThreeTwentyPhone() {
+        // A 320dp phone leaves 320 - 2*18 (list) - 2*16 (card) - 2*3 (picker) = 246dp.
+        val pickerInnerWidthDp = 246f
+        val chineseColumns = cacheLimitColumnCount(pickerInnerWidthDp, unlimitedZh)
+        val chineseWidth = cacheLimitOptionWidthDp(pickerInnerWidthDp, chineseColumns)
+        assertTrue(
+            "Chinese segments must clear the 48dp touch target on a 320dp phone; " +
+                "$chineseColumns columns leave ${chineseWidth}dp",
+            chineseWidth >= 48f
+        )
+        val englishColumns = cacheLimitColumnCount(pickerInnerWidthDp, unlimitedEn)
+        val englishWidth = cacheLimitOptionWidthDp(pickerInnerWidthDp, englishColumns)
+        assertTrue(
+            "English segments must clear the 48dp touch target on a 320dp phone; " +
+                "$englishColumns columns leave ${englishWidth}dp",
+            englishWidth >= 48f
+        )
+    }
+
+    @Test
     fun theRowOfOptionsNeverOverflowsItsWidth() {
         for (columns in 5 downTo 1) {
             val total = columns * cacheLimitOptionWidthDp(cachePickerInnerWidthDp, columns) +

@@ -170,7 +170,7 @@ class PdfAccessibilityContractTest {
     @Test
     fun attachmentSelectionExposesTheCurrentAttachment() {
         val viewer = source("ui/pdf/PdfViewerScreen.kt")
-        val capsule = blockAfter(viewer, "private fun CapsuleSegment(")
+        val capsule = blockAfter(viewer, "internal fun CapsuleSegment(")
         val viewerPicker = blockAfter(viewer, "if (pdfPickerEntries.size > 1) {")
 
         assertTrue(
@@ -201,8 +201,8 @@ class PdfAccessibilityContractTest {
     @Test
     fun splitPaneTabsExposeTheirSelectedState() {
         val viewer = source("ui/pdf/PdfViewerScreen.kt")
-        val tabs = blockAfter(viewer, "private fun SplitPaneTabChip(")
-        val toggles = blockAfter(viewer, "private fun ToolbarModeToggleButton(")
+        val tabs = blockAfter(viewer, "internal fun SplitPaneTabChip(")
+        val toggles = blockAfter(viewer, "internal fun ToolbarModeToggleButton(")
         val overflow = blockAfter(viewer, "private fun PdfTopOverlayBar(", maxChars = 20_000)
 
         assertTrue(

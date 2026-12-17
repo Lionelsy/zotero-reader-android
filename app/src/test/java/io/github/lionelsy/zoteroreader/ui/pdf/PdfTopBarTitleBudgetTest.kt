@@ -288,7 +288,7 @@ class PdfTopBarTitleBudgetTest {
         assertTrue(bar.contains("Spacer(modifier = Modifier.width(PdfTopBarTwoPageToggleSpacer))"))
         assertTrue(bar.contains("Spacer(modifier = Modifier.width(PdfTopBarNotesToggleSpacer))"))
 
-        val capsule = blockBetween("private fun BilingualCapsuleSwitcher(", "private fun ToolbarModeToggleButton(")
+        val capsule = blockBetween("private fun BilingualCapsuleSwitcher(", "internal fun ToolbarModeToggleButton(")
         assertTrue(capsule.contains("BorderStroke(") && capsule.contains("PdfTopBarCapsuleBorder,"))
         assertTrue(capsule.contains("Modifier.padding(PdfTopBarCapsulePadding)"))
         assertFalse("the literal must move into the shared constant", capsule.contains("padding(3.dp)"))
@@ -301,7 +301,7 @@ class PdfTopBarTitleBudgetTest {
                 capsule.contains("Arrangement.spacedBy(PdfTopBarCapsuleSpinnerGap)")
         )
 
-        val toggle = blockBetween("private fun ToolbarModeToggleButton(", "private fun PdfBottomScrubberBar(")
+        val toggle = blockBetween("internal fun ToolbarModeToggleButton(", "private fun PdfBottomScrubberBar(")
         assertTrue(toggle.contains("horizontal = PdfTopBarToggleHorizontalPadding"))
         assertTrue(toggle.contains("vertical = 8.dp"))
         assertTrue(toggle.contains("Arrangement.spacedBy(PdfTopBarToggleLabelGap)"))

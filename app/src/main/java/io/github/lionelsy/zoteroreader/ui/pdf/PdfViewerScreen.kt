@@ -2277,7 +2277,7 @@ private fun BilingualCapsuleSwitcher(
 }
 
 @Composable
-private fun CapsuleSegment(
+internal fun CapsuleSegment(
     label: String,
     selected: Boolean,
     isLoading: Boolean,
@@ -2334,7 +2334,7 @@ private fun CapsuleSegment(
 }
 
 @Composable
-private fun ToolbarModeToggleButton(
+internal fun ToolbarModeToggleButton(
     active: Boolean,
     icon: ImageVector,
     label: String?,
@@ -3400,7 +3400,7 @@ private fun DefaultSplitStudyNotesPane(
 }
 
 @Composable
-private fun SplitPaneTabChip(
+internal fun SplitPaneTabChip(
     label: String,
     selected: Boolean,
     nightInvert: Boolean,

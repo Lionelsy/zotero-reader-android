@@ -1,8 +1,14 @@
 package io.github.lionelsy.zoteroreader.ui.sidebar
 
+import android.content.Context
+import android.content.res.Configuration
+import android.os.LocaleList
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -17,6 +23,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -29,6 +36,7 @@ import io.github.lionelsy.zoteroreader.ui.CollectionTreeNode
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.SidebarCounts
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import java.util.Locale
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -58,6 +66,19 @@ class SidebarAccessibilityUiTest {
         ApplicationProvider.getApplicationContext<ZoteroOdApplication>()
 
     private fun text(resId: Int): String = app.getString(resId)
+
+    /**
+     * The Chinese labels are the narrowest ones, so the tag-mode segment must keep its 48dp
+     * width under a Chinese context regardless of the device locale the suite runs on.
+     */
+    private val chineseContext: Context by lazy {
+        val configuration = Configuration(app.resources.configuration).apply {
+            setLocales(LocaleList(Locale.SIMPLIFIED_CHINESE))
+        }
+        app.createConfigurationContext(configuration)
+    }
+
+    private fun chineseText(resId: Int): String = chineseContext.getString(resId)
 
     /**
      * The tag section is the last one in the sidebar's lazy list. On a short window its rows are
@@ -185,10 +206,69 @@ class SidebarAccessibilityUiTest {
 
         composeRule
             .onNodeWithText(text(R.string.sidebar_library_tag_mode_manual))
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        composeRule
+            .onNodeWithText(text(R.string.sidebar_library_tag_mode_manual_and_automatic))
+            .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
         composeRule
             .onNodeWithText("attention")
+            .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
+    }
+
+    @Test
+    fun theChineseTagModeSegmentsClearTheMinimumTouchTarget() {
+        composeRule.setContent {
+            val density = LocalDensity.current
+            CompositionLocalProvider(
+                LocalContext provides chineseContext,
+                LocalDensity provides Density(density.density, fontScale = 1f)
+            ) {
+                Sidebar(activeFilter = NavigationFilter.AllItems, showAutoTags = false)
+            }
+        }
+
+        reveal(hasText(chineseText(R.string.sidebar_library_tag_mode_manual)))
+
+        for (resId in intArrayOf(
+            R.string.sidebar_library_tag_mode_manual,
+            R.string.sidebar_library_tag_mode_manual_and_automatic
+        )) {
+            composeRule
+                .onNodeWithText(chineseText(resId))
+                .assertWidthIsAtLeast(48.dp)
+                .assertHeightIsAtLeast(48.dp)
+        }
+    }
+
+    @Test
+    fun theQuickViewRowsClearTheMinimumTouchTarget() {
+        composeRule.setContent {
+            val density = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density.density, fontScale = 1f)
+            ) {
+                Sidebar(activeFilter = NavigationFilter.AllItems)
+            }
+        }
+
+        val labels = intArrayOf(
+            R.string.sidebar_library_nav_all_items,
+            R.string.sidebar_library_nav_unread,
+            R.string.sidebar_library_nav_recently_read,
+            R.string.sidebar_library_nav_cached_offline,
+            R.string.sidebar_library_nav_all_notes
+        )
+        for (resId in labels) {
+            val label = text(resId)
+            reveal(hasText(label))
+            composeRule
+                .onNodeWithText(label)
+                .assertWidthIsAtLeast(48.dp)
+                .assertHeightIsAtLeast(48.dp)
+        }
     }
 
     @Test
