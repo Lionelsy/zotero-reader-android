@@ -74,6 +74,7 @@ import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import io.github.lionelsy.zoteroreader.ui.theme.resolveNotePalette
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
@@ -1315,21 +1316,17 @@ internal fun buildEditorialNoteHtml(
     val languageTag = normalizeNoteLanguageTag(documentLanguage)
         ?: resolveNoteDocumentLanguage(sanitizedContent, systemLocale)
 
-    val bg = when {
-        isDarkTheme && usePaperBackground -> "#15181E"
-        isDarkTheme -> "#171A20"
-        usePaperBackground -> "#FFFEFB"
-        else -> "#FFFFFF"
-    }
-    val textPrimary = if (isDarkTheme) "#E7EAF0" else "#181A1F"
-    val textSecondary = if (isDarkTheme) "#949CA9" else "#5D6470"
-    val accent = if (isDarkTheme) "#6B9BFF" else "#1E40AF"
-    val border = if (isDarkTheme) "#2B303B" else "#E6E2D8"
-    val quoteBg = if (isDarkTheme) "#1C2028" else "#F6F4EE"
-    val codeBg = if (isDarkTheme) "#20242C" else "#F3F1EC"
-    val tableHeaderBg = if (isDarkTheme) "#1F242E" else "#F4F2EC"
-    val markBg = if (isDarkTheme) "#423415" else "#FEF3C7"
-    val markColor = if (isDarkTheme) "#FDE68A" else "#78350F"
+    val notePalette = resolveNotePalette(isDarkTheme)
+    val bg = notePalette.backgroundColorCss(usePaperBackground)
+    val textPrimary = notePalette.textPrimaryCss
+    val textSecondary = notePalette.textSecondaryCss
+    val accent = notePalette.accentCss
+    val border = notePalette.borderCss
+    val quoteBg = notePalette.quoteBackgroundCss
+    val codeBg = notePalette.codeBackgroundCss
+    val tableHeaderBg = notePalette.tableHeaderBackgroundCss
+    val markBg = notePalette.markBackgroundCss
+    val markColor = notePalette.markTextCss
 
     val baseFontSize = if (isCompactPreview) "14.5px" else "16px"
     val bodyPadding = if (isCompactPreview) "12px 14px 16px 14px" else "22px 22px 48px 22px"
