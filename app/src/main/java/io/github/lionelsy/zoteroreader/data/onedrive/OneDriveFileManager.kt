@@ -2760,16 +2760,21 @@ class OneDriveFileManager internal constructor(
             }
             onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN)
             if (operation.isCancelled || !currentCoroutineContext().isActive) {
-                // The clear or cancel raced this commit: remove the pointer and the staged copy,
-                // never leave a cache entry pointing at a file the wipe was supposed to delete.
-                // The rollback is non-cancellable so a suspended metadata write cannot drop it.
-                withContext(NonCancellable) {
-                    rollbackCommittedCachePointer(
-                        safeKey,
-                        targetFile.absolutePath,
-                        attachment.parentItemKey
-                    )
-                    cleanupFileQuietly(targetFile)
+                // A cancel raced this commit. Only a copy this call staged or replaced needs
+                // rolling back: remove its pointer and file, never leave a cache entry pointing
+                // at a file the wipe was supposed to delete. An already-fresh hit was valid
+                // before this call, so a cancel only skips the open and keeps that copy and its
+                // pointer. The rollback is non-cancellable so a suspended metadata write
+                // cannot drop it.
+                if (!alreadyFresh) {
+                    withContext(NonCancellable) {
+                        rollbackCommittedCachePointer(
+                            safeKey,
+                            targetFile.absolutePath,
+                            attachment.parentItemKey
+                        )
+                        cleanupFileQuietly(targetFile)
+                    }
                 }
                 throw DownloadCancelledException(safeKey)
             }
