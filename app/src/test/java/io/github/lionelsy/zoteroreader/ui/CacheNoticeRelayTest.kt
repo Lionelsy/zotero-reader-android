@@ -3,6 +3,7 @@ package io.github.lionelsy.zoteroreader.ui
 import io.github.lionelsy.zoteroreader.EnglishTestStrings
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.CacheNotice
 import io.github.lionelsy.zoteroreader.domain.CacheNoticeKind
 import io.github.lionelsy.zoteroreader.domain.CacheNoticeSource
@@ -15,8 +16,29 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+
+/** [AppStrings] test double whose active language can be switched while tests run. */
+internal class SwitchableAppStrings(english: Boolean = false) : AppStrings {
+    private var active: AppStrings =
+        if (english) EnglishTestStrings() else ResourceFileAppStrings()
+
+    fun useEnglish() {
+        active = EnglishTestStrings()
+    }
+
+    fun useChinese() {
+        active = ResourceFileAppStrings()
+    }
+
+    override fun get(id: Int): String = active[id]
+
+    override fun format(id: Int, vararg args: Any?): String = active.format(id, *args)
+
+    override fun plural(id: Int, count: Int, vararg args: Any?): String = active.plural(id, count, *args)
+}
 
 /**
  * The bridge from pending cache notices to the snackbar queue: every notice is queued once before
@@ -149,5 +171,48 @@ class CacheNoticeRelayTest {
             }
         )
         assertEquals(listOf(1L, 2L), source.consumed)
+    }
+
+    @Test
+    fun aQueuedNoticeIsShownInTheLanguageActiveWhenItIsDisplayed() = runTest {
+        val source = FakeNoticeSource()
+        val queue = SnackbarQueue()
+        val language = SwitchableAppStrings()
+        backgroundScope.launch { relayCacheNotices(source, queue, language) }
+        runCurrent()
+
+        source.publish(
+            notice(1L, CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+            notice(2L, CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
+        )
+        runCurrent()
+
+        assertEquals(listOf(1L, 2L), source.consumed)
+        val chinese = ResourceFileAppStrings()
+        val english = EnglishTestStrings()
+        val chineseMismatch = chinese[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
+        val chineseStale = chinese[R.string.data_onedrive_file_notice_opened_possibly_stale]
+        val englishMismatch = english[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
+        val englishStale = english[R.string.data_onedrive_file_notice_opened_possibly_stale]
+
+        val entries = queue.entries.value
+        assertEquals(
+            listOf(chineseMismatch, chineseStale),
+            entries.map { it.snackbar.message }
+        )
+        assertEquals(SnackbarTiming.SHORT, snackbarTiming(entries[0].snackbar))
+        assertEquals(SnackbarTiming.SHORT, snackbarTiming(entries[1].snackbar))
+
+        language.useEnglish()
+        val displayedInEnglish = entries.map { it.snackbar.message }
+        assertEquals(
+            "the queued notices follow the language active when they are shown",
+            listOf(englishMismatch, englishStale),
+            displayedInEnglish
+        )
+        assertNotEquals(chineseMismatch, displayedInEnglish[0])
+        assertNotEquals(chineseStale, displayedInEnglish[1])
+        assertEquals(SnackbarTiming.LONG, snackbarTiming(entries[0].snackbar))
+        assertEquals(SnackbarTiming.SHORT, snackbarTiming(entries[1].snackbar))
     }
 }
