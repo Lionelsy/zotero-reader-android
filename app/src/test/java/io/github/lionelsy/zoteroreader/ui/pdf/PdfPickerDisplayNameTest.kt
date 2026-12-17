@@ -1,5 +1,6 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
+import io.github.lionelsy.zoteroreader.EnglishTestStrings
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
@@ -36,6 +37,27 @@ class PdfPickerDisplayNameTest {
         assertEquals(
             setOf("1234 · Paper.pdf", "5678 · Paper.pdf"),
             entries.map { it.displayName }.toSet()
+        )
+    }
+
+    @Test
+    fun englishSameNamedAttachmentsKeepTheKeyPrefixAndFilenameOrder() {
+        val english = EnglishTestStrings()
+        val candidates = listOf(
+            pdfAttachment("ABCD1234", "Paper.pdf"),
+            pdfAttachment("WXYZ5678", "Paper.pdf")
+        )
+
+        assertEquals(
+            mapOf(
+                "ABCD1234" to "1234 · Paper.pdf",
+                "WXYZ5678" to "5678 · Paper.pdf"
+            ),
+            pdfDisplayNames(candidates, english)
+        )
+        assertEquals(
+            listOf("1234 · Paper.pdf", "5678 · Paper.pdf"),
+            buildPdfPickerEntries(null, candidates, strings = english).map { it.displayName }
         )
     }
 
