@@ -92,6 +92,14 @@ internal fun isSearchScopedToView(filter: NavigationFilter): Boolean = when (fil
 }
 
 /**
+ * Whether the list's search bar offers the "search the whole library" action. Every searched
+ * non-root view can widen to All Items, notes included; All Items itself is already the whole
+ * library and an empty term has nothing to widen.
+ */
+internal fun shouldOfferWholeLibraryAction(filter: NavigationFilter, query: String): Boolean =
+    query.isNotBlank() && filter != NavigationFilter.AllItems
+
+/**
  * The whole-library search hits that also belong to the view's own list, in search order.
  *
  * The view list only supplies membership: the rows stay the search rows, the first occurrence of

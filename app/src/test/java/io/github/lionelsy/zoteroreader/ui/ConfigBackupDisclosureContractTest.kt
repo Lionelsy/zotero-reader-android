@@ -5,12 +5,19 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
+import io.github.lionelsy.zoteroreader.ui.settings.CONFIG_BACKUP_WARNING_ICON_TAG
+import io.github.lionelsy.zoteroreader.ui.settings.CONFIG_BACKUP_WARNING_TAG
 import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupDisclosureCopy
+import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupExportChoice
+import io.github.lionelsy.zoteroreader.ui.settings.configBackupDialogCopy
+import io.github.lionelsy.zoteroreader.ui.settings.configBackupWarningPalette
+import io.github.lionelsy.zoteroreader.ui.theme.DarkStudyExtendedColors
+import io.github.lionelsy.zoteroreader.ui.theme.LightStudyExtendedColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * The configuration backup dialogs describe the file as what it is: a credential file. The copy
@@ -20,26 +27,11 @@ import java.io.File
  * it, as a warning, that the export dialog's progress choice starts checked, toggles from its
  * whole row and reaches the export, and that the reassuring half-sentence it replaces is gone.
  *
- * Source-level checks are used for the wiring only, because the dialogs are Compose and cannot be
- * rendered on a plain JVM.
+ * The dialog wiring itself is exercised by the instrumented `ConfigBackupDisclosureUiTest`.
  */
 class ConfigBackupDisclosureContractTest {
 
     private val strings = ResourceFileAppStrings()
-
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
-
-    private fun blockBetween(text: String, startMarker: String, endMarker: String): String {
-        val start = text.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = text.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return text.substring(start, end)
-    }
 
     /** The facts both dialogs have to agree on. */
     private val sharedFacts = listOf(
@@ -162,200 +154,67 @@ class ConfigBackupDisclosureContractTest {
             }
     }
 
-    /** A `stringResource(R.string.<name>)` call, allowing the named `id =` argument too. */
-    private fun resourceCall(name: String) =
-        Regex("""stringResource\(\s*(?:id\s*=\s*)?R\.string\.$name\s*\)""")
-
     @Test
-    fun bothDialogsOpenWithTheWarningBuiltFromTheSharedCopy() {
-        val settings = source("ui/settings/SettingsScreen.kt")
-        val dialog = blockBetween(
-            settings,
-            "mode?.takeIf { accountSwitch == null }?.let { currentMode ->",
-            "confirmButton = {"
-        )
+    fun configBackupDialogCopy_putsTheSharedWarningFirstForBothDialogs() {
+        val export = configBackupDialogCopy(isExport = true, strings = strings)
+        assertEquals(strings[R.string.settings_backup_warning_title_export], export.title)
+        assertEquals(strings[R.string.settings_backup_secret_facts_export], export.facts)
+        assertEquals(strings[R.string.settings_backup_advice_export], export.advice)
+        assertEquals(strings[R.string.settings_backup_details_export], export.body)
+        assertEquals(export.sections, listOf(export.title, export.facts, export.advice, export.body))
+        assertTrue("all four sections must be non-empty", export.sections.all { it.isNotBlank() })
 
-        // The warning comes first, ahead of the passphrase field, and on both paths. The export
-        // branch is found from the first warning call: the dialog title has its own `if (isExport)`
-        // block and must not be mistaken for it.
-        val firstWarning = dialog.indexOf("ConfigBackupSecretWarning(")
-        assertTrue("missing ConfigBackupSecretWarning call", firstWarning >= 0)
-        val exportBranch = dialog.substring(
-            dialog.lastIndexOf("if (isExport) {", firstWarning),
-            dialog.indexOf("} else {", firstWarning)
-        )
-        // Everything from the export warning's last line up to the confirm button is the import side.
-        val importBranch = dialog.substring(
-            dialog.indexOf("advice = stringResource(R.string.settings_backup_advice_export)")
-        )
-        assertEquals(2, Regex("""ConfigBackupSecretWarning\(""").findAll(dialog).count())
-        assertTrue(
-            "export warning title, facts and advice",
-            resourceCall("settings_backup_warning_title_export").containsMatchIn(exportBranch) &&
-                resourceCall("settings_backup_secret_facts_export").containsMatchIn(exportBranch) &&
-                resourceCall("settings_backup_advice_export").containsMatchIn(exportBranch)
-        )
-        assertTrue(
-            "import warning title, facts and advice",
-            resourceCall("settings_backup_warning_title_import").containsMatchIn(importBranch) &&
-                resourceCall("settings_backup_secret_facts_import").containsMatchIn(importBranch) &&
-                resourceCall("settings_backup_advice_import").containsMatchIn(importBranch)
-        )
-        assertTrue(dialog.indexOf("ConfigBackupSecretWarning(") < dialog.indexOf("OutlinedTextField("))
+        val import = configBackupDialogCopy(isExport = false, strings = strings)
+        assertEquals(strings[R.string.settings_backup_warning_title_import], import.title)
+        assertEquals(strings[R.string.settings_backup_secret_facts_import], import.facts)
+        assertEquals(strings[R.string.settings_backup_advice_import], import.advice)
+        assertEquals(ConfigBackupDisclosureCopy.importEffects(strings), import.body)
+        assertEquals(import.sections, listOf(import.title, import.facts, import.advice, import.body))
+        assertNotEquals("export and import warnings name their own action", export.title, import.title)
 
-        // The body text is the shared copy too…
-        assertTrue(
-            "the body text under the warning is the shared copy",
-            Regex(
-                """text = if \(isExport\) \{\s+""" +
-                    """stringResource\(\s*(?:id = )?R\.string\.settings_backup_details_export\s*\)\s+""" +
-                    """\} else \{\s+ConfigBackupDisclosureCopy\.importEffects\(strings\)\s+\},"""
-            ).containsMatchIn(dialog)
-        )
-        // …and the reassuring half-sentence it replaces is gone from the screen.
-        assertFalse(settings.contains("只有输入同一密码才能恢复"))
-        assertFalse(settings.contains("登录刷新令牌和阅读偏好"))
+        val all = export.sections + import.sections
+        assertFalse(all.any { it.contains("只有输入同一密码才能恢复") })
+        assertFalse(all.any { it.contains("登录刷新令牌和阅读偏好") })
     }
 
     @Test
     fun exportDialogOffersProgressCheckedByDefault_andPassesItToTheExport() {
-        val settings = source("ui/settings/SettingsScreen.kt")
-        val card = blockBetween(
-            settings,
-            "private fun ConfigBackupCard(",
-            "private fun defaultBackupFileName(): String {"
-        )
-        assertTrue(
-            "the progress choice starts checked and stays dialog state",
-            card.contains("var includeProgress by remember { mutableStateOf(true) }")
-        )
-        assertFalse(
-            "the checkbox must not persist: it is not part of the saved state",
-            card.contains("includeProgress by rememberSaveable")
-        )
+        val choice = ConfigBackupExportChoice()
+        assertTrue("a new export dialog starts with progress included", choice.included)
+        assertTrue(choice.includedFlow.value)
+        assertTrue("no pending confirmation falls back to the included default", choice.consumePending())
 
-        val dialog = blockBetween(
-            card,
-            "mode?.takeIf { accountSwitch == null }?.let { currentMode ->",
-            "confirmButton = {"
-        )
-        assertTrue(
-            "the export dialog shows the progress checkbox with its own copy",
-            dialog.contains("checked = includeProgress") &&
-                resourceCall("settings_backup_export_include_progress").containsMatchIn(dialog)
-        )
-        // The label runs over several lines, so the whole row has to toggle, not only the box:
-        // the box itself is given no click handling of its own.
-        assertTrue(
-            "the whole progress row toggles the choice",
-            dialog.contains(".toggleable(") &&
-                dialog.contains("value = includeProgress") &&
-                dialog.contains("onCheckedChange = null")
-        )
+        choice.toggle()
+        assertFalse(choice.included)
+        assertFalse(choice.includedFlow.value)
+        choice.toggle()
+        assertTrue(choice.included)
 
-        // The system document picker returns after the dialog closed, so the choice has to be kept
-        // with the pending passphrase and handed to the export that runs from that callback.
-        assertTrue(card.contains("val withProgress = pendingExportIncludeProgress"))
-        assertTrue(card.contains("pendingExportIncludeProgress = includeProgress"))
-        assertTrue(card.contains("onExport(pass, withProgress)"))
+        // The chosen value is captured before the system picker opens and survives a later toggle.
+        choice.setIncluded(false)
+        choice.capturePending()
+        choice.toggle()
+        assertFalse("the captured pending choice is handed to the export", choice.consumePending())
+        assertTrue("the captured choice is consumed once", choice.consumePending())
+
+        // Reopening the dialog resets both the visible choice and any pending value.
+        choice.setIncluded(false)
+        choice.capturePending()
+        choice.resetOnOpen()
+        assertTrue("reopening the export dialog starts checked again", choice.included)
+        assertTrue("a cancelled picker cannot reuse the previous pending choice", choice.consumePending())
     }
 
     @Test
     fun theWarningIsDrawnAsAWarning_notAsGreyBodyText() {
-        val warning = blockBetween(
-            source("ui/settings/ConfigBackupDisclosure.kt"),
-            "internal fun ConfigBackupSecretWarning(",
-            "\n}\n"
-        )
-        assertTrue("warning surface", warning.contains("color = extended.warningBg"))
-        assertTrue("warning border", warning.contains("border = BorderStroke(1.dp, extended.warningBorder)"))
-        assertTrue("warning icon, so the state is not carried by tint alone", warning.contains("Icons.Rounded.WarningAmber"))
-        assertTrue("title in the warning colour", warning.contains("color = extended.warningText"))
-        // The facts and advice are separate paragraphs in the theme's body style.
-        assertTrue(warning.contains("text = facts,"))
-        assertTrue(warning.contains("text = advice,"))
-    }
-
-    @Test
-    fun backupActionsRunOutsideTheScreensCompositionScope() {
-        // An import wipes the previous account's library before it writes. The Activity rebuilds
-        // for a language, dark-mode or font-size change, so the coroutine must belong to the
-        // ViewModel; the screen and the ViewModel need Compose/an Application to run, which is why
-        // this wiring is read from the source.
-        val settings = source("ui/settings/SettingsScreen.kt")
-        val signature = blockBetween(
-            settings,
-            "fun SettingsScreen(",
-            "oneDriveSignInPending: Boolean"
-        )
-        assertTrue(
-            "the screen must accept a launcher that outlives its composition",
-            signature.contains("onRunConfigBackupAction: ((suspend () -> Unit) -> Unit)? = null")
-        )
-        assertTrue(
-            "the screen must learn about an action that survived its rebuild",
-            signature.contains("configBackupBusy: Boolean = false")
-        )
-        assertTrue(
-            "the shared busy state must include a config-backup action that outlived its rebuild",
-            settings.contains("val busy = isSyncing || isClearingAllData || configBackupBusy")
-        )
-        val cardCall = blockBetween(
-            settings,
-            "ConfigBackupCard(",
-            "onExport = onExportConfigBackup"
-        )
-        assertTrue(
-            "a rebuilt card must not offer a second import or export while the first still runs",
-            cardCall.contains("enabled = !busy,")
-        )
-
-        val card = blockBetween(
-            settings,
-            "private fun ConfigBackupCard(",
-            "private fun defaultBackupFileName(): String {"
-        )
-        assertEquals(
-            "each card action must go through the injected launcher",
-            4,
-            Regex("""\brunAction \{""").findAll(card).count()
-        )
-        assertEquals(
-            "the composition scope may only remain as the preview/host fallback",
-            1,
-            Regex("""\bscope\.launch \{""").findAll(card).count()
-        )
-        assertTrue(card.contains("launchAction ?: { block -> scope.launch { block() } }"))
-
-        val mainScreen = source("ui/MainScreen.kt")
-        assertTrue(
-            "MainScreen must supply the ViewModel-scoped launcher",
-            mainScreen.contains("onRunConfigBackupAction = viewModel::launchConfigBackupAction")
-        )
-        assertTrue(
-            "MainScreen must pass the busy flag next to the launcher",
-            mainScreen.contains("val configBackupBusy by viewModel.configBackupBusy.collectAsStateWithLifecycle()") &&
-                mainScreen.contains("configBackupBusy = configBackupBusy")
-        )
-        val viewModel = source("ui/MainViewModel.kt")
-        val launch = blockBetween(
-            viewModel,
-            "    /** True while an action started by [launchConfigBackupAction] is still running. */",
-            "    fun openNote("
-        )
-        assertTrue(
-            "the action must run in the ViewModel scope, not the screen's",
-            launch.contains("viewModelScope.launch {") && launch.contains("action()")
-        )
-        assertTrue(
-            "the action outlives the card's own busy state, so a second one is refused meanwhile",
-            launch.contains("if (!configBackupActionGate.enter()) return@launch")
-        )
-        assertTrue(
-            "the gate and the busy flag are released however the action ends",
-            launch.contains("} finally {") &&
-                launch.contains("configBackupActionGate.leave()") &&
-                launch.contains("_configBackupBusy.value = false")
-        )
+        for (extended in listOf(LightStudyExtendedColors, DarkStudyExtendedColors)) {
+            val palette = configBackupWarningPalette(extended)
+            assertEquals(extended.warningBg, palette.background)
+            assertEquals(extended.warningBorder, palette.border)
+            assertEquals(extended.warningText, palette.text)
+        }
+        assertNotEquals(LightStudyExtendedColors.warningBg, DarkStudyExtendedColors.warningBg)
+        assertEquals("config_backup_secret_warning", CONFIG_BACKUP_WARNING_TAG)
+        assertEquals("config_backup_secret_warning_icon", CONFIG_BACKUP_WARNING_ICON_TAG)
     }
 }

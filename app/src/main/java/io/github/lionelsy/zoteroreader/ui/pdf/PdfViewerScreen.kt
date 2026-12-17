@@ -518,31 +518,14 @@ fun PdfViewerScreen(
     val switchUiState = remember { PdfAttachmentSwitchUiState() }
     val switchUi by switchUiState.state.collectAsState()
     val pendingSwitchKey = switchUi.pendingSwitchKey
-    // Key that actually owned a published progress overlay. When that overlay disappears without
-    // a session change the switch failed or was cancelled, so the pending spinner must stop now.
-    val progressShownForKey = switchUi.progressShownForKey
     LaunchedEffect(currentAttachment.key) {
         switchUiState.onActiveAttachmentChanged()
     }
     LaunchedEffect(pendingSwitchKey, failedSwitchKeys) {
-        val requestedKey = pendingSwitchKey ?: return@LaunchedEffect
-        // A failed switch is retryable immediately: do not keep swallowing taps for 10 seconds.
-        if (requestedKey in failedSwitchKeys) {
-            switchUiState.onFailedSwitch(failedSwitchKeys)
-        }
+        switchUiState.onFailedKeysChanged(failedSwitchKeys)
     }
     LaunchedEffect(switchingAttachmentKey) {
-        val shownKey = switchingAttachmentKey
-        if (shownKey != null) {
-            switchUiState.onSwitchProgress(shownKey)
-        } else {
-            val previous = progressShownForKey
-            if (previous != null && pendingSwitchKey == previous) {
-                switchUiState.onSwitchProgress(shownKey = null, clearMatchingPending = true)
-            } else {
-                switchUiState.onSwitchProgress(shownKey = null)
-            }
-        }
+        switchUiState.onSwitchingAttachmentChanged(switchingAttachmentKey)
     }
     LaunchedEffect(pendingSwitchKey) {
         val requestedKey = pendingSwitchKey ?: return@LaunchedEffect

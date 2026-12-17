@@ -765,7 +765,7 @@ private fun FilterContextBar(
     // The title says what the search currently covers. Every searched non-root view can widen
     // to All Items; All Items itself is already the whole library and has nothing to widen to.
     val scopedSearch = isSearching && isSearchScopedToView(activeFilter)
-    val showsWholeLibraryAction = isSearching && hasNonRootFilter
+    val showsWholeLibraryAction = shouldOfferWholeLibraryAction(activeFilter, searchQuery)
     val titleText = when {
         isSearching && activeFilter is NavigationFilter.AllNotes ->
             stringResource(R.string.sidebar_list_search_title_notes, searchQuery.trim())

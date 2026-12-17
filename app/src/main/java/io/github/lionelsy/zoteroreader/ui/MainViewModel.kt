@@ -101,7 +101,7 @@ import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationAttachment
 import io.github.lionelsy.zoteroreader.ui.pdf.switchedPdfSession
 import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
-import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionGate
+import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionRunner
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
 import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
@@ -1614,10 +1614,19 @@ class MainViewModel(
      * [openAttachmentInReader]), after a reading pause, and on close. This keeps a page flip from
      * invalidating every list/sidebar projection just to refresh "Recently Read".
      */
-    private val lastReadAtWrites = LastReadAtWriteCoalescer(
-        scope = viewModelScope,
-        write = { itemKey, timestamp -> persistItemLastReadAt(itemKey, timestamp) },
-        errorHandler = safeCoroutineHandler
+    private val readTimestampOwner = ReaderReadTimestampOwner(
+        coalescer = LastReadAtWriteCoalescer(
+            scope = viewModelScope,
+            write = { itemKey, timestamp -> persistItemLastReadAt(itemKey, timestamp) },
+            errorHandler = safeCoroutineHandler
+        ),
+        clock = { System.currentTimeMillis() },
+        markItemRead = { itemKey, isRead, lastReadAt ->
+            libraryDao.markItemRead(itemKey, isRead = isRead, lastReadAt = lastReadAt)
+        },
+        updateAttachmentLastOpened = { attachmentKey, lastReadAt ->
+            libraryDao.updateAttachmentLastOpened(attachmentKey, lastReadAt)
+        }
     )
 
     /**
@@ -1629,7 +1638,7 @@ class MainViewModel(
     /** Every UI value that points into the current library; reset by both clear paths. */
     private val pointers = LibraryUiPointers(
         readerCoordinator = readerCoordinator,
-        cancelLastReadAtWrites = lastReadAtWrites::cancel,
+        cancelLastReadAtWrites = readTimestampOwner::cancel,
         cancelAttachmentDownload = { attachmentKey -> deps.oneDriveFiles.cancelDownload(attachmentKey) },
         initialSortOrder = deps.prefs.itemSortOrder,
         persistSortOrder = { order -> deps.prefs.itemSortOrder = order }
@@ -1949,114 +1958,38 @@ class MainViewModel(
     // invalidation now runs a single query, and the five badges can never disagree mid-frame.
     // The projection is coalesced during sync bursts like the list projections, so a batch that
     // rewrites items does not republish the same five counters into Compose for every write.
-    val sidebarCounts: StateFlow<SidebarCounts> = libraryDao.observeSidebarCounts(limit = 50)
-        .coalesceDuringSync(syncRunning)
-        .map { row ->
-            SidebarCounts(
-                allItems = row.allItems,
-                unread = row.unreadItems,
-                recentlyRead = row.recentlyReadItems,
-                cached = row.cachedItems,
-                allNotes = row.allNotes
-            )
-        }
-        .flowOn(Dispatchers.Default)
-        .catch { e ->
-            SafeCrashRecorder.recordNonFatal("flow_sidebar_counts", e)
-            emit(SidebarCounts())
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SidebarCounts())
+    val sidebarCounts: StateFlow<SidebarCounts> = projectSidebarCounts(
+        source = libraryDao.observeSidebarCounts(limit = 50),
+        syncRunning = syncRunning,
+        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SidebarCounts())
 
-    val collectionTreeNodes: StateFlow<List<CollectionTreeNode>> = combine(
-        libraryDao.observeCollectionsWithCount()
-            // A sync batch that rewrites item_collections invalidates the whole collection tree;
-            // coalesce the DAO source so the expanded-key/tree rebuild does not run per batch.
-            .coalesceDuringSync(syncRunning)
-            .catch { e ->
-                SafeCrashRecorder.recordNonFatal("flow_collections", e)
-                emit(emptyList())
-            },
-        libraryDao.observeActiveCollectionItemMemberships()
-            // Invalidated by the same item_collections/items writes as the direct counts above;
-            // coalesce so a sync batch does not rebuild the tree once per batch.
-            .coalesceDuringSync(syncRunning)
-            .catch { e ->
-                SafeCrashRecorder.recordNonFatal("flow_collection_memberships", e)
-                emit(emptyList())
-            },
-        _collapsedCollectionKeys,
-        _pinnedCollectionKeys
-    ) { collectionsWithCount, memberships, collapsed, pinned ->
-        val expanded = CollectionExpansion.resolveExpandedKeys(
-            entries = collectionsWithCount,
-            collapsed = collapsed,
-            pinned = pinned
-        )
-        // Exposed for callers that only need the effective set (no extra Room subscription).
-        _expandedCollectionKeys.value = expanded
-        buildVisibleCollectionTree(collectionsWithCount, expanded, memberships)
-    }
-        .flowOn(Dispatchers.Default)
-        .catch { e ->
-            SafeCrashRecorder.recordNonFatal("flow_collection_tree", e)
-            emit(emptyList())
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val collectionTreeNodes: StateFlow<List<CollectionTreeNode>> = projectCollectionTree(
+        collectionsSource = libraryDao.observeCollectionsWithCount(),
+        membershipsSource = libraryDao.observeActiveCollectionItemMemberships(),
+        collapsed = _collapsedCollectionKeys,
+        pinned = _pinnedCollectionKeys,
+        syncRunning = syncRunning,
+        onExpanded = { expanded -> _expandedCollectionKeys.value = expanded },
+        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val visibleTags: StateFlow<List<TagWithCount>> = combine(
-        settings.map { it.showAutoTags }.distinctUntilChanged().flatMapLatest { includeAuto ->
-            libraryDao.observeTags(includeAutomatic = includeAuto)
-                // Full item_tags aggregate: a sync batch must not rebuild/dedupe/filter the tag
-                // list on every write. Typing the tag filter still reacts immediately because the
-                // gate sits under the DAO side of the combine only.
-                .coalesceDuringSync(syncRunning)
-                .catch { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_tags", e)
-                    emit(emptyList())
-                }
-        },
-        _tagFilterQuery
-    ) { tags, filterQuery ->
-        // Defensively deduplicate by exact tag name (manual takes precedence over automatic)
-        // so the sidebar never shows two rows for the same tag.
-        val deduped = LinkedHashMap<String, TagWithCount>(tags.size)
-        for (entry in tags) {
-            val existing = deduped[entry.tag]
-            if (existing == null) {
-                deduped[entry.tag] = entry
-            } else {
-                deduped[entry.tag] = existing.copy(
-                    isAutomatic = existing.isAutomatic && entry.isAutomatic,
-                    itemCount = maxOf(existing.itemCount, entry.itemCount)
-                )
-            }
-        }
-        val uniqueTags = deduped.values.toList()
-        val trimmed = filterQuery.trim()
-        if (trimmed.isEmpty()) {
-            uniqueTags
-        } else {
-            uniqueTags.filter { it.tag.contains(trimmed, ignoreCase = true) }
-        }
-    }
-        .flowOn(Dispatchers.Default)
-        .catch { e ->
-            SafeCrashRecorder.recordNonFatal("flow_visible_tags", e)
-            emit(emptyList())
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val visibleTags: StateFlow<List<TagWithCount>> = projectVisibleTags(
+        showAutoTags = settings.map { it.showAutoTags },
+        tagSource = { includeAuto -> libraryDao.observeTags(includeAutomatic = includeAuto) },
+        filterQuery = _tagFilterQuery,
+        syncRunning = syncRunning,
+        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     // One per-item metadata query feeds both list badges. Previously the note-count map and the
     // manual-tag map each ran their own full-table scan, so a sync batch invalidated both and the
     // two projections could briefly disagree within a frame.
-    private val itemListMeta: StateFlow<List<ItemListMetaRow>> = libraryDao.observeListItemMeta()
-        .coalesceDuringSync(syncRunning)
-        .flowOn(Dispatchers.Default)
-        .catch { e ->
-            SafeCrashRecorder.recordNonFatal("flow_list_item_meta", e)
-            emit(emptyList())
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    private val itemListMeta: StateFlow<List<ItemListMetaRow>> = projectItemListMeta(
+        source = libraryDao.observeListItemMeta(),
+        syncRunning = syncRunning,
+        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val noteCountsByItem: StateFlow<Map<String, Int>> = itemListMeta
         .map { rows ->
@@ -2133,8 +2066,8 @@ class MainViewModel(
      * list (a rotation, a fold, coming back from settings) is not a new query, so it must not put
      * the pane back behind the skeleton; a real filter/search change is and does.
      */
-    private var lastItemsQueryKey: ListQueryKey? = null
-    private var lastNotesQueryKey: ListQueryKey? = null
+    private val lastItemsQueryKey = ListLoadResetTracker<ListQueryKey>()
+    private val lastNotesQueryKey = ListLoadResetTracker<ListQueryKey>()
 
     /**
      * Every emission pairs the rows with the [ListQueryKey] they were loaded for, so the two can
@@ -2147,10 +2080,7 @@ class MainViewModel(
         .flatMapLatest { key ->
             // While the new query runs, the previous list's rows and count must not be shown under
             // the new filter's title: the gate shows the skeleton until this query has emitted.
-            if (key != lastItemsQueryKey) {
-                lastItemsQueryKey = key
-                _itemsLoaded.value = false
-            }
+            lastItemsQueryKey.begin(key) { _itemsLoaded.value = false }
             listRowsFor(resolveListSource(key.filter, key.query), key.filter, key.query)
                 .catch { e ->
                     SafeCrashRecorder.recordNonFatal("flow_filtered_items", e)
@@ -2166,22 +2096,14 @@ class MainViewModel(
         query: String
     ): Flow<RowsSnapshot> = when (source) {
         ListSource.NOTES -> flowOf(RowsSnapshot(emptyList(), Preordered.NONE))
-        ListSource.SEARCH ->
-            if (!isSearchScopedToView(filter)) {
-                searchItemsCombined(query)
-                    .map { rows -> RowsSnapshot(rows, Preordered.NONE) }
-            } else {
-                // No scoped search SQL exists: the whole-library hits stay the result, and the
-                // view's own list, loaded as if no term was typed, only decides which of them
-                // stay. The search order is kept and `Preordered.NONE` leaves the picked sort in
-                // charge, so a searched Recently Read list still offers it.
-                combine(
-                    searchItemsCombined(query),
-                    listRowsFor(resolveListSource(filter, ""), filter, "")
-                ) { hits, view ->
-                    RowsSnapshot(intersectSearchWithView(hits, view.rows), Preordered.NONE)
-                }
+        ListSource.SEARCH -> scopedSearchRowsFlow(
+            filter = filter,
+            query = query,
+            searchItems = { searchTerm -> searchItemsCombined(searchTerm) },
+            viewRows = { viewFilter ->
+                listRowsFor(resolveListSource(viewFilter, ""), viewFilter, "")
             }
+        )
         ListSource.ALL ->
             libraryDao.observeAllItemListRows().asSnapshot(source, syncRunning)
         ListSource.UNREAD ->
@@ -2224,33 +2146,15 @@ class MainViewModel(
     // Keyed like the item list (see [DisplayedList]): the notes list is scrolled to the top when
     // its key changes, which for this list means another search term, or coming back to the notes
     // view from another one. The key carries no sort order: this list keeps its own order.
-    val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?> = combine(
-        _navigationFilter,
-        debouncedSearchQueryFlow
-    ) { filter, query -> ListQueryKey(filter, query) }
-        .distinctUntilChanged()
-        .flatMapLatest { key ->
-            if (key != lastNotesQueryKey) {
-                lastNotesQueryKey = key
-                _notesLoaded.value = false
-            }
-            if (key.filter !is NavigationFilter.AllNotes) {
-                flowOf(displayedNotesFor(key, emptyList()))
-            } else {
-                // An empty query shows the whole notes list; a non-empty one is matched by SQLite
-                // against the full `notes.plainText` (see `noteSummariesForQuery`).
-                noteSummariesForQuery(key.query)
-                    // Note text is rewritten by every sync batch; coalesce the projection so the
-                    // notes list does not re-emit the same previews for every write.
-                    .coalesceDuringSync(syncRunning)
-                    .map { rows -> displayedNotesFor(key, rows) }
-            }
-        }
-        .flowOn(Dispatchers.Default)
-        .catch<DisplayedList<NoteSummaryRow>?> { e ->
-            SafeCrashRecorder.recordNonFatal("flow_displayed_notes", e)
-            emit(null)
-        }
+    val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?> = projectDisplayedNotes(
+        navigationFilter = _navigationFilter,
+        debouncedQuery = debouncedSearchQueryFlow,
+        syncRunning = syncRunning,
+        noteSummaries = { query -> noteSummariesForQuery(query) },
+        resetTracker = lastNotesQueryKey,
+        onReset = { _notesLoaded.value = false },
+        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
+    )
         .onEach { _notesLoaded.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -2265,27 +2169,13 @@ class MainViewModel(
      * [LibraryQueryHelpers.MAX_FTS_TOKENS] shows no rows: like the item search's LIKE side, it is
      * not truncated and does not run one scan per word.
      */
-    private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> {
-        if (query.isEmpty()) {
-            return libraryDao.observeAllNoteSummaries().catch { e ->
-                SafeCrashRecorder.recordNonFatal("flow_all_notes", e)
-                emit(emptyList())
-            }
-        }
-        val split = LibraryQueryHelpers.splitSearchTerms(query)
-        if (split.exceedsLimit) return flowOf(emptyList())
-        val terms = split.terms
-        val searches = terms.map { term ->
-            libraryDao.searchNoteSummaries(LibraryQueryHelpers.buildLikePattern(term)).catch { e ->
-                SafeCrashRecorder.recordNonFatal("flow_note_search", e)
-                emit(emptyList())
-            }
-        }
-        if (searches.size <= 1) return searches.firstOrNull() ?: flowOf(emptyList())
-        return combine(searches) { results ->
-            LibraryQueryHelpers.intersectByKey(results.toList()) { it.key }
-        }
-    }
+    private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> =
+        noteSummariesForQueryFlow(
+            query = query,
+            allNotes = { libraryDao.observeAllNoteSummaries() },
+            searchNotes = { pattern -> libraryDao.searchNoteSummaries(pattern) },
+            onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
+        )
 
     /**
      * Cold-start gate for the list area: false until the projection backing the *current* view has
@@ -2669,9 +2559,12 @@ class MainViewModel(
         // The term goes first: no list may be loaded for the new view with the previous search
         // term still applied. For a chip jump this is what makes the tapped collection or tag
         // show its whole list instead of the search results on screen before.
-        _searchQuery.value = selection.searchQuery
-        _navigationFilter.value = selection.filter
-        _selectedItemKey.value = selection.selectedItemKey
+        applyListSelectionState(
+            selection = selection,
+            updateSearchQuery = { _searchQuery.value = it },
+            updateFilter = { _navigationFilter.value = it },
+            updateSelectedItemKey = { _selectedItemKey.value = it }
+        )
     }
 
     fun selectFilter(filter: NavigationFilter) {
@@ -2815,11 +2708,10 @@ class MainViewModel(
         settingsFocusState.consumeSettingsFocus()
     }
 
-    /** True while an action started by [launchConfigBackupAction] is still running. */
-    private val _configBackupBusy = MutableStateFlow(false)
-    val configBackupBusy: StateFlow<Boolean> = _configBackupBusy.asStateFlow()
+    private val configBackupActions = ConfigBackupActionRunner(viewModelScope)
 
-    private val configBackupActionGate = ConfigBackupActionGate()
+    /** True while an action started by [launchConfigBackupAction] is still running. */
+    val configBackupBusy: StateFlow<Boolean> = configBackupActions.busy
 
     /**
      * Runs a config-backup action outside the Settings composition. An import clears the previous
@@ -2831,18 +2723,7 @@ class MainViewModel(
      * action, and [configBackupBusy] lets a rebuilt card keep its actions disabled until the first
      * one has ended.
      */
-    fun launchConfigBackupAction(action: suspend () -> Unit) {
-        viewModelScope.launch {
-            if (!configBackupActionGate.enter()) return@launch
-            _configBackupBusy.value = true
-            try {
-                action()
-            } finally {
-                configBackupActionGate.leave()
-                _configBackupBusy.value = false
-            }
-        }
-    }
+    fun launchConfigBackupAction(action: suspend () -> Unit) = configBackupActions.launch(action)
 
     fun openNote(note: NoteEntity, parentItemTitle: String?) {
         noteOpenSession.showDirect(note, parentItemTitle)
@@ -2974,15 +2855,18 @@ class MainViewModel(
         // row, or an annotation's "定位" tapped while it downloads). Beginning a new request would
         // abort the download in flight and start it over from byte zero, so this request is that
         // one: a plain tap adds nothing, and a "定位" only refines where the open lands.
-        readerCoordinator.inFlightFor(attachment.key)?.let {
-            activeOpenLandingPages[attachment.key]?.refine(initialPageOverride)
-            return
-        }
         val startedEpoch = clearEpoch.get()
-        val request = beginReaderRequest(
-            kind = ReaderRequestCoordinator.Kind.OPEN,
-            attachmentKey = attachment.key
-        )
+        val request = openReaderRequestUnlessInFlight(
+            readerCoordinator = readerCoordinator,
+            attachmentKey = attachment.key,
+            activeOpenLandingPages = activeOpenLandingPages,
+            initialPageOverride = initialPageOverride
+        ) {
+            beginReaderRequest(
+                kind = ReaderRequestCoordinator.Kind.OPEN,
+                attachmentKey = attachment.key
+            )
+        } ?: return
         val landing = OpenLandingPage(initialPageOverride)
         activeOpenLandingPages[attachment.key] = landing
         val job = launchClearableWriter(
@@ -2990,7 +2874,10 @@ class MainViewModel(
             attachmentKey = attachment.key
         ) {
             try {
-                val result = resolveAttachmentFile(attachment, reportLocalCopyMismatch = true)
+                val result = resolveAttachmentFile(
+                    attachment,
+                    entry = AttachmentResolutionEntry.PRIMARY_READER_OPEN
+                )
                 result.onSuccess { file ->
                     publishOpenedPdfSession(
                         request = request,
@@ -3006,16 +2893,18 @@ class MainViewModel(
                         !isStaleClearEpoch(startedEpoch) &&
                         readerCoordinator.isCurrent(request)
                     ) {
-                        if (error is LocalMirrorCopyMismatchException) {
+                        val prompt = localCopyMismatchPromptForFailure(
+                            error = error,
+                            attachment = attachment,
+                            item = item,
+                            allPdfAttachments = allPdfAttachments,
+                            initialPageOverride = initialPageOverride,
+                            hasOneDriveSource = hasOneDriveSource()
+                        )
+                        if (prompt != null) {
                             // The local folder holds a copy, but not the recorded one. Ask before
                             // either reading those bytes or downloading over the local source.
-                            _localCopyMismatchPrompt.value = LocalCopyMismatchPrompt(
-                                attachment = attachment,
-                                item = item,
-                                allPdfAttachments = allPdfAttachments,
-                                initialPageOverride = initialPageOverride,
-                                hasOneDriveSource = hasOneDriveSource()
-                            )
+                            _localCopyMismatchPrompt.value = prompt
                         } else {
                             showAttachmentFailure(prefix = null, error = error)
                         }
@@ -3072,9 +2961,7 @@ class MainViewModel(
             isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
             refreshAttachment = {
                 withContext(Dispatchers.IO) {
-                    val now = System.currentTimeMillis()
-                    libraryDao.markItemRead(item.key, isRead = true, lastReadAt = now)
-                    libraryDao.updateAttachmentLastOpened(attachment.key, now)
+                    readTimestampOwner.stampOpenAndMarkAttachment(item.key, attachment.key)
                     libraryDao.getAttachmentByKey(attachment.key) ?: attachment
                 }
             },
@@ -3098,7 +2985,7 @@ class MainViewModel(
         if (!published) return
         // The open write above already set `items.lastReadAt`; this takes over the pause
         // timer and flushes a superseded item's session instead of letting it fire late.
-        lastReadAtWrites.onOpened(item.key)
+        readTimestampOwner.onOpened(item.key)
         refreshCacheStats()
         refreshOfflineTruth()
     }
@@ -3112,8 +2999,7 @@ class MainViewModel(
      * as an ordinary open, so a superseded open or a clear-all still wins.
      */
     fun openUnverifiedLocalCopyAnyway() {
-        val prompt = _localCopyMismatchPrompt.value ?: return
-        _localCopyMismatchPrompt.value = null
+        val prompt = consumeLocalCopyMismatchPrompt(_localCopyMismatchPrompt) ?: return
         if (rejectWhileBusy()) return
         val manager = deps.oneDriveFiles as? OneDriveFileManager
         if (manager == null) {
@@ -3138,25 +3024,24 @@ class MainViewModel(
             attachmentKey = prompt.attachment.key
         ) {
             try {
-                val result = manager.openUnverifiedLocalCopy(prompt.attachment)
-                result.onSuccess { file ->
-                    publishOpenedPdfSession(
-                        request = request,
-                        startedEpoch = startedEpoch,
-                        item = prompt.item,
-                        attachment = prompt.attachment,
-                        allPdfAttachments = prompt.allPdfAttachments,
-                        file = file,
-                        landing = landing
-                    )
-                }.onFailure { error ->
-                    if (error !is CancellationException &&
-                        !isStaleClearEpoch(startedEpoch) &&
-                        readerCoordinator.isCurrent(request)
-                    ) {
-                        showAttachmentFailure(prefix = null, error = error)
-                    }
-                }
+                completeUnverifiedLocalCopyOpen(
+                    openUnverified = { manager.openUnverifiedLocalCopy(prompt.attachment) },
+                    isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
+                    readerCoordinator = readerCoordinator,
+                    request = request,
+                    publishOpened = { file ->
+                        publishOpenedPdfSession(
+                            request = request,
+                            startedEpoch = startedEpoch,
+                            item = prompt.item,
+                            attachment = prompt.attachment,
+                            allPdfAttachments = prompt.allPdfAttachments,
+                            file = file,
+                            landing = landing
+                        )
+                    },
+                    reportFailure = { error -> showAttachmentFailure(prefix = null, error = error) }
+                )
             } finally {
                 readerCoordinator.finish(request)
             }
@@ -3177,8 +3062,7 @@ class MainViewModel(
      * reload-failure report; cancelling the download neither opens the PDF nor reports a failure.
      */
     fun redownloadLocalCopyMismatch() {
-        val prompt = _localCopyMismatchPrompt.value ?: return
-        _localCopyMismatchPrompt.value = null
+        val prompt = consumeLocalCopyMismatchPrompt(_localCopyMismatchPrompt) ?: return
         if (rejectWhileBusy()) return
         val oneDriveSource = hasOneDriveSource()
         val localSource = hasLocalFolderSource()
@@ -3207,7 +3091,12 @@ class MainViewModel(
                         redownloadAttachmentFromConfiguredSources(
                             attachment = prompt.attachment,
                             oneDriveSource = oneDriveSource,
-                            localSource = localSource
+                            localSource = localSource,
+                            redownloadFromOneDrive = { target ->
+                                deps.oneDriveFiles.redownloadAttachment(target)
+                            },
+                            ensureLocalMirror = { target -> ensureLocalMirrorForRedownload(target) },
+                            strings = deps.strings
                         )
                     },
                     isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
@@ -3235,10 +3124,7 @@ class MainViewModel(
                     },
                     reportFailure = { sourceLabel, error ->
                         showAttachmentFailure(
-                            prefix = deps.strings.format(
-                                R.string.viewmodel_attachment_reload_failed,
-                                sourceLabel
-                            ),
+                            prefix = mismatchRedownloadFailurePrefix(sourceLabel, deps.strings),
                             error = error
                         )
                     }
@@ -3257,7 +3143,7 @@ class MainViewModel(
     }
 
     fun dismissLocalCopyMismatch() {
-        _localCopyMismatchPrompt.value = null
+        clearLocalCopyMismatchPrompt(_localCopyMismatchPrompt)
     }
 
     /**
@@ -3306,25 +3192,18 @@ class MainViewModel(
         kind: ReaderRequestCoordinator.Kind,
         attachmentKey: String
     ): ReaderRequestCoordinator.Request =
-        beginReaderRequestWithAbort(
+        abortSupersededReaderRequest(
             readerCoordinator = readerCoordinator,
             kind = kind,
             attachmentKey = attachmentKey,
-            cancelPreviousDownload = { previous ->
+            activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+            activePdfSwitchJob = activePdfSwitchJob,
+            files = deps.oneDriveFiles,
+            refreshAfterAbort = { ownerJob, key ->
                 // `Job.cancel()` alone cannot stop a blocking OkHttp/SAF read; cancelling only the
                 // superseded request's owned operation stops that copy without touching another
                 // operation (e.g. a prefetch) queued for the same attachment.
-                val ownerJob = ownerJobForReaderRequest(
-                    request = previous,
-                    activeOpenAttachmentJobs = activeOpenAttachmentJobs,
-                    activePdfSwitchJob = activePdfSwitchJob
-                )
-                cancelOwnedDownloadOperation(
-                    files = deps.oneDriveFiles,
-                    attachmentKey = previous.attachmentKey,
-                    ownerJob = ownerJob
-                )
-                scheduleOfflineTruthRefresh(ownerJob, previous.attachmentKey)
+                scheduleOfflineTruthRefresh(ownerJob, key)
             },
             beforeBegin = {
                 activePdfSwitchJob?.cancel()
@@ -3370,23 +3249,16 @@ class MainViewModel(
      */
     private suspend fun resolveAttachmentFile(
         attachment: AttachmentEntity,
-        reportLocalCopyMismatch: Boolean = false
-    ): Result<File> {
-        val localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
-        if (localOnly) {
-            val manager = deps.oneDriveFiles as? OneDriveFileManager
-                ?: return Result.failure(
-                    LocalMirrorUnavailableException(settings.value.localStorageMirrorPath, deps.strings)
-                )
-            return manager.ensureLocalMirrorAttachment(attachment)
+        entry: AttachmentResolutionEntry = AttachmentResolutionEntry.EXTERNAL
+    ): Result<File> = resolveAttachmentForEntry(
+        entry = entry,
+        files = deps.oneDriveFiles,
+        localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
+        attachment = attachment,
+        localOnlyFailure = {
+            LocalMirrorUnavailableException(settings.value.localStorageMirrorPath, deps.strings)
         }
-        val manager = deps.oneDriveFiles as? OneDriveFileManager
-        return if (reportLocalCopyMismatch && manager != null) {
-            manager.ensureCachedAttachmentForReader(attachment)
-        } else {
-            deps.oneDriveFiles.ensureCachedAttachment(attachment)
-        }
-    }
+    )
 
     /** Local-source failure copy: always points at the folder, never at OneDrive sign-in. */
     private fun showLocalFolderUnavailable(status: LocalMirrorStatus) {
@@ -3450,24 +3322,38 @@ class MainViewModel(
             kind = ReaderRequestCoordinator.Kind.SWITCH,
             attachmentKey = targetAttachment.key
         )
+        val sourcePageWrite = planSwitchSourcePageWrite(
+            sourceAttachmentKey = prevAttachment.key,
+            sourceLastReadPage = sourcePageIndex,
+            targetPageIndex = targetPageIndex,
+            staleClearEpoch = isStaleClearEpoch(startedEpoch),
+            requestIsCurrent = readerCoordinator.isCurrent(request)
+        )
         // Persist the source page for this switch attempt. Ownership is checked before the IO hop;
         // after it, only a newer page on the *same* source attachment cancels the write. A switch
         // that already committed still needs the captured source page persisted.
         launchClearableWriter(
-            name = "pdf-switch-progress:${prevAttachment.key}",
+            name = sourcePageWrite.writerName,
             attachmentKey = prevAttachment.key
         ) {
             // Ownership is checked on the main thread before hopping to IO: a request that was
             // already superseded/cancelled must not start this write. The write itself may still
             // finish after the switch commits, so it only re-checks the live page below.
-            if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
+            if (!shouldStartSwitchSourcePageWrite(
+                    staleClearEpoch = isStaleClearEpoch(startedEpoch),
+                    requestIsCurrent = readerCoordinator.isCurrent(request)
+                )
+            ) {
                 return@launchClearableWriter
             }
             withContext(Dispatchers.IO) {
                 val liveAttachment = _pdfSession.value?.activeAttachment
-                if (liveAttachment != null &&
-                    liveAttachment.key == prevAttachment.key &&
-                    liveAttachment.lastReadPage.coerceAtLeast(0) != sourcePageIndex
+                if (!shouldPersistCapturedSourcePage(
+                        liveAttachmentKey = liveAttachment?.key,
+                        liveLastReadPage = liveAttachment?.lastReadPage,
+                        sourceAttachmentKey = prevAttachment.key,
+                        capturedSourcePageIndex = sourcePageWrite.sourcePageIndex
+                    )
                 ) {
                     // The user kept reading the source while the switch was in flight; the live
                     // page (already persisted by onPdfPageChanged) is newer than our snapshot.
@@ -3495,16 +3381,10 @@ class MainViewModel(
             // Contract §6/I6: only reuse a cache file after the full name/key/MD5 checks; a bare
             // readable DB path may be a legacy wrong-name or cross-key file. A resolution error
             // falls through to the normal open path instead of aborting the switch request.
-            val validCachedFile = withContext(Dispatchers.IO) {
-                try {
-                    (deps.oneDriveFiles as? OneDriveFileManager)
-                        ?.resolveReusableCachedFile(latestTarget)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    null
-                }
-            }
+            val validCachedFile = resolveSwitchReusableCache(
+                files = deps.oneDriveFiles,
+                target = latestTarget
+            )
             if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
                 return@launchClearableWriter
             }
@@ -3519,7 +3399,10 @@ class MainViewModel(
             // Publish the overlay only through the owning request. A newer switch clears it on
             // begin, and a superseded request's late clear is rejected by the coordinator.
             publishSwitchProgress(request, latestTarget, targetPageIndex)
-            val result = resolveAttachmentFile(latestTarget)
+            val result = resolveAttachmentFile(
+                latestTarget,
+                entry = AttachmentResolutionEntry.IN_READER_SWITCH
+            )
             val proceeded = afterSwitchDownloadReturns(
                 isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
                 readerCoordinator = readerCoordinator,
@@ -3632,34 +3515,37 @@ class MainViewModel(
     fun onPdfPageChanged(attachmentKey: String, pageIndex: Int, totalPages: Int) {
         // A clear is wiping the library/reader; do not repopulate the session or queue progress
         // writes that would race the DB wipe and VACUUM.
-        if (isClearingAllData.value) return
-        // The reader is showing this attachment: from now on a rebuilt reader or an in-reader
-        // redownload resumes the latest page, not the open-time initialPage.
-        val updated = pdfSessionAfterPageReport(
+        val plan = planPdfPageChange(
             session = _pdfSession.value,
             attachmentKey = attachmentKey,
             pageIndex = pageIndex,
-            totalPages = totalPages
+            totalPages = totalPages,
+            clearingAllData = isClearingAllData.value
         )
+        if (!plan.proceed) return
+        // The reader is showing this attachment: from now on a rebuilt reader or an in-reader
+        // redownload resumes the latest page, not the open-time initialPage.
+        val updated = plan.updatedSession
         if (updated != null) {
             _pdfSession.value = updated
         }
-        val liveItemKey = updated?.itemKey
         // Page progress belongs to the attachment and stays debounced by the reader (one write per
         // settled page). `items.lastReadAt` is list-level metadata and is *not* written here: it is
-        // refreshed at open, after the reading pause, and on close by `lastReadAtWrites`, so a page
+        // refreshed at open, after the reading pause, and on close by `readTimestampOwner`, so a page
         // flip no longer invalidates every list/sidebar projection.
+        val liveItemKey = plan.pauseItemKey
         if (liveItemKey != null) {
-            lastReadAtWrites.onPageSettled(liveItemKey)
+            readTimestampOwner.onPageSettled(liveItemKey)
         }
+        val write = plan.progressWrite ?: return
         val startedEpoch = clearEpoch.get()
         viewModelScope.launch(Dispatchers.IO + safeCoroutineHandler) {
             if (isStaleClearEpoch(startedEpoch)) return@launch
             val now = System.currentTimeMillis()
             libraryDao.updateReadProgress(
-                attachmentKey = attachmentKey,
-                lastReadPage = pageIndex.coerceAtLeast(0),
-                totalPages = totalPages,
+                attachmentKey = write.attachmentKey,
+                lastReadPage = write.lastReadPage,
+                totalPages = write.totalPages,
                 lastOpenedAt = now
             )
         }
@@ -3730,9 +3616,9 @@ class MainViewModel(
             }
         )
         if (closingItemKey != null && !isClearingAllData.value) {
-            lastReadAtWrites.onLeft(closingItemKey)
+            readTimestampOwner.onLeft(closingItemKey)
         } else {
-            lastReadAtWrites.cancel()
+            readTimestampOwner.cancel()
         }
     }
 
@@ -3761,7 +3647,10 @@ class MainViewModel(
             name = "pdf-external:${attachment.key}",
             attachmentKey = attachment.key
         ) {
-            val result = resolveAttachmentFile(attachment)
+            val result = resolveAttachmentFile(
+                attachment,
+                entry = AttachmentResolutionEntry.EXTERNAL
+            )
             result.onSuccess { file ->
                 if (isStaleClearEpoch(startedEpoch)) return@onSuccess
                 openFileExternally(context, file, title ?: attachment.filename, useChooser)
@@ -3845,7 +3734,12 @@ class MainViewModel(
             val outcome = redownloadAttachmentFromConfiguredSources(
                 attachment = attachment,
                 oneDriveSource = oneDriveSource,
-                localSource = localSource
+                localSource = localSource,
+                redownloadFromOneDrive = { target ->
+                    deps.oneDriveFiles.redownloadAttachment(target)
+                },
+                ensureLocalMirror = { target -> ensureLocalMirrorForRedownload(target) },
+                strings = deps.strings
             )
             val sourceLabel = outcome.sourceLabel
             outcome.result.onSuccess { file ->
@@ -3881,32 +3775,16 @@ class MainViewModel(
         }
     }
 
-    /**
-     * Resolves the configured source selection for a redownload: OneDrive first when configured,
-     * falling back to a readable local mirror only on a non-cancelled OneDrive failure, and never
-     * touching OneDrive from a folder-only setup.
-     */
-    private suspend fun redownloadAttachmentFromConfiguredSources(
-        attachment: AttachmentEntity,
-        oneDriveSource: Boolean,
-        localSource: Boolean
-    ): RedownloadSourceOutcome = redownloadAttachmentFromSources(
-        attachment = attachment,
-        oneDriveSource = oneDriveSource,
-        localSource = localSource,
-        redownloadFromOneDrive = { target -> deps.oneDriveFiles.redownloadAttachment(target) },
-        ensureLocalMirror = { target ->
-            val manager = deps.oneDriveFiles as? OneDriveFileManager
-            manager?.ensureLocalMirrorAttachment(target)
-                ?: Result.failure(
-                    LocalMirrorUnavailableException(
-                        settings.value.localStorageMirrorPath,
-                        deps.strings
-                    )
+    private suspend fun ensureLocalMirrorForRedownload(target: AttachmentEntity): Result<File> {
+        val manager = deps.oneDriveFiles as? OneDriveFileManager
+        return manager?.ensureLocalMirrorAttachment(target)
+            ?: Result.failure(
+                LocalMirrorUnavailableException(
+                    settings.value.localStorageMirrorPath,
+                    deps.strings
                 )
-        },
-        strings = deps.strings
-    )
+            )
+    }
 
     fun removeAttachmentCache(attachment: AttachmentEntity) {
         if (rejectWhileBusy()) return
@@ -4020,16 +3898,18 @@ class MainViewModel(
     fun cancelAttachmentDownload(attachmentKey: String) {
         val job = activeOpenAttachmentJobs[attachmentKey]
         job?.cancel()
-        if (job != null) {
-            // The open ends here, not when its coroutine gets round to its `finally`: a copy that
-            // is blocked in a non-cancellable read stays cancelled for a while, and until it
-            // returned the repeat-tap guard would have swallowed the next "阅读 PDF" without a
-            // word. Ending the request now also means the cancelled coroutine can no longer
-            // publish a session, whatever it was about to do.
-            readerCoordinator.inFlightFor(attachmentKey)?.let { readerCoordinator.finish(it) }
-            activeOpenAttachmentJobs.remove(attachmentKey)
-            activeOpenLandingPages.remove(attachmentKey)
-        }
+        // The open ends here, not when its coroutine gets round to its `finally`: a copy that
+        // is blocked in a non-cancellable read stays cancelled for a while, and until it
+        // returned the repeat-tap guard would have swallowed the next "阅读 PDF" without a
+        // word. Ending the request now also means the cancelled coroutine can no longer
+        // publish a session, whatever it was about to do.
+        endCancelledOpenRequest(
+            attachmentKey = attachmentKey,
+            openJob = job,
+            readerCoordinator = readerCoordinator,
+            activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+            activeOpenLandingPages = activeOpenLandingPages
+        )
         // Only this open's owned operation (or, with no open job, the transfer currently on the
         // wire) stops; another operation queued for the same attachment keeps running.
         cancelOwnedDownloadOperation(
@@ -4918,7 +4798,7 @@ class MainViewModel(
     fun clearAllCredentials() {
         // An import/export is writing credentials and configuration; let it finish before a wipe
         // can start. A wipe already in progress keeps the handoff's own silent return below.
-        if (_configBackupBusy.value) {
+        if (configBackupBusy.value) {
             emitSnackbar(deps.strings[R.string.viewmodel_config_backup_in_progress])
             return
         }
@@ -5031,7 +4911,7 @@ class MainViewModel(
      */
     private fun writeBlockReason(): String? = WriteOperationGate.blockReason(
         isClearing = isClearingAllData.value,
-        configBackupBusy = _configBackupBusy.value,
+        configBackupBusy = configBackupBusy.value,
         strings = deps.strings
     )
 
@@ -5121,15 +5001,22 @@ class MainViewModel(
                     rows.filter { isOfflineTruth(it.localCachePath) }
                 }
                 val staleRows = rows.filterNot { rowIsOffline(it) }
-                if (offlineTruthProbe.get() == probeId) {
+                if (offlineTruthProbeIsCurrent(probeId, offlineTruthProbe.get())) {
                     staleRows.forEach { row ->
                         runCatching {
                             val stalePath = row.localCachePath ?: return@runCatching
                             // Re-read before clearing: a download may have committed a new valid
                             // pointer while this probe was running.
                             val current = libraryDao.getAttachmentByKey(row.key)
-                            if (current?.localCachePath != stalePath) return@runCatching
-                            if (current != null && rowIsOffline(current)) return@runCatching
+                            val currentIsOffline = current != null && rowIsOffline(current)
+                            if (!shouldClearStaleCachePointer(
+                                    currentLocalCachePath = current?.localCachePath,
+                                    stalePath = stalePath,
+                                    currentRowOffline = currentIsOffline
+                                )
+                            ) {
+                                return@runCatching
+                            }
                             // Conditional on the same stale path so a concurrent commit that
                             // happened after the re-read cannot be erased by this probe.
                             libraryDao.clearAttachmentCacheIfPathMatches(row.key, stalePath)
@@ -5154,7 +5041,7 @@ class MainViewModel(
             }
             // A newer probe (another cache mutation / settings change) wins; a slow older IO pass
             // must not resurrect keys whose cache was deleted afterwards.
-            if (offlineTruthProbe.get() != probeId) return@launch
+            if (!offlineTruthProbeIsCurrent(probeId, offlineTruthProbe.get())) return@launch
             _offlineAttachmentKeys.value = attachmentKeys
             _offlineItemKeys.value = itemKeys
             withContext(Dispatchers.IO) {
@@ -5203,88 +5090,34 @@ class MainViewModel(
         }
     }
 
-    /** Search rows plus the hidden matched authors that go with them (see [searchMatchedAuthors]). */
-    private data class SearchRowsSnapshot(
-        val rows: List<ItemListRow>,
-        val matchedAuthors: Map<String, String>
-    )
-
     /**
      * One LIKE pass per whitespace-separated word, intersected by item key. SQLite still receives
      * one pattern per call, so the statement keeps a single parameter; the intersection is what
      * makes every word required while letting the words match different columns (one in the
      * title, another in an author's name). One word stays exactly one query.
      */
-    private fun likeRowsForTerms(terms: List<String>): Flow<List<ItemSearchListRow>> {
-        val searches = terms.map { term ->
-            libraryDao.searchItemListRowsLike(LibraryQueryHelpers.buildLikePattern(term)).catch { e ->
-                SafeCrashRecorder.recordNonFatal("search_like", e)
-                emit(emptyList())
-            }
-        }
-        if (searches.size <= 1) return searches.firstOrNull() ?: flowOf(emptyList())
-        return combine(searches) { results ->
-            LibraryQueryHelpers.intersectByKey(results.toList()) { it.item.key }
-        }
-    }
+    private fun likeRowsForTerms(terms: List<String>): Flow<List<ItemSearchListRow>> =
+        likeRowsForTermsFlow(
+            terms = terms,
+            searchLike = { pattern -> libraryDao.searchItemListRowsLike(pattern) },
+            onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
+        )
 
     /**
      * FTS stays one MATCH query on the full query (its tokenizer already requires every word),
-     * unless the query needs more tokens than one MATCH may carry: then
-     * `LibraryQueryHelpers.buildFtsMatchQuery` returns empty and the per-word LIKE intersection
-     * is the whole search, so no word is silently dropped. The word cap is checked once, before
-     * either side runs: an FTS MATCH tokenizes differently from the whitespace-separated words,
-     * so past the cap it could still return rows after the LIKE side was skipped. Both projections
-     * carry `creatorsJson` so a hit on a second or third author can be labelled even though
-     * `creatorsSummary` hides that name.
+     * unless the query needs more tokens than one MATCH may carry: then the per-word LIKE
+     * intersection is the whole search. The word cap is checked once, before either side runs.
      */
-    private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {
-        val safeQuery = query.trim()
-        val split = LibraryQueryHelpers.splitSearchTerms(safeQuery)
-        if (split.exceedsLimit) return flowOf(emptyList())
-        val ftsQuery = LibraryQueryHelpers.buildFtsMatchQuery(safeQuery)
-        val likeFlow: Flow<List<ItemSearchListRow>> = likeRowsForTerms(split.terms)
-        val snapshotFlow: Flow<SearchRowsSnapshot> = if (ftsQuery.isBlank()) {
-            likeFlow.map { likeResults -> searchRowsSnapshot(likeResults, emptyList(), safeQuery) }
-        } else {
-            val ftsFlow = libraryDao.searchItemListRowsFts(ftsQuery).catch { e ->
-                SafeCrashRecorder.recordNonFatal("search_fts", e)
-                emit(emptyList())
+    private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> =
+        searchItemsCombinedFlow(
+            query = query,
+            searchFts = { ftsQuery -> libraryDao.searchItemListRowsFts(ftsQuery) },
+            searchLike = { pattern -> libraryDao.searchItemListRowsLike(pattern) },
+            onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) },
+            onAuthorHits = { safeQuery, matchedAuthors ->
+                _searchAuthorHits.value = SearchAuthorHits(safeQuery, matchedAuthors)
             }
-            combine(ftsFlow, likeFlow) { ftsResults, likeResults ->
-                searchRowsSnapshot(likeResults, ftsResults, safeQuery)
-            }
-        }
-        return snapshotFlow
-            .catch { e ->
-                SafeCrashRecorder.recordNonFatal("search_combined", e)
-                emit(SearchRowsSnapshot(emptyList(), emptyMap()))
-            }
-            .onEach { snapshot ->
-                _searchAuthorHits.value = SearchAuthorHits(safeQuery, snapshot.matchedAuthors)
-            }
-            .map { it.rows }
-    }
-
-    /** FTS hits first, then LIKE-only hits, as before; labels are computed over both sets. */
-    private fun searchRowsSnapshot(
-        likeResults: List<ItemSearchListRow>,
-        ftsResults: List<ItemSearchListRow>,
-        query: String
-    ): SearchRowsSnapshot {
-        val merged = LinkedHashMap<String, ItemListRow>(ftsResults.size + likeResults.size)
-        ftsResults.forEach { merged[it.item.key] = it.item }
-        likeResults.forEach { merged.putIfAbsent(it.item.key, it.item) }
-
-        val creatorsJson = HashMap<String, String>(ftsResults.size + likeResults.size)
-        ftsResults.forEach { creatorsJson.putIfAbsent(it.item.key, it.creatorsJson) }
-        likeResults.forEach { creatorsJson.putIfAbsent(it.item.key, it.creatorsJson) }
-        val matchedAuthors = LinkedHashMap<String, String>()
-        for ((key, json) in creatorsJson) {
-            CreatorNames.matchedHiddenAuthor(json, query)?.let { matchedAuthors[key] = it }
-        }
-        return SearchRowsSnapshot(merged.values.toList(), matchedAuthors)
-    }
+        )
 
     private fun formatAttachmentError(error: Throwable): String =
         formatAttachmentErrorMessage(error, deps.strings)
@@ -5507,17 +5340,3 @@ class MainViewModel(
         }
     }
 }
-
-/**
- * Sync-burst coalescing for read-only list/metadata projections that have no paging contract:
- * drop consecutive identical values (a JOINed `items`/`notes` write often produces the same rows)
- * and, while a sync is running, forward at most one emission per sample window (always the latest).
- *
- * [sampleWhileRunning] resubscribes to the upstream when the sync flag drops, so the first
- * post-sync value is delivered immediately and no terminal value is lost. Search/debounce paths
- * keep their own timing; this is only applied to the projections whose output is a pure function
- * of the current DB snapshot.
- */
-@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
-internal fun <T> Flow<T>.coalesceDuringSync(running: Flow<Boolean>): Flow<T> =
-    distinctUntilChanged().sampleWhileRunning(running)

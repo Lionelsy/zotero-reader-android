@@ -1,397 +1,929 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
+import io.github.lionelsy.zoteroreader.data.db.CollectionItemMembership
+import io.github.lionelsy.zoteroreader.data.db.CollectionWithCount
+import io.github.lionelsy.zoteroreader.data.db.ItemListMetaRow
+import io.github.lionelsy.zoteroreader.data.db.ItemListRow
+import io.github.lionelsy.zoteroreader.data.db.ItemSearchListRow
+import io.github.lionelsy.zoteroreader.data.db.LastReadAtWriteCoalescer
+import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
+import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.data.db.SidebarCountsRow
+import io.github.lionelsy.zoteroreader.data.db.TagWithCount
+import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
+import io.github.lionelsy.zoteroreader.ui.list.Preordered
+import io.github.lionelsy.zoteroreader.ui.list.RowsSnapshot
+import io.github.lionelsy.zoteroreader.ui.list.isSearchScopedToView
+import io.github.lionelsy.zoteroreader.ui.list.shouldOfferWholeLibraryAction
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
+import java.io.IOException
 
 /**
- * Source-level wiring tests for the query/list rules. They stay source-level because the wiring
- * they pin needs Room, the Application or Compose to run. The behavioural halves are covered by:
- * - `NoteSummarySearchSqlTest` (runs the production notes-search SQL on sqlite-jdbc)
- * - `LastReadAtWriteCoalescerTest` (pause/leave write coalescing with virtual time)
- * - `SyncProjectionCoalescingTest` (`coalesceDuringSync` burst/dedupe semantics)
- * - `ListOrderingTest` (a scoped search intersects the whole-library hits with the view's rows;
- *   All Items and the notes view stay library-wide)
- * - `ListSelectionNavigationTest` (a detail-pane chip jump clears the search term; a sidebar
- *   view switch keeps it)
+ * Behaviour tests for the query/list seam layer:
  *
- * The scoped-search wiring pinned below is the same kind: the row intersection runs inside a
- * `MainViewModel` that needs the Application and its Room dependencies, and the widened action is
- * a Compose callback, so neither can be exercised as a JVM unit test. The word-cap branch of the
- * item and notes searches is also inside that ViewModel, so it is pinned here while the splitting
- * and the cap itself are covered behaviourally by `LibrarySearchTermsTest`.
+ * - notes and item searches keep the full-text SQL shape (whole-library notes, per-word LIKE
+ *   passes intersected by key, FTS + LIKE merged, hidden-author labels, the word cap);
+ * - a scoped search intersects whole-library hits with the view's own rows without inheriting a
+ *   SQL order;
+ * - every searched non-root view offers the whole-library action;
+ * - list selections apply the search term before the filter, and detail-pane chips clear the term
+ *   while a sidebar switch keeps it;
+ * - sync-burst projections coalesce their sources into five pipeline functions with the same
+ *   catch/flowOn fallbacks;
+ * - page changes plan only attachment progress, while open/pause/leave own `items.lastReadAt`;
+ * - a changed list key resets the loaded gate once, not on reconnecting to the same list.
+ *
+ * The SQL, coalescing, ordering, navigation and scroll halves are also covered by
+ * `NoteSummarySearchSqlTest`, `ItemListFtsSearchSqlTest`, `ItemListLikeSearchSqlTest`,
+ * `LibrarySearchTermsTest`, `ListOrderingTest`, `ListSelectionNavigationTest`, `ListLoadGateTest`,
+ * `ListScrollResetContractTest`, `SyncProjectionCoalescingTest`, `ListFlowTimingTest`,
+ * `CollectionItemMembershipSqlTest`, `LastReadAtWriteCoalescerTest`, `ReadingProgressSqlTest`,
+ * `PdfLandingPageTest` and `AccountSwitchWiringContractTest`.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class QueryListWiringTest {
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
+    private fun itemRow(key: String, title: String = key) = ItemListRow(
+        key = key,
+        itemType = "journalArticle",
+        title = title,
+        date = "2024",
+        year = "2024",
+        dateAdded = "2024-01-01"
+    )
+
+    private fun searchRow(key: String, creatorsJson: String = "[]") =
+        ItemSearchListRow(item = itemRow(key), creatorsJson = creatorsJson)
+
+    private fun note(key: String, preview: String = "") =
+        NoteSummaryRow(key = key, previewText = preview)
+
+    private fun failingFlow(): Flow<Nothing> = flow { throw IOException("boom") }
+
+    private fun hiddenAuthorJson(): String = """
+        [
+          {"creatorType": "author", "firstName": "Seungwoo", "lastName": "Shin"},
+          {"creatorType": "author", "firstName": "Minsoo", "lastName": "Kim"},
+          {"creatorType": "author", "firstName": "Jaehoon", "lastName": "Lee"}
+        ]
+    """.trimIndent()
+
+    // ------------------------------------------------------------------
+    // Notes search
+    // ------------------------------------------------------------------
+
+    @Test
+    fun noteSearchMatchesTheWholePlainTextButTheListStillOnlyGetsTheBoundedPreview() = runTest {
+        val allNotesCalls = mutableListOf<Int>()
+        val patterns = mutableListOf<String>()
+        val all = listOf(note("N1", "preview"))
+
+        val empty = noteSummariesForQueryFlow(
+            query = "",
+            allNotes = {
+                allNotesCalls += 1
+                flowOf(all)
+            },
+            searchNotes = { error("empty query must not search") },
+            onError = { _, _ -> }
+        ).first()
+        assertEquals(all, empty)
+        assertEquals(1, allNotesCalls.size)
+
+        val multi = noteSummariesForQueryFlow(
+            query = "alpha beta",
+            allNotes = { error("a non-empty query must search notes") },
+            searchNotes = { pattern ->
+                patterns += pattern
+                when (pattern) {
+                    LibraryQueryHelpers.buildLikePattern("alpha") -> flowOf(listOf(note("N1"), note("N2")))
+                    LibraryQueryHelpers.buildLikePattern("beta") -> flowOf(listOf(note("N2"), note("N3")))
+                    else -> error("unexpected pattern: $pattern")
+                }
+            },
+            onError = { _, _ -> }
+        ).first()
+        assertEquals(
+            listOf(LibraryQueryHelpers.buildLikePattern("alpha"), LibraryQueryHelpers.buildLikePattern("beta")),
+            patterns
+        )
+        assertEquals("every word must match the same note", listOf("N2"), multi.map { it.key })
+
+        var singleCalls = 0
+        val single = noteSummariesForQueryFlow(
+            query = "alpha",
+            allNotes = { error("unused") },
+            searchNotes = { pattern ->
+                singleCalls += 1
+                assertEquals(LibraryQueryHelpers.buildLikePattern("alpha"), pattern)
+                flowOf(listOf(note("N1")))
+            },
+            onError = { _, _ -> }
+        ).first()
+        assertEquals(1, singleCalls)
+        assertEquals(listOf("N1"), single.map { it.key })
+
+        var cappedCalls = 0
+        val tooManyWords = (1..(LibraryQueryHelpers.MAX_FTS_TOKENS + 1)).joinToString(" ") { "word$it" }
+        val capped = noteSummariesForQueryFlow(
+            query = tooManyWords,
+            allNotes = { error("unused") },
+            searchNotes = {
+                cappedCalls += 1
+                flowOf(listOf(note("N1")))
+            },
+            onError = { _, _ -> }
+        ).first()
+        assertTrue("a query past the word cap must show no rows", capped.isEmpty())
+        assertEquals("no per-word scan may run past the word cap", 0, cappedCalls)
+
+        val tags = mutableListOf<String>()
+        val allNotesError = noteSummariesForQueryFlow(
+            query = "",
+            allNotes = { failingFlow() },
+            searchNotes = { error("unused") },
+            onError = { tag, _ -> tags += tag }
+        ).first()
+        assertTrue(allNotesError.isEmpty())
+        assertEquals(listOf("flow_all_notes"), tags)
+
+        val searchTags = mutableListOf<String>()
+        val searchError = noteSummariesForQueryFlow(
+            query = "alpha",
+            allNotes = { error("unused") },
+            searchNotes = { failingFlow() },
+            onError = { tag, _ -> searchTags += tag }
+        ).first()
+        assertTrue(searchError.isEmpty())
+        assertEquals(listOf("flow_note_search"), searchTags)
     }
 
-    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
-        val start = source.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = source.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return source.substring(start, end)
-    }
+    // ------------------------------------------------------------------
+    // Literature search
+    // ------------------------------------------------------------------
 
-    private fun blockAfter(source: String, startMarker: String, maxChars: Int): String {
-        val start = source.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        return source.substring(start, minOf(source.length, start + maxChars))
+    @Test
+    fun literatureSearchKeepsTheExistingFtsPlusLikeSemantics() = runTest {
+        val patterns = mutableListOf<String>()
+        val likeErrors = mutableListOf<String>()
+        val likeRows = likeRowsForTermsFlow(
+            terms = listOf("alpha", "beta"),
+            searchLike = { pattern ->
+                patterns += pattern
+                when (pattern) {
+                    LibraryQueryHelpers.buildLikePattern("alpha") -> flowOf(listOf(searchRow("A"), searchRow("B")))
+                    LibraryQueryHelpers.buildLikePattern("beta") -> flowOf(listOf(searchRow("B"), searchRow("C")))
+                    else -> error("unexpected pattern: $pattern")
+                }
+            },
+            onError = { tag, _ -> likeErrors += tag }
+        ).first()
+        assertEquals(
+            listOf(LibraryQueryHelpers.buildLikePattern("alpha"), LibraryQueryHelpers.buildLikePattern("beta")),
+            patterns
+        )
+        assertEquals(listOf("B"), likeRows.map { it.item.key })
+        assertTrue(likeErrors.isEmpty())
+
+        val likeErrorRows = likeRowsForTermsFlow(
+            terms = listOf("alpha"),
+            searchLike = { failingFlow() },
+            onError = { tag, _ -> likeErrors += tag }
+        ).first()
+        assertTrue(likeErrorRows.isEmpty())
+        assertEquals(listOf("search_like"), likeErrors)
+
+        val ftsQueries = mutableListOf<String>()
+        val combinedPatterns = mutableListOf<String>()
+        val authorHits = mutableListOf<Pair<String, Map<String, String>>>()
+        val combinedErrors = mutableListOf<String>()
+        val combined = searchItemsCombinedFlow(
+            query = "attention Jaehoon",
+            searchFts = { ftsQuery ->
+                ftsQueries += ftsQuery
+                flowOf(listOf(searchRow("A"), searchRow("B")))
+            },
+            searchLike = { pattern ->
+                combinedPatterns += pattern
+                when (pattern) {
+                    LibraryQueryHelpers.buildLikePattern("attention") -> flowOf(listOf(searchRow("B")))
+                    LibraryQueryHelpers.buildLikePattern("Jaehoon") -> flowOf(listOf(searchRow("B"), searchRow("C")))
+                    else -> error("unexpected pattern: $pattern")
+                }
+            },
+            onError = { tag, _ -> combinedErrors += tag },
+            onAuthorHits = { query, authors -> authorHits += query to authors }
+        ).first()
+        assertEquals(listOf(LibraryQueryHelpers.buildFtsMatchQuery("attention Jaehoon")), ftsQueries)
+        assertEquals(
+            listOf(
+                LibraryQueryHelpers.buildLikePattern("attention"),
+                LibraryQueryHelpers.buildLikePattern("Jaehoon")
+            ),
+            combinedPatterns
+        )
+        assertEquals(
+            "FTS hits come first, then LIKE-only hits, and LIKE rows are intersected by every word",
+            listOf("A", "B"),
+            combined.map { it.key }
+        )
+        assertEquals("attention Jaehoon" to emptyMap<String, String>(), authorHits.single())
+        assertTrue(combinedErrors.isEmpty())
+
+        val hiddenHits = mutableListOf<Pair<String, Map<String, String>>>()
+        val hidden = searchItemsCombinedFlow(
+            query = "Jaehoon",
+            searchFts = { flowOf(listOf(searchRow("A", hiddenAuthorJson()))) },
+            searchLike = { flowOf(listOf(searchRow("A", hiddenAuthorJson()))) },
+            onError = { _, _ -> },
+            onAuthorHits = { query, authors -> hiddenHits += query to authors }
+        ).first()
+        assertEquals(listOf("A"), hidden.map { it.key })
+        assertEquals(
+            mapOf("A" to "Jaehoon Lee"),
+            hiddenHits.single().second
+        )
+
+        val ftsErrorTags = mutableListOf<String>()
+        val ftsFailed = searchItemsCombinedFlow(
+            query = "alpha",
+            searchFts = { failingFlow() },
+            searchLike = { flowOf(listOf(searchRow("B"))) },
+            onError = { tag, _ -> ftsErrorTags += tag },
+            onAuthorHits = { _, _ -> }
+        ).first()
+        assertEquals("the LIKE side still serves a failed FTS lookup", listOf("B"), ftsFailed.map { it.key })
+        assertEquals(listOf("search_fts"), ftsErrorTags)
+
+        var limitFtsCalls = 0
+        var limitLikeCalls = 0
+        var limitAuthorCalls = 0
+        val tooManyWords = (1..(LibraryQueryHelpers.MAX_FTS_TOKENS + 1)).joinToString(" ") { "word$it" }
+        val capped = searchItemsCombinedFlow(
+            query = tooManyWords,
+            searchFts = {
+                limitFtsCalls += 1
+                flowOf(listOf(searchRow("A")))
+            },
+            searchLike = {
+                limitLikeCalls += 1
+                flowOf(listOf(searchRow("A")))
+            },
+            onError = { _, _ -> },
+            onAuthorHits = { _, _ -> limitAuthorCalls += 1 }
+        ).first()
+        assertTrue("a query past the word cap must return no rows", capped.isEmpty())
+        assertEquals("the cap short-circuits before FTS", 0, limitFtsCalls)
+        assertEquals("the cap short-circuits before LIKE", 0, limitLikeCalls)
+        assertEquals("no author hits are published for an empty capped result", 0, limitAuthorCalls)
     }
 
     @Test
-    fun noteSearchMatchesTheWholePlainTextButTheListStillOnlyGetsTheBoundedPreview() {
-        val dao = source("data/db/LibraryDao.kt")
-        assertTrue(
-            "the notes list must search notes.plainText in SQLite, not the 500-char preview",
-            dao.contains("abstract fun searchNoteSummaries(pattern: String): Flow<List<NoteSummaryRow>>")
-        )
-        val viewModel = source("ui/MainViewModel.kt")
-        val notesSearch = blockBetween(
-            viewModel,
-            "    private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> {",
-            "    /**\n     * Cold-start gate"
-        )
-        assertTrue(
-            "a non-empty notes query must go through the full-text DAO query",
-            notesSearch.contains(
-                "libraryDao.searchNoteSummaries(LibraryQueryHelpers.buildLikePattern(term))"
-            )
-        )
-        assertTrue(
-            "a multi-word notes query must be split into per-word SQL passes",
-            notesSearch.contains("val split = LibraryQueryHelpers.splitSearchTerms(query)")
-        )
-        assertTrue(
-            "a notes query past the word cap must show no rows instead of one scan per word",
-            notesSearch.contains("if (split.exceedsLimit) return flowOf(emptyList())")
-        )
-        assertFalse(
-            "the old in-memory preview filter must be gone (it silently missed text past 500)",
-            viewModel.contains("entry.previewText.contains(query, ignoreCase = true)")
-        )
-    }
+    fun aSearchedViewIntersectsTheWholeLibraryHitsWithItsOwnUnsearchedRows() = runTest {
+        val hits = listOf(itemRow("A"), itemRow("B"), itemRow("C"), itemRow("A"))
+        val viewRows = listOf(itemRow("C"), itemRow("A"))
 
-    @Test
-    fun literatureSearchKeepsTheExistingFtsPlusLikeSemantics() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val combined = blockBetween(
-            viewModel,
-            "    private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {",
-            "    private fun formatAttachmentError("
+        var searchQuery: String? = null
+        var viewFilter: NavigationFilter? = null
+        val scoped = scopedSearchRowsFlow(
+            filter = NavigationFilter.Collection("C1", "Reading"),
+            query = "attention",
+            searchItems = { query ->
+                searchQuery = query
+                flowOf(hits)
+            },
+            viewRows = { filter ->
+                viewFilter = filter
+                flowOf(RowsSnapshot(viewRows, Preordered.DATE_ADDED_DESC))
+            }
+        ).first()
+        assertEquals("attention", searchQuery)
+        assertEquals(NavigationFilter.Collection("C1", "Reading"), viewFilter)
+        assertEquals(
+            "the hits are intersected with the view's rows in search order, first occurrence wins",
+            listOf("A", "C"),
+            scoped.rows.map { it.key }
         )
-        assertTrue("title search must keep the FTS branch", combined.contains("libraryDao.searchItemListRowsFts(ftsQuery)"))
-        assertTrue("both branches must still be merged", combined.contains("combine(ftsFlow, likeFlow)"))
-        assertTrue(
-            "the LIKE branch must be the word-split fallback, skipped past the word cap",
-            combined.contains("val split = LibraryQueryHelpers.splitSearchTerms(safeQuery)") &&
-                combined.contains("if (split.exceedsLimit)") &&
-                combined.contains("likeRowsForTerms(split.terms)")
-        )
-        val capIndex = combined.indexOf("if (split.exceedsLimit)")
-        val ftsIndex = combined.indexOf("libraryDao.searchItemListRowsFts(ftsQuery)")
-        assertTrue(
-            "the word cap must short-circuit before the FTS MATCH too, so no rows come back past it",
-            capIndex >= 0 && ftsIndex > capIndex
+        assertEquals(
+            "the intersection must not inherit a SQL ordering",
+            Preordered.NONE,
+            scoped.preordered
         )
 
-        val like = blockBetween(
-            viewModel,
-            "    private fun likeRowsForTerms(terms: List<String>): Flow<List<ItemSearchListRow>> {",
-            "    private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> {"
-        )
-        assertTrue(
-            "each LIKE word must stay a single-parameter DAO query",
-            like.contains("libraryDao.searchItemListRowsLike(LibraryQueryHelpers.buildLikePattern(term))")
-        )
-        assertTrue(
-            "the per-word results must be intersected by item key",
-            like.contains("LibraryQueryHelpers.intersectByKey(results.toList()) { it.item.key }")
-        )
+        for (filter in listOf(
+            NavigationFilter.Unread,
+            NavigationFilter.RecentlyRead,
+            NavigationFilter.CachedOffline,
+            NavigationFilter.Collection("C2", "Other"),
+            NavigationFilter.Tag("ml")
+        )) {
+            assertTrue("$filter scopes its search", isSearchScopedToView(filter))
+        }
+        assertFalse(isSearchScopedToView(NavigationFilter.AllItems))
+        assertFalse(isSearchScopedToView(NavigationFilter.AllNotes))
+
+        var unscopedViewCalls = 0
+        var unscopedQuery: String? = null
+        val unscoped = scopedSearchRowsFlow(
+            filter = NavigationFilter.AllItems,
+            query = "attention",
+            searchItems = { query ->
+                unscopedQuery = query
+                flowOf(listOf(itemRow("A")))
+            },
+            viewRows = {
+                unscopedViewCalls += 1
+                flowOf(RowsSnapshot(emptyList(), Preordered.NONE))
+            }
+        ).first()
+        assertEquals("attention", unscopedQuery)
+        assertEquals("All Items searches the whole library without loading a view list", 0, unscopedViewCalls)
+        assertEquals(listOf("A"), unscoped.rows.map { it.key })
+        assertEquals(Preordered.NONE, unscoped.preordered)
     }
 
-    @Test
-    fun aSearchedViewIntersectsTheWholeLibraryHitsWithItsOwnUnsearchedRows() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val rowsFor = blockBetween(
-            viewModel,
-            "    private fun listRowsFor(",
-            "    /**\n     * Null until a list has arrived"
-        )
-        assertTrue(
-            "a searched view must ask whether its search is scoped to the view",
-            rowsFor.contains("if (!isSearchScopedToView(filter)) {")
-        )
-        assertTrue(
-            "a scoped search must still run the whole-library search",
-            rowsFor.contains("searchItemsCombined(query),")
-        )
-        assertTrue(
-            "the view's rows must be the same view loaded with no term",
-            rowsFor.contains("listRowsFor(resolveListSource(filter, \"\"), filter, \"\")")
-        )
-        assertTrue(
-            "the scoped result must be the search hits intersected with the view's rows",
-            rowsFor.contains("intersectSearchWithView(hits, view.rows)")
-        )
-        assertTrue(
-            "the intersection must not inherit a SQL ordering: the picked sort still applies",
-            rowsFor.contains(
-                "RowsSnapshot(intersectSearchWithView(hits, view.rows), Preordered.NONE)"
-            )
-        )
-    }
+    // ------------------------------------------------------------------
+    // Selection + whole-library action
+    // ------------------------------------------------------------------
 
     @Test
     fun theScopedSearchBarWidensToAllItemsAndKeepsTheTerm() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val action = blockBetween(
-            viewModel,
-            "    fun searchWholeLibrary() {",
-            "    fun selectCollectionByEntity(collection: CollectionEntity) {"
-        )
-        assertTrue(
-            "the action must land on All Items",
-            action.contains("filter = NavigationFilter.AllItems")
-        )
-        assertTrue(
-            "the term must survive the widening, as on any sidebar view switch",
-            action.contains("origin = FilterSelectionOrigin.SIDEBAR")
-        )
+        val collection = NavigationFilter.Collection("C1", "Reading")
+        val tag = NavigationFilter.Tag("transformers")
+        assertTrue(shouldOfferWholeLibraryAction(collection, "attention"))
+        assertTrue(shouldOfferWholeLibraryAction(NavigationFilter.AllNotes, "attention"))
+        assertTrue(shouldOfferWholeLibraryAction(NavigationFilter.Unread, "attention"))
+        assertTrue(shouldOfferWholeLibraryAction(NavigationFilter.RecentlyRead, "attention"))
+        assertTrue(shouldOfferWholeLibraryAction(NavigationFilter.CachedOffline, "attention"))
+        assertTrue(shouldOfferWholeLibraryAction(tag, "attention"))
+        assertFalse("All Items is already the whole library", shouldOfferWholeLibraryAction(NavigationFilter.AllItems, "attention"))
+        assertFalse("an empty search has nothing to widen", shouldOfferWholeLibraryAction(collection, ""))
+        assertFalse("a whitespace search is not searching", shouldOfferWholeLibraryAction(collection, "   "))
+        assertFalse(shouldOfferWholeLibraryAction(NavigationFilter.AllNotes, ""))
 
-        val itemListPane = source("ui/list/ItemListPane.kt")
-        val bar = blockBetween(
-            itemListPane,
-            "private fun FilterContextBar(",
-            "private fun SyncBannerHost("
+        val before = ListSelection(
+            filter = collection,
+            searchQuery = "attention",
+            selectedItemKey = "ITEM_1"
         )
-        assertTrue(
-            "the bar must offer the action on every searched non-root view, notes included",
-            bar.contains("val showsWholeLibraryAction = isSearching && hasNonRootFilter")
+        val widened = before.afterSelectingFilter(
+            filter = NavigationFilter.AllItems,
+            origin = FilterSelectionOrigin.SIDEBAR
         )
-        assertTrue(
-            "the bar must hand its action to the host callback",
-            bar.contains("onClick = onSearchWholeLibrary")
-        )
-
-        val mainScreen = source("ui/MainScreen.kt")
-        val listPane = blockBetween(mainScreen, "            ItemListPane(", "        val detailPaneContent")
-        assertTrue(
-            "the list pane's widened search must reach the ViewModel action",
-            listPane.contains("onSearchWholeLibrary = viewModel::searchWholeLibrary")
-        )
+        assertEquals(NavigationFilter.AllItems, widened.filter)
+        assertEquals("the term survives the widening", "attention", widened.searchQuery)
+        assertNull("the selection from the old view is dropped", widened.selectedItemKey)
     }
 
     @Test
     fun pageChangesPersistAttachmentProgressButNotTheItemLastReadTimestamp() {
-        val viewModel = source("ui/MainViewModel.kt")
-        val block = blockBetween(
-            viewModel,
-            "    fun onPdfPageChanged(",
-            "    fun togglePdfNightInvert("
+        val attachment = AttachmentEntity(
+            key = "ATT",
+            parentItemKey = "ITEM",
+            filename = "Paper.pdf",
+            contentType = "application/pdf",
+            lastReadPage = 2,
+            totalPages = 10
         )
-        assertTrue(
-            "attachment lastReadPage must stay on the persisted-page path",
-            block.contains("libraryDao.updateReadProgress(")
+        val session = PdfDocumentSession(
+            itemKey = "ITEM",
+            itemTitle = "Paper",
+            activeAttachment = attachment,
+            filePath = "/tmp/ATT.pdf"
         )
-        assertTrue(
-            "a settled page only arms the pause timer for items.lastReadAt",
-            block.contains("lastReadAtWrites.onPageSettled(liveItemKey)")
+
+        val plan = planPdfPageChange(
+            session = session,
+            attachmentKey = "ATT",
+            pageIndex = 7,
+            totalPages = 20,
+            clearingAllData = false
         )
-        assertFalse(
-            "items.lastReadAt must not be written on every persisted page",
-            block.contains("markItemRead")
+        assertTrue(plan.proceed)
+        val updated = requireNotNull(plan.updatedSession)
+        assertEquals(7, updated.activeAttachment.lastReadPage)
+        assertEquals(20, updated.activeAttachment.totalPages)
+        assertTrue(updated.hasLanded)
+        assertEquals("ITEM", plan.pauseItemKey)
+        assertEquals(PdfPageProgressWrite("ATT", 7, 20), plan.progressWrite)
+        assertFalse("page changes never write items.lastReadAt directly", plan.writesItemLastReadAt)
+
+        val clearing = planPdfPageChange(
+            session = session,
+            attachmentKey = "ATT",
+            pageIndex = 7,
+            totalPages = 20,
+            clearingAllData = true
         )
+        assertFalse(clearing.proceed)
+        assertNull(clearing.updatedSession)
+        assertNull(clearing.pauseItemKey)
+        assertNull(clearing.progressWrite)
+        assertFalse(clearing.writesItemLastReadAt)
     }
 
     @Test
-    fun openLeaveAndPauseOwnTheItemLastReadTimestamp() {
-        val viewModel = source("ui/MainViewModel.kt")
-
-        val openBlock = blockBetween(
-            viewModel,
-            "    private fun openAttachmentInReader(",
-            "    /**\n     * Gate for every PDF action"
-        )
-        assertTrue(
-            "open must still stamp items.lastReadAt (with isRead)",
-            openBlock.contains("libraryDao.markItemRead(item.key, isRead = true, lastReadAt = now)")
-        )
-        assertTrue(
-            "open must take over the pause-timer session",
-            openBlock.contains("lastReadAtWrites.onOpened(item.key)")
-        )
-
-        val closeBlock = blockBetween(
-            viewModel,
-            "    fun closePdfReader() {",
-            "    fun openAttachmentExternally("
-        )
-        assertTrue(
-            "closing the reader must flush the leave event",
-            closeBlock.contains("lastReadAtWrites.onLeft(closingItemKey)")
+    fun openLeaveAndPauseOwnTheItemLastReadTimestamp() = runTest {
+        val itemWrites = mutableListOf<Triple<String, Boolean, Long>>()
+        val attachmentOpens = mutableListOf<Pair<String, Long>>()
+        val pauseWrites = mutableListOf<Pair<String, Long>>()
+        val owner = ReaderReadTimestampOwner(
+            coalescer = LastReadAtWriteCoalescer(
+                scope = backgroundScope,
+                pauseMillis = 30_000L,
+                clock = { testScheduler.currentTime },
+                write = { key, timestamp -> pauseWrites += key to timestamp }
+            ),
+            clock = { testScheduler.currentTime },
+            markItemRead = { key, isRead, timestamp ->
+                itemWrites += Triple(key, isRead, timestamp)
+            },
+            updateAttachmentLastOpened = { key, timestamp ->
+                attachmentOpens += key to timestamp
+            }
         )
 
-        val clearBlock = blockAfter(viewModel, "    fun clearAllCredentials() {", maxChars = 2_000)
-        assertTrue(
-            "clear-all must cancel a pending pause write instead of racing the wipe",
-            clearBlock.contains("lastReadAtWrites.cancel()")
+        advanceTimeBy(1_000)
+        owner.stampOpenAndMarkAttachment("ITEM1", "ATT1")
+        assertEquals(
+            "open stamps items.lastReadAt with isRead true and the attachment open with the same timestamp",
+            listOf(Triple("ITEM1", true, 1_000L)),
+            itemWrites
         )
+        assertEquals(listOf("ATT1" to 1_000L), attachmentOpens)
+
+        owner.onOpened("ITEM1")
+        owner.onPageSettled("ITEM1")
+        advanceTimeBy(29_999)
+        runCurrent()
+        assertTrue("page changes only arm the pause timer, never write items.lastReadAt directly", pauseWrites.isEmpty())
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(listOf("ITEM1" to 31_000L), pauseWrites)
+
+        owner.onPageSettled("ITEM1")
+        advanceTimeBy(5_000)
+        owner.onLeft("ITEM1")
+        runCurrent()
+        assertEquals(
+            "closing the reader flushes the leave event immediately and cancels the pending pause",
+            listOf("ITEM1" to 31_000L, "ITEM1" to 36_000L),
+            pauseWrites
+        )
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals("the cancelled pause must not fire after the leave flush", 2, pauseWrites.size)
+
+        owner.onOpened("ITEM2")
+        owner.onPageSettled("ITEM2")
+        advanceTimeBy(5_000)
+        owner.cancel()
+        owner.onLeft()
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals("clear-all cancels the pending pause instead of writing it", 2, pauseWrites.size)
+    }
+
+    // ------------------------------------------------------------------
+    // Sync projections
+    // ------------------------------------------------------------------
+
+    @Test
+    fun sidebarAndMetadataProjectionsCoalesceBurstsAndCatchErrors() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val source = MutableSharedFlow<SidebarCountsRow>(extraBufferCapacity = 16)
+        val running = MutableStateFlow(false)
+        val seen = mutableListOf<SidebarCounts>()
+        val errors = mutableListOf<String>()
+        backgroundScope.launch {
+            projectSidebarCounts(
+                source = source,
+                syncRunning = running,
+                onError = { tag, _ -> errors += tag },
+                dispatcher = dispatcher
+            ).collect { seen += it }
+        }
+        runCurrent()
+
+        source.tryEmit(SidebarCountsRow(1, 2, 3, 4, 5))
+        runCurrent()
+        assertEquals(listOf(SidebarCounts(1, 2, 3, 4, 5)), seen)
+        source.tryEmit(SidebarCountsRow(1, 2, 3, 4, 5))
+        runCurrent()
+        assertEquals("identical snapshots are deduplicated", 1, seen.size)
+
+        running.value = true
+        runCurrent()
+        source.tryEmit(SidebarCountsRow(2, 0, 0, 0, 0))
+        advanceTimeBy(50)
+        source.tryEmit(SidebarCountsRow(3, 0, 0, 0, 0))
+        advanceTimeBy(50)
+        source.tryEmit(SidebarCountsRow(4, 0, 0, 0, 0))
+        runCurrent()
+        assertEquals("nothing is published inside the sampling window", 1, seen.size)
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals("the tick emits only the newest snapshot", 4, seen.last().allItems)
+
+        running.value = false
+        runCurrent()
+        source.tryEmit(SidebarCountsRow(5, 0, 0, 0, 0))
+        runCurrent()
+        assertEquals("after sync drops, the first value is delivered immediately", 5, seen.last().allItems)
+        assertTrue(errors.isEmpty())
+
+        val failedSeen = mutableListOf<SidebarCounts>()
+        val failedErrors = mutableListOf<String>()
+        backgroundScope.launch {
+            projectSidebarCounts(
+                source = failingFlow(),
+                syncRunning = MutableStateFlow(false),
+                onError = { tag, _ -> failedErrors += tag },
+                dispatcher = dispatcher
+            ).collect { failedSeen += it }
+        }
+        runCurrent()
+        assertEquals(listOf(SidebarCounts()), failedSeen)
+        assertEquals(listOf("flow_sidebar_counts"), failedErrors)
+
+        val metaSource = MutableSharedFlow<List<ItemListMetaRow>>(extraBufferCapacity = 16)
+        val metaRunning = MutableStateFlow(true)
+        val metaSeen = mutableListOf<List<ItemListMetaRow>>()
+        backgroundScope.launch {
+            projectItemListMeta(
+                source = metaSource,
+                syncRunning = metaRunning,
+                onError = { tag, _ -> failedErrors += tag },
+                dispatcher = dispatcher
+            ).collect { metaSeen += it }
+        }
+        runCurrent()
+        metaSource.tryEmit(listOf(ItemListMetaRow("A", 1)))
+        advanceTimeBy(100)
+        metaSource.tryEmit(listOf(ItemListMetaRow("A", 2)))
+        advanceTimeBy(100)
+        metaSource.tryEmit(listOf(ItemListMetaRow("A", 3)))
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals("per-item metadata is sampled during sync bursts", listOf(listOf(ItemListMetaRow("A", 3))), metaSeen)
+        metaRunning.value = false
+        runCurrent()
+        metaSource.tryEmit(listOf(ItemListMetaRow("A", 4)))
+        runCurrent()
+        assertEquals("after sync drops, the first value is delivered immediately", 4, metaSeen.last().single().noteCount)
+
+        val metaFailed = projectItemListMeta(
+            source = failingFlow(),
+            syncRunning = MutableStateFlow(false),
+            onError = { tag, _ -> failedErrors += tag },
+            dispatcher = UnconfinedTestDispatcher(testScheduler)
+        ).first()
+        assertTrue(metaFailed.isEmpty())
+        assertTrue("flow_list_item_meta" in failedErrors)
     }
 
     @Test
-    fun listAndMetadataProjectionsAreCoalescedDuringSync() {
-        val viewModel = source("ui/MainViewModel.kt")
+    fun collectionTreeUsesLiveMembershipsAndFallsBackPerSource() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val parent = CollectionWithCount(CollectionEntity(key = "P", name = "Parent"), directItemCount = 1)
+        val child = CollectionWithCount(
+            CollectionEntity(key = "C", name = "Child", parentKey = "P"),
+            directItemCount = 1
+        )
+        val memberships = listOf(
+            CollectionItemMembership("P", "I1"),
+            CollectionItemMembership("C", "I1"),
+            CollectionItemMembership("C", "I2")
+        )
+        val expandedEvents = mutableListOf<Set<String>>()
+        val tree = projectCollectionTree(
+            collectionsSource = flowOf(listOf(child, parent)),
+            membershipsSource = flowOf(memberships),
+            collapsed = flowOf(emptySet()),
+            pinned = flowOf(emptySet()),
+            syncRunning = flowOf(false),
+            onExpanded = { expandedEvents += it },
+            onError = { _, _ -> },
+            dispatcher = dispatcher
+        ).first()
+        assertEquals(listOf("P", "C"), tree.map { it.collection.key })
+        assertEquals(0, tree[0].depth)
+        assertEquals(1, tree[1].depth)
+        assertEquals("the recursive count unions overlapping subtree memberships once", 2, tree[0].recursiveItemCount)
+        assertTrue(tree[0].hasChildren)
+        assertTrue(tree[0].isExpanded)
+        assertTrue("P" in expandedEvents.single())
 
-        assertTrue(
-            "the shared helper must dedupe then sample while sync runs",
-            viewModel.contains("distinctUntilChanged().sampleWhileRunning(running)")
-        )
+        val collapsedTree = projectCollectionTree(
+            collectionsSource = flowOf(listOf(child, parent)),
+            membershipsSource = flowOf(memberships),
+            collapsed = flowOf(setOf("P")),
+            pinned = flowOf(emptySet()),
+            syncRunning = flowOf(false),
+            onExpanded = {},
+            onError = { _, _ -> },
+            dispatcher = dispatcher
+        ).first()
+        assertEquals("a collapsed parent hides its children", listOf("P"), collapsedTree.map { it.collection.key })
+        assertFalse(collapsedTree.single().isExpanded)
 
-        val sidebar = blockBetween(
-            viewModel,
-            "val sidebarCounts: StateFlow<SidebarCounts>",
-            "val collectionTreeNodes:"
-        )
-        assertTrue("sidebar counters must coalesce during sync", sidebar.contains(".coalesceDuringSync(syncRunning)"))
+        val errors = mutableListOf<String>()
+        val collectionsFailed = projectCollectionTree(
+            collectionsSource = failingFlow(),
+            membershipsSource = flowOf(memberships),
+            collapsed = flowOf(emptySet()),
+            pinned = flowOf(emptySet()),
+            syncRunning = flowOf(false),
+            onExpanded = {},
+            onError = { tag, _ -> errors += tag },
+            dispatcher = dispatcher
+        ).first()
+        assertTrue(collectionsFailed.isEmpty())
+        assertEquals(listOf("flow_collections"), errors)
 
-        val collections = blockBetween(
-            viewModel,
-            "val collectionTreeNodes: StateFlow<List<CollectionTreeNode>>",
-            "val visibleTags: StateFlow<List<TagWithCount>>"
-        )
-        assertTrue("collection tree source must coalesce during sync", collections.contains(".coalesceDuringSync(syncRunning)"))
-        assertTrue(
-            "the tree must be built from the live-membership query proven by CollectionItemMembershipSqlTest",
-            collections.contains("libraryDao.observeActiveCollectionItemMemberships()")
-        )
+        val membershipErrors = mutableListOf<String>()
+        val membershipsFailed = projectCollectionTree(
+            collectionsSource = flowOf(listOf(parent)),
+            membershipsSource = failingFlow(),
+            collapsed = flowOf(emptySet()),
+            pinned = flowOf(emptySet()),
+            syncRunning = flowOf(false),
+            onExpanded = {},
+            onError = { tag, _ -> membershipErrors += tag },
+            dispatcher = dispatcher
+        ).first()
+        assertEquals(listOf("P"), membershipsFailed.map { it.collection.key })
+        assertEquals(0, membershipsFailed.single().recursiveItemCount)
+        assertEquals(listOf("flow_collection_memberships"), membershipErrors)
 
-        val tags = blockBetween(
-            viewModel,
-            "val visibleTags: StateFlow<List<TagWithCount>>",
-            "private val itemListMeta:"
-        )
-        assertTrue("tag projection must coalesce during sync", tags.contains(".coalesceDuringSync(syncRunning)"))
-
-        val itemMeta = blockBetween(
-            viewModel,
-            "private val itemListMeta:",
-            "val noteCountsByItem:"
-        )
-        assertTrue("per-item note/tag metadata must coalesce during sync", itemMeta.contains(".coalesceDuringSync(syncRunning)"))
-
-        // The notes projection is `displayedNoteList` since the scroll reset (shell-1): the rows
-        // travel with the filter/search they were loaded for, in one value.
-        val notes = blockBetween(
-            viewModel,
-            "val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?>",
-            "private fun noteSummariesForQuery"
-        )
-        assertTrue("notes list must coalesce during sync", notes.contains(".coalesceDuringSync(syncRunning)"))
+        val treeErrors = mutableListOf<String>()
+        val buildFailed = projectCollectionTree(
+            collectionsSource = flowOf(listOf(parent)),
+            membershipsSource = flowOf(memberships),
+            collapsed = flowOf(emptySet()),
+            pinned = flowOf(emptySet()),
+            syncRunning = flowOf(false),
+            onExpanded = { throw IOException("tree build") },
+            onError = { tag, _ -> treeErrors += tag },
+            dispatcher = dispatcher
+        ).first()
+        assertTrue("a failed tree build falls back to an empty tree", buildFailed.isEmpty())
+        assertEquals(listOf("flow_collection_tree"), treeErrors)
     }
+
+    @Test
+    fun visibleTagsAndDisplayedNotesKeepTheirSourcesAndCoalescing() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val showAuto = MutableStateFlow(false)
+        val filter = MutableStateFlow("")
+        val tagSourceCalls = mutableListOf<Boolean>()
+        val tagSource = { includeAuto: Boolean ->
+            tagSourceCalls += includeAuto
+            flowOf(
+                listOf(
+                    TagWithCount("ML", isAutomatic = false, itemCount = 3),
+                    TagWithCount("ML", isAutomatic = true, itemCount = 5),
+                    TagWithCount("Auto", isAutomatic = true, itemCount = 2)
+                )
+            )
+        }
+        val tags = projectVisibleTags(
+            showAutoTags = showAuto,
+            tagSource = tagSource,
+            filterQuery = filter,
+            syncRunning = MutableStateFlow(false),
+            onError = { _, _ -> },
+            dispatcher = UnconfinedTestDispatcher(testScheduler)
+        ).first()
+        assertEquals(listOf(false), tagSourceCalls)
+        val byName = tags.associateBy { it.tag }
+        assertEquals("manual takes precedence over automatic", false, byName.getValue("ML").isAutomatic)
+        assertEquals(5, byName.getValue("ML").itemCount)
+        assertEquals(listOf("ML", "Auto"), tags.map { it.tag })
+
+        val filtered = projectVisibleTags(
+            showAutoTags = showAuto,
+            tagSource = tagSource,
+            filterQuery = flowOf("  m "),
+            syncRunning = MutableStateFlow(false),
+            onError = { _, _ -> },
+            dispatcher = UnconfinedTestDispatcher(testScheduler)
+        ).first()
+        assertEquals(listOf("ML"), filtered.map { it.tag })
+
+        val autoTags = projectVisibleTags(
+            showAutoTags = flowOf(true),
+            tagSource = tagSource,
+            filterQuery = flowOf(""),
+            syncRunning = MutableStateFlow(false),
+            onError = { _, _ -> },
+            dispatcher = UnconfinedTestDispatcher(testScheduler)
+        ).first()
+        assertEquals("changing the auto-tag switch re-queries the source", true, tagSourceCalls.last())
+        assertEquals(2, autoTags.size)
+
+        val tagErrors = mutableListOf<String>()
+        val failedTags = projectVisibleTags(
+            showAutoTags = flowOf(false),
+            tagSource = { failingFlow() },
+            filterQuery = flowOf(""),
+            syncRunning = MutableStateFlow(false),
+            onError = { tag, _ -> tagErrors += tag },
+            dispatcher = UnconfinedTestDispatcher(testScheduler)
+        ).first()
+        assertTrue(failedTags.isEmpty())
+        assertEquals(listOf("flow_tags"), tagErrors)
+
+        // Burst coalescing through the tag pipeline: one sample per 500ms window, latest wins.
+        val tagBurstSource = MutableSharedFlow<List<TagWithCount>>(extraBufferCapacity = 8)
+        val tagRunning = MutableStateFlow(true)
+        val tagSeen = mutableListOf<List<TagWithCount>>()
+        backgroundScope.launch {
+            projectVisibleTags(
+                showAutoTags = flowOf(false),
+                tagSource = { tagBurstSource },
+                filterQuery = flowOf(""),
+                syncRunning = tagRunning,
+                onError = { _, _ -> },
+                dispatcher = dispatcher
+            ).collect { tagSeen += it }
+        }
+        runCurrent()
+        tagBurstSource.tryEmit(listOf(TagWithCount("A", false, 1)))
+        advanceTimeBy(100)
+        tagBurstSource.tryEmit(listOf(TagWithCount("A", false, 2)))
+        advanceTimeBy(100)
+        tagBurstSource.tryEmit(listOf(TagWithCount("A", false, 3)))
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(listOf(listOf(TagWithCount("A", false, 3))), tagSeen)
+
+        // Notes projection: only AllNotes loads rows; other views return an empty keyed list.
+        val resetCount = mutableListOf<Int>()
+        val tracker = ListLoadResetTracker<ListQueryKey>()
+        val notesFilter = MutableStateFlow<NavigationFilter>(NavigationFilter.AllItems)
+        val notesQuery = MutableStateFlow("")
+        val noteSource = MutableSharedFlow<List<NoteSummaryRow>>(extraBufferCapacity = 8)
+        val noteRunning = MutableStateFlow(true)
+        val noteSeen = mutableListOf<DisplayedList<NoteSummaryRow>?>()
+        backgroundScope.launch {
+            projectDisplayedNotes(
+                navigationFilter = notesFilter,
+                debouncedQuery = notesQuery,
+                syncRunning = noteRunning,
+                noteSummaries = { noteSource },
+                resetTracker = tracker,
+                onReset = { resetCount += 1 },
+                onError = { _, _ -> },
+                dispatcher = dispatcher
+            ).collect { noteSeen += it }
+        }
+        runCurrent()
+        assertEquals("AllItems returns an empty notes list for its key", emptyList<NoteSummaryRow>(), noteSeen.last()?.rows)
+        assertEquals(1, resetCount.size)
+
+        notesFilter.value = NavigationFilter.AllNotes
+        runCurrent()
+        assertEquals(2, resetCount.size)
+        noteSource.tryEmit(listOf(note("N1")))
+        advanceTimeBy(100)
+        noteSource.tryEmit(listOf(note("N2")))
+        advanceTimeBy(500)
+        runCurrent()
+        assertEquals(listOf("N2"), noteSeen.last()?.rows?.map { it.key })
+        assertEquals("the notes key carries no sort order", null, noteSeen.last()?.key?.sort)
+        assertEquals(NavigationFilter.AllNotes, noteSeen.last()?.key?.filter)
+
+        // Reconnecting to the same list key does not reset the loaded gate.
+        resetCount.clear()
+        val sameKeyProjection = projectDisplayedNotes(
+            navigationFilter = MutableStateFlow(NavigationFilter.AllNotes),
+            debouncedQuery = MutableStateFlow(""),
+            syncRunning = MutableStateFlow(false),
+            noteSummaries = { flowOf(listOf(note("N1"))) },
+            resetTracker = ListLoadResetTracker<ListQueryKey>(),
+            onReset = { resetCount += 1 },
+            onError = { _, _ -> },
+            dispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+        assertEquals(listOf("N1"), sameKeyProjection.first()?.rows?.map { it.key })
+        assertEquals("the first key resets once", 1, resetCount.size)
+
+        val noteErrors = mutableListOf<String>()
+        val failedNotes = projectDisplayedNotes(
+            navigationFilter = flowOf(NavigationFilter.AllNotes),
+            debouncedQuery = flowOf(""),
+            syncRunning = flowOf(false),
+            noteSummaries = { failingFlow() },
+            resetTracker = ListLoadResetTracker<ListQueryKey>(),
+            onReset = {},
+            onError = { tag, _ -> noteErrors += tag },
+            dispatcher = UnconfinedTestDispatcher(testScheduler)
+        ).first()
+        assertNull("a failed notes projection emits null instead of stale rows", failedNotes)
+        assertEquals(listOf("flow_displayed_notes"), noteErrors)
+    }
+
+    // ------------------------------------------------------------------
+    // Selection applying order + load reset tracker
+    // ------------------------------------------------------------------
 
     @Test
     fun detailPaneChipJumpsClearTheSearchWhileASidebarSwitchKeepsIt() {
-        val viewModel = source("ui/MainViewModel.kt")
-
-        // `ListSelectionNavigationTest` proves what each origin does to the term and the
-        // selection; what is pinned here is that every route uses the right origin, and that the
-        // resulting selection's term really reaches the search state.
-        val collectionJump = blockBetween(
-            viewModel,
-            "    fun selectCollectionByEntity(collection: CollectionEntity) {",
-            "    fun selectTag(tag: String) {"
-        )
-        assertTrue(
-            "the collection chip jump must use the origin that clears the search term",
-            collectionJump.contains("FilterSelectionOrigin.DETAIL_PANE_CHIP")
-        )
-        val tagJump = blockBetween(
-            viewModel,
-            "    fun selectTag(tag: String) {",
-            "    fun toggleCollectionExpanded(collectionKey: String) {"
-        )
-        assertTrue(
-            "the tag chip jump must use the origin that clears the search term",
-            tagJump.contains("FilterSelectionOrigin.DETAIL_PANE_CHIP")
-        )
-        val sidebarSwitch = blockBetween(
-            viewModel,
-            "    fun selectFilter(filter: NavigationFilter) {",
-            "    fun resetToAllItems() {"
-        )
-        assertTrue(
-            "a sidebar view switch must use the origin that keeps the search term",
-            sidebarSwitch.contains("FilterSelectionOrigin.SIDEBAR")
-        )
-        val selectionApplier = blockBetween(
-            viewModel,
-            "    private fun applyListSelection(selection: ListSelection) {",
-            "    fun selectFilter(filter: NavigationFilter) {"
-        )
-        assertTrue(
-            "the selection's term must reach the search state, or a chip jump would keep filtering",
-            selectionApplier.contains("_searchQuery.value = selection.searchQuery")
+        val collection = NavigationFilter.Collection("C1", "Reading")
+        val tag = NavigationFilter.Tag("transformers")
+        val base = ListSelection(
+            filter = NavigationFilter.AllItems,
+            searchQuery = "attention",
+            selectedItemKey = "ITEM_1"
         )
 
-        // The panes reach exactly those actions: the detail pane's chips the two jumps above, the
-        // sidebar selectFilter.
-        val mainScreen = source("ui/MainScreen.kt")
-        val detailChips = blockBetween(
-            mainScreen,
-            "                onSelectCollection = { collection ->",
-            "                onOpenUrl = { url ->"
+        val collectionJump = base.afterSelectingFilter(collection, FilterSelectionOrigin.DETAIL_PANE_CHIP)
+        assertEquals(collection, collectionJump.filter)
+        assertEquals("a collection chip jump clears the term", "", collectionJump.searchQuery)
+        assertNull(collectionJump.selectedItemKey)
+        val tagJump = base.afterSelectingFilter(tag, FilterSelectionOrigin.DETAIL_PANE_CHIP)
+        assertEquals(tag, tagJump.filter)
+        assertEquals("a tag chip jump clears the term", "", tagJump.searchQuery)
+        assertNull(tagJump.selectedItemKey)
+
+        val sidebarSwitch = base.afterSelectingFilter(NavigationFilter.Unread, FilterSelectionOrigin.SIDEBAR)
+        assertEquals(NavigationFilter.Unread, sidebarSwitch.filter)
+        assertEquals("a sidebar view switch keeps the term", "attention", sidebarSwitch.searchQuery)
+        assertNull(sidebarSwitch.selectedItemKey)
+
+        val events = mutableListOf<String>()
+        var appliedSearch = ""
+        var appliedFilter: NavigationFilter = NavigationFilter.AllItems
+        var appliedSelection: String? = "ITEM_1"
+        applyListSelectionState(
+            selection = collectionJump,
+            updateSearchQuery = { events += "search:$it"; appliedSearch = it },
+            updateFilter = { events += "filter:$it"; appliedFilter = it },
+            updateSelectedItemKey = { events += "selection:$it"; appliedSelection = it }
         )
-        assertTrue(
-            "the detail pane's collection chip must reach the jump that clears the term",
-            detailChips.contains("viewModel.selectCollectionByEntity(collection)")
+        assertEquals(
+            "the term is written first so the new view cannot load with the old search",
+            listOf("search:", "filter:$collection", "selection:null"),
+            events
         )
-        assertTrue(
-            "the detail pane's tag chip must reach the jump that clears the term",
-            detailChips.contains("viewModel.selectTag(tag)")
+        assertEquals("", appliedSearch)
+        assertEquals(collection, appliedFilter)
+        assertNull(appliedSelection)
+
+        events.clear()
+        applyListSelectionState(
+            selection = sidebarSwitch,
+            updateSearchQuery = { events += "search:$it"; appliedSearch = it },
+            updateFilter = { events += "filter:$it"; appliedFilter = it },
+            updateSelectedItemKey = { events += "selection:$it"; appliedSelection = it }
         )
-        val sidebar = blockBetween(
-            mainScreen,
-            "                onSelectFilter = { filter ->",
-            "                onToggleCollectionExpand = viewModel::toggleCollectionExpanded,"
-        )
-        assertTrue(
-            "the sidebar's view switch must reach selectFilter, which keeps the term",
-            sidebar.contains("viewModel.selectFilter(filter)")
-        )
+        assertEquals("search:attention", events.first())
+        assertEquals("attention", appliedSearch)
+        assertEquals(NavigationFilter.Unread, appliedFilter)
+        assertNull(appliedSelection)
     }
 
     @Test
     fun aChangedListKeyShowsTheSkeletonUntilTheNewRowsArrive() {
-        // The gate itself (`ListLoadGate`) is pure, but `_itemsLoaded`/`_notesLoaded` are private
-        // state of a ViewModel that needs the Application, so what is pinned here is the reset on
-        // a real key change — and that reconnecting to the same list (rotation, coming back from
-        // settings) is not mistaken for one.
-        val viewModel = source("ui/MainViewModel.kt")
-        val items = blockBetween(
-            viewModel,
-            "private val keyedFilteredItems: Flow<Pair<ListQueryKey, RowsSnapshot>>",
-            "    private fun listRowsFor("
+        val keyA = ListQueryKey(NavigationFilter.AllItems, "")
+        val keyB = ListQueryKey(NavigationFilter.Unread, "")
+        val resets = mutableListOf<String>()
+        val tracker = ListLoadResetTracker<ListQueryKey>()
+
+        tracker.begin(keyA) { resets += "A" }
+        tracker.begin(keyA) { resets += "A-again" }
+        tracker.begin(keyB) { resets += "B" }
+        tracker.begin(keyB) { resets += "B-again" }
+        assertEquals(
+            "a key change resets the loaded gate once; reconnecting to the same key does not",
+            listOf("A", "B"),
+            resets
         )
-        assertTrue(
-            "a different filter/search must hide the previous rows behind the skeleton",
-            items.contains("if (key != lastItemsQueryKey) {") &&
-                items.contains("_itemsLoaded.value = false")
-        )
-        val notes = blockBetween(
-            viewModel,
-            "val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?>",
-            "    private fun noteSummariesForQuery("
-        )
-        assertTrue(
-            "the notes pane needs the same reset when its own key changes",
-            notes.contains("if (key != lastNotesQueryKey) {") &&
-                notes.contains("_notesLoaded.value = false")
-        )
+
+        val prefilled = ListLoadResetTracker(initialKey = keyA)
+        prefilled.begin(keyA) { resets += "initial-same" }
+        prefilled.begin(keyB) { resets += "initial-change" }
+        assertEquals(listOf("A", "B", "initial-change"), resets)
     }
 }

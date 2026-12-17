@@ -95,6 +95,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -3917,8 +3918,8 @@ private fun ConfigBackupCard(
     var confirmPassphrase by remember { mutableStateOf("") }
     // Whether the export carries the local reading progress. Not persisted: every export dialog
     // opens with the choice on again, and only the pending export carries it to the file picker.
-    var includeProgress by remember { mutableStateOf(true) }
-    var pendingExportIncludeProgress by remember { mutableStateOf(true) }
+    val exportChoice = remember { ConfigBackupExportChoice() }
+    val includeProgress by exportChoice.includedFlow.collectAsState()
     var backupError by remember { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
     var workingLabel by remember { mutableStateOf(strings[R.string.settings_backup_working_checking]) }
@@ -3929,7 +3930,7 @@ private fun ConfigBackupCard(
         ActivityResultContracts.CreateDocument(ConfigBackupManager.MIME_TYPE)
     ) { uri ->
         val pass = pendingExportPassphrase
-        val withProgress = pendingExportIncludeProgress
+        val withProgress = exportChoice.consumePending()
         pendingExportPassphrase = null
         if (uri == null || pass == null) {
             pass?.fill('\u0000')
@@ -4096,7 +4097,7 @@ private fun ConfigBackupCard(
                         onClick = {
                             passphrase = ""
                             confirmPassphrase = ""
-                            includeProgress = true
+                            exportChoice.resetOnOpen()
                             backupError = null
                             backupUiState = backupUiState.openMode(ConfigBackupMode.EXPORT)
                         }
@@ -4122,7 +4123,7 @@ private fun ConfigBackupCard(
                         onClick = {
                             passphrase = ""
                             confirmPassphrase = ""
-                            includeProgress = true
+                            exportChoice.resetOnOpen()
                             backupError = null
                             backupUiState = backupUiState.openMode(ConfigBackupMode.EXPORT)
                         }
@@ -4206,26 +4207,15 @@ private fun ConfigBackupCard(
                 ) {
                     // Leads both dialogs: the file is a credential file, and what a leaked one
                     // allows. Same facts and same words in export and import (see the copy object).
-                    if (isExport) {
-                        ConfigBackupSecretWarning(
-                            title = stringResource(R.string.settings_backup_warning_title_export),
-                            facts = stringResource(R.string.settings_backup_secret_facts_export),
-                            advice = stringResource(R.string.settings_backup_advice_export)
-                        )
-                    } else {
-                        ConfigBackupSecretWarning(
-                            title = stringResource(R.string.settings_backup_warning_title_import),
-                            facts = stringResource(R.string.settings_backup_secret_facts_import),
-                            advice = stringResource(R.string.settings_backup_advice_import)
-                        )
-                    }
+                    val dialogCopy = configBackupDialogCopy(isExport, strings)
+                    ConfigBackupSecretWarning(
+                        title = dialogCopy.title,
+                        facts = dialogCopy.facts,
+                        advice = dialogCopy.advice
+                    )
 
                     Text(
-                        text = if (isExport) {
-                            stringResource(R.string.settings_backup_details_export)
-                        } else {
-                            ConfigBackupDisclosureCopy.importEffects(strings)
-                        },
+                        text = dialogCopy.body,
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant
                     )
@@ -4307,7 +4297,7 @@ private fun ConfigBackupCard(
                                     enabled = !working,
                                     role = Role.Checkbox,
                                     onValueChange = {
-                                        includeProgress = it
+                                        exportChoice.setIncluded(it)
                                         backupError = null
                                     }
                                 ),
@@ -4375,7 +4365,7 @@ private fun ConfigBackupCard(
                                 return@Button
                             }
                             pendingExportPassphrase = pass.toCharArray()
-                            pendingExportIncludeProgress = includeProgress
+                            exportChoice.capturePending()
                             backupUiState = backupUiState.hideMode()
                             passphrase = ""
                             confirmPassphrase = ""

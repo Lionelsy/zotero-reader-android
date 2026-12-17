@@ -189,6 +189,42 @@ class PdfCacheManagerTest {
     }
 
     @Test
+    fun isCachedFileUsable_enforcesCacheRootKeyDirAndNameEvidenceOnRealDirectory() {
+        val key = "USABLE01"
+        fun write(relativePath: String): File = File(cacheDir, relativePath).apply {
+            parentFile?.mkdirs()
+            writeBytes("%PDF-1.7 usable".toByteArray())
+        }
+        fun attachmentFor(path: File?) = AttachmentEntity(
+            key = key,
+            parentItemKey = "ITEM_USABLE",
+            filename = "Paper.pdf",
+            contentType = "application/pdf",
+            localCachePath = path?.absolutePath
+        )
+
+        val valid = write("$key/Paper.pdf")
+        val part = write("$key/Paper.pdf.1234.part")
+        val hidden = write("$key/.Paper.pdf")
+        val crossKey = write("OTHER01/Paper.pdf")
+        val unrelatedName = write("$key/UnrelatedArticle.pdf")
+        val outsideRoot = tempFolder.newFile("outside-cache.pdf").apply {
+            writeBytes("%PDF-1.7 outside".toByteArray())
+        }
+
+        assertTrue(
+            "a readable cache file inside its own key directory with name evidence is usable",
+            cacheManager.isCachedFileUsable(attachmentFor(valid))
+        )
+        assertFalse(cacheManager.isCachedFileUsable(attachmentFor(part)))
+        assertFalse(cacheManager.isCachedFileUsable(attachmentFor(hidden)))
+        assertFalse(cacheManager.isCachedFileUsable(attachmentFor(crossKey)))
+        assertFalse(cacheManager.isCachedFileUsable(attachmentFor(unrelatedName)))
+        assertFalse(cacheManager.isCachedFileUsable(attachmentFor(outsideRoot)))
+        assertFalse(cacheManager.isCachedFileUsable(attachmentFor(null)))
+    }
+
+    @Test
     fun prefetchCollection_fetchesSubcollectionPdfsSequentiallyAndReportsProgress() = runBlocking {
         val att1 = AttachmentEntity(key = "P1", parentItemKey = "I1", filename = "a.pdf", contentType = "application/pdf")
         val att2 = AttachmentEntity(key = "P2", parentItemKey = "I2", filename = "b.pdf", contentType = "application/pdf")

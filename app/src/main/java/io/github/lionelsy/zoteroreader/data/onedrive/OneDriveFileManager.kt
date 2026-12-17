@@ -1461,16 +1461,15 @@ class OneDriveFileManager internal constructor(
         graphBaseUrl = graphBaseUrl,
         appContext = context.applicationContext ?: context,
         strings = strings,
-        unverifiedCopyDirOverride = File(
-            (context.applicationContext ?: context).cacheDir,
-            UNVERIFIED_LOCAL_COPY_DIR_NAME
+        unverifiedCopyDirOverride = OneDriveFileManager.defaultUnverifiedCopyDir(
+            (context.applicationContext ?: context).cacheDir
         )
     )
 
     /** Temporary-copy directory, resolved next to the app cache and never inside `files/pdf_cache/`. */
     private val unverifiedCopyDir: File =
         unverifiedCopyDirOverride
-            ?: appContext?.let { File(it.cacheDir, UNVERIFIED_LOCAL_COPY_DIR_NAME) }
+            ?: appContext?.let { defaultUnverifiedCopyDir(it.cacheDir) }
             ?: File(
                 cacheRootDir.absoluteFile.parentFile ?: cacheRootDir.absoluteFile,
                 UNVERIFIED_LOCAL_COPY_DIR_NAME
@@ -4100,6 +4099,10 @@ class OneDriveFileManager internal constructor(
 
         /** Subdirectory of the app cache that holds "仍打开" copies; never `pdf_cache/`. */
         internal const val UNVERIFIED_LOCAL_COPY_DIR_NAME = "unverified_local_copies"
+
+        /** Default temporary-copy directory under the app cache, outside `files/pdf_cache/`. */
+        internal fun defaultUnverifiedCopyDir(cacheDir: File): File =
+            File(cacheDir, UNVERIFIED_LOCAL_COPY_DIR_NAME)
 
         /** Total attempts per download (1 initial + 1 whole-file replay) for transient failures. */
         internal const val MAX_TRANSIENT_DOWNLOAD_ATTEMPTS = 2

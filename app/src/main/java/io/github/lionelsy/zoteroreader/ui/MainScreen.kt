@@ -83,6 +83,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
@@ -344,6 +345,36 @@ private fun ListScrollOnKeyChange(anchor: ListScrollAnchor, key: ListQueryKey?, 
  */
 internal fun applyListScrollKeyChange(anchor: ListScrollAnchor, key: ListQueryKey?, state: LazyListState) {
     if (key != null && anchor.accept(key)) state.requestScrollToItem(0)
+}
+
+/**
+ * Applies probed offline truth to the list rows on screen. The cached-offline filter only lists
+ * items with a probed readable file; any other view clears a stale cached badge when no readable
+ * file backs it.
+ */
+internal fun visibleItemsForOfflineTruth(
+    displayedItems: List<ItemListRow>,
+    offlineItemKeys: Set<String>,
+    activeFilter: NavigationFilter
+): List<ItemListRow> {
+    // The "已缓存离线" DB query filters on the recorded pointer. If a file was deleted
+    // outside the app, the pointer may still exist until the IO probe clears it (and
+    // the probe may not have finished); never list an item whose offline truth is not
+    // established.
+    val rowsForFilter = if (activeFilter == NavigationFilter.CachedOffline) {
+        displayedItems.filter { it.key in offlineItemKeys }
+    } else {
+        displayedItems
+    }
+    return rowsForFilter.map { row ->
+        // The list row's cached flag is a DB OR over attachments; it may still be true
+        // after the file was deleted. Only keep it when a real readable file backed it.
+        if (row.hasCachedPdf && row.key !in offlineItemKeys) {
+            row.copy(hasCachedPdf = false)
+        } else {
+            row
+        }
+    }
 }
 
 @Composable
@@ -687,24 +718,7 @@ fun MainScreen(
                 settings.hasOneDriveToken ||
                 localFolderReady
             val visibleItems = remember(displayedItems, offlineItemKeys, activeFilter) {
-                // The "已缓存离线" DB query filters on the recorded pointer. If a file was deleted
-                // outside the app, the pointer may still exist until the IO probe clears it (and
-                // the probe may not have finished); never list an item whose offline truth is not
-                // established.
-                val rowsForFilter = if (activeFilter == NavigationFilter.CachedOffline) {
-                    displayedItems.filter { it.key in offlineItemKeys }
-                } else {
-                    displayedItems
-                }
-                rowsForFilter.map { row ->
-                    // The list row's cached flag is a DB OR over attachments; it may still be true
-                    // after the file was deleted. Only keep it when a real readable file backed it.
-                    if (row.hasCachedPdf && row.key !in offlineItemKeys) {
-                        row.copy(hasCachedPdf = false)
-                    } else {
-                        row
-                    }
-                }
+                visibleItemsForOfflineTruth(displayedItems, offlineItemKeys, activeFilter)
             }
 
             ItemListPane(
