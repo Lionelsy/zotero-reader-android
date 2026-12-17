@@ -44,6 +44,11 @@ class SnackbarTimingTest {
     fun aShortNoticeWithoutAnActionIsShort() {
         assertEquals(SnackbarTiming.SHORT, snackbarTiming(UiSnackbar("已同步")))
         assertEquals(SnackbarTiming.SHORT, snackbarTiming(UiSnackbar("x".repeat(SNACKBAR_LONG_MESSAGE_CHARACTERS))))
+        assertEquals(
+            "a literal message keeps its text in every language",
+            "已同步",
+            snackbarPresentation(UiSnackbar("已同步"), EnglishTestStrings()).message
+        )
     }
 
     @Test
@@ -99,11 +104,11 @@ class SnackbarTimingTest {
 
     @Test
     fun aStructuredCacheNoticeGetsItsDurationFromTheLanguageItIsShownIn() = runTest {
+        val chinese = ResourceFileAppStrings()
         val english = EnglishTestStrings()
-        val language = SwitchableAppStrings()
         val source = FakeNoticeSource()
         val queue = SnackbarQueue()
-        backgroundScope.launch { relayCacheNotices(source, queue, language) }
+        backgroundScope.launch { relayCacheNotices(source, queue) }
         runCurrent()
 
         source.publish(
@@ -113,18 +118,44 @@ class SnackbarTimingTest {
         runCurrent()
         val entries = queue.entries.value
         assertEquals(2, entries.size)
-        assertEquals(SnackbarTiming.SHORT, snackbarTiming(entries[0].snackbar))
-        assertEquals(SnackbarTiming.SHORT, snackbarTiming(entries[1].snackbar))
+        assertEquals(
+            listOf(
+                SnackbarContent.CacheNotice(CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+                SnackbarContent.CacheNotice(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
+            ),
+            entries.map { it.snackbar.content }
+        )
 
-        language.useEnglish()
-        assertEquals(SnackbarTiming.LONG, snackbarTiming(entries[0].snackbar))
-        assertEquals(SnackbarTiming.SHORT, snackbarTiming(entries[1].snackbar))
+        val inChinese = entries.map { snackbarPresentation(it.snackbar, chinese) }
+        assertEquals(
+            listOf(
+                chinese[R.string.data_onedrive_file_notice_md5_mismatch_accepted],
+                chinese[R.string.data_onedrive_file_notice_opened_possibly_stale]
+            ),
+            inChinese.map { it.message }
+        )
+        assertEquals(SnackbarTiming.SHORT, inChinese[0].timing)
+        assertEquals(SnackbarTiming.SHORT, inChinese[1].timing)
+
+        val inEnglish = entries.map { snackbarPresentation(it.snackbar, english) }
+        assertEquals(
+            listOf(
+                english[R.string.data_onedrive_file_notice_md5_mismatch_accepted],
+                english[R.string.data_onedrive_file_notice_opened_possibly_stale]
+            ),
+            inEnglish.map { it.message }
+        )
+        assertEquals(SnackbarTiming.LONG, inEnglish[0].timing)
+        assertEquals(SnackbarTiming.SHORT, inEnglish[1].timing)
 
         val englishReport = UiSnackbar(
-            cacheNoticeMessage(CacheNoticeKind.MD5_MISMATCH_ACCEPTED, english),
+            content = SnackbarContent.CacheNotice(CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
             persistent = true,
             mustRead = true
         )
-        assertEquals(SnackbarTiming.UNTIL_DISMISSED, snackbarTiming(englishReport))
+        assertEquals(
+            SnackbarTiming.UNTIL_DISMISSED,
+            snackbarPresentation(englishReport, english).timing
+        )
     }
 }

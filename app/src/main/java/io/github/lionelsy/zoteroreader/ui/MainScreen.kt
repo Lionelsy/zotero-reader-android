@@ -586,7 +586,8 @@ fun MainScreen(
     SnackbarQueueDisplay(
         current = viewModel.currentSnackbar,
         hostState = snackbarHostState,
-        onShown = viewModel::onSnackbarShown
+        onShown = viewModel::onSnackbarShown,
+        strings = strings
     )
 
     val isExpandedScreen = windowWidthSizeClass == WindowWidthSizeClass.Expanded

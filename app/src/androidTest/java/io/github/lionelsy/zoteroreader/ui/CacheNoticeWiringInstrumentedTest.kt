@@ -4,6 +4,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceAppStrings
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.CacheNotice
@@ -75,14 +76,20 @@ class CacheNoticeWiringInstrumentedTest {
             )
             fake.post(mismatch)
 
+            val strings = ResourceAppStrings(app.resources)
             val first = withTimeout(5_000L) {
                 viewModel.currentSnackbar.filterNotNull().first {
-                    it.snackbar.message == app.getString(R.string.data_onedrive_file_notice_md5_mismatch_accepted)
+                    it.snackbar.content ==
+                        SnackbarContent.CacheNotice(CacheNoticeKind.MD5_MISMATCH_ACCEPTED)
                 }
             }
             assertEquals(
+                SnackbarContent.CacheNotice(CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+                first.snackbar.content
+            )
+            assertEquals(
                 app.getString(R.string.data_onedrive_file_notice_md5_mismatch_accepted),
-                first.snackbar.message
+                snackbarPresentation(first.snackbar, strings).message
             )
             awaitConsumed(fake, 1)
             assertEquals(listOf(1L), fake.consumed.toList())
@@ -97,12 +104,17 @@ class CacheNoticeWiringInstrumentedTest {
 
             val second = withTimeout(5_000L) {
                 viewModel.currentSnackbar.filterNotNull().first {
-                    it.snackbar.message == app.getString(R.string.data_onedrive_file_notice_opened_possibly_stale)
+                    it.snackbar.content ==
+                        SnackbarContent.CacheNotice(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
                 }
             }
             assertEquals(
+                SnackbarContent.CacheNotice(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY),
+                second.snackbar.content
+            )
+            assertEquals(
                 app.getString(R.string.data_onedrive_file_notice_opened_possibly_stale),
-                second.snackbar.message
+                snackbarPresentation(second.snackbar, strings).message
             )
             awaitConsumed(fake, 2)
             assertEquals(listOf(1L, 2L), fake.consumed.toList())

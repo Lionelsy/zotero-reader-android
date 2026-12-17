@@ -17,17 +17,20 @@ internal fun cacheNoticeMessage(kind: CacheNoticeKind, strings: AppStrings): Str
  * Relays pending cache notices from [source] into [queue], consuming each notice once it has been
  * queued. Notices are handled oldest first; a later snapshot that still mentions an already
  * handled notice neither queues nor consumes it again.
+ *
+ * Each notice is queued as its structured kind rather than a fixed string: its wording and
+ * duration are resolved in the language active when it is displayed, so one queued before a
+ * language change is shown in the new language.
  */
 internal suspend fun relayCacheNotices(
     source: CacheNoticeSource,
-    queue: SnackbarQueue,
-    strings: AppStrings
+    queue: SnackbarQueue
 ) {
     var lastHandledId = Long.MIN_VALUE
     source.cacheNotices.collect { pending ->
         pending.sortedBy { it.id }.forEach { notice ->
             if (notice.id <= lastHandledId) return@forEach
-            queue.enqueue(UiSnackbar(cacheNoticeMessage(notice.kind, strings)))
+            queue.enqueue(UiSnackbar(content = SnackbarContent.CacheNotice(notice.kind)))
             lastHandledId = notice.id
             source.consumeNotice(notice.id)
         }

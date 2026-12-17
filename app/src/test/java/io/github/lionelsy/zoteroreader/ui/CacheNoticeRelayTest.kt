@@ -82,9 +82,10 @@ class CacheNoticeRelayTest {
         )
         val seenAtConsume = mutableMapOf<Long, List<String>>()
         source.onConsume = { id ->
-            seenAtConsume[id] = queue.entries.value.map { it.snackbar.message }
+            seenAtConsume[id] =
+                queue.entries.value.map { snackbarPresentation(it.snackbar, strings).message }
         }
-        backgroundScope.launch { relayCacheNotices(source, queue, strings) }
+        backgroundScope.launch { relayCacheNotices(source, queue) }
         runCurrent()
 
         source.publish(notice(1L, CacheNoticeKind.MD5_MISMATCH_ACCEPTED))
@@ -96,7 +97,7 @@ class CacheNoticeRelayTest {
 
         assertEquals(
             listOf(expectedMessages.getValue(1L), expectedMessages.getValue(2L), expectedMessages.getValue(3L)),
-            queue.entries.value.map { it.snackbar.message }
+            queue.entries.value.map { snackbarPresentation(it.snackbar, strings).message }
         )
         assertEquals("each notice is consumed exactly once", listOf(1L, 2L, 3L), source.consumed)
         expectedMessages.forEach { (id, message) ->
@@ -113,14 +114,14 @@ class CacheNoticeRelayTest {
         val source = FakeNoticeSource(removeOnConsume = false)
         val queue = SnackbarQueue()
         val strings = ResourceFileAppStrings()
-        backgroundScope.launch { relayCacheNotices(source, queue, strings) }
+        backgroundScope.launch { relayCacheNotices(source, queue) }
         runCurrent()
 
         source.publish(notice(1L, CacheNoticeKind.MD5_MISMATCH_ACCEPTED))
         runCurrent()
         assertEquals(
             listOf(strings[R.string.data_onedrive_file_notice_md5_mismatch_accepted]),
-            queue.entries.value.map { it.snackbar.message }
+            queue.entries.value.map { snackbarPresentation(it.snackbar, strings).message }
         )
         assertEquals(listOf(1L), source.consumed)
 
@@ -137,7 +138,7 @@ class CacheNoticeRelayTest {
         assertEquals(
             "only the new notice is queued",
             listOf(strings[R.string.data_onedrive_file_notice_opened_possibly_stale]),
-            queue.entries.value.map { it.snackbar.message }
+            queue.entries.value.map { snackbarPresentation(it.snackbar, strings).message }
         )
         assertEquals("each notice is consumed exactly once", listOf(1L, 2L), source.consumed)
     }
@@ -148,7 +149,7 @@ class CacheNoticeRelayTest {
         val queue = SnackbarQueue()
         val english = EnglishTestStrings()
         val chinese = ResourceFileAppStrings()
-        backgroundScope.launch { relayCacheNotices(source, queue, english) }
+        backgroundScope.launch { relayCacheNotices(source, queue) }
         runCurrent()
 
         source.publish(
@@ -157,17 +158,34 @@ class CacheNoticeRelayTest {
         )
         runCurrent()
 
+        val entries = queue.entries.value
+        assertEquals(
+            "the queue carries structured cache notices, not a fixed language",
+            listOf(
+                SnackbarContent.CacheNotice(CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+                SnackbarContent.CacheNotice(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
+            ),
+            entries.map { it.snackbar.content }
+        )
+        assertEquals(
+            listOf(
+                chinese[R.string.data_onedrive_file_notice_md5_mismatch_accepted],
+                chinese[R.string.data_onedrive_file_notice_opened_possibly_stale]
+            ),
+            entries.map { snackbarPresentation(it.snackbar, chinese).message }
+        )
         assertEquals(
             listOf(
                 english[R.string.data_onedrive_file_notice_md5_mismatch_accepted],
                 english[R.string.data_onedrive_file_notice_opened_possibly_stale]
             ),
-            queue.entries.value.map { it.snackbar.message }
+            entries.map { snackbarPresentation(it.snackbar, english).message }
         )
         assertTrue(
             "the English wording is not the Chinese one",
-            queue.entries.value.none {
-                it.snackbar.message == chinese[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
+            entries.none {
+                snackbarPresentation(it.snackbar, english).message ==
+                    chinese[R.string.data_onedrive_file_notice_md5_mismatch_accepted]
             }
         )
         assertEquals(listOf(1L, 2L), source.consumed)
@@ -178,7 +196,7 @@ class CacheNoticeRelayTest {
         val source = FakeNoticeSource()
         val queue = SnackbarQueue()
         val language = SwitchableAppStrings()
-        backgroundScope.launch { relayCacheNotices(source, queue, language) }
+        backgroundScope.launch { relayCacheNotices(source, queue) }
         runCurrent()
 
         source.publish(
@@ -197,22 +215,37 @@ class CacheNoticeRelayTest {
 
         val entries = queue.entries.value
         assertEquals(
-            listOf(chineseMismatch, chineseStale),
-            entries.map { it.snackbar.message }
+            listOf(
+                SnackbarContent.CacheNotice(CacheNoticeKind.MD5_MISMATCH_ACCEPTED),
+                SnackbarContent.CacheNotice(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
+            ),
+            entries.map { it.snackbar.content }
         )
-        assertEquals(SnackbarTiming.SHORT, snackbarTiming(entries[0].snackbar))
-        assertEquals(SnackbarTiming.SHORT, snackbarTiming(entries[1].snackbar))
+        val shownInChinese = entries.map { snackbarPresentation(it.snackbar, language) }
+        assertEquals(
+            listOf(chineseMismatch, chineseStale),
+            shownInChinese.map { it.message }
+        )
+        assertEquals(SnackbarTiming.SHORT, shownInChinese[0].timing)
+        assertEquals(SnackbarTiming.SHORT, shownInChinese[1].timing)
 
         language.useEnglish()
-        val displayedInEnglish = entries.map { it.snackbar.message }
+        val shownInEnglish = entries.map { snackbarPresentation(it.snackbar, language) }
         assertEquals(
             "the queued notices follow the language active when they are shown",
             listOf(englishMismatch, englishStale),
-            displayedInEnglish
+            shownInEnglish.map { it.message }
         )
-        assertNotEquals(chineseMismatch, displayedInEnglish[0])
-        assertNotEquals(chineseStale, displayedInEnglish[1])
-        assertEquals(SnackbarTiming.LONG, snackbarTiming(entries[0].snackbar))
-        assertEquals(SnackbarTiming.SHORT, snackbarTiming(entries[1].snackbar))
+        assertNotEquals(chineseMismatch, shownInEnglish[0].message)
+        assertNotEquals(chineseStale, shownInEnglish[1].message)
+        assertEquals(SnackbarTiming.LONG, shownInEnglish[0].timing)
+        assertEquals(SnackbarTiming.SHORT, shownInEnglish[1].timing)
+
+        language.useChinese()
+        assertEquals(
+            "resolving the same queued entries again follows the active language back",
+            listOf(chineseMismatch, chineseStale),
+            entries.map { snackbarPresentation(it.snackbar, language).message }
+        )
     }
 }
