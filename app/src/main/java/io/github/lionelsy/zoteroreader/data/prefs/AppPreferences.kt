@@ -12,6 +12,7 @@ import androidx.security.crypto.MasterKey
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
+import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -62,7 +63,8 @@ data class AppSettingsSnapshot(
     val secureStorageError: String?,
     val oneDriveScopeStatus: OneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED,
     val screenProtectionEnabled: Boolean = false,
-    val isStrongBoxBackedKeystore: Boolean = false
+    val isStrongBoxBackedKeystore: Boolean = false,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM
 ) {
     /** Alias for callers referencing [screenProtectionEnabled] as `secureScreenEnabled`. */
     val secureScreenEnabled: Boolean
@@ -1007,8 +1009,8 @@ private class SharedPrefsGeneralStore(
  *   the disk has dropped the record.
  * - Non-sensitive preferences (`zoteroUserId`, `zoteroUsername`, `oneDriveClientId`,
  *   `oneDriveBasePath`, `localStorageMirrorPath`, `oneDriveScopeStatus`, `itemSortOrder`,
- *   `cacheLimitBytes`, `showAutoTags`, `pdfNightInvert`, `screenProtectionEnabled`) live in a
- *   separate standard SharedPreferences file.
+ *   `themeMode`, `cacheLimitBytes`, `showAutoTags`, `pdfNightInvert`,
+ *   `screenProtectionEnabled`) live in a separate standard SharedPreferences file.
  */
 class AppPreferences internal constructor(
     secretStore: SecretStore,
@@ -1306,6 +1308,18 @@ class AppPreferences internal constructor(
         }
 
     /**
+     * The three-way theme mode, stored by enum name so the read does not depend on the enum's
+     * ordinal. A missing or unrecognized name reads as [ThemeMode.SYSTEM]. This is a local UI
+     * preference, so it lives in the ordinary preferences and survives [clearAllSecrets].
+     */
+    var themeMode: ThemeMode
+        get() = ThemeMode.fromPersisted(generalStore.getString(KEY_THEME_MODE))
+        set(value) {
+            generalStore.putString(KEY_THEME_MODE, value.name)
+            emitSnapshot()
+        }
+
+    /**
      * True once the one-time full FTS rebuild that fills `item_fts.creatorsText` has run after the
      * v4 schema upgrade. Written durably after a successful rebuild (or when there is no library
      * to rebuild, which is the fresh-install case: the first sync indexes creatorsText itself), so
@@ -1506,8 +1520,8 @@ class AppPreferences internal constructor(
     /**
      * Immediately wipes every sensitive credential (Zotero API Key, OneDrive OAuth tokens,
      * PKCE/CSRF transient state, account profile PII), cloud/mirror path pointers, and associated
-     * account identifiers. Local UI preferences (cache limit, auto tags, night invert, screen
-     * protection) are preserved.
+     * account identifiers. Local UI preferences (theme mode, cache limit, auto tags, night
+     * invert, screen protection) are preserved.
      *
      * Every sensitive key is deleted explicitly first, then the whole secret store is wiped. When
      * the store has degraded to memory-only the on-disk encrypted container is destroyed as well;
@@ -1650,7 +1664,8 @@ class AppPreferences internal constructor(
             secureStorageError = secureStorageError,
             oneDriveScopeStatus = oneDriveScopeStatus,
             screenProtectionEnabled = screenProtectionEnabled,
-            isStrongBoxBackedKeystore = isStrongBoxBackedKeystore
+            isStrongBoxBackedKeystore = isStrongBoxBackedKeystore,
+            themeMode = themeMode
         )
     }
 
@@ -1752,6 +1767,7 @@ class AppPreferences internal constructor(
         private const val KEY_CACHE_LIMIT_BYTES = "cache_limit_bytes"
         private const val KEY_SHOW_AUTO_TAGS = "show_auto_tags"
         private const val KEY_ITEM_SORT_ORDER = "item_sort_order"
+        private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_FTS_CREATORS_REBUILT_V4 = "fts_creators_rebuilt_v4"
         private const val KEY_PDF_NIGHT_INVERT = "pdf_night_invert"
         private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"

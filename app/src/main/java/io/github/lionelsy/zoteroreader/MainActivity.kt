@@ -61,7 +61,7 @@ class MainActivity : ComponentActivity() {
 
             val windowSizeClass = calculateWindowSizeClass(this)
 
-            ZoteroStudyTheme {
+            ZoteroStudyTheme(themeMode = settings.themeMode) {
                 val darkTheme = LocalDarkTheme.current
                 DisposableEffect(darkTheme) {
                     enableEdgeToEdge(
