@@ -1,6 +1,6 @@
 # Zotero Reader 版本、签名与发布流程
 
-本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 4` / `versionName 1.1.0`：版本号与发布记录已准备，候选提交待冻结；未签名、未打 tag、未发布。此前的 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。上一版 `1.0.1`（`versionCode 2`）：维护者已在真机上安装并确认 debug 包运行正常，候选包已用正式 keystore 签名，tag 已推送且 `release.yml` 通过，GitHub Release 已建为草稿并复核过资产，尚未发布；§9 清单中的单项设备证据仍未逐项归档。
+本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 4` / `versionName 1.1.0`：候选提交为 `8c91666`，未签名包已通过 Docker 门禁与模拟器双语仪器测试；未签名、未打 tag、未发布。此前的 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。上一版 `1.0.1`（`versionCode 2`）：维护者已在真机上安装并确认 debug 包运行正常，候选包已用正式 keystore 签名，tag 已推送且 `release.yml` 通过，GitHub Release 已建为草稿并复核过资产，尚未发布；§9 清单中的单项设备证据仍未逐项归档。
 
 ## 1. 事实基线
 ### 1.1 当前状态
@@ -39,7 +39,7 @@
 | 1.0.0 | 1 | — | — | 未使用 | 作废（从未发布，不得再分配） |
 | 1.0.1 | 2 | `d2b5f75167867ff644155178265756610822711d` | `v1.0.1` | GitHub Releases | 已签名，tag 已推送，Release 草稿已建、未发布 |
 | 1.0.2 | 3 | `cac2f8b7266fcbd8baf48dbba3fecf7f5727b8ca` | — | GitHub Releases | 未发布；本地未签名候选，已由 1.1.0 取代 |
-| 1.1.0 | 4 | 待冻结 | — | GitHub Releases | 候选准备中：未签名、未打 tag、未发布 |
+| 1.1.0 | 4 | `8c916664acf3b8b813ede704f53916d3728f6322` | — | GitHub Releases | 候选：未签名、未打 tag、未发布；门禁与模拟器双语仪器测试通过 |
 
 本表是发布记录的唯一清单；没有表行、没有 tag、没有签名指纹的版本，不得对外称为“已发布”。打 tag 前工作区必须干净（`git status --porcelain` 为空），否则 tag 指向的提交与构建内容不一致。提交 SHA 列在打 tag 前填 RC_SHA；APK SHA-256 与证书指纹记入 §5.5。发布日期以 GitHub Release 或 tag 的时间为准，不另设列。
 
@@ -119,7 +119,7 @@ docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -w /workspace zotero
 | versionName / versionCode | 构建提交 SHA | 证书 DN / alias | 证书 SHA-256 指纹 | 正式签名 APK SHA-256 |
 |---|---|---|---|---|
 | `1.0.1` / `2` | `d2b5f75167867ff644155178265756610822711d` | `CN=lionelsy, O=Zotero Reader` / `zoteroreader`（RSA 4096，v2/v3，有效期 10000 天） | `10fe826f5768c8638fee0b19655e05d61a2acab45c8f7d9e6e091abe115fe9cc` | `63bc0f7281f0fd1b399b06ef61e22a3c5e3f270c0f410778477fa7cfa4b1e00f` |
-| `1.1.0` / `4` | 待冻结 | 待正式签名 | 待正式签名 | 待正式签名 |
+| `1.1.0` / `4` | `8c916664acf3b8b813ede704f53916d3728f6322` | 待正式签名 | 待正式签名 | 未签名候选 SHA-256 `44b9844a3396551b74be6cbedb0e9ccc6bc13d647cd046eb5e627cfcb4500091`；正式签名后更新 |
 
 ## 6. 同签名原位升级
 ### 6.1 条件
@@ -235,7 +235,7 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 
 ## 10. 未执行 / 未覆盖
 
-- `1.1.0` 候选（`versionCode 4`）的版本与发布记录已准备，待冻结提交并完成 Docker 门禁与双向仪器测试；还没有签名、真机安装、tag 或 GitHub Release。
+- `1.1.0` 候选（`8c91666`）的未签名包已在本机 Docker 门禁（JVM 187 套件 1603 条测试 0 失败、`lintRelease` 0 错误、`assembleRelease`）和模拟器 `zoterood_shots` 上跑过，仪器测试 80 条在 `zh-CN` 与 `en` 下各 80/80；还没有真机安装、正式签名、tag 或 GitHub Release。
 - `release.yml` 只有一次运行记录：`v1.0.1` 的 tag 触发，tag 校验、许可打包校验、许可门禁与产物上传都通过；手动触发没有运行过。
 - GitHub Release `v1.0.1` 还是草稿，没有发布；仓库当前是私有的。
 - Gradle 签名配置在 Docker 下仍然走不通（§5.3 第 6 条）；离线手工签名在 `1.0.1` 候选上执行过，但只到 `apksigner verify` 为止，没有做同签名覆盖安装演练（§6.3）或 16 KB 页设备验证。
