@@ -1,11 +1,9 @@
 package io.github.lionelsy.zoteroreader
 
 import android.content.Intent
-import android.graphics.Color
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -19,7 +17,7 @@ import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.ui.MainScreen
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
-import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
+import io.github.lionelsy.zoteroreader.ui.theme.AppSystemBarAppearanceEffect
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.first
@@ -62,22 +60,7 @@ class MainActivity : ComponentActivity() {
             val windowSizeClass = calculateWindowSizeClass(this)
 
             ZoteroStudyTheme(themeMode = settings.themeMode) {
-                val darkTheme = LocalDarkTheme.current
-                DisposableEffect(darkTheme) {
-                    enableEdgeToEdge(
-                        statusBarStyle = if (darkTheme) {
-                            SystemBarStyle.dark(Color.TRANSPARENT)
-                        } else {
-                            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
-                        },
-                        navigationBarStyle = if (darkTheme) {
-                            SystemBarStyle.dark(Color.TRANSPARENT)
-                        } else {
-                            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
-                        }
-                    )
-                    onDispose {}
-                }
+                AppSystemBarAppearanceEffect()
 
                 MainScreen(
                     viewModel = viewModel,

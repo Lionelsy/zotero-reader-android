@@ -15,7 +15,7 @@ import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import kotlin.math.pow
 
-private val EditorialLightColorScheme = lightColorScheme(
+internal val EditorialLightColorScheme = lightColorScheme(
     primary = AcademicNavyLight,
     onPrimary = AcademicOnNavyLight,
     primaryContainer = AcademicNavyContainerLight,
@@ -51,7 +51,7 @@ private val EditorialLightColorScheme = lightColorScheme(
     inversePrimary = AcademicNavyDark, // 6.4:1 on inverseSurface
 )
 
-private val EditorialDarkColorScheme = darkColorScheme(
+internal val EditorialDarkColorScheme = darkColorScheme(
     primary = AcademicNavyDark,
     onPrimary = AcademicOnNavyDark,
     primaryContainer = AcademicNavyContainerDark,
