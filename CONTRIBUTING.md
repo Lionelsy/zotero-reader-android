@@ -21,7 +21,7 @@ bash docker-build.sh :app:assembleRelease
 - 容器内通过仓库固定的 Gradle Wrapper 执行；不要移除 `distributionSha256Sum` 校验，也不要改回未校验的地址。
 - 已装 JDK 17 和 Android SDK 35 时可以直接 `./gradlew :app:testDebugUnitTest :app:lintRelease`，适合快速迭代；发布依据仍以 `docker-build.sh` 为准。
 - CI 在每次 push 和 PR 上先跑 `bash scripts/tests/license-check-test.sh`，再跑 JVM 测试与 `lintRelease`；用 `gh run list --workflow check.yml` 查自己提交的运行记录，没有记录时不要写“CI 已通过”。
-- `:app:assembleRelease` 产出未签名 APK，**不得对外分发**。签名材料是维护者的本机配置，不要生成或提交；`keystore.properties` 只留在本地，四键齐全才启用签名，指向仓库外的 keystore 在 Docker 里不可见，会让任何 Gradle 任务在配置阶段失败。签名与 Docker 的限制见 `docs/releasing.md` 的正式 keystore 一节。
+- `:app:assembleRelease` 产出未签名 APK，**不得对外分发**。签名材料是维护者的本机配置，不要生成或提交；`keystore.properties` 只留在本地，四键齐全才启用签名。`storeFile` 指向仓库外且文件存在时，`docker-build.sh` 会在容器里只读挂载该 keystore 所在目录；没有 `keystore.properties` 时仍产出未签名包；配置不完整或 `storeFile` 指向不存在的文件仍会在配置阶段失败。签名与 Docker 的细节见 `docs/releasing.md` 的正式 keystore 一节。
 - 许可证清单核对：先 `bash docker-build.sh :app:assembleRelease`，再 `bash scripts/license-check.sh`；脚本自身的用例在 `scripts/tests/license-check-test.sh`。
 
 ## 测试要求

@@ -32,16 +32,16 @@ jobs:
         shell: bash
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
 
       # app/build.gradle.kts targets compileSdk 35; pin the same platform and build tools
       # the maintainer build documents (README/CONTRIBUTING, docker/Dockerfile).
@@ -191,7 +191,7 @@ jobs:
       # No `if` here on purpose: the default runs this step only when every step before it
       # succeeded, so a failed gate leaves no APK artifact behind.
       - name: Upload unsigned release APK and license materials
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zoterood-release-unsigned-apk
           path: release-materials/
@@ -201,7 +201,7 @@ jobs:
       # Reports are uploaded even when the gate fails, so a failing run stays diagnosable.
       - name: Upload unit test reports
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zoterood-unit-test-reports
           path: |
@@ -212,7 +212,7 @@ jobs:
 
       - name: Upload lint reports
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zoterood-lint-reports
           path: app/build/reports/lint-results-release.*

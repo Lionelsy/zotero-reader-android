@@ -12,9 +12,9 @@
 | SDK | `compileSdk 35`、`minSdk 26`、`targetSdk 35` |
 | 版本 | 唯一来源是根目录 `version.properties`，当前 `versionCode 4`、`versionName 1.1.0`，已发布 |
 | 签名 | 仓库没有 keystore 或 `keystore.properties`；只有该文件存在且四个键齐全时才启用 release 签名，否则产出未签名 APK |
-| 构建入口 | 发布候选只走 `docker-build.sh`，容器内执行 `./gradlew`（Gradle 8.11.1，Wrapper 校验和固定） |
-| 工具链 | 镜像与 CI 都是 JDK 17、platform 35，只安装 Build Tools 35.0.0；AGP 8.7 的默认 Build Tools 是 34.0.0，项目又没有声明 `buildToolsVersion`，所以首次构建会另外下载 34.0.0（实际使用哪一版未复核） |
-| CI | `check.yml` 在每次 push/PR 跑测试与 `lintRelease`；`release.yml` 在 `v*` tag 或手动触发时跑同一套门禁，token 只读，不签名、不发布；tag 触发有两次通过记录（`v1.0.1`、`v1.1.0`），手动触发还没有运行过 |
+| 构建入口 | 发布候选只走 `docker-build.sh`，容器内执行 `./gradlew`（Gradle 8.11.1，Wrapper 校验和固定）；本地 `keystore.properties` 指向仓库外 keystore 时脚本只读挂载其所在目录（§5.3 第 6 条） |
+| 工具链 | 镜像与 CI 都是 JDK 17、platform 35；`app/build.gradle.kts` 已声明 `buildToolsVersion = "35.0.0"`，与镜像和 CI 安装的 Build Tools 35.0.0 一致，不再依赖 AGP 8.7 默认的 34.0.0 |
+| CI | `check.yml` 在每次 push/PR 跑测试与 `lintRelease`；`release.yml` 在 `v*` tag 或手动触发时跑同一套门禁，token 只读，不签名、不发布；两个工作流的 Actions 都按完整 commit SHA 固定并在行尾注释保留版本号；tag 触发有两次通过记录（`v1.0.1`、`v1.1.0`），手动触发还没有运行过 |
 | 备份 | `allowBackup=false`、`fullBackupContent=false`，系统备份与换机迁移全部排除 |
 
 ### 1.2 临时默认
@@ -55,7 +55,7 @@
 
 ## 4. 构建、依赖巡检与可复现性
 ### 4.1 本地唯一入口
-发布候选只用 `docker-build.sh`，不要在宿主机另装 Gradle/Android SDK 起一套。脚本固定 `linux/amd64` 镜像，挂载项目目录、Gradle 缓存卷和 Debug 签名卷；实际执行的是容器内的 `./gradlew`（Gradle 8.11.1，Wrapper 的 `distributionSha256Sum` 固定），不是镜像里的 `gradle` 二进制。脚本会检查 Wrapper 三件套并在需要时补 `+x`；传入任务会替换默认任务，不是追加。宿主机直接跑 `./gradlew` 只适合快速迭代，不作为发布依据。Build Tools 按 §1.1 处理：要固定就二选一——在构建脚本声明 `buildToolsVersion = "35.0.0"`，或在镜像和 CI 补装 34.0.0；不要把镜像里已有的 35.0.0 当成实际使用的版本。
+发布候选只用 `docker-build.sh`，不要在宿主机另装 Gradle/Android SDK 起一套。脚本固定 `linux/amd64` 镜像，挂载项目目录、Gradle 缓存卷和 Debug 签名卷；实际执行的是容器内的 `./gradlew`（Gradle 8.11.1，Wrapper 的 `distributionSha256Sum` 固定），不是镜像里的 `gradle` 二进制。脚本会检查 Wrapper 三件套并在需要时补 `+x`；传入任务会替换默认任务，不是追加。宿主机直接跑 `./gradlew` 只适合快速迭代，不作为发布依据。Build Tools 由 `app/build.gradle.kts` 的 `buildToolsVersion = "35.0.0"` 固定，与镜像和 CI 安装的 35.0.0 一致（§1.1）。本地根目录存在 `keystore.properties` 且 `storeFile` 指向仓库外的 keystore 时，脚本会把该 keystore 所在目录只读挂载到容器内 Gradle 解析出的同一路径（§5.3 第 6 条），不把 keystore 或口令拷进仓库或镜像；没有该文件时挂载与未签名默认行为不变。
 
 ### 4.2 Release 构建（默认未签名）
 ```bash
@@ -63,7 +63,7 @@ bash docker-build.sh :app:assembleRelease
 bash docker-build.sh :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-第二条是完整门。没有 `keystore.properties` 时产物是 `app/build/outputs/apk/release/app-release-unsigned.apk`，未签名，不能安装、不能分发，只能作为签名演练的输入；有该文件且四键齐全时产物是 `app-release.apk`，但用 Docker 时这条路径走不通（§5.3 第 6 条）。构建后现场核对 `output-metadata.json` 的 `versionCode`、`versionName`、`applicationId` 与 `version.properties`、`app/build.gradle.kts` 一致；未签名包可以用 `unzip -l <apk> | grep -E 'META-INF/.*(RSA|DSA|EC|SF)$'` 无输出、`tail -c 4096 <apk> | strings | grep -c 'APK Sig Block 42'` 为 0 来确认。
+第二条是完整门。没有 `keystore.properties` 时产物是 `app/build/outputs/apk/release/app-release-unsigned.apk`，未签名，不能安装、不能分发，只能作为签名演练的输入；有该文件且四键齐全、`storeFile` 指向的仓库外文件存在时，`docker-build.sh` 会只读挂载 keystore 所在目录并启用 Gradle 签名，产物是 `app-release.apk`（§5.3 第 6 条）；键不齐或 `storeFile` 缺失仍在配置阶段失败，不会回退到未签名包。构建后现场核对 `output-metadata.json` 的 `versionCode`、`versionName`、`applicationId` 与 `version.properties`、`app/build.gradle.kts` 一致；未签名包可以用 `unzip -l <apk> | grep -E 'META-INF/.*(RSA|DSA|EC|SF)$'` 无输出、`tail -c 4096 <apk> | strings | grep -c 'APK Sig Block 42'` 为 0 来确认。
 
 冻结候选前必须：工作区干净（`git status --porcelain` 为空），没有构建产物或 APK 入库，仓库里没有 keystore 或口令文件，全树没有硬编码凭据，测试没有被 `@Ignore` 或删除，暂存集里没有二进制。记录里写实际构建的提交（`git rev-parse HEAD`）和产物 SHA-256。候选之后如果只提交了文档，HEAD 与 APK 自报的 revision（`META-INF/version-control-info.textproto`）会不同，但 `app/` 树不变；记录要写明 APK 来自哪一个提交。构建失败时不得靠改版本号、删测试或放宽 lint 来“变绿”，失败原样记录并交维护者。
 
@@ -71,7 +71,7 @@ bash docker-build.sh :app:testDebugUnitTest :app:lintRelease :app:assembleReleas
 `dist/` 是本地目录（已 gitignore），不进入版本库。往 `dist/` 暂存任何产物时，在同目录维护 `MANIFEST.md`，逐个登记文件名、大小、SHA-256、`versionName`/`versionCode`、`applicationId`、来源提交与生成命令；从 `app/build/` 复制来的文件要注明是否与源文件逐字节一致（`cmp`）。未签名构建的暂存只用于签名演练，文件名带 `-unsigned` 或 `-rehearsal`，不得上传 Release。正式资产的目录与校验和按 §8.2 生成：`SHA256SUMS.txt` 必须按最终资产名在暂存目录内生成，`gh release create` 按 basename 上传，直接用仓库内相对路径生成会让下载后的 `shasum -c` 找不到文件。旧产物移走时清单与 `SHA256SUMS` 同步作废。
 
 ### 4.4 CI 的 release 工作流
-`release.yml` 在 `v*` tag 或手动触发时运行，环境是 `ubuntu-latest`、JDK 17、API 35 + Build Tools 35.0.0，构建命令与 §4.2 完整门一致。tag 触发时它先校验 tag 与 `versionName` 一致（手动触发会跳过，见 §3.1），再确认 `app/build/outputs/apk/release` 里恰好一个 APK 且以 `-unsigned.apk` 结尾，然后用 `cmp` 确认 `app/src/main/assets/licenses/` 的五个副本与仓库源文件逐字节一致，并从 APK 解包 `assets/licenses/` 的六个条目逐一比较；任一缺失或不同都失败。随后把未签名 APK、`LICENSE`、`NOTICE`、三份第三方文本和 `SHA256SUMS.txt` 暂存到 `release-materials/`，校验和覆盖暂存目录内除 `SHA256SUMS.txt` 自身外的全部资产文件，并运行 `scripts/license-check.sh --runner gradle`：把 `releaseRuntimeClasspath` 的坐标集合与 `NOTICE` §3.1/§3.2 双向比对，并把 APK 内 OkHttp 的 PSL NOTICE 与仓库副本逐字节比较。这道门禁排在 APK 上传之前，失败时没有 APK 产物可下载；测试与 lint 报告带 `always()`，成败都会上传。上传的是 workflow artifact `zoterood-release-unsigned-apk`（保留 14 天），不是 Release 资产。CI 不加载 keystore、不签名、不发布，`permissions: contents: read` 保证它不能创建 tag 或 Release。
+`release.yml` 在 `v*` tag 或手动触发时运行，环境是 `ubuntu-latest`、JDK 17、API 35 + Build Tools 35.0.0，构建命令与 §4.2 完整门一致。tag 触发时它先校验 tag 与 `versionName` 一致（手动触发会跳过，见 §3.1），再确认 `app/build/outputs/apk/release` 里恰好一个 APK 且以 `-unsigned.apk` 结尾，然后用 `cmp` 确认 `app/src/main/assets/licenses/` 的五个副本与仓库源文件逐字节一致，并从 APK 解包 `assets/licenses/` 的六个条目逐一比较；任一缺失或不同都失败。随后把未签名 APK、`LICENSE`、`NOTICE`、三份第三方文本和 `SHA256SUMS.txt` 暂存到 `release-materials/`，校验和覆盖暂存目录内除 `SHA256SUMS.txt` 自身外的全部资产文件，并运行 `scripts/license-check.sh --runner gradle`：把 `releaseRuntimeClasspath` 的坐标集合与 `NOTICE` §3.1/§3.2 双向比对，并把 APK 内 OkHttp 的 PSL NOTICE 与仓库副本逐字节比较。这道门禁排在 APK 上传之前，失败时没有 APK 产物可下载；测试与 lint 报告带 `always()`，成败都会上传。上传的是 workflow artifact `zoterood-release-unsigned-apk`（保留 14 天），不是 Release 资产。CI 不加载 keystore、不签名、不发布，`permissions: contents: read` 保证它不能创建 tag 或 Release。两个 workflow 中的全部 Actions 都按完整 commit SHA 固定，并在行尾注释保留对应版本号（`actions/checkout`、`actions/setup-java`、`android-actions/setup-android`、`actions/upload-artifact`），不依赖浮动 tag；只读权限与不签名、不发布的边界保持不变。
 
 ### 4.5 依赖巡检
 用完整的 `releaseRuntimeClasspath` 报告：`->` 取箭头后的版本，忽略 `(c)` 约束行，折叠 `(*)` 重复，KMP 根坐标与 `-android`/`-jvm` 变体都保留，按精确版本查 OSV `querybatch`，并带一个已知脆弱版本作正控制。最近一次完整清单是 115 个坐标，POM 许可均属 Apache-2.0 家族，OSV 查询 0 命中；0 命中只说明 OSV 索引没有匹配，不等于没有漏洞。debug/test/ksp/构建插件不在 release 运行时范围；NVD、Android Security Bulletin 和厂商公告没有覆盖；OSV 对 AndroidX 与 Google Maven 的覆盖也不完整。
@@ -86,9 +86,9 @@ bash docker-build.sh :app:testDebugUnitTest :app:lintRelease :app:assembleReleas
 仓库内没有 keystore、没有口令文件，但有可选的 `signingConfigs.release`：根目录 `keystore.properties` 存在且 `storeFile`、`storePassword`、`keyAlias`、`keyPassword` 四个键齐全时启用；缺键或 `storeFile` 指向的文件不存在都会让配置阶段失败，不会回退到未签名、debug 或演练证书。文件不存在时 `assembleRelease` 仍产出未签名包。正式 keystore 与演练证书都由维护者保管在仓库外。任何“已签名”的说法都必须附 `apksigner verify --print-certs` 输出，否则不成立。
 
 ### 5.2 演练证书（仅内部验证签名路径）
-用途是验证“签名 → 校验 → 同签名覆盖安装”的机械流程，不是发布证书。演练前确认根目录没有 `keystore.properties`，否则 Gradle 会直接尝试产出已签名包，手工签名就没有输入了。演练证书不在仓库内，由维护者提供；不得为了省事把它拷进仓库，`.gitignore` 忽略 `*.jks`/`*.keystore` 只是兜底。`apksigner` 随构建镜像提供，路径是 `/opt/android-sdk/build-tools/35.0.0/apksigner`（`1.0.1` 候选的对齐、签名和校验用的都是这个目录下的 `zipalign` 与 `apksigner`）。
+用途是验证“签名 → 校验 → 同签名覆盖安装”的机械流程，不是发布证书。演练前必须移除根目录的 `keystore.properties`：该文件存在且四键齐全时，`docker-build.sh` 会按 §5.3 第 6 条只读挂载外部 keystore 并在 Gradle 构建中直接启用签名，`assembleRelease` 不再产出未签名包，手工签名就没有输入了。演练证书不在仓库内，由维护者提供；不得为了省事把它拷进仓库，`.gitignore` 忽略 `*.jks`/`*.keystore` 只是兜底。`apksigner` 随构建镜像提供，路径是 `/opt/android-sdk/build-tools/35.0.0/apksigner`（`1.0.1` 候选的对齐、签名和校验用的都是这个目录下的 `zipalign` 与 `apksigner`）。
 
-`docker-build.sh` 只挂载项目目录，签名时必须另外把证书目录只读挂进容器；按“对齐 → 签名 → 校验”执行，工具都在同一镜像的 `/opt/android-sdk/build-tools/35.0.0/` 下：
+手工 `apksigner` 的 `docker run` 不经过 `docker-build.sh`，签名时必须自行把证书目录只读挂进容器；按“对齐 → 签名 → 校验”执行，工具都在同一镜像的 `/opt/android-sdk/build-tools/35.0.0/` 下：
 
 ```bash
 docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -w /workspace zoterood-android-builder:latest /opt/android-sdk/build-tools/35.0.0/zipalign -P 16 -f -v 4 app/build/outputs/apk/release/app-release-unsigned.apk dist/zotero-reader-1.0.1-rehearsal-aligned.apk
@@ -103,12 +103,12 @@ docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -w /workspace zotero
 ### 5.3 正式 keystore
 **边界**：正式 keystore 与口令放在仓库外，至少两份离线备份，其中一份放在异地；定期在干净的机器上做一次恢复验证。签名是维护者的离线步骤，不要把密钥放进 CI secrets；正式证书一旦用于公开发布就不能更换（Android 以证书识别应用身份），丢失即无法再发布同包名更新。接入方式已实现：把 keystore 放在仓库外，`storeFile` 写绝对路径或相对项目根的路径；`cp keystore.properties.example keystore.properties` 填入真实值，该文件已 gitignore，不得提交、上传 CI 或贴进 issue 与日志。四个键缺任一都会在配置阶段失败，错误信息只含键名与路径，不回显口令。交接时还要书面确认证书有效期与是否启用 v3 签名 / Play App Signing：启用 Play App Signing 后 Google 持有分发密钥，本地 keystore 只是上传密钥，商店包与本地签名包的证书指纹不同，§5.5 与 §8.2 要注明核对的是哪一个；v3 关系到后续能否轮换签名密钥，证书到期前就要安排迁移，因为换证书等于换应用身份、无法原位升级。
 
-1. 构建：`bash docker-build.sh :app:assembleRelease`。有签名配置时产物是 `app-release.apk`，没有该文件时是 `app-release-unsigned.apk`；但通过 Docker 时签名配置走不通，现在只能得到未签名包（见第 6 条）。
+1. 构建：`bash docker-build.sh :app:assembleRelease`。有签名配置时产物是 `app-release.apk`，没有该文件时是 `app-release-unsigned.apk`；通过 Docker 时，只要 `storeFile` 存在，脚本会只读挂载仓库外 keystore 目录并启用 Gradle 签名（第 6 条）。
 2. 验证并记录：`apksigner verify --verbose --print-certs <apk>`，指纹与 DN 记入证书记录（§5.5）。
 3. 确认 `debuggable=false`、包名与版本正确，并解包确认没有 keystore、mapping 或 androidTest APK（§8.2）。
 4. CI 不签名；`release.yml` 出现已签名 APK 会失败。
 5. 正式包只能由维护者离线签名，签名环境要有 Android SDK 的 `apksigner`/`zipalign`。
-6. **Docker 限制（Gradle 签名配置走不通，正式包手工签名）**：`app/build.gradle.kts` 只认根目录的 `keystore.properties`，文件存在时要求 `storeFile` 真实存在，否则配置阶段就失败；`docker-build.sh` 只挂载项目目录，容器看不到仓库外的 keystore。所以根目录留着一份指向仓库外 keystore 的 `keystore.properties` 时，`bash docker-build.sh …` 的任何任务（包括单元测试和 lint）都会以 `storeFile does not exist` 失败；删掉该文件才恢复未签名构建。正式包因此走手工签名：`bash docker-build.sh :app:assembleRelease` 得到未签名包，再在同一构建镜像里离线执行“对齐 → 签名 → 校验”，做法是只读挂载证书目录、`--network none`、口令经环境变量或交互输入，命令照 §5.2 的模板（文件名去掉 `rehearsal`，证书换成正式 keystore）。`1.0.1` 的候选就是这样签的（§5.5）。另外两条路——给 `docker-build.sh` 增加可选的只读挂载，或在宿主机直接跑 `./gradlew`——都没有做。不要为了绕开它把 keystore 拷进仓库目录，哪怕是已 gitignore 的 `dist/`。
+6. **Docker 下的外部 keystore（只读挂载）**：`app/build.gradle.kts` 只认根目录的 `keystore.properties`，文件存在时要求四键齐全且 `storeFile` 真实存在，否则配置阶段就失败（§5.1）。为避免本地配置让 Docker 下任何任务（包括单元测试和 lint）都报 `storeFile does not exist`，`docker-build.sh` 在宿主机上只解析该文件的 `storeFile`（不打印、不导出，也不读取其余键用于容器参数）：只要 `keystore.properties` 未被 git 跟踪且 `storeFile` 指向的文件真实存在，脚本就把它所在目录以只读方式挂载到容器内 Gradle 解析出的同一路径——绝对路径原样映射，相对项目根的路径按 `/workspace` 解析（例如 `../outside-keystore/release.jks` 挂到 `/outside-keystore:ro`）。脚本不把 keystore 或口令拷进仓库或镜像，`docker build` 上下文仍只有 `docker/`，也不向容器传口令环境变量；建议把 keystore 放在只含证书的独立目录，因为容器能看到该目录下的其他文件。没有 `keystore.properties` 时行为不变，仍产出未签名包；文件存在但 `storeFile` 缺失或键不齐时脚本不添加挂载，由 Gradle 在配置阶段失败关闭，不会静默回退未签名；`keystore.properties` 被 git 跟踪时脚本拒绝自动挂载并给出警告，防止仓库内文件把宿主任意目录带进容器；相对路径解析到容器根目录（如 `../release.jks`）时脚本直接报错，提示改用绝对路径或带子目录的相对路径。离线手工签名路径仍然保留：移除 `keystore.properties` 后 `bash docker-build.sh :app:assembleRelease` 得到未签名包，再在同一构建镜像里只读挂载证书目录手工执行“对齐 → 签名 → 校验”（§5.2）；`release.yml` 仍不加载 keystore、不签名、不发布。`1.0.1` 的候选是手工签名路径产出的（§5.5）。不要为了绕开它把 keystore 拷进仓库目录，哪怕是已 gitignore 的 `dist/`。
 
 ### 5.4 可分发判定
 未签名包不能安装也不能分发；Debug 证书只用于 debug 包，不能分发；演练证书可以安装，但只能用于本机升级演练；只有正式 keystore 签名、通过 §8.2 的签名与打包检查及 §9 的设备验收、并经维护者授权的包才能分发给用户和上传 GitHub Release。
@@ -238,7 +238,8 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 - `1.1.0`（`8c91666`）已通过本机 Docker 门禁（JVM 187 套件 1603 条测试 0 失败、`lintRelease` 0 错误、`assembleRelease`）和模拟器 `zoterood_shots` 上的双语仪器测试（80 条在 `zh-CN` 与 `en` 下各 80/80）；已用仓库外正式 keystore 离线签名并通过 `apksigner`、`aapt`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release `v1.1.0` 已发布 7 个资产。维护者确认本轮不做真机验收，§9 各设备项未执行。
 - `release.yml` 有两次 tag 触发通过记录（`v1.0.1` 与 `v1.1.0`），tag 校验、许可打包校验、许可门禁与产物上传都通过；手动触发没有运行过。
 - GitHub Release `v1.0.1` 仍是草稿，没有发布；`v1.1.0` 已发布；仓库是公开的。
-- Gradle 签名配置在 Docker 下仍然走不通（§5.3 第 6 条）；离线手工签名在 `1.0.1` 与 `1.1.0` 候选上执行过，但都只到 `apksigner verify` 为止，没有做同签名覆盖安装演练（§6.3）或 16 KB 页设备验证。
+- Gradle 签名配置在 Docker 下的外部 keystore 只读挂载已实现（§5.3 第 6 条）：脚本生成的只读挂载参数由 JVM 行为测试用伪造 docker/git 覆盖，未在真实 Docker 引擎上用真实 keystore 执行签名构建，也未验证签名 APK；离线手工签名在 `1.0.1` 与 `1.1.0` 候选上执行过，但都只到 `apksigner verify` 为止，没有做同签名覆盖安装演练（§6.3）或 16 KB 页设备验证。
+- `buildToolsVersion = "35.0.0"` 与两个 workflow 的 Actions 完整 commit SHA 固定由静态契约测试校验；尚未在 GitHub Actions 上重新运行工作流，也没有重新构建复核 Build Tools 实际使用版本。
 - 仪器测试没有真机执行记录。
 - 维护者已在真机上安装并确认 debug 包可用，但签名正式包没有安装记录，§9 的逐项清单证据与签名正式包的安装/升级演练尚未按条目归档（含 `install -r`、TalkBack、200% 字体、API 26–36 与 16 KB 页设备运行时）。
 - 可复现性只有一次实测（两次构建字节不同），没有重跑，也没有做清空 Gradle 缓存、禁用 build cache 的 A/B；依赖巡检的 0 命中来自 OSV `querybatch` 的一次记录，复核者没有重跑依赖报告与 POM 抓取，NVD、Android Security Bulletin 与厂商公告未覆盖。
