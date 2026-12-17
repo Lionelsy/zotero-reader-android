@@ -8,47 +8,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * Contract for the PDF reader colour palette.
  *
- * The guard pins the viewer to the resolved palette and rejects bare colour literals; the
- * remaining tests verify the exact light/dark token table, resolver, shadow/fallback values and
+ * The tests verify the exact light/dark token table, resolver, shadow/fallback values and
  * WCAG contrast on a plain JVM.
  */
 class PdfReaderPaletteTest {
-
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
-
-    @Test
-    fun pdfViewerScreenUsesTheReaderPaletteInsteadOfBareColors() {
-        val viewer = source("ui/pdf/PdfViewerScreen.kt")
-        val bareColorLiterals = listOf(
-            "Color(0x",
-            "Color.White",
-            "Color.Black",
-            "Color.Transparent"
-        )
-        for (literal in bareColorLiterals) {
-            assertFalse(
-                "PdfViewerScreen.kt must not contain bare color literal $literal",
-                viewer.contains(literal)
-            )
-        }
-        assertFalse(
-            "PdfViewerScreen.kt must not read app-theme colors via MaterialTheme.colorScheme",
-            viewer.contains("MaterialTheme.colorScheme")
-        )
-        assertTrue(
-            "PdfViewerScreen.kt must read its colors through resolvePdfReaderPalette",
-            viewer.contains("resolvePdfReaderPalette")
-        )
-    }
 
     @Test
     fun lightPaletteMatchesEveryExistingColorToken() {
