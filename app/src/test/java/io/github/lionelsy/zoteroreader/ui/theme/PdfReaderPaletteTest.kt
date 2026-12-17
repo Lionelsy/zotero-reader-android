@@ -1,5 +1,6 @@
 package io.github.lionelsy.zoteroreader.ui.theme
 
+import androidx.compose.ui.graphics.toArgb
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -39,6 +40,10 @@ class PdfReaderPaletteTest {
                 viewer.contains(literal)
             )
         }
+        assertFalse(
+            "PdfViewerScreen.kt must not read app-theme colors via MaterialTheme.colorScheme",
+            viewer.contains("MaterialTheme.colorScheme")
+        )
         assertTrue(
             "PdfViewerScreen.kt must read its colors through resolvePdfReaderPalette",
             viewer.contains("resolvePdfReaderPalette")
@@ -77,6 +82,7 @@ class PdfReaderPaletteTest {
             0xFF5D6470.toInt(),
             palette.chromeSecondaryTextArgb
         )
+        assertEquals("menuErrorTextArgb", 0xFFB91C1C.toInt(), palette.menuErrorTextArgb)
         assertEquals(
             "pageSheetErrorContentArgb",
             0xFF6B655B.toInt(),
@@ -167,6 +173,7 @@ class PdfReaderPaletteTest {
             0xFF9EA6B4.toInt(),
             palette.chromeSecondaryTextArgb
         )
+        assertEquals("menuErrorTextArgb", 0xFFF87171.toInt(), palette.menuErrorTextArgb)
         assertEquals(
             "pageSheetErrorContentArgb",
             0xFF9AA4B2.toInt(),
@@ -393,13 +400,60 @@ class PdfReaderPaletteTest {
             palette.onBilingualAccentArgb,
             palette.bilingualAccentArgb
         ),
-        ContrastPair("accent on canvas", palette.accentArgb, palette.canvasArgb)
+        ContrastPair("accent on canvas", palette.accentArgb, palette.canvasArgb),
+        ContrastPair(
+            "failed picker status on menu container",
+            palette.menuErrorTextArgb,
+            palette.menuContainerArgb
+        ),
+        ContrastPair(
+            "picker secondary status on menu container",
+            palette.chromeSecondaryTextArgb,
+            palette.menuContainerArgb
+        )
     )
 
     @Test
     fun keyReaderTextPairsClearWcagAaInLightAndDark() {
         assertPairsClearWcagAa("light", contrastPairs(LightPdfReaderPalette))
         assertPairsClearWcagAa("dark", contrastPairs(DarkPdfReaderPalette))
+    }
+
+    @Test
+    fun pickerStatusTextColorFollowsReaderPaletteNotAppTheme() {
+        assertEquals(
+            "failed picker status uses the light reader error token",
+            LightPdfReaderPalette.menuErrorText,
+            resolvePdfPickerStatusTextColor(LightPdfReaderPalette, isFailed = true)
+        )
+        assertEquals(
+            "failed picker status uses the dark reader error token",
+            DarkPdfReaderPalette.menuErrorText,
+            resolvePdfPickerStatusTextColor(DarkPdfReaderPalette, isFailed = true)
+        )
+        assertEquals(
+            "non-failed picker status keeps the light muted token",
+            LightPdfReaderPalette.chromeSecondaryText,
+            resolvePdfPickerStatusTextColor(LightPdfReaderPalette, isFailed = false)
+        )
+        assertEquals(
+            "non-failed picker status keeps the dark muted token",
+            DarkPdfReaderPalette.chromeSecondaryText,
+            resolvePdfPickerStatusTextColor(DarkPdfReaderPalette, isFailed = false)
+        )
+        for ((name, nightInvert) in listOf("light" to false, "dark" to true)) {
+            val palette = resolvePdfReaderPalette(nightInvert)
+            for (isFailed in listOf(false, true)) {
+                val colorArgb = resolvePdfPickerStatusTextColor(palette, isFailed).toArgb()
+                assertTrue(
+                    "$name picker status (isFailed=$isFailed) must clear WCAG AA on menuContainer",
+                    PdfReaderAccessibility.meetsMinimumTextContrast(
+                        colorArgb,
+                        palette.menuContainerArgb
+                    )
+                )
+            }
+        }
     }
 
     @Test
