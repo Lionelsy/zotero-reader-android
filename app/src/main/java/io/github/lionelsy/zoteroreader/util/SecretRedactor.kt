@@ -82,12 +82,44 @@ object SecretRedactor {
         """(?i)\b((?:me/)?drive/root:/)(?!\[REDACTED(?:_[A-Z0-9]+)?\])$PATH_TAIL"""
     )
 
+    private const val ANDROID_ABSOLUTE_ROOT =
+        """(?:/data/user/\d+|/data/data|/storage/[A-Za-z0-9_-]+|/mnt|/sdcard)/"""
+
+    /**
+     * Root without its leading slash, used when a path is glued to preceding text such as
+     * `打开/data/user/0/...` or `中文/sdcard/...`. Omits `storage` so spaced OneDrive base paths
+     * are still redacted as a whole by the relative-path rule instead of only their suffix.
+     */
+    private const val ANDROID_PREFIXED_ROOT =
+        """(?:data/user/\d+|data/data|mnt|sdcard)/"""
+
+    /**
+     * Non-whitespace path segment preceding a slash-prefixed Android root. Full-width CJK
+     * punctuation is excluded so diagnostic labels such as `路径：/data/data/...` are preserved.
+     */
+    private const val ANDROID_LEADING_PATH_SEGMENT =
+        """[^\s/"'<>()\[\]:：，。；、！？（）]+/"""
+
     private val ANDROID_PATH_REGEX = Regex(
-        """$PATH_LEFT_BOUNDARY(?:/data/user/\d+|/data/data|/storage/[A-Za-z0-9_-]+|/mnt|/sdcard)/$PATH_TAIL"""
+        """$PATH_LEFT_BOUNDARY(?:$ANDROID_ABSOLUTE_ROOT|(?:$ANDROID_LEADING_PATH_SEGMENT)+$ANDROID_PREFIXED_ROOT)$PATH_TAIL"""
     )
 
+    private const val RELAXED_PATH_CHAR = """[^/"'<>()\[\]:\r\n]"""
+    private const val RELAXED_PATH_SEGMENT = "${RELAXED_PATH_CHAR}+"
+    private const val SAFE_PATH_SEGMENT = """[^\s/"'<>()\[\]:]+"""
+
+    /**
+     * OneDrive relative storage paths, including base paths containing spaces. A single relaxed
+     * slash-terminated segment directly before `storage/` is only accepted with preceding relaxed
+     * segments so diagnostics such as `failed Zotero/storage/...` keep their leading text.
+     */
     private val ONEDRIVE_RELATIVE_PATH_REGEX = Regex(
-        """(?i)$PATH_LEFT_BOUNDARY(?:[^\s/"'<>()\[\]:]+/)*storage/[A-Za-z0-9_-]{1,64}/$PATH_TAIL"""
+        """(?i)$PATH_LEFT_BOUNDARY(?:""" +
+            """(?:$RELAXED_PATH_SEGMENT/(?:$RELAXED_PATH_SEGMENT/)+$RELAXED_PATH_CHAR*)""" +
+            """|(?:$RELAXED_PATH_SEGMENT/$RELAXED_PATH_CHAR+)""" +
+            """|[^\s/"'<>()\[\]:]$RELAXED_PATH_CHAR*\s$RELAXED_PATH_CHAR*""" +
+            """|(?:$SAFE_PATH_SEGMENT/)*""" +
+            """)storage/[A-Za-z0-9_-]{1,64}/$PATH_TAIL"""
     )
 
     /**
