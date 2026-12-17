@@ -100,23 +100,36 @@ class PdfAccessibilityContractTest {
     @Test
     fun pagePlaceholderUsesTheVerifiedTokensAndAnnouncesLoading() {
         val viewer = source("ui/pdf/PdfViewerScreen.kt")
+        val palette = source("ui/theme/PdfReaderPalette.kt")
         val sheet = blockAfter(viewer, "private fun PdfPageSheet(")
 
         assertTrue(
-            "the placeholder label must use the light theme token",
-            sheet.contains("pagePlaceholderLabelLightArgb")
+            "the reader palette must derive the light placeholder label from the verified token",
+            palette.contains("PdfReaderAccessibility.pagePlaceholderLabelLightArgb")
         )
         assertTrue(
-            "the placeholder label must use the night theme token",
-            sheet.contains("pagePlaceholderLabelNightArgb")
+            "the reader palette must derive the night placeholder label from the verified token",
+            palette.contains("PdfReaderAccessibility.pagePlaceholderLabelNightArgb")
+        )
+        assertTrue(
+            "the page sheet placeholder label must use the resolved reader palette",
+            sheet.contains("palette.pagePlaceholderLabel")
         )
         assertFalse(
-            "the 3.04:1 light placeholder color must not come back",
-            sheet.contains("0xFF9A9388")
+            "the 3.04:1 light placeholder color must not come back in the viewer",
+            viewer.contains("0xFF9A9388")
         )
         assertFalse(
-            "the 4.46:1 night placeholder color must not come back",
-            sheet.contains("0xFF778191")
+            "the 4.46:1 night placeholder color must not come back in the viewer",
+            viewer.contains("0xFF778191")
+        )
+        assertFalse(
+            "the 3.04:1 light placeholder color must not come back in the palette",
+            palette.contains("0xFF9A9388")
+        )
+        assertFalse(
+            "the 4.46:1 night placeholder color must not come back in the palette",
+            palette.contains("0xFF778191")
         )
         assertTrue(
             "an unrendered page must announce its page number and loading state",
