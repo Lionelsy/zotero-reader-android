@@ -6,9 +6,11 @@ import android.os.LocaleList
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -23,6 +25,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -37,6 +40,8 @@ import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.SidebarCounts
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import java.util.Locale
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -79,6 +84,36 @@ class SidebarAccessibilityUiTest {
     }
 
     private fun chineseText(resId: Int): String = chineseContext.getString(resId)
+
+    /**
+     * The quick-view wrapping checks measure the English labels, the longest ones at 252dp + 200%
+     * text, regardless of the device locale the suite runs on.
+     */
+    private val englishContext: Context by lazy {
+        val configuration = Configuration(app.resources.configuration).apply {
+            setLocales(LocaleList(Locale.ENGLISH))
+        }
+        app.createConfigurationContext(configuration)
+    }
+
+    private fun englishText(resId: Int): String = englishContext.getString(resId)
+
+    private val quickViewLabelResIds = intArrayOf(
+        R.string.sidebar_library_nav_all_items,
+        R.string.sidebar_library_nav_unread,
+        R.string.sidebar_library_nav_recently_read,
+        R.string.sidebar_library_nav_cached_offline,
+        R.string.sidebar_library_nav_all_notes
+    )
+
+    /** Four-digit counts are the narrowest label column a 252dp sidebar has to accommodate. */
+    private val fourDigitCounts = SidebarCounts(
+        allItems = 1234,
+        unread = 1234,
+        recentlyRead = 1234,
+        cached = 1234,
+        allNotes = 1234
+    )
 
     /**
      * The tag section is the last one in the sidebar's lazy list. On a short window its rows are
@@ -306,6 +341,146 @@ class SidebarAccessibilityUiTest {
             label = collectionName,
             count = collectionCount.toString(),
             row = "collection"
+        )
+    }
+
+    @Test
+    fun theQuickViewLabelsUseAtMostTwoLinesAndEllipsizeWhenStillOverflowing() {
+        val fontScale = mutableStateOf(2f)
+        composeRule.setContent {
+            val density = LocalDensity.current
+            CompositionLocalProvider(
+                LocalContext provides englishContext,
+                LocalDensity provides Density(density.density, fontScale = fontScale.value)
+            ) {
+                Sidebar(
+                    activeFilter = NavigationFilter.AllItems,
+                    counts = fourDigitCounts,
+                    modifier = Modifier.width(252.dp)
+                )
+            }
+        }
+
+        for (resId in quickViewLabelResIds) {
+            val label = englishText(resId)
+            reveal(hasText(label))
+            val layout = quickViewLabelLayout(label)
+            assertFalse(
+                "\"$label\" is clipped or ellipsized at 252dp + 200% text",
+                layout.hasVisualOverflow
+            )
+            assertTrue(
+                "\"$label\" must fit in one or two lines at 252dp + 200% text, got " +
+                    "${layout.lineCount}",
+                layout.lineCount in 1..2
+            )
+            assertWrappedAtWordBoundaries(label, layout)
+        }
+
+        // At an even larger font scale the labels no longer fit two lines. Two lines with an
+        // ellipsis on the second is the contract: one line would cut the first line short, three
+        // would let the row grow without bound, and clipping would hide the ellipsis.
+        composeRule.runOnIdle { fontScale.value = 4f }
+        composeRule.waitForIdle()
+        for (resId in intArrayOf(
+            R.string.sidebar_library_nav_recently_read,
+            R.string.sidebar_library_nav_cached_offline
+        )) {
+            val label = englishText(resId)
+            reveal(hasText(label))
+            val layout = quickViewLabelLayout(label)
+            assertEquals(
+                "\"$label\" must stop at two lines under overflow pressure",
+                2,
+                layout.lineCount
+            )
+            assertTrue(
+                "\"$label\" must ellipsize the overflowing second line instead of clipping",
+                layout.isLineEllipsized(1)
+            )
+        }
+    }
+
+    @Test
+    fun theQuickViewLabelsStayWholeWithinTwoLinesAtTwoHundredPercentTextAndChineseStayOnOneLine() {
+        val chinese = mutableStateOf(false)
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val context = if (chinese.value) chineseContext else englishContext
+            CompositionLocalProvider(
+                LocalContext provides context,
+                LocalDensity provides Density(
+                    density.density,
+                    fontScale = if (chinese.value) 1f else 2f
+                )
+            ) {
+                Sidebar(
+                    activeFilter = NavigationFilter.AllItems,
+                    counts = fourDigitCounts,
+                    modifier = Modifier.width(252.dp)
+                )
+            }
+        }
+
+        // Every English word stays whole inside the label column at 200% text and the whole label
+        // fits in at most two lines.
+        for (resId in quickViewLabelResIds) {
+            val label = englishText(resId)
+            reveal(hasText(label))
+            val layout = quickViewLabelLayout(label)
+            assertFalse(
+                "\"$label\" is clipped or ellipsized at 252dp + 200% text",
+                layout.hasVisualOverflow
+            )
+            assertTrue(
+                "\"$label\" must fit in at most two lines at 252dp + 200% text, got " +
+                    "${layout.lineCount}",
+                layout.lineCount <= 2
+            )
+            assertWrappedAtWordBoundaries(label, layout)
+        }
+
+        // The Chinese labels are shorter and must stay on a single line at 100% text.
+        composeRule.runOnIdle { chinese.value = true }
+        composeRule.waitForIdle()
+        for (resId in quickViewLabelResIds) {
+            val label = chineseText(resId)
+            reveal(hasText(label))
+            val layout = quickViewLabelLayout(label)
+            assertFalse(
+                "the Chinese label \"$label\" is clipped or ellipsized",
+                layout.hasVisualOverflow
+            )
+            assertEquals(
+                "the Chinese label \"$label\" must stay on one line",
+                1,
+                layout.lineCount
+            )
+        }
+    }
+
+    private fun quickViewLabelLayout(label: String): TextLayoutResult {
+        val layouts = mutableListOf<TextLayoutResult>()
+        composeRule
+            .onNodeWithText(label, useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action
+            ?.invoke(layouts)
+        assertTrue("no text layout exposed for \"$label\"", layouts.isNotEmpty())
+        return layouts.first()
+    }
+
+    private fun assertWrappedAtWordBoundaries(label: String, layout: TextLayoutResult) {
+        val lines = (0 until layout.lineCount).map { line ->
+            label.substring(
+                layout.getLineStart(line),
+                layout.getLineEnd(line, visibleEnd = true)
+            ).trim()
+        }
+        assertTrue(
+            "\"$label\" must wrap only between whole words, got $lines",
+            lines.all { it.isNotEmpty() } && lines.joinToString(" ") == label
         )
     }
 

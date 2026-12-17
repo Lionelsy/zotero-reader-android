@@ -3,9 +3,11 @@ package io.github.lionelsy.zoteroreader.ui.list
 import android.content.Context
 import android.content.res.Configuration
 import android.os.LocaleList
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.geometry.Offset
@@ -15,8 +17,10 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsNotSelected
@@ -29,6 +33,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
@@ -45,6 +50,7 @@ import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import java.util.Locale
+import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -247,6 +253,71 @@ class ListAccessibilityUiTest {
     fun tappingTheHintLinesFocusesTheSearchFieldAtOneHundredPercentText() {
         setSearchHintContent(width = 360.dp, fontScale = 1f)
         assertFirstAndLastHintLinesFocusTheSearchField(expectedLines = 2)
+    }
+
+    @Test
+    fun theEmptyListStateScrollsAtTwoHundredPercentTextAndFillsAndCentresAtOneHundredPercentText() {
+        val fontScale = mutableStateOf(2f)
+        composeRule.setContent {
+            val density = LocalDensity.current
+            CompositionLocalProvider(
+                LocalContext provides englishContext,
+                LocalDensity provides Density(density.density, fontScale = fontScale.value)
+            ) {
+                ListPane(
+                    activeFilter = NavigationFilter.RecentlyRead,
+                    notes = emptyList(),
+                    modifier = Modifier
+                        .width(348.dp)
+                        .height(300.dp)
+                )
+            }
+        }
+
+        val title = englishText(R.string.sidebar_ui_copy_empty_recent_title)
+        val subtitle = englishText(R.string.sidebar_ui_copy_empty_recent_subtitle)
+        val scrollMatcher =
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) and
+                SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy)
+
+        fun scrollMaxValue(): Float =
+            composeRule
+                .onNode(scrollMatcher)
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.VerticalScrollAxisRange]
+                .maxValue()
+
+        assertTrue(
+            "the empty state must scroll at 348dp x 300dp + 200% text",
+            scrollMaxValue() > 0f
+        )
+        composeRule.onNodeWithText(subtitle).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(title).performScrollTo().assertIsDisplayed()
+
+        composeRule.runOnIdle { fontScale.value = 1f }
+        composeRule.waitForIdle()
+        val idleScrollMax = scrollMaxValue()
+        assertTrue(
+            "at 100% text the empty state must fit without scrolling, got $idleScrollMax",
+            idleScrollMax <= 0.5f
+        )
+        val scrollNode = composeRule.onNode(scrollMatcher).fetchSemanticsNode()
+        val titleNode = composeRule.onNodeWithText(title).fetchSemanticsNode()
+        val density = scrollNode.layoutInfo.density.density
+        val scrollHeightDp = scrollNode.size.height / density
+        val scrollCenterDp = scrollNode.boundsInRoot.center.y / density
+        val titleCenterDp = titleNode.boundsInRoot.center.y / density
+        assertTrue(
+            "at 100% text the empty state must keep filling the pane so it stays centred, " +
+                "got ${scrollHeightDp}dp",
+            scrollHeightDp >= 150f
+        )
+        val offsetDp = abs(titleCenterDp - scrollCenterDp)
+        assertTrue(
+            "at 100% text the empty state must centre its content vertically, " +
+                "title centre is ${offsetDp}dp from the pane centre",
+            offsetDp <= 24f
+        )
     }
 
     private lateinit var focusManager: FocusManager
