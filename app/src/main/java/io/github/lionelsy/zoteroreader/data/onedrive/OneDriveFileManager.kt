@@ -1566,6 +1566,18 @@ class OneDriveFileManager internal constructor(
     private val activeOperations = LinkedHashSet<ActiveOperation>()
     private var clearingAll = false
 
+    /**
+     * Registration generation per attachment key, guarded by [operationLock] and advanced inside
+     * [registerOperation]. A scoped cancel snapshots the key's generation and only publishes
+     * `Idle` while it still matches, so a newer operation that registered and published its own
+     * state while the cancel was running is never wiped by the stale cancel.
+     */
+    private var nextOperationRegistration = 0L
+
+    // Entries are never removed: a missing key must not look like a newer registration to an
+    // in-flight scoped cancel. Growth is bounded by the distinct keys touched in a session.
+    private val keyRegistrationEpochs = HashMap<String, Long>()
+
     override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
         resolveCachedAttachment(
             attachment = attachment,
@@ -2156,30 +2168,32 @@ class OneDriveFileManager internal constructor(
 
     override fun cancelOperation(attachmentKey: String, ownerJob: Job): Boolean {
         val safeKey = normalizeCancelKey(attachmentKey)
-        val (targets, hasOtherOperations) = synchronized(operationLock) {
+        val snapshot = synchronized(operationLock) {
             val keyOperations = activeOperations.filter { it.attachmentKey == safeKey }
             val matching = keyOperations.filter { it.ownerJob === ownerJob }
-            matching to keyOperations.any { it !in matching }
+            scopedCancelSnapshot(safeKey, keyOperations, matching)
         }
-        if (targets.isEmpty()) return false
-        cancelScopedOperations(safeKey, targets, hasOtherOperations)
+        if (snapshot.targets.isEmpty()) return false
+        cancelScopedOperations(safeKey, snapshot)
+        publishScopedIdleIfStillOwned(safeKey, snapshot)
         return true
     }
 
     override fun cancelActiveDownload(attachmentKey: String): Boolean {
         val safeKey = normalizeCancelKey(attachmentKey)
         val handle = activeDownloads[safeKey]
-        val (targets, hasOtherOperations) = synchronized(operationLock) {
+        val snapshot = synchronized(operationLock) {
             val keyOperations = activeOperations.filter { it.attachmentKey == safeKey }
             val matching = if (handle == null) {
                 emptyList()
             } else {
                 keyOperations.filter { it.currentDownloadHandle() === handle }
             }
-            matching to keyOperations.any { it !in matching }
+            scopedCancelSnapshot(safeKey, keyOperations, matching)
         }
-        if (targets.isNotEmpty()) {
-            cancelScopedOperations(safeKey, targets, hasOtherOperations)
+        if (snapshot.targets.isNotEmpty()) {
+            cancelScopedOperations(safeKey, snapshot)
+            publishScopedIdleIfStillOwned(safeKey, snapshot)
             return true
         }
         if (handle == null) return false
@@ -2187,24 +2201,27 @@ class OneDriveFileManager internal constructor(
         // aborts the transfer without touching other queued operations for the key.
         activeDownloads.remove(safeKey, handle)
         handle.cancel()
-        if (!hasOtherOperations) {
-            updateState(safeKey, DownloadState.Idle)
-        }
+        publishScopedIdleIfStillOwned(safeKey, snapshot)
         Log.d(TAG, "Cancelled active OneDrive transfer")
         return true
     }
 
     override fun cancelOperationsOwnedBy(ownerJob: Job): Int {
-        val operationsByKey = synchronized(operationLock) {
-            activeOperations.toList().groupBy { it.attachmentKey }
+        val snapshots = synchronized(operationLock) {
+            activeOperations.toList().groupBy { it.attachmentKey }.mapNotNull { (safeKey, keyOperations) ->
+                val targets = keyOperations.filter { operationOwnedBy(it.ownerJob, ownerJob) }
+                if (targets.isEmpty()) {
+                    null
+                } else {
+                    safeKey to scopedCancelSnapshot(safeKey, keyOperations, targets)
+                }
+            }
         }
         var cancelledCount = 0
-        operationsByKey.forEach { (safeKey, keyOperations) ->
-            val targets = keyOperations.filter { operationOwnedBy(it.ownerJob, ownerJob) }
-            if (targets.isEmpty()) return@forEach
-            val hasOtherOperations = keyOperations.any { it !in targets }
-            cancelScopedOperations(safeKey, targets, hasOtherOperations)
-            cancelledCount += targets.size
+        snapshots.forEach { (safeKey, snapshot) ->
+            cancelScopedOperations(safeKey, snapshot)
+            publishScopedIdleIfStillOwned(safeKey, snapshot)
+            cancelledCount += snapshot.targets.size
         }
         return cancelledCount
     }
@@ -2227,23 +2244,52 @@ class OneDriveFileManager internal constructor(
         return false
     }
 
+    /** What a scoped cancel needs to remember from its single registry snapshot. */
+    private data class ScopedCancelSnapshot(
+        val targets: List<ActiveOperation>,
+        val hasOtherOperations: Boolean,
+        val registrationEpoch: Long
+    )
+
+    /** Caller must hold [operationLock]. */
+    private fun scopedCancelSnapshot(
+        safeKey: String,
+        keyOperations: List<ActiveOperation>,
+        targets: List<ActiveOperation>
+    ): ScopedCancelSnapshot = ScopedCancelSnapshot(
+        targets = targets,
+        hasOtherOperations = keyOperations.any { it !in targets },
+        registrationEpoch = keyRegistrationEpochs[safeKey] ?: 0L
+    )
+
     /**
-     * Cancels only [targets] for [safeKey]. The transfer handle is dropped only when it belongs to
-     * a cancelled target, and `Idle` is published only when no other operation still owned the key
-     * when the targets were chosen, so cancelling a queued operation never hides the active one.
+     * Cancels only [ScopedCancelSnapshot.targets] for [safeKey]. The transfer handle is dropped
+     * only when it belongs to a cancelled target. `Idle` is published afterwards by
+     * [publishScopedIdleIfStillOwned] so cancellation callbacks cannot race it back to Idle.
      */
     private fun cancelScopedOperations(
         safeKey: String,
-        targets: List<ActiveOperation>,
-        hasOtherOperations: Boolean
+        snapshot: ScopedCancelSnapshot
     ) {
-        val targetHandles = targets.mapNotNull { it.currentDownloadHandle() }.distinct()
-        targets.forEach { it.cancel() }
+        val targetHandles = snapshot.targets.mapNotNull { it.currentDownloadHandle() }.distinct()
+        snapshot.targets.forEach { it.cancel() }
         targetHandles.forEach { handle -> activeDownloads.remove(safeKey, handle) }
-        if (!hasOtherOperations) {
+        Log.d(TAG, "Cancelled scoped OneDrive download")
+    }
+
+    /**
+     * Publishes `Idle` for the scoped cancel that took [snapshot], unless another operation still
+     * owned the key at snapshot time or a newer operation registered for the key since. The epoch
+     * check and the state write share [operationLock] with [registerOperation], so a registration
+     * either advances the epoch before this check (and this cancel skips `Idle`) or publishes its
+     * state after it.
+     */
+    private fun publishScopedIdleIfStillOwned(safeKey: String, snapshot: ScopedCancelSnapshot) {
+        if (snapshot.hasOtherOperations) return
+        synchronized(operationLock) {
+            if ((keyRegistrationEpochs[safeKey] ?: 0L) != snapshot.registrationEpoch) return
             updateState(safeKey, DownloadState.Idle)
         }
-        Log.d(TAG, "Cancelled scoped OneDrive download")
     }
 
     // -------------------------------------------------------------------------
@@ -2356,6 +2402,7 @@ class OneDriveFileManager internal constructor(
             } else {
                 ActiveOperation(attachmentKey, job).also { operation ->
                     activeOperations.add(operation)
+                    keyRegistrationEpochs[attachmentKey] = ++nextOperationRegistration
                     job?.let { watchJobCancellation(it, operation) }
                 }
             }
