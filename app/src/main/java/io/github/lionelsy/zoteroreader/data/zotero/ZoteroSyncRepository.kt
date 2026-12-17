@@ -1048,7 +1048,8 @@ class ZoteroSyncRepository internal constructor(
     }
 
     /**
-     * The sentence a failed run reports. The counts describe persisted batches only.
+     * The sentence a failed run reports. The counts describe persisted batches only and exclude
+     * replayed duplicates already applied in an earlier run.
      *
      * A routine sync resumes from its checkpoint, so its sentence may say that its progress is
      * saved. An explicit "re-fetch everything" never resumes: its batches sit below the watermark
@@ -1064,23 +1065,27 @@ class ZoteroSyncRepository internal constructor(
         forceFullSync: Boolean,
         fullRefetchPending: Boolean,
         reason: String
-    ): String =
-        when {
-            run.processedCount > 0 && forceFullSync -> strings.format(
+    ): String {
+        val replayed = run.replayedDuplicates.coerceAtLeast(0)
+        val effectiveProcessed = (run.processedCount - replayed).coerceAtLeast(0)
+        val effectiveTotal = (run.totalCount - replayed).coerceAtLeast(0)
+        return when {
+            effectiveProcessed > 0 && forceFullSync -> strings.format(
                 R.string.data_zotero_sync_full_refetch_incomplete,
-                run.processedCount,
-                run.totalCount,
+                effectiveProcessed,
+                effectiveTotal,
                 reason
             )
             fullRefetchPending -> strings.format(R.string.data_zotero_sync_full_refetch_failed, reason)
-            run.processedCount > 0 -> strings.format(
+            effectiveProcessed > 0 -> strings.format(
                 R.string.data_zotero_sync_incomplete_progress_saved,
-                run.processedCount,
-                run.totalCount,
+                effectiveProcessed,
+                effectiveTotal,
                 reason
             )
             else -> strings.format(R.string.data_zotero_sync_failed, reason)
         }
+    }
 
     private fun pendingParseSuffix(run: SyncRunState): String =
         if (run.pendingParse > 0) {
