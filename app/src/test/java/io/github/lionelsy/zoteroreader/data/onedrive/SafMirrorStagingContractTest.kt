@@ -7,7 +7,9 @@ import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -51,6 +53,7 @@ class SafMirrorStagingContractTest {
 
     private val freshBytes = "%PDF-1.7 fresh local document".toByteArray()
     private val cachedBytes = "%PDF-1.7 app-private cached copy".toByteArray()
+    private val safDocumentLastModified = 1_700_000_000_000L
 
     @Before
     fun setUp() {
@@ -302,4 +305,172 @@ class SafMirrorStagingContractTest {
             val state = manager.downloadStates.value[key]
             assertNull("no Cached state may point at the deleted file, got $state", state)
         }
+
+    /** Seeds an already-fresh SAF cache copy and its matching row, returning the cached file. */
+    private fun seedAlreadyFreshSafCopy(key: String): File {
+        val target = File(File(cacheDir, key).apply { mkdirs() }, "Paper.pdf").canonicalFile
+        target.writeBytes(cachedBytes)
+        assertTrue(
+            "test setup must stamp the cached copy's mtime",
+            target.setLastModified(safDocumentLastModified + 60_000L)
+        )
+        metadata.putAttachment(
+            pdfAttachment(key).copy(
+                localCachePath = target.absolutePath,
+                remoteETag = "$SAF_ETAG_PREFIX$safDocumentLastModified:${cachedBytes.size}",
+                cachedSizeBytes = cachedBytes.size.toLong(),
+                lastOpenedAt = 1_000L
+            )
+        )
+        return target
+    }
+
+    /**
+     * Runs one SAF resolver call that pauses at the metadata commit checkpoint, invokes [cancel]
+     * while it is paused there, and returns the resolver's outcome.
+     */
+    private suspend fun CoroutineScope.cancelAtTheSafMetadataCommit(
+        attachment: AttachmentEntity,
+        cancel: (Job) -> Unit
+    ): Result<File> {
+        manager.progressStateIntervalMs = 0L
+        val reached = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        manager.onDownloadCommitCheckpoint = { checkpoint ->
+            if (checkpoint == DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN) {
+                reached.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+        }
+        val outcome = CompletableDeferred<Result<File>>()
+        val job = launch(Dispatchers.IO) {
+            val result: Result<File> = try {
+                manager.ensureLocalMirrorAttachment(attachment)
+            } catch (ce: CancellationException) {
+                Result.failure(ce)
+            }
+            outcome.complete(result)
+        }
+        try {
+            try {
+                assertTrue(
+                    "the SAF resolver did not reach the metadata commit window",
+                    reached.await(5, TimeUnit.SECONDS)
+                )
+                cancel(job)
+            } finally {
+                release.countDown()
+            }
+            withTimeout(5_000L) { job.join() }
+            return outcome.await()
+        } finally {
+            manager.onDownloadCommitCheckpoint = null
+        }
+    }
+
+    @Test
+    fun cancellingAfterTheSafMetadataCommitKeepsAnAlreadyFreshCachedCopy() = runBlocking {
+        val key = "KEY00001"
+        val attachment = pdfAttachment(key)
+        val target = seedAlreadyFreshSafCopy(key)
+        var opens = 0
+        manager.safDocumentAccess = fakeAccess(bytes = cachedBytes, onOpen = { opens++ })
+
+        val result = cancelAtTheSafMetadataCommit(attachment) { _ -> manager.cancelDownload(key) }
+
+        assertTrue("a cancelled SAF open must fail instead of opening", result.isFailure)
+        assertTrue(
+            "a cancelled SAF open reports a cancellation: ${result.exceptionOrNull()}",
+            result.exceptionOrNull() is CancellationException
+        )
+        assertTrue("an already-fresh cached copy must survive a cancel: $target", target.exists())
+        assertTrue(
+            "the surviving cached copy must keep its bytes",
+            target.readBytes().contentEquals(cachedBytes)
+        )
+        assertEquals(
+            "the already-fresh cache pointer must be kept",
+            target.absolutePath,
+            metadata.getAttachmentByKey(key)?.localCachePath
+        )
+        assertNull(
+            "no Cached state may be published for a cancelled open",
+            manager.downloadStates.value[key]
+        )
+        assertEquals("the SAF stream must not be opened for an already-fresh copy", 0, opens)
+        assertEquals(
+            "nothing else may be left in the cache",
+            listOf("$key/Paper.pdf"),
+            cachedFilesUnderCacheDir()
+        )
+    }
+
+    @Test
+    fun cancellingTheCallerJobAfterTheSafMetadataCommitKeepsAnAlreadyFreshCachedCopy() = runBlocking {
+        val key = "KEY00001"
+        val attachment = pdfAttachment(key)
+        val target = seedAlreadyFreshSafCopy(key)
+        var opens = 0
+        manager.safDocumentAccess = fakeAccess(bytes = cachedBytes, onOpen = { opens++ })
+
+        val result = cancelAtTheSafMetadataCommit(attachment) { job -> job.cancel() }
+
+        assertTrue("a cancelled SAF open must fail instead of opening", result.isFailure)
+        assertTrue(
+            "a cancelled SAF open reports a cancellation: ${result.exceptionOrNull()}",
+            result.exceptionOrNull() is CancellationException
+        )
+        assertTrue("an already-fresh cached copy must survive a cancel: $target", target.exists())
+        assertTrue(
+            "the surviving cached copy must keep its bytes",
+            target.readBytes().contentEquals(cachedBytes)
+        )
+        assertEquals(
+            "the already-fresh cache pointer must be kept",
+            target.absolutePath,
+            metadata.getAttachmentByKey(key)?.localCachePath
+        )
+        assertNull(
+            "no Cached state may be published for a cancelled open",
+            manager.downloadStates.value[key]
+        )
+        assertEquals("the SAF stream must not be opened for an already-fresh copy", 0, opens)
+        assertEquals(
+            "nothing else may be left in the cache",
+            listOf("$key/Paper.pdf"),
+            cachedFilesUnderCacheDir()
+        )
+    }
+
+    @Test
+    fun cancellingAStagedSafCopyAfterTheMetadataCommitStillRollsBack() = runBlocking {
+        val key = "KEY00001"
+        val attachment = pdfAttachment(key)
+        metadata.putAttachment(attachment)
+        var opens = 0
+        manager.safDocumentAccess = fakeAccess(bytes = freshBytes, onOpen = { opens++ })
+
+        val result = cancelAtTheSafMetadataCommit(attachment) { _ -> manager.cancelDownload(key) }
+
+        val target = File(File(cacheDir, key), "Paper.pdf").canonicalFile
+        assertTrue("a cancelled SAF open must fail instead of opening", result.isFailure)
+        assertTrue(
+            "a cancelled SAF open reports a cancellation: ${result.exceptionOrNull()}",
+            result.exceptionOrNull() is CancellationException
+        )
+        assertEquals("the local document must have been staged before the commit", 1, opens)
+        assertFalse("the freshly staged copy must still be rolled back: $target", target.exists())
+        assertNull(
+            "the rolled-back cache pointer must be cleared",
+            metadata.getAttachmentByKey(key)?.localCachePath
+        )
+        assertNull(
+            "no Cached state may point at the rolled-back file",
+            manager.downloadStates.value[key]
+        )
+        assertTrue(
+            "no staged file may remain in the cache: ${cachedFilesUnderCacheDir()}",
+            cachedFilesUnderCacheDir().isEmpty()
+        )
+    }
 }

@@ -10,6 +10,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import io.github.lionelsy.zoteroreader.domain.AppStrings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 
@@ -25,26 +26,31 @@ import kotlinx.coroutines.flow.collectLatest
  * [current] is [SnackbarQueue.current]. Collecting it with `collectLatest` ends a display that is
  * still running when the first message changes under it (a must-read report took its place, or
  * it was withdrawn).
+ *
+ * Each message is resolved and timed in [strings] when it is shown, and a change of [strings] (a
+ * new configuration or app language) restarts the display so a waiting message follows it.
  */
 @Composable
 internal fun SnackbarQueueDisplay(
     current: Flow<QueuedSnackbar?>,
     hostState: SnackbarHostState,
-    onShown: (Long) -> Unit
+    onShown: (Long) -> Unit,
+    strings: AppStrings
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val reportShown by rememberUpdatedState(onShown)
-    LaunchedEffect(current, hostState, lifecycleOwner) {
+    LaunchedEffect(current, hostState, lifecycleOwner, strings) {
         current.collectLatest { entry ->
             if (entry == null) return@collectLatest
             val message = entry.snackbar
             lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                val presentation = snackbarPresentation(message, strings)
                 val result = hostState.showSnackbar(
-                    message = message.message,
+                    message = presentation.message,
                     actionLabel = message.actionLabel,
                     // A message that stays until dismissed needs the dismiss button to go away at all.
                     withDismissAction = message.actionLabel != null || message.persistent,
-                    duration = when (snackbarTiming(message)) {
+                    duration = when (presentation.timing) {
                         SnackbarTiming.SHORT -> SnackbarDuration.Short
                         SnackbarTiming.LONG -> SnackbarDuration.Long
                         SnackbarTiming.UNTIL_DISMISSED -> SnackbarDuration.Indefinite

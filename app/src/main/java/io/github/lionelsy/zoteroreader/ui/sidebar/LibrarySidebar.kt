@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -498,6 +499,8 @@ private fun QuickViewRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            // 48dp minimum height keeps the row at the minimum touch target at 100% text.
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(containerColor)
             // A tab, not a button: the row is one of several mutually exclusive views and TalkBack
@@ -718,9 +721,11 @@ private fun TagModeSegment(
     val colors = MaterialTheme.colorScheme
     Box(
         modifier = Modifier
-            // A 48dp segment keeps the control at the minimum touch target while the label stays
-            // labelSmall. Two mutually exclusive modes: a radio group to TalkBack.
+            // A 48dp minimum in both directions keeps the control at the minimum touch target
+            // while the label stays labelSmall. Two mutually exclusive modes: a radio group to
+            // TalkBack.
             .heightIn(min = 48.dp)
+            .widthIn(min = 48.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(if (selected) colors.surface else Color.Transparent)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)

@@ -152,6 +152,44 @@ class ListSyncBannerTest {
     }
 
     @Test
+    fun runningItemStageFractionExcludesReplayedDuplicates() {
+        val excludingReplays = resolveListSyncBanner(
+            SyncProgress(
+                isRunning = true,
+                stage = SyncStage.FETCHING_ITEMS,
+                currentCount = 6,
+                totalCount = 7,
+                papersChanged = 2,
+                notesChanged = 1,
+                replayedDuplicateCount = 4
+            ),
+            hasSyncedBefore = true,
+            strings = strings
+        )
+
+        assertEquals(2f / 3f, excludingReplays.fraction!!, 1e-4f)
+        assertEquals(
+            "正在同步 3 处变更（论文 2 · 笔记 1） · 已处理 2 / 3",
+            excludingReplays.text
+        )
+
+        val allReplayed = resolveListSyncBanner(
+            SyncProgress(
+                isRunning = true,
+                stage = SyncStage.FETCHING_ITEMS,
+                currentCount = 5,
+                totalCount = 5,
+                replayedDuplicateCount = 5
+            ),
+            hasSyncedBefore = true,
+            strings = strings
+        )
+
+        assertNull(allReplayed.fraction)
+        assertEquals("正在检查更新…", allReplayed.text)
+    }
+
+    @Test
     fun runningItemStageShowsPendingParseWeakHint() {
         val banner = resolveListSyncBanner(
             SyncProgress(

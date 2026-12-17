@@ -548,8 +548,8 @@ internal fun pdfDisplayNames(
         names[attachment.key] = if (group != null && group.size > 1) {
             strings.format(
                 R.string.reader_pdf_picker_disambiguated_name,
-                baseName,
-                disambiguationSuffix(attachment, group)
+                disambiguationSuffix(attachment, group),
+                baseName
             )
         } else {
             baseName

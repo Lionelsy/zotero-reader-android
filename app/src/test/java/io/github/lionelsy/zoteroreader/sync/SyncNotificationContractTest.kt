@@ -53,6 +53,37 @@ class SyncNotificationContractTest {
     }
 
     @Test
+    fun notificationModelExcludesReplayedDuplicatesFromTextAndProgressPercent() {
+        val strings = LegacyPlaceholderStrings(chinese)
+        val excludingReplays = SyncNotificationModel.from(
+            SyncProgress(currentCount = 6, totalCount = 7, replayedDuplicateCount = 4),
+            strings
+        )
+        assertEquals("已处理 2 / 3 条", excludingReplays.text)
+        assertEquals(excludingReplays.text, excludingReplays.bigText)
+        assertEquals(66, excludingReplays.progressPercent)
+        assertFalse(excludingReplays.indeterminate)
+
+        val completeEffective = SyncNotificationModel.from(
+            SyncProgress(currentCount = 2, totalCount = 2, replayedDuplicateCount = 1),
+            strings
+        )
+        assertEquals("已处理 1 / 1 条", completeEffective.text)
+        assertEquals("已处理 1 / 1 条", completeEffective.bigText)
+        assertEquals(100, completeEffective.progressPercent)
+        assertFalse(completeEffective.indeterminate)
+
+        val allReplayed = SyncNotificationModel.from(
+            SyncProgress(currentCount = 5, totalCount = 5, replayedDuplicateCount = 5),
+            strings
+        )
+        assertEquals(chinese[R.string.sync_notification_preparing], allReplayed.text)
+        assertEquals(allReplayed.text, allReplayed.bigText)
+        assertEquals(0, allReplayed.progressPercent)
+        assertTrue(allReplayed.indeterminate)
+    }
+
+    @Test
     fun everySyncStartReRegistersTheSameChannelIdInTheCurrentLanguage() {
         val registrations = mutableListOf<SyncNotificationChannelSpec>()
         val sink = SyncNotificationChannelSink { registrations += it }

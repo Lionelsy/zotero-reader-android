@@ -3259,6 +3259,142 @@ class ZoteroSyncRepositoryTest {
     }
 
     @Test
+    fun syncLibrary_failedRunWhosePersistedBatchWasAllReplaysReportsPlainFailure() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_FAIL_ALL_REPLAY"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val healthyKeys = (1..50).map { "K" + it.toString().padStart(3, '0') }
+        val versionsJson = buildString {
+            append("{")
+            healthyKeys.forEachIndexed { idx, key ->
+                if (idx > 0) append(",")
+                append("\"$key\": 110")
+            }
+            append(",\"BROKEN1\": 111}")
+        }
+        val healthyBatch = batchBody(healthyKeys.map { it to 110 })
+
+        // First run persists 50 papers and leaves BROKEN1 pending; max applied version is 110.
+        val firstRepo = failFastRepository()
+        server.enqueue(jsonResponse(120, "[]"))
+        server.enqueue(emptyDeletedResponse(120))
+        server.enqueue(jsonResponse(120, versionsJson))
+        server.enqueue(jsonResponse(120, healthyBatch))
+        server.enqueue(jsonResponse(120, "[{\"key\":\"BROKEN1\",\"version\":111}]"))
+        val first = firstRepo.syncLibraryWithResult(forceFullSync = false).getOrThrow()
+        assertEquals(50, first.papersChanged)
+        assertEquals(1, first.pendingParseCount)
+        assertEquals(110L, prefs.parseFailureAppliedThroughVersion)
+
+        // Second run re-fetches the same keys: its persisted batch is 50 replays, then it fails.
+        val secondRepo = failFastRepository()
+        server.enqueue(jsonResponse(120, "[]"))
+        server.enqueue(emptyDeletedResponse(120))
+        server.enqueue(jsonResponse(120, versionsJson))
+        server.enqueue(jsonResponse(120, healthyBatch))
+        server.enqueue(MockResponse().setResponseCode(500).setBody("boom"))
+        val failed = secondRepo.syncLibraryWithResult(forceFullSync = false)
+
+        assertTrue("the second run must fail: $failed", failed.isFailure)
+        val progress = secondRepo.syncProgress.value
+        assertEquals(SyncStage.ERROR, progress.stage)
+        assertEquals(50, progress.currentCount)
+        assertEquals(51, progress.totalCount)
+        assertEquals(50, progress.replayedDuplicateCount)
+        assertEquals(0, progress.effectiveCurrentCount)
+        assertEquals(1, progress.effectiveTotalCount)
+        val reason = strings[R.string.data_zotero_sync_http_server_unavailable]
+        val expected = strings.format(R.string.data_zotero_sync_failed, reason)
+        assertEquals(
+            "a run with no effective progress must not claim saved progress",
+            expected,
+            failed.exceptionOrNull()?.message
+        )
+        assertEquals(expected, progress.message)
+        assertEquals(expected, progress.errorMessage)
+        assertEquals(reason, dao.getSyncState()!!.lastError)
+    }
+
+    @Test
+    fun syncLibrary_failedRunWithReplayedDuplicatesReportsEffectiveCounts() = runBlocking {
+        prefs.zoteroApiKey = "RO_KEY_FAIL_PARTIAL_REPLAY"
+        prefs.zoteroUserId = "123456"
+        dao.upsertSyncState(
+            SyncStateEntity(
+                id = SyncStateEntity.SINGLETON_ID,
+                libraryVersion = 100L,
+                lastCollectionVersion = 100L,
+                lastSyncTimestamp = 5_000L,
+                totalItemsSynced = 0
+            )
+        )
+        val healthyKeys = (1..50).map { "K" + it.toString().padStart(3, '0') }
+        val allKeys = listOf("BROKEN1") + healthyKeys
+        val versionsJson = allKeys.joinToString(prefix = "{", postfix = "}") { key ->
+            "\"$key\": 110"
+        }
+        val firstBatchJson = buildString {
+            append("[{\"key\":\"BROKEN1\",\"version\":110}")
+            for (key in healthyKeys.take(49)) {
+                append(",").append(minimalItemJson(key, 110))
+            }
+            append("]")
+        }
+
+        // First run persists the 49 healthy siblings and leaves BROKEN1 pending, then fails.
+        val firstRepo = failFastRepository()
+        server.enqueue(jsonResponse(110, "[]"))
+        server.enqueue(emptyDeletedResponse(110))
+        server.enqueue(jsonResponse(110, versionsJson))
+        server.enqueue(jsonResponse(110, firstBatchJson))
+        server.enqueue(MockResponse().setResponseCode(500).setBody("boom"))
+        val first = firstRepo.syncLibraryWithResult(forceFullSync = false)
+        assertTrue("the first run must fail: $first", first.isFailure)
+        assertEquals(49, dao.items.size)
+        assertEquals(110L, prefs.parseFailureAppliedThroughVersion)
+
+        // Second run replays 49 of the 50 processed keys, then fails on the second batch.
+        val secondRepo = failFastRepository()
+        server.enqueue(jsonResponse(110, "[]"))
+        server.enqueue(emptyDeletedResponse(110))
+        server.enqueue(jsonResponse(110, versionsJson))
+        server.enqueue(jsonResponse(110, firstBatchJson))
+        server.enqueue(MockResponse().setResponseCode(500).setBody("boom"))
+        val failed = secondRepo.syncLibraryWithResult(forceFullSync = false)
+
+        assertTrue("the second run must fail: $failed", failed.isFailure)
+        val progress = secondRepo.syncProgress.value
+        assertEquals(SyncStage.ERROR, progress.stage)
+        assertEquals(50, progress.currentCount)
+        assertEquals(51, progress.totalCount)
+        assertEquals(49, progress.replayedDuplicateCount)
+        assertEquals(1, progress.effectiveCurrentCount)
+        assertEquals(2, progress.effectiveTotalCount)
+        val reason = strings[R.string.data_zotero_sync_http_server_unavailable]
+        val expected = strings.format(
+            R.string.data_zotero_sync_incomplete_progress_saved,
+            1,
+            2,
+            reason
+        )
+        assertEquals(
+            "failure copy must exclude replayed duplicates from both counts",
+            expected,
+            failed.exceptionOrNull()?.message
+        )
+        assertEquals(expected, progress.message)
+        assertEquals(expected, progress.errorMessage)
+    }
+
+    @Test
     fun syncLibrary_topFirstPrefetchIgnoresMalformedRecordAndLeavesItToTheAuthoritativeBatches() = runBlocking {
         prefs.zoteroApiKey = "RO_KEY_TOP_FIRST"
         prefs.zoteroUserId = "123456"

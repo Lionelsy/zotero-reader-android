@@ -233,7 +233,22 @@ data class SyncProgress(
     val fromVersion: Long = 0L,
     /** Target library version while running; final version once COMPLETED. */
     val toVersion: Long = 0L
-)
+) {
+    /**
+     * [currentCount] excluding records re-fetched but already applied in an earlier run
+     * ([replayedDuplicateCount]), clamped at zero. Progress copy, fraction and notification all
+     * read this count so replayed duplicates never inflate what is shown as processed.
+     */
+    val effectiveCurrentCount: Int
+        get() = (currentCount - replayedDuplicateCount.coerceAtLeast(0)).coerceAtLeast(0)
+
+    /**
+     * [totalCount] excluding [replayedDuplicateCount], clamped at zero. A run whose records were
+     * all replays has an effective total of zero and renders as indeterminate/checking.
+     */
+    val effectiveTotalCount: Int
+        get() = (totalCount - replayedDuplicateCount.coerceAtLeast(0)).coerceAtLeast(0)
+}
 
 /**
  * Outcome of [ZoteroSyncService.saveVerifiedApiKey]. Split instead of a `Result.failure` because

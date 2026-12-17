@@ -1,5 +1,6 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import io.github.lionelsy.zoteroreader.domain.CacheNoticeKind
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.collect
@@ -209,5 +210,75 @@ class SnackbarQueueTest {
         waiting.enqueue(UiSnackbar("last"))
         waiting.removeTopic("oauth")
         assertEquals(listOf("first", "last"), waiting.texts())
+    }
+
+    @Test
+    fun aStructuredNoticeIsDeduplicatedByIdentityWhenItIsTheLastWaitingMessage() {
+        val mismatch = SnackbarContent.CacheNotice(CacheNoticeKind.MD5_MISMATCH_ACCEPTED)
+        val stale = SnackbarContent.CacheNotice(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
+
+        // The payload carries no language, so a notice enqueued after a language switch has the
+        // same identity as one enqueued before it and is still left out.
+        val repeated = SnackbarQueue()
+        repeated.enqueue(UiSnackbar(content = mismatch))
+        repeated.enqueue(UiSnackbar(content = mismatch))
+        assertEquals(
+            "the same structured notice repeated stays one message",
+            listOf<SnackbarContent>(mismatch),
+            repeated.entries.value.map { it.snackbar.content }
+        )
+
+        val otherKind = SnackbarQueue()
+        otherKind.enqueue(UiSnackbar(content = mismatch))
+        otherKind.enqueue(UiSnackbar(content = stale))
+        assertEquals(
+            listOf<SnackbarContent>(mismatch, stale),
+            otherKind.entries.value.map { it.snackbar.content }
+        )
+
+        val otherPersistence = SnackbarQueue()
+        otherPersistence.enqueue(UiSnackbar(content = mismatch))
+        otherPersistence.enqueue(UiSnackbar(content = mismatch, persistent = true))
+        assertEquals(
+            listOf(
+                UiSnackbar(content = mismatch),
+                UiSnackbar(content = mismatch, persistent = true)
+            ),
+            otherPersistence.entries.value.map { it.snackbar }
+        )
+    }
+
+    @Test
+    fun aMustReadReportStillJumpsAheadOfAWaitingStructuredNotice() {
+        val queue = SnackbarQueue()
+        val onScreen = SnackbarContent.Literal("transient on screen")
+        val cacheNotice = SnackbarContent.CacheNotice(CacheNoticeKind.MD5_MISMATCH_ACCEPTED)
+        val report = SnackbarContent.Literal("report")
+
+        queue.enqueue(UiSnackbar(content = onScreen))
+        queue.enqueue(UiSnackbar(content = cacheNotice))
+        queue.enqueue(UiSnackbar(content = report, persistent = true, mustRead = true))
+
+        assertEquals(
+            listOf<SnackbarContent>(onScreen, report, cacheNotice),
+            queue.entries.value.map { it.snackbar.content }
+        )
+    }
+
+    @Test
+    fun overCapacityStructuredNoticeIsStillDroppedAsTransient() {
+        val queue = SnackbarQueue(capacity = 2)
+        val onScreen = SnackbarContent.Literal("first")
+        val mismatch = SnackbarContent.CacheNotice(CacheNoticeKind.MD5_MISMATCH_ACCEPTED)
+        val stale = SnackbarContent.CacheNotice(CacheNoticeKind.OPENED_POSSIBLY_STALE_COPY)
+
+        queue.enqueue(UiSnackbar(content = onScreen))
+        queue.enqueue(UiSnackbar(content = mismatch))
+        queue.enqueue(UiSnackbar(content = stale))
+
+        assertEquals(
+            listOf<SnackbarContent>(onScreen, stale),
+            queue.entries.value.map { it.snackbar.content }
+        )
     }
 }

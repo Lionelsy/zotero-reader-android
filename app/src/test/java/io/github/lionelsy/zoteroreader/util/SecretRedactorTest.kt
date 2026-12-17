@@ -355,4 +355,189 @@ class SecretRedactorTest {
         assertFalse(uriWithKey.contains("[REDACTED_PATH]]"))
         assertEquals("[REDACTED_PATH]", uriWithKey)
     }
+
+    @Test
+    fun redactText_redactsOneDriveRelativePathsWithSpacedBasePathPrefix() {
+        val inputs = listOf(
+            "My Library/Zotero/storage/KEY1/Attention Is All You Need.pdf",
+            "我的 文献/Zotero/storage/KEY1/论文 标题.pdf",
+            "我的文献/Zotero storage/KEY12345/论文 Attention.pdf",
+            "Zotero storage/KEY/paper.pdf"
+        )
+        val forbiddenFragments = listOf(
+            "Library",
+            "Zotero",
+            "storage",
+            "我的",
+            "文献",
+            "论文",
+            "标题",
+            "KEY",
+            "Attention",
+            "paper.pdf"
+        )
+        for (input in inputs) {
+            val once = SecretRedactor.redactText(input)
+            assertEquals(
+                "Spaced OneDrive base path must be redacted as a whole: $input",
+                "[REDACTED_PATH]",
+                once
+            )
+            val twice = SecretRedactor.redactText(once)
+            assertEquals("Redaction must be idempotent for: $input", once, twice)
+            assertFalse(
+                "First pass must not emit double-bracket placeholder for: $input -> $once",
+                once.contains("[REDACTED_PATH]]")
+            )
+            assertFalse(
+                "Second pass must not emit double-bracket placeholder for: $input -> $twice",
+                twice.contains("[REDACTED_PATH]]")
+            )
+            for (fragment in forbiddenFragments) {
+                assertFalse(
+                    "Redacted output must not keep '$fragment' for: $input -> $once",
+                    once.contains(fragment)
+                )
+            }
+        }
+    }
+
+    @Test
+    fun redactText_redactsSingleSpacedBasePathDirectlyBeforeStorage() {
+        val wholeInputs = listOf(
+            "My Library/storage/KEY1/Attention Is All You Need.pdf",
+            "我的 文献/storage/KEY1/论文 标题.pdf",
+            "my library/storage/KEY1/file.pdf"
+        )
+        val forbiddenFragments = listOf(
+            "Library",
+            "library",
+            "My ",
+            "我的",
+            "文献",
+            "storage",
+            "KEY",
+            "Attention",
+            "论文",
+            "标题",
+            "file.pdf"
+        )
+        for (input in wholeInputs) {
+            val once = SecretRedactor.redactText(input)
+            assertEquals(
+                "A single spaced base path directly before storage/ must be redacted as a whole: $input",
+                "[REDACTED_PATH]",
+                once
+            )
+            val twice = SecretRedactor.redactText(once)
+            assertEquals("Redaction must be idempotent for: $input", once, twice)
+            assertFalse(
+                "First pass must not emit double-bracket placeholder for: $input -> $once",
+                once.contains("[REDACTED_PATH]]")
+            )
+            for (fragment in forbiddenFragments) {
+                assertFalse(
+                    "Redacted output must not keep '$fragment' for: $input -> $once",
+                    once.contains(fragment)
+                )
+            }
+        }
+
+        val punctuated = SecretRedactor.redactText(
+            "My Library/storage/KEY1/file.pdf: open failed: EACCES"
+        )
+        assertEquals("[REDACTED_PATH]: open failed: EACCES", punctuated)
+        assertEquals(punctuated, SecretRedactor.redactText(punctuated))
+
+        val diagnostic = SecretRedactor.redactText(
+            "failed to read My Library/storage/KEY1/paper.pdf"
+        )
+        assertEquals("failed to read [REDACTED_PATH]", diagnostic)
+        assertEquals(diagnostic, SecretRedactor.redactText(diagnostic))
+        assertFalse("the base path prefix must not survive", diagnostic.contains("My "))
+        assertFalse("the base path prefix must not survive", diagnostic.contains("Library"))
+
+        val diagnosticChinese = SecretRedactor.redactText(
+            "failed to read 我的 文献/storage/KEY1/论文 标题.pdf"
+        )
+        assertEquals("failed to read [REDACTED_PATH]", diagnosticChinese)
+        assertFalse("the base path prefix must not survive", diagnosticChinese.contains("我的"))
+        assertFalse("the base path prefix must not survive", diagnosticChinese.contains("文献"))
+
+        assertEquals(
+            "diagnostics before a default base path keep their wording",
+            "failed [REDACTED_PATH]",
+            SecretRedactor.redactText("failed Zotero/storage/KEY1/paper.pdf")
+        )
+    }
+
+    @Test(timeout = 5_000)
+    fun redactText_scansLongWhitespaceAndSlashHeavyMessagesWithoutBacktracking() {
+        val whitespaceHeavy = "Zotero ".repeat(1600) + "tail"
+        assertEquals(whitespaceHeavy, SecretRedactor.redactText(whitespaceHeavy))
+
+        val slashHeavy = "dir/".repeat(1600) + "tail"
+        assertEquals(slashHeavy, SecretRedactor.redactText(slashHeavy))
+
+        val nearMiss = "failed to read ".repeat(1600) + "storage/notakey"
+        assertEquals(nearMiss, SecretRedactor.redactText(nearMiss))
+    }
+
+    @Test
+    fun redactText_redactsAndroidPathsAdjacentToChineseText() {
+        val inputs = listOf(
+            "打开/data/user/0/io.github.lionelsy.zoteroreader/files/pdf_cache/KEY1/paper.pdf",
+            "中文/sdcard/Download/private_notes.pdf",
+            "中文/mnt/user/0/Zotero/storage/KEY1/paper.pdf",
+            "中文/data/data/io.github.lionelsy.zoteroreader/a.pdf"
+        )
+        val forbiddenFragments = listOf(
+            "打开",
+            "中文",
+            "/data/user",
+            "/data/data",
+            "/sdcard",
+            "/mnt",
+            "storage",
+            "KEY1",
+            "paper.pdf",
+            "private_notes",
+            "a.pdf",
+            "io.github.lionelsy.zoteroreader"
+        )
+        for (input in inputs) {
+            val once = SecretRedactor.redactText(input)
+            assertEquals(
+                "Android path next to Chinese text must be redacted as a whole: $input",
+                "[REDACTED_PATH]",
+                once
+            )
+            val twice = SecretRedactor.redactText(once)
+            assertEquals("Redaction must be idempotent for: $input", once, twice)
+            assertFalse(
+                "First pass must not emit double-bracket placeholder for: $input -> $once",
+                once.contains("[REDACTED_PATH]]")
+            )
+            assertFalse(
+                "Second pass must not emit double-bracket placeholder for: $input -> $twice",
+                twice.contains("[REDACTED_PATH]]")
+            )
+            for (fragment in forbiddenFragments) {
+                assertFalse(
+                    "Redacted output must not keep '$fragment' for: $input -> $once",
+                    once.contains(fragment)
+                )
+            }
+        }
+
+        val punctuatedData = SecretRedactor.redactText(
+            "路径：/data/data/io.github.lionelsy.zoteroreader/a.pdf"
+        )
+        assertEquals("路径：[REDACTED_PATH]", punctuatedData)
+        assertEquals(punctuatedData, SecretRedactor.redactText(punctuatedData))
+
+        val punctuatedUser = SecretRedactor.redactText("错误：/data/user/0/a.pdf")
+        assertEquals("错误：[REDACTED_PATH]", punctuatedUser)
+        assertEquals(punctuatedUser, SecretRedactor.redactText(punctuatedUser))
+    }
 }

@@ -45,7 +45,8 @@ internal fun detailDownloadWaitLabel(
 
 /**
  * Reader switch-overlay status for [targetAttachmentKey], looked up from the host's wait-notice
- * map. A wait notice wins over byte progress so the reason and countdown are shown.
+ * map. A wait notice wins over byte progress while the download state is unknown or still
+ * [DownloadState.Downloading]; terminal states ignore any stale wait notice.
  */
 internal fun pdfSwitchDownloadWaitStatus(
     targetAttachmentKey: String,
@@ -69,7 +70,7 @@ internal fun pdfSwitchDownloadStatusText(
     fromLocalFolder: Boolean,
     strings: AppStrings
 ): String {
-    if (waitNotice != null) return waitNotice.label(strings)
+    resolveDownloadWaitLabel(downloadState, waitNotice, strings)?.let { return it }
     val dl = downloadState as? DownloadState.Downloading
     return when {
         dl != null && dl.isLocalCopy && dl.totalBytes > 0L -> strings.format(

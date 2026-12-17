@@ -909,9 +909,12 @@ sealed interface UpdateCheckUiState {
  * Snackbar payload with an optional action. Plain [String] feedback still goes through
  * [MainViewModel.emitSnackbar]; actionable feedback (e.g. "retry sync") uses the same channel so
  * MainScreen owns a single SnackbarHost and action callbacks always run on the main dispatcher.
+ *
+ * Localizable messages carry structured [content] and are resolved in the language active when
+ * displayed; the [message] constructor keeps literal callers unchanged.
  */
 data class UiSnackbar(
-    val message: String,
+    val content: SnackbarContent,
     val actionLabel: String? = null,
     val action: (() -> Unit)? = null,
     /** Stays on screen until dismissed: a result that must be read, not glanced at. */
@@ -923,7 +926,35 @@ data class UiSnackbar(
     val mustRead: Boolean = false,
     /** Messages sharing a topic can be withdrawn together once they are out of date. */
     val topic: String? = null
-)
+) {
+    constructor(
+        message: String,
+        actionLabel: String? = null,
+        action: (() -> Unit)? = null,
+        persistent: Boolean = false,
+        mustRead: Boolean = false,
+        topic: String? = null
+    ) : this(
+        content = SnackbarContent.Literal(message),
+        actionLabel = actionLabel,
+        action = action,
+        persistent = persistent,
+        mustRead = mustRead,
+        topic = topic
+    )
+
+    /**
+     * Text of a literal message. Structured content has no language-independent text; resolve it
+     * with [snackbarPresentation] instead, so the display language is always respected.
+     */
+    val message: String
+        get() = when (val payload = content) {
+            is SnackbarContent.Literal -> payload.text
+            is SnackbarContent.CacheNotice -> error(
+                "Structured snackbar content must be resolved in the display language"
+            )
+        }
+}
 
 /** Topic of the "finishing OneDrive sign-in" message, withdrawn once the sign-in has a result. */
 private const val OAUTH_PROCESSING_TOPIC = "oauth-processing"
@@ -953,11 +984,11 @@ enum class SnackbarTiming {
  * The length rule matters most in English, where the same notice is several times longer than
  * the Chinese one.
  */
-fun snackbarTiming(message: UiSnackbar): SnackbarTiming = when {
+fun snackbarTiming(message: UiSnackbar, text: String = message.message): SnackbarTiming = when {
     message.persistent -> SnackbarTiming.UNTIL_DISMISSED
     message.actionLabel != null ||
-        message.message.length > SNACKBAR_LONG_MESSAGE_CHARACTERS ||
-        message.message.indexOf('\n') >= 0 -> SnackbarTiming.LONG
+        text.length > SNACKBAR_LONG_MESSAGE_CHARACTERS ||
+        text.indexOf('\n') >= 0 -> SnackbarTiming.LONG
     else -> SnackbarTiming.SHORT
 }
 
@@ -2427,7 +2458,7 @@ class MainViewModel(
     private fun observeCacheNotices() {
         val source = deps.oneDriveFiles as? CacheNoticeSource ?: return
         viewModelScope.launch(safeCoroutineHandler) {
-            relayCacheNotices(source, snackbarQueue, deps.strings)
+            relayCacheNotices(source, snackbarQueue)
         }
     }
 

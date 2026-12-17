@@ -314,6 +314,68 @@ class SyncCopyTest {
     }
 
     @Test
+    fun progressFraction_excludesReplayedDuplicatesAndMatchesProgressLine() {
+        val excludingReplays = SyncProgress(
+            isRunning = true,
+            stage = SyncStage.FETCHING_ITEMS,
+            currentCount = 6,
+            totalCount = 7,
+            papersChanged = 2,
+            notesChanged = 1,
+            replayedDuplicateCount = 4
+        )
+        assertEquals(2f / 3f, SyncCopy.progressFraction(excludingReplays)!!, 0.0001f)
+        assertEquals(
+            "正在同步 3 处变更（论文 2 · 笔记 1） · 已处理 2 / 3",
+            SyncCopy.progressLine(excludingReplays, strings = strings)
+        )
+
+        val completeEffective = excludingReplays.copy(
+            currentCount = 2,
+            totalCount = 2,
+            papersChanged = 1,
+            notesChanged = 0,
+            replayedDuplicateCount = 1
+        )
+        assertEquals(1f, SyncCopy.progressFraction(completeEffective)!!, 0.0001f)
+
+        val allReplayed = excludingReplays.copy(
+            currentCount = 5,
+            totalCount = 5,
+            papersChanged = 0,
+            notesChanged = 0,
+            replayedDuplicateCount = 5
+        )
+        assertNull(SyncCopy.progressFraction(allReplayed))
+        assertEquals("正在检查更新…", SyncCopy.progressLine(allReplayed, strings = strings))
+
+        val replayBeyondTotal = excludingReplays.copy(
+            currentCount = 3,
+            totalCount = 4,
+            replayedDuplicateCount = 9
+        )
+        assertNull(SyncCopy.progressFraction(replayBeyondTotal))
+
+        val negativeReplay = excludingReplays.copy(
+            currentCount = 50,
+            totalCount = 100,
+            replayedDuplicateCount = -3
+        )
+        assertEquals(0.5f, SyncCopy.progressFraction(negativeReplay)!!, 0.0001f)
+
+        val collections = excludingReplays.copy(
+            stage = SyncStage.FETCHING_COLLECTIONS,
+            currentCount = 25,
+            totalCount = 100,
+            replayedDuplicateCount = 0
+        )
+        assertEquals(0.25f, SyncCopy.progressFraction(collections)!!, 0.0001f)
+        assertNull(SyncCopy.progressFraction(collections.copy(stage = SyncStage.FETCHING_DELETED)))
+        assertNull(SyncCopy.progressFraction(collections.copy(stage = SyncStage.REBUILDING_INDEX)))
+        assertNull(SyncCopy.progressFraction(excludingReplays.copy(isRunning = false)))
+    }
+
+    @Test
     fun progressLine_showsPendingParseWeakHintInBothLanguages() {
         val english = EnglishTestStrings()
         val progress = SyncProgress(

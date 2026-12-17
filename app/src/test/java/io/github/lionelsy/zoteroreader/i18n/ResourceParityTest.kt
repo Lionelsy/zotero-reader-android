@@ -61,6 +61,29 @@ class ResourceParityTest {
         assertTrue(problems.joinToString("\n"), problems.isEmpty())
     }
 
+    /** CONTRIBUTING.md (界面文案): numbered placeholders count up in order of first occurrence. */
+    @Test
+    fun readerResourcesNumberPlaceholdersByFirstOccurrence() {
+        val problems = listOfNotNull(defaultDir, englishDir).flatMap { dir ->
+            val entries = parseDirectory(dir).filter { it.file.name == READER_STRINGS_FILE }
+            if (entries.isEmpty()) {
+                listOf("${dir.path} defines no <string> or <plurals> in $READER_STRINGS_FILE")
+            } else {
+                entries.mapNotNull { entry ->
+                    val sequence = numberedPlaceholderSequence(entry.text)
+                    val expected = (1..sequence.size).toList()
+                    if (sequence == expected) {
+                        null
+                    } else {
+                        "${entry.file.path}: ${entry.key} numbers placeholders $sequence;" +
+                            " number them in order of first occurrence $expected (CONTRIBUTING.md, 界面文案)"
+                    }
+                }
+            }
+        }
+        assertTrue(problems.joinToString("\n"), problems.isEmpty())
+    }
+
     @Test
     fun englishResourcesMirrorTheDefaultOnes() {
         val english = englishDir
@@ -253,6 +276,13 @@ class ResourceParityTest {
     private fun placeholders(text: String): List<String> =
         PLACEHOLDER.findAll(text).map { it.value }.sorted().toList()
 
+    /** Distinct `%N$s` indexes in the order they first appear in [text]. */
+    private fun numberedPlaceholderSequence(text: String): List<Int> =
+        NUMBERED_PLACEHOLDER_INDEX.findAll(text)
+            .map { it.groupValues[1].toInt() }
+            .distinct()
+            .toList()
+
     /** Every `%` token, including `%%`, so a literal percent cannot appear in one language only. */
     private fun percentTokens(text: String): List<String> =
         PERCENT_TOKEN.findAll(text).map { it.value }.sorted().toList()
@@ -300,8 +330,14 @@ class ResourceParityTest {
         /** The one file that may keep the old typed placeholders (`%1$d`). */
         const val LEGACY_STRINGS_FILE = "strings.xml"
 
+        /** Reader copy whose placeholder numbering is checked for first-occurrence order. */
+        const val READER_STRINGS_FILE = "strings_reader.xml"
+
         /** Any printf placeholder, numbered or not (`%1$s`, `%d`, `%s`). */
         val PLACEHOLDER = Regex("""%(?:\d+\$)?[a-zA-Z]""")
+
+        /** A numbered `%N$s` placeholder with its index captured. */
+        val NUMBERED_PLACEHOLDER_INDEX = Regex("""%(\d+)\${'$'}s""")
 
         /** Every percent token: an escaped `%%` or a printf placeholder. */
         val PERCENT_TOKEN = Regex("""%%|%(?:\d+\$)?[a-zA-Z]""")

@@ -82,12 +82,46 @@ object SecretRedactor {
         """(?i)\b((?:me/)?drive/root:/)(?!\[REDACTED(?:_[A-Z0-9]+)?\])$PATH_TAIL"""
     )
 
+    private const val ANDROID_ABSOLUTE_ROOT =
+        """(?:/data/user/\d+|/data/data|/storage/[A-Za-z0-9_-]+|/mnt|/sdcard)/"""
+
+    /**
+     * Root without its leading slash, used when a path is glued to preceding text such as
+     * `打开/data/user/0/...` or `中文/sdcard/...`. Omits `storage` so spaced OneDrive base paths
+     * are still redacted as a whole by the relative-path rule instead of only their suffix.
+     */
+    private const val ANDROID_PREFIXED_ROOT =
+        """(?:data/user/\d+|data/data|mnt|sdcard)/"""
+
+    /**
+     * Non-whitespace path segment preceding a slash-prefixed Android root. Full-width CJK
+     * punctuation is excluded so diagnostic labels such as `路径：/data/data/...` are preserved.
+     */
+    private const val ANDROID_LEADING_PATH_SEGMENT =
+        "[^\\s/\"'<>()\\[\\]:：，。；、！？（）]+/" // not-ui-text: regex character class, never rendered
+
     private val ANDROID_PATH_REGEX = Regex(
-        """$PATH_LEFT_BOUNDARY(?:/data/user/\d+|/data/data|/storage/[A-Za-z0-9_-]+|/mnt|/sdcard)/$PATH_TAIL"""
+        """$PATH_LEFT_BOUNDARY(?:$ANDROID_ABSOLUTE_ROOT|(?:$ANDROID_LEADING_PATH_SEGMENT)+$ANDROID_PREFIXED_ROOT)$PATH_TAIL"""
     )
 
-    private val ONEDRIVE_RELATIVE_PATH_REGEX = Regex(
-        """(?i)$PATH_LEFT_BOUNDARY(?:[^\s/"'<>()\[\]:]+/)*storage/[A-Za-z0-9_-]{1,64}/$PATH_TAIL"""
+    private const val ONEDRIVE_STORAGE_FOLDER = "storage/"
+    private const val ONEDRIVE_PATH_KEY_MAX_LENGTH = 64
+
+    /**
+     * Leading diagnostic words kept outside a redacted OneDrive relative path so messages such as
+     * `failed Zotero/storage/...` or `failed to read My Library/storage/...` keep their wording.
+     */
+    private val ONEDRIVE_DIAGNOSTIC_PREFIX_WORDS = setOf(
+        "failed", "failure", "error", "warning", "unable", "cannot", "can't", "couldn't",
+        "denied", "exception", "while", "when", "trying", "attempt", "attempting", "open",
+        "opened", "opening", "read", "reading", "write", "writing", "download", "downloading",
+        "upload", "uploading", "delete", "deleting", "resolve", "resolving", "load", "loading",
+        "save", "saving", "sync", "syncing", "fetch", "fetching", "request", "requesting",
+        "response", "missing", "invalid", "unknown", "unexpected", "not", "found", "to", "for",
+        "from", "at", "in", "on", "of", "with", "without", "was", "were", "is", "are", "has",
+        "have", "had", "been", "being", "it", "its", "as", "into", "via", "using", "get",
+        "getting", "put", "post", "local", "remote", "path", "file", "folder", "directory",
+        "uri", "url"
     )
 
     /**
@@ -134,7 +168,7 @@ object SecretRedactor {
             "${match.groupValues[1]}$REDACTED_PATH"
         }
         sanitized = ANDROID_PATH_REGEX.replace(sanitized, REDACTED_PATH)
-        sanitized = ONEDRIVE_RELATIVE_PATH_REGEX.replace(sanitized, REDACTED_PATH)
+        sanitized = redactOneDriveRelativePaths(sanitized)
         sanitized = QUERY_PARAM_REGEX.replace(sanitized) { match ->
             "${match.groupValues[1]}$REDACTED"
         }
@@ -155,6 +189,224 @@ object SecretRedactor {
             if (cleaned.isNotEmpty()) return cleaned
         }
         return fallback
+    }
+
+    /**
+     * Redacts OneDrive relative storage paths, including base paths containing spaces such as
+     * `My Library/storage/KEY/file.pdf` and `Zotero storage/KEY/file.pdf`. Implemented as a
+     * single left-to-right scan rather than a regex: the optional spaced base prefix and the
+     * path tail admit many overlapping splits, and a backtracking pattern over long exception
+     * messages or crash reports can consume super-linear time.
+     */
+    private fun redactOneDriveRelativePaths(text: String): String {
+        val result = StringBuilder(text.length)
+        var cursor = 0
+        var searchFrom = 0
+        while (true) {
+            val storageIndex = indexOfIgnoreCase(text, ONEDRIVE_STORAGE_FOLDER, searchFrom)
+            if (storageIndex < 0) break
+            val keyStart = storageIndex + ONEDRIVE_STORAGE_FOLDER.length
+            var keyEnd = keyStart
+            while (keyEnd < text.length &&
+                keyEnd - keyStart < ONEDRIVE_PATH_KEY_MAX_LENGTH &&
+                isOnedriveKeyChar(text[keyEnd])
+            ) {
+                keyEnd++
+            }
+            if (keyEnd == keyStart || keyEnd >= text.length || text[keyEnd] != '/') {
+                searchFrom = storageIndex + 1
+                continue
+            }
+            val tailEnd = parsePathTailEnd(text, keyEnd + 1)
+            if (tailEnd < 0) {
+                searchFrom = storageIndex + 1
+                continue
+            }
+            val matchStart = findOneDriveRelativePathStart(text, storageIndex, cursor)
+            if (matchStart < 0) {
+                searchFrom = storageIndex + 1
+                continue
+            }
+            result.append(text, cursor, matchStart)
+            result.append(REDACTED_PATH)
+            cursor = tailEnd
+            searchFrom = tailEnd
+        }
+        if (cursor < text.length) result.append(text, cursor, text.length)
+        return result.toString()
+    }
+
+    private fun findOneDriveRelativePathStart(
+        text: String,
+        storageIndex: Int,
+        lowerBound: Int
+    ): Int {
+        var runStart = storageIndex
+        while (runStart > lowerBound) {
+            val previous = text[runStart - 1]
+            if (previous == '/' || isRelaxedPathChar(previous)) {
+                runStart--
+            } else {
+                break
+            }
+        }
+        var start = structuralPathStart(text, runStart, storageIndex)
+        if (start < 0) return -1
+        while (start < storageIndex) {
+            var tokenEnd = start
+            while (tokenEnd < storageIndex &&
+                text[tokenEnd] != '/' &&
+                !isRegexWhitespace(text[tokenEnd])
+            ) {
+                tokenEnd++
+            }
+            if (tokenEnd >= storageIndex ||
+                !isRegexWhitespace(text[tokenEnd]) ||
+                text.substring(start, tokenEnd).lowercase() !in ONEDRIVE_DIAGNOSTIC_PREFIX_WORDS
+            ) {
+                break
+            }
+            var next = tokenEnd
+            while (next < storageIndex && (text[next] == '/' || isRegexWhitespace(text[next]))) {
+                next++
+            }
+            if (next == storageIndex) {
+                if (!isPathLeftBoundary(text, storageIndex)) return -1
+                start = storageIndex
+                break
+            }
+            if (!hasValidRelativePathPrefix(text, next, storageIndex)) return -1
+            start = next
+        }
+        if (start < lowerBound || !hasValidRelativePathPrefix(text, start, storageIndex)) {
+            return -1
+        }
+        return start
+    }
+
+    private fun structuralPathStart(text: String, runStart: Int, storageIndex: Int): Int {
+        var start = runStart
+        while (start < storageIndex && (text[start] == '/' || isRegexWhitespace(text[start]))) {
+            start++
+        }
+        if (start == storageIndex) {
+            return if (isPathLeftBoundary(text, storageIndex)) storageIndex else -1
+        }
+        var hasSlash = false
+        var hasWhitespace = false
+        var lastDoubleSlash = -1
+        for (i in start until storageIndex) {
+            val c = text[i]
+            if (c == '/') {
+                hasSlash = true
+                if (i > start && text[i - 1] == '/') lastDoubleSlash = i
+            } else if (isRegexWhitespace(c)) {
+                hasWhitespace = true
+            }
+        }
+        if (!hasSlash) return if (hasWhitespace) start else -1
+        if (lastDoubleSlash >= 0) {
+            var next = lastDoubleSlash + 1
+            while (next < storageIndex && (text[next] == '/' || isRegexWhitespace(text[next]))) {
+                next++
+            }
+            if (next == storageIndex) {
+                return if (isPathLeftBoundary(text, storageIndex)) storageIndex else -1
+            }
+            var nextHasSlash = false
+            var nextHasWhitespace = false
+            for (i in next until storageIndex) {
+                if (text[i] == '/') nextHasSlash = true
+                else if (isRegexWhitespace(text[i])) nextHasWhitespace = true
+            }
+            return if (nextHasSlash || nextHasWhitespace) next else -1
+        }
+        return if (isPathLeftBoundary(text, start)) start else -1
+    }
+
+    private fun hasValidRelativePathPrefix(text: String, start: Int, storageIndex: Int): Boolean {
+        if (start == storageIndex) return isPathLeftBoundary(text, storageIndex)
+        if (start > storageIndex || !isPathLeftBoundary(text, start)) return false
+        if (text[start] == '/' || isRegexWhitespace(text[start])) return false
+        var hasSlash = false
+        var hasWhitespace = false
+        var previousWasSlash = false
+        for (i in start until storageIndex) {
+            val c = text[i]
+            if (c == '/') {
+                if (previousWasSlash) return false
+                hasSlash = true
+                previousWasSlash = true
+            } else {
+                if (isRegexWhitespace(c)) hasWhitespace = true
+                previousWasSlash = false
+            }
+        }
+        return if (hasSlash) true else hasWhitespace
+    }
+
+    private fun parsePathTailEnd(text: String, start: Int): Int {
+        var i = start
+        while (i < text.length) {
+            if (text.startsWith("[REDACTED", i)) {
+                val bracket = i + 9
+                if (bracket < text.length && text[bracket] == ']') {
+                    i = bracket + 1
+                    continue
+                }
+                if (bracket < text.length && text[bracket] == '_') {
+                    var end = bracket + 1
+                    while (end < text.length && (text[end] in 'A'..'Z' || text[end] in '0'..'9')) {
+                        end++
+                    }
+                    if (end > bracket + 1 && end < text.length && text[end] == ']') {
+                        i = end + 1
+                        continue
+                    }
+                }
+            }
+            val c = text[i]
+            when {
+                c == '(' -> i++
+                c == ')' -> {
+                    if (i + 1 >= text.length) break
+                    val next = text[i + 1]
+                    if (isRegexWhitespace(next) || next == '"' || next == '\'' || next == '<' ||
+                        next == '>' || next == ']' || next == '|' || next == ':'
+                    ) {
+                        break
+                    }
+                    i++
+                }
+                c == '\r' || c == '\n' || c == '"' || c == '\'' || c == '<' || c == '>' ||
+                    c == ']' || c == '|' || c == ':' -> break
+                else -> i++
+            }
+        }
+        return if (i > start) i else -1
+    }
+
+    private fun indexOfIgnoreCase(text: String, needle: String, startIndex: Int): Int {
+        val lastStart = text.length - needle.length
+        if (startIndex > lastStart) return -1
+        for (i in startIndex..lastStart) {
+            if (text.regionMatches(i, needle, 0, needle.length, ignoreCase = true)) return i
+        }
+        return -1
+    }
+
+    private fun isOnedriveKeyChar(c: Char): Boolean =
+        c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '_' || c == '-'
+
+    private fun isRelaxedPathChar(c: Char): Boolean = c !in "/\"'<>()[]:\r\n"
+
+    private fun isRegexWhitespace(c: Char): Boolean =
+        c == ' ' || c == '\t' || c == '\n' || c == '\u000B' || c == '\u000C' || c == '\r'
+
+    private fun isPathLeftBoundary(text: String, index: Int): Boolean {
+        if (index <= 0) return true
+        val previous = text[index - 1]
+        return !(previous.isLetterOrDigit() || previous == '_' || previous == '.' || previous == '-')
     }
 
     private fun stripSecrets(raw: String, secrets: Collection<String?>): String {

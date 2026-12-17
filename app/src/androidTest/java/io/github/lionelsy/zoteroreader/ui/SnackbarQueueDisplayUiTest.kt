@@ -34,8 +34,9 @@ class SnackbarQueueDisplayUiTest {
     private fun show(queue: SnackbarQueue) {
         composeRule.setContent {
             val hostState = remember { SnackbarHostState() }
+            val strings = rememberAppStrings()
             ZoteroStudyTheme(darkTheme = false) {
-                SnackbarQueueDisplay(queue.current, hostState, queue::onShown)
+                SnackbarQueueDisplay(queue.current, hostState, queue::onShown, strings)
                 SnackbarHost(hostState)
             }
         }

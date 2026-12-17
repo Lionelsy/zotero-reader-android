@@ -29,7 +29,7 @@
     <string name="reader_pdf_picker_status_last_read">上次第 %1$s 页</string>
     <string name="reader_pdf_picker_status_offline">已离线</string>
     <string name="reader_pdf_picker_missing_filename">（附件 %1$s 缺少文件名）</string>
-    <string name="reader_pdf_picker_disambiguated_name">%2$s · %1$s</string>
+    <string name="reader_pdf_picker_disambiguated_name">%1$s · %2$s</string>
     <string name="reader_pdf_picker_pair_original">原版</string>
     <string name="reader_pdf_picker_pair_translation">双语译文</string>
     <string name="reader_bilingual_pair_set_original">设为双语配对的原版</string>

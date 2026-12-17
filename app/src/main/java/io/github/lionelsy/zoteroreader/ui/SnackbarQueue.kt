@@ -89,7 +89,7 @@ class SnackbarQueue(private val capacity: Int = DEFAULT_CAPACITY) {
     private fun UiSnackbar.isTransient() = !persistent && !mustRead && actionLabel == null
 
     private fun UiSnackbar.sameAs(other: UiSnackbar) =
-        message == other.message &&
+        content == other.content &&
             actionLabel == other.actionLabel &&
             persistent == other.persistent &&
             mustRead == other.mustRead
