@@ -98,7 +98,7 @@ object SecretRedactor {
      * punctuation is excluded so diagnostic labels such as `路径：/data/data/...` are preserved.
      */
     private const val ANDROID_LEADING_PATH_SEGMENT =
-        """[^\s/"'<>()\[\]:：，。；、！？（）]+/"""
+        "[^\\s/\"'<>()\\[\\]:：，。；、！？（）]+/" // not-ui-text: regex character class, never rendered
 
     private val ANDROID_PATH_REGEX = Regex(
         """$PATH_LEFT_BOUNDARY(?:$ANDROID_ABSOLUTE_ROOT|(?:$ANDROID_LEADING_PATH_SEGMENT)+$ANDROID_PREFIXED_ROOT)$PATH_TAIL"""
