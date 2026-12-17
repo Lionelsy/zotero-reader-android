@@ -114,6 +114,13 @@ In the backup, **automatic tags** are the keywords Zotero extracts from items, s
 - The system stores the choice; the app does not write it to its preferences or into a configuration backup.
 - When the system language is another language, the UI falls back to Chinese.
 
+## Theme
+
+- The **Reading, cache, and security** card in Settings has **Theme**, with **Follow system**, **Light**, and **Dark**; the default is **Follow system**. The choice applies immediately: the main screens, Settings, notes, and the status and navigation bar icons switch together, and it is kept after you restart the app. Choosing **Cancel** in the dialog leaves the current theme unchanged.
+- **Light** and **Dark** keep the matching palette regardless of the system setting; **Follow system** updates when the system switches between light and dark mode, and your reading position is kept.
+- The theme choice is stored in the app's ordinary preferences and is not written into a configuration backup; **Clear all data** keeps it.
+- **Night inversion in the built-in PDF reader** is a separate switch and does not follow the app theme: while the reader is open, the status and navigation bars follow night inversion, and leaving the reader restores the current app theme's appearance. Notes in the PDF split pane follow the reader's night inversion, while the full-screen note reader follows the app theme.
+
 ## Lists and sorting
 
 - The item list can be sorted by **Recently added**, **Publication year**, or **Title A–Z**. The choice is saved and still applies after you restart the app. With **Title A–Z**, Chinese titles come first in pinyin order, followed by Latin titles.

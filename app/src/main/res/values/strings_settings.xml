@@ -175,6 +175,12 @@
     <string name="settings_language_unavailable">应用内切换语言需要 Android 13 或更高版本；当前跟随系统语言</string>
     <string name="settings_language_cancel">取消</string>
 
+    <string name="settings_theme_title">主题</string>
+    <string name="settings_theme_follow_system">跟随系统</string>
+    <string name="settings_theme_light">浅色</string>
+    <string name="settings_theme_dark">深色</string>
+    <string name="settings_theme_cancel">取消</string>
+
     <string name="settings_cache_usage_title">离线缓存</string>
     <string name="settings_cache_limit_unlimited">不限</string>
     <plurals name="settings_cache_usage_value">

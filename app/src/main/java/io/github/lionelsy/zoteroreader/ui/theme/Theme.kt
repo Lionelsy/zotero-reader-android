@@ -12,9 +12,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.unit.dp
+import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import kotlin.math.pow
 
-private val EditorialLightColorScheme = lightColorScheme(
+internal val EditorialLightColorScheme = lightColorScheme(
     primary = AcademicNavyLight,
     onPrimary = AcademicOnNavyLight,
     primaryContainer = AcademicNavyContainerLight,
@@ -50,7 +51,7 @@ private val EditorialLightColorScheme = lightColorScheme(
     inversePrimary = AcademicNavyDark, // 6.4:1 on inverseSurface
 )
 
-private val EditorialDarkColorScheme = darkColorScheme(
+internal val EditorialDarkColorScheme = darkColorScheme(
     primary = AcademicNavyDark,
     onPrimary = AcademicOnNavyDark,
     primaryContainer = AcademicNavyContainerDark,
@@ -103,10 +104,10 @@ val LocalStudyColors = staticCompositionLocalOf { LightStudyExtendedColors }
 val LocalHighContrast = staticCompositionLocalOf { false }
 
 /**
- * Mirrors the [ZoteroStudyTheme] `darkTheme` flag. Screens, notes and the PDF reader read the
- * active app theme from here instead of querying the system directly, so a future manual
- * light/dark/system setting only needs to resolve the flag once in [ZoteroStudyTheme].
- * Defaults to `false` to match the light fallback of [LocalStudyColors] / [LocalHighContrast].
+ * Mirrors the resolved [ZoteroStudyTheme] dark-theme flag. Screens, notes, the PDF reader and the
+ * system bars read the active app theme from here instead of querying the system directly; the
+ * user's [ThemeMode] is resolved once in [ZoteroStudyTheme]. Defaults to `false` to match the
+ * light fallback of [LocalStudyColors] / [LocalHighContrast].
  */
 val LocalDarkTheme = staticCompositionLocalOf { false }
 
@@ -126,6 +127,12 @@ object ZoteroStudyTheme {
  * Editorial Academic theme — deliberately preserves our curated Warm Paper & Graphite
  * palette rather than overriding it with volatile wallpaper dynamic colors.
  *
+ * [themeMode] selects the app appearance: [ThemeMode.SYSTEM] follows the device dark-theme
+ * configuration, [ThemeMode.LIGHT] forces the light editorial palette, and [ThemeMode.DARK]
+ * forces the dark one. The resolved flag drives Material colors, study extended colors and
+ * [LocalDarkTheme] for every screen. [darkTheme] can still be passed explicitly by tests and
+ * previews to override the resolved mode.
+ *
  * [highContrast] is opt-in and only strengthens outlines / secondary text / state borders;
  * the editorial hue identity is unchanged. It is not auto-detected yet: the public system query
  * (`AccessibilityManager.isHighContrastTextEnabled`) is API 36 while this app compiles against
@@ -133,8 +140,9 @@ object ZoteroStudyTheme {
  */
 @Composable
 fun ZoteroStudyTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
     highContrast: Boolean = false,
+    darkTheme: Boolean = themeMode.resolveDarkTheme(isSystemInDarkTheme()),
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) {

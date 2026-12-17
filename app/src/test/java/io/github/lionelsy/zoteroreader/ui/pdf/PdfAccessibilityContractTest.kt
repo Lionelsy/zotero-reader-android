@@ -2,6 +2,8 @@ package io.github.lionelsy.zoteroreader.ui.pdf
 
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.ui.theme.DarkPdfReaderPalette
+import io.github.lionelsy.zoteroreader.ui.theme.LightPdfReaderPalette
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -102,21 +104,39 @@ class PdfAccessibilityContractTest {
         val viewer = source("ui/pdf/PdfViewerScreen.kt")
         val sheet = blockAfter(viewer, "private fun PdfPageSheet(")
 
-        assertTrue(
-            "the placeholder label must use the light theme token",
-            sheet.contains("pagePlaceholderLabelLightArgb")
+        assertEquals(
+            "the light palette must derive the placeholder label from the verified token",
+            PdfReaderAccessibility.pagePlaceholderLabelLightArgb,
+            LightPdfReaderPalette.pagePlaceholderLabelArgb
+        )
+        assertEquals(
+            "the night palette must derive the placeholder label from the verified token",
+            PdfReaderAccessibility.pagePlaceholderLabelNightArgb,
+            DarkPdfReaderPalette.pagePlaceholderLabelArgb
+        )
+        assertEquals(
+            "the light page sheet surface must match the verified token",
+            PdfReaderAccessibility.pagePlaceholderSurfaceLightArgb,
+            LightPdfReaderPalette.pageSheetSurfaceArgb
+        )
+        assertEquals(
+            "the night page sheet surface must match the verified token",
+            PdfReaderAccessibility.pagePlaceholderSurfaceNightArgb,
+            DarkPdfReaderPalette.pageSheetSurfaceArgb
         )
         assertTrue(
-            "the placeholder label must use the night theme token",
-            sheet.contains("pagePlaceholderLabelNightArgb")
+            "the 11sp light page placeholder must clear WCAG AA",
+            PdfReaderAccessibility.meetsMinimumTextContrast(
+                LightPdfReaderPalette.pagePlaceholderLabelArgb,
+                LightPdfReaderPalette.pageSheetSurfaceArgb
+            )
         )
-        assertFalse(
-            "the 3.04:1 light placeholder color must not come back",
-            sheet.contains("0xFF9A9388")
-        )
-        assertFalse(
-            "the 4.46:1 night placeholder color must not come back",
-            sheet.contains("0xFF778191")
+        assertTrue(
+            "the 11sp night page placeholder must clear WCAG AA",
+            PdfReaderAccessibility.meetsMinimumTextContrast(
+                DarkPdfReaderPalette.pagePlaceholderLabelArgb,
+                DarkPdfReaderPalette.pageSheetSurfaceArgb
+            )
         )
         assertTrue(
             "an unrendered page must announce its page number and loading state",

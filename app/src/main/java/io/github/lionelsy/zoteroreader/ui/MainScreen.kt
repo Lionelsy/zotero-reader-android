@@ -1209,6 +1209,7 @@ fun MainScreen(
                     onRunConfigBackupAction = viewModel::launchConfigBackupAction,
                     configBackupBusy = configBackupBusy,
                     onToggleSecureScreen = viewModel::setSecureScreenEnabled,
+                    onSelectThemeMode = viewModel::setThemeMode,
                     onPasteOneDriveCallback = viewModel::completeOneDriveSignInFromPastedUrl,
                     oneDriveSignInPending = oneDriveSignInPending,
                     oneDriveAuthBrowserLabel = oneDriveAuthBrowserLabel,

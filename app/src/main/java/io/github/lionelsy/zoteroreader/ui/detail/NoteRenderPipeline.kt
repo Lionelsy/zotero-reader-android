@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui.detail
 
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.ui.theme.resolveNotePalette
 import java.util.Locale
 
 /**
@@ -123,13 +124,9 @@ internal fun buildNoteLoadingPlaceholderHtml(
     usePaperBackground: Boolean,
     loadingText: String = ""
 ): String {
-    val background = when {
-        isDarkTheme && usePaperBackground -> "#15181E"
-        isDarkTheme -> "#171A20"
-        usePaperBackground -> "#FFFEFB"
-        else -> "#FFFFFF"
-    }
-    val textSecondary = if (isDarkTheme) "#949CA9" else "#5D6470"
+    val notePalette = resolveNotePalette(isDarkTheme)
+    val background = notePalette.backgroundColorCss(usePaperBackground)
+    val textSecondary = notePalette.textSecondaryCss
     val maxWidth = if (isCompactPreview) "100%" else "720px"
     val padding = if (isCompactPreview) "12px 14px 16px 14px" else "22px 22px 48px 22px"
     val body = if (loadingText.isEmpty()) {
