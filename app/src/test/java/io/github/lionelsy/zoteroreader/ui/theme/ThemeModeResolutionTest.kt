@@ -6,6 +6,7 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -145,6 +146,40 @@ class ThemeModeResolutionTest {
                 system,
                 fromPersisted(raw)
             )
+        }
+    }
+
+    @Test
+    fun noteAndPdfPalettesResolveFromModeAndNightInvert() {
+        for (mode in enumValues()) {
+            for (systemDark in listOf(false, true)) {
+                val resolved = resolveDarkTheme(mode, systemDark)
+                val label = "$mode/systemDark=$systemDark"
+
+                val noteDark = resolveNoteDarkTheme(null, resolved)
+                val notePalette = resolveNotePalette(noteDark)
+                if (resolved) {
+                    assertSame("note uses the dark palette for $label", DarkNotePalette, notePalette)
+                    assertEquals("#E7EAF0", notePalette.textPrimaryCss)
+                    assertEquals("#949CA9", notePalette.textSecondaryCss)
+                } else {
+                    assertSame("note uses the light palette for $label", LightNotePalette, notePalette)
+                    assertEquals("#181A1F", notePalette.textPrimaryCss)
+                    assertEquals("#5D6470", notePalette.textSecondaryCss)
+                }
+
+                // The PDF reader palette is owned by its night-invert switch, not the app mode.
+                assertSame(
+                    "light PDF palette stays independent of $label",
+                    LightPdfReaderPalette,
+                    resolvePdfReaderPalette(nightInvert = false)
+                )
+                assertSame(
+                    "night-invert PDF palette stays independent of $label",
+                    DarkPdfReaderPalette,
+                    resolvePdfReaderPalette(nightInvert = true)
+                )
+            }
         }
     }
 

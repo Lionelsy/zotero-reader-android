@@ -127,10 +127,16 @@ class AppPreferencesThemeModeTest {
             assertEquals("persisted format is the enum name", name, store.getString(KEY))
 
             // A new instance over the same store is the next process reading what was written.
+            val restored = newPrefs(store)
             assertEquals(
                 "a fresh instance reads back $name",
                 expected,
-                prefsThemeMode(newPrefs(store))
+                prefsThemeMode(restored)
+            )
+            assertEquals(
+                "a fresh instance publishes $name through settingsFlow",
+                expected,
+                snapshotThemeMode(restored.settingsFlow.value)
             )
         }
     }
@@ -273,10 +279,16 @@ class AppPreferencesThemeModeTest {
         assertEquals(mode("DARK"), prefsThemeMode(prefs))
         assertEquals(mode("DARK"), snapshotThemeMode(prefs.settingsFlow.value))
         assertEquals("DARK", store.getString(KEY))
+        val restored = newPrefs(store)
         assertEquals(
             "theme mode survives into the next process after clear-all",
             mode("DARK"),
-            prefsThemeMode(newPrefs(store))
+            prefsThemeMode(restored)
+        )
+        assertEquals(
+            "the next process snapshot publishes DARK after clear-all",
+            mode("DARK"),
+            snapshotThemeMode(restored.settingsFlow.value)
         )
         assertTrue(prefs.showAutoTags)
         assertTrue(prefs.pdfNightInvert)

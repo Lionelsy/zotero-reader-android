@@ -12,6 +12,7 @@ import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -38,30 +39,38 @@ class SettingsThemeWiringInstrumentedTest {
         val store = InMemoryGeneralPrefsStore()
         val strings = ResourceAppStrings(app.resources)
         val prefs = AppPreferences.createForTesting(generalStore = store, strings = strings)
+        prefs.pdfNightInvert = true
         val viewModel = MainViewModel(Dependencies(app, prefs), app)
         try {
             assertEquals(ThemeMode.SYSTEM, viewModel.settings.value.themeMode)
+            assertTrue(prefs.pdfNightInvert)
+            assertTrue(viewModel.settings.value.pdfNightInvert)
 
-            viewModel.setThemeMode(ThemeMode.LIGHT)
-            assertEquals(ThemeMode.LIGHT, viewModel.settings.value.themeMode)
-            assertEquals(ThemeMode.LIGHT, prefs.themeMode)
-            assertEquals(ThemeMode.LIGHT.name, store.getString("theme_mode"))
+            listOf(ThemeMode.SYSTEM, ThemeMode.LIGHT, ThemeMode.DARK, ThemeMode.SYSTEM)
+                .forEach { expected ->
+                    viewModel.setThemeMode(expected)
+                    assertEquals(expected, viewModel.settings.value.themeMode)
+                    assertEquals(expected, prefs.themeMode)
+                    assertEquals(expected.name, store.getString("theme_mode"))
+                    assertTrue(
+                        "PDF night invert stays independent of ${expected.name}",
+                        prefs.pdfNightInvert
+                    )
+                    assertTrue(viewModel.settings.value.pdfNightInvert)
 
-            viewModel.setThemeMode(ThemeMode.DARK)
-            assertEquals(ThemeMode.DARK, viewModel.settings.value.themeMode)
-            assertEquals(ThemeMode.DARK, prefs.themeMode)
-            assertEquals(ThemeMode.DARK.name, store.getString("theme_mode"))
-
-            val restored = AppPreferences.createForTesting(
-                generalStore = store,
-                strings = strings
-            )
-            assertEquals(
-                "the selected theme must be read back on the next launch",
-                ThemeMode.DARK,
-                restored.themeMode
-            )
-            assertEquals(ThemeMode.DARK, restored.settingsFlow.value.themeMode)
+                    val restored = AppPreferences.createForTesting(
+                        generalStore = store,
+                        strings = strings
+                    )
+                    assertEquals(
+                        "the selected theme must be read back on the next launch",
+                        expected,
+                        restored.themeMode
+                    )
+                    assertEquals(expected, restored.settingsFlow.value.themeMode)
+                    assertTrue(restored.pdfNightInvert)
+                    assertTrue(restored.settingsFlow.value.pdfNightInvert)
+                }
         } finally {
             viewModel.viewModelScope.cancel()
         }
