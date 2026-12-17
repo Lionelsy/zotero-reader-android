@@ -40,11 +40,13 @@ object SyncCopy {
      * [SyncProgress], so rendering those would show a bogus 0 %/100 % bar.
      */
     fun progressFraction(progress: SyncProgress): Float? {
-        if (!progress.isRunning || progress.totalCount <= 0) return null
+        if (!progress.isRunning) return null
         val countsAreCurrent = progress.stage == SyncStage.FETCHING_ITEMS ||
             progress.stage == SyncStage.FETCHING_COLLECTIONS
         if (!countsAreCurrent) return null
-        return (progress.currentCount.toFloat() / progress.totalCount.toFloat()).coerceIn(0f, 1f)
+        val total = progress.effectiveTotalCount
+        if (total <= 0) return null
+        return (progress.effectiveCurrentCount.toFloat() / total.toFloat()).coerceIn(0f, 1f)
     }
 
     /**
@@ -142,12 +144,9 @@ object SyncCopy {
         fullSyncRequested: Boolean = false,
         strings: AppStrings
     ): String {
-        val current = UiCopy.formatCount(progress.currentCount)
-        val total = UiCopy.formatCount(progress.totalCount)
-        val replayed = progress.replayedDuplicateCount.coerceAtLeast(0)
-        val effectiveCurrentCount = (progress.currentCount - replayed).coerceAtLeast(0)
+        val effectiveCurrentCount = progress.effectiveCurrentCount
+        val effectiveTotalCount = progress.effectiveTotalCount
         val effectiveCurrent = UiCopy.formatCount(effectiveCurrentCount)
-        val effectiveTotalCount = (progress.totalCount - replayed).coerceAtLeast(0)
         val effectiveTotal = UiCopy.formatCount(effectiveTotalCount)
         val pendingSuffix = pendingParseSuffix(progress, strings)
         // Retry state is orthogonal to the stage: a 429/503 can arrive while fetching collections,
@@ -178,11 +177,11 @@ object SyncCopy {
         return when (progress.stage) {
             SyncStage.VALIDATING -> strings[R.string.sidebar_sync_copy_connecting]
             SyncStage.FETCHING_COLLECTIONS ->
-                if (progress.totalCount > 0) {
+                if (effectiveTotalCount > 0) {
                     strings.format(
                         R.string.sidebar_sync_copy_collections_progress,
-                        current,
-                        total
+                        effectiveCurrent,
+                        effectiveTotal
                     )
                 } else {
                     strings[R.string.sidebar_sync_copy_collections]
@@ -224,11 +223,10 @@ object SyncCopy {
         hasSyncedBefore: Boolean = true,
         strings: AppStrings
     ): String {
-        val replayed = progress.replayedDuplicateCount.coerceAtLeast(0)
         val pending = progress.pendingParseCount.coerceAtLeast(0)
         val skipped = progress.skippedParseCount.coerceAtLeast(0)
         val deletedCount = progress.deletedCount
-        val updated = (progress.totalCount - replayed - pending - skipped).coerceAtLeast(0)
+        val updated = (progress.effectiveTotalCount - pending - skipped).coerceAtLeast(0)
         val updatedTotal = UiCopy.formatCount(updated)
         val deleted = UiCopy.formatCount(deletedCount)
         val deletionSuffix = deletionSuffix(progress, strings)

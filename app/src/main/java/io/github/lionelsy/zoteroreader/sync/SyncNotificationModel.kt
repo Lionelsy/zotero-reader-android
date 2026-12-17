@@ -23,17 +23,19 @@ internal data class SyncNotificationModel(
         const val ACTION_CANCEL_SYNC = "io.github.lionelsy.zoteroreader.action.CANCEL_SYNC"
 
         fun from(progress: SyncProgress, strings: AppStrings): SyncNotificationModel {
-            val text = if (progress.totalCount > 0) {
+            val current = progress.effectiveCurrentCount
+            val total = progress.effectiveTotalCount
+            val text = if (total > 0) {
                 strings.format(
                     R.string.sync_notification_progress,
-                    progress.currentCount,
-                    progress.totalCount
+                    current,
+                    total
                 )
             } else {
                 strings[R.string.sync_notification_preparing]
             }
-            val progressPercent = if (progress.totalCount > 0) {
-                (progress.currentCount * 100 / progress.totalCount).coerceIn(0, 100)
+            val progressPercent = if (total > 0) {
+                (current.toLong() * 100L / total).coerceIn(0L, 100L).toInt()
             } else {
                 0
             }
@@ -43,7 +45,7 @@ internal data class SyncNotificationModel(
                 expandable = true,
                 bigText = text,
                 progressPercent = progressPercent,
-                indeterminate = progress.totalCount <= 0,
+                indeterminate = total <= 0,
                 cancelActionLabel = strings[R.string.sync_notification_action_cancel]
             )
         }
