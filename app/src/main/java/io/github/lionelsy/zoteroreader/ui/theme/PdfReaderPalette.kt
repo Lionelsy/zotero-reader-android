@@ -38,6 +38,7 @@ data class PdfReaderPalette(
     // Text tokens
     val textPrimaryArgb: Int,
     val chromeSecondaryTextArgb: Int,
+    val menuErrorTextArgb: Int,
     val pageSheetErrorContentArgb: Int,
     val pagePlaceholderLabelArgb: Int,
     val loadingPrimaryTextArgb: Int,
@@ -77,6 +78,7 @@ data class PdfReaderPalette(
     val transparent: Color get() = Color(transparentArgb)
     val textPrimary: Color get() = Color(textPrimaryArgb)
     val chromeSecondaryText: Color get() = Color(chromeSecondaryTextArgb)
+    val menuErrorText: Color get() = Color(menuErrorTextArgb)
     val pageSheetErrorContent: Color get() = Color(pageSheetErrorContentArgb)
     val pagePlaceholderLabel: Color get() = Color(pagePlaceholderLabelArgb)
     val loadingPrimaryText: Color get() = Color(loadingPrimaryTextArgb)
@@ -117,6 +119,7 @@ val LightPdfReaderPalette: PdfReaderPalette = PdfReaderPalette(
     transparentArgb = 0x00000000,
     textPrimaryArgb = 0xFF181A1F.toInt(),
     chromeSecondaryTextArgb = 0xFF5D6470.toInt(),
+    menuErrorTextArgb = 0xFFB91C1C.toInt(),
     pageSheetErrorContentArgb = 0xFF6B655B.toInt(),
     pagePlaceholderLabelArgb = PdfReaderAccessibility.pagePlaceholderLabelLightArgb,
     loadingPrimaryTextArgb = 0xFF2D2A26.toInt(),
@@ -157,6 +160,7 @@ val DarkPdfReaderPalette: PdfReaderPalette = PdfReaderPalette(
     transparentArgb = 0x00000000,
     textPrimaryArgb = 0xFFECEAE4.toInt(),
     chromeSecondaryTextArgb = 0xFF9EA6B4.toInt(),
+    menuErrorTextArgb = 0xFFF87171.toInt(),
     pageSheetErrorContentArgb = 0xFF9AA4B2.toInt(),
     pagePlaceholderLabelArgb = PdfReaderAccessibility.pagePlaceholderLabelNightArgb,
     loadingPrimaryTextArgb = 0xFFDFDCD5.toInt(),
@@ -177,3 +181,11 @@ val DarkPdfReaderPalette: PdfReaderPalette = PdfReaderPalette(
 /** Selects the reader palette solely from the reader's own night-invert state. */
 fun resolvePdfReaderPalette(nightInvert: Boolean): PdfReaderPalette =
     if (nightInvert) DarkPdfReaderPalette else LightPdfReaderPalette
+
+/**
+ * Status label colour for a PDF picker row drawn on [PdfReaderPalette.menuContainer].
+ * Failed attachments keep the error treatment inside the reader palette so the label never
+ * follows the app theme while the menu surface follows night-invert.
+ */
+fun resolvePdfPickerStatusTextColor(palette: PdfReaderPalette, isFailed: Boolean): Color =
+    if (isFailed) palette.menuErrorText else palette.chromeSecondaryText

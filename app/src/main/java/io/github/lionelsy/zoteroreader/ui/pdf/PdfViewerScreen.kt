@@ -170,6 +170,7 @@ import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.LightPdfReaderPalette
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
+import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfPickerStatusTextColor
 import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfReaderPalette
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -2075,11 +2076,10 @@ private fun PdfTopOverlayBar(
                                                             Text(
                                                                 text = status,
                                                                 style = MaterialTheme.typography.labelSmall,
-                                                                color = if (entry.isFailed) {
-                                                                    MaterialTheme.colorScheme.error
-                                                                } else {
-                                                                    mutedColor
-                                                                },
+                                                                color = resolvePdfPickerStatusTextColor(
+                                                                    palette = palette,
+                                                                    isFailed = entry.isFailed
+                                                                ),
                                                                 maxLines = 1
                                                             )
                                                         }
