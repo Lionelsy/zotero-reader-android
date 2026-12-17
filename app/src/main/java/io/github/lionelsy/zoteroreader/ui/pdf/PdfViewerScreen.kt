@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -2198,26 +2199,31 @@ private fun rememberPdfTopBarWidths(
                 fun labelWidthDp(text: String): Float =
                     textMeasurer.measure(AnnotatedString(text), labelStyle).size.width.toDp().value
 
+                val iconButton = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()
                 val segment = 2 * PdfTopBarCapsuleSegmentHorizontalPadding.value
                 val capsule = 2 * PdfTopBarCapsuleBorder.value + 2 * PdfTopBarCapsulePadding.value +
-                    segment + labelWidthDp("PDF") +
-                    segment + labelWidthDp(bilingualLabel) +
+                    maxOf(segment + labelWidthDp("PDF"), iconButton) +
+                    maxOf(segment + labelWidthDp(bilingualLabel), iconButton) +
                     PdfTopBarCapsuleSpacer.value +
                     // One segment shows a spinner at a time: the copy being switched to.
                     PdfTopBarCapsuleSpinnerSize.value + PdfTopBarCapsuleSpinnerGap.value
-                val toggleIconOnly = 2 * PdfTopBarToggleHorizontalPadding.value +
+                val toggleFixed = 2 * PdfTopBarToggleHorizontalPadding.value +
                     PdfTopBarToggleIconSize.value
-                val iconButton = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()
+                val toggleIconOnly = maxOf(toggleFixed, iconButton)
                 PdfTopBarWidths(
                     chromeDp = 2 * PdfTopBarRowHorizontalPadding.value + 2 * iconButton +
                         PdfTopBarTitleEndPadding.value,
                     nightInvertDp = iconButton,
                     bilingualCapsuleDp = capsule,
-                    twoPageToggleLabeledDp = toggleIconOnly + PdfTopBarToggleLabelGap.value +
-                        labelWidthDp(twoPageLabel) + PdfTopBarTwoPageToggleSpacer.value,
+                    twoPageToggleLabeledDp = maxOf(
+                        toggleFixed + PdfTopBarToggleLabelGap.value + labelWidthDp(twoPageLabel),
+                        iconButton
+                    ) + PdfTopBarTwoPageToggleSpacer.value,
                     twoPageToggleIconOnlyDp = toggleIconOnly + PdfTopBarTwoPageToggleSpacer.value,
-                    notesToggleLabeledDp = toggleIconOnly + PdfTopBarToggleLabelGap.value +
-                        labelWidthDp(notesLabel) + PdfTopBarNotesToggleSpacer.value,
+                    notesToggleLabeledDp = maxOf(
+                        toggleFixed + PdfTopBarToggleLabelGap.value + labelWidthDp(notesLabel),
+                        iconButton
+                    ) + PdfTopBarNotesToggleSpacer.value,
                     notesToggleIconOnlyDp = toggleIconOnly + PdfTopBarNotesToggleSpacer.value
                 )
             }
@@ -2301,6 +2307,7 @@ internal fun CapsuleSegment(
         color = containerBg,
         modifier = Modifier
             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+            .widthIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
             .clip(CircleShape)
             // selectable() exposes both the tap action and the current selection to TalkBack;
             // a plain clickable() segment announced only its label and hid which side was active.
@@ -2314,7 +2321,11 @@ internal fun CapsuleSegment(
         Row(
             modifier = Modifier.padding(horizontal = PdfTopBarCapsuleSegmentHorizontalPadding, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(PdfTopBarCapsuleSpinnerGap)
+            horizontalArrangement = if (isLoading) {
+                Arrangement.spacedBy(PdfTopBarCapsuleSpinnerGap)
+            } else {
+                Arrangement.Center
+            }
         ) {
             if (isLoading) {
                 CircularProgressIndicator(
@@ -2360,6 +2371,7 @@ internal fun ToolbarModeToggleButton(
         border = if (active) BorderStroke(0.8.dp, accentColor.copy(alpha = 0.55f)) else null,
         modifier = Modifier
             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+            .widthIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
             .clip(RoundedCornerShape(10.dp))
             // The toggle stays a button, but now reports "selected" so the active split mode is
             // announced instead of being conveyed only by the tinted background.
@@ -2371,7 +2383,11 @@ internal fun ToolbarModeToggleButton(
                 vertical = 8.dp
             ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(PdfTopBarToggleLabelGap)
+            horizontalArrangement = if (label == null) {
+                Arrangement.Center
+            } else {
+                Arrangement.spacedBy(PdfTopBarToggleLabelGap)
+            }
         ) {
             Icon(
                 imageVector = icon,
@@ -3422,6 +3438,7 @@ internal fun SplitPaneTabChip(
         color = bg,
         modifier = Modifier
             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+            .widthIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
             .clip(CircleShape)
             // Notes/Annotations tabs and the note chips inside the split pane must announce which
             // tab or note is currently selected, and keep a >=48dp layout target.

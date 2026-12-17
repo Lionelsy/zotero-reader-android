@@ -46,22 +46,29 @@ class PdfTopBarTitleBudgetTest {
     ): PdfTopBarWidths {
         val segment = 2 * PdfTopBarCapsuleSegmentHorizontalPadding.value
         val capsule = 2 * PdfTopBarCapsuleBorder.value + 2 * PdfTopBarCapsulePadding.value +
-            segment + labelDp(PDF.first, PDF.second, fontScale) +
-            segment + labelDp(bilingual.first, bilingual.second, fontScale) +
+            maxOf(segment + labelDp(PDF.first, PDF.second, fontScale), iconButton) +
+            maxOf(segment + labelDp(bilingual.first, bilingual.second, fontScale), iconButton) +
             PdfTopBarCapsuleSpacer.value +
             // The capsule is as wide as it is while one segment shows its loading spinner.
             PdfTopBarCapsuleSpinnerSize.value + PdfTopBarCapsuleSpinnerGap.value
         val toggleFixed = 2 * PdfTopBarToggleHorizontalPadding.value + PdfTopBarToggleIconSize.value
+        val toggleIconOnly = maxOf(toggleFixed, iconButton)
         return PdfTopBarWidths(
             chromeDp = 2 * PdfTopBarRowHorizontalPadding.value + 2 * iconButton + PdfTopBarTitleEndPadding.value,
             nightInvertDp = iconButton,
             bilingualCapsuleDp = capsule,
-            twoPageToggleLabeledDp = toggleFixed + PdfTopBarToggleLabelGap.value +
-                labelDp(twoPage.first, twoPage.second, fontScale) + PdfTopBarTwoPageToggleSpacer.value,
-            twoPageToggleIconOnlyDp = toggleFixed + PdfTopBarTwoPageToggleSpacer.value,
-            notesToggleLabeledDp = toggleFixed + PdfTopBarToggleLabelGap.value +
-                labelDp(notes.first, notes.second, fontScale) + PdfTopBarNotesToggleSpacer.value,
-            notesToggleIconOnlyDp = toggleFixed + PdfTopBarNotesToggleSpacer.value
+            twoPageToggleLabeledDp = maxOf(
+                toggleFixed + PdfTopBarToggleLabelGap.value +
+                    labelDp(twoPage.first, twoPage.second, fontScale),
+                iconButton
+            ) + PdfTopBarTwoPageToggleSpacer.value,
+            twoPageToggleIconOnlyDp = toggleIconOnly + PdfTopBarTwoPageToggleSpacer.value,
+            notesToggleLabeledDp = maxOf(
+                toggleFixed + PdfTopBarToggleLabelGap.value +
+                    labelDp(notes.first, notes.second, fontScale),
+                iconButton
+            ) + PdfTopBarNotesToggleSpacer.value,
+            notesToggleIconOnlyDp = toggleIconOnly + PdfTopBarNotesToggleSpacer.value
         )
     }
 
@@ -135,6 +142,33 @@ class PdfTopBarTitleBudgetTest {
                 resolvePdfTopBarLayout(840, EXPANDED, english(fontScale), ALL_CONTROLS, fontScale)
             )
         }
+    }
+
+    @Test
+    fun smallFontSegmentsAndIconOnlyTogglesBudgetTheirFortyEightDpMinimum() {
+        val widths = chinese(fontScale = 0.85f)
+        val touchTarget = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()
+        val capsuleChrome = 2 * PdfTopBarCapsuleBorder.value + 2 * PdfTopBarCapsulePadding.value +
+            PdfTopBarCapsuleSpacer.value + PdfTopBarCapsuleSpinnerSize.value +
+            PdfTopBarCapsuleSpinnerGap.value
+        assertEquals(
+            "each capsule segment keeps the 48dp touch target when its label is narrower",
+            capsuleChrome + 2 * touchTarget,
+            widths.bilingualCapsuleDp,
+            0.01f
+        )
+        assertEquals(
+            "an icon-only two-page toggle keeps the 48dp touch target",
+            touchTarget + PdfTopBarTwoPageToggleSpacer.value,
+            widths.twoPageToggleIconOnlyDp,
+            0.01f
+        )
+        assertEquals(
+            "an icon-only notes toggle keeps the 48dp touch target",
+            touchTarget + PdfTopBarNotesToggleSpacer.value,
+            widths.notesToggleIconOnlyDp,
+            0.01f
+        )
     }
 
     @Test

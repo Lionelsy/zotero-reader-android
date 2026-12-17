@@ -238,14 +238,22 @@ internal const val CACHE_LIMIT_OPTION_GAP_DP = 2f
 /** Space the label needs inside its segment besides its measured glyph width. */
 internal const val CACHE_LIMIT_OPTION_LABEL_ROOM_DP = 4f
 
+/** Minimum touch target width of one cache-limit segment. */
+internal const val CACHE_LIMIT_OPTION_MIN_WIDTH_DP = 48f
+
 /**
  * How many equal-width cache-limit segments fit one row. Five columns at 360dp leave ~55dp each;
  * "Unlimited" needs ~95dp at 200% text, so the row used to break the word across two lines and
- * clip it against the rounded corners. The result is 5 for every Chinese layout (1x and 2x) and
- * for English at 1x, and drops only when the measured label no longer fits.
+ * clip it against the rounded corners. Each segment also keeps the 48dp minimum touch target
+ * width, so a narrow 320dp phone drops to four columns instead of squeezing every option under
+ * 48dp. The result is 5 for every Chinese layout at 360dp (1x and 2x) and for English at 1x, and
+ * drops when the measured label or the minimum touch target no longer fits.
  */
 internal fun cacheLimitColumnCount(availableWidthDp: Float, widestLabelWidthDp: Float): Int {
-    val needed = widestLabelWidthDp + CACHE_LIMIT_OPTION_LABEL_ROOM_DP
+    val needed = maxOf(
+        widestLabelWidthDp + CACHE_LIMIT_OPTION_LABEL_ROOM_DP,
+        CACHE_LIMIT_OPTION_MIN_WIDTH_DP
+    )
     for (columns in CACHE_LIMIT_OPTIONS.size downTo 1) {
         val width = cacheLimitOptionWidthDp(availableWidthDp, columns)
         if (width >= needed) return columns
