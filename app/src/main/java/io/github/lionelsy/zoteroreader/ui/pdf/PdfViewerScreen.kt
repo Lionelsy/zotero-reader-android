@@ -167,16 +167,10 @@ import io.github.lionelsy.zoteroreader.ui.detail.resolveSafeNoteHtml
 import io.github.lionelsy.zoteroreader.ui.horizontalSafeDrawingPadding
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
-import io.github.lionelsy.zoteroreader.ui.theme.AcademicNavyDark
-import io.github.lionelsy.zoteroreader.ui.theme.AcademicNavyLight
-import io.github.lionelsy.zoteroreader.ui.theme.AcademicOnNavyDark
-import io.github.lionelsy.zoteroreader.ui.theme.AcademicOnNavyLight
-import io.github.lionelsy.zoteroreader.ui.theme.BilingualAmberDark
-import io.github.lionelsy.zoteroreader.ui.theme.BilingualAmberLight
-import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberDark
-import io.github.lionelsy.zoteroreader.ui.theme.BilingualOnAmberLight
+import io.github.lionelsy.zoteroreader.ui.theme.LightPdfReaderPalette
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
+import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfReaderPalette
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -964,7 +958,8 @@ fun PdfViewerScreen(
         onSwitchAttachment(target)
     }
 
-    val canvasColor = if (effectiveNightInvert) Color(0xFF0E1116) else Color(0xFFEAE6DF)
+    val palette = resolvePdfReaderPalette(effectiveNightInvert)
+    val canvasColor = palette.canvas
 
     // Resolve the remembered note against this frame's summary list; the pane itself only ever
     // shows a key that still exists, so a note deleted in Zotero falls back to its first note.
@@ -1170,13 +1165,13 @@ fun PdfViewerScreen(
         if (showNotesPane) {
             VerticalDivider(
                 thickness = 1.dp,
-                color = if (effectiveNightInvert) Color(0xFF28303D) else Color(0xFFD6D0C4)
+                color = palette.splitPaneDivider
             )
             Box(
                 modifier = Modifier
                     .weight(0.42f)
                     .fillMaxHeight()
-                    .background(if (effectiveNightInvert) Color(0xFF141820) else Color(0xFFFAF8F4))
+                    .background(palette.splitPaneBackground)
             ) {
                 if (noteContentSlot != null) {
                     noteContentSlot(notes, annotations)
@@ -1568,9 +1563,10 @@ private fun PdfPageSheet(
     } else {
         PdfPageMetrics.DEFAULT_A4_ASPECT_RATIO
     }
+    val palette = resolvePdfReaderPalette(nightInvert)
     val sheetShape = RoundedCornerShape(4.dp)
-    val sheetBg = if (nightInvert) Color(0xFF19191B) else Color.White
-    val sheetBorder = if (nightInvert) BorderStroke(0.5.dp, Color(0xFF2B313C)) else null
+    val sheetBg = palette.pageSheetSurface
+    val sheetBorder = palette.pageSheetBorder?.let { BorderStroke(0.5.dp, it) }
 
     Surface(
         shape = sheetShape,
@@ -1582,8 +1578,8 @@ private fun PdfPageSheet(
             .shadow(
                 elevation = if (nightInvert) 1.dp else 4.dp,
                 shape = sheetShape,
-                ambientColor = Color.Black.copy(alpha = 0.14f),
-                spotColor = Color.Black.copy(alpha = 0.18f)
+                ambientColor = palette.pageSheetShadowAmbient,
+                spotColor = palette.pageSheetShadowSpot
             )
     ) {
         val currentBitmap = pageState.bitmap?.takeUnless { it.isRecycled }
@@ -1617,7 +1613,7 @@ private fun PdfPageSheet(
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = null,
-                        tint = if (nightInvert) Color(0xFF9AA4B2) else Color(0xFF6B655B),
+                        tint = palette.pageSheetErrorContent,
                         modifier = Modifier.size(22.dp)
                     )
                     Spacer(modifier = Modifier.height(6.dp))
@@ -1627,7 +1623,7 @@ private fun PdfPageSheet(
                             pageIndex + 1
                         ),
                         fontSize = 12.sp,
-                        color = if (nightInvert) Color(0xFF9AA4B2) else Color(0xFF6B655B)
+                        color = palette.pageSheetErrorContent
                     )
                 }
             }
@@ -1648,22 +1644,14 @@ private fun PdfPageSheet(
                     CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
                         strokeWidth = 2.dp,
-                        color = if (nightInvert) {
-                            Color(PdfReaderAccessibility.pagePlaceholderLabelNightArgb)
-                        } else {
-                            Color(PdfReaderAccessibility.pagePlaceholderLabelLightArgb)
-                        }
+                        color = palette.pagePlaceholderLabel
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = "${pageIndex + 1}",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
-                        color = if (nightInvert) {
-                            Color(PdfReaderAccessibility.pagePlaceholderLabelNightArgb)
-                        } else {
-                            Color(PdfReaderAccessibility.pagePlaceholderLabelLightArgb)
-                        }
+                        color = palette.pagePlaceholderLabel
                     )
                 }
             }
@@ -1705,16 +1693,13 @@ private fun PdfTopOverlayBar(
     var overflowExpanded by remember { mutableStateOf(false) }
     val strings = rememberAppStrings()
 
-    val glassSurface = if (nightInvert) {
-        Color(0xE8161B24)
-    } else {
-        Color(0xEBFAF9F6)
-    }
-    val menuContainerColor = if (nightInvert) Color(0xFF1C222D) else Color(0xFFFAF9F6)
-    val contentColor = if (nightInvert) Color(0xFFECEAE4) else Color(0xFF181A1F)
-    val mutedColor = if (nightInvert) Color(0xFF9EA6B4) else Color(0xFF5D6470)
-    val accentColor = pdfReaderAccent(nightInvert)
-    val borderColor = if (nightInvert) Color(0xFF2B3340) else Color(0xFFE6E2D8)
+    val palette = resolvePdfReaderPalette(nightInvert)
+    val glassSurface = palette.glassSurface
+    val menuContainerColor = palette.menuContainer
+    val contentColor = palette.textPrimary
+    val mutedColor = palette.chromeSecondaryText
+    val accentColor = palette.accent
+    val borderColor = palette.border
     val isLoadingOriginal = originalPdf != null && switchingAttachmentKey == originalPdf.key
     val isLoadingBilingual = bilingualPdf != null && switchingAttachmentKey == bilingualPdf.key
     // Every PDF is listed by its real filename (never the Zotero title), with its own state.
@@ -2240,20 +2225,21 @@ private fun BilingualCapsuleSwitcher(
     onSelectOriginal: () -> Unit,
     onSelectBilingual: () -> Unit
 ) {
-    val trackColor = if (nightInvert) Color(0xFF232934) else Color(0xFFEBE5DA)
-    val inactiveTextColor = if (nightInvert) Color(0xFFA2ABB8) else Color(0xFF5D574E)
+    val palette = resolvePdfReaderPalette(nightInvert)
+    val trackColor = palette.capsuleTrack
+    val inactiveTextColor = palette.capsuleInactiveText
     // Match global semantic encoding: Academic Navy for Original PDF, Bilingual Amber for BabelDOC Dual.
-    val originalActiveBg = if (nightInvert) AcademicNavyDark else AcademicNavyLight
-    val originalActiveFg = if (nightInvert) AcademicOnNavyDark else AcademicOnNavyLight
-    val bilingualActiveBg = if (nightInvert) BilingualAmberDark else BilingualAmberLight
-    val bilingualActiveFg = if (nightInvert) BilingualOnAmberDark else BilingualOnAmberLight
+    val originalActiveBg = palette.accent
+    val originalActiveFg = palette.onAccent
+    val bilingualActiveBg = palette.bilingualAccent
+    val bilingualActiveFg = palette.onBilingualAccent
 
     Surface(
         shape = CircleShape,
         color = trackColor,
         border = BorderStroke(
             PdfTopBarCapsuleBorder,
-            if (nightInvert) Color(0xFF343D4D) else Color(0xFFD9D1C3)
+            palette.capsuleTrackBorder
         )
     ) {
         Row(
@@ -2295,7 +2281,7 @@ internal fun CapsuleSegment(
     val containerBg = when {
         selected -> activeBg
         isLoading -> activeBg.copy(alpha = 0.22f)
-        else -> Color.Transparent
+        else -> LightPdfReaderPalette.transparent
     }
     val fgColor = when {
         selected -> activeTextColor
@@ -2354,15 +2340,15 @@ internal fun ToolbarModeToggleButton(
     accentColor: Color,
     onClick: () -> Unit
 ) {
+    val palette = resolvePdfReaderPalette(nightInvert)
     val bg = when {
         active && nightInvert -> accentColor.copy(alpha = 0.22f)
         active && !nightInvert -> accentColor.copy(alpha = 0.14f)
-        else -> Color.Transparent
+        else -> palette.transparent
     }
     val fg = when {
         active -> accentColor
-        nightInvert -> Color(0xFFDAD7D0)
-        else -> Color(0xFF3D3933)
+        else -> palette.toolbarToggleForeground
     }
 
     Surface(
@@ -2450,17 +2436,18 @@ private fun PdfBottomScrubberBar(
         )
     }
 
-    val glassBg = if (nightInvert) Color(0xE8161B24) else Color(0xEBFAF9F6)
+    val palette = resolvePdfReaderPalette(nightInvert)
+    val glassBg = palette.glassSurface
     // The chip is an icon-less "125% · 重置" label; without an explicit action label TalkBack
     // reads only the percentage and never says that activating it resets the zoom.
     val strings = rememberAppStrings()
     val resetZoomLabel = strings.format(R.string.reader_pdf_viewer_reset_zoom_to_100)
     val pageNavigationDescription = stringResource(R.string.reader_pdf_viewer_page_navigation)
-    val textColor = if (nightInvert) Color(0xFFECEAE4) else Color(0xFF181A1F)
-    val mutedColor = if (nightInvert) Color(0xFF9EA6B4) else Color(0xFF5D6470)
-    val accentColor = pdfReaderAccent(nightInvert)
-    val onAccentColor = pdfReaderOnAccent(nightInvert)
-    val borderColor = if (nightInvert) Color(0xFF2B3340) else Color(0xFFE6E2D8)
+    val textColor = palette.textPrimary
+    val mutedColor = palette.chromeSecondaryText
+    val accentColor = palette.accent
+    val onAccentColor = palette.onAccent
+    val borderColor = palette.border
 
     Column(
         modifier = Modifier
@@ -2628,7 +2615,7 @@ private fun PdfBottomScrubberBar(
                         colors = SliderDefaults.colors(
                             thumbColor = accentColor,
                             activeTrackColor = accentColor,
-                            inactiveTrackColor = if (nightInvert) Color(0xFF2D3542) else Color(0xFFDCD5C9)
+                            inactiveTrackColor = palette.sliderInactiveTrack
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2673,9 +2660,10 @@ private fun PdfLoadingOverlay(
     filename: String,
     nightInvert: Boolean
 ) {
-    val textColor = if (nightInvert) Color(0xFFDFDCD5) else Color(0xFF2D2A26)
-    val mutedColor = if (nightInvert) Color(0xFF939CAB) else Color(0xFF5D6470)
-    val accentColor = pdfReaderAccent(nightInvert)
+    val palette = resolvePdfReaderPalette(nightInvert)
+    val textColor = palette.loadingPrimaryText
+    val mutedColor = palette.loadingSecondaryText
+    val accentColor = palette.accent
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -2720,12 +2708,13 @@ private fun PdfErrorOverlay(
     onRedownload: () -> Unit,
     onOpenExternal: () -> Unit
 ) {
-    val cardBg = if (nightInvert) Color(0xFF1A202B) else Color(0xFFFAF9F6)
-    val titleColor = if (nightInvert) Color(0xFFECEAE4) else Color(0xFF181A1F)
-    val detailColor = if (nightInvert) Color(0xFFA0A9B6) else Color(0xFF5D6470)
-    val accentColor = pdfReaderAccent(nightInvert)
-    val onAccentColor = pdfReaderOnAccent(nightInvert)
-    val borderColor = if (nightInvert) Color(0xFF2C3442) else Color(0xFFE6E2D8)
+    val palette = resolvePdfReaderPalette(nightInvert)
+    val cardBg = palette.errorCard
+    val titleColor = palette.textPrimary
+    val detailColor = palette.errorCardDetailText
+    val accentColor = palette.accent
+    val onAccentColor = palette.onAccent
+    val borderColor = palette.errorCardBorder
     val hasSecondaryActions =
         (presentation.showRetryOpen && presentation.primaryAction != PdfErrorPrimaryAction.RETRY_OPEN) ||
             (presentation.showRedownload && presentation.primaryAction != PdfErrorPrimaryAction.REDOWNLOAD) ||
@@ -2944,12 +2933,13 @@ private fun DefaultSplitStudyNotesPane(
         onDispose { bodySession.dispose() }
     }
 
-    val titleColor = if (nightInvert) Color(0xFFECEAE4) else Color(0xFF181A1F)
-    val bodyColor = if (nightInvert) Color(0xFFD2D5DC) else Color(0xFF33302B)
-    val mutedColor = if (nightInvert) Color(0xFF949CA9) else Color(0xFF5D6470)
-    val accentColor = pdfReaderAccent(nightInvert)
-    val cardBg = if (nightInvert) Color(0xFF1C222D) else Color.White
-    val borderColor = if (nightInvert) Color(0xFF2B3340) else Color(0xFFE6E2D8)
+    val palette = resolvePdfReaderPalette(nightInvert)
+    val titleColor = palette.textPrimary
+    val bodyColor = palette.splitPaneBodyText
+    val mutedColor = palette.splitPaneSecondaryText
+    val accentColor = palette.accent
+    val cardBg = palette.splitPaneCard
+    val borderColor = palette.border
 
     Column(
         modifier = Modifier
@@ -3246,8 +3236,8 @@ private fun DefaultSplitStudyNotesPane(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(activeAnnotations, key = { it.key }) { annotation ->
-                        val highlightColor = remember(annotation.color) {
-                            parseAnnotationColor(annotation.color)
+                        val highlightColor = remember(annotation.color, palette) {
+                            parseAnnotationColor(annotation.color, palette.annotationHighlightFallback)
                         }
                         val targetPageIndex = remember(annotation.sortIndex, annotation.pageLabel) {
                             resolveAnnotationPageIndex(annotation.sortIndex, annotation.pageLabel)
@@ -3423,15 +3413,14 @@ internal fun SplitPaneTabChip(
     accentColor: Color,
     onClick: () -> Unit
 ) {
+    val palette = resolvePdfReaderPalette(nightInvert)
     val bg = when {
         selected -> accentColor.copy(alpha = if (nightInvert) 0.24f else 0.14f)
-        nightInvert -> Color(0xFF1D232E)
-        else -> Color(0xFFEFEAE1)
+        else -> palette.splitTabInactiveBackground
     }
     val fg = when {
         selected -> accentColor
-        nightInvert -> Color(0xFFA7B0BE)
-        else -> Color(0xFF5D574E)
+        else -> palette.splitTabInactiveForeground
     }
     Surface(
         shape = CircleShape,
@@ -3503,12 +3492,6 @@ private fun SplitPaneEmptyState(
  */
 internal fun isBilingualAttachment(attachment: AttachmentEntity): Boolean = isBilingualPdf(attachment)
 
-private fun pdfReaderAccent(nightInvert: Boolean): Color =
-    if (nightInvert) AcademicNavyDark else AcademicNavyLight
-
-private fun pdfReaderOnAccent(nightInvert: Boolean): Color =
-    if (nightInvert) AcademicOnNavyDark else AcademicOnNavyLight
-
 /** Light/dark system-bar icon appearance while the PDF reader is visible and after it leaves. */
 internal data class PdfSystemBarAppearance(
     val whileReaderVisible: Boolean,
@@ -3558,6 +3541,6 @@ private fun Context.findActivityWindow(): Window? {
     return (current as? Activity)?.window
 }
 
-private fun parseAnnotationColor(hex: String): Color {
-    return parseSafeHexColor(hex, fallback = Color(0xFFE8B931))
+private fun parseAnnotationColor(hex: String, fallback: Color): Color {
+    return parseSafeHexColor(hex, fallback = fallback)
 }
