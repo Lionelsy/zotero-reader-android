@@ -85,6 +85,14 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 - **排版失败后的重试。** WebView 初始化失败或渲染进程退出时，`NoteWebView` 改用纯文本视图。纯文本视图按 `noteWebViewRetryPlan` 的结论显示「重试加载排版」：每次点击把代次计数加一、以新键重建 WebView，而不是只重排纯文本；最多 `MAX_NOTE_WEBVIEW_RETRY_ATTEMPTS`（2）次，之后不再显示按钮，避免反复失败的渲染器陷入循环。
 - **邮件链接。** 笔记里的链接只在 `request.hasGesture()` 为真时处理，`isSafeNoteExternalNavigationUrl` 只放行 `http://`、`https://` 和通过 `normalizeSafeMailtoUrl` 校验的 `mailto:`，其他 scheme 一律拒绝。`MainViewModel.resolveExternalUrlOpenPlan` 再把地址分为网页、邮件和不支持三类：邮件走 `ExternalPdfOpener.openEmail` 的 `ACTION_SENDTO` 意图，由系统让用户选择邮件应用；`mailto:` 不再被改写成 `https://`，没有可处理的应用时只提示。
 
+### 2.8 主题模式与阅读器配色
+
+应用主题由 `domain/ThemeMode` 的三档枚举（`SYSTEM`、`LIGHT`、`DARK`）描述，`resolveDarkTheme(systemInDarkTheme)` 把它解析成唯一的深色标志，`fromPersisted` 只接受枚举名称，缺失或无法识别的值回退到 `SYSTEM`。`AppPreferences.themeMode` 把选择以枚举名称写进普通偏好（键 `theme_mode`，不是敏感存储），随 `settingsFlow` 的 `AppSettingsSnapshot.themeMode` 发布；它不进入配置备份，「清除全部数据」只清凭据与用户数据，保留这项偏好。`MainActivity` 订阅设置快照，把 `settings.themeMode` 传给 `ZoteroStudyTheme`；设置页「阅读、缓存与安全」卡片的「主题」行（`SettingsThemeRow`）通过 `MainViewModel.setThemeMode` 写偏好并立即发布新快照，取消对话框不改变选择。
+
+`ZoteroStudyTheme` 是系统明暗查询与用户设置合并的唯一位置：默认参数调用 `themeMode.resolveDarkTheme(isSystemInDarkTheme())` 得到深色标志，再同时驱动 Material `colorScheme`、`ZoteroStudyTheme.extendedColors` 与 `LocalDarkTheme`；屏幕、笔记和系统栏只读取 `LocalDarkTheme`，不直接查询系统配置。`MainActivity` 在主题内调用 `AppSystemBarAppearanceEffect`，按 `LocalDarkTheme` 用 `enableEdgeToEdge` 设置状态栏与导航栏的深浅图标样式（深色主题用 `SystemBarStyle.dark`，浅色主题用 `SystemBarStyle.light`）。`SYSTEM` 跟随系统深色模式：清单没有拦截 `uiMode` 配置变化，系统切换深色模式时 Activity 重建并重新解析；Compose 层的 `LocalConfiguration` 变化也会触发同一解析路径更新。高对比模式（`highContrast`）目前仍是预留的显式参数，设置页不提供开关。
+
+内置 PDF 阅读器与笔记有各自的配色规则。`PdfReaderPalette` 只由阅读器自己的夜间反色开关 `nightInvert`（`AppPreferences.pdfNightInvert`，独立于 `ThemeMode`）经 `resolvePdfReaderPalette` 选择，不跟随 `LocalDarkTheme` 或高对比；阅读器可见时 `PdfSystemBarAppearanceEffect` 让系统栏跟随 `nightInvert`，离开阅读器后按 `LocalDarkTheme` 恢复当前应用主题的图标极性。阅读器分屏笔记把 `darkThemeOverride` 设为 `nightInvert`，因此跟随阅读器配色；全文笔记阅读器不传 override，跟随 `LocalDarkTheme`（`resolveNoteDarkTheme` 中显式 override 优先），笔记文档的渲染键包含深色标志，切换主题会重建文档缓存。应用明暗主题的文字 token 需满足 WCAG AA 4.5:1，轮廓与输入边框需满足非文字对比度 3:1；`ThemeContrastTest`、`NotePaletteTest`、`PdfReaderPaletteTest` 等 JVM 测试固化这些数值与对比度，高对比变体不在基础主题要求内。
+
 ## 3. PDF：本地文件夹或 OneDrive → 缓存 → 渲染
 
 ### 3.1 解析顺序
