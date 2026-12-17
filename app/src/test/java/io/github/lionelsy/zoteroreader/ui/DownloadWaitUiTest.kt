@@ -12,6 +12,7 @@ import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Test
@@ -418,5 +419,197 @@ class DownloadWaitUiTest {
         assertEquals("Copying", english[R.string.reader_pdf_picker_status_copying])
         assertEquals("取消复制", chinese[R.string.reader_item_detail_cancel_copy])
         assertEquals("Cancel copy", english[R.string.reader_item_detail_cancel_copy])
+    }
+
+    @Test
+    fun pdfSwitchDownloadStatusText_ignoresWaitNoticeWhenStateIsTerminal() {
+        val targetLabel = "PDF 2"
+        val cached = DownloadState.Cached("ATT2", File("/tmp/att2.pdf"), 123L)
+        val failed = DownloadState.Failed("ATT2", "offline")
+        val idle = DownloadState.Idle
+        val throttled = notice(
+            key = "ATT2",
+            reason = DownloadWaitReason.THROTTLED,
+            remainingMillis = 1_000L
+        )
+        val transient = notice(
+            key = "ATT2",
+            reason = DownloadWaitReason.TRANSIENT,
+            remainingMillis = 2_000L
+        )
+
+        assertEquals(
+            chinese.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel),
+            pdfSwitchDownloadStatusText(targetLabel, cached, throttled, false, chinese)
+        )
+        assertNotEquals(
+            throttled.label(chinese),
+            pdfSwitchDownloadStatusText(targetLabel, cached, throttled, false, chinese)
+        )
+        assertEquals(
+            english.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel),
+            pdfSwitchDownloadStatusText(targetLabel, failed, transient, true, english)
+        )
+        assertNotEquals(
+            transient.label(english),
+            pdfSwitchDownloadStatusText(targetLabel, failed, transient, true, english)
+        )
+        assertEquals(
+            english.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel),
+            pdfSwitchDownloadStatusText(targetLabel, idle, throttled, false, english)
+        )
+        assertNotEquals(
+            throttled.label(english),
+            pdfSwitchDownloadStatusText(targetLabel, idle, throttled, false, english)
+        )
+
+        val terminalStates = listOf(cached, failed, idle)
+        val waitNotices = listOf(throttled, transient)
+        for (state in terminalStates) {
+            for (waitNotice in waitNotices) {
+                for (strings in listOf(chinese, english)) {
+                    for (fromLocalFolder in listOf(false, true)) {
+                        val expected = if (fromLocalFolder) {
+                            strings.format(
+                                R.string.viewmodel_pdf_switch_reading_local,
+                                targetLabel
+                            )
+                        } else {
+                            strings.format(
+                                R.string.viewmodel_pdf_switch_fetching_onedrive,
+                                targetLabel
+                            )
+                        }
+                        val actual = pdfSwitchDownloadStatusText(
+                            targetLabel,
+                            state,
+                            waitNotice,
+                            fromLocalFolder,
+                            strings
+                        )
+                        assertEquals(expected, actual)
+                        assertNotEquals(waitNotice.label(strings), actual)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun pdfSwitchDownloadWaitStatus_ignoresStaleNoticeForTerminalState() {
+        val targetAttachmentKey = "ATT2"
+        val targetLabel = "PDF 2"
+        val cached = DownloadState.Cached("ATT2", File("/tmp/att2.pdf"), 123L)
+        val failed = DownloadState.Failed("ATT2", "offline")
+        val idle = DownloadState.Idle
+        val throttled = notice(
+            key = targetAttachmentKey,
+            reason = DownloadWaitReason.THROTTLED,
+            remainingMillis = 1_000L
+        )
+        val transient = notice(
+            key = targetAttachmentKey,
+            reason = DownloadWaitReason.TRANSIENT,
+            remainingMillis = 2_000L
+        )
+        val throttledNotices = mapOf(targetAttachmentKey to throttled)
+        val transientNotices = mapOf(targetAttachmentKey to transient)
+
+        assertEquals(
+            chinese.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel),
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = targetAttachmentKey,
+                targetLabel = targetLabel,
+                downloadState = cached,
+                waitNotices = throttledNotices,
+                fromLocalFolder = false,
+                strings = chinese
+            )
+        )
+        assertNotEquals(
+            throttled.label(chinese),
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = targetAttachmentKey,
+                targetLabel = targetLabel,
+                downloadState = cached,
+                waitNotices = throttledNotices,
+                fromLocalFolder = false,
+                strings = chinese
+            )
+        )
+        assertEquals(
+            english.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel),
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = targetAttachmentKey,
+                targetLabel = targetLabel,
+                downloadState = failed,
+                waitNotices = transientNotices,
+                fromLocalFolder = true,
+                strings = english
+            )
+        )
+        assertNotEquals(
+            transient.label(english),
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = targetAttachmentKey,
+                targetLabel = targetLabel,
+                downloadState = failed,
+                waitNotices = transientNotices,
+                fromLocalFolder = true,
+                strings = english
+            )
+        )
+        assertEquals(
+            english.format(R.string.viewmodel_pdf_switch_fetching_onedrive, targetLabel),
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = targetAttachmentKey,
+                targetLabel = targetLabel,
+                downloadState = idle,
+                waitNotices = throttledNotices,
+                fromLocalFolder = false,
+                strings = english
+            )
+        )
+        assertNotEquals(
+            throttled.label(english),
+            pdfSwitchDownloadWaitStatus(
+                targetAttachmentKey = targetAttachmentKey,
+                targetLabel = targetLabel,
+                downloadState = idle,
+                waitNotices = throttledNotices,
+                fromLocalFolder = false,
+                strings = english
+            )
+        )
+
+        val staleCases = listOf(
+            Triple(cached, throttledNotices, throttled),
+            Triple(failed, transientNotices, transient),
+            Triple(idle, throttledNotices, throttled)
+        )
+        for ((state, noticesForState, waitNotice) in staleCases) {
+            for (strings in listOf(chinese, english)) {
+                for (fromLocalFolder in listOf(false, true)) {
+                    val expected = if (fromLocalFolder) {
+                        strings.format(R.string.viewmodel_pdf_switch_reading_local, targetLabel)
+                    } else {
+                        strings.format(
+                            R.string.viewmodel_pdf_switch_fetching_onedrive,
+                            targetLabel
+                        )
+                    }
+                    val actual = pdfSwitchDownloadWaitStatus(
+                        targetAttachmentKey = targetAttachmentKey,
+                        targetLabel = targetLabel,
+                        downloadState = state,
+                        waitNotices = noticesForState,
+                        fromLocalFolder = fromLocalFolder,
+                        strings = strings
+                    )
+                    assertEquals(expected, actual)
+                    assertNotEquals(waitNotice.label(strings), actual)
+                }
+            }
+        }
     }
 }
