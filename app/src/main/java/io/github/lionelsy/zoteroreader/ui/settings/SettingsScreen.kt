@@ -158,6 +158,7 @@ import io.github.lionelsy.zoteroreader.domain.CacheStats
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import io.github.lionelsy.zoteroreader.ui.UpdateCheckUiState
 import io.github.lionelsy.zoteroreader.ui.ZoteroKeyValidationUiState
@@ -417,6 +418,7 @@ fun SettingsScreen(
     configBackupBusy: Boolean = false,
     modifier: Modifier = Modifier,
     onToggleSecureScreen: ((Boolean) -> Unit)? = null,
+    onSelectThemeMode: (ThemeMode) -> Unit = {},
     initialFocus: SettingsFocus = SettingsFocus.NONE,
     // Called after the requested focus has been applied once. A rebuilt screen receives the same
     // request from the ViewModel and would otherwise scroll and steal focus a second time.
@@ -2001,6 +2003,13 @@ fun SettingsScreen(
                             onClick = { showLanguageDialog = true }
                         )
 
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        SettingsThemeRow(
+                            selected = settings.themeMode,
+                            onSelect = onSelectThemeMode
+                        )
+
                         Spacer(modifier = Modifier.height(14.dp))
                         HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
                         Spacer(modifier = Modifier.height(14.dp))
@@ -3290,6 +3299,25 @@ private fun SettingsLanguageRow(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
+    SettingsChoiceRow(
+        title = title,
+        subtitle = subtitle,
+        enabled = enabled,
+        onClick = onClick
+    )
+}
+
+/**
+ * The shared navigation row used by the appearance rows (language, theme): a 48dp target with
+ * a title, the current value as subtitle and a trailing chevron while clickable.
+ */
+@Composable
+private fun SettingsChoiceRow(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
     val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
@@ -3390,6 +3418,97 @@ private fun appLanguageLabelRes(language: AppLanguage): Int = when (language) {
     AppLanguage.SYSTEM -> R.string.settings_language_follow_system
     AppLanguage.SIMPLIFIED_CHINESE -> R.string.settings_language_chinese_simplified
     AppLanguage.ENGLISH -> R.string.settings_language_english
+}
+
+/**
+ * The "Theme" row and its dialog. The choice is a local appearance preference, so it applies on
+ * tap without confirmation; the dialog state stays inside this row to keep the screen's own
+ * composition unchanged apart from the single callback.
+ */
+@Composable
+private fun SettingsThemeRow(
+    selected: ThemeMode,
+    onSelect: (ThemeMode) -> Unit
+) {
+    var showDialog by remember { mutableStateOf(false) }
+    SettingsChoiceRow(
+        title = stringResource(R.string.settings_theme_title),
+        subtitle = stringResource(SettingsThemeSelection.labelRes(selected)),
+        enabled = true,
+        onClick = { showDialog = true }
+    )
+    if (showDialog) {
+        ThemeModeDialog(
+            selected = selected,
+            onSelect = { mode ->
+                showDialog = false
+                onSelect(mode)
+            },
+            onDismiss = { showDialog = false }
+        )
+    }
+}
+
+/**
+ * The three theme choices. Selecting one applies immediately, so the dialog closes before the
+ * change and has no confirm button; cancelling or dismissing keeps the current mode.
+ */
+@Composable
+private fun ThemeModeDialog(
+    selected: ThemeMode,
+    onSelect: (ThemeMode) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = stringResource(R.string.settings_theme_title),
+                style = MaterialTheme.typography.titleMedium
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                SettingsThemeSelection.options().forEach { mode ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .selectable(
+                                selected = mode == selected,
+                                role = Role.RadioButton,
+                                onClick = { onSelect(mode) }
+                            )
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = mode == selected,
+                            onClick = null
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(SettingsThemeSelection.labelRes(mode)),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurface
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.settings_theme_cancel))
+            }
+        }
+    )
 }
 
 @Composable

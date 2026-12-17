@@ -74,6 +74,7 @@ import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
@@ -4857,6 +4858,10 @@ class MainViewModel(
     fun setSecureScreenEnabled(enabled: Boolean) {
         if (rejectWhileBusy()) return
         deps.prefs.secureScreenEnabled = enabled
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        deps.prefs.themeMode = mode
     }
 
     fun setCacheLimitBytes(limitBytes: Long) {
