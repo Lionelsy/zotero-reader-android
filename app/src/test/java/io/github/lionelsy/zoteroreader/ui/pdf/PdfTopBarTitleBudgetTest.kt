@@ -343,4 +343,67 @@ class PdfTopBarTitleBudgetTest {
         assertTrue(toggle.contains("fontSize = PdfTopBarLabelFontSize"))
         assertFalse(toggle.contains("size(17.dp)"))
     }
+
+    @Test
+    fun productionWidthBudgetAndControlsShareTheFortyEightDpTouchTargetFloor() {
+        fun compact(source: String): String = source.replace(Regex("\\s+"), "")
+
+        val measure = compact(
+            blockBetween("private fun rememberPdfTopBarWidths(", "private fun BilingualCapsuleSwitcher(")
+        )
+        fun floorsWithIconButton(expression: String): Boolean =
+            measure.contains("maxOf($expression,iconButton)") ||
+                measure.contains("maxOf(iconButton,$expression)")
+        assertTrue(
+            "the budget must take the minimum control width from the shared touch target",
+            measure.contains(
+                "valiconButton=PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()"
+            )
+        )
+        assertTrue(
+            "each capsule segment must budget at least the 48dp touch target",
+            floorsWithIconButton("""segment+labelWidthDp("PDF")""") &&
+                floorsWithIconButton("segment+labelWidthDp(bilingualLabel)")
+        )
+        assertTrue(
+            "an icon-only toggle must budget at least the 48dp touch target",
+            floorsWithIconButton("toggleFixed") &&
+                measure.contains(
+                    "twoPageToggleIconOnlyDp=toggleIconOnly+PdfTopBarTwoPageToggleSpacer.value"
+                ) &&
+                measure.contains(
+                    "notesToggleIconOnlyDp=toggleIconOnly+PdfTopBarNotesToggleSpacer.value"
+                )
+        )
+        assertTrue(
+            "a labeled toggle must budget at least the 48dp touch target",
+            floorsWithIconButton(
+                "toggleFixed+PdfTopBarToggleLabelGap.value+labelWidthDp(twoPageLabel)"
+            ) &&
+                floorsWithIconButton(
+                    "toggleFixed+PdfTopBarToggleLabelGap.value+labelWidthDp(notesLabel)"
+                )
+        )
+
+        val capsule = compact(
+            blockBetween("private fun BilingualCapsuleSwitcher(", "internal fun ToolbarModeToggleButton(")
+        )
+        val toggle = compact(
+            blockBetween("internal fun ToolbarModeToggleButton(", "private fun PdfBottomScrubberBar(")
+        )
+        for ((name, control) in listOf("capsule segment" to capsule, "mode toggle" to toggle)) {
+            assertTrue(
+                "$name must paint at least 48dp high",
+                control.contains(
+                    ".heightIn(min=PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)"
+                )
+            )
+            assertTrue(
+                "$name must paint at least 48dp wide",
+                control.contains(
+                    ".widthIn(min=PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)"
+                )
+            )
+        }
+    }
 }
