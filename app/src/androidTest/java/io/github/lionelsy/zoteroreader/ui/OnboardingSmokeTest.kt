@@ -15,7 +15,11 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -39,9 +43,12 @@ import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.domain.SyncStage
 import io.github.lionelsy.zoteroreader.ui.list.ItemListPane
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsScreen
+import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCard
 import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCopy
+import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -361,6 +368,201 @@ class OnboardingSmokeTest {
             db.close()
             sandbox.deleteRecursively()
         }
+    }
+
+    @Test
+    fun firstRunGuideCardUsesPerSourceStatusAndKeepsHelpCollapsed() {
+        val hasZoteroConfigured = mutableStateOf(false)
+        val hasEverSynced = mutableStateOf(false)
+        val syncProgress = mutableStateOf(SyncProgress())
+
+        composeRule.setContent {
+            ZoteroStudyTheme(darkTheme = false) {
+                FirstRunGuideCard(
+                    hasZoteroConfigured = hasZoteroConfigured.value,
+                    isOneDriveReady = true,
+                    syncProgress = syncProgress.value,
+                    onSyncClick = {},
+                    onOpenSettingsForZoteroKey = {},
+                    onOpenExternalUrl = {},
+                    onOpenSettings = {},
+                    hasEverSynced = hasEverSynced.value,
+                    localFolderStatus = null,
+                    oneDriveSignedIn = null
+                )
+            }
+        }
+
+        val strings = app.strings
+        val intro = text(R.string.sidebar_first_run_guide_intro)
+        val footer = text(R.string.sidebar_first_run_guide_footer)
+        composeRule.onNodeWithText(intro).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(footer).performScrollTo().assertIsDisplayed()
+
+        // The combined isOneDriveReady flag proves nothing about either optional source: a true
+        // value leaves both unresolved instead of borrowing "connected" from one another.
+        composeRule.onNodeWithText(text(R.string.sidebar_first_run_guide_local_unknown_label))
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText(text(R.string.sidebar_first_run_guide_onedrive_unknown_label))
+            .performScrollTo()
+            .assertIsDisplayed()
+        assertTrue(
+            "the combined flag must not mark the local folder connected",
+            composeRule.onAllNodesWithText(
+                text(R.string.sidebar_first_run_guide_local_connected_label)
+            ).fetchSemanticsNodes().isEmpty()
+        )
+        assertTrue(
+            "the combined flag must not mark OneDrive connected",
+            composeRule.onAllNodesWithText(
+                text(R.string.sidebar_first_run_guide_onedrive_connected_label)
+            ).fetchSemanticsNodes().isEmpty()
+        )
+
+        // Unconfigured: path 1 is required and the two optional PDF paths stay optional.
+        val requiredBadge = text(R.string.sidebar_first_run_guide_badge_required)
+        val optionalBadge = text(R.string.sidebar_first_run_guide_badge_optional)
+        assertEquals(1, composeRule.onAllNodesWithText(requiredBadge).fetchSemanticsNodes().size)
+        assertEquals(2, composeRule.onAllNodesWithText(optionalBadge).fetchSemanticsNodes().size)
+
+        // Path 1's action sits above its help toggle and above the optional PDF paths.
+        val actionLabel = text(R.string.guide_step1_action)
+        val collapsedHelp = text(R.string.sidebar_first_run_guide_help_toggle_collapsed)
+        val expandedHelp = text(R.string.sidebar_first_run_guide_help_toggle_expanded)
+        val actionTop = composeRule
+            .onNode(hasText(actionLabel) and hasClickAction())
+            .getUnclippedBoundsInRoot().top.value
+        val firstToggleTop = composeRule
+            .onAllNodesWithText(collapsedHelp)[0]
+            .getUnclippedBoundsInRoot().top.value
+        val localPathTop = composeRule
+            .onNodeWithText(text(R.string.first_run_path_local_title), useUnmergedTree = true)
+            .getUnclippedBoundsInRoot().top.value
+        assertTrue(
+            "the primary action must sit before the help toggle " +
+                "(action=$actionTop, toggle=$firstToggleTop)",
+            actionTop < firstToggleTop
+        )
+        assertTrue(
+            "the primary action must sit above the optional PDF paths " +
+                "(action=$actionTop, local=$localPathTop)",
+            actionTop < localPathTop
+        )
+
+        // The three facts of each path start collapsed behind their own toggle.
+        val factLabelPrerequisite = text(R.string.sidebar_first_run_guide_fact_label_prerequisite)
+        val factLabelEntry = text(R.string.sidebar_first_run_guide_fact_label_entry)
+        val factLabelRecovery = text(R.string.sidebar_first_run_guide_fact_label_recovery)
+        val zoteroFacts = FirstRunGuideCopy.zoteroFacts(strings)
+        val localFacts = FirstRunGuideCopy.localFolderFacts(strings)
+        val oneDriveFacts = FirstRunGuideCopy.oneDriveFacts(strings)
+        fun factMatchers(facts: io.github.lionelsy.zoteroreader.ui.sidebar.GuidePathFacts) =
+            listOf(
+                factLabelPrerequisite to facts.prerequisite,
+                factLabelEntry to facts.entry,
+                factLabelRecovery to facts.recovery
+            ).map { (label, fact) ->
+                hasText(label, substring = true) and hasText(fact, substring = true)
+            }
+        val zoteroFactMatchers = factMatchers(zoteroFacts)
+        val localFactMatchers = factMatchers(localFacts)
+        val oneDriveFactMatchers = factMatchers(oneDriveFacts)
+
+        fun assertPresent(matchers: List<SemanticsMatcher>, present: Boolean, path: String) {
+            for (matcher in matchers) {
+                val found = composeRule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+                assertEquals("$path fact visibility", present, found)
+            }
+        }
+
+        assertEquals(3, composeRule.onAllNodesWithText(collapsedHelp).fetchSemanticsNodes().size)
+        assertTrue(composeRule.onAllNodesWithText(expandedHelp).fetchSemanticsNodes().isEmpty())
+        assertPresent(zoteroFactMatchers, false, "zotero")
+        assertPresent(localFactMatchers, false, "local")
+        assertPresent(oneDriveFactMatchers, false, "onedrive")
+
+        // Expand and collapse each path's help independently.
+        composeRule.onAllNodesWithText(collapsedHelp)[0].performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, composeRule.onAllNodesWithText(collapsedHelp).fetchSemanticsNodes().size)
+        assertEquals(1, composeRule.onAllNodesWithText(expandedHelp).fetchSemanticsNodes().size)
+        assertPresent(zoteroFactMatchers, true, "zotero")
+        assertPresent(localFactMatchers, false, "local")
+        assertPresent(oneDriveFactMatchers, false, "onedrive")
+
+        composeRule.onAllNodesWithText(expandedHelp)[0].performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(3, composeRule.onAllNodesWithText(collapsedHelp).fetchSemanticsNodes().size)
+        assertPresent(zoteroFactMatchers, false, "zotero")
+
+        composeRule.onAllNodesWithText(collapsedHelp)[1].performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, composeRule.onAllNodesWithText(collapsedHelp).fetchSemanticsNodes().size)
+        assertPresent(localFactMatchers, true, "local")
+        assertPresent(zoteroFactMatchers, false, "zotero")
+        assertPresent(oneDriveFactMatchers, false, "onedrive")
+
+        composeRule.onAllNodesWithText(expandedHelp)[0].performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(3, composeRule.onAllNodesWithText(collapsedHelp).fetchSemanticsNodes().size)
+        assertPresent(localFactMatchers, false, "local")
+
+        composeRule.onAllNodesWithText(collapsedHelp)[2].performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, composeRule.onAllNodesWithText(collapsedHelp).fetchSemanticsNodes().size)
+        assertPresent(oneDriveFactMatchers, true, "onedrive")
+        assertPresent(zoteroFactMatchers, false, "zotero")
+        assertPresent(localFactMatchers, false, "local")
+
+        composeRule.onAllNodesWithText(expandedHelp)[0].performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(3, composeRule.onAllNodesWithText(collapsedHelp).fetchSemanticsNodes().size)
+        assertPresent(oneDriveFactMatchers, false, "onedrive")
+
+        // Configured but never synced: Key saved, still ready to sync, no primary action left.
+        val doneKeySaved = text(R.string.sidebar_first_run_guide_zotero_done_key_saved)
+        val doneSynced = text(R.string.sidebar_first_run_guide_zotero_done_synced)
+        val syncReady = text(R.string.sidebar_first_run_guide_zotero_sync_ready)
+        val syncNow = text(R.string.sidebar_term_sync_now)
+        composeRule.runOnIdle { hasZoteroConfigured.value = true }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(doneKeySaved).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(syncReady).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(syncNow).performScrollTo().assertIsDisplayed()
+        assertTrue(
+            "the first-run action must disappear once a Key is configured",
+            composeRule.onAllNodesWithText(actionLabel).fetchSemanticsNodes().isEmpty()
+        )
+        assertTrue(
+            "the required badge must disappear once a Key is configured",
+            composeRule.onAllNodesWithText(requiredBadge).fetchSemanticsNodes().isEmpty()
+        )
+        assertTrue(
+            "an un-synced configured Key must not claim synced",
+            composeRule.onAllNodesWithText(doneSynced).fetchSemanticsNodes().isEmpty()
+        )
+        assertEquals(2, composeRule.onAllNodesWithText(optionalBadge).fetchSemanticsNodes().size)
+
+        // Synced: the pill switches to "Synced" while the sync-ready line stays.
+        composeRule.runOnIdle { hasEverSynced.value = true }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(doneSynced).performScrollTo().assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText(doneKeySaved).fetchSemanticsNodes().isEmpty())
+        composeRule.onNodeWithText(syncReady).assertExists()
+
+        // Running sync: the progress sentence replaces the ready line and blocks the button.
+        val progress = SyncProgress(isRunning = true, stage = SyncStage.VALIDATING)
+        composeRule.runOnIdle { syncProgress.value = progress }
+        composeRule.waitForIdle()
+        val progressLine = SyncCopy.progressLine(
+            progress = progress,
+            hasSyncedBefore = true,
+            strings = strings
+        )
+        composeRule.onNodeWithText(progressLine).performScrollTo().assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText(syncReady).fetchSemanticsNodes().isEmpty())
+        composeRule.onNodeWithText(syncNow).assertIsNotEnabled()
     }
 
     private companion object {

@@ -93,6 +93,16 @@ class ListAccessibilityUiTest {
 
     private fun englishText(resId: Int): String = englishContext.getString(resId)
 
+    /** The Chinese hint is shorter and wraps to two lines even at 200% text. */
+    private val chineseContext: Context by lazy {
+        val configuration = Configuration(app.resources.configuration).apply {
+            setLocales(LocaleList(Locale.SIMPLIFIED_CHINESE))
+        }
+        app.createConfigurationContext(configuration)
+    }
+
+    private fun chineseText(resId: Int): String = chineseContext.getString(resId)
+
     @Test
     fun theSelectedPaperCardIsSelectedAndTheOtherIsNot() {
         composeRule.setContent {
@@ -253,6 +263,81 @@ class ListAccessibilityUiTest {
     fun tappingTheHintLinesFocusesTheSearchFieldAtOneHundredPercentText() {
         setSearchHintContent(width = 360.dp, fontScale = 1f)
         assertFirstAndLastHintLinesFocusTheSearchField(expectedLines = 2)
+    }
+
+    @Test
+    fun theSearchHintEdgeWidthsAndChineseWrapAtTwoHundredPercentText() {
+        val width = mutableStateOf(308.dp)
+        val chinese = mutableStateOf(false)
+        composeRule.setContent {
+            val density = LocalDensity.current
+            val context = if (chinese.value) chineseContext else englishContext
+            CompositionLocalProvider(
+                LocalContext provides context,
+                LocalDensity provides Density(density.density, fontScale = 2f)
+            ) {
+                // showExpandSidebarButton stays true at every width: under 360dp the actions fold
+                // beside the expand button, and at 360dp the full three-action row is measured.
+                ListPane(
+                    items = listOf(item("ITEM_1", "Attention is all you need")),
+                    showExpandSidebarButton = true,
+                    modifier = Modifier.width(width.value)
+                )
+            }
+        }
+
+        fun hintLayout(hint: String): TextLayoutResult {
+            composeRule.waitForIdle()
+            val layouts = mutableListOf<TextLayoutResult>()
+            composeRule
+                .onNodeWithText(hint, useUnmergedTree = true)
+                .fetchSemanticsNode()
+                .config[SemanticsActions.GetTextLayoutResult]
+                .action
+                ?.invoke(layouts)
+            assertTrue("the hint node exposed no text layout for \"$hint\"", layouts.isNotEmpty())
+            return layouts.first()
+        }
+
+        // 308dp is the two-pane list width: at 200% text the third line still does not fit and is
+        // ellipsized. This records the known limitation documented on ItemListPane's hint; update
+        // this assertion together with that limitation.
+        var layout = hintLayout(englishText(R.string.sidebar_list_search_hint_items))
+        assertEquals("the 308dp two-pane hint wraps to three lines", 3, layout.lineCount)
+        assertTrue(
+            "at 308dp + 200% text the third hint line is known to be ellipsized",
+            layout.hasVisualOverflow
+        )
+
+        // 320dp folded column: the third line fits whole.
+        composeRule.runOnIdle { width.value = 320.dp }
+        layout = hintLayout(englishText(R.string.sidebar_list_search_hint_items))
+        assertEquals("the 320dp folded hint wraps to three lines", 3, layout.lineCount)
+        assertFalse(
+            "at 320dp + 200% text the three-line hint must not be clipped or ellipsized",
+            layout.hasVisualOverflow
+        )
+
+        // 360dp unfolded column: the full three-action row still leaves room for the third line.
+        composeRule.runOnIdle { width.value = 360.dp }
+        layout = hintLayout(englishText(R.string.sidebar_list_search_hint_items))
+        assertEquals("the 360dp unfolded hint wraps to three lines", 3, layout.lineCount)
+        assertFalse(
+            "at 360dp + 200% text the three-line hint must not be clipped or ellipsized",
+            layout.hasVisualOverflow
+        )
+
+        // The Chinese hint needs two lines at 348dp + 200% text, with no truncation.
+        composeRule.runOnIdle {
+            width.value = 348.dp
+            chinese.value = true
+        }
+        layout = hintLayout(chineseText(R.string.sidebar_list_search_hint_items))
+        assertEquals("the Chinese hint wraps to two lines", 2, layout.lineCount)
+        assertFalse(
+            "the Chinese hint at 348dp + 200% text must not be clipped or ellipsized",
+            layout.hasVisualOverflow
+        )
     }
 
     @Test

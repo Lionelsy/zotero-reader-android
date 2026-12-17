@@ -10,10 +10,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 /** Locks the empty-state and first-run-guide wording shared by the list pane and settings. */
 class UiCopyTest {
@@ -627,108 +627,38 @@ class UiCopyTest {
         assertEquals("11 月 30 日", UiCopy.dateLabel("2026-11-29T20:30:00Z", shanghai, now, strings))
     }
 
-    @Test
-    fun firstRunGuide_cardKeepsPathOnePrimaryAndHelpCollapsed() {
-        val file = File(
-            "src/main/java/io/github/lionelsy/zoteroreader/ui/sidebar/FirstRunGuideCard.kt"
-        )
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        val source = file.readText().replace("\r\n", "\n")
-
-        // Path 1 owns the tinted container and the filled button; the optional PDF sources use
-        // outlined buttons so a narrow first-run screen shows the required action first.
-        assertTrue(source.contains("colors.primaryContainer.copy(alpha = 0.32f)"))
-        val firstFilledButton = source.indexOf("Button(")
-        val firstOutlinedButton = source.indexOf("OutlinedButton(")
-        assertTrue("path 1 must use a filled Button", firstFilledButton in 0 until firstOutlinedButton)
-
-        // Each optional path receives its own probe/fact status, never the combined flag.
-        assertTrue(source.contains("status = localPdfStatus"))
-        assertTrue(source.contains("status = oneDrivePdfStatus"))
-        assertTrue(source.contains("FirstRunGuideCopy.localFolderStatus("))
-        assertTrue(source.contains("FirstRunGuideCopy.oneDriveStatus("))
-        assertTrue(
-            "combined==true must not resolve the local folder",
-            source.contains(
-                "localFolderStatus ?: if (isOneDriveReady) null else LocalMirrorStatus.Disabled"
-            )
-        )
-        assertTrue(
-            "combined==true must not resolve OneDrive sign-in",
-            source.contains("oneDriveSignedIn ?: if (isOneDriveReady) null else false")
-        )
-
-        // Help is collapsed by default, and the action sits above it so the three facts cannot
-        // push the primary control off a narrow screen.
-        assertTrue(
-            source.contains("var helpExpanded by rememberSaveable { mutableStateOf(false) }")
-        )
-        val actions = source.indexOf("actions()")
-        val toggle = source.indexOf("helpExpanded = !helpExpanded")
-        val expandedBranch = source.indexOf("if (helpExpanded) {")
-        assertTrue("actions() must exist", actions >= 0)
-        assertTrue("help toggle must exist", toggle > actions)
-        assertTrue("help facts must be hidden until expanded", expandedBranch > toggle)
-
-        // The wording is no longer in the Kotlin: the card hands one AppStrings to both status
-        // calls and to the three fact builders, and reads single sentences from the sidebar
-        // string resources (whose Chinese text the tests above pin down).
-        assertTrue(
-            "the card must obtain AppStrings from rememberAppStrings() (type inference allowed)",
-            Regex("""val\s+strings\s*(?::\s*AppStrings)?\s*=\s*rememberAppStrings\(\)""")
-                .containsMatchIn(source)
-        )
-        assertTrue(source.contains("strings = strings"))
-        listOf("zoteroFacts", "localFolderFacts", "oneDriveFacts").forEach { name ->
-            assertTrue(
-                "the card must call FirstRunGuideCopy.$name with the same strings",
-                Regex("""FirstRunGuideCopy\.$name\(\s*(?:strings\s*=\s*)?strings\s*\)""")
-                    .containsMatchIn(source)
-            )
-        }
-        listOf(
-            "sidebar_first_run_guide_intro",
-            "sidebar_first_run_guide_zotero_done_synced",
-            "sidebar_first_run_guide_zotero_done_key_saved",
-            "sidebar_first_run_guide_zotero_sync_ready",
-            "sidebar_first_run_guide_badge_required",
-            "sidebar_first_run_guide_badge_optional",
-            "sidebar_first_run_guide_help_toggle_expanded",
-            "sidebar_first_run_guide_help_toggle_collapsed",
-            "sidebar_first_run_guide_fact_label_prerequisite",
-            "sidebar_first_run_guide_fact_label_entry",
-            "sidebar_first_run_guide_fact_label_recovery",
-            "sidebar_first_run_guide_footer"
-        ).forEach { name ->
-            assertTrue(
-                "the card must read R.string.$name through stringResource",
-                Regex("""stringResource\(\s*(?:id\s*=\s*)?R\.string\.$name\s*\)""")
-                    .containsMatchIn(source)
-            )
-        }
-    }
-
     /**
      * lint ConstantLocale: a `DateTimeFormatter` cached in a field keeps the Locale.getDefault()
      * from class-load time, while the user can change the system language during the process's
      * life. The HH:mm pattern must be built from the locale in effect for each call.
      */
     @Test
-    fun relativeTimeDoesNotFormatWithALocaleFrozenAtClassLoad() {
+    fun relativeTimeReadsTheFormatLocaleOnEachCall() {
         val cachedFormatters = UiCopy::class.java.declaredFields
             .filter { DateTimeFormatter::class.java.isAssignableFrom(it.type) }
         assertTrue(
             "UiCopy must not cache a DateTimeFormatter (found ${cachedFormatters.map { it.name }})",
             cachedFormatters.isEmpty()
         )
-        val source = File("src/main/java/io/github/lionelsy/zoteroreader/ui/sidebar/UiCopy.kt")
-            .readText()
-            .replace("\r\n", "\n")
-        assertTrue(
-            "the HH:mm formatter must read Locale.getDefault(...) when it is created",
-            Regex("""DateTimeFormatter\.ofPattern\(\s*"HH:mm"\s*,\s*Locale\.getDefault\(""")
-                .containsMatchIn(source)
-        )
+        val original = Locale.getDefault(Locale.Category.FORMAT)
+        try {
+            Locale.setDefault(Locale.Category.FORMAT, Locale.US)
+            val firstCall = UiCopy.timeOfDayFormat()
+            Locale.setDefault(Locale.Category.FORMAT, Locale.FRANCE)
+            val secondCall = UiCopy.timeOfDayFormat()
+            assertEquals(
+                "the time-of-day formatter reads Locale.getDefault(FORMAT) when it is created",
+                Locale.US,
+                firstCall.locale
+            )
+            assertEquals(
+                "a changed FORMAT locale reaches the next call instead of a frozen formatter",
+                Locale.FRANCE,
+                secondCall.locale
+            )
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, original)
+        }
     }
 
     @Test

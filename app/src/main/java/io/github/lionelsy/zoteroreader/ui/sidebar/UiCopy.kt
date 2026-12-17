@@ -245,7 +245,7 @@ object UiCopy {
      * lint's ConstantLocale flags a [Locale.getDefault] captured at class-load time, and such a
      * formatter would keep a locale the user has since changed.
      */
-    private fun timeOfDayFormat(): DateTimeFormatter =
+    internal fun timeOfDayFormat(): DateTimeFormatter =
         DateTimeFormatter.ofPattern("HH:mm", Locale.getDefault(Locale.Category.FORMAT))
 
     /**

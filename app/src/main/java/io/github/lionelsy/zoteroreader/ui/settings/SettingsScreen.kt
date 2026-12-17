@@ -208,7 +208,7 @@ private val CACHE_LIMIT_OPTIONS = listOf(
 // Width models for the English layout fixes below.
 //
 // Compose measures text at runtime; these decisions take the measured widths as floats so the
-// same rule can be exercised on the JVM (SettingsWidthModelTest). Each constant mirrors a
+// same rule can be exercised on the JVM (SettingsWidthDecisionTest). Each constant mirrors a
 // composable's padding exactly; changing the composable means changing the constant.
 // ---------------------------------------------------------------------------------------------
 
