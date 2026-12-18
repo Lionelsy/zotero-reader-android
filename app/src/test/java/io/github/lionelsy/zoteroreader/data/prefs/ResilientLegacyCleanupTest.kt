@@ -490,9 +490,9 @@ class ResilientLegacyCleanupTest {
         assertFalse("the new wipe key is untouched", h.general.getBoolean(h.newKey, false))
         assertTrue(
             "no write may touch KEY or NEW_CONTAINER_WIPE_KEY",
-            h.general.durableWrites.all { it.startsWith("$h.cleanupKey=") }
+            h.general.durableWrites.all { it.startsWith("${h.cleanupKey}=") }
         )
-        val writeIndex = h.events.indexOf("durable:$h.cleanupKey=true")
+        val writeIndex = h.events.indexOf("durable:${h.cleanupKey}=true")
         val deleteIndex = h.events.indexOf("destroyer")
         assertTrue(
             "the cleanup record must be written before the legacy destroyer runs",
@@ -517,7 +517,7 @@ class ResilientLegacyCleanupTest {
         assertEquals(listOf(5L), h.sleeps)
         assertTrue(
             "no write may touch KEY or NEW_CONTAINER_WIPE_KEY",
-            h.general.durableWrites.all { it.startsWith("$h.cleanupKey=") }
+            h.general.durableWrites.all { it.startsWith("${h.cleanupKey}=") }
         )
 
         h.destroyOutcome = { ContainerDestruction(filesGone = true, keyDeleted = true) }
@@ -548,7 +548,7 @@ class ResilientLegacyCleanupTest {
         assertFalse(h.general.getBoolean(h.newKey, false))
         assertTrue(
             "no write may touch KEY or NEW_CONTAINER_WIPE_KEY",
-            h.general.durableWrites.all { it.startsWith("$h.cleanupKey=") }
+            h.general.durableWrites.all { it.startsWith("${h.cleanupKey}=") }
         )
     }
 
