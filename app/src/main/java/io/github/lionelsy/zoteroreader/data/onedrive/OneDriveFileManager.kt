@@ -3690,12 +3690,14 @@ class OneDriveFileManager internal constructor(
 
     /**
      * Contract §6.3: `files/pdf_cache/<KEY>/` is the only place a cached copy may be reused from.
-     * Paths are canonical (`ensureWithinDirectory` output), so a symlink can never masquerade as
-     * belonging to this attachment's key directory.
+     * The key directory must resolve to its own lexical path without a symlink, matching
+     * `inspectCachedCandidate`; otherwise a symlinked key directory would make another key's file
+     * look like this attachment's and deletion could destroy that other attachment's data. Both
+     * [file] callers pass canonical paths (`ensureWithinDirectory` output).
      */
     private fun isInsideAttachmentKeyDir(safeKey: String, file: File): Boolean {
         val keyDir = runCatching {
-            OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+            OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
         }.getOrNull() ?: return false
         return file.path == keyDir.path || file.path.startsWith(keyDir.path + File.separator)
     }
