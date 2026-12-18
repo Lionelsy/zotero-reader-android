@@ -62,14 +62,15 @@ class ResilientLegacyCleanupTest {
     // Fakes
     // ---------------------------------------------------------------------------------------
 
-    private class HealthyDiskStore(override val strings: AppStrings) : SecretStore {
+    private class HealthyDiskStore(
+        override val strings: AppStrings,
+        override val isHardwareBackedPersistent: Boolean = true
+    ) : SecretStore {
         val values = HashMap<String, String>()
         val longs = HashMap<String, Long>()
 
         var clearCalls: Int = 0
         var credentialRemovalCalls: Int = 0
-
-        override val isHardwareBackedPersistent: Boolean = true
 
         override fun getString(key: String): String? = values[key]
 
@@ -125,8 +126,8 @@ class ResilientLegacyCleanupTest {
         }
     }
 
-    private class Harness(strings: AppStrings) {
-        val disk = HealthyDiskStore(strings)
+    private class Harness(strings: AppStrings, persistent: Boolean = true) {
+        val disk = HealthyDiskStore(strings, persistent)
         val deleteCalls = mutableListOf<String>()
         val resilient = ResilientSecretStore(
             delegate = disk,
@@ -205,12 +206,14 @@ class ResilientLegacyCleanupTest {
 
     private fun recordedAttempt(
         residual: Boolean = true,
-        retryRecorded: Boolean = true
+        retryRecorded: Boolean = true,
+        destroyedReadable: Boolean = !residual
     ): Any = SecretMigrationBridge.legacyCleanupAttempt(
         attempted = true,
         outcome = if (residual) survived() else destroyed(),
         residualReadable = residual,
-        retryRecorded = retryRecorded
+        retryRecorded = retryRecorded,
+        destroyedReadableContainer = destroyedReadable
     )
 
     // ---------------------------------------------------------------------------------------
@@ -429,6 +432,164 @@ class ResilientLegacyCleanupTest {
         assertEquals(CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED, unrecorded)
         assertTrue(h.resilient.runtimeFailureError.orEmpty().contains(unrecordedNote()))
         assertNoSecretMaterial(h.resilient.runtimeFailureError)
+    }
+
+    @Test
+    fun signOutOnMemoryOnlyStoreReportsSavedCredentialsClearedWhenHookDestroysReadableLegacyContainer() {
+        val h = Harness(strings, persistent = false)
+        h.seedOneDriveSession()
+        h.hook.behavior = { recordedAttempt(residual = false, retryRecorded = true) }
+
+        val removal = h.prefs.signOutOneDriveSession()
+
+        assertEquals(
+            "the sign-out destroyed a readable legacy container while holding memory only",
+            CredentialRemoval.SAVED_CREDENTIALS_CLEARED,
+            removal
+        )
+        assertNull("the active session is removed from memory", h.prefs.oneDriveAccessToken)
+        assertNull(h.prefs.oneDriveRefreshToken)
+        assertFalse("nothing readable is left behind", h.prefs.savedSecretsMaySurviveWipe)
+        assertTrue(h.prefs.wipeRetryIsRecorded)
+        assertNull("a cleared outcome is a notice, not a storage error", h.prefs.secureStorageError)
+        assertEquals("the cleanup hook ran once", 1, h.hook.calls)
+        assertTrue(
+            "the active container is not destroyed for a legacy cleanup",
+            h.deleteCalls.isEmpty()
+        )
+    }
+
+    @Test
+    fun signOutOnMemoryOnlyStoreReportsNothingPersistedWhenLegacyCleanupIsANoOp() {
+        val h = Harness(strings, persistent = false)
+        h.seedOneDriveSession()
+        h.hook.behavior = {
+            SecretMigrationBridge.legacyCleanupAttempt(
+                attempted = false,
+                outcome = null,
+                residualReadable = false,
+                retryRecorded = true,
+                destroyedReadableContainer = false
+            )
+        }
+
+        val removal = h.prefs.signOutOneDriveSession()
+
+        assertEquals(
+            "no readable container existed before or after, so nothing changed on disk",
+            CredentialRemoval.NOTHING_PERSISTED,
+            removal
+        )
+        assertNull(h.prefs.oneDriveAccessToken)
+        assertFalse(h.prefs.savedSecretsMaySurviveWipe)
+        assertNull(h.prefs.secureStorageError)
+        assertEquals(1, h.hook.calls)
+    }
+
+    @Test
+    fun memoryOnlySignOutDestroysReadableLegacyContainerThroughCoordinatorAndReportsCleared() {
+        val events = mutableListOf<String>()
+        val general = CoordinatorGeneralStore(events)
+        val cleanupKey = SecretMigrationBridge.legacyCleanupKey()
+        var artifactsPresent = true
+        var destroyCalls = 0
+        val coordinator = SecretMigrationBridge.createCoordinator(
+            generalStore = general,
+            destroyLegacyContainer = {
+                destroyCalls++
+                artifactsPresent = false
+                ContainerDestruction(filesGone = true, keyDeleted = true)
+            },
+            legacyArtifactsPresent = { artifactsPresent },
+            delaysMs = emptyList(),
+            sleep = {},
+            onRetry = {}
+        )
+        val resilient = ResilientSecretStore(
+            delegate = InMemorySecretStore(strings),
+            deleteDiskContainer = { ContainerDestruction(filesGone = true, keyDeleted = true) }
+        )
+        SecretMigrationBridge.attachLegacyCleanupHook(resilient, coordinator)
+        val prefs = AppPreferences.createForTesting(
+            secretStore = resilient,
+            generalStore = InMemoryGeneralPrefsStore(),
+            strings = strings
+        )
+        prefs.oneDriveAccessToken = accessTokenValue
+        prefs.oneDriveRefreshToken = refreshTokenValue
+        prefs.oneDriveAccountEmail = emailValue
+
+        val first = prefs.signOutOneDriveSession()
+
+        assertEquals(
+            "the sign-out destroyed a readable legacy container while holding memory only",
+            CredentialRemoval.SAVED_CREDENTIALS_CLEARED,
+            first
+        )
+        assertFalse("nothing readable is left behind", prefs.savedSecretsMaySurviveWipe)
+        assertTrue(prefs.wipeRetryIsRecorded)
+        assertNull("a cleared outcome is a notice, not a storage error", prefs.secureStorageError)
+        assertNull(prefs.oneDriveAccessToken)
+        assertNull(prefs.oneDriveRefreshToken)
+        assertEquals(1, destroyCalls)
+        assertFalse(
+            "the cleanup record is cleared after success",
+            general.getBoolean(cleanupKey, false)
+        )
+        assertNoSecretMaterial(prefs.secureStorageError)
+
+        val second = prefs.signOutOneDriveSession()
+
+        assertEquals(
+            "once the legacy container is gone this is an ordinary memory-only sign-out",
+            CredentialRemoval.NOTHING_PERSISTED,
+            second
+        )
+        assertEquals("nothing is left to destroy on a second sign-out", 1, destroyCalls)
+    }
+
+    @Test
+    fun memoryOnlySignOutWithOnlyAStaleCleanupRecordReportsNothingPersisted() {
+        val events = mutableListOf<String>()
+        val general = CoordinatorGeneralStore(events)
+        val cleanupKey = SecretMigrationBridge.legacyCleanupKey()
+        general.seedBoolean(cleanupKey, true)
+        var destroyCalls = 0
+        val coordinator = SecretMigrationBridge.createCoordinator(
+            generalStore = general,
+            destroyLegacyContainer = {
+                destroyCalls++
+                ContainerDestruction(filesGone = true, keyDeleted = true)
+            },
+            legacyArtifactsPresent = { false },
+            delaysMs = emptyList(),
+            sleep = {},
+            onRetry = {}
+        )
+        val resilient = ResilientSecretStore(
+            delegate = InMemorySecretStore(strings),
+            deleteDiskContainer = { ContainerDestruction(filesGone = true, keyDeleted = true) }
+        )
+        SecretMigrationBridge.attachLegacyCleanupHook(resilient, coordinator)
+        val prefs = AppPreferences.createForTesting(
+            secretStore = resilient,
+            generalStore = InMemoryGeneralPrefsStore(),
+            strings = strings
+        )
+        prefs.oneDriveAccessToken = accessTokenValue
+
+        val removal = prefs.signOutOneDriveSession()
+
+        assertEquals(
+            "a stale record with no readable legacy container cleared nothing",
+            CredentialRemoval.NOTHING_PERSISTED,
+            removal
+        )
+        assertEquals("the recorded cleanup is still finished", 1, destroyCalls)
+        assertFalse("the stale cleanup record is cleared", general.getBoolean(cleanupKey, false))
+        assertFalse(prefs.savedSecretsMaySurviveWipe)
+        assertNull(prefs.secureStorageError)
+        assertNull(prefs.oneDriveAccessToken)
     }
 
     // ---------------------------------------------------------------------------------------

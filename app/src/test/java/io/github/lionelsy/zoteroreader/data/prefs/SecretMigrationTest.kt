@@ -58,6 +58,7 @@ class SecretMigrationTest {
 
         var refuseDurable: (String, Boolean) -> Boolean = { _, _ -> false }
         var durableThrows: (String, Boolean) -> Boolean = { _, _ -> false }
+        var getBooleanThrows: (String) -> Boolean = { false }
 
         fun seedBoolean(key: String, value: Boolean) {
             booleans[key] = value
@@ -75,8 +76,10 @@ class SecretMigrationTest {
             longs[key] = value
         }
 
-        override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
-            booleans[key] ?: defaultValue
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean {
+            if (getBooleanThrows(key)) throw IllegalStateException("general preferences read failed")
+            return booleans[key] ?: defaultValue
+        }
 
         override fun putBoolean(key: String, value: Boolean) {
             events += "queued:$key=$value"
@@ -821,6 +824,75 @@ class SecretMigrationTest {
         assertTrue("the legacy container stays intact", h.reader.existsResult)
         assertFalse(h.general.getBoolean(h.markerKey, false))
         assertSanitized(result)
+    }
+
+    @Test
+    fun markerReadFailureKeepsTheVerifiedNewContainerAndLegacyIntact() {
+        val newerValues: Map<String, SecretEntry> = mapOf(
+            "zotero_api_key" to SecretEntry.Text("newer-api-key-SecretValue"),
+            "onedrive_refresh_token" to SecretEntry.Text("newer-refresh-SecretValue")
+        )
+        val h = Harness(targetPresent = true, targetStored = newerValues, marker = true)
+        h.general.getBooleanThrows = { it == h.markerKey }
+
+        val result = h.migrate()
+
+        assertEquals("TRANSIENT_FAILURE", SecretMigrationBridge.statusName(result))
+        assertEquals("the verified new container keeps its newer values", newerValues, h.target.stored)
+        assertEquals("nothing is written over the verified new container", 0, h.target.writeCalls)
+        assertEquals("the verified new container is not read or rolled back", 0, h.target.readCalls)
+        assertEquals(0, h.target.deleteCalls)
+        assertEquals("legacy entries are not read on a marker read failure", 0, h.reader.readCalls)
+        assertEquals("legacy cleanup must not run", 0, h.destroyer.calls)
+        assertTrue("the legacy container stays intact", h.reader.existsResult)
+        assertTrue("no marker may be written", h.events.none { it.startsWith("durable:") })
+        h.general.getBooleanThrows = { false }
+        assertTrue("the durable marker value is unchanged", h.general.getBoolean(h.markerKey, false))
+        assertFalse(SecretMigrationBridge.verifiedMarkerSet(result))
+        assertSanitized(result)
+        assertSanitizedMessages(h)
+    }
+
+    @Test
+    fun markerReadFailureBeforeFirstMigrationDoesNotOverwriteTheNewContainer() {
+        val existing: Map<String, SecretEntry> =
+            mapOf("zotero_api_key" to SecretEntry.Text("existing-new-SecretValue"))
+        val h = Harness(targetPresent = true, targetStored = existing, marker = false)
+        h.general.getBooleanThrows = { it == h.markerKey }
+
+        val result = h.migrate()
+
+        assertEquals("TRANSIENT_FAILURE", SecretMigrationBridge.statusName(result))
+        assertEquals("existing new-container values are not replaced by legacy values", existing, h.target.stored)
+        assertEquals("no target write may happen when the marker cannot be read", 0, h.target.writeCalls)
+        assertEquals(0, h.target.readCalls)
+        assertEquals(0, h.target.deleteCalls)
+        assertEquals(0, h.reader.readCalls)
+        assertEquals(0, h.destroyer.calls)
+        assertTrue("the legacy container stays intact", h.reader.existsResult)
+        assertTrue("no marker may be written", h.events.none { it.startsWith("durable:") })
+        h.general.getBooleanThrows = { false }
+        assertFalse(h.general.getBoolean(h.markerKey, false))
+        assertFalse(SecretMigrationBridge.verifiedMarkerSet(result))
+        assertSanitized(result)
+        assertSanitizedMessages(h)
+    }
+
+    @Test
+    fun markerReadFailureWithNoLegacyReturnsTransientWithoutWritingTheMarker() {
+        val h = Harness(legacyExists = false)
+        h.general.getBooleanThrows = { it == h.markerKey }
+
+        val result = h.migrate()
+
+        assertEquals("TRANSIENT_FAILURE", SecretMigrationBridge.statusName(result))
+        assertTrue("no marker may be written", h.events.none { it.startsWith("durable:") })
+        assertEquals(0, h.target.writeCalls)
+        assertEquals(0, h.reader.readCalls)
+        assertEquals(0, h.destroyer.calls)
+        assertFalse(SecretMigrationBridge.verifiedMarkerSet(result))
+        assertSanitized(result)
+        assertSanitizedMessages(h)
     }
 
     // ---------------------------------------------------------------------------------------

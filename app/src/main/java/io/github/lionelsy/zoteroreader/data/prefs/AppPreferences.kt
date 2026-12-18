@@ -190,7 +190,12 @@ internal data class LegacyCleanupAttempt(
     val attempted: Boolean,
     val outcome: ContainerDestruction?,
     val residualReadable: Boolean,
-    val retryRecorded: Boolean
+    val retryRecorded: Boolean,
+    /**
+     * True when readable legacy artifacts were present before the attempt and none remain after it.
+     */
+    val destroyedReadableContainer: Boolean =
+        attempted && !residualReadable && outcome?.secretsGone == true
 )
 
 /**
@@ -690,6 +695,13 @@ internal class ResilientSecretStore(
                         attempt.retryRecorded -> CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND
                         else -> CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED
                     }
+                } else if (
+                    activeOutcome == CredentialRemoval.NOTHING_PERSISTED &&
+                    attempt.destroyedReadableContainer
+                ) {
+                    // The active store changed nothing, but this call destroyed a readable
+                    // container of an earlier launch: every saved credential is gone now.
+                    CredentialRemoval.SAVED_CREDENTIALS_CLEARED
                 } else {
                     activeOutcome
                 }

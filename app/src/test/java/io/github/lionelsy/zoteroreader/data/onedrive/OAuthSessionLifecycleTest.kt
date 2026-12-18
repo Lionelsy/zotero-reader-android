@@ -12,6 +12,8 @@ import io.github.lionelsy.zoteroreader.data.prefs.CredentialRemoval
 import io.github.lionelsy.zoteroreader.data.prefs.GeneralPrefsStore
 import io.github.lionelsy.zoteroreader.data.prefs.InMemorySecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.LegacyCleanupAttempt
+import io.github.lionelsy.zoteroreader.data.prefs.LegacySecretCleanupHook
 import io.github.lionelsy.zoteroreader.data.prefs.ResilientSecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.prefs.SecretStore
@@ -1527,6 +1529,36 @@ class OAuthSessionLifecycleTest {
 
         assertEquals(OneDriveSignOut.SAVED_CREDENTIALS_CLEARED, outcome)
         assertFalse("the user is told, and the store really did stop persisting", preferences.isSecureStorageAvailable)
+        assertFalse(manager.accountState.value.isSignedIn)
+    }
+
+    @Test
+    fun signOutForGood_saysSavedCredentialsAreGone_whenMemoryOnlySignOutDestroysReadableLegacyContainer() = runBlocking {
+        val store = ResilientSecretStore(
+            delegate = InMemorySecretStore(strings),
+            deleteDiskContainer = { ContainerDestruction(filesGone = true, keyDeleted = true) }
+        )
+        store.legacyCleanupHook = object : LegacySecretCleanupHook {
+            override fun retryForUserAction(): LegacyCleanupAttempt = LegacyCleanupAttempt(
+                attempted = true,
+                outcome = ContainerDestruction(filesGone = true, keyDeleted = true),
+                residualReadable = false,
+                retryRecorded = true,
+                destroyedReadableContainer = true
+            )
+        }
+        val (preferences, manager) = managerOver(store)
+        signInLocally(preferences)
+
+        val outcome = manager.signOutForGood()
+
+        assertEquals(
+            "the Zotero Key and other saved credentials in the legacy container are gone too",
+            OneDriveSignOut.SAVED_CREDENTIALS_CLEARED,
+            outcome
+        )
+        assertNull(preferences.oneDriveRefreshToken)
+        assertFalse("nothing readable is left behind", preferences.savedSecretsMaySurviveWipe)
         assertFalse(manager.accountState.value.isSignedIn)
     }
 

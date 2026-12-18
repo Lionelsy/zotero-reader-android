@@ -417,17 +417,35 @@ internal class LegacySecretMigration(
             )
         }
         if (!legacyExists) {
-            val markerAlreadySet = readMarker()
-            val markerSet = if (markerAlreadySet) true else writeMarker(true)
-            return LegacyMigrationResult(
-                status = LegacyMigrationStatus.NO_LEGACY,
-                migratedEntryCount = 0,
-                verifiedMarkerSet = markerSet
-            )
+            return when (val marker = readMarker()) {
+                is MarkerRead.Failed -> LegacyMigrationResult(
+                    status = LegacyMigrationStatus.TRANSIENT_FAILURE,
+                    errorType = marker.error.javaClass.simpleName.ifBlank { "Exception" },
+                    verifiedMarkerSet = false
+                )
+                is MarkerRead.Value -> {
+                    val markerAlreadySet = marker.verified
+                    val markerSet = if (markerAlreadySet) true else writeMarker(true)
+                    LegacyMigrationResult(
+                        status = LegacyMigrationStatus.NO_LEGACY,
+                        migratedEntryCount = 0,
+                        verifiedMarkerSet = markerSet
+                    )
+                }
+            }
         }
 
-        // 4. Decide between the committed new container and a fresh migration.
-        val verified = readMarker()
+        // 4. Decide between the committed new container and a fresh migration. A marker that
+        // cannot be read is treated as a transient failure: guessing "unverified" would let old
+        // values overwrite the committed new container.
+        val marker = when (val read = readMarker()) {
+            is MarkerRead.Failed -> return LegacyMigrationResult(
+                status = LegacyMigrationStatus.TRANSIENT_FAILURE,
+                errorType = read.error.javaClass.simpleName.ifBlank { "Exception" },
+                verifiedMarkerSet = false
+            )
+            is MarkerRead.Value -> read
+        }
         val targetExists = try {
             target.exists()
         } catch (t: Throwable) {
@@ -439,7 +457,7 @@ internal class LegacySecretMigration(
             )
         }
 
-        if (verified) {
+        if (marker.verified) {
             return handleVerifiedExisting(targetExists)
         }
         return handleUnverifiedMigration(targetExists)
@@ -690,12 +708,17 @@ internal class LegacySecretMigration(
         )
     }
 
-    private fun readMarker(): Boolean {
+    private sealed interface MarkerRead {
+        data class Value(val verified: Boolean) : MarkerRead
+        data class Failed(val error: Throwable) : MarkerRead
+    }
+
+    private fun readMarker(): MarkerRead {
         return try {
-            generalStore.getBoolean(SECRET_STORE_V2_VERIFIED_KEY, false)
+            MarkerRead.Value(generalStore.getBoolean(SECRET_STORE_V2_VERIFIED_KEY, false))
         } catch (t: Throwable) {
             report(recordNonFatal, t)
-            false
+            MarkerRead.Failed(t)
         }
     }
 
@@ -741,12 +764,14 @@ internal class LegacySecretCleanupCoordinator(
     )
 
     override fun retryForUserAction(): LegacyCleanupAttempt {
-        if (!cleanupWipe.isRecorded && !legacyArtifactsPresent()) {
+        val artifactsPresent = legacyArtifactsPresent()
+        if (!cleanupWipe.isRecorded && !artifactsPresent) {
             return LegacyCleanupAttempt(
                 attempted = false,
                 outcome = null,
                 residualReadable = false,
-                retryRecorded = true
+                retryRecorded = true,
+                destroyedReadableContainer = false
             )
         }
         var last: ContainerDestruction? = null
@@ -773,11 +798,13 @@ internal class LegacySecretCleanupCoordinator(
             }
         }
         val outcome = last
+        val residualReadable = outcome?.let { !it.secretsGone } ?: true
         return LegacyCleanupAttempt(
             attempted = true,
             outcome = outcome,
-            residualReadable = outcome?.let { !it.secretsGone } ?: true,
-            retryRecorded = outcome?.record != WipeRecord.UNRECORDED
+            residualReadable = residualReadable,
+            retryRecorded = outcome?.record != WipeRecord.UNRECORDED,
+            destroyedReadableContainer = artifactsPresent && !residualReadable
         )
     }
 }

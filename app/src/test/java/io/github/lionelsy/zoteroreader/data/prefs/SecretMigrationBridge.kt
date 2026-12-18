@@ -31,7 +31,8 @@ import java.lang.reflect.WildcardType
  *        legacyCleanup, newActiveWipeRecorded, generalStore, delaysMs, sleep, onRetry,
  *        recordNonFatal)` with `migrate()` and `SECRET_STORE_V2_VERIFIED_KEY`
  *      `LegacySecretCleanupCoordinator` implementing `LegacySecretCleanupHook` with
- *        `LegacyCleanupAttempt(attempted, outcome, residualReadable, retryRecorded)`
+ *        `LegacyCleanupAttempt(attempted, outcome, residualReadable, retryRecorded,
+ *        destroyedReadableContainer)`
  *  - `ResilientSecretStore.legacyCleanupHook` property.
  */
 internal object SecretMigrationBridge {
@@ -459,14 +460,23 @@ internal object SecretMigrationBridge {
         attempted: Boolean,
         outcome: ContainerDestruction?,
         residualReadable: Boolean,
-        retryRecorded: Boolean
+        retryRecorded: Boolean,
+        destroyedReadableContainer: Boolean =
+            attempted && !residualReadable && outcome?.secretsGone == true
     ): Any {
         val cls = productionClass("LegacyCleanupAttempt")
-        val args = arrayOf<Any?>(attempted, outcome, residualReadable, retryRecorded)
+        val args = arrayOf<Any?>(
+            attempted,
+            outcome,
+            residualReadable,
+            retryRecorded,
+            destroyedReadableContainer
+        )
         val constructor = cls.declaredConstructors.firstOrNull { ctor ->
             !ctor.isSynthetic && accepts(ctor.parameterTypes, args)
         } ?: throw AssertionError(
-            "LegacyCleanupAttempt(attempted, outcome, residualReadable, retryRecorded) constructor is not implemented yet"
+            "LegacyCleanupAttempt(attempted, outcome, residualReadable, retryRecorded, " +
+                "destroyedReadableContainer) constructor is not implemented yet"
         )
         constructor.isAccessible = true
         return unwrapInvocation { constructor.newInstance(*args) }
@@ -523,6 +533,10 @@ internal object SecretMigrationBridge {
     fun attemptRetryRecorded(attempt: Any): Boolean =
         readProperty(attempt, "retryRecorded") as? Boolean
             ?: throw AssertionError("LegacyCleanupAttempt.retryRecorded is not a Boolean")
+
+    fun attemptDestroyedReadableContainer(attempt: Any): Boolean =
+        readProperty(attempt, "destroyedReadableContainer") as? Boolean
+            ?: throw AssertionError("LegacyCleanupAttempt.destroyedReadableContainer is not a Boolean")
 
     // ---- LegacySecretCleanupCoordinator ----
 
