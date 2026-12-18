@@ -165,12 +165,18 @@ fun NoteWebView(
     val imageRevision by imageRevisionFlow.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
     var refreshTick by remember { mutableStateOf(0L) }
+    val latestHtmlContent = rememberUpdatedState(htmlContent)
+    val latestHasImageService = rememberUpdatedState(effectiveImageService != null)
     DisposableEffect(lifecycleOwner) {
         var sawInitialResume = false
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 if (sawInitialResume) {
-                    refreshTick += 1L
+                    refreshTick = nextNoteImageRefreshTick(
+                        currentTick = refreshTick,
+                        rawHtml = latestHtmlContent.value,
+                        hasImageService = latestHasImageService.value
+                    )
                 } else {
                     sawInitialResume = true
                 }
@@ -885,14 +891,52 @@ internal fun normalizeNoteLanguageTag(raw: String?): String? {
 
 private fun noteLanguageSample(html: String): String {
     if (html.isEmpty()) return ""
-    val sample = if (html.length > MAX_NOTE_LANGUAGE_SAMPLE_CHARS) {
-        html.take(MAX_NOTE_LANGUAGE_SAMPLE_CHARS)
-    } else {
-        html
+    // Walk the markup instead of slicing then regex-stripping it: a large inlined image data URI
+    // can span the sample boundary, and tags/attributes (including base64 payloads) are ASCII that
+    // would otherwise count as Latin letters in an entirely Chinese note. Tags are skipped whole
+    // and only up to the sample budget of visible text is read.
+    val sample = StringBuilder(minOf(html.length, MAX_NOTE_LANGUAGE_SAMPLE_CHARS))
+    var index = 0
+    val length = html.length
+    while (index < length && sample.length < MAX_NOTE_LANGUAGE_SAMPLE_CHARS) {
+        val tagStart = html.indexOf('<', index)
+        if (tagStart < 0) {
+            appendBoundedLanguageText(sample, html, index, length)
+            break
+        }
+        if (tagStart > index) {
+            appendBoundedLanguageText(sample, html, index, tagStart)
+            if (sample.length >= MAX_NOTE_LANGUAGE_SAMPLE_CHARS) break
+        }
+        val follower = html.getOrNull(tagStart + 1)
+        val looksLikeTag = follower != null &&
+            (follower == '/' ||
+                follower == '!' ||
+                follower == '?' ||
+                follower in 'A'..'Z' ||
+                follower in 'a'..'z')
+        if (!looksLikeTag) {
+            index = tagStart + 1
+            continue
+        }
+        val tagEnd = html.indexOf('>', tagStart + 1)
+        if (tagEnd < 0) break
+        sample.append(' ')
+        index = tagEnd + 1
     }
-    // Tags and attributes are ASCII and would otherwise count as Latin letters in a note that is
-    // entirely Chinese. Decode entities so `&#20013;` still counts as Han.
-    return decodeMinimalEntities(sample.replace(HTML_TAG_STRIP_REGEX, " "))
+    // Decode entities so `&#20013;` still counts as Han.
+    return decodeMinimalEntities(sample.toString())
+}
+
+private fun appendBoundedLanguageText(
+    out: StringBuilder,
+    source: String,
+    start: Int,
+    end: Int
+) {
+    val remaining = MAX_NOTE_LANGUAGE_SAMPLE_CHARS - out.length
+    if (remaining <= 0) return
+    out.append(source, start, minOf(end, start + remaining))
 }
 
 private class NoteScriptCounts(

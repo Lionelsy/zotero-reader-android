@@ -447,6 +447,54 @@ class NoteInlineImageRenderTest {
     }
 
     @Test
+    fun largeUnkeyedInlinedDataUriDoesNotFlipDocumentLanguage() {
+        val largePng = pngBytes(1, 1, ByteArray(40_000))
+        val dataUri = "data:image/png;base64," + Base64.getEncoder().encodeToString(largePng)
+
+        val html = """<p>中文正文内容。</p><img alt="chart" src="$dataUri">"""
+        val document = buildEditorialNoteHtml(
+            rawHtml = html,
+            isDarkTheme = false,
+            isCompactPreview = false,
+            usePaperBackground = true,
+            systemLocale = Locale.US,
+            strings = strings
+        )
+        assertTrue(document.contains("<html lang=\"zh-CN\">"))
+        assertTrue(document.contains("src=\"$dataUri\""))
+
+        // A huge unkeyed data URI that leads the note must not hide the Chinese prose after it.
+        val leadingHtml = """<img alt="chart" src="$dataUri"><p>中文正文内容。</p>"""
+        val leadingDocument = buildEditorialNoteHtml(
+            rawHtml = leadingHtml,
+            isDarkTheme = false,
+            isCompactPreview = false,
+            usePaperBackground = true,
+            systemLocale = Locale.US,
+            strings = strings
+        )
+        assertTrue(leadingDocument.contains("<html lang=\"zh-CN\">"))
+        assertTrue(leadingDocument.contains("src=\"$dataUri\""))
+
+        // When a keyed image switches language detection to the sanitized raw HTML, an unkeyed
+        // large data URI in the same note must not flip the language either.
+        val mixedHtml =
+            """<p>中文正文内容。</p><img alt="chart" src="$dataUri"><img data-attachment-key="LANGKEY1">"""
+        val mixedDocument = buildEditorialNoteHtml(
+            rawHtml = mixedHtml,
+            isDarkTheme = false,
+            isCompactPreview = false,
+            usePaperBackground = true,
+            systemLocale = Locale.US,
+            strings = strings,
+            inlineImages = mapOf("LANGKEY1" to available("LANGKEY1", pngBytes(1, 1)))
+        )
+        assertTrue(mixedDocument.contains("<html lang=\"zh-CN\">"))
+        assertTrue(mixedDocument.contains("src=\"data:image/png;base64,"))
+        assertTrue(mixedDocument.contains("data-attachment-key=\"LANGKEY1\""))
+    }
+
+    @Test
     fun unavailableAndOversizedFallbackCopyExistsInChineseAndEnglish() {
         val zh = strings.stringByName()
         val en = english.stringByName()

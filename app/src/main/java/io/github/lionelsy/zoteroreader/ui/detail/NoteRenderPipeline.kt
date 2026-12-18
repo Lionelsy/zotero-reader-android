@@ -222,6 +222,22 @@ internal data class NoteImageStateIdentity(
 )
 
 /**
+ * Next foreground refresh tick for [NoteImageStateIdentity]. Resuming with a note body that has
+ * no keyed image references (or without an available image service) keeps the identity unchanged,
+ * so the render session is not cleared and an image-less note neither reloads nor loses its
+ * WebView scroll position on every return to the foreground.
+ */
+internal fun nextNoteImageRefreshTick(
+    currentTick: Long,
+    rawHtml: String,
+    hasImageService: Boolean
+): Long = if (hasImageService && noteRawHtmlMayReferenceImages(rawHtml)) {
+    currentTick + 1L
+} else {
+    currentTick
+}
+
+/**
  * Per-composition owner of note image resolution tokens, the bounded rendered-document cache and
  * render coordination.
  *

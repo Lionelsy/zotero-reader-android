@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.nio.file.Files
 
 /** Upper bound for waiting on cooperative prefetch cancellation before a cache wipe. */
 const val DEFAULT_PREFETCH_QUIESCE_TIMEOUT_MS = 10_000L
@@ -413,20 +414,19 @@ class PdfCacheManager internal constructor(
             val existing = metadataStore.getAttachmentByKey(safeKey)
             var removedAny = false
 
+            val keyDir = runCatching {
+                OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
+            }.getOrNull()
+
             val recordedPath = existing?.localCachePath
             if (!recordedPath.isNullOrBlank()) {
-                val target = runCatching {
-                    OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(recordedPath))
-                }.getOrNull()
+                val target = resolveRealCacheFileUnderKeyDir(recordedPath, safeKey)
                 if (target != null && target.exists() && target.delete()) {
                     removedAny = true
                     PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, target.parentFile)
                 }
             }
 
-            val keyDir = runCatching {
-                OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
-            }.getOrNull()
             if (keyDir != null && keyDir.exists()) {
                 val deletedFiles = deleteRecursivelyCountingRegularFiles(keyDir)
                 if (deletedFiles > 0) {
@@ -533,9 +533,8 @@ class PdfCacheManager internal constructor(
             var deletedCount = 0
             for (rawPath in paths) {
                 if (rawPath.isBlank()) continue
-                val target = runCatching {
-                    OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(rawPath))
-                }.getOrNull() ?: continue
+                val keySegment = File(rawPath).parentFile?.name ?: continue
+                val target = resolveRealCacheFileUnderKeyDir(rawPath, keySegment) ?: continue
                 val mappedKey = keyByPath[target.path]
                 if (mappedKey != null) {
                     affectedKeys.add(mappedKey)
@@ -878,7 +877,20 @@ class PdfCacheManager internal constructor(
     private fun isReadableLocalFile(file: File?): Boolean =
         OneDriveFileManager.isReadableLocalFile(file)
 
+    private fun resolveRealCacheFileUnderKeyDir(rawPath: String, safeKey: String): File? {
+        val keyDir = runCatching {
+            OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
+        }.getOrNull() ?: return null
+        val rawFile = File(rawPath)
+        if (Files.isSymbolicLink(rawFile.toPath())) return null
+        val target = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(keyDir, rawFile)
+        }.getOrNull() ?: return null
+        return target.takeIf { it.path == File(keyDir, rawFile.name).path }
+    }
+
     private fun deleteRecursivelyCountingRegularFiles(target: File): Int {
+        if (Files.isSymbolicLink(target.toPath())) return 0
         var count = 0
         if (target.isDirectory) {
             target.listFiles()?.forEach { child ->

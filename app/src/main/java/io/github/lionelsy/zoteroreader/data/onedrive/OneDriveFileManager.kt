@@ -1148,6 +1148,9 @@ internal object PdfCacheEvictor {
             // Note: external preview copies live in non-hidden `external_preview/` so they ARE
             // accounted for in cache stats and evicted first by LRU.
             if (entry.name.startsWith(".")) continue
+            // A symlink can point at another key's directory or outside the cache root; never
+            // follow it while scanning or evicting.
+            if (Files.isSymbolicLink(entry.toPath())) continue
             if (entry.isDirectory) {
                 collectCachedFilesRecursive(entry, out)
             } else if (entry.isFile && !entry.name.endsWith(".part", ignoreCase = true)) {
@@ -1249,7 +1252,7 @@ internal object PdfCacheEvictor {
 
         // Clean up any legacy hidden `.external_preview` directory from older builds.
         val legacyHiddenPreview = File(cacheRootDir, ".external_preview")
-        if (legacyHiddenPreview.exists()) {
+        if (legacyHiddenPreview.exists() && !Files.isSymbolicLink(legacyHiddenPreview.toPath())) {
             runCatching { legacyHiddenPreview.deleteRecursively() }
         }
 
@@ -1262,6 +1265,7 @@ internal object PdfCacheEvictor {
             val path = att.localCachePath
             if (path.isNullOrBlank()) continue
             val file = File(path)
+            val canonical = runCatching { file.canonicalFile }.getOrNull() ?: continue
             val isInsideCache = runCatching {
                 OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, file)
             }.isSuccess
@@ -1272,7 +1276,17 @@ internal object PdfCacheEvictor {
             }
 
             if (file.exists() && file.isFile) {
-                val canonical = file.canonicalFile
+                val safeKey = runCatching {
+                    OneDrivePathEncoder.validateAttachmentKey(att.key)
+                }.getOrNull()
+                val insideOwnKeyDir = safeKey != null &&
+                    !Files.isSymbolicLink(file.toPath()) &&
+                    isInsideRealKeyDirectory(cacheRootDir, safeKey, canonical)
+                if (!insideOwnKeyDir) {
+                    // A symlinked key directory or file must never make another attachment's
+                    // (or an outside) file look evictable through this attachment's row.
+                    continue
+                }
                 trackedCanonicalPaths.add(canonical.path)
                 existingEntries.add(att to canonical)
             } else {
@@ -1339,6 +1353,13 @@ internal object PdfCacheEvictor {
             // A finished pass satisfies the gate; a cancelled/failed one must not look like a scan.
             if (completed) gate.recordScan() else gate.recordFailedScan()
         }
+    }
+
+    private fun isInsideRealKeyDirectory(cacheRootDir: File, safeKey: String, file: File): Boolean {
+        val keyDir = runCatching {
+            OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
+        }.getOrNull() ?: return false
+        return file.path == keyDir.path || file.path.startsWith(keyDir.path + File.separator)
     }
 
     fun pruneEmptyParentDir(cacheRootDir: File, parentDir: File?) {
@@ -2485,13 +2506,12 @@ class OneDriveFileManager internal constructor(
      */
     private fun cleanupOrphanPartFiles(safeKey: String, livePartFiles: Set<File>) {
         val keyDir = runCatching {
-            OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+            OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
         }.getOrNull() ?: return
-        if (!keyDir.isDirectory) return
         val livePaths = livePartFiles.mapTo(HashSet()) { it.absolutePath }
         val now = clock()
         keyDir.listFiles()?.forEach { file ->
-            if (!file.isFile) return@forEach
+            if (Files.isSymbolicLink(file.toPath()) || !file.isFile) return@forEach
             val live = file.absolutePath in livePaths
             // A freshly created staging file may belong to a download that started after our
             // snapshot; only reap leftovers old enough to be from a dead process.
@@ -2514,11 +2534,14 @@ class OneDriveFileManager internal constructor(
         for (entry in entries) {
             if (entry.name in liveKeys) continue
             runCatching {
-                val attachmentDir = OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, entry)
-                if (!attachmentDir.isDirectory) return@runCatching
+                val attachmentDir = OneDrivePathEncoder.canonicalKeyDirectory(
+                    cacheRootDir,
+                    entry.name
+                )
                 for (candidate in attachmentDir.listFiles().orEmpty()) {
                     runCatching {
-                        val file = OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, candidate)
+                        if (Files.isSymbolicLink(candidate.toPath())) return@runCatching
+                        val file = OneDrivePathEncoder.ensureWithinDirectory(attachmentDir, candidate)
                         if (!file.isFile) return@runCatching
                         if (!isOrphanPartFile(file.name, now - file.lastModified(), live = false)) {
                             return@runCatching

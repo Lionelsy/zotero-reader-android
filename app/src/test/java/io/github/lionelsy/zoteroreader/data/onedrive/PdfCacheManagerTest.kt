@@ -22,6 +22,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 
 class PdfCacheManagerTest {
 
@@ -477,6 +478,155 @@ class PdfCacheManagerTest {
         manager.cacheLimitProvider = { 10_000L }
         assertEquals(0, manager.evictIfNeeded())
         assertEquals("a reconciled missing pointer must invalidate image state", 2, files.invalidateCalls)
+    }
+
+    @Test
+    fun removeAttachmentCache_doesNotDeleteThroughSymlinkedKeyDirectory() = runBlocking {
+        val victimKey = "VICTIM01"
+        val otherDir = File(cacheDir, "OTHER001").apply { mkdirs() }
+        val otherBytes = "%PDF-1.7 other attachment".toByteArray()
+        val otherFile = File(otherDir, "Paper.pdf").apply { writeBytes(otherBytes) }
+        val linkedKeyDir = File(cacheDir, victimKey)
+        Files.createSymbolicLink(linkedKeyDir.toPath(), otherDir.toPath())
+        metadataStore.putAttachment(
+            AttachmentEntity(
+                key = victimKey,
+                parentItemKey = "ITEM_VICTIM",
+                filename = "Paper.pdf",
+                contentType = "application/pdf",
+                localCachePath = File(linkedKeyDir, "Paper.pdf").absolutePath,
+                cachedSizeBytes = otherBytes.size.toLong()
+            )
+        )
+
+        cacheManager.removeAttachmentCache(victimKey)
+
+        assertTrue("another attachment's file must survive", otherFile.exists())
+        assertEquals(
+            "another attachment's bytes must be untouched",
+            "%PDF-1.7 other attachment",
+            otherFile.readText()
+        )
+        assertTrue(
+            "the symlinked key directory itself must survive",
+            Files.isSymbolicLink(linkedKeyDir.toPath())
+        )
+
+        cacheManager.removeAttachmentCache(victimKey)
+        assertTrue("repeating the removal must not follow the symlink either", otherFile.exists())
+    }
+
+    @Test
+    fun clearAllCache_doesNotFollowSymlinkedDirectories() = runBlocking {
+        val realKeyDir = File(cacheDir, "REALKEY1").apply { mkdirs() }
+        val normalFile = File(realKeyDir, "Paper.pdf").apply { writeBytes(ByteArray(128)) }
+        val outsideDir = tempFolder.newFolder("outside_cache_target")
+        val outsideFile = File(outsideDir, "keep.pdf").apply { writeBytes(ByteArray(256)) }
+        val topLevelLink = File(cacheDir, "LINKED01")
+        Files.createSymbolicLink(topLevelLink.toPath(), outsideDir.toPath())
+        val nestedLink = File(realKeyDir, "nested")
+        Files.createSymbolicLink(nestedLink.toPath(), outsideDir.toPath())
+
+        val cleared = cacheManager.clearAllCache()
+
+        assertEquals("only the real cache file counts as cleared", 1, cleared)
+        assertFalse("regular cache files are still cleared", normalFile.exists())
+        assertTrue("a linked directory must not lead outside the cache", outsideFile.exists())
+        assertTrue(
+            "the top-level symlink itself must survive",
+            Files.isSymbolicLink(topLevelLink.toPath())
+        )
+        assertTrue(
+            "a nested symlink itself must survive",
+            Files.isSymbolicLink(nestedLink.toPath())
+        )
+    }
+
+    @Test
+    fun removeStaleCachePaths_doesNotDeleteThroughSymlinkedKeyDirectoryOrFile() = runBlocking {
+        val otherDir = File(cacheDir, "OTHER002").apply { mkdirs() }
+        val otherFile = File(otherDir, "Paper.pdf").apply { writeBytes(ByteArray(64)) }
+        val linkedKeyDir = File(cacheDir, "VICTIM02")
+        Files.createSymbolicLink(linkedKeyDir.toPath(), otherDir.toPath())
+
+        val viaLinkedDir = File(linkedKeyDir, "Paper.pdf").absolutePath
+        assertEquals(
+            "a path through a symlinked key directory must not be deleted",
+            0,
+            cacheManager.removeStaleCachePaths(listOf(viaLinkedDir))
+        )
+
+        val realKeyDir = File(cacheDir, "REALKEY2").apply { mkdirs() }
+        val linkedFile = File(realKeyDir, "Linked.pdf")
+        Files.createSymbolicLink(linkedFile.toPath(), otherFile.toPath())
+        assertEquals(
+            "a symlinked cache file must not delete its target",
+            0,
+            cacheManager.removeStaleCachePaths(listOf(linkedFile.absolutePath))
+        )
+
+        assertTrue("the other key's file must survive", otherFile.exists())
+        assertTrue(
+            "the symlinked key directory must survive",
+            Files.isSymbolicLink(linkedKeyDir.toPath())
+        )
+        assertTrue(
+            "the symlinked file must survive",
+            Files.isSymbolicLink(linkedFile.toPath())
+        )
+    }
+
+    @Test
+    fun evictionAndCacheScan_doNotFollowSymlinkedKeyDirectoryOrFiles() = runBlocking {
+        val otherDir = File(cacheDir, "OTHER003").apply { mkdirs() }
+        val otherFile = File(otherDir, "Paper.pdf").apply { writeBytes(ByteArray(512)) }
+        val linkedKeyDir = File(cacheDir, "VICTIM03")
+        Files.createSymbolicLink(linkedKeyDir.toPath(), otherDir.toPath())
+        metadataStore.putAttachment(
+            AttachmentEntity(
+                key = "VICTIM03",
+                parentItemKey = "ITEM_VICTIM3",
+                filename = "Paper.pdf",
+                contentType = "application/pdf",
+                localCachePath = File(linkedKeyDir, "Paper.pdf").absolutePath,
+                cachedSizeBytes = 512L,
+                lastOpenedAt = 1L
+            )
+        )
+        metadataStore.putAttachment(
+            AttachmentEntity(
+                key = "OTHER003",
+                parentItemKey = "ITEM_OTHER3",
+                filename = "Paper.pdf",
+                contentType = "application/pdf",
+                localCachePath = otherFile.absolutePath,
+                cachedSizeBytes = 512L,
+                lastOpenedAt = 2L
+            )
+        )
+        val realKeyDir = File(cacheDir, "REALKEY3").apply { mkdirs() }
+        val outsideFile = tempFolder.newFile("outside_link_target.pdf")
+            .apply { writeBytes(ByteArray(512)) }
+        val linkedFile = File(realKeyDir, "Linked.pdf")
+        Files.createSymbolicLink(linkedFile.toPath(), outsideFile.toPath())
+
+        cacheManager.cacheLimitProvider = { 600L }
+        val evicted = cacheManager.evictIfNeeded()
+
+        assertEquals("nothing reachable through a symlink may be evicted", 0, evicted)
+        assertTrue("another key's file must survive eviction", otherFile.exists())
+        assertTrue("a symlinked file's outside target must survive eviction", outsideFile.exists())
+        assertTrue(
+            "the symlinked key directory must survive",
+            Files.isSymbolicLink(linkedKeyDir.toPath())
+        )
+        assertTrue(
+            "the symlinked file must survive",
+            Files.isSymbolicLink(linkedFile.toPath())
+        )
+        val stats = cacheManager.getCacheStats()
+        assertEquals("cache scans must ignore symlinked entries", 1, stats.fileCount)
+        assertEquals(512L, stats.totalBytes)
     }
 
     private fun createCachedAttachment(

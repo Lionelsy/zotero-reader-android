@@ -216,6 +216,54 @@ class NoteImageCacheLifecycleTest {
     }
 
     @Test
+    fun foregroundResumeRefreshesImageIdentityOnlyForKeyedImageNotes() {
+        val plainNote = "<p>Plain note without images.</p>"
+        val unkeyedDataNote =
+            """<p>Note</p><img src="data:image/png;base64,iVBORw0KGgo=">"""
+        val keyedImageNote = """<p>Note</p><img data-attachment-key="ABCD1234">"""
+
+        assertEquals(
+            "an image-less note must keep its identity on resume",
+            0L,
+            nextNoteImageRefreshTick(0L, plainNote, hasImageService = true)
+        )
+        assertEquals(
+            "an unkeyed inline data image does not need a foreground refresh",
+            0L,
+            nextNoteImageRefreshTick(0L, unkeyedDataNote, hasImageService = true)
+        )
+        assertEquals(
+            "without an image service there is nothing to refresh",
+            0L,
+            nextNoteImageRefreshTick(0L, keyedImageNote, hasImageService = false)
+        )
+        assertEquals(
+            "a keyed image note must refresh on foreground resume",
+            1L,
+            nextNoteImageRefreshTick(0L, keyedImageNote, hasImageService = true)
+        )
+        assertEquals(
+            "each resume advances the tick only for keyed image notes",
+            2L,
+            nextNoteImageRefreshTick(1L, keyedImageNote, hasImageService = true)
+        )
+
+        val plainIdentity = NoteImageStateIdentity(null, 0L, 0L)
+        val resumedIdentity = plainIdentity.copy(
+            refreshTick = nextNoteImageRefreshTick(
+                plainIdentity.refreshTick,
+                plainNote,
+                hasImageService = true
+            )
+        )
+        assertEquals(
+            "an unchanged refresh tick must keep the image state identity stable",
+            plainIdentity,
+            resumedIdentity
+        )
+    }
+
+    @Test
     fun sessionRefreshTickChangeInvalidatesTokensAndCache() {
         val session = NoteRenderSession()
         val identity = NoteImageStateIdentity(null, 0L, 0L)
