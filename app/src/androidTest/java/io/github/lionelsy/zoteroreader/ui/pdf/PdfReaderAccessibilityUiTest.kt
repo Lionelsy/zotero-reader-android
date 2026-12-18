@@ -179,6 +179,11 @@ class PdfReaderAccessibilityUiTest {
                 2,
                 5
             )
+            val pageFourLabel = app.getString(
+                R.string.reader_pdf_viewer_page_of_pages_current,
+                4,
+                5
+            )
 
             composeRule.waitUntil(15_000) {
                 composeRule.onAllNodesWithContentDescription(pageNavigationDescription)
@@ -207,6 +212,69 @@ class PdfReaderAccessibilityUiTest {
                 listOf(previousPageLabel, nextPageLabel),
                 customActions.map { it.label }
             )
+            val combinedScrubberMatcher =
+                hasContentDescription(pageNavigationDescription) and
+                    SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo) and
+                    SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress)
+            assertEquals(
+                "the labeled scrubber node must expose slider progress and SetProgress",
+                1,
+                composeRule.onAllNodes(combinedScrubberMatcher).fetchSemanticsNodes().size
+            )
+            assertEquals(
+                "the scrubber must not expose a second unlabeled progress node",
+                1,
+                composeRule.onAllNodes(
+                    SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)
+                ).fetchSemanticsNodes().size
+            )
+
+            val setProgressAction = checkNotNull(
+                slider.fetchSemanticsNode()
+                    .config[SemanticsActions.SetProgress]
+                    .action
+            ) { "the scrubber must expose a SetProgress action" }
+            var progressHandled = false
+            composeRule.runOnIdle { progressHandled = setProgressAction(3f) }
+            assertTrue("the scrubber SetProgress action must be handled", progressHandled)
+            composeRule.waitUntil(10_000) {
+                composeRule.onAllNodes(
+                    hasContentDescription(pageNavigationDescription) and
+                        SemanticsMatcher.expectValue(
+                            SemanticsProperties.StateDescription,
+                            pageFourLabel
+                        )
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            val updatedRange = composeRule
+                .onNodeWithContentDescription(pageNavigationDescription)
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.ProgressBarRangeInfo]
+            assertEquals(
+                "SetProgress must move the scrubber to the requested page",
+                3f,
+                updatedRange.current,
+                0.001f
+            )
+            val resetProgressAction = checkNotNull(
+                slider.fetchSemanticsNode()
+                    .config[SemanticsActions.SetProgress]
+                    .action
+            ) { "the scrubber must keep exposing a SetProgress action" }
+            var resetHandled = false
+            composeRule.runOnIdle { resetHandled = resetProgressAction(0f) }
+            assertTrue("the scrubber SetProgress reset must be handled", resetHandled)
+            composeRule.waitUntil(10_000) {
+                composeRule.onAllNodes(
+                    hasContentDescription(pageNavigationDescription) and
+                        SemanticsMatcher.expectValue(
+                            SemanticsProperties.StateDescription,
+                            pageOneLabel
+                        )
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
 
             composeRule
                 .onNodeWithContentDescription(previousPageLabel)

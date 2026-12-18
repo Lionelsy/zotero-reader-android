@@ -137,11 +137,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -2564,24 +2568,43 @@ private fun PdfBottomScrubberBar(
                 }
 
                 if (pageCount > 1) {
-                    // The semantics node is the outer 48dp box: Material3's Slider reports its
-                    // inner 44dp content bounds, which would make the TalkBack focus rectangle
-                    // and the rendered accessibility target smaller than the minimum touch target.
+                    // Material3's Slider is a 44dp-high control with its own merged progress
+                    // semantics, so it cannot sit inside a 48dp merged wrapper without either
+                    // losing progress semantics or exposing a second node. Keep the Slider for
+                    // layout/pointer/keyboard input and expose one 48dp accessibility node on
+                    // this outer box with page semantics, progress, custom actions, and
+                    // SetProgress wired to the same scrub state.
+                    val maxPageIndex = (pageCount - 1).coerceAtLeast(0)
+                    val maxPageValue = maxPageIndex.toFloat()
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-                            // Announce a page number ("第 4 / 20 页") instead of the raw slider
-                            // fraction, and expose previous/next as accessibility actions for
-                            // TalkBack users who cannot drag the thumb. Merge the slider's own
-                            // progress/focus semantics so the control stays one node.
-                            .semantics(mergeDescendants = true) {
+                            .clearAndSetSemantics {
                                 contentDescription = pageNavigationDescription
                                 stateDescription = pageLabel
+                                progressBarRangeInfo = ProgressBarRangeInfo(
+                                    current = scrubValue.coerceIn(0f, maxPageValue),
+                                    range = 0f..maxPageValue
+                                )
+                                setProgress { target ->
+                                    if (target < 0f || target > maxPageValue) {
+                                        return@setProgress false
+                                    }
+                                    val targetPage = target
+                                        .roundToInt()
+                                        .coerceIn(0, maxPageIndex)
+                                    isScrubbing = false
+                                    scrubValue = targetPage.toFloat()
+                                    onJumpToPage(targetPage)
+                                    true
+                                }
                                 customActions = listOf(
                                     CustomAccessibilityAction(previousPageLabel) {
                                         if (displayPageIndex > 0) {
-                                            onJumpToPage((displayPageIndex - pageStep).coerceAtLeast(0))
+                                            onJumpToPage(
+                                                (displayPageIndex - pageStep).coerceAtLeast(0)
+                                            )
                                             true
                                         } else {
                                             false
@@ -2602,7 +2625,7 @@ private fun PdfBottomScrubberBar(
                             }
                     ) {
                         Slider(
-                            value = scrubValue.coerceIn(0f, (pageCount - 1).toFloat()),
+                            value = scrubValue.coerceIn(0f, maxPageValue),
                             onValueChange = { raw ->
                                 isScrubbing = true
                                 scrubValue = raw
@@ -2612,7 +2635,7 @@ private fun PdfBottomScrubberBar(
                                 isScrubbing = false
                                 onJumpToPage(targetPage)
                             },
-                            valueRange = 0f..(pageCount - 1).toFloat(),
+                            valueRange = 0f..maxPageValue,
                             colors = SliderDefaults.colors(
                                 thumbColor = accentColor,
                                 activeTrackColor = accentColor,
