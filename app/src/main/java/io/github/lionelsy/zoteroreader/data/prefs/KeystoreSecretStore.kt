@@ -9,6 +9,7 @@ import android.security.keystore.KeyProperties
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import java.io.IOException
 import java.security.KeyStore
 import java.security.UnrecoverableKeyException
 import javax.crypto.KeyGenerator
