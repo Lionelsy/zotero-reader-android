@@ -247,6 +247,10 @@
     <string name="reader_note_oversized_inline_images_notice">（部分超大内嵌图片已省略以保障移动端稳定显示）</string>
     <string name="reader_note_oversized_truncated_notice">（笔记内容过大，已安全截断尾部以保障移动端稳定显示）</string>
 
+    <!-- NoteWebView：笔记内嵌图片本地不可用或超出显示限制时的逐图占位文案 -->
+    <string name="reader_note_inline_image_unavailable_placeholder">图片不可用</string>
+    <string name="reader_note_inline_image_oversized_placeholder">图片超出显示限制</string>
+
     <!-- NoteWebView：排版崩溃降级为纯文本后的重试入口 -->
     <string name="reader_note_web_view_retry_rich_text">重试加载排版</string>
 

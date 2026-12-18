@@ -5,9 +5,11 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,6 +22,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 
 class PdfCacheManagerTest {
 
@@ -375,6 +378,257 @@ class PdfCacheManagerTest {
         )
     }
 
+    @Test
+    fun clearAllCacheInvalidatesImageStateAfterEndingClear() = runBlocking {
+        val cached = createCachedAttachment(key = "IMGCLR01", itemKey = "ITEM_CLR", sizeBytes = 256, lastOpenedAt = 100L)
+        val files = RecordingInvalidatingCacheFileService()
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = files,
+            strings = strings
+        )
+
+        val before = files.noteImageRevision.value
+        val cleared = manager.clearAllCache()
+
+        assertEquals(1, cleared)
+        assertFalse(cached.exists())
+        assertEquals(1, files.invalidateCalls)
+        assertTrue(files.noteImageRevision.value > before)
+        val endClearIndex = files.events.indexOf("endClear")
+        val invalidateIndex = files.events.indexOf("invalidate")
+        assertTrue("endClear must be recorded: ${files.events}", endClearIndex >= 0)
+        assertTrue("invalidate must be recorded: ${files.events}", invalidateIndex >= 0)
+        assertTrue(
+            "image invalidation must happen after endClear: ${files.events}",
+            invalidateIndex > endClearIndex
+        )
+    }
+
+    @Test
+    fun cacheRemovalsInvalidateImageStateOnlyWhenSomethingWasRemoved() = runBlocking {
+        val files = RecordingInvalidatingCacheFileService()
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = files,
+            strings = strings
+        )
+
+        assertFalse(manager.removeAttachmentCache("NOPEKEY1"))
+        assertEquals(0, files.invalidateCalls)
+
+        val removedFile = createCachedAttachment(key = "IMGRMV01", itemKey = "ITEM_RMV", sizeBytes = 128, lastOpenedAt = 100L)
+        assertTrue(manager.removeAttachmentCache("IMGRMV01"))
+        assertFalse(removedFile.exists())
+        assertEquals(1, files.invalidateCalls)
+        assertEquals(1L, files.noteImageRevision.value)
+
+        val staleFile = createCachedAttachment(key = "IMGSTL01", itemKey = "ITEM_STL", sizeBytes = 128, lastOpenedAt = 200L)
+        val outside = tempFolder.newFile("outside_image_stale.bin").apply { writeBytes(ByteArray(32)) }
+        assertEquals(1, manager.removeStaleCachePaths(listOf(staleFile.absolutePath, outside.absolutePath)))
+        assertFalse(staleFile.exists())
+        assertTrue(outside.exists())
+        assertEquals(2, files.invalidateCalls)
+
+        assertEquals(0, manager.removeStaleCachePaths(emptyList()))
+        assertEquals(0, manager.removeStaleCachePaths(listOf(outside.absolutePath)))
+        assertEquals(2, files.invalidateCalls)
+    }
+
+    @Test
+    fun evictionInvalidatesImageStateWhenFilesOrDirtyPointersChange() = runBlocking {
+        val files = RecordingInvalidatingCacheFileService()
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = files,
+            strings = strings
+        )
+        val old = createCachedAttachment(key = "IMGOLD01", itemKey = "ITEM_OLD", sizeBytes = 500, lastOpenedAt = 100L)
+        val recent = createCachedAttachment(key = "IMGNEW01", itemKey = "ITEM_NEW", sizeBytes = 500, lastOpenedAt = 300L)
+
+        manager.cacheLimitProvider = { 1_000L }
+        assertEquals(0, manager.evictIfNeeded())
+        assertEquals(0, files.invalidateCalls)
+
+        manager.cacheLimitProvider = { 500L }
+        assertEquals(1, manager.evictIfNeeded())
+        assertFalse(old.exists())
+        assertTrue(recent.exists())
+        assertEquals(1, files.invalidateCalls)
+        assertEquals(1L, files.noteImageRevision.value)
+
+        val ghostPath = File(File(cacheDir, "IMGGHOST"), "ghost.pdf").absolutePath
+        metadataStore.putAttachment(
+            AttachmentEntity(
+                key = "IMGGHOST",
+                parentItemKey = "ITEM_GHOST",
+                filename = "ghost.pdf",
+                contentType = "application/pdf",
+                localCachePath = ghostPath,
+                cachedSizeBytes = 10L,
+                lastOpenedAt = 50L
+            )
+        )
+        manager.cacheLimitProvider = { 10_000L }
+        assertEquals(0, manager.evictIfNeeded())
+        assertEquals("a reconciled missing pointer must invalidate image state", 2, files.invalidateCalls)
+    }
+
+    @Test
+    fun removeAttachmentCache_doesNotDeleteThroughSymlinkedKeyDirectory() = runBlocking {
+        val victimKey = "VICTIM01"
+        val otherDir = File(cacheDir, "OTHER001").apply { mkdirs() }
+        val otherBytes = "%PDF-1.7 other attachment".toByteArray()
+        val otherFile = File(otherDir, "Paper.pdf").apply { writeBytes(otherBytes) }
+        val linkedKeyDir = File(cacheDir, victimKey)
+        Files.createSymbolicLink(linkedKeyDir.toPath(), otherDir.toPath())
+        metadataStore.putAttachment(
+            AttachmentEntity(
+                key = victimKey,
+                parentItemKey = "ITEM_VICTIM",
+                filename = "Paper.pdf",
+                contentType = "application/pdf",
+                localCachePath = File(linkedKeyDir, "Paper.pdf").absolutePath,
+                cachedSizeBytes = otherBytes.size.toLong()
+            )
+        )
+
+        cacheManager.removeAttachmentCache(victimKey)
+
+        assertTrue("another attachment's file must survive", otherFile.exists())
+        assertEquals(
+            "another attachment's bytes must be untouched",
+            "%PDF-1.7 other attachment",
+            otherFile.readText()
+        )
+        assertTrue(
+            "the symlinked key directory itself must survive",
+            Files.isSymbolicLink(linkedKeyDir.toPath())
+        )
+
+        cacheManager.removeAttachmentCache(victimKey)
+        assertTrue("repeating the removal must not follow the symlink either", otherFile.exists())
+    }
+
+    @Test
+    fun clearAllCache_doesNotFollowSymlinkedDirectories() = runBlocking {
+        val realKeyDir = File(cacheDir, "REALKEY1").apply { mkdirs() }
+        val normalFile = File(realKeyDir, "Paper.pdf").apply { writeBytes(ByteArray(128)) }
+        val outsideDir = tempFolder.newFolder("outside_cache_target")
+        val outsideFile = File(outsideDir, "keep.pdf").apply { writeBytes(ByteArray(256)) }
+        val topLevelLink = File(cacheDir, "LINKED01")
+        Files.createSymbolicLink(topLevelLink.toPath(), outsideDir.toPath())
+        val nestedLink = File(realKeyDir, "nested")
+        Files.createSymbolicLink(nestedLink.toPath(), outsideDir.toPath())
+
+        val cleared = cacheManager.clearAllCache()
+
+        assertEquals("only the real cache file counts as cleared", 1, cleared)
+        assertFalse("regular cache files are still cleared", normalFile.exists())
+        assertTrue("a linked directory must not lead outside the cache", outsideFile.exists())
+        assertTrue(
+            "the top-level symlink itself must survive",
+            Files.isSymbolicLink(topLevelLink.toPath())
+        )
+        assertTrue(
+            "a nested symlink itself must survive",
+            Files.isSymbolicLink(nestedLink.toPath())
+        )
+    }
+
+    @Test
+    fun removeStaleCachePaths_doesNotDeleteThroughSymlinkedKeyDirectoryOrFile() = runBlocking {
+        val otherDir = File(cacheDir, "OTHER002").apply { mkdirs() }
+        val otherFile = File(otherDir, "Paper.pdf").apply { writeBytes(ByteArray(64)) }
+        val linkedKeyDir = File(cacheDir, "VICTIM02")
+        Files.createSymbolicLink(linkedKeyDir.toPath(), otherDir.toPath())
+
+        val viaLinkedDir = File(linkedKeyDir, "Paper.pdf").absolutePath
+        assertEquals(
+            "a path through a symlinked key directory must not be deleted",
+            0,
+            cacheManager.removeStaleCachePaths(listOf(viaLinkedDir))
+        )
+
+        val realKeyDir = File(cacheDir, "REALKEY2").apply { mkdirs() }
+        val linkedFile = File(realKeyDir, "Linked.pdf")
+        Files.createSymbolicLink(linkedFile.toPath(), otherFile.toPath())
+        assertEquals(
+            "a symlinked cache file must not delete its target",
+            0,
+            cacheManager.removeStaleCachePaths(listOf(linkedFile.absolutePath))
+        )
+
+        assertTrue("the other key's file must survive", otherFile.exists())
+        assertTrue(
+            "the symlinked key directory must survive",
+            Files.isSymbolicLink(linkedKeyDir.toPath())
+        )
+        assertTrue(
+            "the symlinked file must survive",
+            Files.isSymbolicLink(linkedFile.toPath())
+        )
+    }
+
+    @Test
+    fun evictionAndCacheScan_doNotFollowSymlinkedKeyDirectoryOrFiles() = runBlocking {
+        val otherDir = File(cacheDir, "OTHER003").apply { mkdirs() }
+        val otherFile = File(otherDir, "Paper.pdf").apply { writeBytes(ByteArray(512)) }
+        val linkedKeyDir = File(cacheDir, "VICTIM03")
+        Files.createSymbolicLink(linkedKeyDir.toPath(), otherDir.toPath())
+        metadataStore.putAttachment(
+            AttachmentEntity(
+                key = "VICTIM03",
+                parentItemKey = "ITEM_VICTIM3",
+                filename = "Paper.pdf",
+                contentType = "application/pdf",
+                localCachePath = File(linkedKeyDir, "Paper.pdf").absolutePath,
+                cachedSizeBytes = 512L,
+                lastOpenedAt = 1L
+            )
+        )
+        metadataStore.putAttachment(
+            AttachmentEntity(
+                key = "OTHER003",
+                parentItemKey = "ITEM_OTHER3",
+                filename = "Paper.pdf",
+                contentType = "application/pdf",
+                localCachePath = otherFile.absolutePath,
+                cachedSizeBytes = 512L,
+                lastOpenedAt = 2L
+            )
+        )
+        val realKeyDir = File(cacheDir, "REALKEY3").apply { mkdirs() }
+        val outsideFile = tempFolder.newFile("outside_link_target.pdf")
+            .apply { writeBytes(ByteArray(512)) }
+        val linkedFile = File(realKeyDir, "Linked.pdf")
+        Files.createSymbolicLink(linkedFile.toPath(), outsideFile.toPath())
+
+        cacheManager.cacheLimitProvider = { 600L }
+        val evicted = cacheManager.evictIfNeeded()
+
+        assertEquals("nothing reachable through a symlink may be evicted", 0, evicted)
+        assertTrue("another key's file must survive eviction", otherFile.exists())
+        assertTrue("a symlinked file's outside target must survive eviction", outsideFile.exists())
+        assertTrue(
+            "the symlinked key directory must survive",
+            Files.isSymbolicLink(linkedKeyDir.toPath())
+        )
+        assertTrue(
+            "the symlinked file must survive",
+            Files.isSymbolicLink(linkedFile.toPath())
+        )
+        val stats = cacheManager.getCacheStats()
+        assertEquals("cache scans must ignore symlinked entries", 1, stats.fileCount)
+        assertEquals(512L, stats.totalBytes)
+    }
+
     private fun createCachedAttachment(
         key: String,
         itemKey: String,
@@ -437,6 +691,50 @@ class PdfCacheManagerTest {
 
         override fun cancelDownload(attachmentKey: String) {
             cancelledKeys.add(attachmentKey)
+        }
+    }
+
+    private class RecordingInvalidatingCacheFileService :
+        OneDriveFileService, DownloadQuiescer, NoteImageInvalidationSource {
+        override val downloadStates: StateFlow<Map<String, DownloadState>> =
+            MutableStateFlow(emptyMap())
+        private val revision = MutableStateFlow(0L)
+        override val noteImageRevision: StateFlow<Long> = revision
+        val events = ArrayList<String>()
+        var invalidateCalls: Int = 0
+            private set
+
+        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
+            Result.failure(IllegalStateException("not used"))
+
+        override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
+            ensureCachedAttachment(attachment)
+
+        override fun cancelDownload(attachmentKey: String) = Unit
+
+        override fun beginClear() {
+            events.add("beginClear")
+        }
+
+        override fun endClear() {
+            events.add("endClear")
+        }
+
+        override fun cancelAllDownloads() = Unit
+
+        override suspend fun cancelAllDownloadsAndAwait(timeoutMillis: Long): Boolean {
+            events.add("cancelAllDownloadsAndAwait")
+            return true
+        }
+
+        override suspend fun awaitDownloadIdle(attachmentKey: String, timeoutMillis: Long): Boolean = true
+
+        override fun activeOperationKeys(): List<String> = emptyList()
+
+        override fun invalidateNoteImageState() {
+            invalidateCalls++
+            events.add("invalidate")
+            revision.update { it + 1L }
         }
     }
 }

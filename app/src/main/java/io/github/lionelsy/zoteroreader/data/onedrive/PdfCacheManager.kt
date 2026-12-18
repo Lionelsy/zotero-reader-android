@@ -7,6 +7,7 @@ import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.CacheStats
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
@@ -22,6 +23,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.nio.file.Files
 
 /** Upper bound for waiting on cooperative prefetch cancellation before a cache wipe. */
 const val DEFAULT_PREFETCH_QUIESCE_TIMEOUT_MS = 10_000L
@@ -179,7 +181,7 @@ internal fun inspectCachedCandidate(
         OneDrivePathEncoder.validateAttachmentKey(attachment.key)
     }.getOrNull() ?: return CachedCandidateCheck.Rejected(CachedCandidateRejection.OUTSIDE_KEY_DIR)
     val keyDir = runCatching {
-        OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+        OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
     }.getOrNull() ?: return CachedCandidateCheck.Rejected(CachedCandidateRejection.OUTSIDE_KEY_DIR)
     // Contract §6.3: only this attachment's own key directory may back its cache hit.
     if (file.path != keyDir.path && !file.path.startsWith(keyDir.path + File.separator)) {
@@ -360,7 +362,19 @@ class PdfCacheManager internal constructor(
             protectedAttachmentKey = null
         )
         invalidateDownloadStates(outcome)
+        if (outcome.evictedCount > 0 || outcome.clearedMissingKeys.isNotEmpty()) {
+            notifyNoteImageInvalidation()
+        }
         outcome.evictedCount
+    }
+
+    /**
+     * Signals local image state observers (e.g. the note reader) after a cache operation that may
+     * have changed or removed local image bytes. Services implementing [NoteImageInvalidationSource]
+     * only bump an in-memory revision; nothing is downloaded.
+     */
+    private fun notifyNoteImageInvalidation() {
+        (fileService as? NoteImageInvalidationSource)?.invalidateNoteImageState()
     }
 
     /**
@@ -396,24 +410,23 @@ class PdfCacheManager internal constructor(
             }
         }
 
-        PdfCacheEvictor.evictionMutex.withLock {
+        val removed = PdfCacheEvictor.evictionMutex.withLock {
             val existing = metadataStore.getAttachmentByKey(safeKey)
             var removedAny = false
 
+            val keyDir = runCatching {
+                OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
+            }.getOrNull()
+
             val recordedPath = existing?.localCachePath
             if (!recordedPath.isNullOrBlank()) {
-                val target = runCatching {
-                    OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(recordedPath))
-                }.getOrNull()
+                val target = resolveRealCacheFileUnderKeyDir(recordedPath, safeKey)
                 if (target != null && target.exists() && target.delete()) {
                     removedAny = true
                     PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, target.parentFile)
                 }
             }
 
-            val keyDir = runCatching {
-                OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
-            }.getOrNull()
             if (keyDir != null && keyDir.exists()) {
                 val deletedFiles = deleteRecursivelyCountingRegularFiles(keyDir)
                 if (deletedFiles > 0) {
@@ -435,6 +448,10 @@ class PdfCacheManager internal constructor(
             (fileService as? DownloadStateSynchronizer)?.invalidateCachedStates(listOf(safeKey))
             removedAny
         }
+        if (removed) {
+            notifyNoteImageInvalidation()
+        }
+        removed
     }
 
     override suspend fun clearAllCache(): Int = withContext(ioDispatcher) {
@@ -488,7 +505,13 @@ class PdfCacheManager internal constructor(
                 deletedCount
             }
         } finally {
-            quiescer?.endClear()
+            try {
+                // Notify image observers only after clearing is lifted, so a re-resolve triggered
+                // by the revision cannot hit the BUSY rejection while clearingAll is still true.
+                quiescer?.endClear()
+            } finally {
+                notifyNoteImageInvalidation()
+            }
         }
     }
 
@@ -510,9 +533,8 @@ class PdfCacheManager internal constructor(
             var deletedCount = 0
             for (rawPath in paths) {
                 if (rawPath.isBlank()) continue
-                val target = runCatching {
-                    OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(rawPath))
-                }.getOrNull() ?: continue
+                val keySegment = File(rawPath).parentFile?.name ?: continue
+                val target = resolveRealCacheFileUnderKeyDir(rawPath, keySegment) ?: continue
                 val mappedKey = keyByPath[target.path]
                 if (mappedKey != null) {
                     affectedKeys.add(mappedKey)
@@ -534,6 +556,9 @@ class PdfCacheManager internal constructor(
             invalidateDownloadStates(affectedKeys)
             if (deletedCount > 0) {
                 Log.i(TAG, "Removed $deletedCount invalidated cached PDF file(s)")
+            }
+            if (deletedCount > 0 || affectedKeys.isNotEmpty()) {
+                notifyNoteImageInvalidation()
             }
             deletedCount
         }
@@ -782,6 +807,9 @@ class PdfCacheManager internal constructor(
                 protectedAttachmentKey = protectedAttachmentKey
             )
             invalidateDownloadStates(eviction)
+            if (eviction.evictedCount > 0 || eviction.clearedMissingKeys.isNotEmpty()) {
+                notifyNoteImageInvalidation()
+            }
 
             // Classify from what is *actually readable now*, not from mid-loop success calls.
             var retainedCache = 0
@@ -849,7 +877,20 @@ class PdfCacheManager internal constructor(
     private fun isReadableLocalFile(file: File?): Boolean =
         OneDriveFileManager.isReadableLocalFile(file)
 
+    private fun resolveRealCacheFileUnderKeyDir(rawPath: String, safeKey: String): File? {
+        val keyDir = runCatching {
+            OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
+        }.getOrNull() ?: return null
+        val rawFile = File(rawPath)
+        if (Files.isSymbolicLink(rawFile.toPath())) return null
+        val target = runCatching {
+            OneDrivePathEncoder.ensureWithinDirectory(keyDir, rawFile)
+        }.getOrNull() ?: return null
+        return target.takeIf { it.path == File(keyDir, rawFile.name).path }
+    }
+
     private fun deleteRecursivelyCountingRegularFiles(target: File): Int {
+        if (Files.isSymbolicLink(target.toPath())) return 0
         var count = 0
         if (target.isDirectory) {
             target.listFiles()?.forEach { child ->

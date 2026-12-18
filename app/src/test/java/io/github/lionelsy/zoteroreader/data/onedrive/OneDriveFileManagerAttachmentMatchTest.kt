@@ -21,6 +21,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 import java.text.Normalizer
 
 /**
@@ -217,6 +218,49 @@ class OneDriveFileManagerAttachmentMatchTest {
         val stored = requireNotNull(metadataStore.getAttachmentByKey("SELFKEY1"))
         assertNull("Only this key's cache columns are cleared", stored.localCachePath)
         assertEquals(0L, stored.cachedSizeBytes)
+    }
+
+    @Test
+    fun resolveExistingCachedFile_doesNotDeleteAnotherKeysFileWhenThisKeysDirectoryIsSymlinked() = runBlocking {
+        val otherKey = "OTHERKEY1"
+        val victimKey = "SELFKEY1"
+        val foreignBytes = "%PDF-1.7\nbelongs to another attachment".toByteArray()
+        val foreignFile = cacheFile(otherKey, "Paper.pdf", foreignBytes)
+        val linkedKeyDir = File(cacheDir, victimKey)
+        Files.createSymbolicLink(linkedKeyDir.toPath(), foreignFile.parentFile.toPath())
+        val attachment = AttachmentEntity(
+            key = victimKey,
+            parentItemKey = "ITEM_SELF",
+            filename = "Paper.pdf",
+            contentType = "application/pdf",
+            localCachePath = File(linkedKeyDir, "Paper.pdf").absolutePath,
+            cachedSizeBytes = foreignFile.length()
+        )
+        metadataStore.putAttachment(attachment)
+
+        val resolved = fileManager.resolveExistingCachedFile(victimKey, attachment)
+
+        assertNull(
+            "A symlinked key directory must not make another key's file a cache hit",
+            resolved
+        )
+        assertTrue(
+            "Resolving a symlinked key directory must never delete another key's file",
+            foreignFile.exists()
+        )
+        assertArrayEquals(foreignBytes, foreignFile.readBytes())
+        assertTrue(
+            "Another key's directory must never be pruned",
+            foreignFile.parentFile?.isDirectory == true
+        )
+        assertTrue(
+            "The symlinked key directory itself must not be deleted",
+            Files.isSymbolicLink(linkedKeyDir.toPath())
+        )
+        val stored = requireNotNull(metadataStore.getAttachmentByKey(victimKey))
+        assertNull("Only this key's cache columns are cleared", stored.localCachePath)
+        assertEquals(0L, stored.cachedSizeBytes)
+        assertEquals(0, server.requestCount)
     }
 
     @Test

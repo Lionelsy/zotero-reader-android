@@ -46,7 +46,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -56,6 +58,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -64,11 +67,18 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteStoredNotice
+import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalService
 import io.github.lionelsy.zoteroreader.ui.horizontalSafeDrawingPadding
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
@@ -79,6 +89,7 @@ import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.util.Locale
@@ -92,8 +103,8 @@ import kotlin.math.roundToInt
  * - All remote `http://` / `https://` subresources (tracking pixels, remote `<img>`, `<link>`,
  *   fonts, CSS `@import` / `url(...)`) are blocked at both sanitization and Chromium network layers
  *   (`blockNetworkLoads = true`, `blockNetworkImage = true`, `shouldInterceptRequest`, and CSP
- *   `default-src 'none'`). Only non-SVG `data:image/<type>` inline images and the synthetic main-frame
- *   base URL are permitted.
+ *   `default-src 'none'`). Only validated non-SVG data:image bitmap inline images and the
+ *   generated main-frame document URL are permitted.
  * - File, content URI, cookie, DOM storage, cache, and geolocation access are strictly disabled
  *   (`allowFileAccess = false`, `allowContentAccess = false`, `cacheMode = LOAD_NO_CACHE`).
  * - Multi-pass HTML sanitization strips `<script>`, `<style>`, `<iframe>`, `<object>`, `<embed>`,
@@ -125,7 +136,13 @@ fun NoteWebView(
      * to pass it explicitly. The document itself stays in CSS px; text zoom keeps the layout
      * width and reflows instead of clipping text at 200% font scale.
      */
-    fontScale: Float? = null
+    fontScale: Float? = null,
+    /**
+     * Optional local-only note image reader. When omitted, the application's [AppDependencies]
+     * instance supplies it; tests and previews can inject a fake without touching production
+     * wiring. The service is only ever asked for local bytes and never triggers a download.
+     */
+    noteImageService: NoteImageLocalService? = null
 ) {
     val isDark = resolveNoteDarkTheme(darkThemeOverride, LocalDarkTheme.current)
     val effectiveFontScale = fontScale ?: LocalDensity.current.fontScale
@@ -133,46 +150,135 @@ fun NoteWebView(
     val latestOpenUrl = rememberUpdatedState(onOpenExternalUrl)
     val latestOverflowCallback = rememberUpdatedState(onCompactOverflowChanged)
     val strings = rememberAppStrings()
-    val renderKey = noteRenderKeyFor(
-        rawHtml = htmlContent,
-        isDarkTheme = isDark,
-        isCompactPreview = isCompactPreview,
-        usePaperBackground = usePaperBackground,
-        strings = strings
+    val context = LocalContext.current
+    val appDependencies = remember(context) {
+        context.applicationContext as? AppDependencies
+    }
+    val effectiveImageService = noteImageService ?: if (noteRawHtmlMayReferenceImages(htmlContent)) {
+        appDependencies?.noteImages
+    } else {
+        null
+    }
+    val imageInvalidationSource = effectiveImageService as? NoteImageInvalidationSource
+    val fallbackImageRevision = remember { MutableStateFlow(0L) }
+    val imageRevisionFlow = imageInvalidationSource?.noteImageRevision ?: fallbackImageRevision
+    val imageRevision by imageRevisionFlow.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var refreshTick by remember { mutableStateOf(0L) }
+    val latestHtmlContent = rememberUpdatedState(htmlContent)
+    val latestHasImageService = rememberUpdatedState(effectiveImageService != null)
+    DisposableEffect(lifecycleOwner) {
+        var sawInitialResume = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (sawInitialResume) {
+                    refreshTick = nextNoteImageRefreshTick(
+                        currentTick = refreshTick,
+                        rawHtml = latestHtmlContent.value,
+                        hasImageService = latestHasImageService.value
+                    )
+                } else {
+                    sawInitialResume = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    val imageStateIdentity = NoteImageStateIdentity(
+        imageService = effectiveImageService,
+        imageRevision = imageRevision,
+        refreshTick = refreshTick
     )
-    val renderCache = remember { NoteDocumentCache() }
-    val renderCoordinator = remember { NoteRenderCoordinator(renderCache) }
-    val renderStart = remember(renderKey) { renderCoordinator.begin(renderKey) }
-    var lastReadyDocument by remember { mutableStateOf<Ready?>(null) }
-    var lastDisplayedHtml by remember { mutableStateOf<String?>(null) }
+    var resolvedInlineImages by remember(htmlContent, imageStateIdentity) {
+        mutableStateOf(
+            if (effectiveImageService == null || !noteRawHtmlMayReferenceImages(htmlContent)) {
+                NoteResolvedInlineImages.EMPTY
+            } else {
+                null
+            }
+        )
+    }
+    val session = remember { NoteRenderSession() }
+    LaunchedEffect(htmlContent, imageStateIdentity, strings) {
+        if (resolvedInlineImages == null) {
+            val resolutionToken = session.beginImageResolution(imageStateIdentity)
+            val resolved = resolveNoteInlineImagesForRender(
+                rawHtml = htmlContent,
+                imageService = effectiveImageService,
+                strings = strings
+            )
+            if (session.isCurrentImageResolution(resolutionToken, imageStateIdentity)) {
+                resolvedInlineImages = resolved
+            }
+        }
+    }
+    val currentInlineImages = resolvedInlineImages
+    val renderKey = currentInlineImages?.let { resolved ->
+        noteRenderKeyFor(
+            rawHtml = htmlContent,
+            isDarkTheme = isDark,
+            isCompactPreview = isCompactPreview,
+            usePaperBackground = usePaperBackground,
+            strings = strings,
+            imageFingerprint = resolved.fingerprint
+        )
+    }
+    val renderStart = remember(imageStateIdentity, renderKey) {
+        renderKey?.let { session.beginRender(imageStateIdentity, it) }
+    }
+    var lastReadyDocument by remember(imageStateIdentity) { mutableStateOf<Ready?>(null) }
+    var lastDisplayedDocument by remember(imageStateIdentity) { mutableStateOf<NoteDocumentSnapshot?>(null) }
     val loadingText = strings[R.string.reader_note_web_view_loading]
-    val loadingPlaceholderHtml = remember(isDark, isCompactPreview, usePaperBackground, loadingText) {
-        buildNoteLoadingPlaceholderHtml(
+    val loadingPlaceholderDocument = remember(isDark, isCompactPreview, usePaperBackground, loadingText) {
+        val html = buildNoteLoadingPlaceholderHtml(
             isDarkTheme = isDark,
             isCompactPreview = isCompactPreview,
             usePaperBackground = usePaperBackground,
             loadingText = loadingText
         )
+        // The placeholder is a tiny shell; rendered note documents carry a hash computed off-main.
+        NoteDocumentSnapshot(html = html, contentHash = html.hashCode())
     }
-    val styledDocument = when (renderStart) {
-        is Ready -> renderStart.html
-        is Loading -> renderCoordinator.currentDocument(lastReadyDocument, renderKey)
-            ?: lastDisplayedHtml
-            ?: loadingPlaceholderHtml
+    val styledDocumentSnapshot = when (renderStart) {
+        null -> lastDisplayedDocument ?: loadingPlaceholderDocument
+        is Ready -> NoteDocumentSnapshot(renderStart.html, renderStart.contentHash)
+        is Loading -> {
+            val current = session.currentDocument(
+                identity = imageStateIdentity,
+                ready = lastReadyDocument,
+                currentKey = renderStart.key
+            )
+            val currentReady = lastReadyDocument
+            if (current != null && currentReady != null) {
+                NoteDocumentSnapshot(current, currentReady.contentHash)
+            } else {
+                lastDisplayedDocument ?: loadingPlaceholderDocument
+            }
+        }
     }
-    LaunchedEffect(renderKey, renderStart) {
+    val styledDocument = styledDocumentSnapshot.html
+    val styledDocumentContentHash = styledDocumentSnapshot.contentHash
+    LaunchedEffect(imageStateIdentity, renderKey, renderStart, currentInlineImages) {
+        val key = renderKey ?: return@LaunchedEffect
+        val resolved = currentInlineImages ?: return@LaunchedEffect
         when (val start = renderStart) {
+            null -> Unit
             is Ready -> {
                 lastReadyDocument = start
-                lastDisplayedHtml = start.html
+                lastDisplayedDocument = NoteDocumentSnapshot(start.html, start.contentHash)
             }
             is Loading -> {
-                val rendered = withContext(Dispatchers.Default) {
-                    renderNoteDocument(renderKey)
-                }
-                if (renderCoordinator.commit(start.token, renderKey, rendered)) {
-                    lastReadyDocument = Ready(renderKey, rendered)
-                    lastDisplayedHtml = rendered
+                val rendered = renderNoteDocumentForDisplay(
+                    key = key,
+                    inlineImages = resolved.results,
+                    imageLimits = NoteImageInlineLimits()
+                )
+                if (session.commitRender(imageStateIdentity, start.token, key, rendered)) {
+                    lastReadyDocument = Ready(key, rendered.html, rendered.contentHash)
+                    lastDisplayedDocument = rendered
                 }
             }
         }
@@ -191,9 +297,9 @@ fun NoteWebView(
     // read note starts at its real height instead of flashing a 180dp placeholder and then jumping.
     // Text zoom is part of the key: the measured height is only valid for the zoom it was taken at,
     // so a system font-scale change must not reuse the 100% height for 200% text.
-    val documentCacheKey = remember(styledDocument, textZoomPercent) {
+    val documentCacheKey = remember(styledDocument, styledDocumentContentHash, textZoomPercent) {
         notePreviewHeightCacheKey(
-            documentHash = styledDocument.hashCode(),
+            documentHash = styledDocumentContentHash,
             documentLength = styledDocument.length,
             textZoomPercent = textZoomPercent
         )
@@ -421,7 +527,7 @@ fun NoteWebView(
                     }
                 }
 
-                val nextHash = styledDocument.hashCode()
+                val nextHash = styledDocumentContentHash
                 val nextLength = styledDocument.length
                 if (holder.lastDocumentHash != nextHash || holder.lastDocumentLength != nextLength) {
                     holder.lastDocumentHash = nextHash
@@ -465,6 +571,24 @@ fun NoteWebView(
             }
         )
     }
+}
+
+/**
+ * Resolves keyed note images off the main thread. Extracting keys runs a full sanitizer pass over
+ * up to 1 MiB of note HTML and the render fingerprint hashes up to the inline byte budget, so the
+ * whole resolution runs on [Dispatchers.Default]. The local image service still performs its own
+ * I/O on the dispatcher it configures.
+ */
+internal suspend fun resolveNoteInlineImagesForRender(
+    rawHtml: String,
+    imageService: NoteImageLocalService?,
+    strings: AppStrings
+): NoteResolvedInlineImages = withContext(Dispatchers.Default) {
+    resolveNoteInlineImages(
+        rawHtml = rawHtml,
+        imageService = imageService,
+        strings = strings
+    )
 }
 
 private class NoteWebViewHolder(
@@ -767,14 +891,52 @@ internal fun normalizeNoteLanguageTag(raw: String?): String? {
 
 private fun noteLanguageSample(html: String): String {
     if (html.isEmpty()) return ""
-    val sample = if (html.length > MAX_NOTE_LANGUAGE_SAMPLE_CHARS) {
-        html.take(MAX_NOTE_LANGUAGE_SAMPLE_CHARS)
-    } else {
-        html
+    // Walk the markup instead of slicing then regex-stripping it: a large inlined image data URI
+    // can span the sample boundary, and tags/attributes (including base64 payloads) are ASCII that
+    // would otherwise count as Latin letters in an entirely Chinese note. Tags are skipped whole
+    // and only up to the sample budget of visible text is read.
+    val sample = StringBuilder(minOf(html.length, MAX_NOTE_LANGUAGE_SAMPLE_CHARS))
+    var index = 0
+    val length = html.length
+    while (index < length && sample.length < MAX_NOTE_LANGUAGE_SAMPLE_CHARS) {
+        val tagStart = html.indexOf('<', index)
+        if (tagStart < 0) {
+            appendBoundedLanguageText(sample, html, index, length)
+            break
+        }
+        if (tagStart > index) {
+            appendBoundedLanguageText(sample, html, index, tagStart)
+            if (sample.length >= MAX_NOTE_LANGUAGE_SAMPLE_CHARS) break
+        }
+        val follower = html.getOrNull(tagStart + 1)
+        val looksLikeTag = follower != null &&
+            (follower == '/' ||
+                follower == '!' ||
+                follower == '?' ||
+                follower in 'A'..'Z' ||
+                follower in 'a'..'z')
+        if (!looksLikeTag) {
+            index = tagStart + 1
+            continue
+        }
+        val tagEnd = html.indexOf('>', tagStart + 1)
+        if (tagEnd < 0) break
+        sample.append(' ')
+        index = tagEnd + 1
     }
-    // Tags and attributes are ASCII and would otherwise count as Latin letters in a note that is
-    // entirely Chinese. Decode entities so `&#20013;` still counts as Han.
-    return decodeMinimalEntities(sample.replace(HTML_TAG_STRIP_REGEX, " "))
+    // Decode entities so `&#20013;` still counts as Han.
+    return decodeMinimalEntities(sample.toString())
+}
+
+private fun appendBoundedLanguageText(
+    out: StringBuilder,
+    source: String,
+    start: Int,
+    end: Int
+) {
+    val remaining = MAX_NOTE_LANGUAGE_SAMPLE_CHARS - out.length
+    if (remaining <= 0) return
+    out.append(source, start, minOf(end, start + remaining))
 }
 
 private class NoteScriptCounts(
@@ -845,6 +1007,7 @@ internal const val NOTE_MATH_FONT_STACK =
  * Network-layer allowlist for [NoteWebView]'s `shouldInterceptRequest`.
  * Blocks every remote `http://` / `https://` subresource (tracking pixels, external images,
  * stylesheets, fonts) as well as `file://`, `content://`, `javascript:`, and non-image `data:`.
+ * The main frame is limited to the app-generated note document forms only.
  */
 internal fun shouldAllowNoteSubresource(urlString: String?, isForMainFrame: Boolean): Boolean {
     if (urlString.isNullOrBlank()) return false
@@ -852,14 +1015,50 @@ internal fun shouldAllowNoteSubresource(urlString: String?, isForMainFrame: Bool
     // The main frame is the app-generated HTML itself, loaded via loadDataWithBaseURL. On some
     // Chromium/WebView builds the main-frame request surfaces as the internal `data:` URL rather
     // than the synthetic base URL, so an exact-match check here was returning 403 and rendering
-    // `net::ERR_HTTP_RESPONSE_CODE_FAILURE` instead of the note.
-    if (isForMainFrame) return true
+    // `net::ERR_HTTP_RESPONSE_CODE_FAILURE` instead of the note. It must still stay restricted to
+    // those two generated forms; every other URL is denied.
+    if (isForMainFrame) return isAllowedNoteMainFrameUrl(trimmed)
     if (trimmed.startsWith("data:image/", ignoreCase = true) &&
         !trimmed.startsWith("data:image/svg", ignoreCase = true)
     ) {
         return true
     }
     return false
+}
+
+private const val NOTE_MAIN_FRAME_DATA_HTML_PREFIX = "data:text/html"
+
+/**
+ * Allowlist for the WebView's own main-frame document URL: exact `about:blank`, the internal
+ * `data:text/html` form, or the synthetic `https://zoterood.local/` root origin (with an optional
+ * same-document anchor fragment). Remote hosts, lookalike hosts, userinfo, ports, backslashes,
+ * control characters, and file/content/javascript/svg URIs are all rejected.
+ */
+private fun isAllowedNoteMainFrameUrl(url: String): Boolean {
+    if (url.isEmpty()) return false
+    if (url.equals("about:blank", ignoreCase = true)) return true
+    if (url.regionMatches(
+            0,
+            NOTE_MAIN_FRAME_DATA_HTML_PREFIX,
+            0,
+            NOTE_MAIN_FRAME_DATA_HTML_PREFIX.length,
+            ignoreCase = true
+        )
+    ) {
+        if (url.length == NOTE_MAIN_FRAME_DATA_HTML_PREFIX.length) return true
+        val next = url[NOTE_MAIN_FRAME_DATA_HTML_PREFIX.length]
+        return next == ';' || next == ','
+    }
+    if (!url.regionMatches(0, "https://", 0, 8, ignoreCase = true)) return false
+    if (url.any { it.code < 0x20 || it.code == 0x7F || it == '\\' }) return false
+    val rest = url.substring(8)
+    val slash = rest.indexOf('/')
+    if (slash <= 0) return false
+    val authority = rest.substring(0, slash)
+    if (!authority.equals(NOTE_SYNTHETIC_HOST, ignoreCase = true)) return false
+    val pathAndFragment = rest.substring(slash)
+    if (pathAndFragment == "/") return true
+    return pathAndFragment.startsWith("/#") && noteInPageAnchorFragment(url) != null
 }
 
 /**
@@ -1181,7 +1380,11 @@ private val HTML_TAG_STRIP_REGEX = Regex("""<[^>]+>""")
 
 internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): String {
     val visibleHtml = rawHtml.take(MAX_FALLBACK_PLAIN_CHARS)
-    val sanitized = sanitizeNoteHtml(visibleHtml, strings = strings)
+    val sanitized = sanitizeNoteHtmlWithImages(
+        rawHtml = visibleHtml,
+        strings = strings,
+        emitImageFallbacks = true
+    ).html
     val text = localizeNoteNotices(sanitized, strings, plainText = true)
         .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
         .replace(Regex("""</(?:p|div|li|h[1-6]|blockquote|tr)>""", RegexOption.IGNORE_CASE), "\n")
@@ -1303,9 +1506,31 @@ internal fun buildEditorialNoteHtml(
      */
     documentLanguage: String? = null,
     systemLocale: Locale = Locale.getDefault(),
-    strings: AppStrings
+    strings: AppStrings,
+    inlineImages: Map<String, NoteImageLocalResult> = emptyMap(),
+    imageLimits: NoteImageInlineLimits = NoteImageInlineLimits()
 ): String {
-    val sanitizedContent = sanitizeNoteHtml(rawHtml, darkTheme = isDarkTheme, strings = strings)
+    val sanitizedWithImages = sanitizeNoteHtmlWithImages(
+        rawHtml = rawHtml,
+        darkTheme = isDarkTheme,
+        strings = strings,
+        inlineImages = inlineImages,
+        imageLimits = imageLimits,
+        emitImageFallbacks = true
+    )
+    val sanitizedContent = sanitizedWithImages.html
+    // Large inlined data URIs can exceed the language sample window before their closing `>`,
+    // and the localized fallback copy is not author text, so language detection must see the
+    // same note without generated image markup.
+    val hasImageKeys = sanitizedWithImages.inlinedImageKeys.isNotEmpty() ||
+        sanitizedWithImages.omittedImageKeys.isNotEmpty() ||
+        sanitizedWithImages.referencedImageKeys.isNotEmpty() ||
+        sanitizedWithImages.hasKeyedImageMarkup
+    val languageSource = if (hasImageKeys) {
+        sanitizeNoteHtml(rawHtml, darkTheme = isDarkTheme, strings = strings)
+    } else {
+        sanitizedContent
+    }
     val sanitized = localizeNoteNotices(sanitizedContent, strings).ifBlank {
         strings[R.string.reader_note_web_view_empty_note_html]
     }
@@ -1314,7 +1539,7 @@ internal fun buildEditorialNoteHtml(
     // is CJK. Sanitized (not raw) HTML also keeps stripped <script>/<style> bodies from deciding
     // the language.
     val languageTag = normalizeNoteLanguageTag(documentLanguage)
-        ?: resolveNoteDocumentLanguage(sanitizedContent, systemLocale)
+        ?: resolveNoteDocumentLanguage(languageSource, systemLocale)
 
     val notePalette = resolveNotePalette(isDarkTheme)
     val bg = notePalette.backgroundColorCss(usePaperBackground)
@@ -1473,6 +1698,31 @@ internal fun buildEditorialNoteHtml(
                     height: auto;
                     border-radius: 8px;
                     margin: 0.6em 0;
+                }
+                .zoterood-note-image-fallback {
+                    display: inline-block;
+                    max-width: 100%;
+                    margin: 0.6em 0;
+                    padding: 0.35em 0.65em;
+                    border: 1px dashed $border;
+                    border-radius: 8px;
+                    background-color: $quoteBg;
+                    color: $textSecondary;
+                    font-size: 0.92em;
+                    line-height: 1.5;
+                    vertical-align: middle;
+                    overflow-wrap: break-word;
+                    word-break: break-word;
+                }
+                .zoterood-note-image-fallback > img {
+                    display: none;
+                }
+                .zoterood-note-image-fallback-alt {
+                    color: $textPrimary;
+                    margin-right: 0.4em;
+                }
+                .zoterood-note-image-fallback-label {
+                    color: $textSecondary;
                 }
                 mark {
                     background-color: $markBg;

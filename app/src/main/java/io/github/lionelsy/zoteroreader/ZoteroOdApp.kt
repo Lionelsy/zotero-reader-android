@@ -11,6 +11,7 @@ import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressRestoreWiring
 import io.github.lionelsy.zoteroreader.data.backup.readingProgressWiring
 import io.github.lionelsy.zoteroreader.data.db.AppDatabase
 import io.github.lionelsy.zoteroreader.data.db.FtsCreatorsIndexUpgrade
+import io.github.lionelsy.zoteroreader.data.notes.NoteImageLocalResolver
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
 import io.github.lionelsy.zoteroreader.data.onedrive.PdfCacheManager
@@ -21,6 +22,9 @@ import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.AppUpdateService
 import io.github.lionelsy.zoteroreader.domain.ExternalPdfOpenerService
+import io.github.lionelsy.zoteroreader.domain.NoteImageAttachmentMetadataSource
+import io.github.lionelsy.zoteroreader.domain.NoteImageLimits
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalService
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
@@ -328,9 +332,18 @@ class ZoteroOdApplication : Application(), AppDependencies {
             database = database,
             prefs = prefs,
             okHttpClient = zoteroOkHttpClient,
-            onAccountSwitched = { readingProgressRestoreWiring.onAccountSwitched() },
-            onInvalidateCachedFiles = { paths -> pdfCache.removeStaleCachePaths(paths) },
-            onSyncCompleted = { readingProgressRestoreWiring.onSyncCompleted() },
+            onAccountSwitched = {
+                readingProgressRestoreWiring.onAccountSwitched()
+                oneDriveFileManager.invalidateNoteImageState()
+            },
+            onInvalidateCachedFiles = { paths ->
+                pdfCache.removeStaleCachePaths(paths)
+                oneDriveFileManager.invalidateNoteImageState()
+            },
+            onSyncCompleted = {
+                readingProgressRestoreWiring.onSyncCompleted()
+                oneDriveFileManager.invalidateNoteImageState()
+            },
             strings = strings
         )
     }
@@ -348,7 +361,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
         )
     }
 
-    override val oneDriveFiles: OneDriveFileService by lazy {
+    private val oneDriveFileManager: OneDriveFileManager by lazy {
         OneDriveFileManager(
             this,
             database,
@@ -356,6 +369,19 @@ class ZoteroOdApplication : Application(), AppDependencies {
             oneDriveAuth,
             graphOkHttpClient,
             strings = strings
+        )
+    }
+
+    override val oneDriveFiles: OneDriveFileService
+        get() = oneDriveFileManager
+
+    override val noteImages: NoteImageLocalService by lazy {
+        NoteImageLocalResolver(
+            loadAttachments = NoteImageAttachmentMetadataSource { keys ->
+                database.libraryDao().getAttachmentsByKeysChunked(keys)
+            },
+            localFiles = oneDriveFileManager,
+            limits = NoteImageLimits()
         )
     }
 

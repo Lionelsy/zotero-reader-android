@@ -253,6 +253,10 @@
     <string name="reader_note_oversized_inline_images_notice">(Some oversized inline images were omitted to keep this note stable on mobile devices)</string>
     <string name="reader_note_oversized_truncated_notice">(This note is too large, so its end was safely truncated to keep it stable on mobile devices)</string>
 
+    <!-- NoteWebView: per-image fallback copy when an inline note image is locally unavailable or exceeds display limits -->
+    <string name="reader_note_inline_image_unavailable_placeholder">Image unavailable</string>
+    <string name="reader_note_inline_image_oversized_placeholder">Image exceeds display limit</string>
+
     <!-- NoteWebView: retry entry after the rich-text renderer falls back to plain text -->
     <string name="reader_note_web_view_retry_rich_text">Retry rich-text rendering</string>
 

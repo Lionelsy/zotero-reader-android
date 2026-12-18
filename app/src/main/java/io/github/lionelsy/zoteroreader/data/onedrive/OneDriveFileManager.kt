@@ -14,9 +14,15 @@ import io.github.lionelsy.zoteroreader.domain.CacheNotice
 import io.github.lionelsy.zoteroreader.domain.CacheNoticeKind
 import io.github.lionelsy.zoteroreader.domain.CacheNoticeSource
 import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalFileSource
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalSource
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalSourceFailure
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalSourceResult
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
+import io.github.lionelsy.zoteroreader.domain.isValidNoteImageAttachmentKey
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.SafeUserMessageException
 import io.github.lionelsy.zoteroreader.util.SecretRedactor
@@ -41,6 +47,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
@@ -311,6 +318,14 @@ class LocalMirrorAttachmentMissingException(
 class LocalMirrorCopyMismatchException(
     strings: AppStrings
 ) : IOException(strings[R.string.data_onedrive_file_mirror_copy_mismatch_exception]), SafeUserMessageException
+
+/**
+ * A non-PDF attachment reached a PDF-only cache, mirror or download entry point. Note image
+ * attachments stay local-only and must never be downloaded or staged into `pdf_cache`.
+ */
+class UnsupportedAttachmentTypeException(
+    val attachmentKey: String
+) : IllegalArgumentException("Unsupported attachment type")
 
 /** Prefix this file writes into `attachments.remoteETag` for a copy staged from the local folder. */
 internal const val SAF_ETAG_PREFIX = "saf:"
@@ -1133,6 +1148,9 @@ internal object PdfCacheEvictor {
             // Note: external preview copies live in non-hidden `external_preview/` so they ARE
             // accounted for in cache stats and evicted first by LRU.
             if (entry.name.startsWith(".")) continue
+            // A symlink can point at another key's directory or outside the cache root; never
+            // follow it while scanning or evicting.
+            if (Files.isSymbolicLink(entry.toPath())) continue
             if (entry.isDirectory) {
                 collectCachedFilesRecursive(entry, out)
             } else if (entry.isFile && !entry.name.endsWith(".part", ignoreCase = true)) {
@@ -1234,7 +1252,7 @@ internal object PdfCacheEvictor {
 
         // Clean up any legacy hidden `.external_preview` directory from older builds.
         val legacyHiddenPreview = File(cacheRootDir, ".external_preview")
-        if (legacyHiddenPreview.exists()) {
+        if (legacyHiddenPreview.exists() && !Files.isSymbolicLink(legacyHiddenPreview.toPath())) {
             runCatching { legacyHiddenPreview.deleteRecursively() }
         }
 
@@ -1247,6 +1265,7 @@ internal object PdfCacheEvictor {
             val path = att.localCachePath
             if (path.isNullOrBlank()) continue
             val file = File(path)
+            val canonical = runCatching { file.canonicalFile }.getOrNull() ?: continue
             val isInsideCache = runCatching {
                 OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, file)
             }.isSuccess
@@ -1257,7 +1276,17 @@ internal object PdfCacheEvictor {
             }
 
             if (file.exists() && file.isFile) {
-                val canonical = file.canonicalFile
+                val safeKey = runCatching {
+                    OneDrivePathEncoder.validateAttachmentKey(att.key)
+                }.getOrNull()
+                val insideOwnKeyDir = safeKey != null &&
+                    !Files.isSymbolicLink(file.toPath()) &&
+                    isInsideRealKeyDirectory(cacheRootDir, safeKey, canonical)
+                if (!insideOwnKeyDir) {
+                    // A symlinked key directory or file must never make another attachment's
+                    // (or an outside) file look evictable through this attachment's row.
+                    continue
+                }
                 trackedCanonicalPaths.add(canonical.path)
                 existingEntries.add(att to canonical)
             } else {
@@ -1326,6 +1355,13 @@ internal object PdfCacheEvictor {
         }
     }
 
+    private fun isInsideRealKeyDirectory(cacheRootDir: File, safeKey: String, file: File): Boolean {
+        val keyDir = runCatching {
+            OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
+        }.getOrNull() ?: return false
+        return file.path == keyDir.path || file.path.startsWith(keyDir.path + File.separator)
+    }
+
     fun pruneEmptyParentDir(cacheRootDir: File, parentDir: File?) {
         if (parentDir == null) return
         val canonicalRoot = runCatching { cacheRootDir.canonicalFile }.getOrNull() ?: return
@@ -1366,15 +1402,15 @@ internal fun locateDirectMirrorFile(
     attachment: AttachmentEntity
 ): File? {
     val keyDir = runCatching {
-        OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(mirrorRoot, safeKey))
+        OneDrivePathEncoder.canonicalKeyDirectory(mirrorRoot, safeKey)
     }.getOrNull() ?: return null
-    if (!keyDir.exists() || !keyDir.isDirectory || !keyDir.canRead()) return null
+    if (!keyDir.isDirectory || !keyDir.canRead()) return null
 
     val filename = attachment.filename.trim()
     if (filename.isNotEmpty()) {
         val direct = runCatching {
             val safeName = OneDrivePathEncoder.validateRemoteFilename(filename)
-            OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(keyDir, safeName))
+            OneDrivePathEncoder.ensureWithinDirectory(keyDir, File(keyDir, safeName))
         }.getOrNull()
         if (direct != null && direct.exists() && direct.isFile && direct.canRead() && direct.length() > 0L) {
             return direct
@@ -1401,7 +1437,7 @@ internal fun locateDirectMirrorFile(
         }
         uniqueNameMatches.singleOrNull()?.let { match ->
             return runCatching {
-                OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, match)
+                OneDrivePathEncoder.ensureWithinDirectory(keyDir, match)
             }.getOrNull()
         }
     }
@@ -1442,7 +1478,8 @@ class OneDriveFileManager internal constructor(
     unverifiedCopyDirOverride: File? = null
 ) : OneDriveFileService, DownloadQuiescer, ScopedDownloadCanceller, AttachmentResolutionProvenance,
     BudgetedPrefetchFileResolver, DownloadStateSynchronizer, CachedDigestMemoInvalidator,
-    UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource, DownloadWaitNoticeSource {
+    UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource, DownloadWaitNoticeSource,
+    NoteImageLocalFileSource, NoteImageInvalidationSource {
 
     constructor(
         context: Context,
@@ -1515,6 +1552,18 @@ class OneDriveFileManager internal constructor(
 
     private val _downloadStates = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
     override val downloadStates: StateFlow<Map<String, DownloadState>> = _downloadStates.asStateFlow()
+
+    private val _noteImageRevision = MutableStateFlow(0L)
+    override val noteImageRevision: StateFlow<Long> = _noteImageRevision.asStateFlow()
+
+    /**
+     * Signals that local note image bytes or attachment metadata may have changed (cache wipe,
+     * eviction, sync, account switch, foreground resume). Only bumps an in-memory revision; it
+     * never downloads, syncs or writes anything.
+     */
+    override fun invalidateNoteImageState() {
+        _noteImageRevision.update { it + 1L }
+    }
 
     /**
      * Why a download is currently waiting (Retry-After/backoff) plus the remaining time. This is
@@ -1655,6 +1704,9 @@ class OneDriveFileManager internal constructor(
             val msg = safeDownloadFailureMessage(e, strings)
             updateState(attachment.key, DownloadState.Failed(attachment.key, msg, isNotFound = false))
             return Result.failure(safeDownloadException(e, msg))
+        }
+        if (!attachment.isPdf()) {
+            return Result.failure(UnsupportedAttachmentTypeException(attachment.key))
         }
 
         // Rejected while a cache wipe / account switch is running: its file or DB pointer could be
@@ -1910,6 +1962,9 @@ class OneDriveFileManager internal constructor(
             updateState(attachment.key, DownloadState.Idle)
             return Result.failure(safeDownloadException(e, msg))
         }
+        if (!attachment.isPdf()) {
+            return Result.failure(UnsupportedAttachmentTypeException(attachment.key))
+        }
         // The caller's Job is linked to the operation: a replaced/cancelled switch coroutine must
         // cancel the blocking Call/read instead of leaving the transfer running.
         val operation = registerOperation(safeKey, currentCoroutineContext()[Job])
@@ -2116,6 +2171,9 @@ class OneDriveFileManager internal constructor(
             val msg = safeDownloadFailureMessage(e, strings)
             updateState(attachment.key, DownloadState.Failed(attachment.key, msg, isNotFound = false))
             return Result.failure(safeDownloadException(e, msg))
+        }
+        if (!attachment.isPdf()) {
+            return Result.failure(UnsupportedAttachmentTypeException(attachment.key))
         }
 
         // Cancel anything still running for this key before joining the per-key mutex. Registration
@@ -2448,13 +2506,12 @@ class OneDriveFileManager internal constructor(
      */
     private fun cleanupOrphanPartFiles(safeKey: String, livePartFiles: Set<File>) {
         val keyDir = runCatching {
-            OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+            OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
         }.getOrNull() ?: return
-        if (!keyDir.isDirectory) return
         val livePaths = livePartFiles.mapTo(HashSet()) { it.absolutePath }
         val now = clock()
         keyDir.listFiles()?.forEach { file ->
-            if (!file.isFile) return@forEach
+            if (Files.isSymbolicLink(file.toPath()) || !file.isFile) return@forEach
             val live = file.absolutePath in livePaths
             // A freshly created staging file may belong to a download that started after our
             // snapshot; only reap leftovers old enough to be from a dead process.
@@ -2477,11 +2534,14 @@ class OneDriveFileManager internal constructor(
         for (entry in entries) {
             if (entry.name in liveKeys) continue
             runCatching {
-                val attachmentDir = OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, entry)
-                if (!attachmentDir.isDirectory) return@runCatching
+                val attachmentDir = OneDrivePathEncoder.canonicalKeyDirectory(
+                    cacheRootDir,
+                    entry.name
+                )
                 for (candidate in attachmentDir.listFiles().orEmpty()) {
                     runCatching {
-                        val file = OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, candidate)
+                        if (Files.isSymbolicLink(candidate.toPath())) return@runCatching
+                        val file = OneDrivePathEncoder.ensureWithinDirectory(attachmentDir, candidate)
                         if (!file.isFile) return@runCatching
                         if (!isOrphanPartFile(file.name, now - file.lastModified(), live = false)) {
                             return@runCatching
@@ -2802,7 +2862,12 @@ class OneDriveFileManager internal constructor(
                     committedBytes = targetFile.length(),
                     additionalProtectedAttachmentKeys = protectedAttachmentKeys
                 )
-                outcome?.let { invalidateCachedStates(it.evictedKeys) }
+                outcome?.let {
+                    invalidateCachedStates(it.evictedKeys)
+                    if (it.evictedCount > 0 || it.clearedMissingKeys.isNotEmpty()) {
+                        invalidateNoteImageState()
+                    }
+                }
             }
             onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN)
             if (operation.isCancelled || !currentCoroutineContext().isActive) {
@@ -3219,6 +3284,7 @@ class OneDriveFileManager internal constructor(
         operation: ActiveOperation? = null
     ): CachedResolution {
         ensureOperationActive(operation, safeKey)
+        if (attachment.isDeleted) return CachedResolution.Miss
         val expectedName = attachment.filename.trim()
         if (expectedName.isEmpty()) {
             // No name basis: a cached file may be a legacy fallback for another document.
@@ -3232,6 +3298,7 @@ class OneDriveFileManager internal constructor(
             isPdf = attachment.isPdf()
         )
         val dbRow = runCatching { metadataStore.getAttachmentByKey(safeKey) }.getOrNull()
+        if (dbRow?.isDeleted == true) return CachedResolution.Miss
         val expectedMd5 = firstValidMd5Hex(dbRow?.md5, attachment.md5)
         val acceptedMismatch = parseAcceptedMd5Mismatch(dbRow?.remoteETag ?: attachment.remoteETag)
             ?.takeIf { expectedMd5 != null && it.zoteroMd5.equals(expectedMd5, ignoreCase = true) }
@@ -3311,13 +3378,349 @@ class OneDriveFileManager internal constructor(
     }
 
     /**
+     * Read-only local mirror access for note images. SAF trees are streamed directly instead of
+     * being staged into `pdf_cache`, so no cache metadata, LRU pass or download state is touched
+     * and the file is never written. A missing or revoked local folder is reported as a typed
+     * result; no Graph request is ever made from this path.
+     */
+    override suspend fun readMirrorImage(
+        attachment: AttachmentEntity,
+        safeKey: String,
+        maxBytes: Long
+    ): NoteImageLocalSourceResult {
+        val mirrorPath = prefs.localStorageMirrorPath
+        val isSaf = mirrorPath.startsWith("content://", ignoreCase = true)
+        val source = if (isSaf) NoteImageLocalSource.SAF_MIRROR else NoteImageLocalSource.DIRECT_MIRROR
+        if (!isValidNoteImageAttachmentKey(safeKey) || attachment.key != safeKey) {
+            return NoteImageLocalSourceResult.Missing(source)
+        }
+
+        val operation = registerOperation(safeKey, currentCoroutineContext()[Job])
+            ?: return unavailableImageSource(source, NoteImageLocalSourceFailure.BUSY)
+        try {
+            return withContext(ioDispatcher) {
+                try {
+                    if (mirrorPath.isBlank()) {
+                        return@withContext NoteImageLocalSourceResult.Missing(NoteImageLocalSource.DIRECT_MIRROR)
+                    }
+                    val dbRow = try {
+                        metadataStore.getAttachmentByKey(safeKey)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (attachment.isDeleted || dbRow == null || dbRow.isDeleted) {
+                        return@withContext NoteImageLocalSourceResult.Missing(source)
+                    }
+                    if (isSaf) {
+                        readSafMirrorImage(safeKey, attachment, mirrorPath, operation, maxBytes)
+                    } else {
+                        readDirectMirrorImage(safeKey, attachment, mirrorPath, operation, maxBytes)
+                    }
+                } catch (_: DownloadCancelledException) {
+                    unavailableImageSource(source, NoteImageLocalSourceFailure.BUSY)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    unavailableImageSource(source, NoteImageLocalSourceFailure.FILE_UNREADABLE)
+                }
+            }
+        } finally {
+            unregisterOperation(operation)
+        }
+    }
+
+    /**
+     * Read-only app-cache access for note images. The newest metadata row must still exist and be
+     * active; usable candidates pass the shared path/key-directory/name checks and optional MD5
+     * verification. Rejected or unverified candidates are skipped, never deleted or invalidated.
+     */
+    override suspend fun readCachedImage(
+        attachment: AttachmentEntity,
+        safeKey: String,
+        maxBytes: Long
+    ): NoteImageLocalSourceResult {
+        if (!isValidNoteImageAttachmentKey(safeKey) || attachment.key != safeKey) {
+            return NoteImageLocalSourceResult.Missing(NoteImageLocalSource.APP_CACHE)
+        }
+        val operation = registerOperation(safeKey, currentCoroutineContext()[Job])
+            ?: return unavailableImageSource(NoteImageLocalSource.APP_CACHE, NoteImageLocalSourceFailure.BUSY)
+        try {
+            return withContext(ioDispatcher) {
+                try {
+                    readCachedImageLocked(attachment, safeKey, maxBytes, operation)
+                } catch (_: DownloadCancelledException) {
+                    unavailableImageSource(NoteImageLocalSource.APP_CACHE, NoteImageLocalSourceFailure.BUSY)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    unavailableImageSource(NoteImageLocalSource.APP_CACHE, NoteImageLocalSourceFailure.FILE_UNREADABLE)
+                }
+            }
+        } finally {
+            unregisterOperation(operation)
+        }
+    }
+
+    private fun readDirectMirrorImage(
+        safeKey: String,
+        attachment: AttachmentEntity,
+        mirrorPath: String,
+        operation: ActiveOperation,
+        maxBytes: Long
+    ): NoteImageLocalSourceResult {
+        ensureOperationActive(operation, safeKey)
+        val mirrorRoot = File(mirrorPath)
+        if (!mirrorRoot.exists() || !mirrorRoot.isDirectory || !mirrorRoot.canRead()) {
+            return unavailableImageSource(NoteImageLocalSource.DIRECT_MIRROR, NoteImageLocalSourceFailure.FOLDER_UNAVAILABLE)
+        }
+        val file = locateDirectMirrorFile(mirrorRoot, safeKey, attachment)
+            ?: return NoteImageLocalSourceResult.Missing(NoteImageLocalSource.DIRECT_MIRROR)
+        if (!file.exists() || !file.isFile || !file.canRead()) {
+            return unavailableImageSource(NoteImageLocalSource.DIRECT_MIRROR, NoteImageLocalSourceFailure.FILE_UNREADABLE)
+        }
+        val length = file.length()
+        if (length <= 0L) return NoteImageLocalSourceResult.Missing(NoteImageLocalSource.DIRECT_MIRROR)
+        if (maxBytes >= 0L && length > maxBytes) {
+            return unavailableImageSource(NoteImageLocalSource.DIRECT_MIRROR, NoteImageLocalSourceFailure.TOO_LARGE)
+        }
+        val read = try {
+            FileInputStream(file).use { input -> readBoundedImageBytes(input, maxBytes) }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            return unavailableImageSource(NoteImageLocalSource.DIRECT_MIRROR, NoteImageLocalSourceFailure.FILE_UNREADABLE)
+        }
+        return when (read) {
+            BoundedImageRead.TooLarge ->
+                unavailableImageSource(NoteImageLocalSource.DIRECT_MIRROR, NoteImageLocalSourceFailure.TOO_LARGE)
+            BoundedImageRead.Failed ->
+                unavailableImageSource(NoteImageLocalSource.DIRECT_MIRROR, NoteImageLocalSourceFailure.FILE_UNREADABLE)
+            is BoundedImageRead.Bytes -> {
+                if (read.value.isEmpty()) {
+                    return unavailableImageSource(
+                        NoteImageLocalSource.DIRECT_MIRROR,
+                        NoteImageLocalSourceFailure.FILE_UNREADABLE
+                    )
+                }
+                ensureOperationActive(operation, safeKey)
+                NoteImageLocalSourceResult.Found(NoteImageLocalSource.DIRECT_MIRROR, read.value)
+            }
+        }
+    }
+
+    private suspend fun readSafMirrorImage(
+        safeKey: String,
+        attachment: AttachmentEntity,
+        treeUriString: String,
+        operation: ActiveOperation,
+        maxBytes: Long
+    ): NoteImageLocalSourceResult {
+        ensureOperationActive(operation, safeKey)
+        if (!safDocumentAccess.isAvailable) {
+            return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.SAF_UNAVAILABLE)
+        }
+        val document = try {
+            safDocumentAccess.selectDocument(safeKey, attachment, treeUriString, operation)
+        } catch (_: DownloadCancelledException) {
+            return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.BUSY)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: LocalMirrorPermissionRevokedException) {
+            return unavailableImageSource(
+                NoteImageLocalSource.SAF_MIRROR,
+                NoteImageLocalSourceFailure.SAF_PERMISSION_REVOKED
+            )
+        } catch (_: LocalMirrorUnavailableException) {
+            return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.SAF_UNAVAILABLE)
+        } catch (_: LocalMirrorMatchException) {
+            return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.MATCH_REFUSED)
+        } catch (_: Exception) {
+            return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.SAF_UNAVAILABLE)
+        }
+        if (document == null) return NoteImageLocalSourceResult.Missing(NoteImageLocalSource.SAF_MIRROR)
+
+        if (document.sizeBytes > 0L && maxBytes >= 0L && document.sizeBytes > maxBytes) {
+            return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.TOO_LARGE)
+        }
+        val read = try {
+            safDocumentAccess.openStream(treeUriString, document).use { input ->
+                readBoundedImageBytes(input, maxBytes)
+            }
+        } catch (_: DownloadCancelledException) {
+            return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.BUSY)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.FILE_UNREADABLE)
+        }
+        return when (read) {
+            BoundedImageRead.TooLarge ->
+                unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.TOO_LARGE)
+            BoundedImageRead.Failed ->
+                unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.FILE_UNREADABLE)
+            is BoundedImageRead.Bytes -> {
+                if (read.value.isEmpty()) {
+                    return unavailableImageSource(
+                        NoteImageLocalSource.SAF_MIRROR,
+                        NoteImageLocalSourceFailure.FILE_UNREADABLE
+                    )
+                }
+                ensureOperationActive(operation, safeKey)
+                NoteImageLocalSourceResult.Found(NoteImageLocalSource.SAF_MIRROR, read.value)
+            }
+        }
+    }
+
+    private suspend fun readCachedImageLocked(
+        attachment: AttachmentEntity,
+        safeKey: String,
+        maxBytes: Long,
+        operation: ActiveOperation
+    ): NoteImageLocalSourceResult {
+        val dbRow = try {
+            metadataStore.getAttachmentByKey(safeKey)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        }
+        if (attachment.isDeleted || dbRow == null || dbRow.isDeleted) {
+            return NoteImageLocalSourceResult.Missing(NoteImageLocalSource.APP_CACHE)
+        }
+        val expectedName = attachment.filename.trim()
+        if (expectedName.isEmpty()) {
+            return NoteImageLocalSourceResult.Missing(NoteImageLocalSource.APP_CACHE)
+        }
+        if (!cacheRootDir.exists() || !cacheRootDir.isDirectory) {
+            return NoteImageLocalSourceResult.Missing(NoteImageLocalSource.APP_CACHE)
+        }
+        val expectedMd5 = firstValidMd5Hex(dbRow.md5, attachment.md5)
+        val expectedLocalName = OneDrivePathEncoder.sanitizeLocalFilename(
+            filename = expectedName,
+            fallbackKey = safeKey,
+            isPdf = attachment.isPdf()
+        )
+        val candidatePaths = ArrayList<String>(3)
+        dbRow.localCachePath?.takeIf { it.isNotBlank() }?.let(candidatePaths::add)
+        attachment.localCachePath?.takeIf { it.isNotBlank() }?.let(candidatePaths::add)
+        candidatePaths.add(File(File(cacheRootDir, safeKey), expectedLocalName).absolutePath)
+
+        val visitedCanonicalPaths = HashSet<String>()
+        var sawUnverified = false
+        var sawUnreadable = false
+        for (rawPath in candidatePaths) {
+            ensureOperationActive(operation, safeKey)
+            val canonicalPath = runCatching {
+                OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(rawPath))
+            }.getOrNull()?.path ?: continue
+            if (!visitedCanonicalPaths.add(canonicalPath)) continue
+            val check = inspectCachedCandidate(attachment, cacheRootDir, rawPath)
+            if (check !is CachedCandidateCheck.Usable) continue
+            val file = check.file
+            if (maxBytes >= 0L && file.length() > maxBytes) {
+                return unavailableImageSource(NoteImageLocalSource.APP_CACHE, NoteImageLocalSourceFailure.TOO_LARGE)
+            }
+            if (expectedMd5 != null) {
+                val matches = try {
+                    cachedFileMatchesExpectedMd5(file, expectedMd5, operation, safeKey)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    null
+                }
+                if (matches != true) {
+                    sawUnverified = true
+                    continue
+                }
+            }
+            val read = try {
+                FileInputStream(file).use { input -> readBoundedImageBytes(input, maxBytes) }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                BoundedImageRead.Failed
+            }
+            when (read) {
+                BoundedImageRead.TooLarge ->
+                    return unavailableImageSource(NoteImageLocalSource.APP_CACHE, NoteImageLocalSourceFailure.TOO_LARGE)
+                BoundedImageRead.Failed -> {
+                    sawUnreadable = true
+                    continue
+                }
+                is BoundedImageRead.Bytes -> {
+                    if (read.value.isEmpty()) {
+                        sawUnreadable = true
+                        continue
+                    }
+                    ensureOperationActive(operation, safeKey)
+                    return NoteImageLocalSourceResult.Found(NoteImageLocalSource.APP_CACHE, read.value)
+                }
+            }
+        }
+        return when {
+            sawUnverified -> unavailableImageSource(
+                NoteImageLocalSource.APP_CACHE,
+                NoteImageLocalSourceFailure.CACHE_UNVERIFIED
+            )
+            sawUnreadable -> unavailableImageSource(
+                NoteImageLocalSource.APP_CACHE,
+                NoteImageLocalSourceFailure.FILE_UNREADABLE
+            )
+            else -> NoteImageLocalSourceResult.Missing(NoteImageLocalSource.APP_CACHE)
+        }
+    }
+
+    private fun unavailableImageSource(
+        source: NoteImageLocalSource,
+        failure: NoteImageLocalSourceFailure
+    ): NoteImageLocalSourceResult = NoteImageLocalSourceResult.Unavailable(source, failure)
+
+    private sealed interface BoundedImageRead {
+        data class Bytes(val value: ByteArray) : BoundedImageRead
+        data object TooLarge : BoundedImageRead
+        data object Failed : BoundedImageRead
+    }
+
+    private fun readBoundedImageBytes(input: InputStream, maxBytes: Long): BoundedImageRead {
+        val maxAllowed = maxBytes.coerceAtLeast(0L)
+        return try {
+            val initialCapacity = minOf(maxAllowed, 64L * 1024L).toInt().coerceAtLeast(32)
+            val out = ByteArrayOutputStream(initialCapacity)
+            val buffer = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read == 0) {
+                    val single = input.read()
+                    if (single < 0) break
+                    if (maxAllowed - total < 1L) return BoundedImageRead.TooLarge
+                    out.write(single)
+                    total += 1L
+                    continue
+                }
+                if (maxAllowed - total < read.toLong()) return BoundedImageRead.TooLarge
+                out.write(buffer, 0, read)
+                total += read.toLong()
+            }
+            BoundedImageRead.Bytes(out.toByteArray())
+        } catch (_: Exception) {
+            BoundedImageRead.Failed
+        }
+    }
+
+    /**
      * Contract §6.3: `files/pdf_cache/<KEY>/` is the only place a cached copy may be reused from.
-     * Paths are canonical (`ensureWithinDirectory` output), so a symlink can never masquerade as
-     * belonging to this attachment's key directory.
+     * The key directory must resolve to its own lexical path without a symlink, matching
+     * `inspectCachedCandidate`; otherwise a symlinked key directory would make another key's file
+     * look like this attachment's and deletion could destroy that other attachment's data. Both
+     * [file] callers pass canonical paths (`ensureWithinDirectory` output).
      */
     private fun isInsideAttachmentKeyDir(safeKey: String, file: File): Boolean {
         val keyDir = runCatching {
-            OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+            OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
         }.getOrNull() ?: return false
         return file.path == keyDir.path || file.path.startsWith(keyDir.path + File.separator)
     }
@@ -3894,7 +4297,12 @@ class OneDriveFileManager internal constructor(
                 )
                 // Evicted files must not keep a `Cached` badge. The just-downloaded key is
                 // protected and therefore never in `evictedKeys`.
-                outcome?.let { invalidateCachedStates(it.evictedKeys) }
+                outcome?.let {
+                    invalidateCachedStates(it.evictedKeys)
+                    if (it.evictedCount > 0 || it.clearedMissingKeys.isNotEmpty()) {
+                        invalidateNoteImageState()
+                    }
+                }
             }.onFailure { err ->
                 Log.w(TAG, "Post-download LRU eviction failed: ${err.javaClass.simpleName}")
             }
