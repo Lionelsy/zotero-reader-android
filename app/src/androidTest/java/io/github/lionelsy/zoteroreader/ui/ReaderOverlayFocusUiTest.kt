@@ -7,9 +7,13 @@ import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusManager
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -257,6 +261,7 @@ class ReaderOverlayFocusUiTest {
         )
     }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     @Test
     fun readersTakeOverTheSemanticsTreeAndRestoreFocusToTheirTriggers() {
         val db = AppDatabase.createInMemory(app)
@@ -295,9 +300,19 @@ class ReaderOverlayFocusUiTest {
                 val realFocusManager = LocalFocusManager.current
                 val recording = remember { RecordingFocusManager(realFocusManager) }
                 recordingManager = recording
+                // Clickable cards are intentionally focusable only outside touch mode; this
+                // contract exercises keyboard/D-pad focus restoration to the reader trigger.
+                val keyboardInputMode = remember {
+                    object : InputModeManager {
+                        override val inputMode: InputMode = InputMode.Keyboard
+
+                        override fun requestInputMode(inputMode: InputMode): Boolean = false
+                    }
+                }
                 ZoteroStudyTheme(darkTheme = false) {
                     CompositionLocalProvider(
                         LocalFocusManager provides recording,
+                        LocalInputModeManager provides keyboardInputMode,
                         LocalDensity provides Density(density = 0.5f, fontScale = 1f)
                     ) {
                         Box(

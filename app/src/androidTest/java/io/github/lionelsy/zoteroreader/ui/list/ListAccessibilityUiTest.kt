@@ -54,6 +54,7 @@ import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
+import io.github.lionelsy.zoteroreader.ui.assertTextNotClipped
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import java.util.Locale
 import kotlin.math.abs
@@ -521,9 +522,9 @@ class ListAccessibilityUiTest {
             1,
             discardLayout.lineCount
         )
-        assertFalse(
-            "the discard label must not be squeezed or clipped at 240dp and 200% text",
-            discardLayout.hasVisualOverflow
+        assertTextNotClipped(
+            discardLayout,
+            "the discard label must not be squeezed or clipped at 240dp and 200% text"
         )
         val retryLayout = textLayoutOf(retryLabel)
         assertEquals(
@@ -531,9 +532,9 @@ class ListAccessibilityUiTest {
             1,
             retryLayout.lineCount
         )
-        assertFalse(
-            "the retry label must not be squeezed or clipped at 240dp and 200% text",
-            retryLayout.hasVisualOverflow
+        assertTextNotClipped(
+            retryLayout,
+            "the retry label must not be squeezed or clipped at 240dp and 200% text"
         )
         composeRule.onNodeWithText(abandonLabel).assertIsDisplayed().performClick()
         composeRule.waitForIdle()

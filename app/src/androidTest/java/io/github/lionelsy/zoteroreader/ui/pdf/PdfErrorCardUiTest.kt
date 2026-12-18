@@ -25,6 +25,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
+import io.github.lionelsy.zoteroreader.ui.assertTextNotClipped
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
@@ -74,7 +75,7 @@ class PdfErrorCardUiTest {
     private fun assertSingleLineUnclipped(label: String) {
         val layout = textLayout(label)
         assertEquals("\"$label\" must stay on one line", 1, layout.lineCount)
-        assertTrue("\"$label\" must not be clipped or ellipsized", !layout.hasVisualOverflow)
+        assertTextNotClipped(layout, "\"$label\" must not be clipped or ellipsized")
     }
 
     private fun assertGroupCentered(

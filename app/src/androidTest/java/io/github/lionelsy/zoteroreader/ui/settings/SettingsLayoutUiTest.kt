@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.os.LocaleList
 import android.util.DisplayMetrics
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredHeight
@@ -58,12 +59,12 @@ import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.ui.ZoteroKeyValidationUiState
+import io.github.lionelsy.zoteroreader.ui.assertTextNotClipped
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import java.util.Locale
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -152,6 +153,10 @@ class SettingsLayoutUiTest {
     private fun reveal(matcher: SemanticsMatcher) {
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(matcher)
         composeRule.waitForIdle()
+        // A LazyColumn item taller than the viewport lets performScrollToNode stop once the
+        // item is on screen; scroll the actual target into the viewport too.
+        composeRule.onNode(matcher).performScrollTo()
+        composeRule.waitForIdle()
     }
 
     private fun boundsOf(matcher: SemanticsMatcher): DpRect =
@@ -214,10 +219,7 @@ class SettingsLayoutUiTest {
         )
         for (label in listOf(exportLabel, importLabel)) {
             val layout = textLayout(label)
-            assertFalse(
-                "\"$label\" must not be clipped in the stacked button",
-                layout.hasVisualOverflow
-            )
+            assertTextNotClipped(layout, "\"$label\" must not be clipped in the stacked button")
             if (expectSingleLine) {
                 assertEquals("\"$label\" must stay on one line", 1, layout.lineCount)
             }
@@ -256,7 +258,7 @@ class SettingsLayoutUiTest {
         )
         for (label in listOf(exportLabel, importLabel)) {
             val layout = textLayout(label)
-            assertFalse("\"$label\" must not be clipped", layout.hasVisualOverflow)
+            assertTextNotClipped(layout, "\"$label\" must not be clipped")
             assertEquals("\"$label\" must stay on one line", 1, layout.lineCount)
         }
     }
@@ -278,7 +280,7 @@ class SettingsLayoutUiTest {
         }
         for (label in labels) {
             val layout = textLayout(label)
-            assertFalse("\"$label\" must not be clipped", layout.hasVisualOverflow)
+            assertTextNotClipped(layout, "\"$label\" must not be clipped")
             assertEquals("\"$label\" must stay on one line", 1, layout.lineCount)
         }
     }
@@ -312,9 +314,9 @@ class SettingsLayoutUiTest {
         )
         for (label in labels) {
             val layout = textLayout(label)
-            assertFalse(
-                "\"$label\" must not be clipped or ellipsized at 200% text",
-                layout.hasVisualOverflow
+            assertTextNotClipped(
+                layout,
+                "\"$label\" must not be clipped or ellipsized at 200% text"
             )
             assertEquals("\"$label\" must stay on one line at 200% text", 1, layout.lineCount)
         }
@@ -332,7 +334,7 @@ class SettingsLayoutUiTest {
                 "(label bottom=${labelBounds.bottom.value}, value top=${valueBounds.top.value})",
             valueBounds.top.value >= labelBounds.bottom.value - 1f
         )
-        assertFalse("the posture value must not be clipped", layout.hasVisualOverflow)
+        assertTextNotClipped(layout, "the posture value must not be clipped")
         return layout
     }
 
@@ -350,7 +352,7 @@ class SettingsLayoutUiTest {
                 labelBounds.top.value < valueBounds.bottom.value
         )
         assertEquals("the inline posture value must stay on one line", 1, layout.lineCount)
-        assertFalse("the posture value must not be clipped", layout.hasVisualOverflow)
+        assertTextNotClipped(layout, "the posture value must not be clipped")
     }
 
     private fun assertWriteDetectedBadgeOwnRow(
@@ -363,7 +365,7 @@ class SettingsLayoutUiTest {
         val badge = boundsOfText(badgeLabel)
         val signOut = boundsOf(buttonMatcher(signOutLabel))
         val layout = textLayout(badgeLabel)
-        assertFalse("the write-detected badge must stay complete", layout.hasVisualOverflow)
+        assertTextNotClipped(layout, "the write-detected badge must stay complete")
         assertTrue(
             "the write-detected badge must move below the Sign out row " +
                 "(sign out bottom=${signOut.bottom.value}, badge top=${badge.top.value})",
@@ -381,7 +383,7 @@ class SettingsLayoutUiTest {
         val badge = boundsOfText(badgeLabel)
         val signOut = boundsOf(buttonMatcher(signOutLabel))
         val layout = textLayout(badgeLabel)
-        assertFalse("the write-detected badge must stay complete", layout.hasVisualOverflow)
+        assertTextNotClipped(layout, "the write-detected badge must stay complete")
         assertEquals("the shared-row badge must stay on one line", 1, layout.lineCount)
         assertTrue(
             "the write-detected badge must share the Sign out row " +
@@ -408,7 +410,7 @@ class SettingsLayoutUiTest {
         val badge = boundsOfText(badgeLabel)
         val signOut = boundsOf(buttonMatcher(signOutLabel))
         val layout = textLayout(badgeLabel)
-        assertFalse("the write-detected badge must stay complete", layout.hasVisualOverflow)
+        assertTextNotClipped(layout, "the write-detected badge must stay complete")
         assertEquals("the write-detected badge must stay on one line", 1, layout.lineCount)
         val sharesRow = badge.top.value < signOut.bottom.value &&
             signOut.top.value < badge.bottom.value
@@ -439,7 +441,7 @@ class SettingsLayoutUiTest {
             refetch.top.value >= counts.bottom.value - 1f
         )
         val layout = textLayout(hint)
-        assertFalse("the stacked re-fetch hint must not be clipped", layout.hasVisualOverflow)
+        assertTextNotClipped(layout, "the stacked re-fetch hint must not be clipped")
     }
 
     private fun assertFooterSharesRow(context: Context, countText: String) {
@@ -473,9 +475,9 @@ class SettingsLayoutUiTest {
         composeRule.waitForIdle()
         val fieldLabel = context.getString(R.string.settings_paste_callback_field)
         val layout = textLayout(fieldLabel)
-        assertFalse(
-            "\"$fieldLabel\" must not be clipped in its field at 200% text",
-            layout.hasVisualOverflow
+        assertTextNotClipped(
+            layout,
+            "\"$fieldLabel\" must not be clipped in its field at 200% text"
         )
     }
 
@@ -795,9 +797,11 @@ class SettingsLayoutUiTest {
         composeRule.onNode(buttonMatcher(toggleLabel)).performClick()
         composeRule.waitForIdle()
         val callbackUrl = "zoterood://oauth/callback?code=secret&state=synthetic"
-        val callbackMatcher = hasContentDescription(
-            englishText(R.string.settings_onedrive_callback_content_description)
-        ) and hasSetTextAction()
+        val callbackLabel = englishText(R.string.settings_paste_callback_field)
+        val callbackMatcher = hasSetTextAction() and hasText(callbackLabel)
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(callbackMatcher).fetchSemanticsNodes().isNotEmpty()
+        }
         reveal(callbackMatcher)
         composeRule.onNode(callbackMatcher).performTextInput(callbackUrl)
         composeRule.waitForIdle()
@@ -1084,9 +1088,11 @@ private fun SettingsContent(
     onPasteOneDriveCallback: ((String) -> Unit)? = {},
     onCancelZoteroAccountSwitch: () -> Unit = {}
 ) {
+    val activityResultRegistryOwner = requireNotNull(LocalActivityResultRegistryOwner.current)
     ZoteroStudyTheme(darkTheme = false) {
         CompositionLocalProvider(
             LocalContext provides context,
+            LocalActivityResultRegistryOwner provides activityResultRegistryOwner,
             LocalDensity provides Density(density = densityScale, fontScale = fontScale)
         ) {
             Box(

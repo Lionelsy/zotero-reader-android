@@ -33,11 +33,15 @@ class MainActivityConfigChangesInstrumentedTest {
             ActivityInfo.CONFIG_SCREEN_LAYOUT or
             ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE or
             ActivityInfo.CONFIG_KEYBOARD_HIDDEN
+        // The package manager reports mcc/mnc as platform-managed config bits even when the
+        // manifest does not spell them out. Mask them off and compare the manifest-controlled bits,
+        // which must stay exactly the declared orientation/size/layout/keyboard subset.
+        val platformManaged = ActivityInfo.CONFIG_MCC or ActivityInfo.CONFIG_MNC
         assertEquals(
             "configChanges must stay limited to orientation|screenSize|screenLayout|" +
                 "smallestScreenSize|keyboardHidden",
             expected,
-            info.configChanges
+            info.configChanges and platformManaged.inv()
         )
         assertEquals(
             "uiMode must not be swallowed by configChanges",

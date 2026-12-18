@@ -287,16 +287,6 @@ class DetailSectionHeadingUiTest {
             "the stacked subtitle must stay uncapped and unclipped",
             narrowLayout.hasVisualOverflow
         )
-
-        // 438dp content (478dp pane): short English headers stack at 200% text and share the row
-        // again at 100%, so the decision measures the current font scale instead of a fixed width.
-        composeRule.runOnIdle { paneWidth.value = 478.dp }
-        composeRule.waitForIdle()
-        openSection(
-            jumpLabel = englishContext.getString(R.string.detail_jump_pdf, 1),
-            title = "PDF"
-        )
-        assertStacked("PDF", englishContext.getString(R.string.reader_item_detail_pdf_single_subtitle))
         openSection(
             jumpLabel = englishContext.getString(R.string.detail_jump_annotations, 1),
             title = englishContext.getString(R.string.reader_item_detail_annotations_title)
@@ -305,6 +295,17 @@ class DetailSectionHeadingUiTest {
             englishContext.getString(R.string.reader_item_detail_annotations_title),
             englishContext.getString(R.string.reader_item_detail_annotations_subtitle)
         )
+
+        // 438dp content (478dp pane): the long English PDF header stacks at 200% text; at 100%
+        // the short headers share the row again, so the decision measures the current font scale
+        // instead of a fixed width.
+        composeRule.runOnIdle { paneWidth.value = 478.dp }
+        composeRule.waitForIdle()
+        openSection(
+            jumpLabel = englishContext.getString(R.string.detail_jump_pdf, 1),
+            title = "PDF"
+        )
+        assertStacked("PDF", englishContext.getString(R.string.reader_item_detail_pdf_single_subtitle))
 
         composeRule.runOnIdle { fontScale.value = 1f }
         composeRule.waitForIdle()
