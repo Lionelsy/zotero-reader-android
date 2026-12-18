@@ -914,9 +914,9 @@ class PdfReaderLogicTest {
             automatic.pendingPageTransfer
         )
 
-        val manualOriginal = pdfAttachment("M_ORIG", filename = "alpha.pdf")
-        val manualTrans = pdfAttachment("M_TRANS", filename = "beta.pdf")
-        val third = pdfAttachment("THIRD", filename = "gamma.pdf")
+        val manualOriginal = pdfAttachment("M_ORIG", filename = "alpha.pdf", parentItemKey = "ITEM")
+        val manualTrans = pdfAttachment("M_TRANS", filename = "beta.pdf", parentItemKey = "ITEM")
+        val third = pdfAttachment("THIRD", filename = "gamma.pdf", parentItemKey = "ITEM")
         val manualCandidates = listOf(manualOriginal, manualTrans, third)
         val pair = manualPair(
             itemKey = "ITEM",

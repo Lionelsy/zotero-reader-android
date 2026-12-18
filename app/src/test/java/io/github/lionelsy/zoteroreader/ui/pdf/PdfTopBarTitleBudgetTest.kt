@@ -351,7 +351,7 @@ class PdfTopBarTitleBudgetTest {
                 bilingualLabel = enLabels[0],
                 twoPageLabel = enLabels[1],
                 notesLabel = enLabels[2],
-                labelWidthDp = englishMeasured::getValue
+                labelWidthDp = { englishMeasured.getValue(it) }
             )
             assertEquals(
                 "English top-bar widths at font scale $fontScale",
@@ -365,7 +365,7 @@ class PdfTopBarTitleBudgetTest {
                 bilingualLabel = zhLabels[0],
                 twoPageLabel = zhLabels[1],
                 notesLabel = zhLabels[2],
-                labelWidthDp = chineseMeasured::getValue
+                labelWidthDp = { chineseMeasured.getValue(it) }
             )
             assertEquals(
                 "Chinese top-bar widths at font scale $fontScale",
@@ -414,7 +414,7 @@ class PdfTopBarTitleBudgetTest {
             bilingualLabel = labels[0],
             twoPageLabel = labels[1],
             notesLabel = labels[2],
-            labelWidthDp = measured::getValue
+            labelWidthDp = { text -> measured.getValue(text) }
         )
 
         val layout = resolvePdfTopBarLayout(840, EXPANDED, widths, ALL_CONTROLS, fontScale = fontScale)
@@ -464,8 +464,8 @@ class PdfTopBarTitleBudgetTest {
 
         val style = pdfTopBarMeasureLabelStyle(base)
 
-        assertEquals(PdfTopBarLabelFontSize, style.fontSize)
-        assertEquals(12f, style.fontSize.value, 0.001f)
-        assertEquals(FontWeight.SemiBold, style.fontWeight)
+        assertTrue("font size must match the painted 12sp", style.fontSize == PdfTopBarLabelFontSize)
+        assertTrue("font size value must be 12", style.fontSize.value == 12f)
+        assertTrue("labels are painted SemiBold", style.fontWeight == FontWeight.SemiBold)
     }
 }

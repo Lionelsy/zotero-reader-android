@@ -29,7 +29,7 @@ internal fun bilingualPairForItemKeys(
     .distinctUntilChanged()
     .flatMapLatest { itemKey ->
         if (itemKey == null) {
-            flowOf(null)
+            flowOf<BilingualPairEntity?>(null)
         } else {
             observe(itemKey).catch { e ->
                 onError(itemKey, e)

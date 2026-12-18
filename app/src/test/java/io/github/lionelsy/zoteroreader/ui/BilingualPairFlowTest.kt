@@ -11,6 +11,7 @@ import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairAssignOutcome
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -63,9 +64,9 @@ class BilingualPairFlowTest {
                     observedKeys += itemKey
                     when (itemKey) {
                         "ITEM_A" -> MutableStateFlow<BilingualPairEntity?>(pairA)
-                        "ITEM_B" -> flowOf(pairB)
+                        "ITEM_B" -> flowOf<BilingualPairEntity?>(pairB)
                         "ITEM_BAD" -> flow<BilingualPairEntity?> { throw IllegalStateException("pair read failed") }
-                        else -> flowOf(null)
+                        else -> flowOf<BilingualPairEntity?>(null)
                     }
                 },
                 onError = { itemKey, error -> errors += itemKey to error }

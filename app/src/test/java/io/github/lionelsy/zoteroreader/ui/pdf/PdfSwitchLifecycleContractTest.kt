@@ -21,6 +21,7 @@ import io.github.lionelsy.zoteroreader.ui.resolvePdfSourceReadiness
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -434,7 +435,7 @@ class PdfSwitchLifecycleContractTest {
     }
 
     @Test
-    fun offlineBadgesRequireAProbedReadableFile() {
+    fun offlineBadgesRequireAProbedReadableFile() = runTest {
         val readableRow = pdfAttachment("ROW_OK", parentItemKey = "ITEM_1")
         val unreadableRow = pdfAttachment("ROW_BAD", parentItemKey = "ITEM_2")
         val parentlessRow = pdfAttachment("ROW_SOLO", parentItemKey = null)

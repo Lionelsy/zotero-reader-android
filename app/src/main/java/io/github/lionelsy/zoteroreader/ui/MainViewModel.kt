@@ -4968,7 +4968,7 @@ class MainViewModel(
                 val keys = offlineTruthKeySets(
                     rows = rows,
                     cachedStates = cachedStates,
-                    rowReadable = ::rowIsOffline,
+                    rowReadable = { row -> rowIsOffline(row) },
                     cachedFileReadable = { state ->
                         OneDriveFileManager.isReadableLocalFile(state.localFile)
                     },

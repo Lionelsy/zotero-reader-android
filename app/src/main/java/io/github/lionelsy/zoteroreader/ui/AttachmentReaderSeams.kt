@@ -162,12 +162,12 @@ internal data class OfflineTruthKeys(
     val itemKeys: Set<String>
 )
 
-internal fun offlineTruthKeySets(
+internal suspend fun offlineTruthKeySets(
     rows: List<AttachmentEntity>,
     cachedStates: List<DownloadState.Cached>,
     rowReadable: (AttachmentEntity) -> Boolean,
     cachedFileReadable: (DownloadState.Cached) -> Boolean,
-    parentItemKeyFor: (String) -> String?
+    parentItemKeyFor: suspend (String) -> String?
 ): OfflineTruthKeys {
     val readableRows = rows.filter(rowReadable)
     val readableStates = cachedStates.filter(cachedFileReadable)
