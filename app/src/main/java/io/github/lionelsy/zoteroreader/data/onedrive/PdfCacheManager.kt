@@ -808,6 +808,9 @@ class PdfCacheManager internal constructor(
                 protectedAttachmentKey = protectedAttachmentKey
             )
             invalidateDownloadStates(eviction)
+            if (eviction.evictedCount > 0 || eviction.clearedMissingKeys.isNotEmpty()) {
+                notifyNoteImageInvalidation()
+            }
 
             // Classify from what is *actually readable now*, not from mid-loop success calls.
             var retainedCache = 0

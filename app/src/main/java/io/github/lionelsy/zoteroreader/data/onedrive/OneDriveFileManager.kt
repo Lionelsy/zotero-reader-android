@@ -2839,7 +2839,12 @@ class OneDriveFileManager internal constructor(
                     committedBytes = targetFile.length(),
                     additionalProtectedAttachmentKeys = protectedAttachmentKeys
                 )
-                outcome?.let { invalidateCachedStates(it.evictedKeys) }
+                outcome?.let {
+                    invalidateCachedStates(it.evictedKeys)
+                    if (it.evictedCount > 0 || it.clearedMissingKeys.isNotEmpty()) {
+                        invalidateNoteImageState()
+                    }
+                }
             }
             onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN)
             if (operation.isCancelled || !currentCoroutineContext().isActive) {
@@ -4267,7 +4272,12 @@ class OneDriveFileManager internal constructor(
                 )
                 // Evicted files must not keep a `Cached` badge. The just-downloaded key is
                 // protected and therefore never in `evictedKeys`.
-                outcome?.let { invalidateCachedStates(it.evictedKeys) }
+                outcome?.let {
+                    invalidateCachedStates(it.evictedKeys)
+                    if (it.evictedCount > 0 || it.clearedMissingKeys.isNotEmpty()) {
+                        invalidateNoteImageState()
+                    }
+                }
             }.onFailure { err ->
                 Log.w(TAG, "Post-download LRU eviction failed: ${err.javaClass.simpleName}")
             }
