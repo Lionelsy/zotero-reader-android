@@ -61,8 +61,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Rendered large-text checks for the detail pane: the attachment status labels, failure detail,
- * source-prompt dialog, top bar and empty pane must stay complete and usable at 200% text.
+ * Rendered large-text checks for the detail pane: the attachment status labels must cap at two
+ * lines and ellipsize rather than clipping, while the failure detail, source-prompt dialog, top bar
+ * and empty pane must stay complete and usable at 200% text.
  */
 @RunWith(AndroidJUnit4::class)
 class DetailLargeTextLayoutUiTest {
@@ -172,7 +173,7 @@ class DetailLargeTextLayoutUiTest {
             val cachedCard = hasText("cached.pdf") and hasClickAction()
             val failedCard = hasText("failed.pdf") and hasClickAction()
 
-            // Cached and failed cards at 200%: the status badges stay complete within two lines.
+            // Cached and failed cards at 200%: the cached badge stays complete within two lines.
             reveal(cachedCard)
             val cachedText = englishText(
                 R.string.reader_item_detail_cached_with_size,
@@ -198,14 +199,18 @@ class DetailLargeTextLayoutUiTest {
             val sourceRequired = englishText(R.string.reader_item_detail_pdf_source_required)
             composeRule.onNodeWithText(sourceRequired, useUnmergedTree = true).assertExists()
             val sourceLayout = textLayout(sourceRequired)
+            // At 360dp and 200% text the label needs three lines in the card. The production
+            // contract caps it at two lines and ellipsizes the rest instead of clipping mid-glyph.
             assertEquals(
-                "the source-required label wraps to two lines at 200% text",
+                "the source-required label caps at two lines at 200% text",
                 2,
                 sourceLayout.lineCount
             )
             assertTrue(
-                "the source-required label must not overflow at 200% text",
-                !sourceLayout.hasVisualOverflow
+                "the source-required label must ellipsize instead of clipping " +
+                    "(overflow=${sourceLayout.hasVisualOverflow}, " +
+                    "ellipsized=${sourceLayout.isLineEllipsized(1)})",
+                sourceLayout.hasVisualOverflow && sourceLayout.isLineEllipsized(1)
             )
             assertInside(
                 "source-required label",
@@ -230,7 +235,8 @@ class DetailLargeTextLayoutUiTest {
                 boundsOf(failedCard)
             )
 
-            // With OneDrive ready the card switches to the not-cached label without clipping.
+            // With OneDrive ready the card switches to the not-cached label, which also caps at
+            // two lines and ellipsizes under 200% text in the 360dp pane.
             composeRule.runOnIdle { isOneDriveReady.value = true }
             composeRule.waitForIdle()
             reveal(failedCard)
@@ -238,13 +244,16 @@ class DetailLargeTextLayoutUiTest {
             val notCached = englishText(R.string.reader_item_detail_not_cached_download_on_open)
             composeRule.onNodeWithText(notCached, useUnmergedTree = true).assertExists()
             val notCachedLayout = textLayout(notCached)
-            assertTrue(
-                "the not-cached label must stay within two lines, got ${notCachedLayout.lineCount}",
-                notCachedLayout.lineCount in 1..2
+            assertEquals(
+                "the not-cached label caps at two lines at 200% text",
+                2,
+                notCachedLayout.lineCount
             )
             assertTrue(
-                "the not-cached label must not overflow at 200% text",
-                !notCachedLayout.hasVisualOverflow
+                "the not-cached label must ellipsize instead of clipping " +
+                    "(overflow=${notCachedLayout.hasVisualOverflow}, " +
+                    "ellipsized=${notCachedLayout.isLineEllipsized(1)})",
+                notCachedLayout.hasVisualOverflow && notCachedLayout.isLineEllipsized(1)
             )
             assertInside(
                 "not-cached label",

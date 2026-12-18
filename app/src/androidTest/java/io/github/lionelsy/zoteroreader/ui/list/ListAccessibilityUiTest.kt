@@ -480,7 +480,8 @@ class ListAccessibilityUiTest {
         composeRule.waitForIdle()
         assertEquals(2, retryClicks)
 
-        // Narrow pane at 200% text: both actions wrap inside the pane without overlapping.
+        // Narrow pane at 200% text: both actions wrap onto separate rows inside the pane without
+        // overlapping, and neither label is squeezed or clipped.
         composeRule.runOnIdle {
             fontScale.value = 2f
             width.value = 240.dp
@@ -499,12 +500,59 @@ class ListAccessibilityUiTest {
             "discard stays before retry when wrapped",
             actionBefore(narrowDiscard, narrowRetry)
         )
+        assertTrue(
+            "the wrapped retry action must start below discard " +
+                "(discard=$narrowDiscard, retry=$narrowRetry)",
+            narrowRetry.top.value >= narrowDiscard.bottom.value - 1f
+        )
+        assertTrue(
+            "discard must keep its natural button width " +
+                "(width=${(narrowDiscard.right - narrowDiscard.left).value}dp)",
+            (narrowDiscard.right - narrowDiscard.left).value >= 48f
+        )
+        assertTrue(
+            "retry must keep its natural button width " +
+                "(width=${(narrowRetry.right - narrowRetry.left).value}dp)",
+            (narrowRetry.right - narrowRetry.left).value >= 48f
+        )
+        val discardLayout = textLayoutOf(abandonLabel)
+        assertEquals(
+            "the discard label must stay on one line at 240dp and 200% text",
+            1,
+            discardLayout.lineCount
+        )
+        assertFalse(
+            "the discard label must not be squeezed or clipped at 240dp and 200% text",
+            discardLayout.hasVisualOverflow
+        )
+        val retryLayout = textLayoutOf(retryLabel)
+        assertEquals(
+            "the retry label must stay on one line at 240dp and 200% text",
+            1,
+            retryLayout.lineCount
+        )
+        assertFalse(
+            "the retry label must not be squeezed or clipped at 240dp and 200% text",
+            retryLayout.hasVisualOverflow
+        )
         composeRule.onNodeWithText(abandonLabel).assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText(retryLabel).assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         assertEquals(2, abandonClicks)
         assertEquals(3, retryClicks)
+    }
+
+    private fun textLayoutOf(label: String): TextLayoutResult {
+        val layouts = mutableListOf<TextLayoutResult>()
+        composeRule
+            .onNodeWithText(label, useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action
+            ?.invoke(layouts)
+        assertTrue("the \"$label\" node exposed no text layout", layouts.isNotEmpty())
+        return layouts.first()
     }
 
     private fun verticalOverlap(first: DpRect, second: DpRect): Boolean =
