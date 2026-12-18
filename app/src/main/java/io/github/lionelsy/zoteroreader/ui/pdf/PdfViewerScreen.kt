@@ -1749,7 +1749,10 @@ internal fun PdfTopOverlayBar(
                         .padding(horizontal = PdfTopBarRowHorizontalPadding, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onBack) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.size(48.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = stringResource(R.string.reader_pdf_viewer_back),
@@ -1841,7 +1844,10 @@ internal fun PdfTopOverlayBar(
                     }
 
                     if (topBarLayout.inlineNightInvert) {
-                        IconButton(onClick = onToggleNightInvert) {
+                        IconButton(
+                            onClick = onToggleNightInvert,
+                            modifier = Modifier.size(48.dp)
+                        ) {
                             Icon(
                                 imageVector = if (nightInvert) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
                                 contentDescription = if (nightInvert) {
@@ -1855,7 +1861,10 @@ internal fun PdfTopOverlayBar(
                     }
 
                     Box {
-                        IconButton(onClick = { overflowExpanded = true }) {
+                        IconButton(
+                            onClick = { overflowExpanded = true },
+                            modifier = Modifier.size(48.dp)
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.MoreVert,
                                 contentDescription = stringResource(R.string.reader_pdf_viewer_more_actions),
@@ -2555,30 +2564,18 @@ private fun PdfBottomScrubberBar(
                 }
 
                 if (pageCount > 1) {
-                    Slider(
-                        value = scrubValue.coerceIn(0f, (pageCount - 1).toFloat()),
-                        onValueChange = { raw ->
-                            isScrubbing = true
-                            scrubValue = raw
-                        },
-                        onValueChangeFinished = {
-                            val targetPage = scrubValue.roundToInt().coerceIn(0, pageCount - 1)
-                            isScrubbing = false
-                            onJumpToPage(targetPage)
-                        },
-                        valueRange = 0f..(pageCount - 1).toFloat(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = accentColor,
-                            activeTrackColor = accentColor,
-                            inactiveTrackColor = palette.sliderInactiveTrack
-                        ),
+                    // The semantics node is the outer 48dp box: Material3's Slider reports its
+                    // inner 44dp content bounds, which would make the TalkBack focus rectangle
+                    // and the rendered accessibility target smaller than the minimum touch target.
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
                             // Announce a page number ("第 4 / 20 页") instead of the raw slider
                             // fraction, and expose previous/next as accessibility actions for
-                            // TalkBack users who cannot drag the thumb.
-                            .semantics {
+                            // TalkBack users who cannot drag the thumb. Merge the slider's own
+                            // progress/focus semantics so the control stays one node.
+                            .semantics(mergeDescendants = true) {
                                 contentDescription = pageNavigationDescription
                                 stateDescription = pageLabel
                                 customActions = listOf(
@@ -2603,7 +2600,27 @@ private fun PdfBottomScrubberBar(
                                     }
                                 )
                             }
-                    )
+                    ) {
+                        Slider(
+                            value = scrubValue.coerceIn(0f, (pageCount - 1).toFloat()),
+                            onValueChange = { raw ->
+                                isScrubbing = true
+                                scrubValue = raw
+                            },
+                            onValueChangeFinished = {
+                                val targetPage = scrubValue.roundToInt().coerceIn(0, pageCount - 1)
+                                isScrubbing = false
+                                onJumpToPage(targetPage)
+                            },
+                            valueRange = 0f..(pageCount - 1).toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = accentColor,
+                                activeTrackColor = accentColor,
+                                inactiveTrackColor = palette.sliderInactiveTrack
+                            ),
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
         }

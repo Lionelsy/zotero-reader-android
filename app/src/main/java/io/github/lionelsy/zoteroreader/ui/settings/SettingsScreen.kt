@@ -264,11 +264,12 @@ internal fun cacheLimitColumnCount(availableWidthDp: Float, widestLabelWidthDp: 
 }
 
 /**
- * Equal width of one cache-limit segment when [columns] share [availableWidthDp]. The quarter-dp
- * safety margin keeps dp→px rounding from pushing the last segment of a full row onto its own line.
+ * Equal width of one cache-limit segment when [columns] share [availableWidthDp]. The half-dp
+ * safety margin keeps each segment's dp→px rounding from pushing the last segment of a full row
+ * onto its own line.
  */
 internal fun cacheLimitOptionWidthDp(availableWidthDp: Float, columns: Int): Float =
-    (availableWidthDp - CACHE_LIMIT_OPTION_GAP_DP * (columns - 1)) / columns - 0.25f
+    (availableWidthDp - CACHE_LIMIT_OPTION_GAP_DP * (columns - 1)) / columns - 0.5f
 
 /** Gap between a security-posture label and its value when they share one line. */
 internal const val SECURITY_POSTURE_LABEL_GAP_DP = 8f
@@ -762,7 +763,10 @@ fun SettingsScreen(
                 .padding(horizontal = 8.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onBack) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.size(48.dp)
+            ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                     contentDescription = stringResource(R.string.settings_back_content_description),
