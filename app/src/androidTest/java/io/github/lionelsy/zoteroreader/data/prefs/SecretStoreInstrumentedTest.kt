@@ -108,6 +108,7 @@ class SecretStoreInstrumentedTest {
 
         deletePreferencesFiles()
         deleteMasterKeyAlias()
+        deleteNewSecretArtifacts()
     }
 
     @After
@@ -116,6 +117,7 @@ class SecretStoreInstrumentedTest {
         File(context.applicationInfo.dataDir, "shared_prefs").setWritable(true, true)
         deletePreferencesFiles()
         deleteMasterKeyAlias()
+        deleteNewSecretArtifacts()
     }
 
     // ---------------------------------------------------------------------------------------
@@ -647,6 +649,187 @@ class SecretStoreInstrumentedTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // 11. New Keystore-backed container: round trip, reopen, no plaintext, fresh nonces
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun newSecretStoreRoundTripsReopensAndUsesFreshNonces() {
+        val store = newSecretStore()
+        assertTrue("the new store must be hardware-backed persistent", store.isHardwareBackedPersistent)
+        assertNull(store.runtimeFailureError)
+
+        val apiKey = "keystore-v2-api-key-中文🔑"
+        val refreshToken = "keystore-v2-refresh-token-秘密"
+        store.putString("zotero_api_key", apiKey)
+        store.putLong("onedrive_token_expires_at", -1_700_000_000_123L)
+        store.putString("onedrive_refresh_token", refreshToken)
+
+        assertEquals(apiKey, store.getString("zotero_api_key"))
+        assertEquals(-1_700_000_000_123L, store.getLong("onedrive_token_expires_at", 0L))
+        assertNull("a long entry must read as a null string", store.getString("onedrive_token_expires_at"))
+        assertEquals(
+            "a text entry must fall back to the long default",
+            99L,
+            store.getLong("zotero_api_key", 99L)
+        )
+
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        assertTrue("the new container must exist in noBackupFilesDir", container.exists())
+        assertEquals(context.noBackupFilesDir.canonicalPath, container.parentFile?.canonicalPath)
+        assertFalse(container.name == "zotero_od_secure_secrets.xml")
+
+        val nonces = mutableListOf<String>()
+        fun recordNonce(bytes: ByteArray) {
+            assertTrue("container must contain the full header", bytes.size >= 17)
+            val nonce = bytes.copyOfRange(5, 17)
+            assertEquals("header nonce must be 12 bytes", 12, nonce.size)
+            nonces += nonce.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xFF) }
+        }
+        val written = container.readBytes()
+        recordNonce(written)
+        for (plaintext in listOf("zotero_api_key", apiKey, refreshToken)) {
+            assertFalse("raw container leaked $plaintext", containsUtf8(written, plaintext))
+        }
+
+        val reopened = newSecretStore()
+        assertEquals(apiKey, reopened.getString("zotero_api_key"))
+        assertEquals(-1_700_000_000_123L, reopened.getLong("onedrive_token_expires_at", 0L))
+        assertEquals(refreshToken, reopened.getString("onedrive_refresh_token"))
+
+        reopened.putString("zotero_api_key", apiKey)
+        recordNonce(container.readBytes())
+
+        assertEquals(
+            "credential removal must persist on the new store",
+            CredentialRemoval.PERSISTED,
+            reopened.removeCredentials("onedrive_refresh_token")
+        )
+        assertNull(reopened.getString("onedrive_refresh_token"))
+        assertEquals(apiKey, reopened.getString("zotero_api_key"))
+        recordNonce(container.readBytes())
+
+        reopened.clearAll()
+        assertNull(reopened.getString("zotero_api_key"))
+        assertEquals(0L, reopened.getLong("onedrive_token_expires_at", 0L))
+        recordNonce(container.readBytes())
+
+        assertEquals("every write must use a fresh 12-byte nonce", nonces.size, nonces.toSet().size)
+
+        val afterClear = newSecretStore()
+        assertNull(afterClear.getString("zotero_api_key"))
+        assertNull(afterClear.getString("onedrive_refresh_token"))
+        assertEquals(0L, afterClear.getLong("onedrive_token_expires_at", 0L))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 12. Corrupted new container is confirmed corruption
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun tamperedNewSecretContainerIsConfirmedCorrupt() {
+        val store = newSecretStore()
+        val secretKey = "zotero_api_key"
+        val secretValue = "tamper-detection-secret-value"
+        store.putString(secretKey, secretValue)
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        val original = container.readBytes()
+        assertTrue(original.isNotEmpty())
+
+        container.writeBytes(original.copyOf(10))
+        val truncatedRead = expectInstrumentedFailure { store.getString(secretKey) }
+        assertEquals(
+            SecretFailureKind.CONFIRMED_CORRUPT,
+            SecretFailureClassifier.classify(truncatedRead)
+        )
+        assertFalse("truncated failure must not leak value", truncatedRead.toString().contains(secretValue))
+        assertFalse("truncated failure must not leak key", truncatedRead.toString().contains(secretKey))
+        val truncatedOpen = expectInstrumentedFailure { newSecretStore() }
+        assertEquals(
+            SecretFailureKind.CONFIRMED_CORRUPT,
+            SecretFailureClassifier.classify(truncatedOpen)
+        )
+
+        val badTag = original.copyOf()
+        badTag[badTag.size - 1] = (badTag[badTag.size - 1].toInt() xor 1).toByte()
+        container.writeBytes(badTag)
+        val tagRead = expectInstrumentedFailure { store.getString(secretKey) }
+        assertTrue(
+            "a tampered tag must surface AEADBadTagException: $tagRead",
+            tagRead is javax.crypto.AEADBadTagException
+        )
+        assertEquals(
+            SecretFailureKind.CONFIRMED_CORRUPT,
+            SecretFailureClassifier.classify(tagRead)
+        )
+        assertFalse("tampered failure must not leak value", tagRead.toString().contains(secretValue))
+        assertFalse("tampered failure must not leak key", tagRead.toString().contains(secretKey))
+        val tagOpen = expectInstrumentedFailure { newSecretStore() }
+        assertEquals(
+            SecretFailureKind.CONFIRMED_CORRUPT,
+            SecretFailureClassifier.classify(tagOpen)
+        )
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 13. Production destruction removes only the new container and new alias
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun destroyProductionSecretContainerRemovesOnlyNewArtifacts() {
+        val legacy = newPreferences()
+        assertTrue("precondition: the legacy container opens", legacy.isSecureStorageAvailable)
+        legacy.zoteroApiKey = API_KEY
+        flushEncryptedContainer()
+        assertTrue("precondition: legacy container exists", encryptedContainerExists())
+        assertTrue("precondition: legacy master key exists", masterKeyAliasExists())
+
+        val store = newSecretStore()
+        store.putString("new_container_probe", ACCESS_TOKEN)
+        val newContainer = newSecretContainerFile(context.noBackupFilesDir)
+        assertTrue("precondition: new container exists", newContainer.exists())
+        assertTrue("precondition: new master key exists", newSecretKeyAliasExists())
+
+        val destruction = destroyProductionSecretContainer(context)
+
+        assertTrue("the new container file must be gone", destruction.filesGone)
+        assertTrue("the new master key must be deleted", destruction.keyDeleted)
+        assertFalse("the new container must not exist on disk", newContainer.exists())
+        assertFalse(
+            "no new temp file may remain",
+            File(context.noBackupFilesDir, newContainer.name + ".tmp").exists()
+        )
+        assertFalse("the new master key alias must be gone", newSecretKeyAliasExists())
+        assertTrue("the legacy container must survive", encryptedContainerExists())
+        assertTrue("the legacy master key must survive", masterKeyAliasExists())
+
+        val legacyReopened = newPreferences()
+        assertTrue("the legacy store must still open", legacyReopened.isSecureStorageAvailable)
+        assertEquals("the legacy credential must still be readable", API_KEY, legacyReopened.zoteroApiKey)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 14. A non-AES key planted at the new alias is confirmed corruption
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun rsaKeyAtNewAliasIsConfirmedCorrupt() {
+        installIncompatibleNewMasterKey()
+        val failure = expectInstrumentedFailure { newSecretStore() }
+        assertEquals(
+            "a non-AES key at the new alias must be confirmed corruption",
+            SecretFailureKind.CONFIRMED_CORRUPT,
+            SecretFailureClassifier.classify(failure)
+        )
+        assertTrue(
+            "the new alias must still hold the planted non-AES key",
+            newSecretKeyAliasExists()
+        )
+        val text = failure.toString()
+        assertFalse("the failure must not mention a credential key", text.contains("zotero_api_key"))
+        assertFalse("the failure must not mention a credential value", text.contains(ACCESS_TOKEN))
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------------
 
@@ -774,6 +957,83 @@ class SecretStoreInstrumentedTest {
                 .putString(encryptedKey, "corrupted-ciphertext-not-a-valid-aead-payload")
                 .commit()
         )
+    }
+
+    private fun newSecretStore(): SecretStore =
+        openProductionSecretStore(context, ResourceAppStrings(context.resources))
+
+    private fun newSecretContainerTempFile(): File {
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        return File(context.noBackupFilesDir, container.name + ".tmp")
+    }
+
+    private fun newSecretKeyAliasExists(): Boolean = runCatching {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        keyStore.containsAlias(NEW_SECRET_KEY_ALIAS)
+    }.getOrDefault(false)
+
+    private fun deleteNewSecretKeyAlias() {
+        runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(NEW_SECRET_KEY_ALIAS)) {
+                keyStore.deleteEntry(NEW_SECRET_KEY_ALIAS)
+            }
+        }
+    }
+
+    private fun deleteNewSecretArtifacts() {
+        runCatching { newSecretContainerFile(context.noBackupFilesDir).delete() }
+        runCatching { newSecretContainerTempFile().delete() }
+        deleteNewSecretKeyAlias()
+    }
+
+    private fun installIncompatibleNewMasterKey() {
+        deleteNewSecretKeyAlias()
+
+        val spec = KeyGenParameterSpec.Builder(
+            NEW_SECRET_KEY_ALIAS,
+            KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
+        )
+            .setKeySize(2048)
+            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
+            .build()
+        val generator = KeyPairGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_RSA,
+            ANDROID_KEYSTORE
+        )
+        generator.initialize(spec)
+        generator.generateKeyPair()
+
+        assertTrue(
+            "precondition: a non-AES key must occupy the new master-key alias",
+            runCatching {
+                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                keyStore.getKey(NEW_SECRET_KEY_ALIAS, null) !is SecretKey
+            }.getOrDefault(false)
+        )
+    }
+
+    private fun expectInstrumentedFailure(block: () -> Unit): Throwable {
+        try {
+            block()
+        } catch (error: Throwable) {
+            return error
+        }
+        throw AssertionError("Expected an exception")
+    }
+
+    private fun containsUtf8(haystack: ByteArray, text: String): Boolean {
+        val needle = text.toByteArray(Charsets.UTF_8)
+        if (needle.isEmpty()) return true
+        if (needle.size > haystack.size) return false
+        outer@ for (start in 0..haystack.size - needle.size) {
+            for (offset in needle.indices) {
+                if (haystack[start + offset] != needle[offset]) continue@outer
+            }
+            return true
+        }
+        return false
     }
 
     private companion object {

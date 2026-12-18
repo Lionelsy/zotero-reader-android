@@ -194,4 +194,25 @@ class SecretFailureClassifierTest {
         assertEquals(7, SecretInitRetry.run(sleep = { slept = true }) { 7 })
         assertFalse(slept)
     }
+
+    // ---- new encrypted container format ----
+
+    @Test
+    fun secretContainerCorruptionIsConfirmedCorruption() {
+        val direct = SecretV2.corruption("corrupted secret container")
+        assertEquals(corrupt, SecretFailureClassifier.classify(direct))
+        assertEquals(corrupt, SecretFailureClassifier.classify(RuntimeException("wrap", direct)))
+        assertEquals(corrupt, SecretFailureClassifier.classify(SecurityException("wrap", direct)))
+        val wrapped = SecretV2.corruption("bad container version")
+        assertEquals(
+            corrupt,
+            SecretFailureClassifier.classify(RuntimeException("outer", SecurityException("inner", wrapped)))
+        )
+    }
+
+    @Test
+    fun plainIoExceptionWithoutContainerCorruptionStaysPossiblyTransient() {
+        assertEquals(transient, SecretFailureClassifier.classify(IOException("disk full")))
+        assertEquals(transient, SecretFailureClassifier.classify(IOException("write failed", RuntimeException("io"))))
+    }
 }
