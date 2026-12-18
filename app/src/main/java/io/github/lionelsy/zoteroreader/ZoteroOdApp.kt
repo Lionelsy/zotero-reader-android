@@ -332,9 +332,18 @@ class ZoteroOdApplication : Application(), AppDependencies {
             database = database,
             prefs = prefs,
             okHttpClient = zoteroOkHttpClient,
-            onAccountSwitched = { readingProgressRestoreWiring.onAccountSwitched() },
-            onInvalidateCachedFiles = { paths -> pdfCache.removeStaleCachePaths(paths) },
-            onSyncCompleted = { readingProgressRestoreWiring.onSyncCompleted() },
+            onAccountSwitched = {
+                readingProgressRestoreWiring.onAccountSwitched()
+                oneDriveFileManager.invalidateNoteImageState()
+            },
+            onInvalidateCachedFiles = { paths ->
+                pdfCache.removeStaleCachePaths(paths)
+                oneDriveFileManager.invalidateNoteImageState()
+            },
+            onSyncCompleted = {
+                readingProgressRestoreWiring.onSyncCompleted()
+                oneDriveFileManager.invalidateNoteImageState()
+            },
             strings = strings
         )
     }

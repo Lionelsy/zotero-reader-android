@@ -46,7 +46,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,12 +67,16 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteStoredNotice
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalService
 import io.github.lionelsy.zoteroreader.ui.horizontalSafeDrawingPadding
@@ -83,6 +89,7 @@ import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.util.Locale
@@ -152,7 +159,34 @@ fun NoteWebView(
     } else {
         null
     }
-    var resolvedInlineImages by remember(htmlContent, effectiveImageService) {
+    val imageInvalidationSource = effectiveImageService as? NoteImageInvalidationSource
+    val fallbackImageRevision = remember { MutableStateFlow(0L) }
+    val imageRevisionFlow = imageInvalidationSource?.noteImageRevision ?: fallbackImageRevision
+    val imageRevision by imageRevisionFlow.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var refreshTick by remember { mutableStateOf(0L) }
+    DisposableEffect(lifecycleOwner) {
+        var sawInitialResume = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (sawInitialResume) {
+                    refreshTick += 1L
+                } else {
+                    sawInitialResume = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    val imageStateIdentity = NoteImageStateIdentity(
+        imageService = effectiveImageService,
+        imageRevision = imageRevision,
+        refreshTick = refreshTick
+    )
+    var resolvedInlineImages by remember(htmlContent, imageStateIdentity) {
         mutableStateOf(
             if (effectiveImageService == null || !noteRawHtmlMayReferenceImages(htmlContent)) {
                 NoteResolvedInlineImages.EMPTY
@@ -161,13 +195,18 @@ fun NoteWebView(
             }
         )
     }
-    LaunchedEffect(htmlContent, effectiveImageService, strings) {
+    val session = remember { NoteRenderSession() }
+    LaunchedEffect(htmlContent, imageStateIdentity, strings) {
         if (resolvedInlineImages == null) {
-            resolvedInlineImages = resolveNoteInlineImagesForRender(
+            val resolutionToken = session.beginImageResolution(imageStateIdentity)
+            val resolved = resolveNoteInlineImagesForRender(
                 rawHtml = htmlContent,
                 imageService = effectiveImageService,
                 strings = strings
             )
+            if (session.isCurrentImageResolution(resolutionToken, imageStateIdentity)) {
+                resolvedInlineImages = resolved
+            }
         }
     }
     val currentInlineImages = resolvedInlineImages
@@ -181,13 +220,11 @@ fun NoteWebView(
             imageFingerprint = resolved.fingerprint
         )
     }
-    val renderCache = remember { NoteDocumentCache() }
-    val renderCoordinator = remember { NoteRenderCoordinator(renderCache) }
-    val renderStart = remember(renderKey) {
-        renderKey?.let { renderCoordinator.begin(it) }
+    val renderStart = remember(imageStateIdentity, renderKey) {
+        renderKey?.let { session.beginRender(imageStateIdentity, it) }
     }
-    var lastReadyDocument by remember { mutableStateOf<Ready?>(null) }
-    var lastDisplayedDocument by remember { mutableStateOf<NoteDocumentSnapshot?>(null) }
+    var lastReadyDocument by remember(imageStateIdentity) { mutableStateOf<Ready?>(null) }
+    var lastDisplayedDocument by remember(imageStateIdentity) { mutableStateOf<NoteDocumentSnapshot?>(null) }
     val loadingText = strings[R.string.reader_note_web_view_loading]
     val loadingPlaceholderDocument = remember(isDark, isCompactPreview, usePaperBackground, loadingText) {
         val html = buildNoteLoadingPlaceholderHtml(
@@ -203,7 +240,11 @@ fun NoteWebView(
         null -> lastDisplayedDocument ?: loadingPlaceholderDocument
         is Ready -> NoteDocumentSnapshot(renderStart.html, renderStart.contentHash)
         is Loading -> {
-            val current = renderCoordinator.currentDocument(lastReadyDocument, renderStart.key)
+            val current = session.currentDocument(
+                identity = imageStateIdentity,
+                ready = lastReadyDocument,
+                currentKey = renderStart.key
+            )
             val currentReady = lastReadyDocument
             if (current != null && currentReady != null) {
                 NoteDocumentSnapshot(current, currentReady.contentHash)
@@ -214,7 +255,7 @@ fun NoteWebView(
     }
     val styledDocument = styledDocumentSnapshot.html
     val styledDocumentContentHash = styledDocumentSnapshot.contentHash
-    LaunchedEffect(renderKey, renderStart, currentInlineImages) {
+    LaunchedEffect(imageStateIdentity, renderKey, renderStart, currentInlineImages) {
         val key = renderKey ?: return@LaunchedEffect
         val resolved = currentInlineImages ?: return@LaunchedEffect
         when (val start = renderStart) {
@@ -229,7 +270,7 @@ fun NoteWebView(
                     inlineImages = resolved.results,
                     imageLimits = NoteImageInlineLimits()
                 )
-                if (renderCoordinator.commit(start.token, key, rendered.html, rendered.contentHash)) {
+                if (session.commitRender(imageStateIdentity, start.token, key, rendered)) {
                     lastReadyDocument = Ready(key, rendered.html, rendered.contentHash)
                     lastDisplayedDocument = rendered
                 }

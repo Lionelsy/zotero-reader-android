@@ -14,6 +14,7 @@ import io.github.lionelsy.zoteroreader.domain.CacheNotice
 import io.github.lionelsy.zoteroreader.domain.CacheNoticeKind
 import io.github.lionelsy.zoteroreader.domain.CacheNoticeSource
 import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalFileSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalSourceFailure
@@ -1457,7 +1458,7 @@ class OneDriveFileManager internal constructor(
 ) : OneDriveFileService, DownloadQuiescer, ScopedDownloadCanceller, AttachmentResolutionProvenance,
     BudgetedPrefetchFileResolver, DownloadStateSynchronizer, CachedDigestMemoInvalidator,
     UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource, DownloadWaitNoticeSource,
-    NoteImageLocalFileSource {
+    NoteImageLocalFileSource, NoteImageInvalidationSource {
 
     constructor(
         context: Context,
@@ -1530,6 +1531,18 @@ class OneDriveFileManager internal constructor(
 
     private val _downloadStates = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
     override val downloadStates: StateFlow<Map<String, DownloadState>> = _downloadStates.asStateFlow()
+
+    private val _noteImageRevision = MutableStateFlow(0L)
+    override val noteImageRevision: StateFlow<Long> = _noteImageRevision.asStateFlow()
+
+    /**
+     * Signals that local note image bytes or attachment metadata may have changed (cache wipe,
+     * eviction, sync, account switch, foreground resume). Only bumps an in-memory revision; it
+     * never downloads, syncs or writes anything.
+     */
+    override fun invalidateNoteImageState() {
+        _noteImageRevision.update { it + 1L }
+    }
 
     /**
      * Why a download is currently waiting (Retry-After/backoff) plus the remaining time. This is

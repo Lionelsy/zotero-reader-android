@@ -7,6 +7,7 @@ import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.CacheStats
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
@@ -360,7 +361,19 @@ class PdfCacheManager internal constructor(
             protectedAttachmentKey = null
         )
         invalidateDownloadStates(outcome)
+        if (outcome.evictedCount > 0 || outcome.clearedMissingKeys.isNotEmpty()) {
+            notifyNoteImageInvalidation()
+        }
         outcome.evictedCount
+    }
+
+    /**
+     * Signals local image state observers (e.g. the note reader) after a cache operation that may
+     * have changed or removed local image bytes. Services implementing [NoteImageInvalidationSource]
+     * only bump an in-memory revision; nothing is downloaded.
+     */
+    private fun notifyNoteImageInvalidation() {
+        (fileService as? NoteImageInvalidationSource)?.invalidateNoteImageState()
     }
 
     /**
@@ -396,7 +409,7 @@ class PdfCacheManager internal constructor(
             }
         }
 
-        PdfCacheEvictor.evictionMutex.withLock {
+        val removed = PdfCacheEvictor.evictionMutex.withLock {
             val existing = metadataStore.getAttachmentByKey(safeKey)
             var removedAny = false
 
@@ -435,6 +448,10 @@ class PdfCacheManager internal constructor(
             (fileService as? DownloadStateSynchronizer)?.invalidateCachedStates(listOf(safeKey))
             removedAny
         }
+        if (removed) {
+            notifyNoteImageInvalidation()
+        }
+        removed
     }
 
     override suspend fun clearAllCache(): Int = withContext(ioDispatcher) {
@@ -488,7 +505,13 @@ class PdfCacheManager internal constructor(
                 deletedCount
             }
         } finally {
-            quiescer?.endClear()
+            try {
+                // Notify image observers only after clearing is lifted, so a re-resolve triggered
+                // by the revision cannot hit the BUSY rejection while clearingAll is still true.
+                quiescer?.endClear()
+            } finally {
+                notifyNoteImageInvalidation()
+            }
         }
     }
 
@@ -534,6 +557,9 @@ class PdfCacheManager internal constructor(
             invalidateDownloadStates(affectedKeys)
             if (deletedCount > 0) {
                 Log.i(TAG, "Removed $deletedCount invalidated cached PDF file(s)")
+            }
+            if (deletedCount > 0 || affectedKeys.isNotEmpty()) {
+                notifyNoteImageInvalidation()
             }
             deletedCount
         }

@@ -12,6 +12,7 @@ import io.github.lionelsy.zoteroreader.domain.NoteImageLocalSourceFailure
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalSourceResult
 import io.github.lionelsy.zoteroreader.domain.NoteImageMime
 import io.github.lionelsy.zoteroreader.domain.NoteImageUnavailableReason
+import io.github.lionelsy.zoteroreader.ui.detail.noteImageRenderFingerprint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -664,6 +665,95 @@ class OneDriveNoteImageLocalSourceTest {
         assertNoNetworkOrDownload()
     }
 
+    @Test
+    fun cacheWipeInvalidatesImageStateAndStopsOldCachedImageReads(): Unit = runBlocking {
+        val cacheKey = "CACHEIMG"
+        val mirrorKey = "MIRRORIM"
+        val mirrorRoot = tempFolder.newFolder("mirror_wipe")
+        prefs.localStorageMirrorPath = mirrorRoot.absolutePath
+        val mirrorFile = File(File(mirrorRoot, mirrorKey).apply { mkdirs() }, "diagram.png").apply {
+            writeBytes(onePixelPng)
+        }
+        val cachedFile = File(File(cacheDir, cacheKey).apply { mkdirs() }, "diagram.png").apply {
+            writeBytes(onePixelPng)
+        }
+        val cacheAttachment = imageAttachment(cacheKey, localCachePath = cachedFile.absolutePath)
+        val mirrorAttachment = imageAttachment(mirrorKey)
+        metadataStore.putAttachment(cacheAttachment)
+        metadataStore.putAttachment(mirrorAttachment)
+        val metadataSource = object : NoteImageAttachmentMetadataSource {
+            override suspend fun loadAttachments(keys: List<String>): List<AttachmentEntity> =
+                keys.mapNotNull { metadataStore.getAttachmentByKey(it) }
+        }
+        val resolver = NoteImageLocalResolver(
+            loadAttachments = metadataSource,
+            localFiles = fileManager,
+            limits = NoteImageLimits(),
+            ioDispatcher = Dispatchers.Unconfined
+        )
+
+        val beforeWipeRevision = fileManager.noteImageRevision.value
+        assertEquals(beforeWipeRevision, resolver.noteImageRevision.value)
+        val cachedBefore = resolver.resolveOne(cacheKey) as NoteImageLocalResult.Available
+        assertEquals(NoteImageLocalSource.APP_CACHE, cachedBefore.source)
+        assertArrayEquals(onePixelPng, cachedBefore.bytes)
+        val mirrorBefore = resolver.resolveOne(mirrorKey) as NoteImageLocalResult.Available
+        assertEquals(NoteImageLocalSource.DIRECT_MIRROR, mirrorBefore.source)
+        assertArrayEquals(onePixelPng, mirrorBefore.bytes)
+
+        val cacheManager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = fileManager,
+            strings = strings
+        ).apply {
+            ioDispatcher = Dispatchers.Unconfined
+        }
+        cacheManager.clearAllCache()
+
+        assertTrue(
+            "a cache wipe must bump the note image invalidation revision",
+            fileManager.noteImageRevision.value > beforeWipeRevision
+        )
+        assertEquals(fileManager.noteImageRevision.value, resolver.noteImageRevision.value)
+        assertFalse(cachedFile.exists())
+        assertTrue("a cache wipe must not delete the local mirror file", mirrorFile.exists())
+        val cachedAfter = resolver.resolveOne(cacheKey)
+        assertTrue(
+            "a wiped cache image must resolve as unavailable, got $cachedAfter",
+            cachedAfter is NoteImageLocalResult.Unavailable
+        )
+        assertEquals(
+            NoteImageUnavailableReason.LOCAL_FILE_NOT_FOUND,
+            (cachedAfter as NoteImageLocalResult.Unavailable).reason
+        )
+        val mirrorAfter = resolver.resolveOne(mirrorKey) as NoteImageLocalResult.Available
+        assertEquals(NoteImageLocalSource.DIRECT_MIRROR, mirrorAfter.source)
+        assertArrayEquals(onePixelPng, mirrorAfter.bytes)
+        assertTrue(
+            "note image reads must not create files in pdf_cache: ${snapshot(cacheDir)}",
+            snapshot(cacheDir).isEmpty()
+        )
+
+        val newMirrorBytes = pngHeader(width = 2, height = 2)
+        val fingerprintBefore = noteImageRenderFingerprint(mapOf(mirrorKey to mirrorAfter))
+        mirrorFile.writeBytes(newMirrorBytes)
+        val beforeResumeRevision = fileManager.noteImageRevision.value
+        fileManager.invalidateNoteImageState()
+
+        assertTrue(fileManager.noteImageRevision.value > beforeResumeRevision)
+        val rewritten = resolver.resolveOne(mirrorKey) as NoteImageLocalResult.Available
+        assertArrayEquals(newMirrorBytes, rewritten.bytes)
+        assertEquals(2, rewritten.width)
+        assertEquals(2, rewritten.height)
+        assertTrue(
+            "changed mirror bytes must change the render fingerprint",
+            noteImageRenderFingerprint(mapOf(mirrorKey to rewritten)) != fingerprintBefore
+        )
+        assertNoNetworkOrDownload()
+    }
+
     // -----------------------------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------------------------
@@ -725,6 +815,25 @@ class OneDriveNoteImageLocalSourceTest {
 
     private fun md5Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("MD5").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+
+    private fun pngHeader(width: Int, height: Int): ByteArray {
+        val out = ByteArray(33)
+        byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A).copyInto(out, 0)
+        out[11] = 13
+        out[12] = 'I'.code.toByte()
+        out[13] = 'H'.code.toByte()
+        out[14] = 'D'.code.toByte()
+        out[15] = 'R'.code.toByte()
+        out[16] = (width ushr 24).toByte()
+        out[17] = (width ushr 16).toByte()
+        out[18] = (width ushr 8).toByte()
+        out[19] = width.toByte()
+        out[20] = (height ushr 24).toByte()
+        out[21] = (height ushr 16).toByte()
+        out[22] = (height ushr 8).toByte()
+        out[23] = height.toByte()
+        return out
+    }
 
     private fun fakeSafAccess(
         bytes: ByteArray = onePixelPng,

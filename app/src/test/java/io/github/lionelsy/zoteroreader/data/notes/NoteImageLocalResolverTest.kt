@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.data.notes
 
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.domain.NoteImageAttachmentMetadataSource
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLimits
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalFileSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
@@ -13,6 +14,9 @@ import io.github.lionelsy.zoteroreader.domain.NoteImageUnavailableReason
 import io.github.lionelsy.zoteroreader.domain.isValidNoteImageAttachmentKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -745,6 +749,71 @@ class NoteImageLocalResolverTest {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Image invalidation revision and fresh reads
+    // -----------------------------------------------------------------------------------------
+
+    @Test
+    fun resolverDelegatesInvalidationAndReadsFreshBytesEveryResolve(): Unit = runBlocking {
+        val rows = mapOf("FRESH01" to imageRow("FRESH01"))
+        val firstBytes = pngHeader(width = 1, height = 1)
+        val secondBytes = pngHeader(width = 2, height = 2)
+        val files = InvalidatingLocalFileSource(firstBytes)
+        val resolver = NoteImageLocalResolver(
+            loadAttachments = RecordingMetadataSource(rows),
+            localFiles = files,
+            limits = NoteImageLimits(),
+            ioDispatcher = Dispatchers.Unconfined
+        )
+
+        assertEquals(0L, resolver.noteImageRevision.value)
+        val first = resolver.resolveOne("FRESH01") as NoteImageLocalResult.Available
+        assertArrayEquals(firstBytes, first.bytes)
+        assertEquals(1, first.width)
+
+        files.bytes = secondBytes
+        files.invalidateNoteImageState()
+
+        assertEquals(1L, resolver.noteImageRevision.value)
+        assertEquals(1, files.invalidateCalls)
+        val second = resolver.resolveOne("FRESH01") as NoteImageLocalResult.Available
+        assertArrayEquals(
+            "a changed local source must be read fresh on the next resolve",
+            secondBytes,
+            second.bytes
+        )
+        assertEquals(2, second.width)
+        assertEquals(2, second.height)
+
+        resolver.invalidateNoteImageState()
+        assertEquals(2L, resolver.noteImageRevision.value)
+        assertEquals(2, files.invalidateCalls)
+    }
+
+    @Test
+    fun resolverUsesOwnRevisionWhenLocalSourceHasNoInvalidationHook(): Unit = runBlocking {
+        val files = RecordingLocalFileSource(
+            onMirror = { NoteImageLocalSourceResult.Found(NoteImageLocalSource.DIRECT_MIRROR, onePixelPng) }
+        )
+        val resolver = resolver(
+            rows = mapOf("OWNKEY01" to imageRow("OWNKEY01")),
+            localFiles = files
+        )
+
+        assertEquals(0L, resolver.noteImageRevision.value)
+        resolver.invalidateNoteImageState()
+
+        assertEquals(1L, resolver.noteImageRevision.value)
+        assertAvailable(
+            resolver.resolveOne("OWNKEY01"),
+            NoteImageLocalSource.DIRECT_MIRROR,
+            NoteImageMime.PNG,
+            1,
+            1,
+            onePixelPng
+        )
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Helpers and fixtures
     // -----------------------------------------------------------------------------------------
 
@@ -850,6 +919,35 @@ class NoteImageLocalResolverTest {
             cacheCalls += safeKey to maxBytes
             cacheFailure?.let { throw it }
             return onCache(safeKey)
+        }
+    }
+
+    private class InvalidatingLocalFileSource(
+        var bytes: ByteArray
+    ) : NoteImageLocalFileSource, NoteImageInvalidationSource {
+        private val revision = MutableStateFlow(0L)
+        override val noteImageRevision: StateFlow<Long> = revision
+        var invalidateCalls: Int = 0
+            private set
+
+        override suspend fun readMirrorImage(
+            attachment: AttachmentEntity,
+            safeKey: String,
+            maxBytes: Long
+        ): NoteImageLocalSourceResult = NoteImageLocalSourceResult.Found(
+            NoteImageLocalSource.DIRECT_MIRROR,
+            bytes.copyOf()
+        )
+
+        override suspend fun readCachedImage(
+            attachment: AttachmentEntity,
+            safeKey: String,
+            maxBytes: Long
+        ): NoteImageLocalSourceResult = NoteImageLocalSourceResult.Missing(NoteImageLocalSource.APP_CACHE)
+
+        override fun invalidateNoteImageState() {
+            invalidateCalls++
+            revision.update { it + 1L }
         }
     }
 

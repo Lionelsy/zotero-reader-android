@@ -5,9 +5,11 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -375,6 +377,108 @@ class PdfCacheManagerTest {
         )
     }
 
+    @Test
+    fun clearAllCacheInvalidatesImageStateAfterEndingClear() = runBlocking {
+        val cached = createCachedAttachment(key = "IMGCLR01", itemKey = "ITEM_CLR", sizeBytes = 256, lastOpenedAt = 100L)
+        val files = RecordingInvalidatingCacheFileService()
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = files,
+            strings = strings
+        )
+
+        val before = files.noteImageRevision.value
+        val cleared = manager.clearAllCache()
+
+        assertEquals(1, cleared)
+        assertFalse(cached.exists())
+        assertEquals(1, files.invalidateCalls)
+        assertTrue(files.noteImageRevision.value > before)
+        val endClearIndex = files.events.indexOf("endClear")
+        val invalidateIndex = files.events.indexOf("invalidate")
+        assertTrue("endClear must be recorded: ${files.events}", endClearIndex >= 0)
+        assertTrue("invalidate must be recorded: ${files.events}", invalidateIndex >= 0)
+        assertTrue(
+            "image invalidation must happen after endClear: ${files.events}",
+            invalidateIndex > endClearIndex
+        )
+    }
+
+    @Test
+    fun cacheRemovalsInvalidateImageStateOnlyWhenSomethingWasRemoved() = runBlocking {
+        val files = RecordingInvalidatingCacheFileService()
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = files,
+            strings = strings
+        )
+
+        assertFalse(manager.removeAttachmentCache("NOPEKEY1"))
+        assertEquals(0, files.invalidateCalls)
+
+        val removedFile = createCachedAttachment(key = "IMGRMV01", itemKey = "ITEM_RMV", sizeBytes = 128, lastOpenedAt = 100L)
+        assertTrue(manager.removeAttachmentCache("IMGRMV01"))
+        assertFalse(removedFile.exists())
+        assertEquals(1, files.invalidateCalls)
+        assertEquals(1L, files.noteImageRevision.value)
+
+        val staleFile = createCachedAttachment(key = "IMGSTL01", itemKey = "ITEM_STL", sizeBytes = 128, lastOpenedAt = 200L)
+        val outside = tempFolder.newFile("outside_image_stale.bin").apply { writeBytes(ByteArray(32)) }
+        assertEquals(1, manager.removeStaleCachePaths(listOf(staleFile.absolutePath, outside.absolutePath)))
+        assertFalse(staleFile.exists())
+        assertTrue(outside.exists())
+        assertEquals(2, files.invalidateCalls)
+
+        assertEquals(0, manager.removeStaleCachePaths(emptyList()))
+        assertEquals(0, manager.removeStaleCachePaths(listOf(outside.absolutePath)))
+        assertEquals(2, files.invalidateCalls)
+    }
+
+    @Test
+    fun evictionInvalidatesImageStateWhenFilesOrDirtyPointersChange() = runBlocking {
+        val files = RecordingInvalidatingCacheFileService()
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = files,
+            strings = strings
+        )
+        val old = createCachedAttachment(key = "IMGOLD01", itemKey = "ITEM_OLD", sizeBytes = 500, lastOpenedAt = 100L)
+        val recent = createCachedAttachment(key = "IMGNEW01", itemKey = "ITEM_NEW", sizeBytes = 500, lastOpenedAt = 300L)
+
+        manager.cacheLimitProvider = { 1_000L }
+        assertEquals(0, manager.evictIfNeeded())
+        assertEquals(0, files.invalidateCalls)
+
+        manager.cacheLimitProvider = { 500L }
+        assertEquals(1, manager.evictIfNeeded())
+        assertFalse(old.exists())
+        assertTrue(recent.exists())
+        assertEquals(1, files.invalidateCalls)
+        assertEquals(1L, files.noteImageRevision.value)
+
+        val ghostPath = File(File(cacheDir, "IMGGHOST"), "ghost.pdf").absolutePath
+        metadataStore.putAttachment(
+            AttachmentEntity(
+                key = "IMGGHOST",
+                parentItemKey = "ITEM_GHOST",
+                filename = "ghost.pdf",
+                contentType = "application/pdf",
+                localCachePath = ghostPath,
+                cachedSizeBytes = 10L,
+                lastOpenedAt = 50L
+            )
+        )
+        manager.cacheLimitProvider = { 10_000L }
+        assertEquals(0, manager.evictIfNeeded())
+        assertEquals("a reconciled missing pointer must invalidate image state", 2, files.invalidateCalls)
+    }
+
     private fun createCachedAttachment(
         key: String,
         itemKey: String,
@@ -437,6 +541,50 @@ class PdfCacheManagerTest {
 
         override fun cancelDownload(attachmentKey: String) {
             cancelledKeys.add(attachmentKey)
+        }
+    }
+
+    private class RecordingInvalidatingCacheFileService :
+        OneDriveFileService, DownloadQuiescer, NoteImageInvalidationSource {
+        override val downloadStates: StateFlow<Map<String, DownloadState>> =
+            MutableStateFlow(emptyMap())
+        private val revision = MutableStateFlow(0L)
+        override val noteImageRevision: StateFlow<Long> = revision
+        val events = ArrayList<String>()
+        var invalidateCalls: Int = 0
+            private set
+
+        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
+            Result.failure(IllegalStateException("not used"))
+
+        override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
+            ensureCachedAttachment(attachment)
+
+        override fun cancelDownload(attachmentKey: String) = Unit
+
+        override fun beginClear() {
+            events.add("beginClear")
+        }
+
+        override fun endClear() {
+            events.add("endClear")
+        }
+
+        override fun cancelAllDownloads() = Unit
+
+        override suspend fun cancelAllDownloadsAndAwait(timeoutMillis: Long): Boolean {
+            events.add("cancelAllDownloadsAndAwait")
+            return true
+        }
+
+        override suspend fun awaitDownloadIdle(attachmentKey: String, timeoutMillis: Long): Boolean = true
+
+        override fun activeOperationKeys(): List<String> = emptyList()
+
+        override fun invalidateNoteImageState() {
+            invalidateCalls++
+            events.add("invalidate")
+            revision.update { it + 1L }
         }
     }
 }

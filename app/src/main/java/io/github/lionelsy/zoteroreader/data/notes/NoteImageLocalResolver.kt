@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.data.notes
 
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.domain.NoteImageAttachmentMetadataSource
+import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLimits
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalFileSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
@@ -14,6 +15,10 @@ import io.github.lionelsy.zoteroreader.domain.isValidNoteImageAttachmentKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
@@ -26,13 +31,34 @@ import java.util.Locale
  * validates every returned image by magic bytes, byte budget and pixel budget before exposing it.
  * Callers receive a deterministic [NoteImageLocalResult] for every unique input key, in input
  * order.
+ *
+ * No image bytes are cached across calls: every [resolve] reads the local sources again, so a
+ * changed mirror file or a cache wipe is visible on the next resolve. The revision hook delegates
+ * to [localFiles] when it also implements [NoteImageInvalidationSource] so cache wipes and account
+ * changes signal observers to discard previously resolved images.
  */
 class NoteImageLocalResolver(
     private val loadAttachments: NoteImageAttachmentMetadataSource,
     private val localFiles: NoteImageLocalFileSource,
     private val limits: NoteImageLimits = NoteImageLimits(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
-) : NoteImageLocalService {
+) : NoteImageLocalService, NoteImageInvalidationSource {
+
+    private val invalidationDelegate: NoteImageInvalidationSource? =
+        localFiles as? NoteImageInvalidationSource
+    private val ownRevision = MutableStateFlow(0L)
+
+    override val noteImageRevision: StateFlow<Long> =
+        invalidationDelegate?.noteImageRevision ?: ownRevision.asStateFlow()
+
+    override fun invalidateNoteImageState() {
+        val delegate = invalidationDelegate
+        if (delegate != null) {
+            delegate.invalidateNoteImageState()
+        } else {
+            ownRevision.update { it + 1L }
+        }
+    }
 
     override suspend fun resolve(keys: Collection<String>): Map<String, NoteImageLocalResult> {
         val keysInOrder = keys.distinct()

@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.ui.detail
 
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalService
 import io.github.lionelsy.zoteroreader.ui.theme.resolveNotePalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -69,7 +70,10 @@ internal fun renderNoteDocument(
 internal data class NoteDocumentSnapshot(
     val html: String,
     val contentHash: Int
-)
+) {
+    /** UTF-16 worst-case estimate of the memory retained by [html]. */
+    val estimatedBytes: Long get() = html.length.toLong() * 2L
+}
 
 /**
  * Renders the document and computes its content hash on [Dispatchers.Default]. Rendered HTML can
@@ -89,14 +93,29 @@ internal suspend fun renderNoteDocumentForDisplay(
     NoteDocumentSnapshot(html = html, contentHash = html.hashCode())
 }
 
-/** Bounded, access-ordered LRU cache for rendered note documents. Main thread only. */
-internal class NoteDocumentCache(maxEntries: Int = 4) {
+/** Default estimated-byte budget for cached rendered note documents (UTF-16 worst case). */
+internal const val DEFAULT_NOTE_DOCUMENT_CACHE_MAX_BYTES: Long = 16L * 1024L * 1024L
+
+/**
+ * Bounded, access-ordered LRU cache for rendered note documents. Main thread only.
+ *
+ * Entries are bounded by both [maxEntries] and an estimated UTF-16 byte budget ([maxBytes]).
+ * A single document larger than the whole byte budget is never cached and also removes any
+ * stale entry for the same key; very large notes with inline images are still displayed once,
+ * they simply render again instead of staying in memory. [clear] bumps [clearGeneration] so
+ * in-flight work started before a wipe cannot repopulate the cache.
+ */
+internal class NoteDocumentCache(
+    maxEntries: Int = 4,
+    maxBytes: Long = DEFAULT_NOTE_DOCUMENT_CACHE_MAX_BYTES
+) {
     private val capacity = maxEntries.coerceAtLeast(1)
-    private val entries = object : LinkedHashMap<NoteRenderKey, NoteDocumentSnapshot>(16, 0.75f, true) {
-        override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<NoteRenderKey, NoteDocumentSnapshot>?
-        ): Boolean = size > capacity
-    }
+    private val byteCapacity = maxBytes.coerceAtLeast(0L)
+    private var totalBytes: Long = 0L
+    private val entries = LinkedHashMap<NoteRenderKey, NoteDocumentSnapshot>(16, 0.75f, true)
+
+    var clearGeneration: Long = 0L
+        private set
 
     fun get(key: NoteRenderKey): String? = entries[key]?.html
 
@@ -105,16 +124,30 @@ internal class NoteDocumentCache(maxEntries: Int = 4) {
     }
 
     fun put(key: NoteRenderKey, snapshot: NoteDocumentSnapshot) {
+        val cost = snapshot.estimatedBytes
+        entries.remove(key)?.let { previous -> totalBytes -= previous.estimatedBytes }
+        if (cost > byteCapacity) return
         entries[key] = snapshot
+        totalBytes += cost
+        while (entries.size > capacity || totalBytes > byteCapacity) {
+            val iterator = entries.entries.iterator()
+            if (!iterator.hasNext()) break
+            val eldest = iterator.next()
+            iterator.remove()
+            totalBytes -= eldest.value.estimatedBytes
+        }
     }
 
     fun getSnapshot(key: NoteRenderKey): NoteDocumentSnapshot? = entries[key]
 
     fun clear() {
         entries.clear()
+        totalBytes = 0L
+        clearGeneration += 1L
     }
 
     val size: Int get() = entries.size
+    val estimatedBytes: Long get() = totalBytes
 }
 
 internal sealed interface NoteRenderStart
@@ -130,17 +163,21 @@ internal data class Loading(val key: NoteRenderKey, val token: Long) : NoteRende
  *
  * Each [begin] invalidates older in-flight work by bumping [generation] and recording [activeKey].
  * A background result is only written back (and only then enters the cache) through [commit] when
- * both its token and key still match; late results from a fast note switch are discarded.
+ * both its token and key still match and the cache has not been cleared since [begin]. [invalidate]
+ * additionally drops the active key and clears the cache, so identity changes cannot leave stale
+ * documents behind.
  */
 internal class NoteRenderCoordinator(private val cache: NoteDocumentCache) {
     var generation: Long = 0L
         private set
     var activeKey: NoteRenderKey? = null
         private set
+    private var activeCacheGeneration: Long = 0L
 
     fun begin(key: NoteRenderKey): NoteRenderStart {
         generation += 1
         activeKey = key
+        activeCacheGeneration = cache.clearGeneration
         val cached = cache.getSnapshot(key)
         return if (cached != null) {
             Ready(key, cached.html, cached.contentHash)
@@ -156,13 +193,98 @@ internal class NoteRenderCoordinator(private val cache: NoteDocumentCache) {
         contentHash: Int = html.hashCode()
     ): Boolean {
         if (token != generation || key != activeKey) return false
+        if (activeCacheGeneration != cache.clearGeneration) return false
         cache.put(key, NoteDocumentSnapshot(html = html, contentHash = contentHash))
         return true
+    }
+
+    fun invalidate() {
+        generation += 1
+        activeKey = null
+        cache.clear()
     }
 
     fun currentDocument(ready: NoteRenderStart?, currentKey: NoteRenderKey): String? {
         val readyState = ready as? Ready ?: return null
         return if (readyState.key == currentKey) readyState.html else null
+    }
+}
+
+/**
+ * Identity of the local image state a note resolution or render was produced for. Any change to
+ * the image service instance, its invalidation revision or the foreground refresh tick changes
+ * the identity and forces attached work to be discarded and resolved again from local sources.
+ */
+internal data class NoteImageStateIdentity(
+    val imageService: NoteImageLocalService?,
+    val imageRevision: Long,
+    val refreshTick: Long
+)
+
+/**
+ * Per-composition owner of note image resolution tokens, the bounded rendered-document cache and
+ * render coordination.
+ *
+ * The session never caches image bytes across identities and never writes them to disk; resolved
+ * bytes live only in the caller's current composition state and are dropped when [invalidate] or
+ * a new identity discards them. Identity changes and [invalidate] bump both the image resolution
+ * and render generations and clear the document cache, so late results from an older identity
+ * cannot publish images or repopulate stale HTML.
+ */
+internal class NoteRenderSession(
+    private val cache: NoteDocumentCache = NoteDocumentCache()
+) {
+    private val coordinator = NoteRenderCoordinator(cache)
+    private var imageResolutionGeneration: Long = 0L
+    private var currentIdentity: NoteImageStateIdentity? = null
+
+    val cacheSize: Int get() = cache.size
+    val cacheEstimatedBytes: Long get() = cache.estimatedBytes
+
+    private fun adoptIdentity(identity: NoteImageStateIdentity) {
+        if (identity == currentIdentity) return
+        currentIdentity = identity
+        imageResolutionGeneration += 1L
+        coordinator.invalidate()
+    }
+
+    fun beginImageResolution(identity: NoteImageStateIdentity): Long {
+        adoptIdentity(identity)
+        imageResolutionGeneration += 1L
+        return imageResolutionGeneration
+    }
+
+    fun isCurrentImageResolution(token: Long, identity: NoteImageStateIdentity): Boolean =
+        token == imageResolutionGeneration && identity == currentIdentity
+
+    fun beginRender(identity: NoteImageStateIdentity, key: NoteRenderKey): NoteRenderStart {
+        adoptIdentity(identity)
+        return coordinator.begin(key)
+    }
+
+    fun commitRender(
+        identity: NoteImageStateIdentity,
+        token: Long,
+        key: NoteRenderKey,
+        snapshot: NoteDocumentSnapshot
+    ): Boolean {
+        if (identity != currentIdentity) return false
+        return coordinator.commit(token, key, snapshot.html, snapshot.contentHash)
+    }
+
+    fun currentDocument(
+        identity: NoteImageStateIdentity,
+        ready: NoteRenderStart?,
+        currentKey: NoteRenderKey
+    ): String? {
+        if (identity != currentIdentity) return null
+        return coordinator.currentDocument(ready, currentKey)
+    }
+
+    fun invalidate() {
+        currentIdentity = null
+        imageResolutionGeneration += 1L
+        coordinator.invalidate()
     }
 }
 

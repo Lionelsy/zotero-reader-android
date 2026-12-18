@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.domain
 
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import kotlinx.coroutines.flow.StateFlow
 
 /** Where the bytes of a note inline image come from. Only local, already-present data counts. */
 enum class NoteImageLocalSource {
@@ -132,6 +133,20 @@ interface NoteImageLocalFileSource {
 interface NoteImageLocalService {
     suspend fun resolve(keys: Collection<String>): Map<String, NoteImageLocalResult>
     suspend fun resolveOne(key: String): NoteImageLocalResult
+}
+
+/**
+ * Optional notification hook for local note image state changes.
+ *
+ * [noteImageRevision] increments whenever locally resolved image bytes or attachment metadata
+ * may have changed: cache wipes, cache eviction, attachment removal, sync completion, account
+ * switch or the app returning to the foreground. Observers must discard already resolved image
+ * results and rendered note documents built from them, then resolve again from local-only
+ * sources. Implementations must not trigger a download, sync or upload from this hook.
+ */
+interface NoteImageInvalidationSource {
+    val noteImageRevision: StateFlow<Long>
+    fun invalidateNoteImageState()
 }
 
 /**
