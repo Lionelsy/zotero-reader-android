@@ -103,8 +103,8 @@ import kotlin.math.roundToInt
  * - All remote `http://` / `https://` subresources (tracking pixels, remote `<img>`, `<link>`,
  *   fonts, CSS `@import` / `url(...)`) are blocked at both sanitization and Chromium network layers
  *   (`blockNetworkLoads = true`, `blockNetworkImage = true`, `shouldInterceptRequest`, and CSP
- *   `default-src 'none'`). Only non-SVG `data:image/<type>` inline images and the synthetic main-frame
- *   base URL are permitted.
+ *   `default-src 'none'`). Only validated non-SVG data:image bitmap inline images and the
+ *   generated main-frame document URL are permitted.
  * - File, content URI, cookie, DOM storage, cache, and geolocation access are strictly disabled
  *   (`allowFileAccess = false`, `allowContentAccess = false`, `cacheMode = LOAD_NO_CACHE`).
  * - Multi-pass HTML sanitization strips `<script>`, `<style>`, `<iframe>`, `<object>`, `<embed>`,

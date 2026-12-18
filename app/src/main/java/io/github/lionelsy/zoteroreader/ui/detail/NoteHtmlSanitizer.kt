@@ -717,10 +717,10 @@ private class InlineImageResolution(
 private val NO_INLINE_IMAGE = InlineImageResolution(dropSource = false, dataUri = null)
 
 /**
- * Decides how an allowed `<img>` tag's source is emitted. Any image carrying a valid-looking
- * `data-attachment-key` attribute loses its authored `src`: only validated local bytes may
- * supply a source, so unavailable or invalid keys leave a safe placeholder tag. Unkeyed images
- * keep the existing data:image sanitization untouched.
+ * Decides how an allowed `<img>` tag's source is emitted. Any image carrying a
+ * `data-attachment-key` attribute — even malformed, empty or entity-encoded — loses its authored
+ * `src`: only validated local bytes may supply a source, so unavailable or invalid keys leave a
+ * safe placeholder tag. Unkeyed images are still checked by the bounded authored data URI rules.
  */
 private fun resolveInlineNoteImage(
     attributes: List<RawAttribute>,
