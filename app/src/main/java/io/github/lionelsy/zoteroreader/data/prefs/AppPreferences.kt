@@ -1275,7 +1275,9 @@ class AppPreferences internal constructor(
         oneDriveAccessToken,
         oneDriveRefreshToken,
         oneDrivePkceCodeVerifier,
-        oneDriveOAuthState
+        oneDriveOAuthState,
+        oneDriveAccountEmail,
+        oneDriveAccountDisplayName
     ).filter { value -> value.isNotBlank() }
 
     // -------------------------------------------------------------------------

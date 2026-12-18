@@ -1,10 +1,16 @@
 package io.github.lionelsy.zoteroreader.data.prefs
 
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 
 internal const val NEW_SECRET_CONTAINER_FILE_NAME = "zotero_reader_secure_secrets_v2.bin"
 
@@ -40,15 +46,23 @@ internal interface ContainerFileOps {
 }
 
 /**
- * Default disk operations: write the temp sibling, flush it to the device (`fsync`), then replace
- * the target with an atomic move. A failure at any step leaves the old target untouched.
+ * Default disk operations: create the temp sibling exclusively without following a pre-existing
+ * link, write it, flush it to the device (`fsync`), then replace the target with an atomic move.
+ * A failure at any step leaves the old target untouched.
  */
 internal object DefaultContainerFileOps : ContainerFileOps {
     override fun writeTemp(temp: File, bytes: ByteArray) {
-        FileOutputStream(temp).use { output ->
-            output.write(bytes)
-            output.flush()
-            output.fd.sync()
+        FileChannel.open(
+            temp.toPath(),
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE,
+            LinkOption.NOFOLLOW_LINKS
+        ).use { channel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                channel.write(buffer)
+            }
+            channel.force(true)
         }
     }
 
@@ -62,12 +76,25 @@ internal object DefaultContainerFileOps : ContainerFileOps {
     }
 }
 
+private fun existsNoFollow(file: File): Boolean =
+    runCatching { Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false)
+
+private fun isSymbolicLinkNoFollow(file: File): Boolean =
+    runCatching {
+        Files.readAttributes(
+            file.toPath(),
+            BasicFileAttributes::class.java,
+            LinkOption.NOFOLLOW_LINKS
+        ).isSymbolicLink
+    }.getOrDefault(false)
+
 /**
  * Atomic file-backed [SecretContainerStorage].
  *
  * Writes go to [tempFile], are synced and then atomically moved over [file]; when any step
- * fails, the temp file is removed and the old target stays exactly as it was. Errors carry fixed
- * messages without paths or contents.
+ * fails, the temp file is removed and the old target stays exactly as it was. Symbolic links at
+ * the target or temp path and non-regular targets are refused without following them. Errors
+ * carry fixed messages without paths or contents.
  */
 internal class AtomicFileContainerStorage(
     private val file: File,
@@ -75,21 +102,50 @@ internal class AtomicFileContainerStorage(
     private val ops: ContainerFileOps = DefaultContainerFileOps
 ) : SecretContainerStorage {
 
-    override fun exists(): Boolean = file.exists()
+    override fun exists(): Boolean = existsNoFollow(file)
 
     override fun read(): ByteArray? {
-        if (!file.exists()) return null
+        val attributes = try {
+            Files.readAttributes(
+                file.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS
+            )
+        } catch (_: NoSuchFileException) {
+            return null
+        } catch (_: IOException) {
+            throw IOException("Failed to read secret container")
+        }
+        if (attributes.isSymbolicLink || !attributes.isRegularFile) {
+            throw SecretContainerCorruptedException(
+                "Corrupted secret container: container is not a regular file"
+            )
+        }
+        if (attributes.size() > MAX_CONTAINER_BYTES.toLong()) {
+            throw SecretContainerCorruptedException("Corrupted secret container: container is too large")
+        }
         try {
-            if (file.length() > MAX_CONTAINER_BYTES) {
-                throw SecretContainerCorruptedException("Corrupted secret container: container is too large")
+            Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_CONTAINER_BYTES) {
+                        throw SecretContainerCorruptedException(
+                            "Corrupted secret container: container is too large"
+                        )
+                    }
+                    output.write(buffer, 0, read)
+                }
+                return output.toByteArray()
             }
-            val bytes = file.readBytes()
-            if (bytes.size > MAX_CONTAINER_BYTES) {
-                throw SecretContainerCorruptedException("Corrupted secret container: container is too large")
-            }
-            return bytes
-        } catch (e: SecretContainerCorruptedException) {
-            throw e
+        } catch (error: SecretContainerCorruptedException) {
+            throw error
+        } catch (_: NoSuchFileException) {
+            return null
         } catch (_: IOException) {
             throw IOException("Failed to read secret container")
         }
@@ -106,24 +162,61 @@ internal class AtomicFileContainerStorage(
                 throw IOException("Secret container directory is unavailable")
             }
         }
+        if (isSymbolicLinkNoFollow(file) || isSymbolicLinkNoFollow(tempFile)) {
+            throw IOException("Refusing to write secret container through a symbolic link")
+        }
+        val tempAttributes = try {
+            Files.readAttributes(
+                tempFile.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS
+            )
+        } catch (_: NoSuchFileException) {
+            null
+        } catch (_: IOException) {
+            throw IOException("Failed to write secret container")
+        }
+        if (tempAttributes != null) {
+            if (!tempAttributes.isRegularFile) {
+                throw IOException("Failed to write secret container")
+            }
+            try {
+                Files.deleteIfExists(tempFile.toPath())
+            } catch (_: IOException) {
+                throw IOException("Failed to write secret container")
+            }
+            if (existsNoFollow(tempFile)) {
+                throw IOException("Failed to write secret container")
+            }
+        }
         try {
             ops.writeTemp(tempFile, bytes)
+            if (isSymbolicLinkNoFollow(tempFile) || isSymbolicLinkNoFollow(file)) {
+                throw IOException("Refusing to write secret container through a symbolic link")
+            }
             ops.moveAtomically(tempFile, file)
         } catch (_: Throwable) {
-            runCatching {
-                if (tempFile.exists()) tempFile.delete()
-            }
+            cleanupTempAfterFailure()
             throw IOException("Failed to write secret container")
         }
     }
 
+    private fun cleanupTempAfterFailure() {
+        runCatching {
+            val attributes = Files.readAttributes(
+                tempFile.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS
+            )
+            if (!attributes.isSymbolicLink) {
+                Files.deleteIfExists(tempFile.toPath())
+            }
+        }
+    }
+
     override fun delete(): Boolean {
-        runCatching {
-            if (file.exists()) file.delete()
-        }
-        runCatching {
-            if (tempFile.exists()) tempFile.delete()
-        }
-        return !file.exists() && !tempFile.exists()
+        runCatching { Files.deleteIfExists(file.toPath()) }
+        runCatching { Files.deleteIfExists(tempFile.toPath()) }
+        return !existsNoFollow(file) && !existsNoFollow(tempFile)
     }
 }

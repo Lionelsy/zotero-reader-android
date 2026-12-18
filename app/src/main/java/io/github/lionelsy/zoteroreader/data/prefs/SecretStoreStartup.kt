@@ -76,30 +76,44 @@ internal class SecretStoreStartup(
             onRetry = retryReporter,
             recordKey = PendingContainerWipe.LEGACY_CLEANUP_KEY
         )
+        // 1. An old release's pending-wipe record belongs to the legacy container alone: destroy
+        // it and never migrate what it held. Staying off disk until it is finished keeps the
+        // signed-out legacy credentials from coming back. Once the key is gone, leftover files
+        // are unreadable residue rather than a container to inspect or migrate.
+        var legacyWipeFinished = false
+        if (legacyWipe.isRecorded) {
+            val legacyWipeUnfinished = legacyWipe.finishBeforeOpening(legacyDestroyer)
+            if (legacyWipeUnfinished != null) {
+                return pendingWipeFallback(
+                    unfinished = legacyWipeUnfinished,
+                    deleteDiskContainer = { legacyWipe.recorded(legacyDestroyer) },
+                    hook = null
+                )
+            }
+            legacyWipeFinished = true
+        }
+        val effectiveLegacyReader: LegacySecretContainerReader = if (legacyWipeFinished) {
+            WipedLegacyReader(legacyReader)
+        } else {
+            legacyReader
+        }
+        val legacyReadableContainerPresent: () -> Boolean = {
+            try {
+                effectiveLegacyReader.readableArtifactsPresent()
+            } catch (_: Throwable) {
+                // Unknown readability is treated conservatively as a readable container.
+                true
+            }
+        }
         val coordinator = LegacySecretCleanupCoordinator(
             generalStore = generalStore,
             destroyLegacyContainer = legacyDestroyer,
             legacyArtifactsPresent = legacyArtifactsPresent,
             delaysMs = delaysMs,
             sleep = sleep,
-            onRetry = retryReporter
+            onRetry = retryReporter,
+            legacyReadableContainerPresent = legacyReadableContainerPresent
         )
-
-        // 1. An old release's pending-wipe record belongs to the legacy container alone: destroy
-        // it and never migrate what it held. Staying off disk until it is finished keeps the
-        // signed-out legacy credentials from coming back.
-        val legacyWipeUnfinished = if (legacyWipe.isRecorded) {
-            legacyWipe.finishBeforeOpening(legacyDestroyer)
-        } else {
-            null
-        }
-        if (legacyWipeUnfinished != null) {
-            return pendingWipeFallback(
-                unfinished = legacyWipeUnfinished,
-                deleteDiskContainer = { legacyWipe.recorded(legacyDestroyer) },
-                hook = null
-            )
-        }
 
         // 2. A pending wipe of the new active container runs before migration reads anything and
         // before the new store is opened.
@@ -126,14 +140,14 @@ internal class SecretStoreStartup(
             null
         }
         val legacyPresentBeforeMigration: Boolean? = try {
-            legacyReader.exists()
+            effectiveLegacyReader.exists()
         } catch (error: Throwable) {
             recordNonFatal("secret_migration_legacy_probe", sanitized(error))
             null
         }
 
         val migration = LegacySecretMigration(
-            legacyReader = legacyReader,
+            legacyReader = effectiveLegacyReader,
             target = migrationTarget,
             destroyLegacyContainer = legacyDestroyer,
             legacyWipe = legacyWipe,
@@ -253,20 +267,43 @@ internal class SecretStoreStartup(
         migrationResult: LegacyMigrationResult,
         newWipe: PendingContainerWipe
     ): SecretStoreStartupResult {
+        val activeContainerMayBeReadable = try {
+            migrationTarget.exists()
+        } catch (error: Throwable) {
+            recordNonFatal("secret_migration_target_probe", sanitized(error))
+            true
+        }
+        val legacyReadableContainerPresent: () -> Boolean = {
+            try {
+                legacyReader.readableArtifactsPresent()
+            } catch (_: Throwable) {
+                // Unknown readability is treated conservatively as a readable container.
+                true
+            }
+        }
+        val legacyReadable = legacyReadableContainerPresent()
         val coordinator = LegacySecretCleanupCoordinator(
             generalStore = generalStore,
             destroyLegacyContainer = legacyDestroyer,
             legacyArtifactsPresent = { true },
             delaysMs = delaysMs,
             sleep = sleep,
-            onRetry = { error -> recordNonFatal("secret_container_wipe_retry", sanitized(error)) }
+            onRetry = { error -> recordNonFatal("secret_container_wipe_retry", sanitized(error)) },
+            legacyReadableContainerPresent = legacyReadableContainerPresent
         )
         val store = ResilientSecretStore(
             delegate = InMemorySecretStore(strings),
             deleteDiskContainer = { newWipe.recorded(newDestroyer) },
-            unfinishedDestruction = ContainerDestruction(filesGone = false, keyDeleted = false)
+            unfinishedDestruction = if (activeContainerMayBeReadable) {
+                ContainerDestruction(filesGone = false, keyDeleted = false)
+            } else {
+                null
+            }
         )
         store.legacyCleanupHook = coordinator
+        if (legacyReadable) {
+            store.seedLegacyCleanupOutcome(ContainerDestruction(filesGone = false, keyDeleted = false))
+        }
         return SecretStoreStartupResult(
             secretStore = store,
             initFailure = AppPreferences.StoreInitFailure(
@@ -370,4 +407,21 @@ internal class SecretStoreStartup(
         val type = error.javaClass.simpleName.ifBlank { "Exception" }
         return IllegalStateException("Secret store startup failed ($type)")
     }
+}
+
+/**
+ * Reader view after a recorded legacy wipe already deleted the legacy master key: no legacy
+ * entries may be read or migrated, while leftover files or the alias remain discoverable for
+ * cleanup. Anything left without the key is unreadable residue.
+ */
+private class WipedLegacyReader(
+    private val delegate: LegacySecretContainerReader
+) : LegacySecretContainerReader {
+    override fun exists(): Boolean = false
+
+    override fun readKnownEntries(): Map<String, SecretEntry> = emptyMap()
+
+    override fun artifactsPresent(): Boolean = delegate.artifactsPresent()
+
+    override fun readableArtifactsPresent(): Boolean = false
 }

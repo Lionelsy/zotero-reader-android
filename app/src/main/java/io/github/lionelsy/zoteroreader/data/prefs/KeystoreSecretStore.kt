@@ -31,6 +31,12 @@ internal data class SecretKeyHardwareStatus(
 internal interface SecretKeyProvider {
     fun loadOrCreateKey(): SecretKey
 
+    /**
+     * Loads the existing master key without creating an alias when none exists. Read-only
+     * inspection paths use this so checking a container never changes Keystore state.
+     */
+    fun loadExistingKey(): SecretKey? = if (containsKey()) loadOrCreateKey() else null
+
     fun deleteKey(): Boolean
 
     fun containsKey(): Boolean
@@ -67,20 +73,23 @@ internal class AndroidKeystoreSecretKeyProvider(
 ) : SecretKeyProvider {
 
     override fun loadOrCreateKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (keyStore.containsAlias(alias)) {
-            val existing = keyStore.getKey(alias, null)
-            if (existing is SecretKey && existing.algorithm.equals(AES_ALGORITHM, ignoreCase = true)) {
-                return existing
-            }
-            throw UnrecoverableKeyException("Secret master key alias does not hold an AES key")
-        }
+        loadExistingKey()?.let { return it }
         val supportsStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && runCatching {
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
         }.getOrDefault(false)
         return StrongBoxKeyPolicy.createKey(supportsStrongBox) { requestStrongBox ->
             generateAesKey(requestStrongBox)
         }
+    }
+
+    override fun loadExistingKey(): SecretKey? {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (!keyStore.containsAlias(alias)) return null
+        val existing = keyStore.getKey(alias, null)
+        if (existing is SecretKey && existing.algorithm.equals(AES_ALGORITHM, ignoreCase = true)) {
+            return existing
+        }
+        throw UnrecoverableKeyException("Secret master key alias does not hold an AES key")
     }
 
     private fun generateAesKey(requestStrongBox: Boolean): SecretKey {
@@ -176,7 +185,7 @@ internal class KeystoreSecretStore(
     private val lock: Any = Any()
 ) : SecretStore {
 
-    private val masterKey: SecretKey = keyProvider.loadOrCreateKey()
+    private var masterKey: SecretKey = keyProvider.loadOrCreateKey()
     private val hardwareStatus: SecretKeyHardwareStatus by lazy(LazyThreadSafetyMode.NONE) {
         keyProvider.hardwareStatus()
     }
@@ -243,13 +252,20 @@ internal class KeystoreSecretStore(
     }
 
     override fun removeCredentials(vararg keys: String): CredentialRemoval {
-        removeKeys(*keys)
+        synchronized(lock) {
+            val entries = loadEntries().toMutableMap()
+            keys.forEach { entries.remove(it) }
+            persist(entries)
+            rotateMasterKeyAndPersist(entries)
+        }
         return CredentialRemoval.PERSISTED
     }
 
     override fun clearAll() {
         synchronized(lock) {
-            persist(emptyMap())
+            val entries = emptyMap<String, SecretEntry>()
+            persist(entries)
+            rotateMasterKeyAndPersist(entries)
         }
     }
 
@@ -277,6 +293,38 @@ internal class KeystoreSecretStore(
     private fun persist(entries: Map<String, SecretEntry>) {
         val container = SecretContainerFormat.seal(entries, masterKey, cipher)
         storage.writeAtomically(container)
+    }
+
+    /**
+     * Destroying a credential also retires the master key once the new state is on disk, so an
+     * older container snapshot copied back cannot be decrypted again. A failed first persist
+     * leaves the previous container bytes and key untouched.
+     */
+    private fun rotateMasterKeyAndPersist(entries: Map<String, SecretEntry>) {
+        val deleted = try {
+            keyProvider.deleteKey()
+        } catch (_: Throwable) {
+            false
+        }
+        val stillPresent = if (!deleted) {
+            true
+        } else {
+            try {
+                keyProvider.containsKey()
+            } catch (_: Throwable) {
+                true
+            }
+        }
+        if (!deleted || stillPresent) {
+            throw IOException("Failed to rotate secret master key")
+        }
+        val rotatedKey = try {
+            keyProvider.loadOrCreateKey()
+        } catch (_: Throwable) {
+            throw IOException("Failed to rotate secret master key")
+        }
+        masterKey = rotatedKey
+        persist(entries)
     }
 }
 

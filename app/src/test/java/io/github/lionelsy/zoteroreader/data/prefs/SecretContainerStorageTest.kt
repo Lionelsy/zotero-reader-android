@@ -219,4 +219,41 @@ class SecretContainerStorageTest {
         )
         assertEquals(SecretFailureKind.CONFIRMED_CORRUPT, SecretFailureClassifier.classify(failure))
     }
+
+    @Test
+    fun writeAtomicallyRejectsSymlinkTargetWithoutFollowingOrReplacingIt() {
+        val dir = tempFolder.newFolder("write_symlink_target")
+        val victim = File(dir, "victim-target.bin")
+        val victimBytes = byteArrayOf(6, 6, 6, 6)
+        victim.writeBytes(victimBytes)
+        val file = newSecretContainerFile(dir)
+        Files.createSymbolicLink(file.toPath(), victim.toPath())
+        val storage = AtomicFileContainerStorage(file)
+
+        val failure = try {
+            storage.writeAtomically(byteArrayOf(1, 2, 3, 4))
+            throw AssertionError("Expected an exception")
+        } catch (error: Throwable) {
+            error
+        }
+
+        assertTrue("a symlink target must fail the write with IOException: $failure", failure is IOException)
+        assertArrayEquals("the victim file must not be overwritten", victimBytes, victim.readBytes())
+        assertTrue("the target path must remain a symlink", Files.isSymbolicLink(file.toPath()))
+        assertFalse("no temp file may remain", File(dir, file.name + ".tmp").exists())
+    }
+
+    @Test
+    fun writeAtomicallyReplacesAStaleRegularTempSiblingAndLeavesNoTemp() {
+        val dir = tempFolder.newFolder("write_stale_temp")
+        val file = newSecretContainerFile(dir)
+        val temp = File(dir, file.name + ".tmp")
+        temp.writeBytes(byteArrayOf(9, 9, 9))
+        val storage = AtomicFileContainerStorage(file)
+
+        storage.writeAtomically(byteArrayOf(1, 2, 3))
+
+        assertArrayEquals(byteArrayOf(1, 2, 3), storage.read())
+        assertFalse("the stale temp must not remain", temp.exists())
+    }
 }

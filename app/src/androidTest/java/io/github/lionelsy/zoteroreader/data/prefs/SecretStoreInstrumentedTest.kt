@@ -996,6 +996,28 @@ class SecretStoreInstrumentedTest {
         assertFalse(result.toString().contains("zotero_api_key"))
     }
 
+    @Test
+    fun legacyXmlPrecheckAcceptsValidAndroidWrittenLegacyContainerOnDevice() {
+        writeLegacyContainer()
+        val xmlBefore = secretContainerFile().readBytes()
+        val reader = AndroidLegacySecretContainerReader(context)
+
+        assertTrue("precondition: legacy container exists", reader.exists())
+        assertTrue("precondition: legacy container artifacts remain", reader.artifactsPresent())
+        assertTrue("precondition: legacy container is readable", reader.readableArtifactsPresent())
+
+        val entries = reader.readKnownEntries()
+
+        assertEquals(expectedLegacyEntries(), entries)
+        assertArrayEquals("valid legacy XML bytes must not change", xmlBefore, secretContainerFile().readBytes())
+        assertTrue("the legacy master key must remain", masterKeyAliasExists())
+        assertFalse(
+            "reading must not create the new container",
+            newSecretContainerFile(context.noBackupFilesDir).exists()
+        )
+        assertFalse("reading must not create the new master key", newSecretKeyAliasExists())
+    }
+
     // ---------------------------------------------------------------------------------------
     // 17. Transient legacy read failures retry and then keep legacy credentials intact
     // ---------------------------------------------------------------------------------------

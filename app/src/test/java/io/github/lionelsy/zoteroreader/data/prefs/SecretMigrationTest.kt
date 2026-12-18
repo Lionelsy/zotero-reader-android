@@ -1402,4 +1402,52 @@ class SecretMigrationTest {
             assertNoSecretMaterial(error.toString())
         }
     }
+
+    @Test
+    fun residualLegacyCleanupStillRunsWhenMigrationMarkerReadFails() {
+        val h = Harness(legacyExists = false)
+        h.reader.existsResult = false
+        h.reader.artifactsOverride = true
+        h.reader.readFailure = AssertionError("legacy entries must not be read for residual cleanup")
+        h.destroyer.result = { ContainerDestruction(filesGone = true, keyDeleted = true) }
+        h.general.getBooleanThrows = { it == h.markerKey }
+
+        val result = h.migrate()
+
+        assertEquals("TRANSIENT_FAILURE", SecretMigrationBridge.statusName(result))
+        assertEquals("the unreadable legacy residue is still destroyed", 1, h.destroyer.calls)
+        val cleanup = SecretMigrationBridge.legacyCleanup(result)
+        assertNotNull("the cleanup outcome must be reported", cleanup)
+        assertTrue("the cleanup outcome must say the key was deleted", cleanup!!.keyDeleted)
+        assertFalse(SecretMigrationBridge.legacyCleanupPending(result))
+        assertEquals("no legacy entry may be read", 0, h.reader.readCalls)
+        assertEquals(0, h.target.writeCalls)
+        assertFalse(h.general.getBoolean(h.cleanupKey, false))
+        assertTrue(
+            "a failed marker read must not write the verified marker",
+            h.events.none { it.startsWith("durable:${h.markerKey}") }
+        )
+        assertSanitized(result)
+        assertSanitizedMessages(h)
+    }
+
+    @Test
+    fun legacyArtifactProbeFailureWithoutMainXmlIsTransientAndSkipsCleanup() {
+        val h = Harness(legacyExists = false)
+        val reader = SecretMigrationBridge.legacyReaderProxy(
+            exists = { false },
+            readKnownEntries = { throw AssertionError("legacy entries must not be read") },
+            artifactsPresent = { throw ProviderException("legacy artifact probe failed") }
+        )
+
+        val result = h.migrate(readerProxy = reader)
+
+        assertEquals("TRANSIENT_FAILURE", SecretMigrationBridge.statusName(result))
+        assertEquals(0, h.destroyer.calls)
+        assertEquals(0, h.reader.readCalls)
+        assertEquals(0, h.target.writeCalls)
+        assertFalse(h.general.getBoolean(h.cleanupKey, false))
+        assertSanitized(result)
+        assertSanitizedMessages(h)
+    }
 }

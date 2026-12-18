@@ -5,9 +5,18 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import org.w3c.dom.Element
+import org.xml.sax.SAXException
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.KeyStore
 import java.security.UnrecoverableKeyException
 import java.util.Base64
@@ -23,12 +32,26 @@ private const val LEGACY_KEY_KEYSET_NAME =
     "__androidx_security_crypto_encrypted_prefs_key_keyset__"
 private const val LEGACY_VALUE_KEYSET_NAME =
     "__androidx_security_crypto_encrypted_prefs_value_keyset__"
+private const val MAX_LEGACY_XML_BYTES = 4 * 1024 * 1024
+
+private val FORBIDDEN_XML_DECLARATION =
+    Regex("<!\\s*(?:DOCTYPE|ENTITY)\\b", RegexOption.IGNORE_CASE)
+private val XML_ENCODING_DECLARATION =
+    Regex("^\\s*<\\?xml[^>]*?encoding\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+private val JSON_PRIMARY_KEY_ID = Regex("\"primaryKeyId\"\\s*:\\s*[0-9]+")
+private val JSON_KEY_ARRAY = Regex("\"key\"\\s*:\\s*\\[\\s*\\{")
 
 /** Read-only access to the legacy EncryptedSharedPreferences container. */
 internal interface LegacySecretContainerReader {
     fun exists(): Boolean
 
     fun readKnownEntries(): Map<String, SecretEntry>
+
+    /** True when any legacy file or key alias artifact may remain, readable or not. */
+    fun artifactsPresent(): Boolean = exists()
+
+    /** True only while the legacy encrypted container can still be read. */
+    fun readableArtifactsPresent(): Boolean = artifactsPresent()
 }
 
 /** The new Keystore-backed container as a migration target. */
@@ -78,6 +101,84 @@ private fun legacyPrefsFile(context: Context): File {
 private fun legacyBackupFile(context: Context): File =
     File(legacyPrefsFile(context).path + ".bak")
 
+private fun pathExistsNoFollow(file: File): Boolean =
+    runCatching { Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false)
+
+private fun legacyAliasPresent(context: Context): Boolean {
+    return try {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+    } catch (t: Throwable) {
+        // Conservative: without proof the alias is gone, assume it may still exist.
+        SafeCrashRecorder.recordNonFatal("encrypted_prefs_master_key_check", t)
+        true
+    }
+}
+
+/** True when the legacy XML or its `.bak` sibling exists, without following symbolic links. */
+internal fun hasLegacyContainerFiles(context: Context): Boolean {
+    val appContext = context.applicationContext ?: context
+    return pathExistsNoFollow(legacyPrefsFile(appContext)) ||
+        pathExistsNoFollow(legacyBackupFile(appContext))
+}
+
+/**
+ * True when the legacy encrypted container could still be read: the main XML exists and the
+ * legacy master key alias is present. Alias lookup failures are treated conservatively as present.
+ */
+internal fun legacySecretReadableContainerPresent(context: Context): Boolean {
+    val appContext = context.applicationContext ?: context
+    if (!pathExistsNoFollow(legacyPrefsFile(appContext))) return false
+    return legacyAliasPresent(appContext)
+}
+
+private fun readLegacyXmlSafely(file: File): ByteArray {
+    val attributes = try {
+        Files.readAttributes(
+            file.toPath(),
+            BasicFileAttributes::class.java,
+            LinkOption.NOFOLLOW_LINKS
+        )
+    } catch (_: NoSuchFileException) {
+        throw IOException("Failed to read legacy secret container")
+    } catch (_: IOException) {
+        throw IOException("Failed to read legacy secret container")
+    }
+    if (attributes.isSymbolicLink || !attributes.isRegularFile) {
+        throw SecretContainerCorruptedException(
+            "Corrupted secret container: legacy container is not a regular file"
+        )
+    }
+    if (attributes.size() > MAX_LEGACY_XML_BYTES.toLong()) {
+        throw SecretContainerCorruptedException(
+            "Corrupted secret container: legacy container is too large"
+        )
+    }
+    try {
+        Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > MAX_LEGACY_XML_BYTES) {
+                    throw SecretContainerCorruptedException(
+                        "Corrupted secret container: legacy container is too large"
+                    )
+                }
+                output.write(buffer, 0, read)
+            }
+            return output.toByteArray()
+        }
+    } catch (error: SecretContainerCorruptedException) {
+        throw error
+    } catch (_: IOException) {
+        throw IOException("Failed to read legacy secret container")
+    }
+}
+
 /**
  * Read-only reader of the legacy `EncryptedSharedPreferences` container.
  *
@@ -91,11 +192,15 @@ internal class AndroidLegacySecretContainerReader(
     private val context: Context
 ) : LegacySecretContainerReader {
 
-    override fun exists(): Boolean = legacyPrefsFile(context).exists()
+    override fun exists(): Boolean = pathExistsNoFollow(legacyPrefsFile(context))
+
+    override fun artifactsPresent(): Boolean = legacySecretArtifactsPresent(context)
+
+    override fun readableArtifactsPresent(): Boolean = legacySecretReadableContainerPresent(context)
 
     override fun readKnownEntries(): Map<String, SecretEntry> {
         if (!exists()) return emptyMap()
-        val bytes = legacyPrefsFile(context).readBytes()
+        val bytes = readLegacyXmlSafely(legacyPrefsFile(context))
         precheckLegacyKeysets(bytes)
         requireLegacyMasterKey(context)
         val prefs = try {
@@ -159,6 +264,13 @@ internal class AndroidLegacySecretContainerReader(
     }
 
     private fun precheckLegacyKeysets(bytes: ByteArray) {
+        // Fail closed before DOM parsing: Android's parser rejects some JAXP feature flags, so
+        // the scan cannot rely on setFeature succeeding to block DOCTYPE/ENTITY declarations.
+        if (containsForbiddenXmlDeclaration(bytes)) throw legacyCorruptedKeysets()
+        val decoded = strictDecodeLegacyXml(bytes)
+        if (decoded != null && FORBIDDEN_XML_DECLARATION.containsMatchIn(decoded)) {
+            throw legacyCorruptedKeysets()
+        }
         val document = try {
             val factory = DocumentBuilderFactory.newInstance()
             runCatching {
@@ -171,7 +283,18 @@ internal class AndroidLegacySecretContainerReader(
                 factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
             }
             runCatching { factory.isExpandEntityReferences = false }
-            factory.newDocumentBuilder().parse(ByteArrayInputStream(bytes))
+            runCatching { factory.isXIncludeAware = false }
+            runCatching {
+                factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "")
+            }
+            runCatching {
+                factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "")
+            }
+            val builder = factory.newDocumentBuilder()
+            builder.setEntityResolver(org.xml.sax.EntityResolver { _, _ ->
+                throw SAXException("External entities are not allowed")
+            })
+            builder.parse(ByteArrayInputStream(bytes))
         } catch (_: Throwable) {
             throw legacyCorruptedKeysets()
         }
@@ -195,11 +318,168 @@ internal class AndroidLegacySecretContainerReader(
         }
     }
 
+    private fun containsForbiddenXmlDeclaration(bytes: ByteArray): Boolean {
+        if (containsAsciiXmlDeclaration(bytes)) return true
+        return containsEncodedXmlDeclaration(bytes, unitBytes = 2, littleEndian = true) ||
+            containsEncodedXmlDeclaration(bytes, unitBytes = 2, littleEndian = false) ||
+            containsEncodedXmlDeclaration(bytes, unitBytes = 4, littleEndian = true) ||
+            containsEncodedXmlDeclaration(bytes, unitBytes = 4, littleEndian = false)
+    }
+
+    private fun containsAsciiXmlDeclaration(bytes: ByteArray): Boolean {
+        var offset = 0
+        while (offset + 1 < bytes.size) {
+            if (bytes[offset] == '<'.code.toByte() && bytes[offset + 1] == '!'.code.toByte()) {
+                var keywordOffset = offset + 2
+                while (keywordOffset < bytes.size && isAsciiWhitespace(bytes[keywordOffset])) {
+                    keywordOffset++
+                }
+                if (matchesAsciiKeyword(bytes, keywordOffset, "DOCTYPE") ||
+                    matchesAsciiKeyword(bytes, keywordOffset, "ENTITY")
+                ) {
+                    return true
+                }
+            }
+            offset++
+        }
+        return false
+    }
+
+    private fun isAsciiWhitespace(byte: Byte): Boolean {
+        val value = byte.toInt() and 0xFF
+        return value == 0x20 || value == 0x09 || value == 0x0A || value == 0x0D
+    }
+
+    private fun matchesAsciiKeyword(bytes: ByteArray, offset: Int, keyword: String): Boolean {
+        if (offset < 0 || offset + keyword.length > bytes.size) return false
+        for (index in keyword.indices) {
+            val value = bytes[offset + index].toInt() and 0xFF
+            val actual = if (value in 'a'.code..'z'.code) value - 32 else value
+            if (actual != keyword[index].uppercaseChar().code) return false
+        }
+        return true
+    }
+
+    private fun containsEncodedXmlDeclaration(
+        bytes: ByteArray,
+        unitBytes: Int,
+        littleEndian: Boolean
+    ): Boolean {
+        if (bytes.size < unitBytes * 2) return false
+        var offset = 0
+        while (offset <= bytes.size - unitBytes * 2) {
+            if (readAsciiUnit(bytes, offset, unitBytes, littleEndian) == '<'.code &&
+                readAsciiUnit(bytes, offset + unitBytes, unitBytes, littleEndian) == '!'.code
+            ) {
+                var keywordOffset = offset + unitBytes * 2
+                while (keywordOffset + unitBytes <= bytes.size) {
+                    val code = readAsciiUnit(bytes, keywordOffset, unitBytes, littleEndian)
+                    if (code == ' '.code || code == '\t'.code || code == '\n'.code || code == '\r'.code) {
+                        keywordOffset += unitBytes
+                    } else {
+                        break
+                    }
+                }
+                if (matchesEncodedKeyword(bytes, keywordOffset, unitBytes, littleEndian, "DOCTYPE") ||
+                    matchesEncodedKeyword(bytes, keywordOffset, unitBytes, littleEndian, "ENTITY")
+                ) {
+                    return true
+                }
+            }
+            offset += unitBytes
+        }
+        return false
+    }
+
+    private fun readAsciiUnit(
+        bytes: ByteArray,
+        offset: Int,
+        unitBytes: Int,
+        littleEndian: Boolean
+    ): Int {
+        if (offset < 0 || offset + unitBytes > bytes.size) return -1
+        if (littleEndian) {
+            for (index in unitBytes - 1 downTo 1) {
+                if (bytes[offset + index].toInt() != 0) return -1
+            }
+            val value = bytes[offset].toInt() and 0xFF
+            return if (value in 0..127) value else -1
+        }
+        for (index in 0 until unitBytes - 1) {
+            if (bytes[offset + index].toInt() != 0) return -1
+        }
+        val value = bytes[offset + unitBytes - 1].toInt() and 0xFF
+        return if (value in 0..127) value else -1
+    }
+
+    private fun matchesEncodedKeyword(
+        bytes: ByteArray,
+        offset: Int,
+        unitBytes: Int,
+        littleEndian: Boolean,
+        keyword: String
+    ): Boolean {
+        for (index in keyword.indices) {
+            val unit = readAsciiUnit(bytes, offset + index * unitBytes, unitBytes, littleEndian)
+            if (unit < 0) return false
+            if (unit.toChar().uppercaseChar().code != keyword[index].uppercaseChar().code) return false
+        }
+        return true
+    }
+
+    private fun strictDecodeLegacyXml(bytes: ByteArray): String? {
+        val charset = detectLegacyXmlCharset(bytes) ?: return null
+        return try {
+            val decoder = charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun detectLegacyXmlCharset(bytes: ByteArray): Charset? {
+        fun hasPrefix(vararg prefix: Int): Boolean =
+            bytes.size >= prefix.size &&
+                prefix.indices.all { (bytes[it].toInt() and 0xFF) == prefix[it] }
+
+        return when {
+            hasPrefix(0xFF, 0xFE, 0x00, 0x00) -> charsetOrNull("UTF-32LE")
+            hasPrefix(0x00, 0x00, 0xFE, 0xFF) -> charsetOrNull("UTF-32BE")
+            hasPrefix(0xFF, 0xFE) -> charsetOrNull("UTF-16LE")
+            hasPrefix(0xFE, 0xFF) -> charsetOrNull("UTF-16BE")
+            hasPrefix(0xEF, 0xBB, 0xBF) -> charsetOrNull("UTF-8")
+            hasPrefix(0x00, 0x00, 0x00, 0x3C) -> charsetOrNull("UTF-32BE")
+            hasPrefix(0x3C, 0x00, 0x00, 0x00) -> charsetOrNull("UTF-32LE")
+            hasPrefix(0x00, 0x3C, 0x00, 0x3F) -> charsetOrNull("UTF-16BE")
+            hasPrefix(0x3C, 0x00, 0x3F, 0x00) -> charsetOrNull("UTF-16LE")
+            else -> {
+                val head = String(bytes, 0, minOf(bytes.size, 256), Charsets.ISO_8859_1)
+                val declared = XML_ENCODING_DECLARATION.find(head)
+                    ?.groupValues
+                    ?.getOrNull(1)
+                    ?.trim()
+                    ?.let { charsetOrNull(it) }
+                declared ?: charsetOrNull("UTF-8")
+            }
+        }
+    }
+
+    private fun charsetOrNull(name: String): Charset? =
+        try {
+            Charset.forName(name)
+        } catch (_: Throwable) {
+            null
+        }
+
     private fun looksStructurallyValidKeyset(raw: String): Boolean {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return false
         if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-            return trimmed.contains("\"primaryKeyId\"") && trimmed.contains("\"key\"")
+            return JSON_PRIMARY_KEY_ID.containsMatchIn(trimmed) &&
+                JSON_KEY_ARRAY.containsMatchIn(trimmed) &&
+                trimmed.contains("\"keyData\"")
         }
         val decoded = try {
             Base64.getDecoder().decode(trimmed)
@@ -229,11 +509,8 @@ internal class AndroidLegacySecretContainerReader(
  */
 internal fun destroyLegacySecretContainer(context: Context): ContainerDestruction {
     val appContext = context.applicationContext ?: context
-    val prefsFile = File(
-        appContext.applicationInfo.dataDir,
-        "shared_prefs/${AppPreferences.SECRET_PREFS_NAME}.xml"
-    )
-    val backupFile = File(prefsFile.path + ".bak")
+    val prefsFile = legacyPrefsFile(appContext)
+    val backupFile = legacyBackupFile(appContext)
 
     try {
         appContext.deleteSharedPreferences(AppPreferences.SECRET_PREFS_NAME)
@@ -241,10 +518,10 @@ internal fun destroyLegacySecretContainer(context: Context): ContainerDestructio
         SafeCrashRecorder.recordNonFatal("encrypted_prefs_container_delete", t)
     }
     // deleteSharedPreferences can return without removing a file recreated by a stale
-    // SharedPreferences writer; delete directly as a fallback.
-    if (prefsFile.exists()) runCatching { prefsFile.delete() }
-    if (backupFile.exists()) runCatching { backupFile.delete() }
-    val filesGone = !prefsFile.exists() && !backupFile.exists()
+    // SharedPreferences writer; unlink the entries directly without following links.
+    if (pathExistsNoFollow(prefsFile)) runCatching { Files.deleteIfExists(prefsFile.toPath()) }
+    if (pathExistsNoFollow(backupFile)) runCatching { Files.deleteIfExists(backupFile.toPath()) }
+    val filesGone = !pathExistsNoFollow(prefsFile) && !pathExistsNoFollow(backupFile)
     if (!filesGone) {
         SafeCrashRecorder.recordNonFatal(
             "encrypted_prefs_container_delete",
@@ -269,16 +546,8 @@ internal fun destroyLegacySecretContainer(context: Context): ContainerDestructio
 /** True when any legacy container artifact may still be on disk or in the Keystore. */
 internal fun legacySecretArtifactsPresent(context: Context): Boolean {
     val appContext = context.applicationContext ?: context
-    val prefsFile = legacyPrefsFile(appContext)
-    val backupFile = legacyBackupFile(appContext)
-    if (prefsFile.exists() || backupFile.exists()) return true
-    return try {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-    } catch (t: Throwable) {
-        SafeCrashRecorder.recordNonFatal("encrypted_prefs_master_key_check", t)
-        true
-    }
+    if (hasLegacyContainerFiles(appContext)) return true
+    return legacyAliasPresent(appContext)
 }
 
 /**
@@ -304,7 +573,10 @@ internal class KeystoreSecretMigrationTarget(
 
     override fun readAllEntries(): Map<String, SecretEntry> = synchronized(lock) {
         val bytes = storage.read()
-        if (bytes == null) emptyMap() else SecretContainerFormat.open(bytes, key(), cipher)
+        if (bytes == null) return@synchronized emptyMap()
+        val existingKey = cachedKey ?: keyProvider.loadExistingKey()
+            ?: throw UnrecoverableKeyException("Secret master key is missing")
+        SecretContainerFormat.open(bytes, existingKey, cipher)
     }
 
     override fun writeEntriesAtomically(entries: Map<String, SecretEntry>): Unit = synchronized(lock) {
@@ -365,7 +637,9 @@ internal class LegacySecretMigration(
 
     private fun migrateInternal(): LegacyMigrationResult {
         // 0. An old release's pending-wipe record belongs to the legacy container alone: finish
-        // destroying it (never migrate its values) before any new-container work.
+        // destroying it (never migrate its values) before any new-container work. Once the key
+        // is gone the leftover files are unreadable residue, not a legacy container to migrate.
+        var legacyWipeFinished = false
         if (legacyWipe.isRecorded) {
             val unfinished = legacyWipe.finishBeforeOpening(destroyLegacyContainer)
             if (unfinished != null) {
@@ -378,6 +652,7 @@ internal class LegacySecretMigration(
                     verifiedMarkerSet = false
                 )
             }
+            legacyWipeFinished = true
         }
 
         // 1. A pending wipe of the new active container blocks migration completely.
@@ -400,26 +675,45 @@ internal class LegacySecretMigration(
             }
         }
 
-        // 3. No legacy container: nothing to migrate. The marker is best-effort for an app that
-        // never had one; a failure here does not block opening the new store.
-        val legacyExists = try {
-            legacyReader.exists()
-        } catch (t: Throwable) {
-            report(recordNonFatal, t)
-            return LegacyMigrationResult(
-                status = if (SecretFailureClassifier.classify(t) == SecretFailureKind.CONFIRMED_CORRUPT) {
-                    LegacyMigrationStatus.LEGACY_CORRUPT
-                } else {
-                    LegacyMigrationStatus.TRANSIENT_FAILURE
-                },
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
-                verifiedMarkerSet = false
-            )
+        // 3. No legacy container: nothing to migrate. Any leftover legacy files or alias (for
+        // example only a `.bak` or only the old alias) are unreadable residue and are destroyed
+        // through the recorded cleanup path without reading entries. The marker is best-effort
+        // for an app that never had one; a failure here does not block opening the new store.
+        val legacyExists = if (legacyWipeFinished) {
+            false
+        } else {
+            try {
+                legacyReader.exists()
+            } catch (t: Throwable) {
+                report(recordNonFatal, t)
+                return LegacyMigrationResult(
+                    status = if (SecretFailureClassifier.classify(t) == SecretFailureKind.CONFIRMED_CORRUPT) {
+                        LegacyMigrationStatus.LEGACY_CORRUPT
+                    } else {
+                        LegacyMigrationStatus.TRANSIENT_FAILURE
+                    },
+                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    verifiedMarkerSet = false
+                )
+            }
         }
         if (!legacyExists) {
+            val artifactsPresent = try {
+                legacyReader.artifactsPresent()
+            } catch (t: Throwable) {
+                report(recordNonFatal, t)
+                return LegacyMigrationResult(
+                    status = LegacyMigrationStatus.TRANSIENT_FAILURE,
+                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    verifiedMarkerSet = false
+                )
+            }
+            val cleanup = if (artifactsPresent) runLegacyCleanupRecorded() else null
             return when (val marker = readMarker()) {
                 is MarkerRead.Failed -> LegacyMigrationResult(
                     status = LegacyMigrationStatus.TRANSIENT_FAILURE,
+                    legacyCleanup = cleanup?.destruction,
+                    legacyCleanupPending = cleanup?.pending ?: false,
                     errorType = marker.error.javaClass.simpleName.ifBlank { "Exception" },
                     verifiedMarkerSet = false
                 )
@@ -429,6 +723,8 @@ internal class LegacySecretMigration(
                     LegacyMigrationResult(
                         status = LegacyMigrationStatus.NO_LEGACY,
                         migratedEntryCount = 0,
+                        legacyCleanup = cleanup?.destruction,
+                        legacyCleanupPending = cleanup?.pending ?: false,
                         verifiedMarkerSet = markerSet
                     )
                 }
@@ -752,7 +1048,8 @@ internal class LegacySecretCleanupCoordinator(
     private val legacyArtifactsPresent: () -> Boolean,
     private val delaysMs: List<Long> = SecretInitRetry.DEFAULT_DELAYS_MS,
     private val sleep: (Long) -> Unit = SecretInitRetry::sleepKeepingInterrupt,
-    private val onRetry: (Throwable) -> Unit = {}
+    private val onRetry: (Throwable) -> Unit = {},
+    private val legacyReadableContainerPresent: () -> Boolean = legacyArtifactsPresent
 ) : LegacySecretCleanupHook {
 
     private val cleanupWipe = PendingContainerWipe(
@@ -773,6 +1070,12 @@ internal class LegacySecretCleanupCoordinator(
                 retryRecorded = true,
                 destroyedReadableContainer = false
             )
+        }
+        val readableBefore = try {
+            legacyReadableContainerPresent()
+        } catch (_: Throwable) {
+            // Unknown readability is treated conservatively as a readable container.
+            true
         }
         var last: ContainerDestruction? = null
         runCatching {
@@ -804,7 +1107,7 @@ internal class LegacySecretCleanupCoordinator(
             outcome = outcome,
             residualReadable = residualReadable,
             retryRecorded = outcome?.record != WipeRecord.UNRECORDED,
-            destroyedReadableContainer = artifactsPresent && !residualReadable
+            destroyedReadableContainer = readableBefore && outcome?.secretsGone == true
         )
     }
 }

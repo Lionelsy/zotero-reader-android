@@ -964,4 +964,35 @@ class ResilientLegacyCleanupTest {
         assertFalse(h.general.getBoolean(h.cleanupKey, false))
         assertEquals(1, h.destroyCalls)
     }
+
+    @Test
+    fun coordinatorTreatsReadabilityProbeFailureAsReadableAndDestroys() {
+        val events = mutableListOf<String>()
+        val general = CoordinatorGeneralStore(events)
+        val cleanupKey = SecretMigrationBridge.legacyCleanupKey()
+        var destroyCalls = 0
+        val coordinator = SecretMigrationBridge.createCoordinator(
+            generalStore = general,
+            destroyLegacyContainer = {
+                destroyCalls++
+                ContainerDestruction(filesGone = true, keyDeleted = true)
+            },
+            legacyArtifactsPresent = { true },
+            legacyReadableContainerPresent = { throw IllegalStateException("readability probe failed") },
+            delaysMs = emptyList(),
+            sleep = {},
+            onRetry = {}
+        )
+
+        val attempt = SecretMigrationBridge.retryForUserAction(coordinator)
+
+        assertTrue(SecretMigrationBridge.attemptAttempted(attempt))
+        assertTrue(
+            "unknown readability must be treated conservatively as a readable container",
+            SecretMigrationBridge.attemptDestroyedReadableContainer(attempt)
+        )
+        assertFalse(SecretMigrationBridge.attemptResidualReadable(attempt))
+        assertEquals(1, destroyCalls)
+        assertFalse(general.getBoolean(cleanupKey, false))
+    }
 }
