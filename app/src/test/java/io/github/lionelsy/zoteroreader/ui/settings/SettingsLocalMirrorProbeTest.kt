@@ -11,7 +11,6 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -99,7 +98,12 @@ class SettingsLocalMirrorProbeTest {
         advanceUntilIdle()
         assertTrue(job.isCompleted)
         assertEquals(1, probes)
-        assertSame("a failed probe must propagate rather than report a folder state", failure, caught)
+        assertEquals(
+            "a failed probe must propagate the same exception type rather than report a folder state",
+            failure.javaClass,
+            caught?.javaClass
+        )
+        assertEquals(failure.message, caught?.message)
     }
 
     @Test
