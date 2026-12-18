@@ -48,6 +48,24 @@ class SecretContainerStorageTest {
     }
 
     @Test
+    fun resetNewSecretContainerFilesDeletesContainerAndTempSiblingOnly() {
+        val dir = tempFolder.newFolder("reset_new")
+        val file = newSecretContainerFile(dir)
+        val temp = File(dir, file.name + ".tmp")
+        val unrelated = File(dir, "keep-me.txt")
+        file.writeBytes(byteArrayOf(1, 2, 3))
+        temp.writeBytes(byteArrayOf(4, 5))
+        unrelated.writeText("keep")
+
+        assertTrue(resetNewSecretContainerFiles(dir))
+
+        assertFalse("the new container file is gone", file.exists())
+        assertFalse("the temp sibling is gone", temp.exists())
+        assertTrue("nothing else in the directory is touched", unrelated.exists())
+        assertTrue("resetting an absent container reports nothing left", resetNewSecretContainerFiles(dir))
+    }
+
+    @Test
     fun oversizedContainerFileReadIsConfirmedCorruption() {
         val dir = tempFolder.newFolder("oversized")
         val file = newSecretContainerFile(dir)

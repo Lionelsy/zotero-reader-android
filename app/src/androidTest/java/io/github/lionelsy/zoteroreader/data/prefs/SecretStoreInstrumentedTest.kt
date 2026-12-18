@@ -34,8 +34,9 @@ import javax.crypto.SecretKey
  * Device-level acceptance tests for the real encrypted credential store.
  *
  * Unlike `AppPreferencesClearTest` (JVM, fake stores), every test here drives the production
- * [AppPreferences] constructor, so it exercises Android Keystore, Tink and the real
- * `shared_prefs/zotero_od_secure_secrets.xml` container.
+ * [AppPreferences] constructor, so it exercises Android Keystore, the new Keystore AES-256-GCM
+ * container in `noBackupFilesDir` and, where a test builds one, the read-only legacy
+ * `shared_prefs/zotero_od_secure_secrets.xml` migration source.
  *
  * Covered guarantees:
  *
@@ -50,10 +51,11 @@ import javax.crypto.SecretKey
  *     memory-only and destroys the now-untrustworthy disk container as part of the downgrade;
  *     `clearAllSecrets()` reports the completed wipe without a second destruction.
  *  5. A corrupted ciphertext entry found at **init** is recognised as confirmed corruption on
- *     this device: the container is rebuilt at once instead of being retried first.
+ *     this device: the container files are reset and the store is rebuilt at once instead of being
+ *     retried first; the new master key alias survives the reset.
  *  6. A sign-out the **disk refuses** makes the store give up on the disk and destroy the
  *     container's master key, and the next launch finds neither the session nor the Zotero Key.
- *  7. The record of a container destruction an earlier process did **not finish** is acted on
+ *  7. The record of a new-container destruction an earlier process did **not finish** is acted on
  *     before the next launch opens anything: the container is destroyed, not read.
  *  8. A recorded wipe that **cannot be finished** keeps that launch off the disk: the deleted
  *     session is not read back, and the launch after it finishes the wipe and starts over.
@@ -63,30 +65,26 @@ import javax.crypto.SecretKey
  * 10. A record of a destruction that the disk **refuses to drop** keeps the launches after it off
  *     the disk: nothing is saved where the record would have it destroyed, and once the disk
  *     takes the write the store starts over.
+ * 11-14. The new Keystore-backed container itself: round trip with fresh nonces, tamper detection,
+ *     production destruction of only the new artifacts, and a non-AES key at the new alias.
+ * 15-20. The legacy migration: lossless known-key copy and cleanup, read-only reader prechecks,
+ *     transient and confirmed corruption handling, idempotent reruns and an old pending-wipe
+ *     record that destroys instead of migrating.
  *
- * Implementation boundaries (see also [installIncompatibleMasterKey] and
- * [corruptStoredCiphertext]):
+ * Implementation boundaries:
  *
  *  - A device whose AndroidKeyStore provider is missing or crashes at the framework level cannot
- *    be created from inside an instrumentation test. The degraded-init test instead reproduces the
- *    exact observable failure: it occupies `MasterKey.DEFAULT_MASTER_KEY_ALIAS` with an RSA key,
- *    so `EncryptedSharedPreferences.create` throws (Tink casts the alias to `SecretKey`) on both
- *    init attempts. That drives the production `initStores` first-catch / second-catch path.
- *  - An already-open `EncryptedSharedPreferences` keeps its Tink data keys in memory after the
- *    Keystore master key is removed, so deleting the alias mid-test does *not* simulate a runtime
- *    failure. The runtime test corrupts an encrypted entry instead, which is the runtime failure
- *    the production wrapper is written for.
- *  - For the same reason no test makes a *removal* fail through the Keystore: in
- *    security-crypto 1.1.0-alpha06 `Editor.remove` only encrypts the key name, with a data key the
- *    open instance holds in memory, and never goes back to the Keystore. What a removal can really
- *    be refused by is the disk, so test 6 makes the `shared_prefs` directory unwritable and gets
- *    the `commit()` that reports failure. A master key that survives its deletion cannot be
- *    produced either; tests 8 and 9 stand in for the destruction through the constructor that
- *    takes one, and document the stand-in where they use it. Test 10 needs no stand-in: with the
- *    directory unwritable the real destruction gets the master key deleted, and only its record is
- *    refused.
+ *    be created from inside an instrumentation test. The degraded-init tests instead reproduce the
+ *    exact observable failure: a non-AES RSA key occupies `NEW_SECRET_KEY_ALIAS`, so
+ *    [KeystoreSecretStore] cannot load it as a secret key on both init attempts. That drives the
+ *    production `initStores` first-catch / second-catch path.
+ *  - A master key that survives its deletion cannot be produced on a real Keystore, so tests 8
+ *    and 9 stand in for the new-container destruction through the constructor that takes one,
+ *    and document the stand-in where they use it. Test 10 needs no stand-in: with the
+ *    `shared_prefs` directory unwritable the real destruction gets the new master key deleted, and
+ *    only its record is refused.
  *
- * These tests deliberately delete the process-wide default master key between cases. Run this
+ * These tests deliberately delete the process-wide default master keys between cases. Run this
  * class in its own instrumentation process (or in isolation); other tests that rely on the
  * `ZoteroOdApplication` preferences singleton in the same process would observe a degraded store.
  *
@@ -118,6 +116,7 @@ class SecretStoreInstrumentedTest {
     fun removePersistentArtifacts() {
         // In case a test died with the directory unwritable: every later test writes there.
         File(context.applicationInfo.dataDir, "shared_prefs").setWritable(true, true)
+        context.noBackupFilesDir.setWritable(true, true)
         deletePreferencesFiles()
         deleteMasterKeyAlias()
         deleteNewSecretArtifacts()
@@ -131,7 +130,7 @@ class SecretStoreInstrumentedTest {
     fun clearAllSecrets_removesSecretsFromActiveEncryptedStore() {
         val prefs = newPreferences()
         assertTrue(
-            "the real EncryptedSharedPreferences container must be active on this device",
+            "the real Keystore-backed container must be active on this device",
             prefs.isSecureStorageAvailable
         )
 
@@ -189,20 +188,20 @@ class SecretStoreInstrumentedTest {
 
     @Test
     fun degradedInitThenClearAllSecrets_destroysEncryptedContainer() {
-        // Build a real container with real ciphertext first, so the degraded init has something
-        // recoverable on disk that must not survive.
+        // Build a real new container with real ciphertext first, so the degraded init has
+        // something recoverable on disk that must not survive.
         val healthy = newPreferences()
         assertTrue(healthy.isSecureStorageAvailable)
         healthy.zoteroApiKey = API_KEY
         healthy.oneDriveRefreshToken = REFRESH_TOKEN
-        flushEncryptedContainer()
 
-        val container = secretContainerFile()
+        val container = newSecretContainerFile(context.noBackupFilesDir)
         assertTrue("precondition: the encrypted container must exist on disk", container.exists())
+        assertTrue("precondition: the new master key must exist", newSecretKeyAliasExists())
 
-        // Make every further EncryptedSharedPreferences.create fail, exactly as a Keystore that
-        // can no longer serve the master key would.
-        installIncompatibleMasterKey()
+        // Make every further attempt to open the new container fail, exactly as a Keystore that
+        // can no longer serve the new master key would.
+        installIncompatibleNewMasterKey()
 
         val degraded = newPreferences()
 
@@ -217,7 +216,8 @@ class SecretStoreInstrumentedTest {
             degraded.secureStorageError.orEmpty()
                 .contains(context.getString(R.string.settings_secret_container_deleted_note))
         )
-        assertFalse("the container must not survive a degraded init", encryptedContainerExists())
+        assertFalse("the container must not survive a degraded init", container.exists())
+        assertFalse("the new master key must not survive a degraded init", newSecretKeyAliasExists())
 
         // Secrets written now go to volatile memory only; they must still be wiped by clear.
         degraded.zoteroApiKey = "memory-only-api-key"
@@ -234,10 +234,10 @@ class SecretStoreInstrumentedTest {
         assertNull(result.failure)
         assertNull("the memory-only secret must be wiped", degraded.zoteroApiKey)
         assertEquals(result, degraded.lastSecretWipeResult)
-        assertFalse("no encrypted container may remain after the wipe", encryptedContainerExists())
+        assertFalse("no encrypted container may remain after the wipe", container.exists())
         assertFalse(
             "the crypto-erase must also remove the Keystore master key",
-            masterKeyAliasExists()
+            newSecretKeyAliasExists()
         )
     }
 
@@ -290,19 +290,14 @@ class SecretStoreInstrumentedTest {
         val prefs = newPreferences()
         assertTrue(prefs.isSecureStorageAvailable)
 
-        val rawPrefs = context.getSharedPreferences(
-            AppPreferences.SECRET_PREFS_NAME,
-            Context.MODE_PRIVATE
-        )
-        val keysBeforeWrite = rawPrefs.all.keys.toSet()
-
         prefs.oneDriveAccessToken = ACCESS_TOKEN
-        flushEncryptedContainer()
-
-        val addedKeys = rawPrefs.all.keys - keysBeforeWrite
-        assertEquals("exactly one encrypted credential entry should be added", 1, addedKeys.size)
-
-        corruptStoredCiphertext(rawPrefs, addedKeys.single())
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        assertTrue("precondition: the new container exists", container.exists())
+        val original = container.readBytes()
+        assertTrue(original.isNotEmpty())
+        val tampered = original.copyOf()
+        tampered[tampered.size - 1] = (tampered[tampered.size - 1].toInt() xor 1).toByte()
+        container.writeBytes(tampered)
 
         assertNull("a failed decrypt must not surface stale plaintext", prefs.oneDriveAccessToken)
         assertFalse("a decrypt failure must downgrade to memory-only", prefs.isSecureStorageAvailable)
@@ -315,10 +310,8 @@ class SecretStoreInstrumentedTest {
             "the downgrade must be surfaced: ${prefs.secureStorageError}",
             prefs.secureStorageError.orEmpty().contains(fallbackTail)
         )
-        assertFalse(
-            "ciphertext must not outlive the downgrade",
-            encryptedContainerExists()
-        )
+        assertFalse("ciphertext must not outlive the downgrade", container.exists())
+        assertFalse("the new master key must not outlive the downgrade", newSecretKeyAliasExists())
 
         prefs.oneDriveAccessToken = "memory-only-token"
         val result = prefs.clearAllSecrets()
@@ -328,8 +321,8 @@ class SecretStoreInstrumentedTest {
         assertTrue("clear-all must confirm the container was destroyed", result.diskContainerDeleted)
         assertNull(result.failure)
         assertNull(prefs.oneDriveAccessToken)
-        assertFalse("no container may remain after the wipe", encryptedContainerExists())
-        assertFalse("the master key must be gone as well", masterKeyAliasExists())
+        assertFalse("no container may remain after the wipe", container.exists())
+        assertFalse("the master key must be gone as well", newSecretKeyAliasExists())
     }
 
     // ---------------------------------------------------------------------------------------
@@ -341,30 +334,33 @@ class SecretStoreInstrumentedTest {
         val healthy = newPreferences()
         assertTrue(healthy.isSecureStorageAvailable)
         healthy.oneDriveAccessToken = ACCESS_TOKEN
-        flushEncryptedContainer()
-
-        val rawPrefs = context.getSharedPreferences(
-            AppPreferences.SECRET_PREFS_NAME,
-            Context.MODE_PRIVATE
-        )
-        val encryptedEntries = rawPrefs.all.keys.filterNot { it.startsWith("__androidx_security_crypto_") }
-        assertEquals("precondition: exactly one encrypted credential entry", 1, encryptedEntries.size)
-        corruptStoredCiphertext(rawPrefs, encryptedEntries.single())
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        assertTrue("precondition: the new container exists", container.exists())
+        val original = container.readBytes()
+        assertTrue(original.isNotEmpty())
+        container.writeBytes(original.copyOf(10))
 
         val rebuilt = newPreferences()
 
         assertTrue("the rebuilt container is usable again", rebuilt.isSecureStorageAvailable)
         assertNull("the corrupted credential is gone, not surfaced", rebuilt.oneDriveAccessToken)
+        assertTrue("the new master key alias must still exist", newSecretKeyAliasExists())
+        rebuilt.zoteroApiKey = API_KEY
+        assertEquals("the rebuilt container persists new credentials", API_KEY, newPreferences().zoteroApiKey)
         // The exception this device really throws is the one SecretFailureClassifier has to
         // recognise; a retry would mean it was taken for a transient failure.
         val recent = SafeCrashRecorder.getRecentNonFatals()
         assertTrue(
-            "the corrupt read must be recorded as the init failure: $recent",
-            recent.any { it.contains("[keystore_init_first]") && it.contains("Could not decrypt") }
+            "the corrupt open must be recorded as the init failure: $recent",
+            recent.any {
+                it.contains("[keystore_init_first]") && it.contains("SecretContainerCorruptedException")
+            }
         )
         assertTrue(
             "a confirmed-corrupt container is rebuilt at once, not retried: $recent",
-            recent.none { it.contains("[keystore_init_retry]") && it.contains("Could not decrypt") }
+            recent.none {
+                it.contains("[keystore_init_retry]") && it.contains("SecretContainerCorruptedException")
+            }
         )
     }
 
@@ -376,29 +372,29 @@ class SecretStoreInstrumentedTest {
     fun aSignOutTheDiskRefuses_destroysTheMasterKey_andTheNextLaunchFindsNothing() {
         val prefs = newPreferences()
         assertTrue(
-            "the real EncryptedSharedPreferences container must be active on this device",
+            "the real Keystore-backed container must be active on this device",
             prefs.isSecureStorageAvailable
         )
         prefs.zoteroApiKey = API_KEY
         prefs.oneDriveAccessToken = ACCESS_TOKEN
         prefs.oneDriveRefreshToken = REFRESH_TOKEN
-        flushEncryptedContainer()
-        assertTrue("precondition: the credential is on disk", encryptedContainerExists())
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        assertTrue("precondition: the credential is on disk", container.exists())
 
-        val sharedPrefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
+        val noBackupDir = context.noBackupFilesDir
         assertTrue(
             "precondition: the disk takes a write to begin with",
-            generalPrefs().edit().putBoolean("probe", true).commit()
+            runCatching { File(noBackupDir, "probe").apply { writeText("probe") } }.isSuccess
         )
-        assertTrue(sharedPrefsDir.setWritable(false, false))
+        assertTrue(noBackupDir.setWritable(false, false))
         val removal = try {
             assertFalse(
                 "precondition: the disk now refuses writes",
-                generalPrefs().edit().putBoolean("probe", false).commit()
+                runCatching { File(noBackupDir, "probe-again").writeText("probe") }.isSuccess
             )
             prefs.signOutOneDriveSession()
         } finally {
-            sharedPrefsDir.setWritable(true, true)
+            noBackupDir.setWritable(true, true)
         }
 
         assertEquals(
@@ -412,7 +408,7 @@ class SecretStoreInstrumentedTest {
         assertNotNull("the reason is on the error surface", prefs.secureStorageError)
         assertFalse(
             "the master key is gone: whatever is left on disk cannot be decrypted",
-            masterKeyAliasExists()
+            newSecretKeyAliasExists()
         )
         assertFalse(prefs.savedSecretsMaySurviveWipe)
 
@@ -432,15 +428,16 @@ class SecretStoreInstrumentedTest {
         assertTrue(prefs.isSecureStorageAvailable)
         prefs.zoteroApiKey = API_KEY
         prefs.oneDriveRefreshToken = REFRESH_TOKEN
-        flushEncryptedContainer()
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        assertTrue("precondition: the new container is on disk", container.exists())
 
         // What a process leaves behind when it decided to destroy the container and then died, or
         // could not get the master key deleted, before finishing.
         assertTrue(
             "precondition: the record is on disk",
-            generalPrefs().edit().putBoolean(PendingContainerWipe.KEY, true).commit()
+            generalPrefs().edit().putBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true).commit()
         )
-        assertTrue("precondition: the container is still on disk and readable", encryptedContainerExists())
+        assertTrue("precondition: the container is still on disk and readable", container.exists())
 
         val nextLaunch = newPreferences()
 
@@ -449,11 +446,9 @@ class SecretStoreInstrumentedTest {
             nextLaunch.oneDriveRefreshToken
         )
         assertNull("nor is anything else that was in it", nextLaunch.zoteroApiKey)
-        // The store that then opens writes its own keysets into a new file, so the file being back
-        // says nothing; what was in the old one is gone.
         assertFalse(
             "the record goes once the container is gone",
-            generalPrefs().getBoolean(PendingContainerWipe.KEY, true)
+            generalPrefs().getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
         )
         assertTrue(
             "with nothing left to destroy, the store starts over on the disk",
@@ -473,10 +468,11 @@ class SecretStoreInstrumentedTest {
         assertTrue(prefs.isSecureStorageAvailable)
         prefs.zoteroApiKey = API_KEY
         prefs.oneDriveRefreshToken = REFRESH_TOKEN
-        flushEncryptedContainer()
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        assertTrue("precondition: the new container is on disk", container.exists())
         assertTrue(
             "precondition: the record is on disk",
-            generalPrefs().edit().putBoolean(PendingContainerWipe.KEY, true).commit()
+            generalPrefs().edit().putBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true).commit()
         )
 
         // A master key that survives its deletion cannot be produced on a real Keystore, so the
@@ -486,7 +482,7 @@ class SecretStoreInstrumentedTest {
         val launch = newPreferences(
             standIn = { context ->
                 if (destructionAchievesNothing) ContainerDestruction(filesGone = false, keyDeleted = false)
-                else destroyContainerForReal(context)
+                else destroyProductionSecretContainer(context)
             }
         )
 
@@ -505,8 +501,11 @@ class SecretStoreInstrumentedTest {
             "and it says the next launch retries",
             launch.secureStorageError.orEmpty().contains(context.getString(R.string.settings_secret_container_delete_failed_note))
         )
-        assertTrue("the record stays for the next launch", generalPrefs().getBoolean(PendingContainerWipe.KEY, false))
-        assertTrue("the container is untouched, so the next launch still has something to finish", encryptedContainerExists())
+        assertTrue(
+            "the record stays for the next launch",
+            generalPrefs().getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false)
+        )
+        assertTrue("the container is untouched, so the next launch still has something to finish", container.exists())
 
         // The container the launch could not destroy is the one holding the session. Signing out
         // destroys it as soon as the destruction can achieve anything, and that is a loss.
@@ -518,9 +517,12 @@ class SecretStoreInstrumentedTest {
             launch.signOutOneDriveSession()
         )
 
-        assertFalse("the container is gone", encryptedContainerExists())
-        assertFalse("and so is the master key", masterKeyAliasExists())
-        assertFalse("the record goes with it", generalPrefs().getBoolean(PendingContainerWipe.KEY, true))
+        assertFalse("the container is gone", container.exists())
+        assertFalse("and so is the master key", newSecretKeyAliasExists())
+        assertFalse(
+            "the record goes with it",
+            generalPrefs().getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
+        )
         assertTrue(
             "the reason text now says so: ${launch.secureStorageError}",
             launch.secureStorageError.orEmpty()
@@ -543,10 +545,7 @@ class SecretStoreInstrumentedTest {
     fun aDegradedLaunchThatCouldNotDestroyItsContainer_destroysItWhenAllDataIsCleared() {
         val healthy = newPreferences()
         healthy.oneDriveRefreshToken = REFRESH_TOKEN
-        flushEncryptedContainer()
-        // Every further attempt to open the container fails, as with a Keystore that can no longer
-        // serve the master key ...
-        installIncompatibleMasterKey()
+        installIncompatibleNewMasterKey()
         // ... and the destruction that launch attempts does not get the master key deleted, until
         // the test lets it. The retry before it has already removed the file; the master key is
         // what is left, and with it whatever ciphertext a failed removal or a stale writer puts back.
@@ -554,11 +553,11 @@ class SecretStoreInstrumentedTest {
         val degraded = newPreferences(
             standIn = { context ->
                 if (destructionAchievesNothing) ContainerDestruction(filesGone = true, keyDeleted = false)
-                else destroyContainerForReal(context)
+                else destroyProductionSecretContainer(context)
             }
         )
         assertFalse(degraded.isSecureStorageAvailable)
-        assertTrue("precondition: the master key survived, so the container can still be read", masterKeyAliasExists())
+        assertTrue("precondition: the master key survived, so the container can still be read", newSecretKeyAliasExists())
         assertTrue("precondition: the launch knows it left a readable container behind", degraded.savedSecretsMaySurviveWipe)
 
         val removal = degraded.signOutOneDriveSession()
@@ -573,8 +572,8 @@ class SecretStoreInstrumentedTest {
         destructionAchievesNothing = false
         assertTrue("clearing all data retries the destruction", degraded.clearAllSecrets().isSuccess)
         assertFalse(degraded.savedSecretsMaySurviveWipe)
-        assertFalse("the container is gone", encryptedContainerExists())
-        assertFalse("and so is the master key", masterKeyAliasExists())
+        assertFalse("the container is gone", newSecretContainerFile(context.noBackupFilesDir).exists())
+        assertFalse("and so is the master key", newSecretKeyAliasExists())
     }
 
     // ---------------------------------------------------------------------------------------
@@ -587,10 +586,11 @@ class SecretStoreInstrumentedTest {
         assertTrue(prefs.isSecureStorageAvailable)
         prefs.zoteroApiKey = API_KEY
         prefs.oneDriveRefreshToken = REFRESH_TOKEN
-        flushEncryptedContainer()
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        assertTrue("precondition: the new container is on disk", container.exists())
         assertTrue(
             "precondition: the record is on disk",
-            generalPrefs().edit().putBoolean(PendingContainerWipe.KEY, true).commit()
+            generalPrefs().edit().putBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true).commit()
         )
 
         // The destruction succeeds and the write that drops its record does not. A launch that
@@ -619,8 +619,9 @@ class SecretStoreInstrumentedTest {
         assertNull("nor is anything else that was in it", launch.zoteroApiKey)
         assertFalse(
             "the master key is gone, so nothing of the old container can be read",
-            masterKeyAliasExists()
+            newSecretKeyAliasExists()
         )
+        assertFalse("the container file is gone too", container.exists())
         assertTrue(
             "the reason is on the error surface: ${launch.secureStorageError}",
             launch.secureStorageError.orEmpty()
@@ -628,12 +629,16 @@ class SecretStoreInstrumentedTest {
         )
         assertTrue(
             "the file on disk still carries the record",
-            generalPrefsFile().readText().contains("""name="${PendingContainerWipe.KEY}" value="true"""")
+            generalPrefsFile().readText().contains(
+                """name="${PendingContainerWipe.NEW_CONTAINER_WIPE_KEY}" value="true""""
+            )
         )
 
         // What a new process reads is the record in the file, not the value this process keeps in
         // memory (the refused write changed only that one).
-        assertTrue(generalPrefs().edit().putBoolean(PendingContainerWipe.KEY, true).commit())
+        assertTrue(
+            generalPrefs().edit().putBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true).commit()
+        )
         val next = newPreferences()
 
         assertTrue("with the record dropped, the store starts over on the disk", next.isSecureStorageAvailable)
@@ -641,7 +646,7 @@ class SecretStoreInstrumentedTest {
         assertNull(next.zoteroApiKey)
         assertFalse(
             "the record goes once the disk takes the write",
-            generalPrefs().getBoolean(PendingContainerWipe.KEY, true)
+            generalPrefs().getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
         )
         next.oneDriveRefreshToken = "signed-in-later"
         assertEquals(
@@ -779,10 +784,10 @@ class SecretStoreInstrumentedTest {
 
     @Test
     fun destroyProductionSecretContainerRemovesOnlyNewArtifacts() {
-        val legacy = newPreferences()
-        assertTrue("precondition: the legacy container opens", legacy.isSecureStorageAvailable)
-        legacy.zoteroApiKey = API_KEY
-        flushEncryptedContainer()
+        writeLegacyContainer(
+            strings = mapOf("zotero_api_key" to API_KEY),
+            longs = emptyMap()
+        )
         assertTrue("precondition: legacy container exists", encryptedContainerExists())
         assertTrue("precondition: legacy master key exists", masterKeyAliasExists())
 
@@ -805,9 +810,19 @@ class SecretStoreInstrumentedTest {
         assertTrue("the legacy container must survive", encryptedContainerExists())
         assertTrue("the legacy master key must survive", masterKeyAliasExists())
 
-        val legacyReopened = newPreferences()
-        assertTrue("the legacy store must still open", legacyReopened.isSecureStorageAvailable)
-        assertEquals("the legacy credential must still be readable", API_KEY, legacyReopened.zoteroApiKey)
+        val legacyReader = AndroidLegacySecretContainerReader(context)
+        assertTrue("the legacy reader must still see the legacy container", legacyReader.exists())
+        val legacyEntry = legacyReader.readKnownEntries()["zotero_api_key"]
+        assertEquals(
+            "the legacy credential must still be readable",
+            API_KEY,
+            (legacyEntry as SecretEntry.Text).value
+        )
+        assertEquals(
+            "the legacy credential must still be readable through the raw legacy container",
+            API_KEY,
+            rawLegacyPrefs().getString("zotero_api_key", null)
+        )
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1366,19 +1381,9 @@ class SecretStoreInstrumentedTest {
 
     private fun newPreferences(): AppPreferences = AppPreferences(context, ResourceAppStrings(context.resources))
 
-    /** Preferences whose encrypted container is destroyed by [standIn] instead of the real thing. */
+    /** Preferences whose active new container is destroyed by [standIn] instead of the real thing. */
     private fun newPreferences(standIn: (Context) -> ContainerDestruction): AppPreferences =
         AppPreferences(context, ResourceAppStrings(context.resources), standIn)
-
-    /** What the production destruction does, with this class's own helpers. */
-    private fun destroyContainerForReal(context: Context): ContainerDestruction {
-        context.deleteSharedPreferences(AppPreferences.SECRET_PREFS_NAME)
-        secretContainerFile().delete()
-        secretContainerBackupFile().delete()
-        val filesGone = !encryptedContainerExists()
-        deleteMasterKeyAlias()
-        return ContainerDestruction(filesGone = filesGone, keyDeleted = !masterKeyAliasExists())
-    }
 
     private fun secretContainerFile(): File = File(
         context.applicationInfo.dataDir,
@@ -1391,8 +1396,8 @@ class SecretStoreInstrumentedTest {
         secretContainerFile().exists() || secretContainerBackupFile().exists()
 
     /**
-     * Removes both preference files and the encrypted container (plus its `.bak` sibling), the
-     * same artifacts [AppPreferences] destroys in `destroyEncryptedContainer`.
+     * Removes the legacy preference files and general preferences; the new container and new
+     * master key alias are removed by [deleteNewSecretArtifacts].
      */
     private fun deletePreferencesFiles() {
         context.deleteSharedPreferences(AppPreferences.SECRET_PREFS_NAME)
@@ -1403,9 +1408,9 @@ class SecretStoreInstrumentedTest {
     }
 
     /**
-     * EncryptedSharedPreferences writers use `apply()`; a `commit()` on the same underlying
-     * instance waits for the queued disk write, so file assertions right after a write are not
-     * racy.
+     * Legacy `EncryptedSharedPreferences` writers use `apply()`; a `commit()` on the same
+     * underlying instance waits for the queued disk write, so file assertions right after
+     * [writeLegacyContainer] are not racy.
      */
     private fun flushEncryptedContainer() {
         context.getSharedPreferences(AppPreferences.SECRET_PREFS_NAME, Context.MODE_PRIVATE)
@@ -1428,20 +1433,18 @@ class SecretStoreInstrumentedTest {
     }.getOrDefault(false)
 
     /**
-     * Deterministic simulation of "Keystore cannot serve the master key anymore".
+     * Deterministic simulation of "Keystore cannot serve the new master key anymore".
      *
-     * The production code always uses `MasterKey.DEFAULT_MASTER_KEY_ALIAS`. `MasterKeys.getOrCreate`
-     * (used by `MasterKey.Builder.build()`) returns an existing alias without type-checking it, and
-     * Tink's `AndroidKeystoreAesGcm` then casts the entry to `SecretKey`. An RSA entry at that alias
-     * therefore makes `EncryptedSharedPreferences.create` throw on every attempt, which drives the
-     * first-catch (delete + retry) and second-catch (memory-only + destroy container) branches in
-     * `AppPreferences.initStores`.
+     * [AndroidKeystoreSecretKeyProvider] expects an AES key at [NEW_SECRET_KEY_ALIAS]; a non-AES
+     * RSA entry at that alias makes [KeystoreSecretStore] throw
+     * `UnrecoverableKeyException` on every attempt, which drives the first-catch (reset files and
+     * retry) and second-catch (memory-only + destroy container) branches in `initStores`.
      */
-    private fun installIncompatibleMasterKey() {
-        deleteMasterKeyAlias()
+    private fun installIncompatibleNewMasterKey() {
+        deleteNewSecretKeyAlias()
 
         val spec = KeyGenParameterSpec.Builder(
-            MasterKey.DEFAULT_MASTER_KEY_ALIAS,
+            NEW_SECRET_KEY_ALIAS,
             KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
         )
             .setKeySize(2048)
@@ -1456,18 +1459,17 @@ class SecretStoreInstrumentedTest {
         generator.generateKeyPair()
 
         assertTrue(
-            "precondition: a non-AES key must occupy the master-key alias",
+            "precondition: a non-AES key must occupy the new master-key alias",
             runCatching {
                 val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                keyStore.getKey(MasterKey.DEFAULT_MASTER_KEY_ALIAS, null) !is SecretKey
+                keyStore.getKey(NEW_SECRET_KEY_ALIAS, null) !is SecretKey
             }.getOrDefault(false)
         )
     }
 
     /**
      * Replaces the stored ciphertext of one credential entry with bytes that cannot pass AEAD
-     * authentication. An already-open `EncryptedSharedPreferences` keeps its data keys in memory,
-     * so this is the failure mode that actually reaches `ResilientSecretStore` at runtime.
+     * authentication. Used by the legacy migration tests to corrupt the old container.
      */
     private fun corruptStoredCiphertext(
         rawPrefs: SharedPreferences,
@@ -1507,33 +1509,6 @@ class SecretStoreInstrumentedTest {
         runCatching { newSecretContainerFile(context.noBackupFilesDir).delete() }
         runCatching { newSecretContainerTempFile().delete() }
         deleteNewSecretKeyAlias()
-    }
-
-    private fun installIncompatibleNewMasterKey() {
-        deleteNewSecretKeyAlias()
-
-        val spec = KeyGenParameterSpec.Builder(
-            NEW_SECRET_KEY_ALIAS,
-            KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
-        )
-            .setKeySize(2048)
-            .setDigests(KeyProperties.DIGEST_SHA256)
-            .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
-            .build()
-        val generator = KeyPairGenerator.getInstance(
-            KeyProperties.KEY_ALGORITHM_RSA,
-            ANDROID_KEYSTORE
-        )
-        generator.initialize(spec)
-        generator.generateKeyPair()
-
-        assertTrue(
-            "precondition: a non-AES key must occupy the new master-key alias",
-            runCatching {
-                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                keyStore.getKey(NEW_SECRET_KEY_ALIAS, null) !is SecretKey
-            }.getOrDefault(false)
-        )
     }
 
     private fun expectInstrumentedFailure(block: () -> Unit): Throwable {

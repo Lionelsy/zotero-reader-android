@@ -189,4 +189,211 @@ class SecretStoreLaunchDiagnosticsTest {
         )
         assertEquals(english[R.string.settings_secret_pending_wipe_record_stuck], launchWithAStuckRecord.prefs.secureStorageError)
     }
+
+    // ---------------------------------------------------------------------------------------
+    // A launch whose legacy container could not be migrated: the note follows what actually
+    // became of the containers after a sign-out or clear-all, in both languages.
+    // ---------------------------------------------------------------------------------------
+
+    private class PendingMigrationLaunch(
+        appStrings: AppStrings,
+        deleteOutcome: () -> ContainerDestruction,
+        cleanupOutcome: () -> LegacyCleanupAttempt
+    ) {
+        val prefs = AppPreferences(
+            secretStore = ResilientSecretStore(
+                delegate = InMemorySecretStore(appStrings),
+                deleteDiskContainer = { deleteOutcome() },
+                unfinishedDestruction = ContainerDestruction(filesGone = false, keyDeleted = false)
+            ).also { store ->
+                store.legacyCleanupHook = object : LegacySecretCleanupHook {
+                    override fun retryForUserAction(): LegacyCleanupAttempt = cleanupOutcome()
+                }
+            },
+            generalStore = InMemoryGeneralPrefsStore(),
+            initFailure = StoreInitFailure(
+                pendingWipe = null,
+                errorType = "ProviderException",
+                migrationPending = true
+            )
+        )
+    }
+
+    private fun pendingMigrationText(appStrings: AppStrings, note: Int): String =
+        appStrings.format(
+            R.string.settings_secret_migration_unavailable_init,
+            "ProviderException",
+            appStrings[note]
+        )
+
+    private fun cleanupSucceeded() = LegacyCleanupAttempt(
+        attempted = true,
+        outcome = aContainerThatIsGone(),
+        residualReadable = false,
+        retryRecorded = true
+    )
+
+    @Test
+    fun aPendingMigrationFollowsASignOutThatDestroysTheContainersInBothLanguages() {
+        listOf(strings to "zh", EnglishTestStrings() to "en").forEach { (appStrings, language) ->
+            val launch = PendingMigrationLaunch(
+                appStrings,
+                deleteOutcome = { aContainerThatIsGone() },
+                cleanupOutcome = { cleanupSucceeded() }
+            )
+
+            assertEquals(
+                "$language launch text",
+                pendingMigrationText(appStrings, R.string.settings_secret_container_delete_failed_note),
+                launch.prefs.secureStorageError
+            )
+            assertFalse("$language is not persistent", launch.prefs.isSecureStorageAvailable)
+            assertTrue("$language may still hold saved credentials", launch.prefs.savedSecretsMaySurviveWipe)
+
+            assertEquals(
+                "$language sign-out destroys both containers",
+                CredentialRemoval.SAVED_CREDENTIALS_CLEARED,
+                launch.prefs.signOutOneDriveSession()
+            )
+
+            val after = pendingMigrationText(appStrings, R.string.settings_secret_container_deleted_note)
+            assertFalse(launch.prefs.savedSecretsMaySurviveWipe)
+            assertEquals("$language error after sign-out", after, launch.prefs.secureStorageError)
+            assertEquals(
+                "$language snapshot error after sign-out",
+                after,
+                launch.prefs.settingsFlow.value.secureStorageError
+            )
+            assertFalse(
+                "$language must no longer promise a retry",
+                launch.prefs.secureStorageError.orEmpty()
+                    .contains(appStrings[R.string.settings_secret_container_delete_failed_note])
+            )
+        }
+    }
+
+    @Test
+    fun aPendingMigrationFollowsAClearAllThatDestroysTheContainersInBothLanguages() {
+        listOf(strings to "zh", EnglishTestStrings() to "en").forEach { (appStrings, language) ->
+            val launch = PendingMigrationLaunch(
+                appStrings,
+                deleteOutcome = { aContainerThatIsGone() },
+                cleanupOutcome = { cleanupSucceeded() }
+            )
+
+            val wipe = launch.prefs.clearAllSecrets()
+
+            assertTrue("$language clear-all succeeds once both containers are gone", wipe.isSuccess)
+            val after = pendingMigrationText(appStrings, R.string.settings_secret_container_deleted_note)
+            assertFalse(launch.prefs.savedSecretsMaySurviveWipe)
+            assertEquals("$language error after clear-all", after, launch.prefs.secureStorageError)
+            assertEquals(
+                "$language snapshot error after clear-all",
+                after,
+                launch.prefs.settingsFlow.value.secureStorageError
+            )
+            assertFalse(
+                "$language must no longer promise a retry",
+                launch.prefs.secureStorageError.orEmpty()
+                    .contains(appStrings[R.string.settings_secret_container_delete_failed_note])
+            )
+        }
+    }
+
+    @Test
+    fun aPendingMigrationWhoseLegacyCleanupSurvivesSaysWhetherARetryIsRecorded() {
+        listOf(strings to "zh", EnglishTestStrings() to "en").forEach { (appStrings, language) ->
+            val unrecordedCleanup = PendingMigrationLaunch(
+                appStrings,
+                deleteOutcome = { aContainerThatIsGone() },
+                cleanupOutcome = {
+                    LegacyCleanupAttempt(
+                        attempted = true,
+                        outcome = aContainerThatCanBeRead(WipeRecord.UNRECORDED),
+                        residualReadable = true,
+                        retryRecorded = false
+                    )
+                }
+            )
+
+            assertEquals(
+                "$language residual without a record is reported as unrecorded",
+                CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED,
+                unrecordedCleanup.prefs.signOutOneDriveSession()
+            )
+            assertTrue(unrecordedCleanup.prefs.savedSecretsMaySurviveWipe)
+            assertFalse(unrecordedCleanup.prefs.wipeRetryIsRecorded)
+            val unrecordedError = unrecordedCleanup.prefs.secureStorageError.orEmpty()
+            assertTrue(
+                "$language error must say the legacy container could not be destroyed: $unrecordedError",
+                unrecordedError.contains(appStrings[R.string.settings_secret_container_delete_failed_unrecorded_note])
+            )
+            assertFalse(unrecordedError.contains(appStrings[R.string.settings_secret_container_delete_failed_note]))
+            assertFalse(unrecordedError.contains(appStrings[R.string.settings_secret_container_deleted_note]))
+            assertEquals(
+                "$language snapshot must follow the unrecorded residual",
+                unrecordedError,
+                unrecordedCleanup.prefs.settingsFlow.value.secureStorageError
+            )
+
+            val retriedCleanup = PendingMigrationLaunch(
+                appStrings,
+                deleteOutcome = { aContainerThatIsGone() },
+                cleanupOutcome = {
+                    LegacyCleanupAttempt(
+                        attempted = true,
+                        outcome = aContainerThatCanBeRead(WipeRecord.SETTLED),
+                        residualReadable = true,
+                        retryRecorded = true
+                    )
+                }
+            )
+
+            assertEquals(
+                "$language residual with a record promises the next retry",
+                CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND,
+                retriedCleanup.prefs.signOutOneDriveSession()
+            )
+            assertTrue(retriedCleanup.prefs.savedSecretsMaySurviveWipe)
+            assertTrue(retriedCleanup.prefs.wipeRetryIsRecorded)
+            val retriedError = retriedCleanup.prefs.secureStorageError.orEmpty()
+            assertTrue(
+                "$language error must promise a retry: $retriedError",
+                retriedError.contains(appStrings[R.string.settings_secret_container_delete_failed_note])
+            )
+            assertFalse(retriedError.contains(appStrings[R.string.settings_secret_container_deleted_note]))
+            assertEquals(
+                "$language snapshot must follow the recorded residual",
+                retriedError,
+                retriedCleanup.prefs.settingsFlow.value.secureStorageError
+            )
+
+            val clearAllResidual = PendingMigrationLaunch(
+                appStrings,
+                deleteOutcome = { aContainerThatIsGone() },
+                cleanupOutcome = {
+                    LegacyCleanupAttempt(
+                        attempted = true,
+                        outcome = aContainerThatCanBeRead(WipeRecord.UNRECORDED),
+                        residualReadable = true,
+                        retryRecorded = false
+                    )
+                }
+            )
+            val wipe = clearAllResidual.prefs.clearAllSecrets()
+            assertFalse("$language clear-all must not claim success while legacy survives", wipe.isSuccess)
+            assertTrue(clearAllResidual.prefs.savedSecretsMaySurviveWipe)
+            assertFalse(clearAllResidual.prefs.wipeRetryIsRecorded)
+            assertTrue(
+                "$language clear-all error must use the unrecorded note",
+                clearAllResidual.prefs.secureStorageError.orEmpty()
+                    .contains(appStrings[R.string.settings_secret_container_delete_failed_unrecorded_note])
+            )
+            assertTrue(
+                "$language clear-all snapshot must use the unrecorded note",
+                clearAllResidual.prefs.settingsFlow.value.secureStorageError.orEmpty()
+                    .contains(appStrings[R.string.settings_secret_container_delete_failed_unrecorded_note])
+            )
+        }
+    }
 }
