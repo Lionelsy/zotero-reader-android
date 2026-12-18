@@ -38,6 +38,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -222,18 +223,71 @@ class PdfReaderAccessibilityUiTest {
                 composeRule.onAllNodes(combinedScrubberMatcher).fetchSemanticsNodes().size
             )
             assertEquals(
-                "the scrubber must not expose a second unlabeled progress node",
-                1,
+                "the scrubber must not expose a descendant progress node",
+                0,
                 composeRule.onAllNodes(
-                    SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)
+                    hasAnyAncestor(hasContentDescription(pageNavigationDescription)) and
+                        SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)
                 ).fetchSemanticsNodes().size
             )
+            val initialRange = sliderConfig[SemanticsProperties.ProgressBarRangeInfo]
+            assertEquals(0f, initialRange.current, 0.001f)
+            assertEquals(0f, initialRange.range.start, 0.001f)
+            assertEquals(4f, initialRange.range.endInclusive, 0.001f)
+            assertEquals(
+                "the page scrubber must expose discrete one-page steps",
+                3,
+                initialRange.steps
+            )
 
-            val setProgressAction = checkNotNull(
+            fun scrubberSetProgressAction(): (Float) -> Boolean = checkNotNull(
                 slider.fetchSemanticsNode()
                     .config[SemanticsActions.SetProgress]
                     .action
             ) { "the scrubber must expose a SetProgress action" }
+            fun scrubberRangeInfo() = slider.fetchSemanticsNode()
+                .config[SemanticsProperties.ProgressBarRangeInfo]
+
+            // Accessibility services request fractional increments for a continuous range;
+            // a sub-page request must still advance at least one page instead of rounding back.
+            val fractionalAction = scrubberSetProgressAction()
+            var fractionalHandled = false
+            composeRule.runOnIdle { fractionalHandled = fractionalAction(0.2f) }
+            assertTrue(
+                "a fractional forward SetProgress must be handled",
+                fractionalHandled
+            )
+            composeRule.waitUntil(10_000) {
+                composeRule.onAllNodes(
+                    hasContentDescription(pageNavigationDescription) and
+                        SemanticsMatcher.expectValue(
+                            SemanticsProperties.StateDescription,
+                            pageTwoLabel
+                        )
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            assertEquals(
+                "a fractional increment must advance to the next page",
+                1f,
+                scrubberRangeInfo().current,
+                0.001f
+            )
+
+            val noOpAction = scrubberSetProgressAction()
+            var noOpHandled = true
+            composeRule.runOnIdle { noOpHandled = noOpAction(1f) }
+            assertFalse("SetProgress to the current page must not be handled", noOpHandled)
+            val outOfRangeAction = scrubberSetProgressAction()
+            var outOfRangeHandled = true
+            composeRule.runOnIdle { outOfRangeHandled = outOfRangeAction(5f) }
+            assertFalse(
+                "SetProgress outside the page range must not be handled",
+                outOfRangeHandled
+            )
+            assertEquals(1f, scrubberRangeInfo().current, 0.001f)
+
+            val setProgressAction = scrubberSetProgressAction()
             var progressHandled = false
             composeRule.runOnIdle { progressHandled = setProgressAction(3f) }
             assertTrue("the scrubber SetProgress action must be handled", progressHandled)
@@ -247,21 +301,13 @@ class PdfReaderAccessibilityUiTest {
                 ).fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.waitForIdle()
-            val updatedRange = composeRule
-                .onNodeWithContentDescription(pageNavigationDescription)
-                .fetchSemanticsNode()
-                .config[SemanticsProperties.ProgressBarRangeInfo]
             assertEquals(
                 "SetProgress must move the scrubber to the requested page",
                 3f,
-                updatedRange.current,
+                scrubberRangeInfo().current,
                 0.001f
             )
-            val resetProgressAction = checkNotNull(
-                slider.fetchSemanticsNode()
-                    .config[SemanticsActions.SetProgress]
-                    .action
-            ) { "the scrubber must keep exposing a SetProgress action" }
+            val resetProgressAction = scrubberSetProgressAction()
             var resetHandled = false
             composeRule.runOnIdle { resetHandled = resetProgressAction(0f) }
             assertTrue("the scrubber SetProgress reset must be handled", resetHandled)
@@ -275,6 +321,12 @@ class PdfReaderAccessibilityUiTest {
                 ).fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.waitForIdle()
+            assertEquals(
+                "resetting the scrubber via SetProgress must return to the first page",
+                0f,
+                scrubberRangeInfo().current,
+                0.001f
+            )
 
             composeRule
                 .onNodeWithContentDescription(previousPageLabel)
@@ -388,6 +440,76 @@ class PdfReaderAccessibilityUiTest {
             composeRule
                 .onNodeWithContentDescription(splitToggleDescription)
                 .assertIsNotSelected()
+
+            val firstSpreadLabel = app.getString(
+                R.string.reader_pdf_viewer_page_range_of_pages,
+                1,
+                2,
+                5
+            )
+            val secondSpreadLabel = app.getString(
+                R.string.reader_pdf_viewer_page_range_of_pages,
+                3,
+                4,
+                5
+            )
+            val lastPageLabel = app.getString(
+                R.string.reader_pdf_viewer_page_of_pages_current,
+                5,
+                5
+            )
+            composeRule.waitUntil(10_000) {
+                composeRule.onAllNodes(
+                    hasContentDescription(pageNavigationDescription) and
+                        SemanticsMatcher.expectValue(
+                            SemanticsProperties.StateDescription,
+                            firstSpreadLabel
+                        )
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            val spreadRange = scrubberRangeInfo()
+            assertEquals(0f, spreadRange.current, 0.001f)
+            assertEquals(0f, spreadRange.range.start, 0.001f)
+            assertEquals(2f, spreadRange.range.endInclusive, 0.001f)
+            assertEquals(1, spreadRange.steps)
+
+            val spreadProgressAction = scrubberSetProgressAction()
+            var spreadHandled = false
+            composeRule.runOnIdle { spreadHandled = spreadProgressAction(1f) }
+            assertTrue(
+                "SetProgress must advance by a spread row in two-page mode",
+                spreadHandled
+            )
+            composeRule.waitUntil(10_000) {
+                composeRule.onAllNodes(
+                    hasContentDescription(pageNavigationDescription) and
+                        SemanticsMatcher.expectValue(
+                            SemanticsProperties.StateDescription,
+                            secondSpreadLabel
+                        )
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            assertEquals(1f, scrubberRangeInfo().current, 0.001f)
+
+            val nextSpreadLabel =
+                app.getString(R.string.reader_pdf_viewer_next_spread)
+            composeRule
+                .onNodeWithContentDescription(nextSpreadLabel)
+                .assertIsEnabled()
+                .performClick()
+            composeRule.waitUntil(10_000) {
+                composeRule.onAllNodes(
+                    hasContentDescription(pageNavigationDescription) and
+                        SemanticsMatcher.expectValue(
+                            SemanticsProperties.StateDescription,
+                            lastPageLabel
+                        )
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            assertEquals(2f, scrubberRangeInfo().current, 0.001f)
         } finally {
             pdfFile.delete()
             betaFile.delete()

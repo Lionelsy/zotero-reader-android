@@ -2576,6 +2576,18 @@ private fun PdfBottomScrubberBar(
                     // SetProgress wired to the same scrub state.
                     val maxPageIndex = (pageCount - 1).coerceAtLeast(0)
                     val maxPageValue = maxPageIndex.toFloat()
+                    val spreadRowCount = ((pageCount + 1) / 2).coerceAtLeast(1)
+                    val maxSpreadRowIndex = (spreadRowCount - 1).coerceAtLeast(0)
+                    val maxProgressValue = if (isTwoPageSpread) {
+                        maxSpreadRowIndex.toFloat()
+                    } else {
+                        maxPageValue
+                    }
+                    val currentProgressValue = if (isTwoPageSpread) {
+                        (scrubValue.roundToInt().coerceIn(0, maxPageIndex) / 2).toFloat()
+                    } else {
+                        scrubValue.coerceIn(0f, maxPageValue)
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2583,19 +2595,51 @@ private fun PdfBottomScrubberBar(
                             .clearAndSetSemantics {
                                 contentDescription = pageNavigationDescription
                                 stateDescription = pageLabel
+                                // Spread mode steps by spread row and single-page mode by page,
+                                // with discrete steps so accessibility scroll actions advance one
+                                // unit instead of a fraction that rounds back to the same page.
                                 progressBarRangeInfo = ProgressBarRangeInfo(
-                                    current = scrubValue.coerceIn(0f, maxPageValue),
-                                    range = 0f..maxPageValue
+                                    current = currentProgressValue,
+                                    range = 0f..maxProgressValue,
+                                    steps = (maxProgressValue.roundToInt() - 1).coerceAtLeast(0)
                                 )
-                                setProgress { target ->
-                                    if (target < 0f || target > maxPageValue) {
+                                setProgress { rawTarget ->
+                                    if (!rawTarget.isFinite() ||
+                                        rawTarget < 0f ||
+                                        rawTarget > maxProgressValue
+                                    ) {
                                         return@setProgress false
                                     }
-                                    val targetPage = target
+                                    val currentIndex = if (isTwoPageSpread) {
+                                        currentPageIndex.coerceIn(0, maxPageIndex) / 2
+                                    } else {
+                                        currentPageIndex.coerceIn(0, maxPageIndex)
+                                    }
+                                    val maxIndex = maxProgressValue.roundToInt()
+                                    val roundedTarget = rawTarget
                                         .roundToInt()
-                                        .coerceIn(0, maxPageIndex)
+                                        .coerceIn(0, maxIndex)
+                                    // Accessibility sliders without steps (for example a
+                                    // two-unit range) request fractional increments. Move one
+                                    // unit in the requested direction when rounding would stay.
+                                    val targetIndex = when {
+                                        roundedTarget == currentIndex &&
+                                            rawTarget > currentIndex.toFloat() ->
+                                            (currentIndex + 1).coerceAtMost(maxIndex)
+                                        roundedTarget == currentIndex &&
+                                            rawTarget < currentIndex.toFloat() ->
+                                            (currentIndex - 1).coerceAtLeast(0)
+                                        else -> roundedTarget
+                                    }
+                                    if (targetIndex == currentIndex) {
+                                        return@setProgress false
+                                    }
+                                    val targetPage = if (isTwoPageSpread) {
+                                        (targetIndex * 2).coerceAtMost(maxPageIndex)
+                                    } else {
+                                        targetIndex
+                                    }
                                     isScrubbing = false
-                                    scrubValue = targetPage.toFloat()
                                     onJumpToPage(targetPage)
                                     true
                                 }
