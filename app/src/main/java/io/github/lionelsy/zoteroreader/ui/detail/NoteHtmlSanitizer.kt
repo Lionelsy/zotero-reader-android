@@ -207,7 +207,8 @@ internal fun sanitizeNoteHtmlWithImages(
     darkTheme: Boolean = false,
     strings: AppStrings,
     inlineImages: Map<String, NoteImageLocalResult> = emptyMap(),
-    imageLimits: NoteImageInlineLimits = NoteImageInlineLimits()
+    imageLimits: NoteImageInlineLimits = NoteImageInlineLimits(),
+    emitImageFallbacks: Boolean = false
 ): SanitizedNoteHtmlWithImages {
     if (rawHtml.isEmpty()) {
         return SanitizedNoteHtmlWithImages("", emptyList(), emptyList(), emptyList())
@@ -221,7 +222,13 @@ internal fun sanitizeNoteHtmlWithImages(
         return SanitizedNoteHtmlWithImages(fallback, emptyList(), emptyList(), emptyList())
     }
     val collector = NoteInlineImageCollector(inlineImages = inlineImages, limits = imageLimits)
-    val html = sanitizeNoteHtmlLinear(rawHtml, darkTheme, collector)
+    val html = sanitizeNoteHtmlLinear(
+        rawHtml,
+        darkTheme,
+        collector,
+        strings = strings,
+        emitImageFallbacks = emitImageFallbacks
+    )
     return SanitizedNoteHtmlWithImages(
         html = html,
         referencedImageKeys = collector.referencedKeys.toList(),
@@ -246,7 +253,9 @@ internal fun sanitizeTagAttributes(html: String, darkTheme: Boolean): String {
 private fun sanitizeNoteHtmlLinear(
     rawHtml: String,
     darkTheme: Boolean,
-    inlineCollector: NoteInlineImageCollector
+    inlineCollector: NoteInlineImageCollector,
+    strings: AppStrings? = null,
+    emitImageFallbacks: Boolean = false
 ): String {
     val n = rawHtml.length
     val output = StringBuilder(n)
@@ -331,20 +340,35 @@ private fun sanitizeNoteHtmlLinear(
                             } else {
                                 null
                             }
-                            output.append('<').append(tagName)
-                            appendSanitizedAttributes(
-                                output,
-                                tagName,
-                                parsed.attributes,
-                                darkTheme,
-                                dropSource = inlineResolution?.dropSource == true
-                            )
-                            if (inlineResolution?.dataUri != null) {
-                                output.append(" src=\"")
-                                    .append(inlineResolution.dataUri)
-                                    .append('"')
+                            val fallbackKind = inlineResolution?.fallbackKind
+                            if (tagName == "img" &&
+                                fallbackKind != null &&
+                                emitImageFallbacks &&
+                                strings != null
+                            ) {
+                                appendInlineImageFallback(
+                                    output,
+                                    parsed.attributes,
+                                    darkTheme,
+                                    fallbackKind,
+                                    strings
+                                )
+                            } else {
+                                output.append('<').append(tagName)
+                                appendSanitizedAttributes(
+                                    output,
+                                    tagName,
+                                    parsed.attributes,
+                                    darkTheme,
+                                    dropSource = inlineResolution?.dropSource == true
+                                )
+                                if (inlineResolution?.dataUri != null) {
+                                    output.append(" src=\"")
+                                        .append(inlineResolution.dataUri)
+                                        .append('"')
+                                }
+                                output.append('>')
                             }
-                            output.append('>')
                         }
                         else -> {
                             // Unknown and stripped tags keep their inner text.
@@ -681,7 +705,11 @@ private fun skipContainerElement(html: String, contentStart: Int, tagName: Strin
     return n
 }
 
-private class InlineImageResolution(val dropSource: Boolean, val dataUri: String?)
+private class InlineImageResolution(
+    val dropSource: Boolean,
+    val dataUri: String?,
+    val fallbackKind: NoteInlineImageFallbackKind? = null
+)
 
 private val NO_INLINE_IMAGE = InlineImageResolution(dropSource = false, dataUri = null)
 
@@ -702,15 +730,70 @@ private fun resolveInlineNoteImage(
         collector.referencedKeys.add(rawKey)
         val result = collector.inlineImages[rawKey]
         if (result is NoteImageLocalResult.Available && result.attachmentKey == rawKey) {
-            val dataUri = tryInlineNoteImage(result, collector.limits, collector.budget)
-            if (dataUri != null) {
-                collector.inlinedKeys.add(rawKey)
-                return InlineImageResolution(dropSource = true, dataUri = dataUri)
+            when (val attempt = attemptInlineNoteImage(result, collector.limits, collector.budget)) {
+                is NoteInlineImageAttempt.Inlined -> {
+                    collector.inlinedKeys.add(rawKey)
+                    return InlineImageResolution(dropSource = true, dataUri = attempt.dataUri)
+                }
+                is NoteInlineImageAttempt.Omitted -> {
+                    collector.omittedKeys.add(rawKey)
+                    return InlineImageResolution(
+                        dropSource = true,
+                        dataUri = null,
+                        fallbackKind = attempt.kind
+                    )
+                }
             }
+        }
+        if (result is NoteImageLocalResult.Unavailable && result.attachmentKey == rawKey) {
+            collector.omittedKeys.add(rawKey)
+            return InlineImageResolution(
+                dropSource = true,
+                dataUri = null,
+                fallbackKind = noteImageFallbackKind(result.reason)
+            )
         }
     }
     collector.omittedKeys.add(rawKey)
-    return InlineImageResolution(dropSource = true, dataUri = null)
+    return InlineImageResolution(
+        dropSource = true,
+        dataUri = null,
+        fallbackKind = NoteInlineImageFallbackKind.UNAVAILABLE
+    )
+}
+
+/**
+ * Emits one compact, fixed-shape fallback for a keyed image that could not be inlined. The inner
+ * image tag is rebuilt from the existing allowlist without a source so safe layout attributes stay
+ * available; the visible alt text and localized label are escaped plain text, never author markup.
+ */
+private fun appendInlineImageFallback(
+    output: StringBuilder,
+    attributes: List<RawAttribute>,
+    darkTheme: Boolean,
+    kind: NoteInlineImageFallbackKind,
+    strings: AppStrings
+) {
+    val alt = attributes.firstOrNull { it.name == "alt" }?.let {
+        sanitizeNoteAttributeValue("img", "alt", it.value, darkTheme)
+    }
+    val label = when (kind) {
+        NoteInlineImageFallbackKind.UNAVAILABLE ->
+            strings[R.string.reader_note_inline_image_unavailable_placeholder]
+        NoteInlineImageFallbackKind.OVERSIZED ->
+            strings[R.string.reader_note_inline_image_oversized_placeholder]
+    }
+    output.append("<span class=\"zoterood-note-image-fallback\"><img")
+    appendSanitizedAttributes(output, "img", attributes, darkTheme, dropSource = true)
+    output.append('>')
+    if (!alt.isNullOrBlank()) {
+        output.append("<span class=\"zoterood-note-image-fallback-alt\">")
+            .append(escapeHtml(alt))
+            .append("</span> ")
+    }
+    output.append("<span class=\"zoterood-note-image-fallback-label\">")
+        .append(escapeHtml(label))
+        .append("</span></span>")
 }
 
 private fun isAllowedAttachmentKeyAttribute(value: String): Boolean {

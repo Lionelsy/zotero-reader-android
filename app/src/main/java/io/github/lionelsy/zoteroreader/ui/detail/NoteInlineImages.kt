@@ -66,28 +66,75 @@ internal class NoteInlineImageCollector(
     val budget: NoteInlineImageBudget = NoteInlineImageBudget()
 }
 
+/** User-facing category for a keyed note image that could not be inlined. */
+internal enum class NoteInlineImageFallbackKind {
+    UNAVAILABLE,
+    OVERSIZED
+}
+
 /**
- * Validates one locally resolved image and returns a CSP-compatible bitmap data URI, or null
- * when it must be omitted. The MIME type and pixel dimensions come from the bytes themselves
- * (magic bytes), never from metadata or the note, and every occurrence must fit the budgets.
+ * Maps a local resolution failure to the placeholder category shown in the note. Budget and size
+ * failures are reported as oversized; missing, deleted, unsupported and unreadable local sources
+ * share the unavailable placeholder.
  */
+internal fun noteImageFallbackKind(reason: NoteImageUnavailableReason): NoteInlineImageFallbackKind =
+    when (reason) {
+        NoteImageUnavailableReason.IMAGE_TOO_LARGE,
+        NoteImageUnavailableReason.IMAGE_TOO_MANY_PIXELS,
+        NoteImageUnavailableReason.TOTAL_BYTES_EXCEEDED,
+        NoteImageUnavailableReason.TOO_MANY_IMAGES -> NoteInlineImageFallbackKind.OVERSIZED
+        else -> NoteInlineImageFallbackKind.UNAVAILABLE
+    }
+
+internal sealed interface NoteInlineImageAttempt {
+    data class Inlined(val dataUri: String) : NoteInlineImageAttempt
+    data class Omitted(val kind: NoteInlineImageFallbackKind) : NoteInlineImageAttempt
+}
+
+/**
+ * Validates one locally resolved image and returns either a CSP-compatible bitmap data URI or
+ * the placeholder category explaining why it was omitted. The MIME type and pixel dimensions
+ * come from the bytes themselves (magic bytes), never from metadata or the note, and every
+ * occurrence must fit the budgets.
+ */
+internal fun attemptInlineNoteImage(
+    available: NoteImageLocalResult.Available,
+    limits: NoteImageInlineLimits,
+    budget: NoteInlineImageBudget
+): NoteInlineImageAttempt {
+    val bytes = available.bytes
+    if (bytes.isEmpty()) {
+        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    }
+    val header = NoteImageFormat.inspect(bytes)
+        ?: return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    if (header.mimeType != available.mimeType) {
+        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    }
+    if (header.width <= 0 || header.height <= 0) {
+        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    }
+    val pixels = header.width.toLong() * header.height.toLong()
+    if (pixels <= 0L) {
+        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    }
+    if (bytes.size.toLong() > limits.maxBytesPerImage || pixels > limits.maxPixelsPerImage) {
+        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.OVERSIZED)
+    }
+    if (!budget.reserve(bytes.size.toLong(), pixels, limits)) {
+        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.OVERSIZED)
+    }
+    val encoded = Base64.getEncoder().encodeToString(bytes)
+    return NoteInlineImageAttempt.Inlined("data:${header.mimeType.value};base64,$encoded")
+}
+
+/** Compatibility wrapper: the data URI when inlined, or null when omitted. */
 internal fun tryInlineNoteImage(
     available: NoteImageLocalResult.Available,
     limits: NoteImageInlineLimits,
     budget: NoteInlineImageBudget
-): String? {
-    val bytes = available.bytes
-    if (bytes.isEmpty()) return null
-    if (bytes.size.toLong() > limits.maxBytesPerImage) return null
-    val header = NoteImageFormat.inspect(bytes) ?: return null
-    if (header.mimeType != available.mimeType) return null
-    if (header.width <= 0 || header.height <= 0) return null
-    val pixels = header.width.toLong() * header.height.toLong()
-    if (pixels <= 0L || pixels > limits.maxPixelsPerImage) return null
-    if (!budget.reserve(bytes.size.toLong(), pixels, limits)) return null
-    val encoded = Base64.getEncoder().encodeToString(bytes)
-    return "data:${header.mimeType.value};base64,$encoded"
-}
+): String? =
+    (attemptInlineNoteImage(available, limits, budget) as? NoteInlineImageAttempt.Inlined)?.dataUri
 
 internal data class NoteResolvedInlineImages(
     val results: Map<String, NoteImageLocalResult>,

@@ -1299,7 +1299,11 @@ private val HTML_TAG_STRIP_REGEX = Regex("""<[^>]+>""")
 
 internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): String {
     val visibleHtml = rawHtml.take(MAX_FALLBACK_PLAIN_CHARS)
-    val sanitized = sanitizeNoteHtml(visibleHtml, strings = strings)
+    val sanitized = sanitizeNoteHtmlWithImages(
+        rawHtml = visibleHtml,
+        strings = strings,
+        emitImageFallbacks = true
+    ).html
     val text = localizeNoteNotices(sanitized, strings, plainText = true)
         .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
         .replace(Regex("""</(?:p|div|li|h[1-6]|blockquote|tr)>""", RegexOption.IGNORE_CASE), "\n")
@@ -1430,12 +1434,17 @@ internal fun buildEditorialNoteHtml(
         darkTheme = isDarkTheme,
         strings = strings,
         inlineImages = inlineImages,
-        imageLimits = imageLimits
+        imageLimits = imageLimits,
+        emitImageFallbacks = true
     )
     val sanitizedContent = sanitizedWithImages.html
     // Large inlined data URIs can exceed the language sample window before their closing `>`,
-    // so language detection must see the same note without the generated base64 payload.
-    val languageSource = if (sanitizedWithImages.inlinedImageKeys.isNotEmpty()) {
+    // and the localized fallback copy is not author text, so language detection must see the
+    // same note without generated image markup.
+    val hasImageKeys = sanitizedWithImages.inlinedImageKeys.isNotEmpty() ||
+        sanitizedWithImages.omittedImageKeys.isNotEmpty() ||
+        sanitizedWithImages.referencedImageKeys.isNotEmpty()
+    val languageSource = if (hasImageKeys) {
         sanitizeNoteHtml(rawHtml, darkTheme = isDarkTheme, strings = strings)
     } else {
         sanitizedContent
@@ -1607,6 +1616,31 @@ internal fun buildEditorialNoteHtml(
                     height: auto;
                     border-radius: 8px;
                     margin: 0.6em 0;
+                }
+                .zoterood-note-image-fallback {
+                    display: inline-block;
+                    max-width: 100%;
+                    margin: 0.6em 0;
+                    padding: 0.35em 0.65em;
+                    border: 1px dashed $border;
+                    border-radius: 8px;
+                    background-color: $quoteBg;
+                    color: $textSecondary;
+                    font-size: 0.92em;
+                    line-height: 1.5;
+                    vertical-align: middle;
+                    overflow-wrap: break-word;
+                    word-break: break-word;
+                }
+                .zoterood-note-image-fallback > img {
+                    display: none;
+                }
+                .zoterood-note-image-fallback-alt {
+                    color: $textPrimary;
+                    margin-right: 0.4em;
+                }
+                .zoterood-note-image-fallback-label {
+                    color: $textSecondary;
                 }
                 mark {
                     background-color: $markBg;
