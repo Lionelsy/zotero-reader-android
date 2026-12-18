@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -12,6 +13,7 @@ import io.github.lionelsy.zoteroreader.ResourceAppStrings
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -25,6 +27,7 @@ import org.junit.runners.MethodSorters
 import java.io.File
 import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.SecretKey
 
 /**
@@ -830,8 +833,527 @@ class SecretStoreInstrumentedTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // 15. Legacy container migration: lossless copy, cleanup, no plaintext, idempotent
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun legacyMigrationCopiesKnownKeysVerifiesAndRemovesLegacyArtifacts() {
+        writeLegacyContainer()
+        assertTrue("precondition: legacy XML exists", secretContainerFile().exists())
+        assertTrue("precondition: legacy master key exists", masterKeyAliasExists())
+        // A corrupt unknown entry would break getAll()/probe: the reader must only touch the ten
+        // known keys of ALL_SECRET_KEYS.
+        assertTrue(
+            context.getSharedPreferences(AppPreferences.SECRET_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString("__legacy_unknown_corrupt_entry__", "not-a-valid-aead-payload")
+                .commit()
+        )
+        secretContainerBackupFile().writeBytes(secretContainerFile().readBytes())
+
+        val general = TestGeneralStore(generalPrefs())
+        val result = newLegacyMigration(generalStore = general).migrate()
+
+        assertEquals(LegacyMigrationStatus.MIGRATED, result.status)
+        assertEquals("all ten known keys are migrated", 10, result.migratedEntryCount)
+        assertTrue(result.verifiedMarkerSet)
+        assertFalse(result.legacyCleanupPending)
+
+        val stored = newLegacyTarget().readAllEntries()
+        assertEquals(expectedLegacyEntries(), stored)
+        assertNull("unknown legacy keys must not be migrated", stored["__legacy_unknown_corrupt_entry__"])
+
+        assertFalse("legacy XML and .bak must be gone", encryptedContainerExists())
+        assertFalse("legacy master key alias must be gone", masterKeyAliasExists())
+        assertFalse(generalPrefs().getBoolean(PendingContainerWipe.KEY, false))
+        assertFalse(generalPrefs().getBoolean(PendingContainerWipe.LEGACY_CLEANUP_KEY, false))
+        assertFalse(generalPrefs().getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false))
+        assertTrue(generalPrefs().getBoolean(VERIFIED_MARKER_KEY, false))
+
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        assertTrue("new container must exist in noBackupFilesDir", container.exists())
+        assertFalse("no temp file may remain", File(context.noBackupFilesDir, container.name + ".tmp").exists())
+        val containerBytes = container.readBytes()
+        legacyStringsFixture().keys.forEach { key ->
+            assertFalse("new container leaked key name $key", containsUtf8(containerBytes, key))
+        }
+        legacyStringsFixture().values.filter { it.isNotEmpty() }.forEach { value ->
+            assertFalse("new container leaked value $value", containsUtf8(containerBytes, value))
+        }
+        listOf(Long.MAX_VALUE.toString(), Long.MIN_VALUE.toString()).forEach { value ->
+            assertFalse("new container leaked long value $value", containsUtf8(containerBytes, value))
+        }
+        val generalBytes = generalPrefsFile().readBytes()
+        legacyStringsFixture().values.filter { it.isNotEmpty() }.forEach { value ->
+            assertFalse("general prefs leaked $value", containsUtf8(generalBytes, value))
+        }
+
+        val reopened = openProductionSecretStore(context, ResourceAppStrings(context.resources))
+        legacyStringsFixture().forEach { (key, value) ->
+            assertEquals("string $key must survive migration", value, reopened.getString(key))
+        }
+        legacyLongsFixture().forEach { (key, value) ->
+            assertEquals("long $key must survive migration", value, reopened.getLong(key, 0L))
+        }
+        assertNull(reopened.getString("__legacy_unknown_corrupt_entry__"))
+
+        val beforeRerun = container.readBytes()
+        val again = newLegacyMigration(generalStore = general).migrate()
+        assertEquals(LegacyMigrationStatus.NO_LEGACY, again.status)
+        assertArrayEquals("an idempotent rerun must not rewrite the new container", beforeRerun, container.readBytes())
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 16. Legacy reader is read-only and rejects missing, blank or broken keysets
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun legacyReaderIsReadOnlyAndRejectsMissingOrBrokenKeysets() {
+        val freshReader = AndroidLegacySecretContainerReader(context)
+        assertFalse("no legacy XML means nothing to migrate", freshReader.exists())
+        assertTrue(freshReader.readKnownEntries().isEmpty())
+        assertFalse(secretContainerFile().exists())
+        assertFalse(secretContainerBackupFile().exists())
+        assertFalse(masterKeyAliasExists())
+
+        writeLegacyContainer()
+        val legacyRaw = rawLegacyPrefs()
+        val xmlBefore = secretContainerFile().readBytes()
+        val reader = AndroidLegacySecretContainerReader(context)
+
+        val entries = reader.readKnownEntries()
+
+        assertEquals(expectedLegacyEntries(), entries)
+        assertArrayEquals("reading the legacy container must not change its XML", xmlBefore, secretContainerFile().readBytes())
+        assertTrue("reading the legacy container must not change or delete its alias", masterKeyAliasExists())
+        assertEquals(
+            "the legacy container stays readable after the read",
+            legacyStringsFixture().getValue("zotero_api_key"),
+            legacyRaw.getString("zotero_api_key", null)
+        )
+
+        if (secretContainerBackupFile().exists()) secretContainerBackupFile().delete()
+        val validish = "{\"primaryKeyId\":1,\"key\":[]}"
+        val brokenFixtures = listOf(
+            "missing keyset" to legacyKeysetXml(validish, null),
+            "blank keyset" to legacyKeysetXml(validish, "   "),
+            "corrupt keyset" to legacyKeysetXml("@@@not-a-keyset@@@", validish),
+            "wrong keyset type" to
+                "<map><string name=\"__androidx_security_crypto_encrypted_prefs_key_keyset__\">$validish</string>" +
+                "<int name=\"__androidx_security_crypto_encrypted_prefs_value_keyset__\" value=\"1\" /></map>"
+        )
+        for ((label, xml) in brokenFixtures) {
+            secretContainerFile().writeText(xml)
+            val brokenBytes = secretContainerFile().readBytes()
+            val brokenReader = AndroidLegacySecretContainerReader(context)
+
+            assertTrue(brokenReader.exists())
+            val error = expectInstrumentedFailure { brokenReader.readKnownEntries() }
+
+            assertEquals(
+                "$label must be confirmed corruption",
+                SecretFailureKind.CONFIRMED_CORRUPT,
+                SecretFailureClassifier.classify(error)
+            )
+            assertArrayEquals("$label must leave the old XML bytes untouched", brokenBytes, secretContainerFile().readBytes())
+            assertTrue("$label must leave the old alias untouched", masterKeyAliasExists())
+            assertFalse("$label must not create a backup file", secretContainerBackupFile().exists())
+            assertFalse("$label failure leaked a key name", error.toString().contains("zotero_api_key"))
+            assertFalse("$label failure leaked a value", error.toString().contains(legacyStringsFixture().getValue("zotero_api_key")))
+        }
+
+        // Migration must not create or write the new container for a broken precheck; a stand-in
+        // deleter that does not delete proves the old bytes stay untouched even after LEGACY_CORRUPT.
+        secretContainerFile().writeText(legacyKeysetXml(validish, null))
+        val brokenBytes = secretContainerFile().readBytes()
+        val general = TestGeneralStore(generalPrefs())
+        val result = newLegacyMigration(
+            generalStore = general,
+            delaysMs = emptyList(),
+            destroyer = { ContainerDestruction(filesGone = false, keyDeleted = false) }
+        ).migrate()
+
+        assertEquals(LegacyMigrationStatus.LEGACY_CORRUPT, result.status)
+        assertArrayEquals("LEGACY_CORRUPT must leave old XML bytes untouched", brokenBytes, secretContainerFile().readBytes())
+        assertFalse("broken legacy must not create the new container", newSecretContainerFile(context.noBackupFilesDir).exists())
+        assertFalse("broken legacy must not create the new master key", newSecretKeyAliasExists())
+        assertTrue("broken legacy must not delete the old alias through precheck", masterKeyAliasExists())
+        assertFalse(result.toString().contains("zotero_api_key"))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 17. Transient legacy read failures retry and then keep legacy credentials intact
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun legacyMigrationTransientFailureKeepsLegacyCredentials() {
+        writeLegacyContainer()
+        val retryingGeneral = TestGeneralStore(generalPrefs())
+        val transient = ProviderException("transient legacy read failure")
+        val wrapped = WrappedLegacyReader(
+            delegate = AndroidLegacySecretContainerReader(context),
+            error = transient,
+            failuresLeft = 2
+        )
+        val sleeps = mutableListOf<Long>()
+
+        val migrated = newLegacyMigration(
+            generalStore = retryingGeneral,
+            reader = wrapped,
+            delaysMs = listOf(1L, 2L),
+            sleep = { sleeps += it }
+        ).migrate()
+
+        assertEquals(LegacyMigrationStatus.MIGRATED, migrated.status)
+        assertEquals("one initial read plus two retries", 3, wrapped.readCalls)
+        assertEquals(listOf(1L, 2L), sleeps)
+        assertEquals(expectedLegacyEntries(), newLegacyTarget().readAllEntries())
+        assertFalse(encryptedContainerExists())
+        assertFalse(masterKeyAliasExists())
+
+        deleteNewSecretArtifacts()
+        deletePreferencesFiles()
+        deleteMasterKeyAlias()
+        writeLegacyContainer()
+        val failingGeneral = TestGeneralStore(generalPrefs())
+        val persistentSleeps = mutableListOf<Long>()
+        val failing = WrappedLegacyReader(
+            delegate = AndroidLegacySecretContainerReader(context),
+            error = transient,
+            failuresLeft = 1_000_000
+        )
+
+        val failed = newLegacyMigration(
+            generalStore = failingGeneral,
+            reader = failing,
+            delaysMs = listOf(1L, 2L),
+            sleep = { persistentSleeps += it }
+        ).migrate()
+
+        assertEquals(LegacyMigrationStatus.TRANSIENT_FAILURE, failed.status)
+        assertEquals("one initial read plus one per delay", 3, failing.readCalls)
+        assertEquals(listOf(1L, 2L), persistentSleeps)
+        assertTrue("legacy XML must stay for the retry", encryptedContainerExists())
+        assertTrue("legacy alias must stay for the retry", masterKeyAliasExists())
+        assertFalse("the new container must not be created on failure", newSecretContainerFile(context.noBackupFilesDir).exists())
+        assertFalse("the new master key must not be created on failure", newSecretKeyAliasExists())
+        assertEquals(
+            "the legacy value remains readable",
+            legacyStringsFixture().getValue("zotero_api_key"),
+            rawLegacyPrefs().getString("zotero_api_key", null)
+        )
+        assertFalse(failingGeneral.getBoolean(VERIFIED_MARKER_KEY, false))
+        assertFalse(failed.toString().contains("zotero_api_key"))
+        assertFalse(failed.toString().contains(legacyStringsFixture().getValue("zotero_api_key")))
+
+        failing.failuresLeft = 0
+        val recovered = newLegacyMigration(generalStore = failingGeneral, reader = failing).migrate()
+
+        assertEquals(LegacyMigrationStatus.MIGRATED, recovered.status)
+        assertEquals(expectedLegacyEntries(), newLegacyTarget().readAllEntries())
+        assertFalse(encryptedContainerExists())
+        assertFalse(masterKeyAliasExists())
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 18. Corrupted legacy container takes the confirmed-corrupt cleanup path
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun corruptLegacyContainerTakesConfirmedCorruptPath() {
+        writeLegacyContainer(
+            strings = mapOf(
+                "zotero_api_key" to API_KEY,
+                "onedrive_refresh_token" to REFRESH_TOKEN
+            ),
+            longs = emptyMap()
+        )
+        val rawPrefs = context.getSharedPreferences(AppPreferences.SECRET_PREFS_NAME, Context.MODE_PRIVATE)
+        val encryptedEntries = rawPrefs.all.keys.filterNot { it.startsWith("__androidx_security_crypto_") }
+        assertTrue("precondition: encrypted entries exist", encryptedEntries.isNotEmpty())
+        encryptedEntries.forEach { corruptStoredCiphertext(rawPrefs, it) }
+
+        val sleeps = mutableListOf<Long>()
+        val general = TestGeneralStore(generalPrefs())
+        val result = newLegacyMigration(
+            generalStore = general,
+            delaysMs = listOf(1L, 2L),
+            sleep = { sleeps += it }
+        ).migrate()
+
+        assertEquals(LegacyMigrationStatus.LEGACY_CORRUPT, result.status)
+        assertTrue("confirmed corruption must not retry with waits", sleeps.isEmpty())
+        assertFalse("legacy XML must be destroyed after confirmed corruption", encryptedContainerExists())
+        assertFalse("legacy alias must be destroyed after confirmed corruption", masterKeyAliasExists())
+        assertFalse(newSecretContainerFile(context.noBackupFilesDir).exists())
+        assertFalse(newSecretKeyAliasExists())
+        assertFalse(generalPrefs().getBoolean(PendingContainerWipe.LEGACY_CLEANUP_KEY, false))
+        assertFalse(generalPrefs().getBoolean(PendingContainerWipe.KEY, false))
+
+        val store = openProductionSecretStore(context, ResourceAppStrings(context.resources))
+        assertNull(store.getString("zotero_api_key"))
+        assertNull(store.getString("onedrive_refresh_token"))
+        assertFalse(result.toString().contains("zotero_api_key"))
+        assertFalse(result.toString().contains(API_KEY))
+        assertFalse(result.toString().contains(REFRESH_TOKEN))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 19. Migration is idempotent and never resurrects cleared credentials
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun migrationIsIdempotentAndDoesNotResurrectClearedNewStore() {
+        writeLegacyContainer(
+            strings = mapOf("zotero_api_key" to "legacy-idempotent-secret"),
+            longs = emptyMap()
+        )
+        val general = TestGeneralStore(generalPrefs())
+        var standInDeletes = 0
+        val first = newLegacyMigration(
+            generalStore = general,
+            destroyer = {
+                standInDeletes++
+                ContainerDestruction(filesGone = true, keyDeleted = true)
+            }
+        ).migrate()
+
+        assertEquals(LegacyMigrationStatus.MIGRATED, first.status)
+        assertEquals(1, standInDeletes)
+        assertEquals(
+            "legacy-idempotent-secret",
+            openProductionSecretStore(context, ResourceAppStrings(context.resources)).getString("zotero_api_key")
+        )
+        assertTrue("the stand-in deleter left old artifacts for the next run", encryptedContainerExists())
+        assertTrue(masterKeyAliasExists())
+        assertTrue(generalPrefs().getBoolean(VERIFIED_MARKER_KEY, false))
+        assertFalse(generalPrefs().getBoolean(PendingContainerWipe.LEGACY_CLEANUP_KEY, false))
+
+        val clearStore = openProductionSecretStore(context, ResourceAppStrings(context.resources))
+        clearStore.clearAll()
+        val container = newSecretContainerFile(context.noBackupFilesDir)
+        val clearedBytes = container.readBytes()
+        assertTrue(clearedBytes.isNotEmpty())
+
+        val second = newLegacyMigration(generalStore = general).migrate()
+
+        assertEquals(LegacyMigrationStatus.ALREADY_MIGRATED, second.status)
+        assertEquals(0, second.migratedEntryCount)
+        assertArrayEquals("a committed empty new container must not be rewritten", clearedBytes, container.readBytes())
+        assertFalse("legacy cleanup finishes on the re-run", encryptedContainerExists())
+        assertFalse(masterKeyAliasExists())
+        val afterClear = openProductionSecretStore(context, ResourceAppStrings(context.resources))
+        assertNull("cleared credentials must not be resurrected from legacy", afterClear.getString("zotero_api_key"))
+        assertTrue(generalPrefs().getBoolean(VERIFIED_MARKER_KEY, false))
+
+        // Unverified marker: the target has a stale value and the legacy container is intact. The
+        // migration must overwrite + verify + commit the marker before deleting the old container.
+        writeLegacyContainer(
+            strings = mapOf("zotero_api_key" to "legacy-rewrite-secret"),
+            longs = emptyMap()
+        )
+        assertTrue(generalPrefs().edit().putBoolean(VERIFIED_MARKER_KEY, false).commit())
+        val staleStore = openProductionSecretStore(context, ResourceAppStrings(context.resources))
+        staleStore.putString("zotero_api_key", "stale-v2-value")
+        assertTrue(container.exists())
+
+        val rewritten = newLegacyMigration(generalStore = general).migrate()
+
+        assertEquals(LegacyMigrationStatus.MIGRATED, rewritten.status)
+        assertEquals(
+            "the unverified stale target is overwritten from the legacy container",
+            "legacy-rewrite-secret",
+            openProductionSecretStore(context, ResourceAppStrings(context.resources)).getString("zotero_api_key")
+        )
+        assertTrue(generalPrefs().getBoolean(VERIFIED_MARKER_KEY, false))
+        assertFalse(encryptedContainerExists())
+        assertFalse(masterKeyAliasExists())
+        val rewrittenBytes = container.readBytes()
+        assertFalse(containsUtf8(rewrittenBytes, "legacy-rewrite-secret"))
+        assertFalse(containsUtf8(rewrittenBytes, "stale-v2-value"))
+        assertFalse(containsUtf8(rewrittenBytes, "zotero_api_key"))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 20. An old pending-wipe record destroys legacy instead of migrating it
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun oldLegacyWipeRecordIsHandledAsLegacyDestroyNotMigration() {
+        writeLegacyContainer(
+            strings = mapOf("zotero_api_key" to "legacy-old-wipe-secret"),
+            longs = emptyMap()
+        )
+        assertTrue(secretContainerFile().exists())
+        secretContainerBackupFile().writeBytes(secretContainerFile().readBytes())
+        assertTrue(generalPrefs().edit().putBoolean(PendingContainerWipe.KEY, true).commit())
+        val general = TestGeneralStore(generalPrefs())
+        assertFalse(generalPrefs().getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false))
+        assertFalse(newSecretContainerFile(context.noBackupFilesDir).exists())
+        assertFalse(newSecretKeyAliasExists())
+
+        val result = newLegacyMigration(generalStore = general).migrate()
+
+        assertEquals(LegacyMigrationStatus.NO_LEGACY, result.status)
+        assertFalse("the old wipe record is cleared on success", generalPrefs().getBoolean(PendingContainerWipe.KEY, false))
+        assertFalse(generalPrefs().getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false))
+        assertFalse(generalPrefs().getBoolean(PendingContainerWipe.LEGACY_CLEANUP_KEY, false))
+        assertFalse("legacy XML and .bak are destroyed", encryptedContainerExists())
+        assertFalse("the legacy alias is destroyed", masterKeyAliasExists())
+        assertFalse("an old pending wipe must not create the new container", newSecretContainerFile(context.noBackupFilesDir).exists())
+        assertFalse("an old pending wipe must not create the new alias", newSecretKeyAliasExists())
+
+        val fresh = openProductionSecretStore(context, ResourceAppStrings(context.resources))
+        assertNull("old credentials must not be migrated after an old pending wipe", fresh.getString("zotero_api_key"))
+        fresh.putString("zotero_api_key", "fresh-new-value")
+        val containerBytes = newSecretContainerFile(context.noBackupFilesDir).readBytes()
+        assertFalse(containsUtf8(containerBytes, "fresh-new-value"))
+        assertFalse(containsUtf8(containerBytes, "legacy-old-wipe-secret"))
+        assertFalse(containsUtf8(containerBytes, "zotero_api_key"))
+        val reopened = openProductionSecretStore(context, ResourceAppStrings(context.resources))
+        assertEquals("fresh-new-value", reopened.getString("zotero_api_key"))
+        assertFalse("the old wiped value must not come back", "legacy-old-wipe-secret" == reopened.getString("zotero_api_key"))
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------------------
+
+    private class TestGeneralStore(private val prefs: SharedPreferences) : GeneralPrefsStore {
+        override fun getString(key: String): String? = prefs.getString(key, null)
+
+        override fun putString(key: String, value: String?) {
+            val editor = prefs.edit()
+            if (value == null) editor.remove(key) else editor.putString(key, value)
+            editor.apply()
+        }
+
+        override fun getLong(key: String, defaultValue: Long): Long = prefs.getLong(key, defaultValue)
+
+        override fun putLong(key: String, value: Long) {
+            prefs.edit().putLong(key, value).apply()
+        }
+
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean = prefs.getBoolean(key, defaultValue)
+
+        override fun putBoolean(key: String, value: Boolean) {
+            prefs.edit().putBoolean(key, value).apply()
+        }
+
+        override fun putBooleanDurable(key: String, value: Boolean): Boolean =
+            prefs.edit().putBoolean(key, value).commit()
+
+        override fun removeKeys(vararg keys: String) {
+            val editor = prefs.edit()
+            keys.forEach { editor.remove(it) }
+            editor.apply()
+        }
+    }
+
+    private class WrappedLegacyReader(
+        private val delegate: LegacySecretContainerReader,
+        private val error: Throwable,
+        var failuresLeft: Int
+    ) : LegacySecretContainerReader {
+        var readCalls: Int = 0
+
+        override fun exists(): Boolean = delegate.exists()
+
+        override fun readKnownEntries(): Map<String, SecretEntry> {
+            readCalls++
+            if (readCalls <= failuresLeft) throw error
+            return delegate.readKnownEntries()
+        }
+    }
+
+    private fun legacyStringsFixture(): Map<String, String> = linkedMapOf(
+        "zotero_api_key" to "legacy-api-key-中文🔑",
+        "onedrive_access_token" to "legacy-access-token-秘密",
+        "onedrive_refresh_token" to "legacy-refresh-token-值",
+        "onedrive_pkce_verifier" to "",
+        "onedrive_oauth_state" to "legacy-oauth-state-value",
+        "onedrive_account_email" to "legacy@example.com",
+        "onedrive_account_display_name" to "Legacy 显示名"
+    )
+
+    private fun legacyLongsFixture(): Map<String, Long> = linkedMapOf(
+        "onedrive_token_expires_at" to Long.MIN_VALUE,
+        "onedrive_sign_in_attempt_at" to 0L,
+        "onedrive_oauth_state_created_at" to Long.MAX_VALUE
+    )
+
+    private fun expectedLegacyEntries(): Map<String, SecretEntry> {
+        val entries = LinkedHashMap<String, SecretEntry>()
+        legacyStringsFixture().forEach { (key, value) -> entries[key] = SecretEntry.Text(value) }
+        legacyLongsFixture().forEach { (key, value) -> entries[key] = SecretEntry.Number(value) }
+        return entries
+    }
+
+    private fun rawLegacyPrefs(): SharedPreferences {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        return EncryptedSharedPreferences.create(
+            context,
+            AppPreferences.SECRET_PREFS_NAME,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
+
+    private fun writeLegacyContainer(
+        strings: Map<String, String> = legacyStringsFixture(),
+        longs: Map<String, Long> = legacyLongsFixture()
+    ) {
+        val editor = rawLegacyPrefs().edit()
+        strings.forEach { (key, value) -> editor.putString(key, value) }
+        longs.forEach { (key, value) -> editor.putLong(key, value) }
+        assertTrue("precondition: the legacy container write must commit", editor.commit())
+        flushEncryptedContainer()
+    }
+
+    private fun legacyKeysetXml(keyKeyset: String?, valueKeyset: String?): String {
+        val builder = StringBuilder("<map>")
+        if (keyKeyset != null) {
+            builder.append("<string name=\"__androidx_security_crypto_encrypted_prefs_key_keyset__\">")
+                .append(keyKeyset)
+                .append("</string>")
+        }
+        if (valueKeyset != null) {
+            builder.append("<string name=\"__androidx_security_crypto_encrypted_prefs_value_keyset__\">")
+                .append(valueKeyset)
+                .append("</string>")
+        }
+        builder.append("</map>")
+        return builder.toString()
+    }
+
+    private fun newLegacyTarget(): KeystoreSecretMigrationTarget = KeystoreSecretMigrationTarget(
+        AtomicFileContainerStorage(newSecretContainerFile(context.noBackupFilesDir)),
+        AndroidKeystoreSecretKeyProvider(context, NEW_SECRET_KEY_ALIAS)
+    )
+
+    private fun newLegacyMigration(
+        generalStore: GeneralPrefsStore,
+        reader: LegacySecretContainerReader = AndroidLegacySecretContainerReader(context),
+        target: SecretMigrationTarget = newLegacyTarget(),
+        destroyer: () -> ContainerDestruction = { destroyLegacySecretContainer(context) },
+        delaysMs: List<Long> = emptyList(),
+        sleep: (Long) -> Unit = {},
+        onRetry: (Throwable) -> Unit = {}
+    ): LegacySecretMigration = LegacySecretMigration(
+        reader,
+        target,
+        destroyer,
+        PendingContainerWipe(generalStore, delaysMs, sleep, {}, PendingContainerWipe.KEY),
+        PendingContainerWipe(generalStore, delaysMs, sleep, {}, PendingContainerWipe.LEGACY_CLEANUP_KEY),
+        { generalStore.getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false) },
+        generalStore,
+        delaysMs,
+        sleep,
+        onRetry
+    )
 
     private fun generalPrefs(): SharedPreferences =
         context.getSharedPreferences(AppPreferences.GENERAL_PREFS_NAME, Context.MODE_PRIVATE)
@@ -1038,6 +1560,7 @@ class SecretStoreInstrumentedTest {
 
     private companion object {
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        const val VERIFIED_MARKER_KEY = "secret_store_v2_verified"
         const val API_KEY = "instrumented-zotero-api-key-1234"
         const val ACCESS_TOKEN = "instrumented-access-token"
         const val REFRESH_TOKEN = "instrumented-refresh-token"
