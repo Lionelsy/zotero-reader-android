@@ -316,6 +316,88 @@ class ZoteroJsonParserTest {
     }
 
     @Test
+    fun parseItemsBatch_preservesImageAttachmentMetadataAndNoteAttachmentKeyReferences() {
+        val noteHtml = """
+            <p>Diagram</p>
+            <img data-attachment-key="IMGKEY01" alt="diagram" width="640" height="480">
+        """.trimIndent()
+        val json = """
+            [
+              {
+                "key": "IMGKEY01",
+                "version": 70,
+                "data": {
+                  "key": "IMGKEY01",
+                  "itemType": "attachment",
+                  "parentItem": "ITEM0001",
+                  "linkMode": "imported_url",
+                  "title": "diagram",
+                  "filename": "diagram.png",
+                  "contentType": "image/png",
+                  "md5": "0123456789abcdef0123456789abcdef",
+                  "mtime": 1740000000000,
+                  "tags": []
+                }
+              },
+              {
+                "key": "IMGKEY02",
+                "version": 71,
+                "data": {
+                  "key": "IMGKEY02",
+                  "itemType": "attachment",
+                  "parentItem": "ITEM0001",
+                  "linkMode": "imported_file",
+                  "title": "deleted diagram",
+                  "filename": "deleted.png",
+                  "contentType": "image/png",
+                  "deleted": 1,
+                  "tags": []
+                }
+              },
+              {
+                "key": "IMGNOTE1",
+                "version": 72,
+                "data": {
+                  "key": "IMGNOTE1",
+                  "itemType": "note",
+                  "parentItem": "ITEM0001",
+                  "note": ${ZoteroJsonParser.json.encodeToString(String.serializer(), noteHtml)}
+                }
+              }
+            ]
+        """.trimIndent()
+
+        val batch = ZoteroJsonParser.parseItemsBatch(json)
+        val attachments = batch.attachments.associateBy { it.key }
+
+        val image = attachments.getValue("IMGKEY01")
+        assertEquals("ITEM0001", image.parentItemKey)
+        assertEquals("diagram.png", image.filename)
+        assertEquals("image/png", image.contentType)
+        assertEquals("imported_url", image.linkMode)
+        assertEquals("0123456789abcdef0123456789abcdef", image.md5)
+        assertEquals(1740000000000L, image.mtime)
+        assertFalse(image.isPdf())
+        assertFalse(image.isDeleted)
+
+        val deletedImage = attachments.getValue("IMGKEY02")
+        assertEquals("image/png", deletedImage.contentType)
+        assertTrue(deletedImage.isDeleted)
+
+        val note = batch.notes.single { it.key == "IMGNOTE1" }
+        assertTrue(note.htmlContent.contains("data-attachment-key=\"IMGKEY01\""))
+        assertTrue(note.htmlContent.contains("<img"))
+
+        val payload = "A".repeat(80)
+        val stripped = ZoteroJsonParser.stripInlineBase64DataUris(
+            "<img data-attachment-key=\"IMGKEY01\" src=\"data:image/png;base64,$payload\">"
+        )
+        assertTrue("stripping inline base64 must keep data-attachment-key",
+            stripped.contains("data-attachment-key=\"IMGKEY01\""))
+        assertFalse("base64 payload must be removed", stripped.contains(payload))
+    }
+
+    @Test
     fun parseItemsBatch_parsesClaudeHtmlNoteAndStandaloneNote() {
         val claudeHtml = """
             <div data-schema-version="9">
