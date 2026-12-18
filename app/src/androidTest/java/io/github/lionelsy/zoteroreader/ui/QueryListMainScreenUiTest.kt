@@ -8,8 +8,11 @@ import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -81,6 +84,8 @@ class QueryListMainScreenUiTest {
 
     private class Harness(val db: AppDatabase, val viewModel: MainViewModel)
 
+    private lateinit var focusManager: FocusManager
+
     private fun text(resId: Int, vararg args: Any): String = app.getString(resId, *args)
 
     private fun seed(db: AppDatabase) = runBlocking {
@@ -150,6 +155,8 @@ class QueryListMainScreenUiTest {
 
     private fun render(viewModel: MainViewModel) {
         composeRule.setContent {
+            val currentFocusManager = LocalFocusManager.current
+            SideEffect { focusManager = currentFocusManager }
             ZoteroStudyTheme(darkTheme = false) {
                 CompositionLocalProvider(
                     LocalDensity provides Density(density = 0.5f, fontScale = 1f)
@@ -187,7 +194,10 @@ class QueryListMainScreenUiTest {
         val view = root.view
         val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE)
             as InputMethodManager
-        composeRule.runOnIdle { imm.hideSoftInputFromWindow(view.windowToken, 0) }
+        composeRule.runOnIdle {
+            focusManager.clearFocus(force = true)
+            imm.hideSoftInputFromWindow(view.windowToken, 0)
+        }
         composeRule.waitUntil(3_000) {
             composeRule.onAllNodesWithContentDescription(
                 text(R.string.sidebar_list_action_settings)
@@ -199,6 +209,17 @@ class QueryListMainScreenUiTest {
         composeRule.runOnIdle { viewModel.updateSearchQuery(query) }
         composeRule.waitUntil(5_000) { viewModel.searchQuery.value == query }
         awaitAppliedQuery(viewModel, query)
+    }
+
+    /**
+     * Waits until the pane's state change reaches composition and [label] is on screen.
+     * StateFlow collection can land a frame after the ViewModel value changes.
+     */
+    private fun awaitDisplayed(label: String) {
+        composeRule.waitUntil(5_000) {
+            runCatching { composeRule.onNodeWithText(label).assertIsDisplayed() }.isSuccess
+        }
+        composeRule.onNodeWithText(label).assertIsDisplayed()
     }
 
     /** Clicks the rightmost clickable node showing [label]; the detail pane is right of the sidebar. */
@@ -238,17 +259,15 @@ class QueryListMainScreenUiTest {
         awaitAppliedQuery(viewModel, QUERY)
 
         val wholeLibrary = text(R.string.sidebar_list_action_search_whole_library)
-        composeRule
-            .onNodeWithText(text(R.string.sidebar_list_search_title_with_filter, QUERY, COLLECTION_NAME))
-            .assertIsDisplayed()
-        composeRule.onNodeWithText(wholeLibrary).assertIsDisplayed().performClick()
+        awaitDisplayed(text(R.string.sidebar_list_search_title_with_filter, QUERY, COLLECTION_NAME))
+        awaitDisplayed(wholeLibrary)
+        composeRule.onNodeWithText(wholeLibrary).performClick()
         composeRule.waitUntil(5_000) {
             viewModel.navigationFilter.value == NavigationFilter.AllItems
         }
         composeRule.waitForIdle()
         assertEquals(QUERY, viewModel.searchQuery.value)
-        composeRule.onNodeWithText(text(R.string.sidebar_list_search_title, QUERY))
-            .assertIsDisplayed()
+        awaitDisplayed(text(R.string.sidebar_list_search_title, QUERY))
         composeRule.onNodeWithText(wholeLibrary).assertDoesNotExist()
 
         // A searched notes view names the notes scope and offers the same widen action; using it
@@ -259,17 +278,15 @@ class QueryListMainScreenUiTest {
         }
         composeRule.waitForIdle()
         assertEquals(QUERY, viewModel.searchQuery.value)
-        composeRule
-            .onNodeWithText(text(R.string.sidebar_list_search_title_notes, QUERY))
-            .assertIsDisplayed()
-        composeRule.onNodeWithText(wholeLibrary).assertIsDisplayed().performClick()
+        awaitDisplayed(text(R.string.sidebar_list_search_title_notes, QUERY))
+        awaitDisplayed(wholeLibrary)
+        composeRule.onNodeWithText(wholeLibrary).performClick()
         composeRule.waitUntil(5_000) {
             viewModel.navigationFilter.value == NavigationFilter.AllItems
         }
         composeRule.waitForIdle()
         assertEquals(QUERY, viewModel.searchQuery.value)
-        composeRule.onNodeWithText(text(R.string.sidebar_list_search_title, QUERY))
-            .assertIsDisplayed()
+        awaitDisplayed(text(R.string.sidebar_list_search_title, QUERY))
         composeRule.onNodeWithText(wholeLibrary).assertDoesNotExist()
     }
 
@@ -290,8 +307,7 @@ class QueryListMainScreenUiTest {
 
         // The collection chip on the detail pane clears the search and selects the collection list.
         setAppliedQuery(viewModel, QUERY)
-        composeRule.onNodeWithText(text(R.string.sidebar_list_search_title, QUERY))
-            .assertIsDisplayed()
+        awaitDisplayed(text(R.string.sidebar_list_search_title, QUERY))
         clickRightmostNodeWithText(COLLECTION_NAME)
         awaitAppliedQuery(viewModel, "")
         composeRule.waitUntil(5_000) { viewModel.selectedItemKey.value == null }
@@ -323,18 +339,16 @@ class QueryListMainScreenUiTest {
         }
         composeRule.waitForIdle()
         setAppliedQuery(viewModel, QUERY)
-        composeRule
-            .onNodeWithText(
-                text(R.string.sidebar_list_search_title_with_filter, QUERY, COLLECTION_NAME)
-            )
-            .assertIsDisplayed()
+        awaitDisplayed(
+            text(R.string.sidebar_list_search_title_with_filter, QUERY, COLLECTION_NAME)
+        )
         clickRightmostNodeWithText(TAG_NAME)
         awaitAppliedQuery(viewModel, "")
         composeRule.waitUntil(5_000) { viewModel.selectedItemKey.value == null }
         assertEquals(NavigationFilter.Tag(TAG_NAME), viewModel.navigationFilter.value)
         assertEquals("", viewModel.searchQuery.value)
         assertEquals("", viewModel.appliedSearchQuery.value)
-        composeRule.onNodeWithText("#$TAG_NAME").assertIsDisplayed()
+        awaitDisplayed("#$TAG_NAME")
         composeRule
             .onNodeWithText(
                 text(R.string.sidebar_list_search_title_with_filter, QUERY, "#$TAG_NAME")
@@ -353,17 +367,14 @@ class QueryListMainScreenUiTest {
         assertEquals(QUERY, viewModel.searchQuery.value)
         assertEquals(QUERY, viewModel.appliedSearchQuery.value)
         assertNull(viewModel.selectedItemKey.value)
-        composeRule
-            .onNodeWithText(
-                text(
-                    R.string.sidebar_list_search_title_with_filter,
-                    QUERY,
-                    text(R.string.viewmodel_navigation_unread)
-                )
+        awaitDisplayed(
+            text(
+                R.string.sidebar_list_search_title_with_filter,
+                QUERY,
+                text(R.string.viewmodel_navigation_unread)
             )
-            .assertIsDisplayed()
-        composeRule.onNodeWithText(text(R.string.sidebar_list_action_search_whole_library))
-            .assertIsDisplayed()
+        )
+        awaitDisplayed(text(R.string.sidebar_list_action_search_whole_library))
     }
 
     private companion object {
