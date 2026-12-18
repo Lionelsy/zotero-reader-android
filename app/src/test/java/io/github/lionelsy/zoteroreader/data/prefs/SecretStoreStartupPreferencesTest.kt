@@ -35,7 +35,7 @@ class SecretStoreStartupPreferencesTest {
 
     private class SoftwareKeyProvider(
         private val key: SecretKey,
-        hardwareStatus: SecretKeyHardwareStatus = SecretKeyHardwareStatus(
+        private val hardwareStatus: SecretKeyHardwareStatus = SecretKeyHardwareStatus(
             insideSecureHardware = true,
             strongBoxBacked = false
         )
@@ -71,8 +71,9 @@ class SecretStoreStartupPreferencesTest {
         override fun readAllEntries(): Map<String, SecretEntry> =
             throw AssertionError("migration target must not be read")
 
-        override fun writeEntriesAtomically(entries: Map<String, SecretEntry>) =
+        override fun writeEntriesAtomically(entries: Map<String, SecretEntry>) {
             throw AssertionError("migration target must not be written")
+        }
 
         override fun deleteNewContainer(): Boolean =
             throw AssertionError("migration target must not be deleted")
@@ -95,11 +96,11 @@ class SecretStoreStartupPreferencesTest {
                 legacyReader = legacyReader,
                 migrationTarget = UntouchedMigrationTarget(),
                 legacyDestroyer = {
-                    legacyDestroyerCalls[0]++
+                    legacyDestroyerCalls[0] = legacyDestroyerCalls[0] + 1
                     ContainerDestruction(filesGone = true, keyDeleted = true)
                 },
                 newDestroyer = {
-                    newDestroyerCalls[0]++
+                    newDestroyerCalls[0] = newDestroyerCalls[0] + 1
                     destroySecretContainer(
                         AtomicFileContainerStorage(file),
                         SoftwareKeyProvider(key)

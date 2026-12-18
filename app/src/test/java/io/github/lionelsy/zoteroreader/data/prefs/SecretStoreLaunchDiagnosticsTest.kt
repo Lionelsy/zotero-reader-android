@@ -196,9 +196,9 @@ class SecretStoreLaunchDiagnosticsTest {
     // ---------------------------------------------------------------------------------------
 
     private class PendingMigrationLaunch(
-        appStrings: AppStrings,
-        deleteOutcome: () -> ContainerDestruction,
-        cleanupOutcome: () -> LegacyCleanupAttempt
+        private val appStrings: AppStrings,
+        private val deleteOutcome: () -> ContainerDestruction,
+        private val cleanupOutcome: () -> LegacyCleanupAttempt
     ) {
         val prefs = AppPreferences(
             secretStore = ResilientSecretStore(
@@ -235,7 +235,7 @@ class SecretStoreLaunchDiagnosticsTest {
 
     @Test
     fun aPendingMigrationFollowsASignOutThatDestroysTheContainersInBothLanguages() {
-        listOf(strings to "zh", EnglishTestStrings() to "en").forEach { (appStrings, language) ->
+        listOf<Pair<AppStrings, String>>(strings to "zh", EnglishTestStrings() to "en").forEach { (appStrings, language) ->
             val launch = PendingMigrationLaunch(
                 appStrings,
                 deleteOutcome = { aContainerThatIsGone() },
@@ -274,7 +274,7 @@ class SecretStoreLaunchDiagnosticsTest {
 
     @Test
     fun aPendingMigrationFollowsAClearAllThatDestroysTheContainersInBothLanguages() {
-        listOf(strings to "zh", EnglishTestStrings() to "en").forEach { (appStrings, language) ->
+        listOf<Pair<AppStrings, String>>(strings to "zh", EnglishTestStrings() to "en").forEach { (appStrings, language) ->
             val launch = PendingMigrationLaunch(
                 appStrings,
                 deleteOutcome = { aContainerThatIsGone() },
@@ -302,7 +302,7 @@ class SecretStoreLaunchDiagnosticsTest {
 
     @Test
     fun aPendingMigrationWhoseLegacyCleanupSurvivesSaysWhetherARetryIsRecorded() {
-        listOf(strings to "zh", EnglishTestStrings() to "en").forEach { (appStrings, language) ->
+        listOf<Pair<AppStrings, String>>(strings to "zh", EnglishTestStrings() to "en").forEach { (appStrings, language) ->
             val unrecordedCleanup = PendingMigrationLaunch(
                 appStrings,
                 deleteOutcome = { aContainerThatIsGone() },
