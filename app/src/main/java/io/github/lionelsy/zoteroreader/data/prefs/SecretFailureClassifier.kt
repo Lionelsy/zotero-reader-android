@@ -26,6 +26,7 @@ enum class SecretFailureKind {
  * | Tink (shaded) `InvalidProtocolBufferException` (keyset/value is garbage)        | CONFIRMED_CORRUPT |
  * | `android.security.keystore.KeyPermanentlyInvalidatedException`                  | CONFIRMED_CORRUPT |
  * | `java.security.UnrecoverableKeyException`                                       | CONFIRMED_CORRUPT |
+ * | `SecretContainerCorruptedException` (new container header/version/length/type)  | CONFIRMED_CORRUPT |
  * | Master key missing: Tink's "Keystore cannot load the key with ID ..." error     | CONFIRMED_CORRUPT |
  * | `KeyStoreException`, `ProviderException`, `IOException`, `IllegalStateException`| POSSIBLY_TRANSIENT |
  * | Anything else, including a bare `SecurityException` / `GeneralSecurityException`| POSSIBLY_TRANSIENT |
@@ -40,7 +41,8 @@ object SecretFailureClassifier {
     private val CORRUPT_CLASS_NAMES = setOf(
         "javax.crypto.AEADBadTagException",
         "android.security.keystore.KeyPermanentlyInvalidatedException",
-        "java.security.UnrecoverableKeyException"
+        "java.security.UnrecoverableKeyException",
+        "io.github.lionelsy.zoteroreader.data.prefs.SecretContainerCorruptedException"
     )
     private const val TINK_PROTOBUF_SIMPLE_NAME = "InvalidProtocolBufferException"
     private const val MASTER_KEY_MISSING_MESSAGE = "cannot load the key"
