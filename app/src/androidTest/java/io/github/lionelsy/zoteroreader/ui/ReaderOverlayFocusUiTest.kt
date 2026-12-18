@@ -1,5 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import android.content.Context
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredHeight
@@ -13,8 +15,9 @@ import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsFocused
@@ -27,6 +30,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -211,11 +215,27 @@ class ReaderOverlayFocusUiTest {
     private fun listSearchField(label: String): SemanticsMatcher =
         hasSetTextAction() and hasContentDescription(label)
 
+    /** Hide the IME, whose raw inset is taller than this density-compressed test host. */
+    private fun hideSoftKeyboard() {
+        val root = composeRule.onRoot().fetchSemanticsNode().root as? ViewRootForTest
+            ?: return
+        val view = root.view
+        val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE)
+            as InputMethodManager
+        composeRule.runOnIdle { imm.hideSoftInputFromWindow(view.windowToken, 0) }
+        composeRule.waitUntil(3_000) {
+            composeRule.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().any {
+                it.boundsInRoot.height > 0f
+            }
+        }
+    }
+
     private fun focusSearchField(label: String) {
         val field = composeRule.onNode(listSearchField(label))
         field.performTouchInput { click() }
         composeRule.waitForIdle()
         field.assertIsFocused()
+        hideSoftKeyboard()
     }
 
     private fun assertWorkspaceInputsNotFocused(label: String) {

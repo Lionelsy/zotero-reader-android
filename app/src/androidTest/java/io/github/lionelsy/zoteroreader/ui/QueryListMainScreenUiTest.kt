@@ -1,5 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import android.content.Context
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredHeight
@@ -8,11 +10,14 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.Density
@@ -175,6 +180,21 @@ class QueryListMainScreenUiTest {
         composeRule.waitForIdle()
     }
 
+    /** Hide the IME, whose raw inset is taller than this density-compressed test host. */
+    private fun hideSoftKeyboard() {
+        val root = composeRule.onRoot().fetchSemanticsNode().root as? ViewRootForTest
+            ?: return
+        val view = root.view
+        val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE)
+            as InputMethodManager
+        composeRule.runOnIdle { imm.hideSoftInputFromWindow(view.windowToken, 0) }
+        composeRule.waitUntil(3_000) {
+            composeRule.onAllNodesWithContentDescription(
+                text(R.string.sidebar_list_action_settings)
+            ).fetchSemanticsNodes().any { it.boundsInRoot.height > 0f }
+        }
+    }
+
     private fun setAppliedQuery(viewModel: MainViewModel, query: String) {
         composeRule.runOnIdle { viewModel.updateSearchQuery(query) }
         composeRule.waitUntil(5_000) { viewModel.searchQuery.value == query }
@@ -213,6 +233,7 @@ class QueryListMainScreenUiTest {
         val searchLabel = text(R.string.sidebar_list_search_accessibility_items)
         composeRule.onNodeWithContentDescription(searchLabel)
             .performTextReplacement(QUERY)
+        hideSoftKeyboard()
         composeRule.waitUntil(5_000) { viewModel.searchQuery.value == QUERY }
         awaitAppliedQuery(viewModel, QUERY)
 

@@ -1,8 +1,10 @@
 package io.github.lionelsy.zoteroreader.ui
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
@@ -16,9 +18,11 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
@@ -164,6 +168,22 @@ class MainScreenConfigBackupScopeInstrumentedTest {
         override val pdfCache: PdfCacheService
     ) : AppDependencies by app
 
+    /** Hide the dialog IME so it cannot shrink the next density-compressed test host. */
+    private fun hideSoftKeyboard() {
+        val dialogRoot = runCatching {
+            composeRule.onAllNodes(isDialog()).fetchSemanticsNodes().firstOrNull()?.root
+        }.getOrNull()
+        val view = (dialogRoot as? ViewRootForTest)?.view
+            ?: (runCatching {
+                composeRule.onRoot().fetchSemanticsNode().root as? ViewRootForTest
+            }.getOrNull())?.view
+            ?: return
+        val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE)
+            as InputMethodManager
+        composeRule.runOnIdle { imm.hideSoftInputFromWindow(view.windowToken, 0) }
+        composeRule.waitForIdle()
+    }
+
     private fun dialogNode(matcher: SemanticsMatcher): SemanticsMatcher =
         matcher and hasAnyAncestor(isDialog())
 
@@ -273,6 +293,7 @@ class MainScreenConfigBackupScopeInstrumentedTest {
                 exportFile.length() > 0L
             )
         } finally {
+            runCatching { hideSoftKeyboard() }
             release.countDown()
             viewModel.viewModelScope.cancel()
             db.close()
