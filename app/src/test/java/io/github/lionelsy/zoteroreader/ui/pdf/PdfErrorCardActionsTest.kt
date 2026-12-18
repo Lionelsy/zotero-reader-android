@@ -1,72 +1,178 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
-import org.junit.Assert.assertFalse
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
- * Source contract for the recovery actions of the PDF error card (device checklist UI-49 #3).
+ * JVM tests for the recovery actions of the PDF error card.
  *
- * Production defect: the secondary actions were laid out in a plain `Row`. A Row measures its
- * children one by one and hands each the width the previous ones left, so the second button was
- * measured with a sliver and its label wrapped or was clipped: at 200% text on a 360dp phone the
- * card content is 239dp wide, "Retry" takes 86dp, and "Open externally" (210dp) was measured
- * with the remaining 149dp; in Chinese "外部打开" was measured with 103dp and broke mid-phrase.
- *
- * `FlowRow` (foundation-layout 1.7.6, `breakDownItems`) measures every item with the full
- * container width and moves the ones that do not fit to the next line, so each action keeps its
- * single-line width; at Chinese 1x widths (78 + 4 + 78 = 160dp) both still share one line. This
- * is the same wrapping strategy the settings card and the note card already use.
- *
- * The layout itself needs Compose and cannot run on a plain JVM; this test pins the strategy so a
- * later refactor cannot quietly put the two actions back into one Row.
+ * The card offers one primary action and lists the remaining enabled recovery paths as secondary
+ * actions in a fixed order. The pure decision of which secondary actions to show is driven here;
+ * the rendered FlowRow wrapping and the button callbacks are checked on the device by
+ * `PdfErrorCardUiTest`.
  */
 class PdfErrorCardActionsTest {
 
-    private val viewer: String by lazy {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/ui/pdf/PdfViewerScreen.kt")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        file.readText().replace("\r\n", "\n")
-    }
+    private val strings = ResourceFileAppStrings()
 
-    private fun blockAfter(marker: String, endMarker: String): String {
-        val start = viewer.indexOf(marker)
-        assertTrue("missing source marker: $marker", start >= 0)
-        val end = viewer.indexOf(endMarker, start + marker.length)
-        assertTrue("missing end marker after $marker: $endMarker", end > start)
-        return viewer.substring(start, end)
-    }
+    private fun presentation(
+        primaryAction: PdfErrorPrimaryAction,
+        showRetryOpen: Boolean,
+        showRedownload: Boolean,
+        showOpenExternal: Boolean
+    ) = PdfErrorPresentation(
+        title = "title",
+        detail = "detail",
+        primaryAction = primaryAction,
+        showRetryOpen = showRetryOpen,
+        showRedownload = showRedownload,
+        showOpenExternal = showOpenExternal
+    )
 
-    private fun secondaryActions(): String =
-        blockAfter("if (hasSecondaryActions) {", "private fun DefaultSplitStudyNotesPane(")
+    private fun actions(
+        primaryAction: PdfErrorPrimaryAction,
+        showRetryOpen: Boolean,
+        showRedownload: Boolean,
+        showOpenExternal: Boolean
+    ): List<PdfErrorSecondaryAction> = secondaryErrorActions(
+        presentation(primaryAction, showRetryOpen, showRedownload, showOpenExternal)
+    )
+
+    private fun assertEveryCombination(
+        primaryAction: PdfErrorPrimaryAction,
+        expected: Map<Triple<Boolean, Boolean, Boolean>, List<PdfErrorSecondaryAction>>
+    ) {
+        assertEquals("every show-flag combination must be covered", 8, expected.size)
+        for ((shown, expectedActions) in expected) {
+            val (showRetryOpen, showRedownload, showOpenExternal) = shown
+            assertEquals(
+                "primary=$primaryAction flags=$shown",
+                expectedActions,
+                actions(primaryAction, showRetryOpen, showRedownload, showOpenExternal)
+            )
+        }
+    }
 
     @Test
-    fun secondaryActionsFlowInsteadOfSharingOneRow() {
-        val block = secondaryActions()
-        val opening = block.removePrefix("if (hasSecondaryActions) {").trimStart()
-        assertTrue(
-            "the secondary actions must be laid out by FlowRow, found: ${opening.take(40)}",
-            opening.startsWith("FlowRow(")
+    fun secondaryErrorActions_keepEnabledNonPrimaryActionsInOrder() {
+        assertEveryCombination(
+            PdfErrorPrimaryAction.REDOWNLOAD,
+            mapOf(
+                Triple(false, false, false) to emptyList(),
+                Triple(true, false, false) to listOf(PdfErrorSecondaryAction.RETRY_OPEN),
+                Triple(false, true, false) to emptyList(),
+                Triple(false, false, true) to listOf(PdfErrorSecondaryAction.OPEN_EXTERNAL),
+                Triple(true, true, false) to listOf(PdfErrorSecondaryAction.RETRY_OPEN),
+                Triple(true, false, true) to
+                    listOf(PdfErrorSecondaryAction.RETRY_OPEN, PdfErrorSecondaryAction.OPEN_EXTERNAL),
+                Triple(false, true, true) to listOf(PdfErrorSecondaryAction.OPEN_EXTERNAL),
+                Triple(true, true, true) to
+                    listOf(PdfErrorSecondaryAction.RETRY_OPEN, PdfErrorSecondaryAction.OPEN_EXTERNAL)
+            )
         )
-        assertFalse(
-            "a Row hands the second button only the width the first one left",
-            opening.startsWith("Row(")
+        assertEveryCombination(
+            PdfErrorPrimaryAction.RETRY_OPEN,
+            mapOf(
+                Triple(false, false, false) to emptyList(),
+                Triple(true, false, false) to emptyList(),
+                Triple(false, true, false) to listOf(PdfErrorSecondaryAction.REDOWNLOAD),
+                Triple(false, false, true) to listOf(PdfErrorSecondaryAction.OPEN_EXTERNAL),
+                Triple(true, true, false) to listOf(PdfErrorSecondaryAction.REDOWNLOAD),
+                Triple(true, false, true) to listOf(PdfErrorSecondaryAction.OPEN_EXTERNAL),
+                Triple(false, true, true) to
+                    listOf(PdfErrorSecondaryAction.REDOWNLOAD, PdfErrorSecondaryAction.OPEN_EXTERNAL),
+                Triple(true, true, true) to
+                    listOf(PdfErrorSecondaryAction.REDOWNLOAD, PdfErrorSecondaryAction.OPEN_EXTERNAL)
+            )
+        )
+        assertEveryCombination(
+            PdfErrorPrimaryAction.OPEN_EXTERNAL,
+            mapOf(
+                Triple(false, false, false) to emptyList(),
+                Triple(true, false, false) to listOf(PdfErrorSecondaryAction.RETRY_OPEN),
+                Triple(false, true, false) to listOf(PdfErrorSecondaryAction.REDOWNLOAD),
+                Triple(false, false, true) to emptyList(),
+                Triple(true, true, false) to
+                    listOf(PdfErrorSecondaryAction.RETRY_OPEN, PdfErrorSecondaryAction.REDOWNLOAD),
+                Triple(true, false, true) to listOf(PdfErrorSecondaryAction.RETRY_OPEN),
+                Triple(false, true, true) to listOf(PdfErrorSecondaryAction.REDOWNLOAD),
+                Triple(true, true, true) to
+                    listOf(PdfErrorSecondaryAction.RETRY_OPEN, PdfErrorSecondaryAction.REDOWNLOAD)
+            )
         )
         assertTrue(
-            "every line of actions must be centred like the rest of the card",
-            block.contains("Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)")
+            "a password-protected presentation offers no secondary action",
+            secondaryErrorActions(
+                resolvePdfErrorPresentation(
+                    kind = PdfErrorKind.PASSWORD_PROTECTED,
+                    rawDetail = null,
+                    canRedownload = true,
+                    strings = strings
+                )
+            ).isEmpty()
         )
     }
 
     @Test
-    fun everySecondaryActionStaysWired() {
-        val block = secondaryActions()
-        assertTrue(block.contains("TextButton(onClick = onRetryOpen)"))
-        assertTrue(block.contains("R.string.reader_pdf_viewer_error_retry_open_secondary"))
-        assertTrue(block.contains("TextButton(onClick = onRedownload)"))
-        assertTrue(block.contains("R.string.reader_pdf_viewer_error_redownload_secondary"))
-        assertTrue(block.contains("TextButton(onClick = onOpenExternal)"))
-        assertTrue(block.contains("R.string.reader_pdf_viewer_error_open_external_secondary"))
+    fun secondaryErrorActions_mapToSecondaryLabelResources() {
+        assertEquals(
+            R.string.reader_pdf_viewer_error_retry_open_secondary,
+            PdfErrorSecondaryAction.RETRY_OPEN.labelRes
+        )
+        assertEquals(
+            R.string.reader_pdf_viewer_error_redownload_secondary,
+            PdfErrorSecondaryAction.REDOWNLOAD.labelRes
+        )
+        assertEquals(
+            R.string.reader_pdf_viewer_error_open_external_secondary,
+            PdfErrorSecondaryAction.OPEN_EXTERNAL.labelRes
+        )
+        assertEquals(
+            setOf(
+                R.string.reader_pdf_viewer_error_retry_open_secondary,
+                R.string.reader_pdf_viewer_error_redownload_secondary,
+                R.string.reader_pdf_viewer_error_open_external_secondary
+            ),
+            PdfErrorSecondaryAction.values().map { it.labelRes }.toSet()
+        )
+    }
+
+    @Test
+    fun resolvedPresentations_exposeExpectedSecondaryActions() {
+        val empty = resolvePdfErrorPresentation(
+            kind = PdfErrorKind.EMPTY,
+            rawDetail = null,
+            canRedownload = true,
+            strings = strings
+        )
+        assertEquals(PdfErrorPrimaryAction.REDOWNLOAD, empty.primaryAction)
+        assertEquals(
+            listOf(PdfErrorSecondaryAction.RETRY_OPEN, PdfErrorSecondaryAction.OPEN_EXTERNAL),
+            secondaryErrorActions(empty)
+        )
+
+        val password = resolvePdfErrorPresentation(
+            kind = PdfErrorKind.PASSWORD_PROTECTED,
+            rawDetail = null,
+            canRedownload = true,
+            strings = strings
+        )
+        assertEquals(PdfErrorPrimaryAction.OPEN_EXTERNAL, password.primaryAction)
+        assertTrue(secondaryErrorActions(password).isEmpty())
+
+        val corrupted = resolvePdfErrorPresentation(
+            kind = PdfErrorKind.CORRUPTED,
+            rawDetail = null,
+            canRedownload = false,
+            strings = strings
+        )
+        assertEquals(PdfErrorPrimaryAction.RETRY_OPEN, corrupted.primaryAction)
+        assertEquals(
+            listOf(PdfErrorSecondaryAction.OPEN_EXTERNAL),
+            secondaryErrorActions(corrupted)
+        )
     }
 }

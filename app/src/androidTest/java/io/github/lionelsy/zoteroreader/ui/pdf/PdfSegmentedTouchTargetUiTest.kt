@@ -9,6 +9,10 @@ import androidx.compose.material.icons.rounded.ViewColumn
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
@@ -98,12 +102,14 @@ class PdfSegmentedTouchTargetUiTest {
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
             .assertIsNotSelected()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
             .performClick()
         composeRule
             .onNodeWithText(bilingualLabel)
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
             .assertIsSelected()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
             .performClick()
         composeRule.runOnIdle {
             assertEquals("the original segment must keep its callback", 1, originalClicks)
@@ -143,12 +149,14 @@ class PdfSegmentedTouchTargetUiTest {
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
             .assertIsSelected()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
             .performClick()
         composeRule
             .onNodeWithText(notesTabLabel)
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
             .assertIsNotSelected()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
             .performClick()
         composeRule.runOnIdle {
             assertEquals("the short note chip must keep its callback", 1, shortClicks)
@@ -159,19 +167,32 @@ class PdfSegmentedTouchTargetUiTest {
     @Test
     fun theIconOnlyModeTogglesClearTheMinimumTouchTarget() {
         val twoPageDescription = app.getString(R.string.reader_pdf_viewer_toggle_two_page)
+        val splitNotesDescription = app.getString(R.string.reader_pdf_viewer_toggle_split_notes)
         var clicks = 0
+        var activeClicks = 0
 
         composeRule.setContent {
             ZoteroStudyTheme(darkTheme = false) {
-                ToolbarModeToggleButton(
-                    active = false,
-                    icon = Icons.Rounded.ViewColumn,
-                    label = null,
-                    contentDescription = twoPageDescription,
-                    nightInvert = false,
-                    accentColor = accentColor,
-                    onClick = { clicks++ }
-                )
+                Row {
+                    ToolbarModeToggleButton(
+                        active = false,
+                        icon = Icons.Rounded.ViewColumn,
+                        label = null,
+                        contentDescription = twoPageDescription,
+                        nightInvert = false,
+                        accentColor = accentColor,
+                        onClick = { clicks++ }
+                    )
+                    ToolbarModeToggleButton(
+                        active = true,
+                        icon = Icons.Rounded.ViewColumn,
+                        label = null,
+                        contentDescription = splitNotesDescription,
+                        nightInvert = false,
+                        accentColor = accentColor,
+                        onClick = { activeClicks++ }
+                    )
+                }
             }
         }
 
@@ -180,9 +201,18 @@ class PdfSegmentedTouchTargetUiTest {
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
             .assertIsNotSelected()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .performClick()
+        composeRule
+            .onNodeWithContentDescription(splitNotesDescription)
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .assertIsSelected()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
             .performClick()
         composeRule.runOnIdle {
             assertEquals("the icon-only toggle must keep its callback", 1, clicks)
+            assertEquals("the active toggle must keep its callback", 1, activeClicks)
         }
     }
 }

@@ -1089,6 +1089,41 @@ internal fun resolvePdfErrorPresentation(
     )
 }
 
+/** Recovery actions offered below the primary button of the error card, in display order. */
+internal enum class PdfErrorSecondaryAction(val labelRes: Int) {
+    RETRY_OPEN(R.string.reader_pdf_viewer_error_retry_open_secondary),
+    REDOWNLOAD(R.string.reader_pdf_viewer_error_redownload_secondary),
+    OPEN_EXTERNAL(R.string.reader_pdf_viewer_error_open_external_secondary)
+}
+
+/**
+ * Enabled secondary actions for [presentation], excluding whichever action is primary.
+ * The order is fixed: retry open, re-download, open externally.
+ */
+internal fun secondaryErrorActions(
+    presentation: PdfErrorPresentation
+): List<PdfErrorSecondaryAction> = buildList {
+    if (presentation.showRetryOpen &&
+        presentation.primaryAction != PdfErrorPrimaryAction.RETRY_OPEN
+    ) {
+        add(PdfErrorSecondaryAction.RETRY_OPEN)
+    }
+    if (presentation.showRedownload &&
+        presentation.primaryAction != PdfErrorPrimaryAction.REDOWNLOAD
+    ) {
+        add(PdfErrorSecondaryAction.REDOWNLOAD)
+    }
+    if (presentation.showOpenExternal &&
+        presentation.primaryAction != PdfErrorPrimaryAction.OPEN_EXTERNAL
+    ) {
+        add(PdfErrorSecondaryAction.OPEN_EXTERNAL)
+    }
+}
+
+/** Spoken label of an unrendered page sheet; [pageIndex] is zero-based. */
+internal fun pdfPageLoadingAnnouncement(pageIndex: Int, strings: AppStrings): String =
+    strings.format(R.string.reader_pdf_viewer_page_loading, pageIndex + 1)
+
 // -----------------------------------------------------------------------------
 // Landing page
 // -----------------------------------------------------------------------------

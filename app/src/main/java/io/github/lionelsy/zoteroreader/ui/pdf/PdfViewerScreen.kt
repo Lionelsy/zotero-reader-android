@@ -395,6 +395,14 @@ internal object PdfSplitLayoutPolicy {
         }
         return ModeSwitchPlan(targetRow = targetRow, anchorPageIndex = nextAnchor)
     }
+
+    /**
+     * Scope of the split-notes selection memory. Notes belong to the parent item, so every
+     * attachment of the same item shares one memory; an attachment without a parent falls back
+     * to its own key.
+     */
+    fun splitNoteScopeKey(parentItemKey: String?, attachmentKey: String): String =
+        parentItemKey?.takeIf { it.isNotBlank() } ?: attachmentKey
 }
 
 /**
@@ -500,9 +508,10 @@ fun PdfViewerScreen(
     var splitNoteSelections by rememberSaveable(stateSaver = PdfSplitNoteSelectionsSaver) {
         mutableStateOf(PdfSplitNoteSelections())
     }
-    val splitNoteItemKey = currentAttachment.parentItemKey
-        ?.takeIf { it.isNotBlank() }
-        ?: currentAttachment.key
+    val splitNoteItemKey = PdfSplitLayoutPolicy.splitNoteScopeKey(
+        parentItemKey = currentAttachment.parentItemKey,
+        attachmentKey = currentAttachment.key
+    )
 
     // Controls visibility (single tap toggles immersive reading).
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
@@ -1612,10 +1621,8 @@ private fun PdfPageSheet(
                 }
             }
         } else {
-            val loadingDescription = stringResource(
-                R.string.reader_pdf_viewer_page_loading,
-                pageIndex + 1
-            )
+            val strings = rememberAppStrings()
+            val loadingDescription = pdfPageLoadingAnnouncement(pageIndex, strings)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -2684,7 +2691,7 @@ private fun PdfLoadingOverlay(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PdfErrorOverlay(
+internal fun PdfErrorOverlay(
     presentation: PdfErrorPresentation,
     nightInvert: Boolean,
     onRetryOpen: () -> Unit,
@@ -2698,10 +2705,7 @@ private fun PdfErrorOverlay(
     val accentColor = palette.accent
     val onAccentColor = palette.onAccent
     val borderColor = palette.errorCardBorder
-    val hasSecondaryActions =
-        (presentation.showRetryOpen && presentation.primaryAction != PdfErrorPrimaryAction.RETRY_OPEN) ||
-            (presentation.showRedownload && presentation.primaryAction != PdfErrorPrimaryAction.REDOWNLOAD) ||
-            (presentation.showOpenExternal && presentation.primaryAction != PdfErrorPrimaryAction.OPEN_EXTERNAL)
+    val secondaryActions = secondaryErrorActions(presentation)
 
     Box(
         modifier = Modifier
@@ -2809,40 +2813,40 @@ private fun PdfErrorOverlay(
                     // squeezed until its label wrapped and "外部打开" broke mid-phrase. FlowRow
                     // measures every action with the full card width and moves the ones that do not
                     // fit to the next line; at Chinese 1x widths both still share one line.
-                    if (hasSecondaryActions) {
+                    if (secondaryActions.isNotEmpty()) {
                         FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            if (presentation.showRetryOpen &&
-                                presentation.primaryAction != PdfErrorPrimaryAction.RETRY_OPEN
-                            ) {
-                                TextButton(onClick = onRetryOpen) {
-                                    Text(
-                                        stringResource(R.string.reader_pdf_viewer_error_retry_open_secondary),
-                                        color = titleColor
-                                    )
-                                }
-                            }
-                            if (presentation.showRedownload &&
-                                presentation.primaryAction != PdfErrorPrimaryAction.REDOWNLOAD
-                            ) {
-                                TextButton(onClick = onRedownload) {
-                                    Text(
-                                        stringResource(R.string.reader_pdf_viewer_error_redownload_secondary),
-                                        color = accentColor
-                                    )
-                                }
-                            }
-                            if (presentation.showOpenExternal &&
-                                presentation.primaryAction != PdfErrorPrimaryAction.OPEN_EXTERNAL
-                            ) {
-                                TextButton(onClick = onOpenExternal) {
-                                    Text(
-                                        stringResource(R.string.reader_pdf_viewer_error_open_external_secondary),
-                                        color = titleColor
-                                    )
+                            secondaryActions.forEach { action ->
+                                when (action) {
+                                    PdfErrorSecondaryAction.RETRY_OPEN -> TextButton(
+                                        onClick = onRetryOpen
+                                    ) {
+                                        Text(
+                                            stringResource(action.labelRes),
+                                            color = titleColor
+                                        )
+                                    }
+
+                                    PdfErrorSecondaryAction.REDOWNLOAD -> TextButton(
+                                        onClick = onRedownload
+                                    ) {
+                                        Text(
+                                            stringResource(action.labelRes),
+                                            color = accentColor
+                                        )
+                                    }
+
+                                    PdfErrorSecondaryAction.OPEN_EXTERNAL -> TextButton(
+                                        onClick = onOpenExternal
+                                    ) {
+                                        Text(
+                                            stringResource(action.labelRes),
+                                            color = titleColor
+                                        )
+                                    }
                                 }
                             }
                         }

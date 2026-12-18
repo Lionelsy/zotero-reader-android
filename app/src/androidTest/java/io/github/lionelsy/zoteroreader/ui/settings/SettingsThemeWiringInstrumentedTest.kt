@@ -11,6 +11,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -97,6 +98,28 @@ class SettingsThemeWiringInstrumentedTest {
 
             composeRule.runOnIdle { viewModel.openSettings() }
             composeRule.waitForIdle()
+
+            val settingsPaneTitle = app.getString(R.string.viewmodel_pane_title_settings)
+            val boundaryMatcher =
+                SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, settingsPaneTitle)
+            composeRule.waitUntil(10_000) {
+                composeRule.onAllNodes(boundaryMatcher).fetchSemanticsNodes().isNotEmpty()
+            }
+            val boundaryConfig = composeRule.onNode(boundaryMatcher).fetchSemanticsNode().config
+            assertEquals(settingsPaneTitle, boundaryConfig[SemanticsProperties.PaneTitle])
+            assertEquals(true, boundaryConfig[SemanticsProperties.IsTraversalGroup])
+            val listSearchDescriptions = listOf(
+                app.getString(R.string.sidebar_list_search_accessibility_items),
+                app.getString(R.string.sidebar_list_search_accessibility_notes)
+            )
+            for (description in listSearchDescriptions) {
+                assertTrue(
+                    "the workspace list search must leave the semantics tree while Settings is open",
+                    composeRule.onAllNodesWithContentDescription(description)
+                        .fetchSemanticsNodes()
+                        .isEmpty()
+                )
+            }
 
             val title = app.getString(R.string.settings_theme_title)
             listOf(ThemeMode.LIGHT, ThemeMode.DARK, ThemeMode.SYSTEM, ThemeMode.LIGHT)

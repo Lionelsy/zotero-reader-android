@@ -2,20 +2,34 @@ package io.github.lionelsy.zoteroreader.ui.detail
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.requiredHeight
+import androidx.compose.foundation.layout.requiredWidth
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -184,6 +198,10 @@ class DetailTouchTargetUiTest {
                 "ATT_2" to waitNotice("ATT_2", DownloadWaitReason.TRANSIENT, 2_000L)
             )
         )
+        var cancelDownloadKey: String? = null
+        var externalAttachment: AttachmentEntity? = null
+        var externalChooser: Boolean? = null
+        var overlayCancelClicks = 0
         composeRule.setContent {
             ZoteroStudyTheme(darkTheme = false) {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -199,10 +217,13 @@ class DetailTouchTargetUiTest {
                         onSelectTag = {},
                         onOpenUrl = {},
                         onOpenAttachmentInReader = { _, _, _ -> },
-                        onOpenAttachmentExternal = { _, _ -> },
+                        onOpenAttachmentExternal = { attachment, useChooser ->
+                            externalAttachment = attachment
+                            externalChooser = useChooser
+                        },
                         onRedownloadAttachment = {},
                         onRemoveAttachmentCache = {},
-                        onCancelDownload = {},
+                        onCancelDownload = { key -> cancelDownloadKey = key },
                         onOpenNoteFullScreen = { _, _ -> },
                         onLoadNoteContent = { null },
                         modifier = Modifier.fillMaxSize(),
@@ -215,7 +236,7 @@ class DetailTouchTargetUiTest {
                         downloadState = DownloadState.Downloading("ATT_2", 0L, -1L),
                         downloadWaitNotices = waitNotices.value,
                         fromLocalFolder = false,
-                        onCancel = {},
+                        onCancel = { overlayCancelClicks++ },
                         modifier = Modifier.align(Alignment.BottomCenter)
                     )
                 }
@@ -242,9 +263,27 @@ class DetailTouchTargetUiTest {
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(detailWait))
         composeRule.onNodeWithText(detailWait).assertIsDisplayed()
 
-        // The reader's switch overlay resolves its own attachment key from the same map.
+        // The reader's switch overlay resolves its own attachment key from the same map and
+        // announces its status through a polite live region; its cancel keeps 48dp and a button role.
         val overlayWait = waitLabel(R.string.data_onedrive_file_wait_reason_transient, 2)
-        composeRule.onNodeWithText(overlayWait).assertIsDisplayed()
+        composeRule.onNodeWithText(overlayWait)
+            .assertIsDisplayed()
+            .assert(
+                SemanticsMatcher.expectValue(
+                    SemanticsProperties.LiveRegion,
+                    LiveRegionMode.Polite
+                )
+            )
+        val overlayCancelDescription = app.getString(R.string.viewmodel_pdf_switch_cancel)
+        composeRule
+            .onNodeWithContentDescription(overlayCancelDescription)
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .performClick()
+        composeRule.runOnIdle {
+            assertEquals("cancelling the switch overlay must reach its callback", 1, overlayCancelClicks)
+        }
 
         // A new notice emission counts down without leaving the old label behind.
         composeRule.runOnIdle {
@@ -257,5 +296,245 @@ class DetailTouchTargetUiTest {
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(countedDown))
         composeRule.onNodeWithText(countedDown).assertIsDisplayed()
         composeRule.onNodeWithText(detailWait).assertDoesNotExist()
+
+        // The inline download cancel keeps 48dp, announces itself and reaches the callback.
+        val cancelDownloadDescription = app.getString(R.string.reader_item_detail_cancel_download)
+        composeRule
+            .onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasContentDescription(cancelDownloadDescription))
+        composeRule.waitForIdle()
+        composeRule
+            .onNodeWithContentDescription(cancelDownloadDescription)
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .performClick()
+        composeRule.runOnIdle {
+            assertEquals("the download cancel must report its attachment", "ATT_1", cancelDownloadKey)
+        }
+
+        // The attachment overflow menu's external-reader entry reaches its callback.
+        val moreActions = app.getString(R.string.reader_item_detail_attachment_more_actions)
+        composeRule
+            .onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasContentDescription(moreActions))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription(moreActions).performClick()
+        composeRule.waitForIdle()
+        val openExternal = app.getString(R.string.reader_item_detail_open_external)
+        val externalItem = hasText(openExternal) and hasAnyAncestor(isPopup())
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(externalItem).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNode(externalItem).performClick()
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            assertEquals("ATT_1", externalAttachment?.key)
+            assertEquals(false, externalChooser)
+        }
+    }
+
+    @Test
+    fun detailCancelNoteJumpPickerAndTargetsExposeSemantics() {
+        val downloading = AttachmentEntity(
+            key = "ATT_DL",
+            parentItemKey = "ITEM_1",
+            title = "Downloading",
+            filename = "a-download.pdf",
+            contentType = "application/pdf"
+        )
+        val ready = AttachmentEntity(
+            key = "ATT_READY",
+            parentItemKey = "ITEM_1",
+            title = "Ready",
+            filename = "b-ready.pdf",
+            contentType = "application/pdf",
+            lastReadPage = 1,
+            totalPages = 10
+        )
+        val core = ItemCoreDetails(
+            item = ItemEntity(
+                key = "ITEM_1",
+                itemType = "journalArticle",
+                title = "Semantics probe"
+            ),
+            attachments = listOf(
+                AttachmentWithAnnotations(attachment = downloading, annotations = emptyList()),
+                AttachmentWithAnnotations(attachment = ready, annotations = emptyList())
+            ),
+            tags = emptyList(),
+            collections = emptyList()
+        )
+        val notes = listOf(
+            NoteSummaryRow(
+                key = "NOTE_1",
+                parentItemKey = "ITEM_1",
+                title = "First note",
+                previewText = "A note preview body",
+                dateModified = "2026-01-01 00:00:00"
+            )
+        )
+        val downloadStates = mapOf(
+            "ATT_DL" to DownloadState.Downloading("ATT_DL", 0L, -1L)
+        )
+        var cancelKey: String? = null
+        var openedItem: ItemEntity? = null
+        var openedAttachment: AttachmentEntity? = null
+        var openedAllPdfs: List<AttachmentEntity>? = null
+        var externalAttachment: AttachmentEntity? = null
+        var externalChooser: Boolean? = null
+
+        composeRule.setContent {
+            ZoteroStudyTheme(darkTheme = false) {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(density = 0.5f, fontScale = 1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .requiredWidth(600.dp)
+                            .requiredHeight(1000.dp)
+                    ) {
+                        ItemDetailPane(
+                            itemDetails = ItemDetailsState(core = core, noteSummaries = notes),
+                            downloadStates = downloadStates,
+                            downloadWaitNotices = emptyMap(),
+                            showAutoTags = false,
+                            showBackButton = true,
+                            onBack = {},
+                            onToggleReadStatus = {},
+                            onSelectCollection = {},
+                            onSelectTag = {},
+                            onOpenUrl = {},
+                            onOpenAttachmentInReader = { item, attachment, allPdfs ->
+                                openedItem = item
+                                openedAttachment = attachment
+                                openedAllPdfs = allPdfs
+                            },
+                            onOpenAttachmentExternal = { attachment, useChooser ->
+                                externalAttachment = attachment
+                                externalChooser = useChooser
+                            },
+                            onRedownloadAttachment = {},
+                            onRemoveAttachmentCache = {},
+                            onCancelDownload = { key -> cancelKey = key },
+                            onOpenNoteFullScreen = { _, _ -> },
+                            onLoadNoteContent = { null },
+                            modifier = Modifier.fillMaxSize(),
+                            selectedItemKey = "ITEM_1",
+                            detailLookup = DetailLookup.Ready("ITEM_1", core, notes)
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Cancel download: labelled, button role, 48dp, callback.
+        val cancelDescription = app.getString(R.string.reader_item_detail_cancel_download)
+        composeRule
+            .onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasContentDescription(cancelDescription))
+        composeRule.waitForIdle()
+        composeRule
+            .onNodeWithContentDescription(cancelDescription)
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .performClick()
+        composeRule.runOnIdle {
+            assertEquals("ATT_DL", cancelKey)
+        }
+
+        // The notes jump chip is a 48dp button and scrolls the notes section into view.
+        val jumpNotes = app.getString(R.string.detail_jump_notes, 1)
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(jumpNotes))
+        composeRule.waitForIdle()
+        composeRule
+            .onNodeWithText(jumpNotes)
+            .assertHeightIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .performClick()
+        val notesTitle = app.getString(R.string.reader_item_detail_notes_title)
+        composeRule.waitUntil(10_000) {
+            runCatching {
+                composeRule.onNodeWithText(notesTitle).assertIsDisplayed()
+            }.isSuccess
+        }
+        composeRule.waitForIdle()
+
+        // Note card actions: expand preview, full-screen button and expanded footer all reach 48dp
+        // and expose the button role.
+        val expandPreview = app.getString(R.string.reader_item_detail_expand_preview)
+        composeRule
+            .onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasText(expandPreview))
+        composeRule.waitForIdle()
+        composeRule
+            .onNodeWithText(expandPreview)
+            .assertHeightIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .performClick()
+        composeRule.waitForIdle()
+        val fullscreen = app.getString(R.string.reader_item_detail_fullscreen)
+        composeRule
+            .onNodeWithText(fullscreen)
+            .assertHeightIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        val openFullNote = app.getString(R.string.reader_item_detail_open_full_note)
+        composeRule
+            .onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasText(openFullNote))
+        composeRule.waitForIdle()
+        composeRule
+            .onNodeWithText(openFullNote)
+            .assertHeightIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+
+        // The detail PDF picker exposes Selected state on every row and opens the chosen PDF.
+        val selectPdf = app.getString(R.string.reader_item_detail_select_pdf, 2)
+        composeRule.onNodeWithText(selectPdf).performClick()
+        val downloadingRow = hasText("a-download.pdf") and hasAnyAncestor(isPopup())
+        val readyRow = hasText("b-ready.pdf") and hasAnyAncestor(isPopup())
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(readyRow).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNode(downloadingRow).assertIsNotSelected()
+        composeRule.onNode(readyRow).assertIsNotSelected()
+        composeRule.onNode(readyRow).performClick()
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            assertEquals("ITEM_1", openedItem?.key)
+            assertEquals("ATT_READY", openedAttachment?.key)
+            assertEquals(
+                listOf("ATT_DL", "ATT_READY"),
+                openedAllPdfs?.map { it.key }
+            )
+        }
+
+        // The attachment overflow menu keeps the external-reader path. Scroll back to the PDF
+        // section by its unique filename before reading both attachment rows' overflow buttons.
+        val moreActions = app.getString(R.string.reader_item_detail_attachment_more_actions)
+        composeRule
+            .onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasText("a-download.pdf"))
+        composeRule.waitForIdle()
+        val moreActionNodes = composeRule.onAllNodesWithContentDescription(moreActions)
+        composeRule.waitUntil(5_000) {
+            moreActionNodes.fetchSemanticsNodes().size == 2
+        }
+        moreActionNodes[0].performClick()
+        composeRule.waitForIdle()
+        val openExternal = app.getString(R.string.reader_item_detail_open_external)
+        val externalItem = hasText(openExternal) and hasAnyAncestor(isPopup())
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(externalItem).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNode(externalItem).performClick()
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            assertEquals("ATT_DL", externalAttachment?.key)
+            assertEquals(false, externalChooser)
+        }
     }
 }

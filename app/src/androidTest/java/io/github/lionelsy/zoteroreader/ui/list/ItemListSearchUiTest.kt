@@ -92,6 +92,11 @@ class ItemListSearchUiTest {
             .onNodeWithText(text(R.string.sidebar_list_search_title_notes, "attention"))
             .assertIsDisplayed()
         composeRule
+            .onNodeWithContentDescription(
+                text(R.string.sidebar_list_search_accessibility_notes)
+            )
+            .assertIsDisplayed()
+        composeRule
             .onNodeWithText(text(R.string.sidebar_list_action_search_whole_library))
             .assertIsDisplayed()
     }
