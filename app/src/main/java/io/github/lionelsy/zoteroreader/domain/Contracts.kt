@@ -780,6 +780,8 @@ interface AppDependencies {
     val zoteroSync: ZoteroSyncService
     val oneDriveAuth: OneDriveAuthService
     val oneDriveFiles: OneDriveFileService
+    /** Local-only note image reader used by the note reader; never downloads or syncs. */
+    val noteImages: NoteImageLocalService
     val pdfCache: PdfCacheService
     val externalOpener: ExternalPdfOpenerService
     val appUpdates: AppUpdateService

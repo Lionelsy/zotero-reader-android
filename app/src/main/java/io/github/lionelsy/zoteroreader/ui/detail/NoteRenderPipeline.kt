@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui.detail
 
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
 import io.github.lionelsy.zoteroreader.ui.theme.resolveNotePalette
 import java.util.Locale
 
@@ -9,9 +10,10 @@ import java.util.Locale
  *
  * Every input that can change [buildEditorialNoteHtml]'s output is part of the key: the full raw
  * HTML (no hash collisions), theme/preview/paper flags, explicit document language, the system
- * locale tag used for language fallback, and the [AppStrings] instance whose language resources
- * localize the notice copy. The cache is scoped to one `NoteWebView` instance, so it never holds
- * an old Activity's strings or Resources after configuration changes.
+ * locale tag used for language fallback, the [AppStrings] instance whose language resources
+ * localize the notice copy, and the fingerprint of locally resolved inline images. The cache is
+ * scoped to one `NoteWebView` instance, so it never holds an old Activity's strings or Resources
+ * after configuration changes.
  */
 internal data class NoteRenderKey(
     val rawHtml: String,
@@ -20,7 +22,8 @@ internal data class NoteRenderKey(
     val usePaperBackground: Boolean,
     val documentLanguage: String?,
     val systemLocaleTag: String,
-    val strings: AppStrings
+    val strings: AppStrings,
+    val imageFingerprint: String = ""
 )
 
 internal fun noteRenderKeyFor(
@@ -30,7 +33,8 @@ internal fun noteRenderKeyFor(
     usePaperBackground: Boolean,
     documentLanguage: String? = null,
     systemLocale: Locale = Locale.getDefault(),
-    strings: AppStrings
+    strings: AppStrings,
+    imageFingerprint: String = ""
 ): NoteRenderKey = NoteRenderKey(
     rawHtml = rawHtml,
     isDarkTheme = isDarkTheme,
@@ -38,10 +42,15 @@ internal fun noteRenderKeyFor(
     usePaperBackground = usePaperBackground,
     documentLanguage = documentLanguage,
     systemLocaleTag = systemLocale.toLanguageTag(),
-    strings = strings
+    strings = strings,
+    imageFingerprint = imageFingerprint
 )
 
-internal fun renderNoteDocument(key: NoteRenderKey): String =
+internal fun renderNoteDocument(
+    key: NoteRenderKey,
+    inlineImages: Map<String, NoteImageLocalResult> = emptyMap(),
+    imageLimits: NoteImageInlineLimits = NoteImageInlineLimits()
+): String =
     buildEditorialNoteHtml(
         rawHtml = key.rawHtml,
         isDarkTheme = key.isDarkTheme,
@@ -49,7 +58,9 @@ internal fun renderNoteDocument(key: NoteRenderKey): String =
         usePaperBackground = key.usePaperBackground,
         documentLanguage = key.documentLanguage,
         systemLocale = Locale.forLanguageTag(key.systemLocaleTag),
-        strings = key.strings
+        strings = key.strings,
+        inlineImages = inlineImages,
+        imageLimits = imageLimits
     )
 
 /** Bounded, access-ordered LRU cache for rendered note documents. Main thread only. */

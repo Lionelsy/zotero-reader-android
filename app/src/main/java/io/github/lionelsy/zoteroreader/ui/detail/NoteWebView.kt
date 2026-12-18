@@ -56,6 +56,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -68,7 +69,10 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteStoredNotice
+import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
+import io.github.lionelsy.zoteroreader.domain.NoteImageLocalService
 import io.github.lionelsy.zoteroreader.ui.horizontalSafeDrawingPadding
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
@@ -125,7 +129,13 @@ fun NoteWebView(
      * to pass it explicitly. The document itself stays in CSS px; text zoom keeps the layout
      * width and reflows instead of clipping text at 200% font scale.
      */
-    fontScale: Float? = null
+    fontScale: Float? = null,
+    /**
+     * Optional local-only note image reader. When omitted, the application's [AppDependencies]
+     * instance supplies it; tests and previews can inject a fake without touching production
+     * wiring. The service is only ever asked for local bytes and never triggers a download.
+     */
+    noteImageService: NoteImageLocalService? = null
 ) {
     val isDark = resolveNoteDarkTheme(darkThemeOverride, LocalDarkTheme.current)
     val effectiveFontScale = fontScale ?: LocalDensity.current.fontScale
@@ -133,16 +143,49 @@ fun NoteWebView(
     val latestOpenUrl = rememberUpdatedState(onOpenExternalUrl)
     val latestOverflowCallback = rememberUpdatedState(onCompactOverflowChanged)
     val strings = rememberAppStrings()
-    val renderKey = noteRenderKeyFor(
-        rawHtml = htmlContent,
-        isDarkTheme = isDark,
-        isCompactPreview = isCompactPreview,
-        usePaperBackground = usePaperBackground,
-        strings = strings
-    )
+    val context = LocalContext.current
+    val appDependencies = remember(context) {
+        context.applicationContext as? AppDependencies
+    }
+    val effectiveImageService = noteImageService ?: if (noteRawHtmlMayReferenceImages(htmlContent)) {
+        appDependencies?.noteImages
+    } else {
+        null
+    }
+    var resolvedInlineImages by remember(htmlContent, effectiveImageService) {
+        mutableStateOf(
+            if (effectiveImageService == null || !noteRawHtmlMayReferenceImages(htmlContent)) {
+                NoteResolvedInlineImages.EMPTY
+            } else {
+                null
+            }
+        )
+    }
+    LaunchedEffect(htmlContent, effectiveImageService, strings) {
+        if (resolvedInlineImages == null) {
+            resolvedInlineImages = resolveNoteInlineImages(
+                rawHtml = htmlContent,
+                imageService = effectiveImageService,
+                strings = strings
+            )
+        }
+    }
+    val currentInlineImages = resolvedInlineImages
+    val renderKey = currentInlineImages?.let { resolved ->
+        noteRenderKeyFor(
+            rawHtml = htmlContent,
+            isDarkTheme = isDark,
+            isCompactPreview = isCompactPreview,
+            usePaperBackground = usePaperBackground,
+            strings = strings,
+            imageFingerprint = resolved.fingerprint
+        )
+    }
     val renderCache = remember { NoteDocumentCache() }
     val renderCoordinator = remember { NoteRenderCoordinator(renderCache) }
-    val renderStart = remember(renderKey) { renderCoordinator.begin(renderKey) }
+    val renderStart = remember(renderKey) {
+        renderKey?.let { renderCoordinator.begin(it) }
+    }
     var lastReadyDocument by remember { mutableStateOf<Ready?>(null) }
     var lastDisplayedHtml by remember { mutableStateOf<String?>(null) }
     val loadingText = strings[R.string.reader_note_web_view_loading]
@@ -155,23 +198,31 @@ fun NoteWebView(
         )
     }
     val styledDocument = when (renderStart) {
+        null -> lastDisplayedHtml ?: loadingPlaceholderHtml
         is Ready -> renderStart.html
-        is Loading -> renderCoordinator.currentDocument(lastReadyDocument, renderKey)
+        is Loading -> renderCoordinator.currentDocument(lastReadyDocument, renderStart.key)
             ?: lastDisplayedHtml
             ?: loadingPlaceholderHtml
     }
-    LaunchedEffect(renderKey, renderStart) {
+    LaunchedEffect(renderKey, renderStart, currentInlineImages) {
+        val key = renderKey ?: return@LaunchedEffect
+        val resolved = currentInlineImages ?: return@LaunchedEffect
         when (val start = renderStart) {
+            null -> Unit
             is Ready -> {
                 lastReadyDocument = start
                 lastDisplayedHtml = start.html
             }
             is Loading -> {
                 val rendered = withContext(Dispatchers.Default) {
-                    renderNoteDocument(renderKey)
+                    renderNoteDocument(
+                        key = key,
+                        inlineImages = resolved.results,
+                        imageLimits = NoteImageInlineLimits()
+                    )
                 }
-                if (renderCoordinator.commit(start.token, renderKey, rendered)) {
-                    lastReadyDocument = Ready(renderKey, rendered)
+                if (renderCoordinator.commit(start.token, key, rendered)) {
+                    lastReadyDocument = Ready(key, rendered)
                     lastDisplayedHtml = rendered
                 }
             }
@@ -1303,9 +1354,25 @@ internal fun buildEditorialNoteHtml(
      */
     documentLanguage: String? = null,
     systemLocale: Locale = Locale.getDefault(),
-    strings: AppStrings
+    strings: AppStrings,
+    inlineImages: Map<String, NoteImageLocalResult> = emptyMap(),
+    imageLimits: NoteImageInlineLimits = NoteImageInlineLimits()
 ): String {
-    val sanitizedContent = sanitizeNoteHtml(rawHtml, darkTheme = isDarkTheme, strings = strings)
+    val sanitizedWithImages = sanitizeNoteHtmlWithImages(
+        rawHtml = rawHtml,
+        darkTheme = isDarkTheme,
+        strings = strings,
+        inlineImages = inlineImages,
+        imageLimits = imageLimits
+    )
+    val sanitizedContent = sanitizedWithImages.html
+    // Large inlined data URIs can exceed the language sample window before their closing `>`,
+    // so language detection must see the same note without the generated base64 payload.
+    val languageSource = if (sanitizedWithImages.inlinedImageKeys.isNotEmpty()) {
+        sanitizeNoteHtml(rawHtml, darkTheme = isDarkTheme, strings = strings)
+    } else {
+        sanitizedContent
+    }
     val sanitized = localizeNoteNotices(sanitizedContent, strings).ifBlank {
         strings[R.string.reader_note_web_view_empty_note_html]
     }
@@ -1314,7 +1381,7 @@ internal fun buildEditorialNoteHtml(
     // is CJK. Sanitized (not raw) HTML also keeps stripped <script>/<style> bodies from deciding
     // the language.
     val languageTag = normalizeNoteLanguageTag(documentLanguage)
-        ?: resolveNoteDocumentLanguage(sanitizedContent, systemLocale)
+        ?: resolveNoteDocumentLanguage(languageSource, systemLocale)
 
     val notePalette = resolveNotePalette(isDarkTheme)
     val bg = notePalette.backgroundColorCss(usePaperBackground)
