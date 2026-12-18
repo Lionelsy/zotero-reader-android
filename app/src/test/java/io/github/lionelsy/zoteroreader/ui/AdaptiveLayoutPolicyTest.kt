@@ -4,7 +4,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * JVM regression tests for [AdaptiveLayoutPolicy].
@@ -291,50 +290,6 @@ class AdaptiveLayoutPolicyTest {
                     WorkspaceWidthClass.Expanded
                 ).detailWidthDp
             )
-        )
-    }
-
-    @Test
-    fun mainScreenResolvesFromTheMeasuredWidthAndTheDetailPaneWrapsItsOwnRows() {
-        fun source(relativePath: String): String {
-            val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-            assertTrue("missing source file: ${file.absolutePath}", file.exists())
-            return file.readText().replace("\r\n", "\n")
-        }
-
-        val main = source("ui/MainScreen.kt")
-        assertTrue(
-            "the policy must receive the measured content width, not the window size class alone",
-            main.contains("availableWidthDp = maxWidth.value.roundToInt()")
-        )
-        assertTrue(
-            "only the ThreePane result may lay out an inline sidebar column",
-            main.contains("workspace.mode == WorkspaceMode.ThreePane")
-        )
-        assertTrue(
-            "the list pane must keep a drawer route whenever the sidebar is not inline",
-            main.contains("showDrawerMenuButton = workspace.sidebarAsDrawer")
-        )
-        assertTrue(
-            "the inline expand control must follow the policy, not a size class",
-            main.contains(
-                "showExpandSidebarButton = workspace.canExpandSidebarInline && !workspace.inlineSidebar"
-            )
-        )
-
-        val detail = source("ui/detail/ItemDetailPane.kt")
-        assertTrue(
-            "the detail top bar must measure its own width",
-            detail.contains("AdaptiveLayoutPolicy.detailRowsMustWrap(")
-        )
-        assertTrue(
-            "the detail top bar must feed the system font scale into the wrap decision",
-            detail.contains("maxWidth.value.roundToInt(),") && detail.contains("fontScale")
-        )
-        assertTrue("the detail top bar must have a wrapped branch", detail.contains("if (wrapRows)"))
-        assertTrue(
-            "long title rows must wrap instead of overflowing",
-            detail.contains("FlowRow(")
         )
     }
 

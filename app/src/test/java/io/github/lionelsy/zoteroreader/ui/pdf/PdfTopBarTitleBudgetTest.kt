@@ -1,11 +1,15 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * JVM tests for the paper-title budget of the reader top bar (device checklist UI-49 #4).
@@ -253,157 +257,215 @@ class PdfTopBarTitleBudgetTest {
     }
 
     // ------------------------------------------------------------------
-    // Source contracts: the viewer feeds the budget with what it paints
+    // Measured geometry seams used by the Compose top bar
     // ------------------------------------------------------------------
 
-    private val viewer: String by lazy {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/ui/pdf/PdfViewerScreen.kt")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        file.readText().replace("\r\n", "\n")
-    }
+    private fun englishLabels(): List<String> =
+        listOf("Bilingual", "Two-page", "Notes & annotations 75")
 
-    private fun blockBetween(startMarker: String, endMarker: String): String {
-        val start = viewer.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = viewer.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return viewer.substring(start, end)
+    private fun chineseLabels(): List<String> =
+        listOf("双语", "双页", "笔记与批注 75")
+
+    private fun modelLabelWidths(
+        language: List<Pair<Float, Int>>,
+        labels: List<String>,
+        fontScale: Float
+    ): Map<String, Float> = mapOf(
+        "PDF" to labelDp(PDF.first, PDF.second, fontScale),
+        labels[0] to labelDp(language[0].first, language[0].second, fontScale),
+        labels[1] to labelDp(language[1].first, language[1].second, fontScale),
+        labels[2] to labelDp(language[2].first, language[2].second, fontScale)
+    )
+
+    @Test
+    fun measuredWidthsDriveEveryBudgetWidthAndShareTheChromeConstants() {
+        val labels = listOf("bilingual", "two", "notes")
+        val requested = mutableListOf<String>()
+        val measured = mapOf(
+            "PDF" to 30f,
+            labels[0] to 70f,
+            labels[1] to 50f,
+            labels[2] to 90f
+        )
+
+        val widths = buildPdfTopBarWidths(
+            bilingualLabel = labels[0],
+            twoPageLabel = labels[1],
+            notesLabel = labels[2],
+            labelWidthDp = { text ->
+                requested += text
+                measured.getValue(text)
+            }
+        )
+
+        assertEquals(setOf("PDF", labels[0], labels[1], labels[2]), requested.toSet())
+        assertEquals(4, requested.size)
+        val iconButton = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()
+        val segment = 2 * PdfTopBarCapsuleSegmentHorizontalPadding.value
+        val toggleFixed = 2 * PdfTopBarToggleHorizontalPadding.value + PdfTopBarToggleIconSize.value
+        assertEquals(
+            2 * PdfTopBarRowHorizontalPadding.value + 2 * iconButton + PdfTopBarTitleEndPadding.value,
+            widths.chromeDp,
+            0.01f
+        )
+        assertEquals(iconButton, widths.nightInvertDp, 0.01f)
+        assertEquals(
+            2 * PdfTopBarCapsuleBorder.value + 2 * PdfTopBarCapsulePadding.value +
+                maxOf(segment + 30f, iconButton) +
+                maxOf(segment + 70f, iconButton) +
+                PdfTopBarCapsuleSpacer.value + PdfTopBarCapsuleSpinnerSize.value +
+                PdfTopBarCapsuleSpinnerGap.value,
+            widths.bilingualCapsuleDp,
+            0.01f
+        )
+        assertEquals(
+            maxOf(toggleFixed + PdfTopBarToggleLabelGap.value + 50f, iconButton) +
+                PdfTopBarTwoPageToggleSpacer.value,
+            widths.twoPageToggleLabeledDp,
+            0.01f
+        )
+        assertEquals(
+            maxOf(toggleFixed, iconButton) + PdfTopBarTwoPageToggleSpacer.value,
+            widths.twoPageToggleIconOnlyDp,
+            0.01f
+        )
+        assertEquals(
+            maxOf(toggleFixed + PdfTopBarToggleLabelGap.value + 90f, iconButton) +
+                PdfTopBarNotesToggleSpacer.value,
+            widths.notesToggleLabeledDp,
+            0.01f
+        )
+        assertEquals(
+            maxOf(toggleFixed, iconButton) + PdfTopBarNotesToggleSpacer.value,
+            widths.notesToggleIconOnlyDp,
+            0.01f
+        )
     }
 
     @Test
-    fun topBarFeedsMeasuredWidthsAndTheFontScaleIntoTheBudget() {
-        val bar = blockBetween("private fun PdfTopOverlayBar(", "private fun rememberPdfTopBarWidths(")
-        val call = bar.indexOf("val topBarLayout = resolvePdfTopBarLayout(")
-        assertTrue("the top bar must resolve its layout through the budgeted overload", call >= 0)
-        val arguments = bar.substring(call, minOf(bar.length, call + 900))
-        assertTrue(arguments.contains("paneWidthDp = maxWidth.value.roundToInt()"))
-        assertTrue(arguments.contains("widths = rememberPdfTopBarWidths(bilingualLabel, twoPageLabel, notesToggleLabel)"))
-        assertTrue(
-            "the title floor must follow the system font scale",
-            arguments.contains("fontScale = density.fontScale")
-        )
-        assertTrue(arguments.contains("bilingualCapsule = hasBilingualCapsule"))
-        assertTrue(arguments.contains("twoPageSpread = canUseTwoPageSpread"))
-        assertTrue(arguments.contains("splitNotes = isExpandedScreen"))
-    }
-
-    @Test
-    fun widthsAreMeasuredWithTheLabelsThatArePainted() {
-        val bar = blockBetween("private fun PdfTopOverlayBar(", "private fun rememberPdfTopBarWidths(")
-        assertTrue(bar.contains("val bilingualLabel = stringResource(R.string.reader_pdf_viewer_bilingual_capsule)"))
-        assertTrue(bar.contains("val twoPageLabel = stringResource(R.string.reader_pdf_viewer_two_page_label)"))
-        assertTrue(bar.contains("val notesToggleLabel = if (notesAndAnnotationsCount > 0)"))
-        assertTrue("the measured two-page label must be the one painted", bar.contains("label = if (showToggleLabels) twoPageLabel else null"))
-        assertTrue("the measured notes label must be the one painted", bar.contains("label = if (showToggleLabels) notesToggleLabel else null"))
-
-        val measure = blockBetween("private fun rememberPdfTopBarWidths(", "private fun BilingualCapsuleSwitcher(")
-        assertTrue(measure.contains("rememberTextMeasurer()"))
-        assertTrue(
-            "the labels must be laid out, not estimated from character counts",
-            measure.contains(".measure(AnnotatedString(")
-        )
-        assertTrue(
-            "the measured style must be the painted style: bodyLarge + 12sp + the heavier weight",
-            measure.contains("fontSize = PdfTopBarLabelFontSize") && measure.contains("fontWeight = FontWeight.SemiBold")
-        )
-        assertTrue(
-            "a failed measurement must fall back to the threshold layout instead of crashing the reader",
-            measure.contains("): PdfTopBarWidths? {") && measure.contains("runCatching {") &&
-                measure.contains("}.getOrNull()")
-        )
-    }
-
-    @Test
-    fun composablesPaintWithTheSameGeometryTheBudgetCounts() {
-        val bar = blockBetween("private fun PdfTopOverlayBar(", "private fun rememberPdfTopBarWidths(")
-        assertTrue(bar.contains(".padding(horizontal = PdfTopBarRowHorizontalPadding, vertical = 6.dp)"))
-        assertTrue(bar.contains(".padding(end = PdfTopBarTitleEndPadding)"))
-        assertTrue(bar.contains("Spacer(modifier = Modifier.width(PdfTopBarCapsuleSpacer))"))
-        assertTrue(bar.contains("Spacer(modifier = Modifier.width(PdfTopBarTwoPageToggleSpacer))"))
-        assertTrue(bar.contains("Spacer(modifier = Modifier.width(PdfTopBarNotesToggleSpacer))"))
-
-        val capsule = blockBetween("private fun BilingualCapsuleSwitcher(", "internal fun ToolbarModeToggleButton(")
-        assertTrue(capsule.contains("BorderStroke(") && capsule.contains("PdfTopBarCapsuleBorder,"))
-        assertTrue(capsule.contains("Modifier.padding(PdfTopBarCapsulePadding)"))
-        assertFalse("the literal must move into the shared constant", capsule.contains("padding(3.dp)"))
-        assertTrue(capsule.contains("Row(") && capsule.contains("padding(horizontal = PdfTopBarCapsuleSegmentHorizontalPadding, vertical = 7.dp)"))
-        assertFalse(capsule.contains("padding(horizontal = 13.dp"))
-        assertTrue(capsule.contains("fontSize = PdfTopBarLabelFontSize"))
-        assertTrue(
-            "the spinner the budget counts is the one the segment paints",
-            capsule.contains("Modifier.size(PdfTopBarCapsuleSpinnerSize)") &&
-                capsule.contains("Arrangement.spacedBy(PdfTopBarCapsuleSpinnerGap)")
-        )
-
-        val toggle = blockBetween("internal fun ToolbarModeToggleButton(", "private fun PdfBottomScrubberBar(")
-        assertTrue(toggle.contains("horizontal = PdfTopBarToggleHorizontalPadding"))
-        assertTrue(toggle.contains("vertical = 8.dp"))
-        assertTrue(toggle.contains("Arrangement.spacedBy(PdfTopBarToggleLabelGap)"))
-        assertTrue(toggle.contains("modifier = Modifier.size(PdfTopBarToggleIconSize)"))
-        assertTrue(toggle.contains("fontSize = PdfTopBarLabelFontSize"))
-        assertFalse(toggle.contains("size(17.dp)"))
-    }
-
-    @Test
-    fun productionWidthBudgetAndControlsShareTheFortyEightDpTouchTargetFloor() {
-        fun compact(source: String): String = source.replace(Regex("\\s+"), "")
-
-        val measure = compact(
-            blockBetween("private fun rememberPdfTopBarWidths(", "private fun BilingualCapsuleSwitcher(")
-        )
-        fun floorsWithIconButton(expression: String): Boolean =
-            measure.contains("maxOf($expression,iconButton)") ||
-                measure.contains("maxOf(iconButton,$expression)")
-        assertTrue(
-            "the budget must take the minimum control width from the shared touch target",
-            measure.contains(
-                "valiconButton=PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()"
+    fun measuredWidthsMatchTheBudgetModelForEnglishAndChineseScales() {
+        for (fontScale in floatArrayOf(1f, 1.5f, 2f)) {
+            val enLabels = englishLabels()
+            val englishMeasured = modelLabelWidths(ENGLISH, enLabels, fontScale)
+            val englishWidths = buildPdfTopBarWidths(
+                bilingualLabel = enLabels[0],
+                twoPageLabel = enLabels[1],
+                notesLabel = enLabels[2],
+                labelWidthDp = { englishMeasured.getValue(it) }
             )
-        )
-        assertTrue(
-            "each capsule segment must budget at least the 48dp touch target",
-            floorsWithIconButton("""segment+labelWidthDp("PDF")""") &&
-                floorsWithIconButton("segment+labelWidthDp(bilingualLabel)")
-        )
-        assertTrue(
-            "an icon-only toggle must budget at least the 48dp touch target",
-            floorsWithIconButton("toggleFixed") &&
-                measure.contains(
-                    "twoPageToggleIconOnlyDp=toggleIconOnly+PdfTopBarTwoPageToggleSpacer.value"
-                ) &&
-                measure.contains(
-                    "notesToggleIconOnlyDp=toggleIconOnly+PdfTopBarNotesToggleSpacer.value"
-                )
-        )
-        assertTrue(
-            "a labeled toggle must budget at least the 48dp touch target",
-            floorsWithIconButton(
-                "toggleFixed+PdfTopBarToggleLabelGap.value+labelWidthDp(twoPageLabel)"
-            ) &&
-                floorsWithIconButton(
-                    "toggleFixed+PdfTopBarToggleLabelGap.value+labelWidthDp(notesLabel)"
-                )
-        )
-
-        val capsule = compact(
-            blockBetween("private fun BilingualCapsuleSwitcher(", "internal fun ToolbarModeToggleButton(")
-        )
-        val toggle = compact(
-            blockBetween("internal fun ToolbarModeToggleButton(", "private fun PdfBottomScrubberBar(")
-        )
-        for ((name, control) in listOf("capsule segment" to capsule, "mode toggle" to toggle)) {
-            assertTrue(
-                "$name must paint at least 48dp high",
-                control.contains(
-                    ".heightIn(min=PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)"
-                )
+            assertEquals(
+                "English top-bar widths at font scale $fontScale",
+                english(fontScale),
+                englishWidths
             )
-            assertTrue(
-                "$name must paint at least 48dp wide",
-                control.contains(
-                    ".widthIn(min=PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)"
-                )
+
+            val zhLabels = chineseLabels()
+            val chineseMeasured = modelLabelWidths(CHINESE, zhLabels, fontScale)
+            val chineseWidths = buildPdfTopBarWidths(
+                bilingualLabel = zhLabels[0],
+                twoPageLabel = zhLabels[1],
+                notesLabel = zhLabels[2],
+                labelWidthDp = { chineseMeasured.getValue(it) }
+            )
+            assertEquals(
+                "Chinese top-bar widths at font scale $fontScale",
+                chinese(fontScale),
+                chineseWidths
             )
         }
+    }
+
+    @Test
+    fun narrowLabelsAndIconOnlyTogglesKeepTheFortyEightDpFloor() {
+        val labels = chineseLabels()
+        val widths = buildPdfTopBarWidths(
+            bilingualLabel = labels[0],
+            twoPageLabel = labels[1],
+            notesLabel = labels[2],
+            labelWidthDp = { 0f }
+        )
+        val touchTarget = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()
+        val capsuleChrome = 2 * PdfTopBarCapsuleBorder.value + 2 * PdfTopBarCapsulePadding.value +
+            PdfTopBarCapsuleSpacer.value + PdfTopBarCapsuleSpinnerSize.value +
+            PdfTopBarCapsuleSpinnerGap.value
+
+        assertEquals(capsuleChrome + 2 * touchTarget, widths.bilingualCapsuleDp, 0.01f)
+        assertEquals(touchTarget + PdfTopBarTwoPageToggleSpacer.value, widths.twoPageToggleIconOnlyDp, 0.01f)
+        assertEquals(touchTarget + PdfTopBarNotesToggleSpacer.value, widths.notesToggleIconOnlyDp, 0.01f)
+        assertEquals(
+            "a labeled toggle never budgets below the touch target",
+            touchTarget + PdfTopBarTwoPageToggleSpacer.value,
+            widths.twoPageToggleLabeledDp,
+            0.01f
+        )
+        assertEquals(
+            touchTarget + PdfTopBarNotesToggleSpacer.value,
+            widths.notesToggleLabeledDp,
+            0.01f
+        )
+    }
+
+    @Test
+    fun measuredWidthsFeedTheTitleBudgetLikeTheSharedModel() {
+        val labels = englishLabels()
+        val fontScale = 2f
+        val measured = modelLabelWidths(ENGLISH, labels, fontScale)
+        val widths = buildPdfTopBarWidths(
+            bilingualLabel = labels[0],
+            twoPageLabel = labels[1],
+            notesLabel = labels[2],
+            labelWidthDp = { text -> measured.getValue(text) }
+        )
+
+        val layout = resolvePdfTopBarLayout(840, EXPANDED, widths, ALL_CONTROLS, fontScale = fontScale)
+
+        assertEquals(
+            resolvePdfTopBarLayout(840, EXPANDED, english(fontScale), ALL_CONTROLS, fontScale),
+            layout
+        )
+        assertTrue(layout.titleWidthDp(840, widths, ALL_CONTROLS) >= floor(fontScale))
+        assertFalse(layout.showToggleLabels)
+        assertTrue(layout.inlineBilingualCapsule)
+        assertTrue(layout.inlineModeToggles)
+        assertTrue(layout.inlineNightInvert)
+    }
+
+    @Test
+    fun unmeasurableLabelWidthsFallBackToTheThresholdLayout() {
+        val labels = englishLabels()
+        val widths = pdfTopBarWidthsOrNull {
+            buildPdfTopBarWidths(
+                bilingualLabel = labels[0],
+                twoPageLabel = labels[1],
+                notesLabel = labels[2],
+                labelWidthDp = { if (it == "PDF") 20f else throw IllegalStateException("unmeasurable") }
+            )
+        }
+        assertNull("a failed label measurement must not crash or invent widths", widths)
+        assertNotNull(
+            pdfTopBarWidthsOrNull {
+                buildPdfTopBarWidths(
+                    bilingualLabel = labels[0],
+                    twoPageLabel = labels[1],
+                    notesLabel = labels[2],
+                    labelWidthDp = { 20f }
+                )
+            }
+        )
+        assertEquals(
+            resolvePdfTopBarLayout(840, EXPANDED),
+            resolvePdfTopBarLayout(840, EXPANDED, widths, ALL_CONTROLS, fontScale = 2f)
+        )
+    }
+
+    @Test
+    fun measurementStyleUsesThePaintedTwelveSpSemiBoldLabelStyle() {
+        val base = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.Normal)
+
+        val style = pdfTopBarMeasureLabelStyle(base)
+
+        assertTrue("font size must match the painted 12sp", style.fontSize == PdfTopBarLabelFontSize)
+        assertTrue("font size value must be 12", style.fontSize.value == 12f)
+        assertTrue("labels are painted SemiBold", style.fontWeight == FontWeight.SemiBold)
     }
 }

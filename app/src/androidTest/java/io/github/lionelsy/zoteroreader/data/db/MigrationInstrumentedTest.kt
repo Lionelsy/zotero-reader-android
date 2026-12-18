@@ -9,7 +9,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -625,6 +627,36 @@ class MigrationInstrumentedTest {
             assertEquals(pair, runBlocking { dao.observeBilingualPair(ITEM_KEY).first() })
 
             assertEquals(1, runBlocking { dao.countActiveItems() })
+
+            // A complete pair is accepted only when both attachment keys are live migrated rows,
+            // and clearing the library also clears the stored pair.
+            val secondAttachment = AttachmentEntity(
+                key = SECOND_ATTACHMENT_KEY,
+                parentItemKey = ITEM_KEY,
+                title = "Translation",
+                filename = "translation.pdf",
+                contentType = "application/pdf"
+            )
+            runBlocking { dao.upsertAttachments(listOf(secondAttachment)) }
+            val livePair = BilingualPairEntity(
+                itemKey = ITEM_KEY,
+                originalAttachmentKey = ATTACHMENT_KEY,
+                bilingualAttachmentKey = SECOND_ATTACHMENT_KEY
+            )
+            assertTrue(runBlocking { dao.upsertBilingualPairIfAttachmentsLive(livePair) })
+            assertEquals(livePair, runBlocking { dao.getBilingualPair(ITEM_KEY) })
+
+            val missingSidePair = BilingualPairEntity(
+                itemKey = ITEM_KEY,
+                originalAttachmentKey = ATTACHMENT_KEY,
+                bilingualAttachmentKey = "MISSING01"
+            )
+            assertFalse(runBlocking { dao.upsertBilingualPairIfAttachmentsLive(missingSidePair) })
+            assertEquals(livePair, runBlocking { dao.getBilingualPair(ITEM_KEY) })
+
+            runBlocking { dao.clearAllLibraryData() }
+            assertNull(runBlocking { dao.getBilingualPair(ITEM_KEY) })
+            assertEquals(0, runBlocking { dao.countActiveItems() })
         } finally {
             roomDb.close()
         }
@@ -658,6 +690,7 @@ class MigrationInstrumentedTest {
         const val TRASHED_ITEM_KEY = "TRASHED1"
         const val DELETED_ITEM_KEY = "DELETED1"
         const val ATTACHMENT_KEY = "ATTACH01"
+        const val SECOND_ATTACHMENT_KEY = "ATTACH02"
         const val NOTE_KEY = "NOTE0001"
         const val BLANK_NOTE_KEY = "NOTE0002"
         const val DELETED_NOTE_KEY = "NOTE0003"

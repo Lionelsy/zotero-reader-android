@@ -83,6 +83,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
@@ -317,6 +318,70 @@ internal object ReaderOverlayFocusPolicy {
         if (openedFromList) ReaderTriggerSurface.ListPane else ReaderTriggerSurface.DetailPane
 }
 
+/** What a reader open/close transition asks the host to do with focus. */
+internal sealed interface ReaderFocusAction {
+    /** Drop the workspace focus (search field + IME) before the reader is painted. */
+    data object ClearWorkspace : ReaderFocusAction
+
+    /** Return focus to the exact card/row that opened the reader. */
+    data object ReturnToTriggerRow : ReaderFocusAction
+
+    /** Return focus to the pane that contained the trigger when no row was recorded. */
+    data class ReturnToPane(val surface: ReaderTriggerSurface) : ReaderFocusAction
+
+    /** Leave focus alone (another reader or a loading placeholder still owns it). */
+    data object None : ReaderFocusAction
+}
+
+/** The resulting open-state flag and focus action of one reader transition. */
+internal data class ReaderFocusDecision(
+    val wasOpenAfter: Boolean,
+    val action: ReaderFocusAction
+)
+
+/**
+ * Pure transition of one reader overlay's focus effect. Kept in Kotlin so the precedence
+ * (clear on open, hold while a sibling loading placeholder occupies the reader, consume the
+ * open flag even when another reader is above, restore the exact trigger row before the pane)
+ * can be unit-tested without Compose.
+ */
+internal fun decideReaderFocusTransition(
+    isOpen: Boolean,
+    wasOpen: Boolean,
+    siblingReaderActive: Boolean,
+    otherReaderOpen: Boolean,
+    hasReturnRow: Boolean,
+    triggerSurface: ReaderTriggerSurface
+): ReaderFocusDecision = when {
+    isOpen -> ReaderFocusDecision(
+        wasOpenAfter = true,
+        action = ReaderFocusAction.ClearWorkspace
+    )
+    // Still showing the loading placeholder: the reader is still open and its own effect keeps
+    // the focus cleared, so the recorded open state is preserved untouched.
+    siblingReaderActive -> ReaderFocusDecision(
+        wasOpenAfter = wasOpen,
+        action = ReaderFocusAction.None
+    )
+    !wasOpen -> ReaderFocusDecision(
+        wasOpenAfter = false,
+        action = ReaderFocusAction.None
+    )
+    // Another reader sits above the workspace; consume the open flag but do not focus through it.
+    otherReaderOpen -> ReaderFocusDecision(
+        wasOpenAfter = false,
+        action = ReaderFocusAction.None
+    )
+    hasReturnRow -> ReaderFocusDecision(
+        wasOpenAfter = false,
+        action = ReaderFocusAction.ReturnToTriggerRow
+    )
+    else -> ReaderFocusDecision(
+        wasOpenAfter = false,
+        action = ReaderFocusAction.ReturnToPane(triggerSurface)
+    )
+}
+
 /**
  * Scrolls [state] to the top when the pane is given another list than the one its scroll position
  * belongs to, and never otherwise.
@@ -344,6 +409,36 @@ private fun ListScrollOnKeyChange(anchor: ListScrollAnchor, key: ListQueryKey?, 
  */
 internal fun applyListScrollKeyChange(anchor: ListScrollAnchor, key: ListQueryKey?, state: LazyListState) {
     if (key != null && anchor.accept(key)) state.requestScrollToItem(0)
+}
+
+/**
+ * Applies probed offline truth to the list rows on screen. The cached-offline filter only lists
+ * items with a probed readable file; any other view clears a stale cached badge when no readable
+ * file backs it.
+ */
+internal fun visibleItemsForOfflineTruth(
+    displayedItems: List<ItemListRow>,
+    offlineItemKeys: Set<String>,
+    activeFilter: NavigationFilter
+): List<ItemListRow> {
+    // The "已缓存离线" DB query filters on the recorded pointer. If a file was deleted
+    // outside the app, the pointer may still exist until the IO probe clears it (and
+    // the probe may not have finished); never list an item whose offline truth is not
+    // established.
+    val rowsForFilter = if (activeFilter == NavigationFilter.CachedOffline) {
+        displayedItems.filter { it.key in offlineItemKeys }
+    } else {
+        displayedItems
+    }
+    return rowsForFilter.map { row ->
+        // The list row's cached flag is a DB OR over attachments; it may still be true
+        // after the file was deleted. Only keep it when a real readable file backed it.
+        if (row.hasCachedPdf && row.key !in offlineItemKeys) {
+            row.copy(hasCachedPdf = false)
+        } else {
+            row
+        }
+    }
 }
 
 @Composable
@@ -379,7 +474,6 @@ fun MainScreen(
     // A reader open whose local folder copy contradicts Zotero's checksum. The dialog lives here,
     // above the workspace and the reader overlay, because the open that failed has no reader yet.
     val localCopyMismatchPrompt by viewModel.localCopyMismatchPrompt.collectAsStateWithLifecycle()
-    val localFolderReady = localFolderStatus.isAccessible
 
     val itemListState = rememberLazyListState()
     val noteListState = rememberLazyListState()
@@ -444,74 +538,95 @@ fun MainScreen(
     }
 
     LaunchedEffect(noteTarget != null) {
-        if (noteTarget != null) {
-            noteReaderWasOpen = true
-            // Dismiss the IME and drop the search field's focus before the reader is painted.
-            focusManager.clearFocus(force = true)
-            return@LaunchedEffect
+        val decision = decideReaderFocusTransition(
+            isOpen = noteTarget != null,
+            wasOpen = noteReaderWasOpen,
+            siblingReaderActive = noteLoading != null,
+            otherReaderOpen = pdfState != null,
+            hasReturnRow = noteReturnTarget != null,
+            triggerSurface = noteTriggerSurface
+        )
+        noteReaderWasOpen = decision.wasOpenAfter
+        when (val action = decision.action) {
+            ReaderFocusAction.ClearWorkspace -> {
+                // Dismiss the IME and drop the search field's focus before the reader is painted.
+                focusManager.clearFocus(force = true)
+            }
+            ReaderFocusAction.ReturnToTriggerRow -> {
+                // Prefer the exact trigger card. The pane is only the fallback for a reader without
+                // a recorded row (annotation jump, rotation, deleted card); its focusTarget is not
+                // focusable, so it can only route into the pane's first child at best. The target is
+                // cleared only after the request, so the requester is still attached to the card when
+                // focus moves.
+                withFrameNanos { }
+                runCatching { noteReturnFocusRequester.requestFocus() }
+                noteReturnTarget = null
+            }
+            is ReaderFocusAction.ReturnToPane -> {
+                withFrameNanos { }
+                focusPane(action.surface)
+                noteReturnTarget = null
+            }
+            ReaderFocusAction.None -> Unit
         }
-        // Still showing the loading placeholder: the reader is still open, so keep focus cleared.
-        if (noteLoading != null) return@LaunchedEffect
-        if (!noteReaderWasOpen) return@LaunchedEffect
-        noteReaderWasOpen = false
-        // A PDF reader may still sit above the workspace; do not focus through it.
-        if (pdfState != null) return@LaunchedEffect
-        // Prefer the exact trigger card. The pane is only the fallback for a reader without a
-        // recorded row (annotation jump, rotation, deleted card); its focusTarget is not focusable,
-        // so it can only route into the pane's first child at best. The target is cleared only
-        // after the request, so the requester is still attached to the card when focus moves.
-        val returnToTriggerCard = noteReturnTarget != null
-        withFrameNanos { }
-        if (returnToTriggerCard) {
-            runCatching { noteReturnFocusRequester.requestFocus() }
-        } else {
-            focusPane(noteTriggerSurface)
-        }
-        noteReturnTarget = null
     }
 
     LaunchedEffect(noteLoading != null) {
-        if (noteLoading != null) {
-            noteReaderWasOpen = true
-            // The loading placeholder is already the full-screen note overlay: drop the workspace
-            // search focus and IME before it is painted.
-            focusManager.clearFocus(force = true)
-            return@LaunchedEffect
+        val decision = decideReaderFocusTransition(
+            isOpen = noteLoading != null,
+            wasOpen = noteReaderWasOpen,
+            siblingReaderActive = noteTarget != null,
+            otherReaderOpen = pdfState != null,
+            hasReturnRow = noteReturnTarget != null,
+            triggerSurface = noteTriggerSurface
+        )
+        noteReaderWasOpen = decision.wasOpenAfter
+        when (val action = decision.action) {
+            ReaderFocusAction.ClearWorkspace -> {
+                // The loading placeholder is already the full-screen note overlay: drop the
+                // workspace search focus and IME before it is painted.
+                focusManager.clearFocus(force = true)
+            }
+            ReaderFocusAction.ReturnToTriggerRow -> {
+                withFrameNanos { }
+                runCatching { noteReturnFocusRequester.requestFocus() }
+                noteReturnTarget = null
+            }
+            is ReaderFocusAction.ReturnToPane -> {
+                withFrameNanos { }
+                focusPane(action.surface)
+                noteReturnTarget = null
+            }
+            ReaderFocusAction.None -> Unit
         }
-        // A loaded target takes over the reader session and returns focus through its own effect.
-        if (noteTarget != null) return@LaunchedEffect
-        if (!noteReaderWasOpen) return@LaunchedEffect
-        noteReaderWasOpen = false
-        if (pdfState != null) return@LaunchedEffect
-        val returnToTriggerCard = noteReturnTarget != null
-        withFrameNanos { }
-        if (returnToTriggerCard) {
-            runCatching { noteReturnFocusRequester.requestFocus() }
-        } else {
-            focusPane(noteTriggerSurface)
-        }
-        noteReturnTarget = null
     }
 
     LaunchedEffect(pdfState != null) {
-        if (pdfState != null) {
-            pdfReaderWasOpen = true
-            focusManager.clearFocus(force = true)
-            return@LaunchedEffect
+        val decision = decideReaderFocusTransition(
+            isOpen = pdfState != null,
+            wasOpen = pdfReaderWasOpen,
+            siblingReaderActive = false,
+            otherReaderOpen = noteTarget != null || noteLoading != null,
+            hasReturnRow = pdfReturnAttachmentKey != null,
+            triggerSurface = pdfTriggerSurface
+        )
+        pdfReaderWasOpen = decision.wasOpenAfter
+        when (val action = decision.action) {
+            ReaderFocusAction.ClearWorkspace -> {
+                focusManager.clearFocus(force = true)
+            }
+            ReaderFocusAction.ReturnToTriggerRow -> {
+                withFrameNanos { }
+                runCatching { pdfReturnFocusRequester.requestFocus() }
+                pdfReturnAttachmentKey = null
+            }
+            is ReaderFocusAction.ReturnToPane -> {
+                withFrameNanos { }
+                focusPane(action.surface)
+                pdfReturnAttachmentKey = null
+            }
+            ReaderFocusAction.None -> Unit
         }
-        if (!pdfReaderWasOpen) return@LaunchedEffect
-        pdfReaderWasOpen = false
-        // Symmetric with the note path: a note reader may still sit above the workspace.
-        if (noteTarget != null) return@LaunchedEffect
-        if (noteLoading != null) return@LaunchedEffect
-        val returnToTriggerRow = pdfReturnAttachmentKey != null
-        withFrameNanos { }
-        if (returnToTriggerRow) {
-            runCatching { pdfReturnFocusRequester.requestFocus() }
-        } else {
-            focusPane(pdfTriggerSurface)
-        }
-        pdfReturnAttachmentKey = null
     }
 
     // Settings is the third full-screen overlay. `clearAndSetSemantics` keeps TalkBack out of the
@@ -683,28 +798,14 @@ fun MainScreen(
             val prefetchState by viewModel.prefetchState.collectAsStateWithLifecycle()
             val oneDriveAccount by viewModel.oneDriveAccount.collectAsStateWithLifecycle()
             val oneDriveSignInPending by viewModel.oneDriveSignInPending.collectAsStateWithLifecycle()
-            val isOneDriveReady = oneDriveAccount.isSignedIn ||
-                settings.hasOneDriveToken ||
-                localFolderReady
+            val sourceReadiness = resolvePdfSourceReadiness(
+                signedIn = oneDriveAccount.isSignedIn,
+                hasOneDriveToken = settings.hasOneDriveToken,
+                localFolderStatus = localFolderStatus
+            )
+            val isOneDriveReady = sourceReadiness.isOneDriveReady
             val visibleItems = remember(displayedItems, offlineItemKeys, activeFilter) {
-                // The "已缓存离线" DB query filters on the recorded pointer. If a file was deleted
-                // outside the app, the pointer may still exist until the IO probe clears it (and
-                // the probe may not have finished); never list an item whose offline truth is not
-                // established.
-                val rowsForFilter = if (activeFilter == NavigationFilter.CachedOffline) {
-                    displayedItems.filter { it.key in offlineItemKeys }
-                } else {
-                    displayedItems
-                }
-                rowsForFilter.map { row ->
-                    // The list row's cached flag is a DB OR over attachments; it may still be true
-                    // after the file was deleted. Only keep it when a real readable file backed it.
-                    if (row.hasCachedPdf && row.key !in offlineItemKeys) {
-                        row.copy(hasCachedPdf = false)
-                    } else {
-                        row
-                    }
-                }
+                visibleItemsForOfflineTruth(displayedItems, offlineItemKeys, activeFilter)
             }
 
             ItemListPane(
@@ -748,7 +849,7 @@ fun MainScreen(
                 // Offered only while the error on record is that of a "re-fetch everything" that
                 // did not complete. A routine sync leaves it there, so this is the way to stop
                 // the reminder short of retrying.
-                onAbandonSync = if (fullRefetchPending) viewModel::abandonFullRefetch else null,
+                onAbandonSync = syncAbandonAction(fullRefetchPending, viewModel::abandonFullRefetch),
                 onOpenSettingsForZoteroKey = { viewModel.openSettingsFor(SettingsFocus.ZOTERO_KEY) },
                 // Path 3 of the first-run guide. A ready PDF source (OneDrive token or a local
                 // folder) means the card labels the button "去设置", so it opens the OneDrive
@@ -861,9 +962,12 @@ fun MainScreen(
                 ),
                 isAllItemsView = activeFilter == NavigationFilter.AllItems
             )
-            val isOneDriveReady = oneDriveAccount.isSignedIn ||
-                settings.hasOneDriveToken ||
-                localFolderReady
+            val sourceReadiness = resolvePdfSourceReadiness(
+                signedIn = oneDriveAccount.isSignedIn,
+                hasOneDriveToken = settings.hasOneDriveToken,
+                localFolderStatus = localFolderStatus
+            )
+            val isOneDriveReady = sourceReadiness.isOneDriveReady
 
             ItemDetailPane(
                 itemDetails = detailsForSelection,

@@ -12,7 +12,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * JVM tests for the page a (re)opened PDF lands on: backlog item lifecycle-1, merged reader-2.
@@ -34,7 +33,9 @@ import java.io.File
  *
  * `PdfViewerScreen` owns `android.graphics.pdf.PdfRenderer` and Compose effects and no JVM test
  * builds a `MainViewModel`, so the landing, session-transition and viewport decisions live in
- * pure Kotlin seams that production consumes and these tests drive directly.
+ * pure Kotlin seams that production consumes and these tests drive directly. The manifest rule
+ * that dark mode and font-size changes still recreate the Activity (must not swallow `uiMode`) is
+ * verified against the installed package by `MainActivityConfigChangesInstrumentedTest`.
  */
 class PdfLandingPageTest {
 
@@ -412,23 +413,5 @@ class PdfLandingPageTest {
             onPageChanged = { page, total -> flushed += page to total }
         )
         assertTrue("a renderer with no pages has nothing to flush", flushed.isEmpty())
-    }
-
-    @Test
-    fun darkModeAndFontChangesStillRecreateTheActivity() {
-        // The fix restores the reading position across the recreation; it must not be bought by
-        // swallowing uiMode in configChanges, which would stop values-night theme resources from
-        // reloading (the reviewer's note on the original suggestion).
-        val manifest = File("src/main/AndroidManifest.xml")
-        assertTrue("missing ${manifest.absolutePath}", manifest.exists())
-        val text = manifest.readText()
-        assertTrue(
-            "configChanges must stay limited to orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden",
-            text.contains("android:configChanges=\"orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden\"")
-        )
-        assertFalse(
-            "uiMode must not be swallowed by configChanges",
-            Regex("configChanges=\"[^\"]*uiMode").containsMatchIn(text)
-        )
     }
 }

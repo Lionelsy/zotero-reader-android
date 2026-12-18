@@ -7,13 +7,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * JVM tests for the full-screen note/PDF reader focus contract.
  *
- * The overlay geometry itself needs Compose/Android and is pinned by [ReaderOverlayFocusContractTest]
- * as source-level wiring; the precedence, hide rule and labels below are pure Kotlin.
+ * The precedence, hide rule, labels and the focus transition decision below are pure Kotlin; the
+ * Compose wiring (semantics boundary, clearFocus call and actual focus return) is driven on a
+ * device by [ReaderOverlayFocusUiTest].
  */
 class ReaderOverlayFocusPolicyTest {
 
@@ -56,8 +56,8 @@ class ReaderOverlayFocusPolicyTest {
         val note = ReaderOverlayFocusPolicy.paneTitle(ReaderOverlayKind.Note, strings)
         val pdf = ReaderOverlayFocusPolicy.paneTitle(ReaderOverlayKind.Pdf, strings)
 
-        assertEquals("笔记全屏阅读", note)
-        assertEquals("PDF 阅读器", pdf)
+        assertEquals(strings[R.string.viewmodel_reader_pane_title_note], note)
+        assertEquals(strings[R.string.viewmodel_reader_pane_title_pdf], pdf)
         assertTrue(note.isNotBlank())
         assertTrue(pdf.isNotBlank())
         assertTrue("note and PDF readers must be distinguishable by TalkBack", note != pdf)
@@ -74,113 +74,104 @@ class ReaderOverlayFocusPolicyTest {
             ReaderOverlayFocusPolicy.triggerSurface(openedFromList = false)
         )
     }
-}
 
-/**
- * Source-level contract for the parts of the focus/accessibility boundary that a plain JVM test
- * cannot instantiate (FocusManager, TalkBack traversal, Compose semantics).
- *
- * Each assertion pins a concrete line of the fix so a later refactor cannot silently drop the
- * search-focus clear, the accessibility boundary or the return-to-trigger-pane request.
- */
-class ReaderOverlayFocusContractTest {
+    @Test
+    fun openingEitherReaderClearsWorkspaceFocusAndMarksOpen() {
+        for (surface in ReaderTriggerSurface.values()) {
+            val opening = decideReaderFocusTransition(
+                isOpen = true,
+                wasOpen = false,
+                siblingReaderActive = false,
+                otherReaderOpen = false,
+                hasReturnRow = false,
+                triggerSurface = surface
+            )
+            assertEquals(true, opening.wasOpenAfter)
+            assertEquals(ReaderFocusAction.ClearWorkspace, opening.action)
 
-    private fun source(relativePath: String): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
-
-    private fun blockAfter(source: String, marker: String, maxChars: Int = 4_000): String {
-        val start = source.indexOf(marker)
-        assertTrue("missing source marker: $marker", start >= 0)
-        return source.substring(start, minOf(source.length, start + maxChars))
+            // A second open transition (or a reader opened over the other one) still clears the
+            // workspace and keeps the open flag set.
+            val again = decideReaderFocusTransition(
+                isOpen = true,
+                wasOpen = true,
+                siblingReaderActive = true,
+                otherReaderOpen = true,
+                hasReturnRow = true,
+                triggerSurface = surface
+            )
+            assertEquals(true, again.wasOpenAfter)
+            assertEquals(ReaderFocusAction.ClearWorkspace, again.action)
+        }
     }
 
     @Test
-    fun enteringEitherReaderClearsTheUnderlyingSearchFocus() {
-        val main = source("ui/MainScreen.kt")
-
-        val noteEffect = blockAfter(main, "LaunchedEffect(noteTarget != null)")
-        assertTrue(
-            "opening the note reader must clear the workspace focus (search field + IME)",
-            noteEffect.contains("noteReaderWasOpen = true") &&
-                noteEffect.contains("focusManager.clearFocus(force = true)")
-        )
-
-        val pdfEffect = blockAfter(main, "LaunchedEffect(pdfState != null)")
-        assertTrue(
-            "opening the PDF reader must clear the workspace focus (search field + IME)",
-            pdfEffect.contains("pdfReaderWasOpen = true") &&
-                pdfEffect.contains("focusManager.clearFocus(force = true)")
-        )
-    }
-
-    @Test
-    fun readerOverlaysEstablishAnExplicitAccessibilityBoundary() {
-        val main = source("ui/MainScreen.kt")
-
-        assertTrue(
-            "the workspace must leave TalkBack while a reader is painted over it",
-            main.contains("Modifier.clearAndSetSemantics { }")
-        )
-        assertTrue(
-            "the top reader is a semantic traversal group",
-            main.contains("isTraversalGroup = true")
-        )
-        assertTrue(
-            "the reader announces which pane TalkBack entered",
-            main.contains("paneTitle = ReaderOverlayFocusPolicy.paneTitle(kind, strings)")
-        )
-        assertTrue(
-            "both reader overlays must use the shared boundary",
-            main.contains("ReaderOverlayFocusBoundary(\n                kind = ReaderOverlayKind.Note") &&
-                main.contains("ReaderOverlayFocusBoundary(\n                kind = ReaderOverlayKind.Pdf")
-        )
-    }
-
-    @Test
-    fun closingAReaderReturnsFocusToTheTriggerPane() {
-        val main = source("ui/MainScreen.kt")
-
-        assertTrue(
-            "the list pane must be an addressable focus return target",
-            main.contains(".focusRequester(listPaneFocusRequester)")
-        )
-        assertTrue(
-            "returning to the list must focus the pane, not its search text field (IME must stay down)",
-            main.contains(".focusRequester(listPaneFocusRequester)\n                    // Focus the pane container") &&
-                main.contains("\n                    .focusTarget()")
-        )
-        assertTrue(
-            "the detail pane must be an addressable focus return target",
-            main.contains(".focusRequester(detailPaneFocusRequester)")
-        )
-        assertTrue(
-            "returning to the detail pane must focus the pane, not scroll a LazyColumn child",
-            main.contains(".focusRequester(detailPaneFocusRequester)\n                    // Same return contract")
-        )
-        assertTrue(
-            "closing a reader must actually request the recorded pane",
-            main.contains("runCatching { requester.requestFocus() }")
-        )
-        assertTrue(
-            "a note opened from the All-Notes list belongs to the list surface",
-            main.contains(
-                "noteTriggerSurface = ReaderOverlayFocusPolicy.triggerSurface(openedFromList = true)"
+    fun closingWaitsForOtherReadersAndRestoresRowOrPane() {
+        // A transition that was never open does not touch focus.
+        assertEquals(
+            ReaderFocusDecision(false, ReaderFocusAction.None),
+            decideReaderFocusTransition(
+                isOpen = false,
+                wasOpen = false,
+                siblingReaderActive = false,
+                otherReaderOpen = false,
+                hasReturnRow = true,
+                triggerSurface = ReaderTriggerSurface.DetailPane
             )
         )
-        assertTrue(
-            "a note opened from a detail card belongs to the detail surface",
-            main.contains(
-                "noteTriggerSurface = ReaderOverlayFocusPolicy.triggerSurface(openedFromList = false)"
+
+        // A loading placeholder still occupies the reader: keep the recorded open state so the
+        // real transition closes it later.
+        assertEquals(
+            ReaderFocusDecision(true, ReaderFocusAction.None),
+            decideReaderFocusTransition(
+                isOpen = false,
+                wasOpen = true,
+                siblingReaderActive = true,
+                otherReaderOpen = true,
+                hasReturnRow = true,
+                triggerSurface = ReaderTriggerSurface.ListPane
             )
         )
-        assertTrue(
-            "the PDF reader is opened from detail-pane actions",
-            main.contains(
-                "pdfTriggerSurface = ReaderOverlayFocusPolicy.triggerSurface(openedFromList = false)"
+
+        // Another reader still sits above the workspace: consume the flag but do not steal focus.
+        assertEquals(
+            ReaderFocusDecision(false, ReaderFocusAction.None),
+            decideReaderFocusTransition(
+                isOpen = false,
+                wasOpen = true,
+                siblingReaderActive = false,
+                otherReaderOpen = true,
+                hasReturnRow = true,
+                triggerSurface = ReaderTriggerSurface.DetailPane
             )
         )
+
+        // An exact trigger row always wins over the pane fallback.
+        assertEquals(
+            ReaderFocusDecision(false, ReaderFocusAction.ReturnToTriggerRow),
+            decideReaderFocusTransition(
+                isOpen = false,
+                wasOpen = true,
+                siblingReaderActive = false,
+                otherReaderOpen = false,
+                hasReturnRow = true,
+                triggerSurface = ReaderTriggerSurface.ListPane
+            )
+        )
+
+        // Without a recorded row, focus returns to the pane that owned the trigger.
+        for (surface in ReaderTriggerSurface.values()) {
+            assertEquals(
+                ReaderFocusDecision(false, ReaderFocusAction.ReturnToPane(surface)),
+                decideReaderFocusTransition(
+                    isOpen = false,
+                    wasOpen = true,
+                    siblingReaderActive = false,
+                    otherReaderOpen = false,
+                    hasReturnRow = false,
+                    triggerSurface = surface
+                )
+            )
+        }
     }
 }

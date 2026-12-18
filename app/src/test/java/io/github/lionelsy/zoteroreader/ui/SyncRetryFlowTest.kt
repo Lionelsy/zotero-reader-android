@@ -1,43 +1,41 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import io.github.lionelsy.zoteroreader.EnglishTestStrings
+import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.domain.SyncStage
 import io.github.lionelsy.zoteroreader.ui.list.resolveListSyncBanner
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * Locks the "retry the operation that failed" policy and the no-false-success presentation of a
  * cancelled run.
  *
- * The decision itself is [MainViewModel.nextSyncRetryMode], kept pure on purpose so it can run on
- * the JVM. Constructing a real [MainViewModel] needs an Android Application, Room and the whole
- * dependency graph (the instrumented tests are not run by the unit test task), so its inputs are
- * mirrored here:
- *  - the failed-run evidence `progress.errorMessage != null && progress.isFullSync`, and
- *  - the record the sync repository keeps next to the error it persists
- *    (`AppPreferences.lastSyncFailureWasFullRefetch`), the only evidence that survives the
- *    process.
- * The failure snackbar replays what its own run's sentence says, read when the failure is
- * delivered instead of when the snackbar is tapped. That the two persistent entry points hand
- * these exact inputs to the decision is read out of the ViewModel source at the end of this class,
- * together with the wiring of the "discard" action for a "re-fetch everything" that did not
- * complete: such a pull is not finished by a routine sync, so the reminder of it needs a way out.
+ * The decision itself is [MainViewModel.nextSyncRetryMode], reached through the pure Kotlin
+ * [resolveSyncRetryMode] seam that `retryFailedSync()` calls (the ViewModel itself needs an
+ * Android Application, Room and the whole dependency graph). The persisted record next to the
+ * error is read on every emission by [fullRefetchPendingFlow], the failure snackbar reads it
+ * exactly when the failure arrives via [SyncFailureFeedback], and the "discard re-fetch" entry
+ * point's refusals/ordering run through [abandonFullRefetchIfAllowed]. Their Compose/WebView
+ * wiring is driven on a device by `ListAccessibilityUiTest` and the list strip's host.
  */
 class SyncRetryFlowTest {
 
-    /** Mirrors the argument computed in `retryFailedSync()`. */
-    private fun failedProgressIsFullSync(progress: SyncProgress): Boolean =
-        progress.errorMessage != null && progress.isFullSync
-
     /**
-     * Mirrors `retryFailedSync()` feeding [MainViewModel.nextSyncRetryMode].
+     * Feeds [resolveSyncRetryMode], the same production entry `retryFailedSync()` uses.
      * [persistedFailureIsFullRefetch] is what the repository left in the preferences: true only
      * while the persisted error is the error of a "re-fetch everything" that did not complete.
      */
@@ -45,9 +43,9 @@ class SyncRetryFlowTest {
         lastRequestedFullSync: Boolean?,
         progress: SyncProgress,
         persistedFailureIsFullRefetch: Boolean = false
-    ): Boolean = MainViewModel.nextSyncRetryMode(
+    ): Boolean = resolveSyncRetryMode(
         lastRequestedFullSync = lastRequestedFullSync,
-        failedProgressIsFullSync = failedProgressIsFullSync(progress),
+        progress = progress,
         persistedFailureIsFullRefetch = persistedFailureIsFullRefetch
     )
 
@@ -275,63 +273,6 @@ class SyncRetryFlowTest {
     }
 
     // -------------------------------------------------------------------------
-    // The call sites, read out of the ViewModel source (it cannot be built on the JVM)
-    // -------------------------------------------------------------------------
-
-    private fun viewModelSource(): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/ui/MainViewModel.kt")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
-
-    private fun blockBetween(source: String, startMarker: String, endMarker: String): String {
-        val start = source.indexOf(startMarker)
-        assertTrue("missing source marker: $startMarker", start >= 0)
-        val end = source.indexOf(endMarker, start + startMarker.length)
-        assertTrue("missing end marker after $startMarker: $endMarker", end > start)
-        return source.substring(start, end)
-    }
-
-    @Test
-    fun retryFailedSync_handsTheRepositoryRecordToTheDecision() {
-        val retry = blockBetween(
-            viewModelSource(),
-            "    fun retryFailedSync() {",
-            "    fun saveOneDriveConfig("
-        )
-        assertTrue(retry.contains("forceFullSync = nextSyncRetryMode("))
-        assertTrue(
-            "the in-memory evidence mirrored by failedProgressIsFullSync() must be the real argument",
-            retry.contains("failedProgressIsFullSync = progress.errorMessage != null && progress.isFullSync")
-        )
-        assertTrue(
-            "the record the repository keeps next to the persisted error must reach the decision",
-            retry.contains("persistedFailureIsFullRefetch = deps.prefs.lastSyncFailureWasFullRefetch")
-        )
-        // Retry is not allowed to bypass the decision, whatever mode it guesses.
-        assertFalse(retry.contains("forceFullSync = true"))
-    }
-
-    @Test
-    fun clearingTheLibraryForAnAccountSwitch_takesTheRecordWithTheSyncState() {
-        // The repository resets the record itself when a foreign Key is saved (see
-        // ZoteroSyncRepositoryTest); the backup import clears the library from the ViewModel.
-        val drop = blockBetween(
-            viewModelSource(),
-            "    private suspend fun dropPreviousAccountLocalData() {",
-            "    /**\n     * Drops every pointer into the current library"
-        )
-        val wipe = drop.indexOf("libraryDao.clearAllLibraryData()")
-        val record = drop.indexOf("deps.prefs.lastSyncFailureWasFullRefetch = false")
-        assertTrue(wipe >= 0)
-        assertTrue(
-            "the sync state is deleted with the library; its retry record must go too, and only " +
-                "once the rows are gone",
-            record > wipe
-        )
-    }
-
-    // -------------------------------------------------------------------------
     // A "re-fetch everything" that did not complete stays pending until a retry completes it or
     // the user drops it. A routine sync neither finishes it nor clears the reminder.
     // -------------------------------------------------------------------------
@@ -359,108 +300,330 @@ class SyncRetryFlowTest {
     }
 
     @Test
-    fun fullRefetchPending_readsTheErrorAndTheRecordTogether_wheneverEitherChanges() {
-        // The error is a Room row and the record a preference, written one after the other
-        // (row first). Reading the record on either change is what keeps the two halves together.
-        val flow = blockBetween(
-            viewModelSource(),
-            "    val fullRefetchPending: StateFlow<Boolean> = combine(syncStateUpdates, syncRunning)",
-            "    // One SQL snapshot instead of five independent COUNT flows"
+    fun fullRefetchPendingReadsErrorAndRecordOnEveryEmission() = runTest {
+        val state = MutableStateFlow<SyncStateEntity?>(
+            SyncStateEntity(lastError = "重新拉取尚未完成，重试会从头开始：请稍后重试")
         )
-        assertTrue(flow.contains("isFullRefetchPending("))
-        assertTrue(flow.contains("persistedError = state?.lastError"))
-        assertTrue(
-            flow.contains("persistedFailureIsFullRefetch = deps.prefs.lastSyncFailureWasFullRefetch")
+        val running = MutableStateFlow(false)
+        var record = false
+        var reads = 0
+        val pending = fullRefetchPendingFlow(
+            syncStateUpdates = state,
+            syncRunning = running,
+            persistedFailureIsFullRefetch = {
+                reads++
+                record
+            }
         )
+        val values = mutableListOf<Boolean>()
+        backgroundScope.launch { pending.collect { values += it } }
+        runCurrent()
+        assertTrue("the combined flow emitted its initial value", values.isNotEmpty())
+        assertEquals(false, values.last())
+        val afterInitial = reads
+        assertTrue("the record is read for the initial emission", afterInitial >= 1)
+
+        // A new sync-state row (the repository writes the row first) re-reads the record.
+        record = true
+        state.value = SyncStateEntity(
+            lastError = "重新拉取尚未完成，重试会从头开始：请稍后重试",
+            lastSyncTimestamp = 1L
+        )
+        runCurrent()
+        assertEquals(true, values.last())
+        assertTrue("a sync-state change must re-read the record", reads > afterInitial)
+
+        // A running-flag change re-reads the record too.
+        val beforeRunning = reads
+        running.value = true
+        runCurrent()
+        assertEquals(true, values.last())
+        assertTrue("a running-state change must re-read the record", reads > beforeRunning)
+
+        // Dropping the error row clears the pending state even with the record still set.
+        state.value = SyncStateEntity(lastError = null, lastSyncTimestamp = 2L)
+        runCurrent()
+        assertEquals(false, values.last())
+
+        // A blank error never counts as pending.
+        record = true
+        state.value = SyncStateEntity(lastError = "   ", lastSyncTimestamp = 3L)
+        runCurrent()
+        assertEquals(false, values.last())
     }
 
     @Test
-    fun failureSnackbar_replaysWhatItsOwnSentenceSays_readWhenTheFailureArrives() {
-        val start = viewModelSource()
-        val sync = blockBetween(
-            start,
-            "    fun syncLibrary(forceFullSync: Boolean = false) {",
-            "    /**\n     * Retry the sync operation that failed"
+    fun syncFailureFeedbackReadsRecordOnlyWhenFailureArrivesAndCapturesRetryMode() {
+        var reads = 0
+        var record = false
+        val feedback = SyncFailureFeedback(
+            forceFullSync = false,
+            readPersistedFailureIsFullRefetch = {
+                reads++
+                record
+            },
+            fallbackMessage = { "fallback message" },
+            retryLabel = { "Retry" }
         )
-        // A run has one mode of its own. The only other thing its sentence may promise is the
-        // replay of a full pull an earlier run left pending, and the record says so.
-        assertTrue(
-            sync.contains(
-                "val replayAsFullRefetch = forceFullSync || deps.prefs.lastSyncFailureWasFullRefetch"
+        assertEquals("constructing the feedback must not read the record", 0, reads)
+
+        val retried = mutableListOf<Boolean>()
+        val snackbar = feedback.onFailure(IllegalStateException("network down")) {
+            retried += it
+        }
+        assertEquals("the failure reads the record exactly once", 1, reads)
+        assertEquals("network down", snackbar.message)
+        assertEquals("Retry", snackbar.actionLabel)
+
+        // The action replays the mode captured when the failure arrived, not a later record.
+        record = true
+        snackbar.action()
+        assertEquals(listOf(false), retried)
+        assertEquals("tapping the action must not read the record", 1, reads)
+
+        // Full-pull runs replay full even with a blank message falling back to the generic line.
+        val forced = SyncFailureFeedback(
+            forceFullSync = true,
+            readPersistedFailureIsFullRefetch = { error("a forced run needs no record") },
+            fallbackMessage = { "fallback message" },
+            retryLabel = { "Retry" }
+        )
+        val forcedRetried = mutableListOf<Boolean>()
+        val forcedSnackbar = forced.onFailure(RuntimeException("   ")) { forcedRetried += it }
+        assertEquals("fallback message", forcedSnackbar.message)
+        assertEquals("Retry", forcedSnackbar.actionLabel)
+        forcedSnackbar.action()
+        assertEquals(listOf(true), forcedRetried)
+    }
+
+    @Test
+    fun handleSyncRunResultSkipsStaleAndCancellationAndEmitsFailureAfterOnFailure() {
+        val events = mutableListOf<String>()
+        var reads = 0
+        var record = true
+        val feedback = SyncFailureFeedback(
+            forceFullSync = false,
+            readPersistedFailureIsFullRefetch = {
+                reads++
+                events += "read"
+                record
+            },
+            fallbackMessage = { "fallback" },
+            retryLabel = { "Retry" }
+        )
+        var stale = false
+        var successes = 0
+        val emitted = mutableListOf<SyncFailureSnackbarUi>()
+        val retried = mutableListOf<Boolean>()
+
+        handleSyncRunResult(
+            result = Result.success(Unit),
+            isStaleEpoch = { stale },
+            onSuccess = { successes++ },
+            failureFeedback = feedback,
+            emitFailure = {
+                events += "emit"
+                emitted += it
+            },
+            retry = { retried += it }
+        )
+        assertEquals(1, successes)
+        assertTrue(emitted.isEmpty())
+        assertEquals(0, reads)
+
+        stale = true
+        handleSyncRunResult(
+            result = Result.success(Unit),
+            isStaleEpoch = { stale },
+            onSuccess = { successes++ },
+            failureFeedback = feedback,
+            emitFailure = {
+                events += "emit"
+                emitted += it
+            },
+            retry = { retried += it }
+        )
+        handleSyncRunResult(
+            result = Result.failure(IllegalStateException("stale failure")),
+            isStaleEpoch = { stale },
+            onSuccess = { successes++ },
+            failureFeedback = feedback,
+            emitFailure = {
+                events += "emit"
+                emitted += it
+            },
+            retry = { retried += it }
+        )
+        assertEquals("stale runs are dropped", 1, successes)
+        assertTrue(emitted.isEmpty())
+        assertEquals("a stale failure does not read the record", 0, reads)
+
+        stale = false
+        handleSyncRunResult(
+            result = Result.failure(CancellationException("cancelled")),
+            isStaleEpoch = { stale },
+            onSuccess = { successes++ },
+            failureFeedback = feedback,
+            emitFailure = {
+                events += "emit"
+                emitted += it
+            },
+            retry = { retried += it }
+        )
+        assertTrue(emitted.isEmpty())
+        assertEquals("a cancellation is not a failure", 0, reads)
+
+        handleSyncRunResult(
+            result = Result.failure(IllegalStateException("network down")),
+            isStaleEpoch = { stale },
+            onSuccess = { successes++ },
+            failureFeedback = feedback,
+            emitFailure = {
+                events += "emit"
+                emitted += it
+            },
+            retry = { retried += it }
+        )
+        assertEquals("the fresh failure reads the record once", 1, reads)
+        assertEquals(
+            "the feedback is built (record read) before the snackbar is emitted",
+            listOf("read", "emit"),
+            events
+        )
+        assertEquals(1, emitted.size)
+        assertEquals("network down", emitted.single().message)
+        assertEquals("Retry", emitted.single().actionLabel)
+
+        record = false
+        emitted.single().action()
+        assertEquals("the emitted action replays the mode captured at failure time", listOf(true), retried)
+    }
+
+    @Test
+    fun abandonFullRefetchOrchestrationRefusesBeforeLaunchAndConfirmsOnlyDroppedFreshPull() = runTest {
+        val events = mutableListOf<String>()
+        var busy = false
+        var running = false
+        var epochValue = 7L
+        var dropped = true
+        var stale = false
+        var writerName: String? = null
+        var writerBlock: (suspend () -> Unit)? = null
+        val snackbars = mutableListOf<String>()
+
+        fun run() {
+            abandonFullRefetchIfAllowed(
+                rejectWhileBusy = {
+                    events += "reject"
+                    busy
+                },
+                isSyncRunning = {
+                    events += "running"
+                    running
+                },
+                currentEpoch = {
+                    events += "epoch"
+                    epochValue
+                },
+                launchWriter = { name, block ->
+                    events += "launch"
+                    writerName = name
+                    writerBlock = block
+                },
+                abandonPendingFullRefetch = {
+                    events += "abandon"
+                    dropped
+                },
+                isStaleEpoch = { startedEpoch ->
+                    events += "stale:$startedEpoch"
+                    stale
+                },
+                strings = ResourceFileAppStrings(),
+                emitSnackbar = { message ->
+                    events += "snackbar"
+                    snackbars += message
+                }
             )
-        )
-        assertTrue(sync.contains("action = { syncLibrary(forceFullSync = replayAsFullRefetch) }"))
-        // The lambda captures the value; the preference itself is not read at tap time.
-        val action = sync.indexOf("action = { syncLibrary(forceFullSync = replayAsFullRefetch) }")
-        assertFalse(sync.indexOf("deps.prefs.lastSyncFailureWasFullRefetch", action) >= 0)
-        // A snackbar has to be on screen for the tap to exist: the action is only built after
-        // the run reported its failure.
-        val read = sync.indexOf("val replayAsFullRefetch = ")
-        assertTrue(read > sync.indexOf("}.onFailure { error ->"))
-    }
-
-    @Test
-    fun abandonFullRefetch_isRefusedWhileClearingOrSyncing_andConfirmsOnlyWhatWasDropped() {
-        val abandon = blockBetween(
-            viewModelSource(),
-            "    fun abandonFullRefetch() {",
-            "    fun saveOneDriveConfig("
-        )
-        val refuseClearing = abandon.indexOf("if (rejectWhileBusy()) return")
-        val refuseRunning = abandon.indexOf("if (syncProgress.value.isRunning) return")
-        val launch = abandon.indexOf("launchClearableWriter(name = \"full-refetch-abandon\") {")
-        assertTrue(refuseClearing >= 0)
-        assertTrue(refuseRunning > refuseClearing)
-        // Both refusals come before any writer is started, and the writer is one clear-all stops
-        // and waits for before wiping.
-        assertTrue(launch > refuseRunning)
-        // The repository decides whether anything was dropped; the snackbar follows its answer.
-        val dropped = abandon.indexOf("val dropped = deps.zoteroSync.abandonPendingFullRefetch()")
-        val gate = abandon.indexOf("if (!dropped || isStaleClearEpoch(startedEpoch)) return@launchClearableWriter")
-        val snackbar = abandon.indexOf("R.string.viewmodel_sync_full_refetch_abandoned")
-        assertTrue(dropped >= 0)
-        assertTrue(gate > dropped)
-        assertTrue("nothing dropped, nothing confirmed", snackbar > gate)
-        // The confirmation names the way back, by the Settings action that starts a full pull.
-        assertTrue(abandon.contains("deps.strings[R.string.settings_sync_full_again]"))
-    }
-
-    @Test
-    fun theListPaneOffersDroppingThePull_onlyWhileOneIsPending() {
-        fun source(relativePath: String): String {
-            val file = File("src/main/java/io/github/lionelsy/zoteroreader/$relativePath")
-            assertTrue("missing source file: ${file.absolutePath}", file.exists())
-            return file.readText().replace("\r\n", "\n")
         }
 
-        val screen = source("ui/MainScreen.kt")
+        // Busy (clear-all/config-backup): refuse before checking the sync state or a writer.
+        busy = true
+        run()
+        assertEquals(listOf("reject"), events)
+        assertNull(writerBlock)
+
+        // A running sync also refuses before any epoch read or writer launch.
+        events.clear()
+        busy = false
+        running = true
+        run()
+        assertEquals(listOf("reject", "running"), events)
+        assertNull(writerBlock)
+
+        // Allowed: epoch is captured, then the named clearable writer is launched.
+        events.clear()
+        running = false
+        dropped = true
+        stale = false
+        run()
+        assertEquals(listOf("reject", "running", "epoch", "launch"), events)
+        assertEquals("full-refetch-abandon", writerName)
+        val allowedWriter = requireNotNull(writerBlock)
+
+        // The repository reports dropped and the epoch is fresh: confirm with the Settings action.
+        allowedWriter()
+        assertEquals(
+            listOf("reject", "running", "epoch", "launch", "abandon", "stale:7", "snackbar"),
+            events
+        )
+        val chinese = ResourceFileAppStrings()
+        assertEquals(
+            chinese.format(
+                R.string.viewmodel_sync_full_refetch_abandoned,
+                chinese[R.string.settings_sync_full_again]
+            ),
+            snackbars.single()
+        )
+        val english = EnglishTestStrings()
         assertTrue(
-            screen.contains(
-                "onAbandonSync = if (fullRefetchPending) viewModel::abandonFullRefetch else null"
-            )
+            "the confirmation names the Settings full-pull action",
+            abandonFullRefetchConfirmation(english)
+                .contains(english[R.string.settings_sync_full_again])
         )
-        val pane = source("ui/list/ItemListPane.kt")
-        val strip = blockBetween(
-            pane,
-            "private fun SyncErrorStrip(",
-            "/** Text action of a strip under the list's top bar"
-        )
-        assertTrue(
-            "Every other error keeps the single-row layout",
-            strip.contains("onAbandon: (() -> Unit)? = null") && strip.contains("if (onAbandon == null) {")
-        )
-        assertTrue(strip.contains("R.string.sidebar_list_action_abandon_refetch"))
-        // Both actions are offered, and "Retry" stays last as the primary one. It is named
-        // twice in the strip (once per layout); the one meant here follows the discard label.
-        val discard = strip.indexOf("R.string.sidebar_list_action_abandon_refetch")
-        val retry = strip.indexOf("R.string.sidebar_list_action_retry", discard)
-        assertTrue(discard >= 0 && retry > discard)
-        // Two labels can outgrow a narrow list pane at a large font scale; they wrap, they are
-        // never squeezed.
-        assertTrue(strip.contains("FlowRow("))
-        assertFalse(strip.contains("SyncErrorStrip(message = persistedError, onRetry = onRetrySync)"))
-        assertTrue(
-            pane.contains("SyncErrorStrip(message = persistedError, onRetry = onRetrySync, onAbandon = onAbandonSync)")
-        )
+
+        // Nothing dropped: no stale check and no confirmation.
+        events.clear()
+        snackbars.clear()
+        dropped = false
+        stale = false
+        run()
+        events.clear()
+        writerBlock!!.invoke()
+        assertEquals(listOf("abandon"), events)
+        assertTrue(snackbars.isEmpty())
+
+        // Stale epoch: the repository dropped a pull of a library that was already wiped; no
+        // confirmation.
+        events.clear()
+        dropped = true
+        stale = true
+        run()
+        events.clear()
+        writerBlock!!.invoke()
+        assertEquals(listOf("abandon", "stale:7"), events)
+        assertTrue(snackbars.isEmpty())
+    }
+
+    @Test
+    fun abandonActionOnlyOfferedWhileFullRefetchPending() {
+        var abandoned = 0
+        val onAbandon: () -> Unit = { abandoned++ }
+
+        assertNull(syncAbandonAction(fullRefetchPending = false, onAbandon = onAbandon))
+
+        val offered = syncAbandonAction(fullRefetchPending = true, onAbandon = onAbandon)
+        assertSame(onAbandon, offered)
+        offered!!.invoke()
+        assertEquals(1, abandoned)
     }
 }

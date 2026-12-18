@@ -1,0 +1,316 @@
+package io.github.lionelsy.zoteroreader.ui
+
+import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isPopup
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performClick
+import androidx.lifecycle.viewModelScope
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.ResourceAppStrings
+import io.github.lionelsy.zoteroreader.ZoteroOdApplication
+import io.github.lionelsy.zoteroreader.data.db.AppDatabase
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.ItemEntity
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.domain.AppDependencies
+import io.github.lionelsy.zoteroreader.domain.CacheStats
+import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
+import io.github.lionelsy.zoteroreader.domain.PdfCacheService
+import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.util.Locale
+
+/**
+ * Drives the real [MainViewModel], the in-memory database and the real [MainScreen] for the
+ * PDF reader wiring that the old source checks only read from text:
+ *
+ * - a page change persists the attachment's page progress and leaves `items.lastReadAt` alone, so
+ *   flipping pages never rewrites the list-level timestamp;
+ * - a failed in-reader attachment switch publishes the target key in `failedPdfSwitchKeys`, and
+ *   MainScreen forwards that set to the reader so the PDF picker marks the failed row.
+ */
+@RunWith(AndroidJUnit4::class)
+class PdfReaderWiringInstrumentedTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val app: ZoteroOdApplication =
+        ApplicationProvider.getApplicationContext<ZoteroOdApplication>()
+
+    private class FakePdfFileService(
+        private val results: Map<String, Result<File>>
+    ) : OneDriveFileService {
+        override val downloadStates: StateFlow<Map<String, DownloadState>> =
+            MutableStateFlow(emptyMap())
+
+        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
+            results[attachment.key] ?: Result.failure(
+                IOException("no fake file for ${attachment.key}")
+            )
+
+        override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
+            ensureCachedAttachment(attachment)
+
+        override fun cancelDownload(attachmentKey: String) = Unit
+    }
+
+    private class EmptyPdfCache : PdfCacheService {
+        override suspend fun getCacheStats(): CacheStats = CacheStats()
+        override suspend fun evictIfNeeded(): Int = 0
+        override suspend fun removeAttachmentCache(attachmentKey: String): Boolean = false
+        override suspend fun clearAllCache(): Int = 0
+        override suspend fun prefetchCollection(
+            collectionKey: String,
+            includeSubcollections: Boolean,
+            onProgress: (completed: Int, total: Int) -> Unit
+        ): Result<Int> = Result.success(0)
+    }
+
+    private class TestDependencies(
+        private val app: ZoteroOdApplication,
+        override val database: AppDatabase,
+        override val prefs: AppPreferences,
+        override val strings: ResourceAppStrings,
+        override val oneDriveFiles: OneDriveFileService,
+        override val pdfCache: PdfCacheService
+    ) : AppDependencies by app
+
+    private fun onePagePdf(label: String): ByteArray {
+        val content = "BT /F1 12 Tf 20 100 Td ($label) Tj ET"
+        val objects = listOf(
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] " +
+                "/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+            "<< /Length ${content.length} >>\nstream\n$content\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+        )
+        val out = ByteArrayOutputStream()
+        out.write("%PDF-1.4\n".toByteArray(Charsets.US_ASCII))
+        val offsets = IntArray(objects.size)
+        objects.forEachIndexed { index, body ->
+            offsets[index] = out.size()
+            out.write("${index + 1} 0 obj\n$body\nendobj\n".toByteArray(Charsets.US_ASCII))
+        }
+        val xrefOffset = out.size()
+        out.write("xref\n0 ${objects.size + 1}\n".toByteArray(Charsets.US_ASCII))
+        out.write("0000000000 65535 f \n".toByteArray(Charsets.US_ASCII))
+        offsets.forEach { offset ->
+            out.write(
+                String.format(Locale.US, "%010d 00000 n \n", offset)
+                    .toByteArray(Charsets.US_ASCII)
+            )
+        }
+        val trailer = "trailer\n<< /Size ${objects.size + 1} /Root 1 0 R >>\n" +
+            "startxref\n$xrefOffset\n%%EOF\n"
+        out.write(trailer.toByteArray(Charsets.US_ASCII))
+        return out.toByteArray()
+    }
+
+    private fun testPrefs(strings: ResourceAppStrings): AppPreferences =
+        AppPreferences.createForTesting(
+            generalStore = InMemoryGeneralPrefsStore(),
+            strings = strings
+        ).apply {
+            oneDriveRefreshToken = "refresh-token-of-the-test"
+        }
+
+    @Test
+    fun pageChangesPersistAttachmentProgressWithoutRewritingTheItemLastReadTimestamp() =
+        runBlocking {
+            val db = AppDatabase.createInMemory(app)
+            val strings = ResourceAppStrings(app.resources)
+            val prefs = testPrefs(strings)
+            val pdfFile = File(app.cacheDir, "page-progress-${System.nanoTime()}.pdf").apply {
+                writeBytes(onePagePdf("Page progress"))
+            }
+            val itemKey = "PAGE_ITEM"
+            val attachmentKey = "PAGE_ATT"
+            val item = ItemEntity(
+                key = itemKey,
+                itemType = "journalArticle",
+                title = "Page progress"
+            )
+            val attachment = AttachmentEntity(
+                key = attachmentKey,
+                parentItemKey = itemKey,
+                filename = "Paper.pdf",
+                contentType = "application/pdf",
+                lastReadPage = 2,
+                totalPages = 10
+            )
+            val dao = db.libraryDao()
+            dao.upsertItems(listOf(item))
+            dao.upsertAttachments(listOf(attachment))
+            val files = FakePdfFileService(mapOf(attachmentKey to Result.success(pdfFile)))
+            val viewModel = MainViewModel(
+                TestDependencies(
+                    app = app,
+                    database = db,
+                    prefs = prefs,
+                    strings = strings,
+                    oneDriveFiles = files,
+                    pdfCache = EmptyPdfCache()
+                ),
+                app
+            )
+            try {
+                viewModel.selectItem(itemKey)
+                viewModel.openAttachmentInReader(item, attachment, listOf(attachment))
+                withTimeout(10_000L) { viewModel.openPdfState.filterNotNull().first() }
+                val opened = dao.getItemsByKeys(listOf(itemKey)).single()
+                assertTrue("opening the PDF records the read mark", opened.isRead)
+                assertTrue("opening stamps items.lastReadAt", opened.lastReadAt > 0L)
+                val openedLastReadAt = opened.lastReadAt
+
+                delay(50L)
+                viewModel.onPdfPageChanged(attachmentKey, pageIndex = 7, totalPages = 20)
+                withTimeout(10_000L) {
+                    while (true) {
+                        val row = dao.getAttachmentByKey(attachmentKey)
+                        if (row?.lastReadPage == 7 && row.totalPages == 20) break
+                        delay(10L)
+                    }
+                }
+                // Give any stray write from the page-change path time to land before asserting.
+                delay(250L)
+
+                val afterPage = requireNotNull(dao.getAttachmentByKey(attachmentKey))
+                assertEquals(7, afterPage.lastReadPage)
+                assertEquals(20, afterPage.totalPages)
+                val afterItem = dao.getItemsByKeys(listOf(itemKey)).single()
+                assertEquals(
+                    "a page change must persist only attachment progress, never items.lastReadAt",
+                    openedLastReadAt,
+                    afterItem.lastReadAt
+                )
+                assertEquals(opened.isRead, afterItem.isRead)
+            } finally {
+                viewModel.viewModelScope.cancel()
+                db.close()
+                pdfFile.delete()
+            }
+        }
+
+    @Test
+    fun aFailedAttachmentSwitchIsPublishedAndReachesThePdfPicker() {
+        val db = AppDatabase.createInMemory(app)
+        val strings = ResourceAppStrings(app.resources)
+        val prefs = testPrefs(strings)
+        val pdfFile = File(app.cacheDir, "switch-wiring-${System.nanoTime()}.pdf").apply {
+            writeBytes(onePagePdf("Switch wiring"))
+        }
+        val itemKey = "SWITCH_ITEM"
+        val sourceKey = "SWITCH_SOURCE"
+        val targetKey = "SWITCH_TARGET"
+        val item = ItemEntity(
+            key = itemKey,
+            itemType = "journalArticle",
+            title = "Switch wiring"
+        )
+        val source = AttachmentEntity(
+            key = sourceKey,
+            parentItemKey = itemKey,
+            filename = "Original.pdf",
+            contentType = "application/pdf",
+            lastReadPage = 0,
+            totalPages = 1
+        )
+        val target = AttachmentEntity(
+            key = targetKey,
+            parentItemKey = itemKey,
+            filename = "Supplement.pdf",
+            contentType = "application/pdf",
+            lastReadPage = 0,
+            totalPages = 1
+        )
+        val files = FakePdfFileService(
+            mapOf(
+                sourceKey to Result.success(pdfFile),
+                targetKey to Result.failure(IOException("target download failed"))
+            )
+        )
+        val viewModel = MainViewModel(
+            TestDependencies(
+                app = app,
+                database = db,
+                prefs = prefs,
+                strings = strings,
+                oneDriveFiles = files,
+                pdfCache = EmptyPdfCache()
+            ),
+            app
+        )
+        try {
+            runBlocking {
+                db.libraryDao().upsertItems(listOf(item))
+                db.libraryDao().upsertAttachments(listOf(source, target))
+            }
+            composeRule.setContent {
+                ZoteroStudyTheme(darkTheme = false) {
+                    MainScreen(
+                        viewModel = viewModel,
+                        windowWidthSizeClass = WindowWidthSizeClass.Compact
+                    )
+                }
+            }
+            composeRule.waitForIdle()
+            composeRule.runOnIdle {
+                viewModel.selectItem(itemKey)
+                viewModel.openAttachmentInReader(item, source, listOf(source, target))
+            }
+            composeRule.waitUntil(10_000) { viewModel.openPdfState.value != null }
+            composeRule.waitForIdle()
+
+            val moreActions = app.getString(R.string.reader_pdf_viewer_more_actions)
+            composeRule.waitUntil(10_000) {
+                composeRule.onAllNodesWithContentDescription(moreActions)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+
+            composeRule.runOnIdle { viewModel.switchPdfAttachmentInReader(target, 0) }
+            composeRule.waitUntil(10_000) {
+                viewModel.failedPdfSwitchKeys.value.contains(targetKey)
+            }
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithContentDescription(moreActions).performClick()
+            composeRule.waitForIdle()
+            val failedStatus = app.getString(R.string.reader_pdf_picker_status_failed)
+            composeRule.onNode(hasText(target.filename) and hasAnyAncestor(isPopup()))
+                .assertIsDisplayed()
+            composeRule.onNode(hasText(failedStatus) and hasAnyAncestor(isPopup()))
+                .assertIsDisplayed()
+        } finally {
+            viewModel.viewModelScope.cancel()
+            db.close()
+            pdfFile.delete()
+        }
+    }
+}

@@ -5,7 +5,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * JVM regression tests for the reader's split-notes selection memory and the width-gated
@@ -17,7 +16,8 @@ import java.io.File
  * user's choice instead of merely suspending it while the window was too narrow.
  *
  * [PdfSplitNoteSelections] and [PdfSplitLayoutPolicy] are plain Kotlin, so these are ordinary
- * JVM tests. The final source contract pins the Compose wiring that the pure tests cannot see.
+ * JVM tests. The Compose wiring that carries the preference and the remembered selection across
+ * pane rebuilds and recreation is covered by the rendered `PdfSplitPaneStateUiTest`.
  */
 class PdfSplitPaneStateTest {
 
@@ -252,66 +252,26 @@ class PdfSplitPaneStateTest {
     }
 
     @Test
-    fun viewerScopesSelectionToTheParentItemAndSavesTheSpreadPreference() {
-        val viewer = File("src/main/java/io/github/lionelsy/zoteroreader/ui/pdf/PdfViewerScreen.kt")
-        assertTrue("missing PdfViewerScreen.kt", viewer.exists())
-        val source = viewer.readText().replace("\r\n", "\n")
-
-        assertTrue(
-            "the note memory must be scoped to the parent item, not just the attachment",
-            source.contains("val splitNoteItemKey = currentAttachment.parentItemKey")
+    fun splitNoteScopeKey_usesParentItemAndFallsBackToAttachmentKey() {
+        assertEquals(
+            "notes belong to the parent item, so every attachment shares one scope",
+            "PARENT_ITEM",
+            PdfSplitLayoutPolicy.splitNoteScopeKey("PARENT_ITEM", "ATTACHMENT_A")
         )
-        assertTrue(
-            "an attachment without a parent must still get a stable scope",
-            source.contains("?: currentAttachment.key")
+        assertEquals(
+            "an attachment without a parent falls back to its own key",
+            "ATTACHMENT_A",
+            PdfSplitLayoutPolicy.splitNoteScopeKey(null, "ATTACHMENT_A")
         )
-        assertTrue(
-            "the spread preference must survive recreation",
-            source.contains("var isTwoPageSpread by rememberSaveable")
+        assertEquals(
+            "a blank parent key falls back to the attachment key",
+            "ATTACHMENT_A",
+            PdfSplitLayoutPolicy.splitNoteScopeKey("", "ATTACHMENT_A")
         )
-        assertTrue(
-            "the toggle must be gated by the width policy",
-            source.contains("val canUseTwoPageSpread = PdfSplitLayoutPolicy.twoPageSpreadAvailable")
-        )
-        assertTrue(
-            "the top-bar entry must only offer the toggle when the width allows it",
-            source.contains("if (canUseTwoPageSpread && !topBarLayout.inlineModeToggles)")
-        )
-        assertTrue(
-            "turning two-page on must save the user's choice",
-            source.contains("isTwoPageSpread = next")
-        )
-    }
-
-    @Test
-    fun viewerWiresTheRememberedSelectionAndWidthPolicy() {
-        val viewer = File("src/main/java/io/github/lionelsy/zoteroreader/ui/pdf/PdfViewerScreen.kt")
-        assertTrue("missing PdfViewerScreen.kt", viewer.exists())
-        val source = viewer.readText().replace("\r\n", "\n")
-
-        assertTrue(
-            "the selection memory must be saveable across recreation",
-            source.contains("rememberSaveable(stateSaver = PdfSplitNoteSelectionsSaver)")
-        )
-        assertTrue(
-            "the pane must receive the restored key instead of owning fresh state",
-            source.contains("selectedNoteKey = selectedSplitNoteKey")
-        )
-        assertTrue(
-            "a rebuilt pane must resolve the remembered note against the live list",
-            source.contains("splitNoteSelections.restore(")
-        )
-        assertFalse(
-            "the old note-list-keyed local state must stay deleted",
-            source.contains("var selectedNoteKey by remember(activeNotes)")
-        )
-        assertTrue(
-            "two-page mode must be resolved from the window width",
-            source.contains("PdfSplitLayoutPolicy.effectiveTwoPageSpread(")
-        )
-        assertFalse(
-            "folding/toggling must not erase the saved two-page choice",
-            source.contains("isTwoPageSpread = false")
+        assertEquals(
+            "a whitespace-only parent key falls back to the attachment key",
+            "ATTACHMENT_A",
+            PdfSplitLayoutPolicy.splitNoteScopeKey("   ", "ATTACHMENT_A")
         )
     }
 
@@ -351,20 +311,5 @@ class PdfSplitPaneStateTest {
         assertEquals(0, PdfSplitLayoutPolicy.maxRowIndex(true, 0))
         assertEquals(3, PdfSplitLayoutPolicy.maxRowIndex(true, 7))
         assertEquals(6, PdfSplitLayoutPolicy.maxRowIndex(false, 7))
-    }
-
-    @Test
-    fun modeSwitchUsesTheRowNotTheAlreadyConvertedPage() {
-        val source = File("src/main/java/io/github/lionelsy/zoteroreader/ui/pdf/PdfViewerScreen.kt")
-            .readText()
-            .replace("\r\n", "\n")
-        assertTrue(
-            "the mode switch must convert the pre-switch row, not currentPageIndex",
-            source.contains("previousRowIndex = centeredRowIndex")
-        )
-        assertFalse(
-            "the removed page cache converted an already-converted page index",
-            source.contains("lastSavedPageForModeSwitch")
-        )
     }
 }

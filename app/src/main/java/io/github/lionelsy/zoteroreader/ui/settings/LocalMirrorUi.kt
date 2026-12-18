@@ -4,6 +4,9 @@ import androidx.annotation.StringRes
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** Visual tone of the Settings local-folder status banner. */
 internal enum class LocalMirrorBannerTone { SUCCESS, WARNING, NEUTRAL }
@@ -60,6 +63,28 @@ internal fun localFolderRowTitle(badge: String, strings: AppStrings): String =
 /** The row starts expanded only when a folder is already configured. */
 internal fun localMirrorRowStartsExpanded(localMirrorPath: String): Boolean =
     localMirrorPath.isNotBlank()
+
+/** Status shown before the readability probe has run. */
+internal fun localMirrorInitialStatus(localMirrorPath: String): LocalMirrorStatus =
+    if (localMirrorPath.isBlank()) {
+        LocalMirrorStatus.Disabled
+    } else {
+        LocalMirrorStatus.Checking
+    }
+
+/**
+ * Probes the configured local folder on [ioDispatcher]. A blank path is disabled without touching
+ * the filesystem; a configured path runs the real readability probe off the main thread.
+ */
+internal suspend fun loadLocalMirrorStatus(
+    localMirrorPath: String,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    probe: suspend (String) -> LocalMirrorStatus
+): LocalMirrorStatus = if (localMirrorPath.isBlank()) {
+    LocalMirrorStatus.Disabled
+} else {
+    withContext(ioDispatcher) { probe(localMirrorPath) }
+}
 
 /** What the folder-picker result does: apply a picked tree, hint at Settings, or keep the old one. */
 internal sealed interface LocalFolderPickerResult {

@@ -825,6 +825,176 @@ class PdfReaderLogicTest {
     }
 
     @Test
+    fun planPdfViewerAttachmentSwitch_plainSwitchUsesTargetLastReadPageAndClearsTransfer() {
+        val renderer = Any()
+        val current = pdfAttachment("CURRENT")
+        val target = pdfAttachment("TARGET").copy(lastReadPage = 4)
+        val plan = planPdfViewerAttachmentSwitch(
+            current = current,
+            target = target,
+            candidates = listOf(current, target),
+            manualPair = null,
+            currentPageIndex = 3,
+            pageCount = 10,
+            activeRenderer = renderer,
+            settledRenderer = renderer
+        )
+
+        assertEquals(4, plan.switchPage.targetPageIndex)
+        assertFalse("an unrelated PDF must not transfer the reading page", plan.switchPage.transfersPage)
+        assertNull(plan.pendingPageTransfer)
+
+        val negativeSaved = planPdfViewerAttachmentSwitch(
+            current = current,
+            target = target.copy(lastReadPage = -3),
+            candidates = listOf(current, target),
+            manualPair = null,
+            currentPageIndex = 3,
+            pageCount = 10,
+            activeRenderer = renderer,
+            settledRenderer = renderer
+        )
+        assertEquals(0, negativeSaved.switchPage.targetPageIndex)
+        assertFalse(negativeSaved.switchPage.transfersPage)
+        assertNull(negativeSaved.pendingPageTransfer)
+    }
+
+    @Test
+    fun planPdfViewerAttachmentSwitch_bilingualDifferenceAloneDoesNotTransferWhenAnotherPdfExists() {
+        val renderer = Any()
+        val current = pdfAttachment("CURRENT", filename = "paper.pdf")
+        val translated = pdfAttachment("TRANS", filename = "paper_zh-CN_dual.pdf")
+        val extraOrdinary = pdfAttachment("EXTRA", filename = "paper_scan.pdf")
+        val candidates = listOf(current, translated, extraOrdinary)
+
+        assertFalse(
+            "two ordinary PDFs mean no proven pair, regardless of filename differences",
+            resolveBilingualTargets(current, candidates).canToggle
+        )
+        val plan = planPdfViewerAttachmentSwitch(
+            current = current,
+            target = translated.copy(lastReadPage = 6),
+            candidates = candidates,
+            manualPair = null,
+            currentPageIndex = 3,
+            pageCount = 10,
+            activeRenderer = renderer,
+            settledRenderer = renderer
+        )
+
+        assertEquals(6, plan.switchPage.targetPageIndex)
+        assertFalse(plan.switchPage.transfersPage)
+        assertNull(plan.pendingPageTransfer)
+    }
+
+    @Test
+    fun planPdfViewerAttachmentSwitch_provenAndManualPairTransferWithPendingState() {
+        val renderer = Any()
+
+        val original = pdfAttachment("ORIG", filename = "paper.pdf")
+        val bilingual = pdfAttachment("BI", filename = "paper_zh-CN_dual.pdf")
+        val automatic = planPdfViewerAttachmentSwitch(
+            current = original,
+            target = bilingual.copy(lastReadPage = 9),
+            candidates = listOf(original, bilingual),
+            manualPair = null,
+            currentPageIndex = 3,
+            pageCount = 10,
+            activeRenderer = renderer,
+            settledRenderer = renderer
+        )
+        assertTrue(automatic.switchPage.transfersPage)
+        assertEquals(3, automatic.switchPage.targetPageIndex)
+        assertEquals(
+            PageTransferState(
+                targetAttachmentKey = "BI",
+                sourcePageIndex = 3,
+                sourceTotalPages = 10
+            ),
+            automatic.pendingPageTransfer
+        )
+
+        val manualOriginal = pdfAttachment("M_ORIG", filename = "alpha.pdf", parentItemKey = "ITEM")
+        val manualTrans = pdfAttachment("M_TRANS", filename = "beta.pdf", parentItemKey = "ITEM")
+        val third = pdfAttachment("THIRD", filename = "gamma.pdf", parentItemKey = "ITEM")
+        val manualCandidates = listOf(manualOriginal, manualTrans, third)
+        val pair = manualPair(
+            itemKey = "ITEM",
+            originalKey = manualOriginal.key,
+            translationKey = manualTrans.key
+        )
+        val manual = planPdfViewerAttachmentSwitch(
+            current = manualOriginal,
+            target = manualTrans.copy(lastReadPage = 8),
+            candidates = manualCandidates,
+            manualPair = pair,
+            currentPageIndex = 5,
+            pageCount = 20,
+            activeRenderer = renderer,
+            settledRenderer = renderer
+        )
+        assertTrue(manual.switchPage.transfersPage)
+        assertEquals(5, manual.switchPage.targetPageIndex)
+        assertEquals(
+            PageTransferState(
+                targetAttachmentKey = "M_TRANS",
+                sourcePageIndex = 5,
+                sourceTotalPages = 20
+            ),
+            manual.pendingPageTransfer
+        )
+
+        val toThird = planPdfViewerAttachmentSwitch(
+            current = manualOriginal,
+            target = third.copy(lastReadPage = 2),
+            candidates = manualCandidates,
+            manualPair = pair,
+            currentPageIndex = 5,
+            pageCount = 20,
+            activeRenderer = renderer,
+            settledRenderer = renderer
+        )
+        assertEquals("a third PDF opens at its own saved page", 2, toThird.switchPage.targetPageIndex)
+        assertFalse(toThird.switchPage.transfersPage)
+        assertNull(toThird.pendingPageTransfer)
+    }
+
+    @Test
+    fun planPdfViewerAttachmentSwitch_unsettledOrUnknownSourceDoesNotTransfer() {
+        val renderer = Any()
+        val original = pdfAttachment("ORIG", filename = "paper.pdf")
+        val bilingual = pdfAttachment("BI", filename = "paper_zh-CN_dual.pdf").copy(lastReadPage = 11)
+
+        val unknownCount = planPdfViewerAttachmentSwitch(
+            current = original,
+            target = bilingual,
+            candidates = listOf(original, bilingual),
+            manualPair = null,
+            currentPageIndex = 0,
+            pageCount = 0,
+            activeRenderer = renderer,
+            settledRenderer = renderer
+        )
+        assertEquals(11, unknownCount.switchPage.targetPageIndex)
+        assertFalse(unknownCount.switchPage.transfersPage)
+        assertNull(unknownCount.pendingPageTransfer)
+
+        val unsettled = planPdfViewerAttachmentSwitch(
+            current = original,
+            target = bilingual,
+            candidates = listOf(original, bilingual),
+            manualPair = null,
+            currentPageIndex = 0,
+            pageCount = 12,
+            activeRenderer = renderer,
+            settledRenderer = null
+        )
+        assertEquals(11, unsettled.switchPage.targetPageIndex)
+        assertFalse(unsettled.switchPage.transfersPage)
+        assertNull(unsettled.pendingPageTransfer)
+    }
+
+    @Test
     fun mapTransferredPage_keepsExactPageWhenPageCountsAreClose() {
         assertEquals(7, mapTransferredPage(7, 40, 41))
         assertEquals(0, mapTransferredPage(0, 40, 42))

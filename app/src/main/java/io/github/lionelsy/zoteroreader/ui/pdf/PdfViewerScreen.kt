@@ -137,11 +137,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -395,6 +399,14 @@ internal object PdfSplitLayoutPolicy {
         }
         return ModeSwitchPlan(targetRow = targetRow, anchorPageIndex = nextAnchor)
     }
+
+    /**
+     * Scope of the split-notes selection memory. Notes belong to the parent item, so every
+     * attachment of the same item shares one memory; an attachment without a parent falls back
+     * to its own key.
+     */
+    fun splitNoteScopeKey(parentItemKey: String?, attachmentKey: String): String =
+        parentItemKey?.takeIf { it.isNotBlank() } ?: attachmentKey
 }
 
 /**
@@ -500,9 +512,10 @@ fun PdfViewerScreen(
     var splitNoteSelections by rememberSaveable(stateSaver = PdfSplitNoteSelectionsSaver) {
         mutableStateOf(PdfSplitNoteSelections())
     }
-    val splitNoteItemKey = currentAttachment.parentItemKey
-        ?.takeIf { it.isNotBlank() }
-        ?: currentAttachment.key
+    val splitNoteItemKey = PdfSplitLayoutPolicy.splitNoteScopeKey(
+        parentItemKey = currentAttachment.parentItemKey,
+        attachmentKey = currentAttachment.key
+    )
 
     // Controls visibility (single tap toggles immersive reading).
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
@@ -518,31 +531,14 @@ fun PdfViewerScreen(
     val switchUiState = remember { PdfAttachmentSwitchUiState() }
     val switchUi by switchUiState.state.collectAsState()
     val pendingSwitchKey = switchUi.pendingSwitchKey
-    // Key that actually owned a published progress overlay. When that overlay disappears without
-    // a session change the switch failed or was cancelled, so the pending spinner must stop now.
-    val progressShownForKey = switchUi.progressShownForKey
     LaunchedEffect(currentAttachment.key) {
         switchUiState.onActiveAttachmentChanged()
     }
     LaunchedEffect(pendingSwitchKey, failedSwitchKeys) {
-        val requestedKey = pendingSwitchKey ?: return@LaunchedEffect
-        // A failed switch is retryable immediately: do not keep swallowing taps for 10 seconds.
-        if (requestedKey in failedSwitchKeys) {
-            switchUiState.onFailedSwitch(failedSwitchKeys)
-        }
+        switchUiState.onFailedKeysChanged(failedSwitchKeys)
     }
     LaunchedEffect(switchingAttachmentKey) {
-        val shownKey = switchingAttachmentKey
-        if (shownKey != null) {
-            switchUiState.onSwitchProgress(shownKey)
-        } else {
-            val previous = progressShownForKey
-            if (previous != null && pendingSwitchKey == previous) {
-                switchUiState.onSwitchProgress(shownKey = null, clearMatchingPending = true)
-            } else {
-                switchUiState.onSwitchProgress(shownKey = null)
-            }
-        }
+        switchUiState.onSwitchingAttachmentChanged(switchingAttachmentKey)
     }
     LaunchedEffect(pendingSwitchKey) {
         val requestedKey = pendingSwitchKey ?: return@LaunchedEffect
@@ -909,31 +905,21 @@ fun PdfViewerScreen(
         // Show the target capsule spinner immediately; the ViewModel may need a full-file MD5
         // check before it can publish switchingProgress.
         switchUiState.requestSwitch(target.key)
-        val isBilingualPair = isProvenBilingualPairSwitch(
+        val switchPlan = planPdfViewerAttachmentSwitch(
             current = currentAttachment,
             target = target,
             candidates = pdfCandidates,
-            manualPair = manualBilingualPair
-        )
-        val switchPage = resolvePdfViewerSwitchPage(
-            isProvenPair = isBilingualPair,
-            sourcePageIndex = currentPageIndex,
-            sourceTotalPages = pageCount,
+            manualPair = manualBilingualPair,
+            currentPageIndex = currentPageIndex,
+            pageCount = pageCount,
             activeRenderer = activeRenderer,
-            settledRenderer = settledInitialScrollRenderer,
-            targetSavedPage = target.lastReadPage.coerceAtLeast(0)
+            settledRenderer = settledInitialScrollRenderer
         )
-        if (switchPage.transfersPage) {
+        if (switchPlan.switchPage.transfersPage) {
             latestOnPageChanged(currentPageIndex, pageCount)
-            pendingPageTransfer = PageTransferState(
-                targetAttachmentKey = target.key,
-                sourcePageIndex = currentPageIndex,
-                sourceTotalPages = pageCount
-            )
-        } else {
-            pendingPageTransfer = null
         }
-        onSwitchAttachmentWithPage?.invoke(target, switchPage.targetPageIndex)
+        pendingPageTransfer = switchPlan.pendingPageTransfer
+        onSwitchAttachmentWithPage?.invoke(target, switchPlan.switchPage.targetPageIndex)
         onSwitchAttachment(target)
     }
 
@@ -1629,10 +1615,8 @@ private fun PdfPageSheet(
                 }
             }
         } else {
-            val loadingDescription = stringResource(
-                R.string.reader_pdf_viewer_page_loading,
-                pageIndex + 1
-            )
+            val strings = rememberAppStrings()
+            val loadingDescription = pdfPageLoadingAnnouncement(pageIndex, strings)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1661,7 +1645,7 @@ private fun PdfPageSheet(
 }
 
 @Composable
-private fun PdfTopOverlayBar(
+internal fun PdfTopOverlayBar(
     paperTitle: String,
     currentAttachment: AttachmentEntity,
     siblingPdfAttachments: List<AttachmentEntity>,
@@ -1769,7 +1753,10 @@ private fun PdfTopOverlayBar(
                         .padding(horizontal = PdfTopBarRowHorizontalPadding, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onBack) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.size(48.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = stringResource(R.string.reader_pdf_viewer_back),
@@ -1861,7 +1848,10 @@ private fun PdfTopOverlayBar(
                     }
 
                     if (topBarLayout.inlineNightInvert) {
-                        IconButton(onClick = onToggleNightInvert) {
+                        IconButton(
+                            onClick = onToggleNightInvert,
+                            modifier = Modifier.size(48.dp)
+                        ) {
                             Icon(
                                 imageVector = if (nightInvert) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
                                 contentDescription = if (nightInvert) {
@@ -1875,7 +1865,10 @@ private fun PdfTopOverlayBar(
                     }
 
                     Box {
-                        IconButton(onClick = { overflowExpanded = true }) {
+                        IconButton(
+                            onClick = { overflowExpanded = true },
+                            modifier = Modifier.size(48.dp)
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.MoreVert,
                                 contentDescription = stringResource(R.string.reader_pdf_viewer_more_actions),
@@ -2174,45 +2167,20 @@ private fun rememberPdfTopBarWidths(
 ): PdfTopBarWidths? {
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
-    val labelStyle = LocalTextStyle.current.copy(
-        fontSize = PdfTopBarLabelFontSize,
-        fontWeight = FontWeight.SemiBold
-    )
+    val labelStyle = pdfTopBarMeasureLabelStyle(LocalTextStyle.current)
     return remember(textMeasurer, density, labelStyle, bilingualLabel, twoPageLabel, notesLabel) {
-        runCatching {
+        pdfTopBarWidthsOrNull {
             with(density) {
-                fun labelWidthDp(text: String): Float =
-                    textMeasurer.measure(AnnotatedString(text), labelStyle).size.width.toDp().value
-
-                val iconButton = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()
-                val segment = 2 * PdfTopBarCapsuleSegmentHorizontalPadding.value
-                val capsule = 2 * PdfTopBarCapsuleBorder.value + 2 * PdfTopBarCapsulePadding.value +
-                    maxOf(segment + labelWidthDp("PDF"), iconButton) +
-                    maxOf(segment + labelWidthDp(bilingualLabel), iconButton) +
-                    PdfTopBarCapsuleSpacer.value +
-                    // One segment shows a spinner at a time: the copy being switched to.
-                    PdfTopBarCapsuleSpinnerSize.value + PdfTopBarCapsuleSpinnerGap.value
-                val toggleFixed = 2 * PdfTopBarToggleHorizontalPadding.value +
-                    PdfTopBarToggleIconSize.value
-                val toggleIconOnly = maxOf(toggleFixed, iconButton)
-                PdfTopBarWidths(
-                    chromeDp = 2 * PdfTopBarRowHorizontalPadding.value + 2 * iconButton +
-                        PdfTopBarTitleEndPadding.value,
-                    nightInvertDp = iconButton,
-                    bilingualCapsuleDp = capsule,
-                    twoPageToggleLabeledDp = maxOf(
-                        toggleFixed + PdfTopBarToggleLabelGap.value + labelWidthDp(twoPageLabel),
-                        iconButton
-                    ) + PdfTopBarTwoPageToggleSpacer.value,
-                    twoPageToggleIconOnlyDp = toggleIconOnly + PdfTopBarTwoPageToggleSpacer.value,
-                    notesToggleLabeledDp = maxOf(
-                        toggleFixed + PdfTopBarToggleLabelGap.value + labelWidthDp(notesLabel),
-                        iconButton
-                    ) + PdfTopBarNotesToggleSpacer.value,
-                    notesToggleIconOnlyDp = toggleIconOnly + PdfTopBarNotesToggleSpacer.value
+                buildPdfTopBarWidths(
+                    bilingualLabel = bilingualLabel,
+                    twoPageLabel = twoPageLabel,
+                    notesLabel = notesLabel,
+                    labelWidthDp = { text ->
+                        textMeasurer.measure(AnnotatedString(text), labelStyle).size.width.toDp().value
+                    }
                 )
             }
-        }.getOrNull()
+        }
     }
 }
 
@@ -2600,36 +2568,87 @@ private fun PdfBottomScrubberBar(
                 }
 
                 if (pageCount > 1) {
-                    Slider(
-                        value = scrubValue.coerceIn(0f, (pageCount - 1).toFloat()),
-                        onValueChange = { raw ->
-                            isScrubbing = true
-                            scrubValue = raw
-                        },
-                        onValueChangeFinished = {
-                            val targetPage = scrubValue.roundToInt().coerceIn(0, pageCount - 1)
-                            isScrubbing = false
-                            onJumpToPage(targetPage)
-                        },
-                        valueRange = 0f..(pageCount - 1).toFloat(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = accentColor,
-                            activeTrackColor = accentColor,
-                            inactiveTrackColor = palette.sliderInactiveTrack
-                        ),
+                    // Material3's Slider is a 44dp-high control with its own merged progress
+                    // semantics, so it cannot sit inside a 48dp merged wrapper without either
+                    // losing progress semantics or exposing a second node. Keep the Slider for
+                    // layout/pointer/keyboard input and expose one 48dp accessibility node on
+                    // this outer box with page semantics, progress, custom actions, and
+                    // SetProgress wired to the same scrub state.
+                    val maxPageIndex = (pageCount - 1).coerceAtLeast(0)
+                    val maxPageValue = maxPageIndex.toFloat()
+                    val spreadRowCount = ((pageCount + 1) / 2).coerceAtLeast(1)
+                    val maxSpreadRowIndex = (spreadRowCount - 1).coerceAtLeast(0)
+                    val maxProgressValue = if (isTwoPageSpread) {
+                        maxSpreadRowIndex.toFloat()
+                    } else {
+                        maxPageValue
+                    }
+                    val currentProgressValue = if (isTwoPageSpread) {
+                        (scrubValue.roundToInt().coerceIn(0, maxPageIndex) / 2).toFloat()
+                    } else {
+                        scrubValue.coerceIn(0f, maxPageValue)
+                    }
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-                            // Announce a page number ("第 4 / 20 页") instead of the raw slider
-                            // fraction, and expose previous/next as accessibility actions for
-                            // TalkBack users who cannot drag the thumb.
-                            .semantics {
+                            .clearAndSetSemantics {
                                 contentDescription = pageNavigationDescription
                                 stateDescription = pageLabel
+                                // Spread mode steps by spread row and single-page mode by page,
+                                // with discrete steps so accessibility scroll actions advance one
+                                // unit instead of a fraction that rounds back to the same page.
+                                progressBarRangeInfo = ProgressBarRangeInfo(
+                                    current = currentProgressValue,
+                                    range = 0f..maxProgressValue,
+                                    steps = (maxProgressValue.roundToInt() - 1).coerceAtLeast(0)
+                                )
+                                setProgress { rawTarget ->
+                                    if (!rawTarget.isFinite() ||
+                                        rawTarget < 0f ||
+                                        rawTarget > maxProgressValue
+                                    ) {
+                                        return@setProgress false
+                                    }
+                                    val currentIndex = if (isTwoPageSpread) {
+                                        currentPageIndex.coerceIn(0, maxPageIndex) / 2
+                                    } else {
+                                        currentPageIndex.coerceIn(0, maxPageIndex)
+                                    }
+                                    val maxIndex = maxProgressValue.roundToInt()
+                                    val roundedTarget = rawTarget
+                                        .roundToInt()
+                                        .coerceIn(0, maxIndex)
+                                    // Accessibility sliders without steps (for example a
+                                    // two-unit range) request fractional increments. Move one
+                                    // unit in the requested direction when rounding would stay.
+                                    val targetIndex = when {
+                                        roundedTarget == currentIndex &&
+                                            rawTarget > currentIndex.toFloat() ->
+                                            (currentIndex + 1).coerceAtMost(maxIndex)
+                                        roundedTarget == currentIndex &&
+                                            rawTarget < currentIndex.toFloat() ->
+                                            (currentIndex - 1).coerceAtLeast(0)
+                                        else -> roundedTarget
+                                    }
+                                    if (targetIndex == currentIndex) {
+                                        return@setProgress false
+                                    }
+                                    val targetPage = if (isTwoPageSpread) {
+                                        (targetIndex * 2).coerceAtMost(maxPageIndex)
+                                    } else {
+                                        targetIndex
+                                    }
+                                    isScrubbing = false
+                                    onJumpToPage(targetPage)
+                                    true
+                                }
                                 customActions = listOf(
                                     CustomAccessibilityAction(previousPageLabel) {
                                         if (displayPageIndex > 0) {
-                                            onJumpToPage((displayPageIndex - pageStep).coerceAtLeast(0))
+                                            onJumpToPage(
+                                                (displayPageIndex - pageStep).coerceAtLeast(0)
+                                            )
                                             true
                                         } else {
                                             false
@@ -2648,7 +2667,27 @@ private fun PdfBottomScrubberBar(
                                     }
                                 )
                             }
-                    )
+                    ) {
+                        Slider(
+                            value = scrubValue.coerceIn(0f, maxPageValue),
+                            onValueChange = { raw ->
+                                isScrubbing = true
+                                scrubValue = raw
+                            },
+                            onValueChangeFinished = {
+                                val targetPage = scrubValue.roundToInt().coerceIn(0, pageCount - 1)
+                                isScrubbing = false
+                                onJumpToPage(targetPage)
+                            },
+                            valueRange = 0f..maxPageValue,
+                            colors = SliderDefaults.colors(
+                                thumbColor = accentColor,
+                                activeTrackColor = accentColor,
+                                inactiveTrackColor = palette.sliderInactiveTrack
+                            ),
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
         }
@@ -2701,7 +2740,7 @@ private fun PdfLoadingOverlay(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PdfErrorOverlay(
+internal fun PdfErrorOverlay(
     presentation: PdfErrorPresentation,
     nightInvert: Boolean,
     onRetryOpen: () -> Unit,
@@ -2715,10 +2754,7 @@ private fun PdfErrorOverlay(
     val accentColor = palette.accent
     val onAccentColor = palette.onAccent
     val borderColor = palette.errorCardBorder
-    val hasSecondaryActions =
-        (presentation.showRetryOpen && presentation.primaryAction != PdfErrorPrimaryAction.RETRY_OPEN) ||
-            (presentation.showRedownload && presentation.primaryAction != PdfErrorPrimaryAction.REDOWNLOAD) ||
-            (presentation.showOpenExternal && presentation.primaryAction != PdfErrorPrimaryAction.OPEN_EXTERNAL)
+    val secondaryActions = secondaryErrorActions(presentation)
 
     Box(
         modifier = Modifier
@@ -2826,40 +2862,40 @@ private fun PdfErrorOverlay(
                     // squeezed until its label wrapped and "外部打开" broke mid-phrase. FlowRow
                     // measures every action with the full card width and moves the ones that do not
                     // fit to the next line; at Chinese 1x widths both still share one line.
-                    if (hasSecondaryActions) {
+                    if (secondaryActions.isNotEmpty()) {
                         FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            if (presentation.showRetryOpen &&
-                                presentation.primaryAction != PdfErrorPrimaryAction.RETRY_OPEN
-                            ) {
-                                TextButton(onClick = onRetryOpen) {
-                                    Text(
-                                        stringResource(R.string.reader_pdf_viewer_error_retry_open_secondary),
-                                        color = titleColor
-                                    )
-                                }
-                            }
-                            if (presentation.showRedownload &&
-                                presentation.primaryAction != PdfErrorPrimaryAction.REDOWNLOAD
-                            ) {
-                                TextButton(onClick = onRedownload) {
-                                    Text(
-                                        stringResource(R.string.reader_pdf_viewer_error_redownload_secondary),
-                                        color = accentColor
-                                    )
-                                }
-                            }
-                            if (presentation.showOpenExternal &&
-                                presentation.primaryAction != PdfErrorPrimaryAction.OPEN_EXTERNAL
-                            ) {
-                                TextButton(onClick = onOpenExternal) {
-                                    Text(
-                                        stringResource(R.string.reader_pdf_viewer_error_open_external_secondary),
-                                        color = titleColor
-                                    )
+                            secondaryActions.forEach { action ->
+                                when (action) {
+                                    PdfErrorSecondaryAction.RETRY_OPEN -> TextButton(
+                                        onClick = onRetryOpen
+                                    ) {
+                                        Text(
+                                            stringResource(action.labelRes),
+                                            color = titleColor
+                                        )
+                                    }
+
+                                    PdfErrorSecondaryAction.REDOWNLOAD -> TextButton(
+                                        onClick = onRedownload
+                                    ) {
+                                        Text(
+                                            stringResource(action.labelRes),
+                                            color = accentColor
+                                        )
+                                    }
+
+                                    PdfErrorSecondaryAction.OPEN_EXTERNAL -> TextButton(
+                                        onClick = onOpenExternal
+                                    ) {
+                                        Text(
+                                            stringResource(action.labelRes),
+                                            color = titleColor
+                                        )
+                                    }
                                 }
                             }
                         }

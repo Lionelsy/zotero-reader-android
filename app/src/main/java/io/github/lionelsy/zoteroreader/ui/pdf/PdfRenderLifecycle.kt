@@ -282,6 +282,10 @@ internal class PdfAttachmentSwitchUiState {
         }
     }
 
+    fun onFailedKeysChanged(failedSwitchKeys: Set<String>) {
+        onFailedSwitch(failedSwitchKeys)
+    }
+
     fun onSwitchProgress(shownKey: String?, clearMatchingPending: Boolean = false) {
         if (shownKey != null) {
             _state.value = _state.value.copy(progressShownForKey = shownKey)
@@ -292,6 +296,17 @@ internal class PdfAttachmentSwitchUiState {
             pendingSwitchKey = if (clearMatchingPending) null else current.pendingSwitchKey,
             progressShownForKey = null
         )
+    }
+
+    fun onSwitchingAttachmentChanged(switchingAttachmentKey: String?) {
+        if (switchingAttachmentKey != null) {
+            onSwitchProgress(switchingAttachmentKey)
+            return
+        }
+        val current = _state.value
+        val previous = current.progressShownForKey
+        val clearMatchingPending = previous != null && current.pendingSwitchKey == previous
+        onSwitchProgress(shownKey = null, clearMatchingPending = clearMatchingPending)
     }
 
     fun expirePending(requestedKey: String) {

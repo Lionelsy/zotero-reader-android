@@ -1089,6 +1089,41 @@ internal fun resolvePdfErrorPresentation(
     )
 }
 
+/** Recovery actions offered below the primary button of the error card, in display order. */
+internal enum class PdfErrorSecondaryAction(val labelRes: Int) {
+    RETRY_OPEN(R.string.reader_pdf_viewer_error_retry_open_secondary),
+    REDOWNLOAD(R.string.reader_pdf_viewer_error_redownload_secondary),
+    OPEN_EXTERNAL(R.string.reader_pdf_viewer_error_open_external_secondary)
+}
+
+/**
+ * Enabled secondary actions for [presentation], excluding whichever action is primary.
+ * The order is fixed: retry open, re-download, open externally.
+ */
+internal fun secondaryErrorActions(
+    presentation: PdfErrorPresentation
+): List<PdfErrorSecondaryAction> = buildList {
+    if (presentation.showRetryOpen &&
+        presentation.primaryAction != PdfErrorPrimaryAction.RETRY_OPEN
+    ) {
+        add(PdfErrorSecondaryAction.RETRY_OPEN)
+    }
+    if (presentation.showRedownload &&
+        presentation.primaryAction != PdfErrorPrimaryAction.REDOWNLOAD
+    ) {
+        add(PdfErrorSecondaryAction.REDOWNLOAD)
+    }
+    if (presentation.showOpenExternal &&
+        presentation.primaryAction != PdfErrorPrimaryAction.OPEN_EXTERNAL
+    ) {
+        add(PdfErrorSecondaryAction.OPEN_EXTERNAL)
+    }
+}
+
+/** Spoken label of an unrendered page sheet; [pageIndex] is zero-based. */
+internal fun pdfPageLoadingAnnouncement(pageIndex: Int, strings: AppStrings): String =
+    strings.format(R.string.reader_pdf_viewer_page_loading, pageIndex + 1)
+
 // -----------------------------------------------------------------------------
 // Landing page
 // -----------------------------------------------------------------------------
@@ -1254,6 +1289,56 @@ internal fun resolvePdfViewerSwitchPage(
             0
         },
         targetSavedPage = targetSavedPage
+    )
+}
+
+/** Switch page and the page-transfer state to store for one in-reader attachment switch. */
+internal data class PdfViewerAttachmentSwitchPlan(
+    val switchPage: PdfBilingualSwitchPage,
+    val pendingPageTransfer: PageTransferState?
+)
+
+/**
+ * Plans a viewer attachment switch: only switches between the two sides of a proven automatic or
+ * manual pair transfer the current page; every other target opens at its own saved page and
+ * clears pendingPageTransfer.
+ */
+internal fun planPdfViewerAttachmentSwitch(
+    current: AttachmentEntity,
+    target: AttachmentEntity,
+    candidates: List<AttachmentEntity>,
+    manualPair: BilingualPairEntity? = null,
+    currentPageIndex: Int,
+    pageCount: Int,
+    activeRenderer: Any?,
+    settledRenderer: Any?
+): PdfViewerAttachmentSwitchPlan {
+    val isProvenPair = isProvenBilingualPairSwitch(
+        current = current,
+        target = target,
+        candidates = candidates,
+        manualPair = manualPair
+    )
+    val switchPage = resolvePdfViewerSwitchPage(
+        isProvenPair = isProvenPair,
+        sourcePageIndex = currentPageIndex,
+        sourceTotalPages = pageCount,
+        activeRenderer = activeRenderer,
+        settledRenderer = settledRenderer,
+        targetSavedPage = target.lastReadPage.coerceAtLeast(0)
+    )
+    val pendingPageTransfer = if (switchPage.transfersPage) {
+        PageTransferState(
+            targetAttachmentKey = target.key,
+            sourcePageIndex = currentPageIndex,
+            sourceTotalPages = pageCount
+        )
+    } else {
+        null
+    }
+    return PdfViewerAttachmentSwitchPlan(
+        switchPage = switchPage,
+        pendingPageTransfer = pendingPageTransfer
     )
 }
 
