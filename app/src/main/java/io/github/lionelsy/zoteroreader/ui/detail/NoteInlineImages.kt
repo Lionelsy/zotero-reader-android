@@ -162,7 +162,7 @@ private const val MAX_AUTHORED_DATA_URI_HEADER_CHARS = 64
 internal fun validatedAuthoredInlineImageDataUri(
     rawSrc: String,
     limits: NoteImageInlineLimits,
-    budget: NoteImageInlineBudget
+    budget: NoteInlineImageBudget
 ): String? {
     val normalized = decodeMinimalEntities(rawSrc).filterNot {
         it.isWhitespace() || it.code < 0x20 || it.code == 0x7F
@@ -263,7 +263,7 @@ private fun validateAuthoredImageBytes(
     bytes: ByteArray,
     declaredMime: NoteImageMime,
     limits: NoteImageInlineLimits,
-    budget: NoteImageInlineBudget
+    budget: NoteInlineImageBudget
 ): String? {
     val header = NoteImageFormat.inspect(bytes)
     val pixels: Long
