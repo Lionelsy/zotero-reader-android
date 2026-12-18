@@ -8,6 +8,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -201,7 +202,7 @@ class PdfReaderAccessibilityUiTest {
                 pageNavigationDescription,
                 sliderConfig[SemanticsProperties.ContentDescription].single()
             )
-            val customActions = sliderConfig[SemanticsProperties.CustomActions]
+            val customActions = sliderConfig[SemanticsActions.CustomActions]
             assertEquals(
                 listOf(previousPageLabel, nextPageLabel),
                 customActions.map { it.label }
@@ -233,7 +234,7 @@ class PdfReaderAccessibilityUiTest {
             val previousAction = composeRule
                 .onNodeWithContentDescription(pageNavigationDescription)
                 .fetchSemanticsNode()
-                .config[SemanticsProperties.CustomActions]
+                .config[SemanticsActions.CustomActions]
                 .first { it.label == previousPageLabel }
             var handled = false
             composeRule.runOnIdle { handled = previousAction.action() }
