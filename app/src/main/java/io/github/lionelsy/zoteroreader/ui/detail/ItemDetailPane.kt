@@ -2675,6 +2675,9 @@ internal fun SectionTitleWithCount(title: String, count: Int) {
 }
 
 internal const val DETAIL_TOP_BAR_TEST_TAG = "detail_top_bar"
+// Marks the top edge of the empty pane's content block (the leading icon surface) so rendered
+// layout tests can measure the content's vertical placement inside the pane.
+internal const val DETAIL_EMPTY_PANE_CONTENT_TEST_TAG = "detail_empty_pane_content"
 internal const val DETAIL_SECTION_INLINE_MIN_WIDTH_DP = 340f
 internal const val DETAIL_SECTION_TITLE_COUNT_GAP_DP = 6f
 internal const val DETAIL_SECTION_SUBTITLE_GAP_DP = 8f
@@ -2807,7 +2810,9 @@ fun EmptyDetailPane(
                 shape = RoundedCornerShape(16.dp),
                 color = colors.surfaceContainerLow,
                 border = BorderStroke(1.dp, ZoteroStudyTheme.extendedColors.hairlineDivider),
-                modifier = Modifier.size(56.dp)
+                modifier = Modifier
+                    .size(56.dp)
+                    .testTag(DETAIL_EMPTY_PANE_CONTENT_TEST_TAG)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(

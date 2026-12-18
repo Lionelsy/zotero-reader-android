@@ -369,6 +369,7 @@ class DetailLargeTextLayoutUiTest {
                         modifier = Modifier
                             .requiredWidth(360.dp)
                             .requiredHeight(240.dp)
+                            .testTag(EMPTY_PANE_TEST_TAG)
                     ) {
                         EmptyDetailPane(modifier = Modifier.fillMaxSize())
                     }
@@ -417,14 +418,31 @@ class DetailLargeTextLayoutUiTest {
         composeRule.onNodeWithText(title, useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithText(subtitle, useUnmergedTree = true).assertIsDisplayed()
 
-        val normalScrollBounds = boundsOf(scrollMatcher)
-        val titleBounds = boundsOfText(title)
-        val scrollCenter = (normalScrollBounds.top + normalScrollBounds.bottom) / 2f
-        val titleCenter = (titleBounds.top + titleBounds.bottom) / 2f
+        // Measure against the fixed 360x240dp pane rather than the scroll node: without the
+        // production heightIn(min = maxHeight) the scroll node shrinks to its content and would
+        // still look centred. The content block spans from the icon surface's top edge to the
+        // subtitle's bottom edge.
+        val paneBounds = boundsOf(hasTestTag(EMPTY_PANE_TEST_TAG))
+        val contentTop = composeRule
+            .onNodeWithTag(DETAIL_EMPTY_PANE_CONTENT_TEST_TAG, useUnmergedTree = true)
+            .getUnclippedBoundsInRoot()
+            .top
+        val contentBottom = boundsOfText(subtitle).bottom
+        val topGap = contentTop - paneBounds.top
+        val bottomGap = paneBounds.bottom - contentBottom
+        val gapMessage = "pane=$paneBounds, contentTop=$contentTop, " +
+            "contentBottom=$contentBottom, topGap=${topGap.value}, " +
+            "bottomGap=${bottomGap.value}"
         assertTrue(
-            "at 100% text the empty pane content must stay vertically centred " +
-                "(title center=${titleCenter.value}, pane center=${scrollCenter.value})",
-            abs((titleCenter - scrollCenter).value) <= 24f
+            "at 100% text the empty pane content must stay inside the pane ($gapMessage)",
+            topGap.value >= 0f && bottomGap.value >= 0f
+        )
+        // Centre vs top alignment differs by the free vertical space (~28-45dp at this size), so
+        // a 2dp gap tolerance covers only the 1px rounding at density 0.5 (1px = 2dp).
+        assertTrue(
+            "at 100% text the empty pane content must be vertically centred in the pane " +
+                "($gapMessage)",
+            abs((topGap - bottomGap).value) <= 2f
         )
     }
 
@@ -500,5 +518,6 @@ class DetailLargeTextLayoutUiTest {
 
     private companion object {
         const val ROOT_TAG = "detail_large_text_root"
+        const val EMPTY_PANE_TEST_TAG = "detail_empty_pane_root"
     }
 }

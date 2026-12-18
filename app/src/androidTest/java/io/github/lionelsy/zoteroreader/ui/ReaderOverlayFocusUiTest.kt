@@ -204,11 +204,29 @@ class ReaderOverlayFocusUiTest {
         )
     }
 
-    private fun focusSearchField() {
-        val field = composeRule.onNode(hasSetTextAction())
+    private fun listSearchField(label: String): SemanticsMatcher =
+        hasSetTextAction() and hasContentDescription(label)
+
+    private fun focusSearchField(label: String) {
+        val field = composeRule.onNode(listSearchField(label))
         field.performTouchInput { click() }
         composeRule.waitForIdle()
         field.assertIsFocused()
+    }
+
+    private fun assertWorkspaceInputsNotFocused(label: String) {
+        composeRule.onNode(listSearchField(label)).assertIsNotFocused()
+        val inputs = composeRule.onAllNodes(hasSetTextAction())
+        val nodes = inputs.fetchSemanticsNodes()
+        assertEquals(
+            "the expanded three-pane workspace must expose both the sidebar tag filter " +
+                "and the list search field",
+            2,
+            nodes.size
+        )
+        for (index in nodes.indices) {
+            inputs[index].assertIsNotFocused()
+        }
     }
 
     private fun waitUntilFocused(matcher: SemanticsMatcher) {
@@ -301,6 +319,10 @@ class ReaderOverlayFocusUiTest {
 
             val allNotesLabel = app.getString(R.string.sidebar_library_nav_all_notes)
             val allItemsLabel = app.getString(R.string.sidebar_library_nav_all_items)
+            val notesSearchLabel =
+                app.getString(R.string.sidebar_list_search_accessibility_notes)
+            val itemsSearchLabel =
+                app.getString(R.string.sidebar_list_search_accessibility_items)
             val notePaneTitle = app.getString(R.string.viewmodel_reader_pane_title_note)
             val pdfPaneTitle = app.getString(R.string.viewmodel_reader_pane_title_pdf)
             val noteBack = app.getString(R.string.reader_note_web_view_back)
@@ -319,7 +341,7 @@ class ReaderOverlayFocusUiTest {
                 composeRule.onAllNodesWithText(NOTE_TITLE).fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.waitForIdle()
-            focusSearchField()
+            focusSearchField(notesSearchLabel)
 
             recorder.clearedWithForce.clear()
             composeRule.onNodeWithText(NOTE_TITLE).performClick()
@@ -342,7 +364,7 @@ class ReaderOverlayFocusUiTest {
             }
             waitUntilFocused(hasText(NOTE_TITLE))
             composeRule.onNodeWithText(NOTE_TITLE).assertIsFocused()
-            composeRule.onNode(hasSetTextAction()).assertIsNotFocused()
+            assertWorkspaceInputsNotFocused(notesSearchLabel)
 
             // ------------------------------------------------------------------
             // 2. Note opened from the detail note card: detail surface return.
@@ -375,7 +397,7 @@ class ReaderOverlayFocusUiTest {
             composeRule.waitForIdle()
             val fullscreenTrigger = hasContentDescription(fullscreenDesc) and hasClickAction()
             composeRule.onNode(fullscreenTrigger).performScrollTo()
-            focusSearchField()
+            focusSearchField(itemsSearchLabel)
 
             recorder.clearedWithForce.clear()
             composeRule.onNode(fullscreenTrigger).performClick()
@@ -398,12 +420,12 @@ class ReaderOverlayFocusUiTest {
             }
             waitUntilFocused(fullscreenTrigger)
             composeRule.onNode(fullscreenTrigger).assertIsFocused()
-            composeRule.onNode(hasSetTextAction()).assertIsNotFocused()
+            assertWorkspaceInputsNotFocused(itemsSearchLabel)
 
             // ------------------------------------------------------------------
             // 3. PDF opened from the detail top bar: the PDF card is the return row.
             // ------------------------------------------------------------------
-            focusSearchField()
+            focusSearchField(itemsSearchLabel)
             recorder.clearedWithForce.clear()
             composeRule.onNodeWithText(readPdfLabel).performClick()
             composeRule.waitUntil(10_000) { viewModel.openPdfState.value != null }
@@ -424,7 +446,7 @@ class ReaderOverlayFocusUiTest {
             val pdfCard = hasText("paper.pdf") and hasClickAction()
             waitUntilFocused(pdfCard)
             composeRule.onNode(pdfCard).assertIsFocused()
-            composeRule.onNode(hasSetTextAction()).assertIsNotFocused()
+            assertWorkspaceInputsNotFocused(itemsSearchLabel)
         } finally {
             viewModel.viewModelScope.cancel()
             db.close()
