@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -345,6 +346,51 @@ class NoteInlineImagePipelineTest {
 
         val withoutInline = renderNoteDocument(key)
         assertFalse("no image is injected without local results", withoutInline.contains("src="))
+    }
+
+    @Test
+    fun serviceFailureFallbackShowsPlaceholderWithoutLeakingErrorText(): Unit = runBlocking {
+        val rawHtml = """
+            <p>中文正文内容。</p>
+            <img alt="secret figure" width="12" height="34" data-attachment-key="SECRET01">
+        """.trimIndent()
+        val secretPath = "/data/user/0/secret/account.png"
+        val failing = FakeImageService(
+            failure = IllegalStateException("$secretPath failed for account user@example.com")
+        )
+
+        val resolved = resolveNoteInlineImages(rawHtml, failing, strings)
+        assertEquals(NoteResolvedInlineImages.EMPTY, resolved)
+        assertTrue("a failed resolution must carry no image results", resolved.results.isEmpty())
+
+        val key = noteRenderKeyFor(
+            rawHtml = rawHtml,
+            isDarkTheme = false,
+            isCompactPreview = false,
+            usePaperBackground = true,
+            systemLocale = Locale.US,
+            strings = strings,
+            imageFingerprint = resolved.fingerprint
+        )
+        val document = renderNoteDocument(key, inlineImages = resolved.results)
+        val label = strings.stringByName()["reader_note_inline_image_unavailable_placeholder"]
+        assertNotNull("the unavailable placeholder copy must exist", label)
+
+        assertTrue(
+            "the failed image must render a fallback wrapper: $document",
+            document.contains("class=\"zoterood-note-image-fallback\"")
+        )
+        assertTrue("the fallback must show the Chinese unavailable copy: $document", document.contains(label!!))
+        assertTrue(document.contains("alt=\"secret figure\""))
+        assertTrue(document.contains("width=\"12\""))
+        assertTrue(document.contains("height=\"34\""))
+        assertTrue(document.contains("data-attachment-key=\"SECRET01\""))
+        assertFalse("the fallback must not leak the local path", document.contains(secretPath))
+        assertFalse(document.contains("account.png"))
+        assertFalse(document.contains("user@example.com"))
+        assertFalse(document.contains("IllegalStateException"))
+        assertFalse("the fallback must not render an image source", document.contains("src="))
+        assertFalse("the fallback must not inline image data", document.contains("data:image"))
     }
 
     private fun assertUnavailable(
