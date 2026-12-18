@@ -163,7 +163,7 @@ fun NoteWebView(
     }
     LaunchedEffect(htmlContent, effectiveImageService, strings) {
         if (resolvedInlineImages == null) {
-            resolvedInlineImages = resolveNoteInlineImages(
+            resolvedInlineImages = resolveNoteInlineImagesForRender(
                 rawHtml = htmlContent,
                 imageService = effectiveImageService,
                 strings = strings
@@ -187,23 +187,33 @@ fun NoteWebView(
         renderKey?.let { renderCoordinator.begin(it) }
     }
     var lastReadyDocument by remember { mutableStateOf<Ready?>(null) }
-    var lastDisplayedHtml by remember { mutableStateOf<String?>(null) }
+    var lastDisplayedDocument by remember { mutableStateOf<NoteDocumentSnapshot?>(null) }
     val loadingText = strings[R.string.reader_note_web_view_loading]
-    val loadingPlaceholderHtml = remember(isDark, isCompactPreview, usePaperBackground, loadingText) {
-        buildNoteLoadingPlaceholderHtml(
+    val loadingPlaceholderDocument = remember(isDark, isCompactPreview, usePaperBackground, loadingText) {
+        val html = buildNoteLoadingPlaceholderHtml(
             isDarkTheme = isDark,
             isCompactPreview = isCompactPreview,
             usePaperBackground = usePaperBackground,
             loadingText = loadingText
         )
+        // The placeholder is a tiny shell; rendered note documents carry a hash computed off-main.
+        NoteDocumentSnapshot(html = html, contentHash = html.hashCode())
     }
-    val styledDocument = when (renderStart) {
-        null -> lastDisplayedHtml ?: loadingPlaceholderHtml
-        is Ready -> renderStart.html
-        is Loading -> renderCoordinator.currentDocument(lastReadyDocument, renderStart.key)
-            ?: lastDisplayedHtml
-            ?: loadingPlaceholderHtml
+    val styledDocumentSnapshot = when (renderStart) {
+        null -> lastDisplayedDocument ?: loadingPlaceholderDocument
+        is Ready -> NoteDocumentSnapshot(renderStart.html, renderStart.contentHash)
+        is Loading -> {
+            val current = renderCoordinator.currentDocument(lastReadyDocument, renderStart.key)
+            val currentReady = lastReadyDocument
+            if (current != null && currentReady != null) {
+                NoteDocumentSnapshot(current, currentReady.contentHash)
+            } else {
+                lastDisplayedDocument ?: loadingPlaceholderDocument
+            }
+        }
     }
+    val styledDocument = styledDocumentSnapshot.html
+    val styledDocumentContentHash = styledDocumentSnapshot.contentHash
     LaunchedEffect(renderKey, renderStart, currentInlineImages) {
         val key = renderKey ?: return@LaunchedEffect
         val resolved = currentInlineImages ?: return@LaunchedEffect
@@ -211,19 +221,17 @@ fun NoteWebView(
             null -> Unit
             is Ready -> {
                 lastReadyDocument = start
-                lastDisplayedHtml = start.html
+                lastDisplayedDocument = NoteDocumentSnapshot(start.html, start.contentHash)
             }
             is Loading -> {
-                val rendered = withContext(Dispatchers.Default) {
-                    renderNoteDocument(
-                        key = key,
-                        inlineImages = resolved.results,
-                        imageLimits = NoteImageInlineLimits()
-                    )
-                }
-                if (renderCoordinator.commit(start.token, key, rendered)) {
-                    lastReadyDocument = Ready(key, rendered)
-                    lastDisplayedHtml = rendered
+                val rendered = renderNoteDocumentForDisplay(
+                    key = key,
+                    inlineImages = resolved.results,
+                    imageLimits = NoteImageInlineLimits()
+                )
+                if (renderCoordinator.commit(start.token, key, rendered.html, rendered.contentHash)) {
+                    lastReadyDocument = Ready(key, rendered.html, rendered.contentHash)
+                    lastDisplayedDocument = rendered
                 }
             }
         }
@@ -242,9 +250,9 @@ fun NoteWebView(
     // read note starts at its real height instead of flashing a 180dp placeholder and then jumping.
     // Text zoom is part of the key: the measured height is only valid for the zoom it was taken at,
     // so a system font-scale change must not reuse the 100% height for 200% text.
-    val documentCacheKey = remember(styledDocument, textZoomPercent) {
+    val documentCacheKey = remember(styledDocument, styledDocumentContentHash, textZoomPercent) {
         notePreviewHeightCacheKey(
-            documentHash = styledDocument.hashCode(),
+            documentHash = styledDocumentContentHash,
             documentLength = styledDocument.length,
             textZoomPercent = textZoomPercent
         )
@@ -472,7 +480,7 @@ fun NoteWebView(
                     }
                 }
 
-                val nextHash = styledDocument.hashCode()
+                val nextHash = styledDocumentContentHash
                 val nextLength = styledDocument.length
                 if (holder.lastDocumentHash != nextHash || holder.lastDocumentLength != nextLength) {
                     holder.lastDocumentHash = nextHash
@@ -516,6 +524,24 @@ fun NoteWebView(
             }
         )
     }
+}
+
+/**
+ * Resolves keyed note images off the main thread. Extracting keys runs a full sanitizer pass over
+ * up to 1 MiB of note HTML and the render fingerprint hashes up to the inline byte budget, so the
+ * whole resolution runs on [Dispatchers.Default]. The local image service still performs its own
+ * I/O on the dispatcher it configures.
+ */
+internal suspend fun resolveNoteInlineImagesForRender(
+    rawHtml: String,
+    imageService: NoteImageLocalService?,
+    strings: AppStrings
+): NoteResolvedInlineImages = withContext(Dispatchers.Default) {
+    resolveNoteInlineImages(
+        rawHtml = rawHtml,
+        imageService = imageService,
+        strings = strings
+    )
 }
 
 private class NoteWebViewHolder(

@@ -3,6 +3,8 @@ package io.github.lionelsy.zoteroreader.ui.detail
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
 import io.github.lionelsy.zoteroreader.ui.theme.resolveNotePalette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
@@ -63,20 +65,50 @@ internal fun renderNoteDocument(
         imageLimits = imageLimits
     )
 
+/** A rendered note document together with its precomputed content hash. */
+internal data class NoteDocumentSnapshot(
+    val html: String,
+    val contentHash: Int
+)
+
+/**
+ * Renders the document and computes its content hash on [Dispatchers.Default]. Rendered HTML can
+ * grow to tens of megabytes once base64 images are inlined, so callers must never scan it with
+ * [String.hashCode] on the main thread.
+ */
+internal suspend fun renderNoteDocumentForDisplay(
+    key: NoteRenderKey,
+    inlineImages: Map<String, NoteImageLocalResult> = emptyMap(),
+    imageLimits: NoteImageInlineLimits = NoteImageInlineLimits()
+): NoteDocumentSnapshot = withContext(Dispatchers.Default) {
+    val html = renderNoteDocument(
+        key = key,
+        inlineImages = inlineImages,
+        imageLimits = imageLimits
+    )
+    NoteDocumentSnapshot(html = html, contentHash = html.hashCode())
+}
+
 /** Bounded, access-ordered LRU cache for rendered note documents. Main thread only. */
 internal class NoteDocumentCache(maxEntries: Int = 4) {
     private val capacity = maxEntries.coerceAtLeast(1)
-    private val entries = object : LinkedHashMap<NoteRenderKey, String>(16, 0.75f, true) {
+    private val entries = object : LinkedHashMap<NoteRenderKey, NoteDocumentSnapshot>(16, 0.75f, true) {
         override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<NoteRenderKey, String>?
+            eldest: MutableMap.MutableEntry<NoteRenderKey, NoteDocumentSnapshot>?
         ): Boolean = size > capacity
     }
 
-    fun get(key: NoteRenderKey): String? = entries[key]
+    fun get(key: NoteRenderKey): String? = entries[key]?.html
 
     fun put(key: NoteRenderKey, value: String) {
-        entries[key] = value
+        put(key, NoteDocumentSnapshot(html = value, contentHash = value.hashCode()))
     }
+
+    fun put(key: NoteRenderKey, snapshot: NoteDocumentSnapshot) {
+        entries[key] = snapshot
+    }
+
+    fun getSnapshot(key: NoteRenderKey): NoteDocumentSnapshot? = entries[key]
 
     fun clear() {
         entries.clear()
@@ -86,7 +118,11 @@ internal class NoteDocumentCache(maxEntries: Int = 4) {
 }
 
 internal sealed interface NoteRenderStart
-internal data class Ready(val key: NoteRenderKey, val html: String) : NoteRenderStart
+internal data class Ready(
+    val key: NoteRenderKey,
+    val html: String,
+    val contentHash: Int = html.hashCode()
+) : NoteRenderStart
 internal data class Loading(val key: NoteRenderKey, val token: Long) : NoteRenderStart
 
 /**
@@ -105,17 +141,22 @@ internal class NoteRenderCoordinator(private val cache: NoteDocumentCache) {
     fun begin(key: NoteRenderKey): NoteRenderStart {
         generation += 1
         activeKey = key
-        val cached = cache.get(key)
+        val cached = cache.getSnapshot(key)
         return if (cached != null) {
-            Ready(key, cached)
+            Ready(key, cached.html, cached.contentHash)
         } else {
             Loading(key, generation)
         }
     }
 
-    fun commit(token: Long, key: NoteRenderKey, html: String): Boolean {
+    fun commit(
+        token: Long,
+        key: NoteRenderKey,
+        html: String,
+        contentHash: Int = html.hashCode()
+    ): Boolean {
         if (token != generation || key != activeKey) return false
-        cache.put(key, html)
+        cache.put(key, NoteDocumentSnapshot(html = html, contentHash = contentHash))
         return true
     }
 
