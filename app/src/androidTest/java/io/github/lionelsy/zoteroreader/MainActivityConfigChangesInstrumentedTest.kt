@@ -1,6 +1,6 @@
 package io.github.lionelsy.zoteroreader
 
-import android.content.ActivityInfo
+import android.content.pm.ActivityInfo
 import android.content.ComponentName
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
