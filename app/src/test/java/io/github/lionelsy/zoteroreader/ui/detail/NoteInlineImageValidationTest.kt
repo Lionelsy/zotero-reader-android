@@ -22,7 +22,7 @@ class NoteInlineImageValidationTest {
         val payload = Base64.getEncoder().encodeToString(bytes)
         val canonical = "src=\"data:image/png;base64,$payload\""
 
-        val percentEncoded = bytes.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+        val percentEncoded = bytes.joinToString("") { "%%%02X".format(it.toInt() and 0xFF) }
         val percentResult = sanitizeNoteHtmlWithImages(
             rawHtml = """<img alt="percent" src="data:image/png,$percentEncoded">""",
             strings = strings
