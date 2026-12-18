@@ -189,7 +189,8 @@ internal data class SanitizedNoteHtmlWithImages(
     val html: String,
     val referencedImageKeys: List<String>,
     val inlinedImageKeys: List<String>,
-    val omittedImageKeys: List<String>
+    val omittedImageKeys: List<String>,
+    val hasKeyedImageMarkup: Boolean = false
 )
 
 internal fun sanitizeNoteHtml(
@@ -233,7 +234,8 @@ internal fun sanitizeNoteHtmlWithImages(
         html = html,
         referencedImageKeys = collector.referencedKeys.toList(),
         inlinedImageKeys = collector.inlinedKeys.toList(),
-        omittedImageKeys = collector.omittedKeys.toList()
+        omittedImageKeys = collector.omittedKeys.toList(),
+        hasKeyedImageMarkup = collector.hasKeyedImageMarkup
     )
 }
 
@@ -360,7 +362,8 @@ private fun sanitizeNoteHtmlLinear(
                                     tagName,
                                     parsed.attributes,
                                     darkTheme,
-                                    dropSource = inlineResolution?.dropSource == true
+                                    dropSource = inlineResolution?.dropSource == true,
+                                    inlineCollector = inlineCollector
                                 )
                                 if (inlineResolution?.dataUri != null) {
                                     output.append(" src=\"")
@@ -723,36 +726,48 @@ private fun resolveInlineNoteImage(
     attributes: List<RawAttribute>,
     collector: NoteInlineImageCollector
 ): InlineImageResolution {
-    val rawKey = attributes.firstOrNull { it.name == "data-attachment-key" }?.value
+    val keyAttribute = attributes.firstOrNull { it.name == "data-attachment-key" }
         ?: return NO_INLINE_IMAGE
-    if (!isAllowedAttachmentKeyAttribute(rawKey)) return NO_INLINE_IMAGE
-    if (isValidNoteImageAttachmentKey(rawKey)) {
-        collector.referencedKeys.add(rawKey)
-        val result = collector.inlineImages[rawKey]
-        if (result is NoteImageLocalResult.Available && result.attachmentKey == rawKey) {
-            when (val attempt = attemptInlineNoteImage(result, collector.limits, collector.budget)) {
-                is NoteInlineImageAttempt.Inlined -> {
-                    collector.inlinedKeys.add(rawKey)
-                    return InlineImageResolution(dropSource = true, dataUri = attempt.dataUri)
-                }
-                is NoteInlineImageAttempt.Omitted -> {
-                    collector.omittedKeys.add(rawKey)
-                    return InlineImageResolution(
-                        dropSource = true,
-                        dataUri = null,
-                        fallbackKind = attempt.kind
-                    )
-                }
+    // Any `<img>` carrying a data-attachment-key attribute — valid, too long, malformed, empty,
+    // boolean or entity-encoded — loses any authored source. Only validated local bytes may supply
+    // a source; an invalid key must never fall back to becoming an unkeyed authored data:image.
+    collector.hasKeyedImageMarkup = true
+    val rawKey = keyAttribute.value
+    if (!isValidNoteImageAttachmentKey(rawKey)) {
+        if (isAllowedAttachmentKeyAttribute(rawKey)) {
+            collector.omittedKeys.add(rawKey)
+        }
+        return InlineImageResolution(
+            dropSource = true,
+            dataUri = null,
+            fallbackKind = NoteInlineImageFallbackKind.UNAVAILABLE
+        )
+    }
+    collector.referencedKeys.add(rawKey)
+    val result = collector.inlineImages[rawKey]
+    if (result is NoteImageLocalResult.Available && result.attachmentKey == rawKey) {
+        when (val attempt = attemptInlineNoteImage(result, collector.limits, collector.budget)) {
+            is NoteInlineImageAttempt.Inlined -> {
+                collector.inlinedKeys.add(rawKey)
+                return InlineImageResolution(dropSource = true, dataUri = attempt.dataUri)
+            }
+            is NoteInlineImageAttempt.Omitted -> {
+                collector.omittedKeys.add(rawKey)
+                return InlineImageResolution(
+                    dropSource = true,
+                    dataUri = null,
+                    fallbackKind = attempt.kind
+                )
             }
         }
-        if (result is NoteImageLocalResult.Unavailable && result.attachmentKey == rawKey) {
-            collector.omittedKeys.add(rawKey)
-            return InlineImageResolution(
-                dropSource = true,
-                dataUri = null,
-                fallbackKind = noteImageFallbackKind(result.reason)
-            )
-        }
+    }
+    if (result is NoteImageLocalResult.Unavailable && result.attachmentKey == rawKey) {
+        collector.omittedKeys.add(rawKey)
+        return InlineImageResolution(
+            dropSource = true,
+            dataUri = null,
+            fallbackKind = noteImageFallbackKind(result.reason)
+        )
     }
     collector.omittedKeys.add(rawKey)
     return InlineImageResolution(
@@ -809,14 +824,20 @@ private fun appendSanitizedAttributes(
     tagName: String,
     attributes: List<RawAttribute>,
     darkTheme: Boolean,
-    dropSource: Boolean = false
+    dropSource: Boolean = false,
+    inlineCollector: NoteInlineImageCollector? = null
 ) {
     for (attribute in attributes) {
         val name = attribute.name
         if (!isAllowedNoteAttribute(tagName, name)) continue
         if (dropSource && tagName == "img" && name == "src") continue
-        val sanitizedValue = sanitizeNoteAttributeValue(tagName, name, attribute.value, darkTheme)
-            ?: continue
+        val sanitizedValue = sanitizeNoteAttributeValue(
+            tagName,
+            name,
+            attribute.value,
+            darkTheme,
+            inlineCollector
+        ) ?: continue
         output.append(' ')
             .append(name)
             .append("=\"")
@@ -834,7 +855,8 @@ private fun sanitizeNoteAttributeValue(
     tagName: String,
     name: String,
     rawValue: String,
-    darkTheme: Boolean
+    darkTheme: Boolean,
+    inlineCollector: NoteInlineImageCollector? = null
 ): String? = when (name) {
     "class" -> {
         val decoded = decodeMinimalEntities(rawValue)
@@ -855,7 +877,15 @@ private fun sanitizeNoteAttributeValue(
         it == "oversized-inline-images" || it == "truncated-end"
     }
     "href" -> if (tagName == "a") normalizedAllowedNoteHref(rawValue) else null
-    "src" -> if (tagName == "img") normalizedAllowedInlineImageSrc(rawValue) else null
+    "src" -> if (tagName == "img" && inlineCollector != null) {
+        validatedAuthoredInlineImageDataUri(
+            rawSrc = rawValue,
+            limits = inlineCollector.limits,
+            budget = inlineCollector.budget
+        )
+    } else {
+        null
+    }
     "alt" -> if (tagName == "img") {
         val decoded = decodeMinimalEntities(rawValue)
         decoded.takeIf { it.length <= MAX_ALT_ATTRIBUTE_CHARS }
@@ -907,17 +937,6 @@ private fun normalizedAllowedNoteHref(rawHref: String): String? {
         lower.startsWith("mailto:") -> ExternalPdfOpener.normalizeSafeMailtoUrl(normalized)
         else -> null
     }
-}
-
-private fun normalizedAllowedInlineImageSrc(rawSrc: String): String? {
-    val normalized = decodeMinimalEntities(rawSrc).filterNot {
-        it.isWhitespace() || it.code < 0x20 || it.code == 0x7F
-    }
-    if (normalized.isEmpty()) return null
-    val lower = normalized.lowercase(Locale.US)
-    if (!lower.startsWith("data:image/")) return null
-    if (lower.startsWith("data:image/svg")) return null
-    return normalized
 }
 
 internal fun decodeMinimalEntities(input: String): String {

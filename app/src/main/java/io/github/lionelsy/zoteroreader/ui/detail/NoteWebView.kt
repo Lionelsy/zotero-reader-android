@@ -963,6 +963,7 @@ internal const val NOTE_MATH_FONT_STACK =
  * Network-layer allowlist for [NoteWebView]'s `shouldInterceptRequest`.
  * Blocks every remote `http://` / `https://` subresource (tracking pixels, external images,
  * stylesheets, fonts) as well as `file://`, `content://`, `javascript:`, and non-image `data:`.
+ * The main frame is limited to the app-generated note document forms only.
  */
 internal fun shouldAllowNoteSubresource(urlString: String?, isForMainFrame: Boolean): Boolean {
     if (urlString.isNullOrBlank()) return false
@@ -970,14 +971,50 @@ internal fun shouldAllowNoteSubresource(urlString: String?, isForMainFrame: Bool
     // The main frame is the app-generated HTML itself, loaded via loadDataWithBaseURL. On some
     // Chromium/WebView builds the main-frame request surfaces as the internal `data:` URL rather
     // than the synthetic base URL, so an exact-match check here was returning 403 and rendering
-    // `net::ERR_HTTP_RESPONSE_CODE_FAILURE` instead of the note.
-    if (isForMainFrame) return true
+    // `net::ERR_HTTP_RESPONSE_CODE_FAILURE` instead of the note. It must still stay restricted to
+    // those two generated forms; every other URL is denied.
+    if (isForMainFrame) return isAllowedNoteMainFrameUrl(trimmed)
     if (trimmed.startsWith("data:image/", ignoreCase = true) &&
         !trimmed.startsWith("data:image/svg", ignoreCase = true)
     ) {
         return true
     }
     return false
+}
+
+private const val NOTE_MAIN_FRAME_DATA_HTML_PREFIX = "data:text/html"
+
+/**
+ * Allowlist for the WebView's own main-frame document URL: exact `about:blank`, the internal
+ * `data:text/html` form, or the synthetic `https://zoterood.local/` root origin (with an optional
+ * same-document anchor fragment). Remote hosts, lookalike hosts, userinfo, ports, backslashes,
+ * control characters, and file/content/javascript/svg URIs are all rejected.
+ */
+private fun isAllowedNoteMainFrameUrl(url: String): Boolean {
+    if (url.isEmpty()) return false
+    if (url.equals("about:blank", ignoreCase = true)) return true
+    if (url.regionMatches(
+            0,
+            NOTE_MAIN_FRAME_DATA_HTML_PREFIX,
+            0,
+            NOTE_MAIN_FRAME_DATA_HTML_PREFIX.length,
+            ignoreCase = true
+        )
+    ) {
+        if (url.length == NOTE_MAIN_FRAME_DATA_HTML_PREFIX.length) return true
+        val next = url[NOTE_MAIN_FRAME_DATA_HTML_PREFIX.length]
+        return next == ';' || next == ','
+    }
+    if (!url.regionMatches(0, "https://", 0, 8, ignoreCase = true)) return false
+    if (url.any { it.code < 0x20 || it.code == 0x7F || it == '\\' }) return false
+    val rest = url.substring(8)
+    val slash = rest.indexOf('/')
+    if (slash <= 0) return false
+    val authority = rest.substring(0, slash)
+    if (!authority.equals(NOTE_SYNTHETIC_HOST, ignoreCase = true)) return false
+    val pathAndFragment = rest.substring(slash)
+    if (pathAndFragment == "/") return true
+    return pathAndFragment.startsWith("/#") && noteInPageAnchorFragment(url) != null
 }
 
 /**
@@ -1443,7 +1480,8 @@ internal fun buildEditorialNoteHtml(
     // same note without generated image markup.
     val hasImageKeys = sanitizedWithImages.inlinedImageKeys.isNotEmpty() ||
         sanitizedWithImages.omittedImageKeys.isNotEmpty() ||
-        sanitizedWithImages.referencedImageKeys.isNotEmpty()
+        sanitizedWithImages.referencedImageKeys.isNotEmpty() ||
+        sanitizedWithImages.hasKeyedImageMarkup
     val languageSource = if (hasImageKeys) {
         sanitizeNoteHtml(rawHtml, darkTheme = isDarkTheme, strings = strings)
     } else {

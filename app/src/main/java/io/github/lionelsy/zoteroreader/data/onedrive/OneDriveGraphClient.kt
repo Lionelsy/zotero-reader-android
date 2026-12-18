@@ -264,6 +264,42 @@ object OneDrivePathEncoder {
         return canonicalTarget
     }
 
+    /**
+     * Resolves `<rootDir>/<safeKey>` for a per-attachment local directory and requires the key
+     * directory itself to be a real directory reached without traversing a symlink. The root
+     * directory may itself be a user-configured symlink (it is canonicalized first), but a key
+     * directory that is a symlink to another key's directory must not be reused as this key's
+     * directory.
+     */
+    fun canonicalKeyDirectory(rootDir: File, safeKey: String): File {
+        require(
+            safeKey.isNotEmpty() &&
+                safeKey != "." &&
+                safeKey != ".." &&
+                !safeKey.contains('/') &&
+                !safeKey.contains('\\') &&
+                !safeKey.contains('\u0000')
+        ) {
+            "Invalid key directory segment"
+        }
+        val canonicalRoot = rootDir.canonicalFile
+        val rootPrefix = canonicalRoot.path.let {
+            if (it.endsWith(File.separator)) it else "$it${File.separator}"
+        }
+        val lexical = File(canonicalRoot, safeKey).absoluteFile.normalize()
+        val resolved = lexical.canonicalFile
+        require(resolved.path == lexical.path) {
+            "Key directory must not resolve through a symlink"
+        }
+        require(resolved.path.startsWith(rootPrefix)) {
+            "Resolved key directory escapes allowed root"
+        }
+        require(resolved.isDirectory) {
+            "Key directory is not a directory"
+        }
+        return resolved
+    }
+
     private fun isUnreservedRfc3986(b: Int): Boolean {
         return (b in 'A'.code..'Z'.code) ||
             (b in 'a'.code..'z'.code) ||

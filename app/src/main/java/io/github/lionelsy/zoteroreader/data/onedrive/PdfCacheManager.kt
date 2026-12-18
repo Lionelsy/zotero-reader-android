@@ -180,7 +180,7 @@ internal fun inspectCachedCandidate(
         OneDrivePathEncoder.validateAttachmentKey(attachment.key)
     }.getOrNull() ?: return CachedCandidateCheck.Rejected(CachedCandidateRejection.OUTSIDE_KEY_DIR)
     val keyDir = runCatching {
-        OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(cacheRootDir, safeKey))
+        OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
     }.getOrNull() ?: return CachedCandidateCheck.Rejected(CachedCandidateRejection.OUTSIDE_KEY_DIR)
     // Contract §6.3: only this attachment's own key directory may back its cache hit.
     if (file.path != keyDir.path && !file.path.startsWith(keyDir.path + File.separator)) {

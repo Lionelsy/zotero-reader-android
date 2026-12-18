@@ -4,11 +4,14 @@ import io.github.lionelsy.zoteroreader.data.notes.NoteImageFormat
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalService
+import io.github.lionelsy.zoteroreader.domain.NoteImageMime
 import io.github.lionelsy.zoteroreader.domain.NoteImageUnavailableReason
 import io.github.lionelsy.zoteroreader.domain.isValidNoteImageAttachmentKey
 import kotlinx.coroutines.CancellationException
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.Locale
 
 /** Bounds applied while turning locally resolved note images into inline data URIs. */
 internal data class NoteImageInlineLimits(
@@ -64,6 +67,13 @@ internal class NoteInlineImageCollector(
     val inlinedKeys: MutableList<String> = ArrayList()
     val omittedKeys: MutableList<String> = ArrayList()
     val budget: NoteInlineImageBudget = NoteInlineImageBudget()
+
+    /**
+     * True when any surviving `<img>` carries a `data-attachment-key` attribute, even when the key
+     * is malformed and never added to the key lists. Used so language detection ignores generated
+     * fallback copy for every keyed image shape.
+     */
+    var hasKeyedImageMarkup: Boolean = false
 }
 
 /** User-facing category for a keyed note image that could not be inlined. */
@@ -135,6 +145,149 @@ internal fun tryInlineNoteImage(
     budget: NoteInlineImageBudget
 ): String? =
     (attemptInlineNoteImage(available, limits, budget) as? NoteInlineImageAttempt.Inlined)?.dataUri
+
+private const val MAX_AUTHORED_DATA_URI_HEADER_CHARS = 64
+
+/**
+ * Validates an author-supplied inline `data:` image source before it reaches the rendered note.
+ *
+ * The author controls the whole URI, so the declared MIME type is only a claim: only PNG, JPEG,
+ * GIF and WebP are accepted, the payload is decoded within the per-image byte budget, its bytes
+ * must parse as the declared format (or be a tiny complete signature-only fixture), and its
+ * dimensions must fit the per-image pixel limit and the shared per-render image budget. The
+ * returned source is always rebuilt as canonical standard base64, so the authored parameter
+ * spelling can never smuggle markup into the attribute. SVG and every unsupported format, as
+ * well as malformed or oversized payloads, return null and leave the image without a source.
+ */
+internal fun validatedAuthoredInlineImageDataUri(
+    rawSrc: String,
+    limits: NoteImageInlineLimits,
+    budget: NoteImageInlineBudget
+): String? {
+    val normalized = decodeMinimalEntities(rawSrc).filterNot {
+        it.isWhitespace() || it.code < 0x20 || it.code == 0x7F
+    }
+    if (normalized.length < 6 || !normalized.regionMatches(0, "data:", 0, 5, ignoreCase = true)) {
+        return null
+    }
+    val comma = normalized.indexOf(',')
+    if (comma < 0 || comma - 5 > MAX_AUTHORED_DATA_URI_HEADER_CHARS) return null
+    val headerParts = normalized.substring(5, comma).split(';')
+    if (headerParts.isEmpty()) return null
+    val declaredMime = when (headerParts[0].trim().lowercase(Locale.US)) {
+        "image/png" -> NoteImageMime.PNG
+        "image/jpeg", "image/jpg" -> NoteImageMime.JPEG
+        "image/gif" -> NoteImageMime.GIF
+        "image/webp" -> NoteImageMime.WEBP
+        else -> return null
+    }
+    var isBase64 = false
+    for (index in 1 until headerParts.size) {
+        if (headerParts[index].trim().equals("base64", ignoreCase = true)) {
+            isBase64 = true
+        }
+    }
+    val maxBytes = limits.maxBytesPerImage
+    if (maxBytes <= 0L) return null
+    val payload = normalized.substring(comma + 1)
+    val bytes = if (isBase64) {
+        decodeBoundedBase64Payload(payload, maxBytes) ?: return null
+    } else {
+        decodeBoundedPercentPayload(payload, maxBytes) ?: return null
+    }
+    return validateAuthoredImageBytes(bytes, declaredMime, limits, budget)
+}
+
+private fun decodeBoundedBase64Payload(payload: String, maxBytes: Long): ByteArray? {
+    if (payload.isEmpty()) return null
+    val maxEncodedChars: Long = if (maxBytes >= (Int.MAX_VALUE.toLong() / 4L) * 3L) {
+        Long.MAX_VALUE
+    } else {
+        ((maxBytes + 2L) / 3L) * 4L
+    }
+    if (payload.length.toLong() > maxEncodedChars) return null
+    for (ch in payload) {
+        val isBase64Char =
+            ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '+' || ch == '/' || ch == '='
+        if (!isBase64Char) return null
+    }
+    val decoded = try {
+        Base64.getDecoder().decode(payload)
+    } catch (_: IllegalArgumentException) {
+        return null
+    }
+    if (decoded.isEmpty() || decoded.size.toLong() > maxBytes) return null
+    return decoded
+}
+
+private fun decodeBoundedPercentPayload(payload: String, maxBytes: Long): ByteArray? {
+    if (payload.isEmpty()) return null
+    val initialCapacity = minOf(maxBytes, 64L * 1024L).toInt().coerceAtLeast(32)
+    val out = ByteArrayOutputStream(initialCapacity)
+    var index = 0
+    while (index < payload.length) {
+        val ch = payload[index]
+        if (ch == '%') {
+            if (index + 2 >= payload.length) return null
+            val high = hexDigitValue(payload[index + 1])
+            val low = hexDigitValue(payload[index + 2])
+            if (high < 0 || low < 0) return null
+            if (out.size().toLong() + 1L > maxBytes) return null
+            out.write((high shl 4) or low)
+            index += 3
+        } else {
+            val codePoint = payload.codePointAt(index)
+            index += Character.charCount(codePoint)
+            if (codePoint < 0x80) {
+                if (out.size().toLong() + 1L > maxBytes) return null
+                out.write(codePoint)
+            } else {
+                val encoded = String(Character.toChars(codePoint)).toByteArray(Charsets.UTF_8)
+                if (out.size().toLong() + encoded.size.toLong() > maxBytes) return null
+                out.write(encoded)
+            }
+        }
+    }
+    val bytes = out.toByteArray()
+    return bytes.takeIf { it.isNotEmpty() }
+}
+
+private fun hexDigitValue(ch: Char): Int = when (ch) {
+    in '0'..'9' -> ch - '0'
+    in 'a'..'f' -> ch - 'a' + 10
+    in 'A'..'F' -> ch - 'A' + 10
+    else -> -1
+}
+
+private fun validateAuthoredImageBytes(
+    bytes: ByteArray,
+    declaredMime: NoteImageMime,
+    limits: NoteImageInlineLimits,
+    budget: NoteImageInlineBudget
+): String? {
+    val header = NoteImageFormat.inspect(bytes)
+    val pixels: Long
+    val resolvedMime: NoteImageMime
+    if (header != null) {
+        if (header.mimeType != declaredMime) return null
+        if (header.width <= 0 || header.height <= 0) return null
+        pixels = header.width.toLong() * header.height.toLong()
+        if (pixels <= 0L) return null
+        resolvedMime = header.mimeType
+    } else {
+        // Tiny signature-only fixture (e.g. an 8-byte PNG signature): no decodable pixels.
+        val signatureMime = NoteImageFormat.signatureMimeType(bytes) ?: return null
+        if (signatureMime != declaredMime) return null
+        pixels = 0L
+        resolvedMime = signatureMime
+    }
+    if (bytes.size.toLong() > limits.maxBytesPerImage || pixels > limits.maxPixelsPerImage) {
+        return null
+    }
+    if (!budget.reserve(bytes.size.toLong(), pixels, limits)) return null
+    val encoded = Base64.getEncoder().encodeToString(bytes)
+    return "data:${resolvedMime.value};base64,$encoded"
+}
 
 internal data class NoteResolvedInlineImages(
     val results: Map<String, NoteImageLocalResult>,

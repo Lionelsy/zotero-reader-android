@@ -1381,15 +1381,15 @@ internal fun locateDirectMirrorFile(
     attachment: AttachmentEntity
 ): File? {
     val keyDir = runCatching {
-        OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(mirrorRoot, safeKey))
+        OneDrivePathEncoder.canonicalKeyDirectory(mirrorRoot, safeKey)
     }.getOrNull() ?: return null
-    if (!keyDir.exists() || !keyDir.isDirectory || !keyDir.canRead()) return null
+    if (!keyDir.isDirectory || !keyDir.canRead()) return null
 
     val filename = attachment.filename.trim()
     if (filename.isNotEmpty()) {
         val direct = runCatching {
             val safeName = OneDrivePathEncoder.validateRemoteFilename(filename)
-            OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, File(keyDir, safeName))
+            OneDrivePathEncoder.ensureWithinDirectory(keyDir, File(keyDir, safeName))
         }.getOrNull()
         if (direct != null && direct.exists() && direct.isFile && direct.canRead() && direct.length() > 0L) {
             return direct
@@ -1416,7 +1416,7 @@ internal fun locateDirectMirrorFile(
         }
         uniqueNameMatches.singleOrNull()?.let { match ->
             return runCatching {
-                OneDrivePathEncoder.ensureWithinDirectory(mirrorRoot, match)
+                OneDrivePathEncoder.ensureWithinDirectory(keyDir, match)
             }.getOrNull()
         }
     }

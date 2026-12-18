@@ -20,12 +20,40 @@ internal object NoteImageFormat {
         0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
     )
 
+    /** Signature-only payloads are accepted only for tiny fixtures without decodable pixels. */
+    internal const val MAX_SIGNATURE_ONLY_BYTES = 16
+
     fun inspect(bytes: ByteArray): NoteImageHeader? {
         if (bytes.isEmpty()) return null
         return parsePng(bytes)
             ?: parseJpeg(bytes)
             ?: parseGif(bytes)
             ?: parseWebp(bytes)
+    }
+
+    /**
+     * Returns the format whose complete magic signature [bytes] carries when the payload is tiny
+     * enough to hold only that signature (no decodable dimensions). Used exclusively for the legacy
+     * signature-only note image fixture; anything with a parseable header goes through [inspect].
+     */
+    fun signatureMimeType(bytes: ByteArray): NoteImageMime? {
+        if (bytes.isEmpty() || bytes.size > MAX_SIGNATURE_ONLY_BYTES) return null
+        if (bytes.size >= PNG_SIGNATURE.size &&
+            PNG_SIGNATURE.indices.all { bytes[it] == PNG_SIGNATURE[it] }
+        ) {
+            return NoteImageMime.PNG
+        }
+        if (bytes.size >= 3 && u8(bytes, 0) == 0xFF && u8(bytes, 1) == 0xD8 && u8(bytes, 2) == 0xFF) {
+            return NoteImageMime.JPEG
+        }
+        if (bytes.size >= 6) {
+            val header = String(bytes, 0, 6, Charsets.US_ASCII)
+            if (header == "GIF87a" || header == "GIF89a") return NoteImageMime.GIF
+        }
+        if (bytes.size >= 12 && matchesAscii(bytes, 0, "RIFF") && matchesAscii(bytes, 8, "WEBP")) {
+            return NoteImageMime.WEBP
+        }
+        return null
     }
 
     private fun parsePng(bytes: ByteArray): NoteImageHeader? {
