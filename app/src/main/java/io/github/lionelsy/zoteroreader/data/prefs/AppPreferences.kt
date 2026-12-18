@@ -17,7 +17,6 @@ import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.io.File
 import java.io.IOException
 import java.security.KeyStore
 import java.util.concurrent.ConcurrentHashMap
@@ -181,6 +180,25 @@ internal data class ContainerDestruction(
      * can be read, and the disk does not say it still has to be destroyed.
      */
     val finished: Boolean get() = secretsGone && record != WipeRecord.STALE
+}
+
+/**
+ * What an attempt to clean up the legacy source container after a verified migration achieved.
+ * Only flags and the sanitized [ContainerDestruction]; no key names or values.
+ */
+internal data class LegacyCleanupAttempt(
+    val attempted: Boolean,
+    val outcome: ContainerDestruction?,
+    val residualReadable: Boolean,
+    val retryRecorded: Boolean
+)
+
+/**
+ * Cleanup seam for the legacy source container after a migration. The active store retries it on
+ * user-visible clear/sign-out actions and reports a readable residual instead of success.
+ */
+internal interface LegacySecretCleanupHook {
+    fun retryForUserAction(): LegacyCleanupAttempt
 }
 
 /**
@@ -474,13 +492,32 @@ internal class ResilientSecretStore(
     internal var onDowngradedToMemory: (() -> Unit)? = null
 
     @Volatile
-    override var savedSecretsMaySurviveWipe: Boolean = unfinishedDestruction?.secretsGone == false
-        private set
+    private var activeSavedSecretsMaySurvive: Boolean = unfinishedDestruction?.secretsGone == false
 
     /** False while a readable container is left and the disk refused the record that has the next launch destroy it. */
     @Volatile
-    override var wipeRetryIsRecorded: Boolean = unfinishedDestruction?.record != WipeRecord.UNRECORDED
-        private set
+    private var activeWipeRetryIsRecorded: Boolean = unfinishedDestruction?.record != WipeRecord.UNRECORDED
+
+    @Volatile
+    private var legacyCleanupResidual: Boolean = false
+
+    @Volatile
+    private var legacyCleanupRetryRecorded: Boolean = true
+
+    /**
+     * Optional cleanup for the legacy source container after a verified migration. Attached by the
+     * owner once the new active store is open; user clear/sign-out actions retry it and report a
+     * readable residual instead of claiming success.
+     */
+    @Volatile
+    internal var legacyCleanupHook: LegacySecretCleanupHook? = null
+
+    override val savedSecretsMaySurviveWipe: Boolean
+        get() = activeSavedSecretsMaySurvive || legacyCleanupResidual
+
+    /** False while a readable container is left and the disk refused the record that has the next launch destroy it. */
+    override val wipeRetryIsRecorded: Boolean
+        get() = activeWipeRetryIsRecorded && legacyCleanupRetryRecorded
 
     // Not read from [unfinishedDestruction]: as far as this store is concerned a launch that stayed
     // off the disk has destroyed nothing, and "Clear all data" in it must still try while a
@@ -583,51 +620,80 @@ internal class ResilientSecretStore(
         replayPending()
     }
 
-    override fun removeCredentials(vararg keys: String): CredentialRemoval = synchronized(lock) {
-        val wasPersisting = isHardwareBackedPersistent
-        // Read before anything is touched: whether this call destroyed a container a later launch
-        // could still have read is what decides between "nothing changed" and "credentials gone".
-        val wasSurviving = savedSecretsMaySurviveWipe
-        if (wasPersisting) {
-            // Parked operations on these keys are void: the credential is to be gone, and one of
-            // them replayed later would put it back.
-            keys.forEach { pending.remove(it) }
-            // Straight to the disk store, not through the replay: that stops at the first operation
-            // the disk refuses, and a removal queued behind it would not even be tried.
-            when (val outcome = attempt { delegate.removeCredentials(*keys) }) {
-                // The removal was written and the disk still refused it. Left in this process it
-                // would die there, and the next launch would read the credential again. Something
-                // the user deleted must not come back: stop persisting, destroy what is persisted.
-                is Attempt.Transient -> degradeToMemory(outcome.error, removalForcedIt = true)
-                // A confirmed-corrupt failure has made the store give up inside `attempt` already.
-                Attempt.Degraded -> Unit
-                is Attempt.Ok -> Unit
+    override fun removeCredentials(vararg keys: String): CredentialRemoval {
+        return synchronized(lock) {
+            val wasPersisting = isHardwareBackedPersistent
+            // Read before anything is touched: whether this call destroyed a container a later
+            // launch could still have read is what decides between "nothing changed" and
+            // "credentials gone".
+            val wasSurviving = activeSavedSecretsMaySurvive
+            if (wasPersisting) {
+                // Parked operations on these keys are void: the credential is to be gone, and one
+                // of them replayed later would put it back.
+                keys.forEach { pending.remove(it) }
+                // Straight to the disk store, not through the replay: that stops at the first
+                // operation the disk refuses, and a removal queued behind it would not even be
+                // tried.
+                when (val outcome = attempt { delegate.removeCredentials(*keys) }) {
+                    // The removal was written and the disk still refused it. Left in this process
+                    // it would die there, and the next launch would read the credential again.
+                    // Something the user deleted must not come back: stop persisting, destroy
+                    // what is persisted.
+                    is Attempt.Transient -> degradeToMemory(outcome.error, removalForcedIt = true)
+                    // A confirmed-corrupt failure has made the store give up inside `attempt`
+                    // already.
+                    Attempt.Degraded -> Unit
+                    is Attempt.Ok -> Unit
+                }
+            } else if (fallbackActive) {
+                memoryFallback.removeKeys(*keys)
+            } else {
+                delegate.removeKeys(*keys)
             }
-        } else if (fallbackActive) {
-            memoryFallback.removeKeys(*keys)
-        } else {
-            delegate.removeKeys(*keys)
-        }
-        // A container this store does not use may still hold the credential: one a launch that fell
-        // back to memory could not destroy, or one whose master key an earlier destruction did not
-        // get. The session being signed out of is the one in it, so the destruction is tried again
-        // here. (A store that gave up just above has made its own attempt.)
-        if (!wasPersisting && savedSecretsMaySurviveWipe && !destroyDiskContainerSafely()) {
-            noteContainerSurvived()
-        }
-        when {
-            // Judged by the store's state around the call, not by what the removal alone returned:
-            // this first branch needs what a later launch could read before it, the others what is
-            // left after.
-            !wasPersisting && !wasSurviving -> CredentialRemoval.NOTHING_PERSISTED
-            // The container survived. A later launch destroys it before it opens anything, but only
-            // when the disk took the record that says so; without it the session is simply back.
-            savedSecretsMaySurviveWipe && wipeRetryIsRecorded -> CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND
-            savedSecretsMaySurviveWipe -> CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED
-            // A store that gave up here, or a container that could still be read until this call
-            // destroyed it: the saved credentials are gone either way.
-            !wasPersisting || !isHardwareBackedPersistent -> CredentialRemoval.SAVED_CREDENTIALS_CLEARED
-            else -> CredentialRemoval.PERSISTED
+            // A container this store does not use may still hold the credential: one a launch
+            // that fell back to memory could not destroy, or one whose master key an earlier
+            // destruction did not get. The session being signed out of is the one in it, so the
+            // destruction is tried again here. (A store that gave up just above has made its own
+            // attempt.)
+            if (!wasPersisting && activeSavedSecretsMaySurvive && !destroyDiskContainerSafely()) {
+                noteContainerSurvived()
+            }
+            val activeOutcome = when {
+                // Judged by the store's state around the call, not by what the removal alone
+                // returned: this first branch needs what a later launch could read before it, the
+                // others what is left after.
+                !wasPersisting && !wasSurviving -> CredentialRemoval.NOTHING_PERSISTED
+                // The container survived. A later launch destroys it before it opens anything,
+                // but only when the disk took the record that says so; without it the session is
+                // simply back.
+                activeSavedSecretsMaySurvive && activeWipeRetryIsRecorded ->
+                    CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND
+                activeSavedSecretsMaySurvive -> CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED
+                // A store that gave up here, or a container that could still be read until this
+                // call destroyed it: the saved credentials are gone either way.
+                !wasPersisting || !isHardwareBackedPersistent ->
+                    CredentialRemoval.SAVED_CREDENTIALS_CLEARED
+                else -> CredentialRemoval.PERSISTED
+            }
+            val hook = legacyCleanupHook
+            if (hook == null) {
+                activeOutcome
+            } else {
+                val attempt = retryLegacyCleanup(hook)
+                if (applyLegacyCleanupResult(attempt)) {
+                    // The active removal did not make the legacy copy go away; a readable legacy
+                    // container still holds saved credentials, so this must not be reported as
+                    // persisted.
+                    when {
+                        activeOutcome == CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED ->
+                            CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED
+                        attempt.retryRecorded -> CredentialRemoval.SAVED_CREDENTIALS_LEFT_BEHIND
+                        else -> CredentialRemoval.SAVED_CREDENTIALS_LEFT_UNRECORDED
+                    }
+                } else {
+                    activeOutcome
+                }
+            }
         }
     }
 
@@ -667,7 +733,7 @@ internal class ResilientSecretStore(
         // Deleting the container is mandatory whenever the app is (or just became) memory-only,
         // when a container of an earlier session is still readable, or when the delegate is a
         // detached in-memory store left behind by a failed init.
-        val mustDestroyContainer = fallbackActive || savedSecretsMaySurviveWipe || !delegateCleared
+        val mustDestroyContainer = fallbackActive || activeSavedSecretsMaySurvive || !delegateCleared
         var containerDeleted = false
         var deletionError: String? = null
         if (mustDestroyContainer) {
@@ -677,7 +743,7 @@ internal class ResilientSecretStore(
             }
         }
 
-        val diskCleared = when {
+        val activeDiskCleared = when {
             containerDeleted -> true
             mustDestroyContainer -> false
             else -> delegateCleared
@@ -686,12 +752,30 @@ internal class ResilientSecretStore(
         // Only an outcome that leaves recoverable credentials behind is reported as a failure.
         // A failed encrypted commit followed by a successful container delete is fully remediated
         // and is still logged through SafeCrashRecorder above.
-        val failure = when {
+        val activeFailure = when {
             deletionError != null -> appendFailure(delegateError, deletionError)
             delegateCleared -> null
             containerDeleted -> null
             else -> delegateError
         }
+
+        var legacyFailure: String? = null
+        val hook = legacyCleanupHook
+        if (hook != null) {
+            val attempt = retryLegacyCleanup(hook)
+            if (applyLegacyCleanupResult(attempt)) {
+                legacyFailure = lastContainerNote ?: containerSurvivedNote()
+            } else if (deletionError != null) {
+                lastContainerNote = containerSurvivedNote()
+            }
+        }
+
+        val failure = if (legacyFailure != null) {
+            appendFailure(activeFailure, legacyFailure)
+        } else {
+            activeFailure
+        }
+        val diskCleared = activeDiskCleared && legacyFailure == null
 
         // A failed encrypted commit followed by a successful container delete is fully remediated:
         // it must not be reported as residual risk, but the diagnostic must stay visible.
@@ -711,7 +795,12 @@ internal class ResilientSecretStore(
         )
         // The two kinds are kept apart so that each shows only what its latest attempt said.
         lastWipeFailure = if (failure == null) remediatedDiagnostic else delegateError
-        lastContainerNote = deletionError
+        lastContainerNote = when {
+            legacyFailure != null -> legacyFailure
+            deletionError != null -> containerSurvivedNote()
+            activeSavedSecretsMaySurvive || legacyCleanupResidual -> containerSurvivedNote()
+            else -> null
+        }
         result
     }
 
@@ -803,20 +892,56 @@ internal class ResilientSecretStore(
             SafeCrashRecorder.recordNonFatal("encrypted_prefs_disk_wipe", t)
             // Not known, so assumed: whatever was on the container may still be read, and no
             // record of it is known to be on the disk.
-            savedSecretsMaySurviveWipe = true
-            wipeRetryIsRecorded = false
+            activeSavedSecretsMaySurvive = true
+            activeWipeRetryIsRecorded = false
             return false
         }
-        savedSecretsMaySurviveWipe = !outcome.secretsGone
+        activeSavedSecretsMaySurvive = !outcome.secretsGone
         // Only a record that is known to be missing makes this false: the status then says that
         // no launch retries by itself, and the sign-out is reported as one that may come back.
-        wipeRetryIsRecorded = outcome.record != WipeRecord.UNRECORDED
+        activeWipeRetryIsRecorded = outcome.record != WipeRecord.UNRECORDED
         if (outcome.secretsGone) {
             diskContainerDeleted = true
             lastWipeFailure = null
-            lastContainerNote = null
+            lastContainerNote = if (legacyCleanupResidual) containerSurvivedNote() else null
         }
         return outcome.secretsGone
+    }
+
+    /** Runs the attached legacy-cleanup hook; a throwing hook is an unrecorded readable residual. */
+    private fun retryLegacyCleanup(hook: LegacySecretCleanupHook): LegacyCleanupAttempt {
+        return try {
+            hook.retryForUserAction()
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("secret_container_legacy_cleanup", t)
+            LegacyCleanupAttempt(
+                attempted = true,
+                outcome = null,
+                residualReadable = true,
+                retryRecorded = false
+            )
+        }
+    }
+
+    /**
+     * Applies the outcome of a legacy-cleanup attempt. Returns true while a readable legacy
+     * container is left; only then does it keep the residual flags and the retry note.
+     */
+    private fun applyLegacyCleanupResult(attempt: LegacyCleanupAttempt): Boolean {
+        if (attempt.residualReadable) {
+            legacyCleanupResidual = true
+            legacyCleanupRetryRecorded = attempt.retryRecorded
+            lastContainerNote = containerSurvivedNote()
+            return true
+        }
+        legacyCleanupResidual = false
+        legacyCleanupRetryRecorded = true
+        if (activeSavedSecretsMaySurvive) {
+            lastContainerNote = containerSurvivedNote()
+        } else if (lastContainerNote != null) {
+            lastContainerNote = null
+        }
+        return false
     }
 
     /**
@@ -1722,23 +1847,23 @@ class AppPreferences internal constructor(
         const val DEFAULT_PDF_NIGHT_INVERT = false
         const val DEFAULT_SCREEN_PROTECTION_ENABLED = false
 
-        private const val SECRET_ZOTERO_API_KEY = "zotero_api_key"
-        private const val SECRET_ONEDRIVE_ACCESS_TOKEN = "onedrive_access_token"
-        private const val SECRET_ONEDRIVE_REFRESH_TOKEN = "onedrive_refresh_token"
-        private const val SECRET_ONEDRIVE_TOKEN_EXPIRES_AT = "onedrive_token_expires_at"
-        private const val SECRET_ONEDRIVE_PKCE_VERIFIER = "onedrive_pkce_verifier"
-        private const val SECRET_ONEDRIVE_OAUTH_STATE = "onedrive_oauth_state"
-        private const val SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT = "onedrive_oauth_state_created_at"
-        private const val SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT = "onedrive_sign_in_attempt_at"
-        private const val SECRET_ONEDRIVE_ACCOUNT_EMAIL = "onedrive_account_email"
-        private const val SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME = "onedrive_account_display_name"
+        internal const val SECRET_ZOTERO_API_KEY = "zotero_api_key"
+        internal const val SECRET_ONEDRIVE_ACCESS_TOKEN = "onedrive_access_token"
+        internal const val SECRET_ONEDRIVE_REFRESH_TOKEN = "onedrive_refresh_token"
+        internal const val SECRET_ONEDRIVE_TOKEN_EXPIRES_AT = "onedrive_token_expires_at"
+        internal const val SECRET_ONEDRIVE_PKCE_VERIFIER = "onedrive_pkce_verifier"
+        internal const val SECRET_ONEDRIVE_OAUTH_STATE = "onedrive_oauth_state"
+        internal const val SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT = "onedrive_oauth_state_created_at"
+        internal const val SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT = "onedrive_sign_in_attempt_at"
+        internal const val SECRET_ONEDRIVE_ACCOUNT_EMAIL = "onedrive_account_email"
+        internal const val SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME = "onedrive_account_display_name"
 
         /**
          * Exhaustive list of secret keys used by [clearAllSecrets]. The blanket store wipe also
          * removes unknown keys, but every new secret must be added here so the explicit deletion
          * step stays auditable and a regression is caught during review.
          */
-        private val ALL_SECRET_KEYS = arrayOf(
+        internal val ALL_SECRET_KEYS = arrayOf(
             SECRET_ZOTERO_API_KEY,
             SECRET_ONEDRIVE_ACCESS_TOKEN,
             SECRET_ONEDRIVE_REFRESH_TOKEN,
@@ -1939,43 +2064,8 @@ class AppPreferences internal constructor(
          * undecryptable (crypto-erase), so a credential reported as cleared can never be recovered
          * from disk later. The two halves are reported apart: see [ContainerDestruction].
          */
-        private fun destroyEncryptedContainer(appContext: Context): ContainerDestruction {
-            val prefsFile = File(
-                appContext.applicationInfo.dataDir,
-                "shared_prefs/$SECRET_PREFS_NAME.xml"
-            )
-            val backupFile = File(prefsFile.path + ".bak")
-
-            try {
-                appContext.deleteSharedPreferences(SECRET_PREFS_NAME)
-            } catch (t: Throwable) {
-                SafeCrashRecorder.recordNonFatal("encrypted_prefs_container_delete", t)
-            }
-            // deleteSharedPreferences can return without removing a file recreated by a stale
-            // SharedPreferences writer; delete directly as a fallback.
-            if (prefsFile.exists()) runCatching { prefsFile.delete() }
-            if (backupFile.exists()) runCatching { backupFile.delete() }
-            val filesGone = !prefsFile.exists() && !backupFile.exists()
-            if (!filesGone) {
-                SafeCrashRecorder.recordNonFatal(
-                    "encrypted_prefs_container_delete",
-                    IllegalStateException("Encrypted preferences file still present on disk")
-                )
-            }
-
-            val keyDeleted = try {
-                val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-                if (keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
-                    keyStore.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-                }
-                !keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-            } catch (t: Throwable) {
-                SafeCrashRecorder.recordNonFatal("encrypted_prefs_master_key_delete", t)
-                false
-            }
-
-            return ContainerDestruction(filesGone = filesGone, keyDeleted = keyDeleted)
-        }
+        private fun destroyEncryptedContainer(appContext: Context): ContainerDestruction =
+            destroyLegacySecretContainer(appContext)
 
         private fun createEncryptedSharedPreferences(
             appContext: Context
