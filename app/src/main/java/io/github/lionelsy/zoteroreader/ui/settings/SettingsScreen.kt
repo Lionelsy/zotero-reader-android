@@ -638,21 +638,17 @@ fun SettingsScreen(
     // working code.
     @Suppress("ProduceStateDoesNotAssignValue")
     val mirrorStatus by produceState<LocalMirrorStatus>(
-        initialValue = if (settings.localStorageMirrorPath.isBlank()) {
-            LocalMirrorStatus.Disabled
-        } else {
-            LocalMirrorStatus.Checking
-        },
+        initialValue = localMirrorInitialStatus(settings.localStorageMirrorPath),
         settings.localStorageMirrorPath
     ) {
         val path = settings.localStorageMirrorPath
-        value = if (path.isBlank()) {
-            LocalMirrorStatus.Disabled
-        } else {
-            withContext(Dispatchers.IO) {
-                OneDriveFileManager.checkLocalMirrorStatus(context, path, appStrings)
+        value = loadLocalMirrorStatus(
+            localMirrorPath = path,
+            ioDispatcher = Dispatchers.IO,
+            probe = { resolvedPath ->
+                OneDriveFileManager.checkLocalMirrorStatus(context, resolvedPath, appStrings)
             }
-        }
+        )
     }
     // The local folder is a PDF source of its own, not a sub-state of OneDrive. Show its probe
     // result in the collapsed row so a broken grant is visible without expanding the section.

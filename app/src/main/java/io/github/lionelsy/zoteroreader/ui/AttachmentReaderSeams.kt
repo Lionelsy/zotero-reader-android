@@ -5,8 +5,11 @@ import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.LastReadAtWriteCoalescer
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorCopyMismatchException
+import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
+import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReport
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.ui.ReaderRequestCoordinator.Kind
@@ -65,6 +68,149 @@ internal fun shouldStartSwitchSourcePageWrite(
     staleClearEpoch: Boolean,
     requestIsCurrent: Boolean
 ): Boolean = !staleClearEpoch && requestIsCurrent
+
+/** Publishes switch progress only while [request] still owns the switch; returns whether it ran. */
+internal fun publishOwnedPdfSwitchProgress(
+    readerCoordinator: ReaderRequestCoordinator,
+    request: ReaderRequestCoordinator.Request,
+    targetAttachmentKey: String,
+    publish: () -> Unit
+): Boolean {
+    if (!readerCoordinator.publishProgress(request, targetAttachmentKey)) return false
+    publish()
+    return true
+}
+
+/** Clears switch progress only while [request] still owns it; returns whether it ran. */
+internal fun clearOwnedPdfSwitchProgress(
+    readerCoordinator: ReaderRequestCoordinator,
+    request: ReaderRequestCoordinator.Request,
+    clear: () -> Unit
+): Boolean {
+    if (!readerCoordinator.clearProgress(request)) return false
+    clear()
+    return true
+}
+
+/**
+ * Stops only the blocking download owned by [request] and schedules the offline-truth refresh
+ * after that operation stops. No request means nothing to cancel and nothing to refresh.
+ */
+internal fun cancelOwnedReaderRequestDownload(
+    request: ReaderRequestCoordinator.Request?,
+    ownerJobFor: (ReaderRequestCoordinator.Request) -> Job?,
+    files: OneDriveFileService,
+    refreshAfterAbort: (Job?, String) -> Unit
+) {
+    if (request == null) return
+    val ownerJob = ownerJobFor(request)
+    cancelOwnedDownloadOperation(
+        files = files,
+        attachmentKey = request.attachmentKey,
+        ownerJob = ownerJob
+    )
+    refreshAfterAbort(ownerJob, request.attachmentKey)
+}
+
+/** Which PDF sources are usable for the current probed local-folder status. */
+internal data class PdfSourceReadiness(
+    val localFolderReady: Boolean,
+    val isOneDriveReady: Boolean
+)
+
+internal fun resolvePdfSourceReadiness(
+    signedIn: Boolean,
+    hasOneDriveToken: Boolean,
+    localFolderStatus: LocalMirrorStatus
+): PdfSourceReadiness {
+    val localFolderReady = localFolderStatus.isAccessible
+    return PdfSourceReadiness(
+        localFolderReady = localFolderReady,
+        isOneDriveReady = signedIn || hasOneDriveToken || localFolderReady
+    )
+}
+
+/** Local-source failure copy: always points at the folder, never at OneDrive sign-in. */
+internal fun localFolderUnavailableMessage(
+    status: LocalMirrorStatus,
+    strings: AppStrings
+): String = when (status) {
+    is LocalMirrorStatus.SafPermissionRevoked ->
+        strings.format(
+            R.string.viewmodel_local_folder_permission_revoked,
+            status.displayLabel
+        )
+    is LocalMirrorStatus.SafUnavailable ->
+        strings.format(
+            R.string.viewmodel_local_folder_unavailable,
+            status.displayLabel
+        )
+    is LocalMirrorStatus.DirectUnreadable ->
+        strings.format(
+            R.string.viewmodel_local_folder_direct_unreadable,
+            status.path
+        )
+    LocalMirrorStatus.Checking ->
+        strings[R.string.viewmodel_local_folder_checking]
+    else ->
+        strings[R.string.viewmodel_local_folder_temporarily_unavailable]
+}
+
+/** Attachment and parent-item keys backed by a probed readable file. */
+internal data class OfflineTruthKeys(
+    val attachmentKeys: Set<String>,
+    val itemKeys: Set<String>
+)
+
+internal fun offlineTruthKeySets(
+    rows: List<AttachmentEntity>,
+    cachedStates: List<DownloadState.Cached>,
+    rowReadable: (AttachmentEntity) -> Boolean,
+    cachedFileReadable: (DownloadState.Cached) -> Boolean,
+    parentItemKeyFor: (String) -> String?
+): OfflineTruthKeys {
+    val readableRows = rows.filter(rowReadable)
+    val readableStates = cachedStates.filter(cachedFileReadable)
+    val attachments = HashSet<String>()
+    readableRows.mapTo(attachments) { it.key }
+    readableStates.mapTo(attachments) { it.attachmentKey }
+    val items = HashSet<String>()
+    readableRows.forEach { row -> row.parentItemKey?.let(items::add) }
+    for (state in readableStates) {
+        val parent = parentItemKeyFor(state.attachmentKey)
+        if (parent != null) items.add(parent)
+    }
+    return OfflineTruthKeys(
+        attachmentKeys = attachments,
+        itemKeys = items
+    )
+}
+
+/**
+ * Reports a finished prefetch run: a successful report is summarized into the snackbar and
+ * triggers the cache/offline refreshes; a failure is reported only when it is not a stale-epoch
+ * or cancellation result.
+ */
+internal suspend fun completePrefetchRun(
+    collectionName: String,
+    result: Result<PrefetchReport>,
+    isStaleEpoch: () -> Boolean,
+    strings: AppStrings,
+    emitSnackbar: (String) -> Unit,
+    onSuccess: () -> Unit,
+    onFailure: (String, Throwable) -> Unit
+) {
+    if (isStaleEpoch()) return
+    result.onSuccess { report ->
+        if (isStaleEpoch()) return@onSuccess
+        emitSnackbar(prefetchSummary(collectionName, report, strings))
+        onSuccess()
+    }.onFailure { error ->
+        if (error !is CancellationException && !isStaleEpoch()) {
+            onFailure(strings[R.string.viewmodel_prefetch_failed], error)
+        }
+    }
+}
 
 /**
  * Whether the captured source page may still be persisted. A live session on the same source

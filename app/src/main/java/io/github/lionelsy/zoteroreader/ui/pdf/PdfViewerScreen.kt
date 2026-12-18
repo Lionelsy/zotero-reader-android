@@ -901,31 +901,21 @@ fun PdfViewerScreen(
         // Show the target capsule spinner immediately; the ViewModel may need a full-file MD5
         // check before it can publish switchingProgress.
         switchUiState.requestSwitch(target.key)
-        val isBilingualPair = isProvenBilingualPairSwitch(
+        val switchPlan = planPdfViewerAttachmentSwitch(
             current = currentAttachment,
             target = target,
             candidates = pdfCandidates,
-            manualPair = manualBilingualPair
-        )
-        val switchPage = resolvePdfViewerSwitchPage(
-            isProvenPair = isBilingualPair,
-            sourcePageIndex = currentPageIndex,
-            sourceTotalPages = pageCount,
+            manualPair = manualBilingualPair,
+            currentPageIndex = currentPageIndex,
+            pageCount = pageCount,
             activeRenderer = activeRenderer,
-            settledRenderer = settledInitialScrollRenderer,
-            targetSavedPage = target.lastReadPage.coerceAtLeast(0)
+            settledRenderer = settledInitialScrollRenderer
         )
-        if (switchPage.transfersPage) {
+        if (switchPlan.switchPage.transfersPage) {
             latestOnPageChanged(currentPageIndex, pageCount)
-            pendingPageTransfer = PageTransferState(
-                targetAttachmentKey = target.key,
-                sourcePageIndex = currentPageIndex,
-                sourceTotalPages = pageCount
-            )
-        } else {
-            pendingPageTransfer = null
         }
-        onSwitchAttachmentWithPage?.invoke(target, switchPage.targetPageIndex)
+        pendingPageTransfer = switchPlan.pendingPageTransfer
+        onSwitchAttachmentWithPage?.invoke(target, switchPlan.switchPage.targetPageIndex)
         onSwitchAttachment(target)
     }
 
@@ -1651,7 +1641,7 @@ private fun PdfPageSheet(
 }
 
 @Composable
-private fun PdfTopOverlayBar(
+internal fun PdfTopOverlayBar(
     paperTitle: String,
     currentAttachment: AttachmentEntity,
     siblingPdfAttachments: List<AttachmentEntity>,
@@ -2164,45 +2154,20 @@ private fun rememberPdfTopBarWidths(
 ): PdfTopBarWidths? {
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
-    val labelStyle = LocalTextStyle.current.copy(
-        fontSize = PdfTopBarLabelFontSize,
-        fontWeight = FontWeight.SemiBold
-    )
+    val labelStyle = pdfTopBarMeasureLabelStyle(LocalTextStyle.current)
     return remember(textMeasurer, density, labelStyle, bilingualLabel, twoPageLabel, notesLabel) {
-        runCatching {
+        pdfTopBarWidthsOrNull {
             with(density) {
-                fun labelWidthDp(text: String): Float =
-                    textMeasurer.measure(AnnotatedString(text), labelStyle).size.width.toDp().value
-
-                val iconButton = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.toFloat()
-                val segment = 2 * PdfTopBarCapsuleSegmentHorizontalPadding.value
-                val capsule = 2 * PdfTopBarCapsuleBorder.value + 2 * PdfTopBarCapsulePadding.value +
-                    maxOf(segment + labelWidthDp("PDF"), iconButton) +
-                    maxOf(segment + labelWidthDp(bilingualLabel), iconButton) +
-                    PdfTopBarCapsuleSpacer.value +
-                    // One segment shows a spinner at a time: the copy being switched to.
-                    PdfTopBarCapsuleSpinnerSize.value + PdfTopBarCapsuleSpinnerGap.value
-                val toggleFixed = 2 * PdfTopBarToggleHorizontalPadding.value +
-                    PdfTopBarToggleIconSize.value
-                val toggleIconOnly = maxOf(toggleFixed, iconButton)
-                PdfTopBarWidths(
-                    chromeDp = 2 * PdfTopBarRowHorizontalPadding.value + 2 * iconButton +
-                        PdfTopBarTitleEndPadding.value,
-                    nightInvertDp = iconButton,
-                    bilingualCapsuleDp = capsule,
-                    twoPageToggleLabeledDp = maxOf(
-                        toggleFixed + PdfTopBarToggleLabelGap.value + labelWidthDp(twoPageLabel),
-                        iconButton
-                    ) + PdfTopBarTwoPageToggleSpacer.value,
-                    twoPageToggleIconOnlyDp = toggleIconOnly + PdfTopBarTwoPageToggleSpacer.value,
-                    notesToggleLabeledDp = maxOf(
-                        toggleFixed + PdfTopBarToggleLabelGap.value + labelWidthDp(notesLabel),
-                        iconButton
-                    ) + PdfTopBarNotesToggleSpacer.value,
-                    notesToggleIconOnlyDp = toggleIconOnly + PdfTopBarNotesToggleSpacer.value
+                buildPdfTopBarWidths(
+                    bilingualLabel = bilingualLabel,
+                    twoPageLabel = twoPageLabel,
+                    notesLabel = notesLabel,
+                    labelWidthDp = { text ->
+                        textMeasurer.measure(AnnotatedString(text), labelStyle).size.width.toDp().value
+                    }
                 )
             }
-        }.getOrNull()
+        }
     }
 }
 

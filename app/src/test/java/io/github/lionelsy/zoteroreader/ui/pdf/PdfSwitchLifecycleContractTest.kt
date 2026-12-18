@@ -1,340 +1,480 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
+import io.github.lionelsy.zoteroreader.EnglishTestStrings
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
+import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
+import io.github.lionelsy.zoteroreader.data.onedrive.ScopedDownloadCanceller
+import io.github.lionelsy.zoteroreader.domain.DownloadState
+import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
+import io.github.lionelsy.zoteroreader.ui.ReaderRequestCoordinator
+import io.github.lionelsy.zoteroreader.ui.ReaderRequestCoordinator.Kind
+import io.github.lionelsy.zoteroreader.ui.cancelOwnedReaderRequestDownload
+import io.github.lionelsy.zoteroreader.ui.clearOwnedPdfSwitchProgress
+import io.github.lionelsy.zoteroreader.ui.localFolderUnavailableMessage
+import io.github.lionelsy.zoteroreader.ui.offlineTruthKeySets
+import io.github.lionelsy.zoteroreader.ui.ownerJobForReaderRequest
+import io.github.lionelsy.zoteroreader.ui.publishOwnedPdfSwitchProgress
+import io.github.lionelsy.zoteroreader.ui.resolvePdfSourceReadiness
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
 /**
- * Source contracts for the behaviours that cannot be exercised by a plain JVM test (they need
- * Compose/Android IO): switch-attempt ownership, real local-folder state, cache truth, and the
- * manual original <-> translation pairing.
- *
- * The manual pairing is checked here for the same reason: reading it is a Room `Flow` observed by
- * a [io.github.lionelsy.zoteroreader.ui.MainViewModel] that needs a real `Application`, writing it
- * goes through that ViewModel's clear-aware coroutine scope, and the menu that triggers a write is
- * a Compose `DropdownMenu`. A JVM test cannot construct any of those, so these assertions guard
- * the wiring (read/write/clear through the one stored row, and the reader/list consuming the same
- * row) until a device run can exercise the taps.
- *
- * These assertions fail if the production guard is removed - they must never be "fixed" by
- * reverting the behaviour.
+ * Behaviour tests for the PDF switch lifecycle seams the ViewModel and the Compose screens call:
+ * switch progress ownership, scoped cancellation of the request's own download, the multi-PDF
+ * picker model, manual pair selection, probed PDF-source readiness, local-folder failure copy
+ * and the probed offline key set.
  */
 class PdfSwitchLifecycleContractTest {
 
-    private fun source(path: String): String {
-        val file = File(path)
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
+    private val strings = ResourceFileAppStrings()
+
+    private class ScopedCancelService(
+        val events: MutableList<String>
+    ) : OneDriveFileService, ScopedDownloadCanceller {
+        override val downloadStates: StateFlow<Map<String, DownloadState>> =
+            MutableStateFlow(emptyMap())
+
+        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
+            Result.failure(UnsupportedOperationException("not used"))
+
+        override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
+            Result.failure(UnsupportedOperationException("not used"))
+
+        override fun cancelDownload(attachmentKey: String) {
+            events += "cancelDownload:$attachmentKey"
+        }
+
+        override fun cancelOperation(attachmentKey: String, ownerJob: Job): Boolean {
+            events += "cancelOperation:$attachmentKey"
+            return true
+        }
+
+        override fun cancelActiveDownload(attachmentKey: String): Boolean {
+            events += "cancelActiveDownload:$attachmentKey"
+            return true
+        }
+
+        override fun cancelOperationsOwnedBy(ownerJob: Job): Int {
+            events += "cancelOperationsOwnedBy"
+            return 1
+        }
     }
 
-    private val viewModel = source("src/main/java/io/github/lionelsy/zoteroreader/ui/MainViewModel.kt")
-    private val mainScreen = source("src/main/java/io/github/lionelsy/zoteroreader/ui/MainScreen.kt")
-    private val settingsScreen = source("src/main/java/io/github/lionelsy/zoteroreader/ui/settings/SettingsScreen.kt")
-    private val detailPane = source("src/main/java/io/github/lionelsy/zoteroreader/ui/detail/ItemDetailPane.kt")
-    private val libraryDao = source("src/main/java/io/github/lionelsy/zoteroreader/data/db/LibraryDao.kt")
-    private val strings = ResourceFileAppStrings()
+    private class PlainCancelService(
+        val events: MutableList<String>
+    ) : OneDriveFileService {
+        override val downloadStates: StateFlow<Map<String, DownloadState>> =
+            MutableStateFlow(emptyMap())
+
+        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
+            Result.failure(UnsupportedOperationException("not used"))
+
+        override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
+            Result.failure(UnsupportedOperationException("not used"))
+
+        override fun cancelDownload(attachmentKey: String) {
+            events += "cancelDownload:$attachmentKey"
+        }
+    }
+
+    private fun pdfAttachment(
+        key: String,
+        filename: String = "$key.pdf",
+        title: String = "",
+        parentItemKey: String? = "ITEM",
+        bilingual: Boolean = false,
+        lastReadPage: Int = 0
+    ): AttachmentEntity = AttachmentEntity(
+        key = key,
+        parentItemKey = parentItemKey,
+        title = title,
+        filename = filename,
+        contentType = "application/pdf",
+        isBilingualDual = bilingual,
+        lastReadPage = lastReadPage
+    )
 
     @Test
     fun switchProgressIsOwnedByTheCurrentReaderRequest() {
+        val coordinator = ReaderRequestCoordinator()
+        val request = coordinator.begin(Kind.SWITCH, "TARGET")
+        val published = mutableListOf<String>()
+
         assertTrue(
-            "only publishSwitchProgress may write _pdfSwitchProgress for a switch",
-            viewModel.contains("if (readerCoordinator.publishProgress(request, target.key))")
+            publishOwnedPdfSwitchProgress(coordinator, request, "TARGET") {
+                published += "TARGET"
+            }
         )
-        assertTrue(
-            "clearing progress must be gated by the owning request",
-            viewModel.contains("if (readerCoordinator.clearProgress(request))")
+        assertEquals(listOf("TARGET"), published)
+        assertEquals("TARGET", coordinator.snapshot().progressTargetKey)
+
+        assertTrue(clearOwnedPdfSwitchProgress(coordinator, request) { published += "cleared" })
+        assertEquals(listOf("TARGET", "cleared"), published)
+        assertEquals(null, coordinator.snapshot().progressTargetKey)
+        assertFalse(
+            "clearing twice must not run the overlay clear again",
+            clearOwnedPdfSwitchProgress(coordinator, request) { published += "again" }
         )
-        assertTrue(
-            "a superseded switch must not commit the session",
-            viewModel.contains("if (!readerCoordinator.isCurrent(request)) return false")
+        assertEquals(listOf("TARGET", "cleared"), published)
+
+        val replacement = coordinator.begin(Kind.SWITCH, "NEW")
+        assertTrue(publishOwnedPdfSwitchProgress(coordinator, replacement, "NEW") { published += "NEW" })
+
+        assertFalse(
+            "a superseded switch may not publish its late progress",
+            publishOwnedPdfSwitchProgress(coordinator, request, "TARGET") { published += "stale" }
         )
         assertFalse(
-            "starting a new open/switch must not whole-key cancel the previous request's download",
-            viewModel.contains("deps.oneDriveFiles.cancelDownload(previous.attachmentKey)")
+            "a superseded switch may not clear the newer attempt's progress",
+            clearOwnedPdfSwitchProgress(coordinator, request) { published += "stale-clear" }
         )
-        assertTrue(
-            "starting a new open/switch must abort only the previous request's owned operation",
-            viewModel.contains("cancelOwnedDownloadOperation(") &&
-                viewModel.contains("ownerJobForReaderRequest(")
-        )
-        assertTrue(
-            "cancel must invalidate the attempt before clearing progress",
-            viewModel.contains("val request = readerCoordinator.reset()")
-        )
+        assertEquals(listOf("TARGET", "cleared", "NEW"), published)
+        assertEquals("NEW", coordinator.snapshot().progressTargetKey)
+
+        val open = coordinator.begin(Kind.OPEN, "DOC")
         assertFalse(
-            "cancel/close must not whole-key cancel the target download",
-            viewModel.contains("request?.let { deps.oneDriveFiles.cancelDownload(it.attachmentKey) }")
+            "an open request never owns switch progress",
+            publishOwnedPdfSwitchProgress(coordinator, open, "DOC") { published += "open" }
         )
-        assertTrue(
-            "cancel/close must cancel only the target request's owned operation",
-            viewModel.contains("cancelOwnedDownloadOperation(") &&
-                viewModel.contains("ownerJobForReaderRequest(")
-        )
-        assertTrue(
-            "committing a switch must re-check the live session's source attachment",
-            viewModel.contains("latestSession.activeAttachment.key != sourceSession.activeAttachment.key")
-        )
+        assertFalse(clearOwnedPdfSwitchProgress(coordinator, open) { published += "open-clear" })
+        assertEquals(listOf("TARGET", "cleared", "NEW"), published)
+        assertEquals(null, coordinator.snapshot().progressTargetKey)
     }
 
     @Test
-    fun plainSwitchUsesTargetLastReadPageWhilePairUsesPendingPageTransfer() {
-        assertTrue(
-            "an unrelated PDF must open at its own lastReadPage",
-            viewModel.contains("val sourcePageIndex = prevAttachment.lastReadPage.coerceAtLeast(0)")
+    fun cancelCancelsOnlyTheRequestsOwnedDownloadAndRefreshesAfterIt() {
+        val scopedEvents = mutableListOf<String>()
+        val scoped = ScopedCancelService(scopedEvents)
+        val refreshEvents = mutableListOf<String>()
+        val openJob = Job()
+        val otherOpenJob = Job()
+        val switchJob = Job()
+        val openJobs = mapOf("OPEN_KEY" to openJob, "OTHER_KEY" to otherOpenJob)
+        val openRequest = ReaderRequestCoordinator.Request(1L, Kind.OPEN, "OPEN_KEY")
+        val switchRequest = ReaderRequestCoordinator.Request(2L, Kind.SWITCH, "SWITCH_KEY")
+
+        cancelOwnedReaderRequestDownload(
+            request = openRequest,
+            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
+            files = scoped,
+            refreshAfterAbort = { job, key ->
+                refreshEvents += "${if (job === openJob) "openJob" else "other"}:$key"
+            }
         )
-        val viewer = source("src/main/java/io/github/lionelsy/zoteroreader/ui/pdf/PdfViewerScreen.kt")
-        assertTrue(
-            "the viewer must only transfer a page for a proven bilingual/plain pair",
-            viewer.contains("isProvenBilingualPairSwitch(")
+        assertEquals(listOf("cancelOperation:OPEN_KEY"), scopedEvents)
+        assertEquals(listOf("openJob:OPEN_KEY"), refreshEvents)
+
+        scopedEvents.clear()
+        refreshEvents.clear()
+        cancelOwnedReaderRequestDownload(
+            request = switchRequest,
+            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
+            files = scoped,
+            refreshAfterAbort = { job, key ->
+                refreshEvents += "${if (job === switchJob) "switchJob" else "other"}:$key"
+            }
         )
-        assertTrue(
-            "the proven-pair check must inspect the full candidate list",
-            viewer.contains("candidates = pdfCandidates")
+        assertEquals(listOf("cancelOperation:SWITCH_KEY"), scopedEvents)
+        assertEquals(listOf("switchJob:SWITCH_KEY"), refreshEvents)
+
+        // With no owner job a scoped service cancels only the active transfer for that key.
+        scopedEvents.clear()
+        refreshEvents.clear()
+        val ownerless = openRequest.copy(attachmentKey = "NO_OWNER")
+        cancelOwnedReaderRequestDownload(
+            request = ownerless,
+            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
+            files = scoped,
+            refreshAfterAbort = { job, key ->
+                refreshEvents += "${if (job == null) "noJob" else "job"}:$key"
+            }
         )
+        assertEquals(listOf("cancelActiveDownload:NO_OWNER"), scopedEvents)
+        assertEquals(listOf("noJob:NO_OWNER"), refreshEvents)
         assertFalse(
-            "the old 'different bilingualness' heuristic must stay deleted",
-            viewer.contains("val isBilingualPair = isBilingualPdf(target) != isBilingualPdf(currentAttachment)")
+            "cancellation must never whole-key cancel the request's attachment",
+            scopedEvents.any { it.startsWith("cancelDownload:") }
         )
-        assertTrue(
-            "a non-paired target must restore its own lastReadPage",
-            viewer.contains("target.lastReadPage.coerceAtLeast(0)")
+
+        // A non-scoped service falls back to its whole-key cancel boundary.
+        val plainEvents = mutableListOf<String>()
+        val plain = PlainCancelService(plainEvents)
+        cancelOwnedReaderRequestDownload(
+            request = openRequest,
+            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
+            files = plain,
+            refreshAfterAbort = { _, _ -> }
         )
-        assertTrue(
-            "a paired switch must keep the pendingPageTransfer mapping",
-            viewer.contains("pendingPageTransfer = PageTransferState(")
+        assertEquals(listOf("cancelDownload:OPEN_KEY"), plainEvents)
+
+        // No active request: nothing is cancelled and no offline refresh is scheduled.
+        scopedEvents.clear()
+        refreshEvents.clear()
+        cancelOwnedReaderRequestDownload(
+            request = null,
+            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
+            files = scoped,
+            refreshAfterAbort = { job, key -> refreshEvents += "refresh:$key" }
         )
+        assertTrue(scopedEvents.isEmpty())
+        assertTrue(refreshEvents.isEmpty())
     }
 
     @Test
     fun multiPdfEntryListsEveryRealFilenameInsteadOfGuessing() {
-        val viewer = source("src/main/java/io/github/lionelsy/zoteroreader/ui/pdf/PdfViewerScreen.kt")
-        val detailPane = source("src/main/java/io/github/lionelsy/zoteroreader/ui/detail/ItemDetailPane.kt")
+        val original = pdfAttachment("AAAA1111", filename = "alpha.pdf", title = "Zotero Title Alpha")
+        val blankName = pdfAttachment("BBBB2222", filename = "   ", title = "Zotero Title Fallback")
+        val translation = pdfAttachment(
+            "CCCC3333",
+            filename = "beta_zh-CN_dual.pdf",
+            title = "Zotero Title Beta",
+            lastReadPage = 4
+        )
+        val candidates = listOf(original, blankName, translation)
+        val manualPair = BilingualPairEntity(
+            itemKey = "ITEM",
+            originalAttachmentKey = original.key,
+            bilingualAttachmentKey = translation.key
+        )
 
-        assertTrue(
-            "the reader menu must build rows from every candidate with its own state",
-            viewer.contains("buildPdfPickerEntries(")
+        val entries = buildPdfPickerEntries(
+            currentAttachment = translation,
+            candidates = candidates,
+            downloadingKeys = setOf(original.key),
+            failedKeys = setOf(blankName.key),
+            offlineKeys = setOf(translation.key),
+            strings = strings,
+            bilingualPair = resolveBilingualPair(candidates, manualPair)
+        ).associateBy { it.attachment.key }
+
+        assertEquals(setOf(original.key, blankName.key, translation.key), entries.keys)
+        val originalEntry = entries.getValue(original.key)
+        val blankEntry = entries.getValue(blankName.key)
+        val translationEntry = entries.getValue(translation.key)
+
+        assertEquals("alpha.pdf", originalEntry.displayName)
+        assertEquals(
+            "a blank filename keeps the missing-filename placeholder instead of the title",
+            strings.format(R.string.reader_pdf_picker_missing_filename, blankName.key),
+            blankEntry.displayName
         )
-        assertTrue(
-            "the reader menu must show the real filename",
-            viewer.contains("text = entry.displayName")
+        assertFalse(blankEntry.displayName.contains(blankName.title))
+        assertFalse(originalEntry.displayName.contains(original.title))
+        assertFalse(translationEntry.displayName.contains(translation.title))
+        assertEquals("beta_zh-CN_dual.pdf", translationEntry.displayName)
+
+        assertTrue(originalEntry.isDownloading)
+        assertFalse(originalEntry.isFailed)
+        assertFalse(originalEntry.isOffline)
+        assertEquals(
+            strings[R.string.reader_pdf_picker_status_downloading],
+            originalEntry.statusLabel(strings)
         )
-        assertFalse(
-            "the reader menu must not fall back to the Zotero title as a filename",
-            viewer.contains("att.filename.ifBlank { att.title")
+        assertTrue(blankEntry.isFailed)
+        assertFalse(blankEntry.isDownloading)
+        assertFalse(blankEntry.isOffline)
+        assertEquals(strings[R.string.reader_pdf_picker_status_failed], blankEntry.statusLabel(strings))
+        assertTrue(translationEntry.isCurrent)
+        assertTrue(translationEntry.isOffline)
+        assertTrue(translationEntry.isBilingual)
+        assertFalse(originalEntry.isBilingual)
+        assertEquals(strings[R.string.reader_pdf_picker_status_current], translationEntry.statusLabel(strings))
+        assertEquals(4, translationEntry.lastReadPage)
+
+        assertEquals(PdfPairSide.ORIGINAL, originalEntry.pairSide)
+        assertEquals(null, blankEntry.pairSide)
+        assertEquals(PdfPairSide.TRANSLATION, translationEntry.pairSide)
+        assertEquals(
+            strings[R.string.reader_pdf_picker_pair_original],
+            originalEntry.pairSideLabel(strings)
         )
-        assertTrue(
-            "the detail card must show the real filename",
-            detailPane.contains("val displayName = pdfDisplayFilename(attachment, strings)")
+        assertEquals(
+            strings[R.string.reader_pdf_picker_pair_translation],
+            translationEntry.pairSideLabel(strings)
         )
-        assertTrue(
-            "the detail entry must open an explicit picker when several PDFs exist",
-            detailPane.contains("R.string.reader_item_detail_select_pdf") &&
-                strings.format(R.string.reader_item_detail_select_pdf, 2) == "选择 PDF（2）"
-        )
-        assertTrue(
-            "the detail picker must use the shared real-filename/state model",
-            detailPane.contains("buildPdfPickerEntries(")
-        )
-        assertFalse(
-            "the detail entry must not keep a first-PDF fallback",
-            detailPane.contains("?: candidates.firstOrNull()")
-        )
-        assertTrue(
-            "the attachment card must use the file-level bilingual rule and say 双语副本",
-            detailPane.contains("isBilingualPdf(attachment)") &&
-                detailPane.contains("R.string.reader_item_detail_bilingual_copy") &&
-                strings[R.string.reader_item_detail_bilingual_copy] == "双语副本"
-        )
-        assertFalse(
-            "the card must not rely on the DB-only flag",
-            detailPane.contains("attachment.isBilingualDual")
-        )
-        assertFalse(
-            "the old '阅读双语 PDF' label implied a proven pair",
-            detailPane.contains("阅读\${UiTerms.PDF_BILINGUAL} PDF")
-        )
+        assertEquals(null, blankEntry.pairSideLabel(strings))
     }
 
     @Test
     fun manualBilingualPairIsStoredAndReadByTheCapsuleSwitchAndLists() {
-        assertTrue(
-            "the detail pane must observe the stored pair for the selected item",
-            viewModel.contains("libraryDao.observeBilingualPair(itemKey)")
-        )
-        assertTrue(
-            "the reader must observe the pair of the session's item, not only the selection",
-            viewModel.contains("activePdfBilingualPair")
-        )
-        assertTrue(
-            "writing a side must read the current row first so the other side survives",
-            viewModel.contains("current = libraryDao.getBilingualPair(item.key)")
-        )
-        assertTrue(
-            "the accepted assignment must be persisted only while the files are still live",
-            viewModel.contains("libraryDao.upsertBilingualPairIfAttachmentsLive(pair)")
-        )
-        assertTrue(
-            "the DAO liveness check must run in the same transaction as the upsert",
-            libraryDao.contains(
-                "open suspend fun upsertBilingualPairIfAttachmentsLive(pair: BilingualPairEntity): Boolean"
-            )
-        )
-        assertTrue(
-            "the pair write must be registered with the clear-aware writer registry",
-            viewModel.contains("launchClearableWriter(name = \"bilingual-pair:\${item.key}\")")
-        )
-        assertTrue(
-            "the pair write must re-check the clear generation before it stores",
-            viewModel.contains("if (isStaleClearEpoch(startedEpoch)) return@withContext null")
-        )
-        assertTrue(
-            "clear must remove the row so automatic detection applies again",
-            viewModel.contains("libraryDao.deleteBilingualPair(item.key)")
-        )
-        assertTrue(
-            "the reader state must carry the same stored row",
-            viewModel.contains("bilingualPair = bilingualPair")
-        )
-        assertTrue(
-            "the detail pane must receive the pair and both menu callbacks",
-            mainScreen.contains("bilingualPair = selectedBilingualPair") &&
-                mainScreen.contains("viewModel.assignBilingualPairSide(") &&
-                mainScreen.contains("viewModel::clearBilingualPair")
-        )
-        assertTrue(
-            "the reader bridge must forward the stored pair",
-            mainScreen.contains("bilingualPair = pdfState.bilingualPair")
+        val original = pdfAttachment("AAAA1111", filename = "alpha.pdf")
+        val translation = pdfAttachment("CCCC3333", filename = "beta.pdf", bilingual = false)
+        val third = pdfAttachment("DDDD4444", filename = "gamma.pdf")
+        val candidates = listOf(original, translation, third)
+        val manualPair = BilingualPairEntity(
+            itemKey = "ITEM",
+            originalAttachmentKey = original.key,
+            bilingualAttachmentKey = translation.key
         )
 
-        val viewer = source("src/main/java/io/github/lionelsy/zoteroreader/ui/pdf/PdfViewerScreen.kt")
-        assertTrue(
-            "the capsule pair must use the manual choice",
-            viewer.contains("resolveBilingualTargets(currentAttachment, pdfCandidates, manualBilingualPair)")
-        )
-        assertTrue(
-            "page transfer must use the same manual pair",
-            viewer.contains("manualPair = manualBilingualPair")
-        )
-        assertTrue(
-            "the PDF list must label the same effective pair",
-            viewer.contains("bilingualPair = pdfListPair")
-        )
-        assertTrue(
-            "the detail PDF list must label the effective pair too",
-            detailPane.contains("resolveBilingualPair(pdfAttachments, bilingualPair)") &&
-                detailPane.contains("bilingualPair = effectivePair")
-        )
-        assertTrue(
-            "the detail PDF cards must mark the pair's original / translation sides",
-            detailPane.contains("pairSide: PdfPairSide?") &&
-                detailPane.contains("R.string.reader_pdf_picker_pair_original") &&
-                detailPane.contains("R.string.reader_pdf_picker_pair_translation")
-        )
-
-        assertTrue(
-            "each PDF card menu must offer both roles and the clear action",
-            detailPane.contains("R.string.reader_bilingual_pair_set_original") &&
-                detailPane.contains("R.string.reader_bilingual_pair_set_translation") &&
-                detailPane.contains("R.string.reader_bilingual_pair_clear") &&
-                detailPane.contains("BilingualPairSide.ORIGINAL") &&
-                detailPane.contains("BilingualPairSide.BILINGUAL")
-        )
-        assertTrue(
-            "the menu feedback must come from string resources",
-            strings[R.string.reader_bilingual_pair_set_original] == "设为双语配对的原版" &&
-                strings[R.string.reader_bilingual_pair_set_translation] == "设为双语配对的译文" &&
-                strings[R.string.reader_bilingual_pair_clear] == "清除双语配对"
-        )
-        val clearAllBlock = libraryDao
-            .substringAfter("open suspend fun clearAllLibraryData()")
-            .substringBefore("}")
-        assertTrue(
-            "clear-all must wipe the pair table together with the library",
-            clearAllBlock.contains("deleteAllBilingualPairs()")
-        )
-    }
-
-    @Test
-    fun settingsProbesFolderPermissionOnIoAndShowsRealState() {
         assertFalse(
-            "checkLocalMirrorStatus must not run inside composition/remember",
-            settingsScreen.contains("remember(settings.localStorageMirrorPath, localMirrorInput)")
+            "ordinary filenames do not automatically prove a pair",
+            resolveBilingualTargets(original, candidates).canToggle
         )
+
+        val targets = resolveBilingualTargets(original, candidates, manualPair)
+        assertTrue(targets.canToggle)
+        assertEquals(original.key, targets.original?.key)
+        assertEquals(translation.key, targets.bilingual?.key)
         assertTrue(
-            "the settings status must be produced asynchronously",
-            settingsScreen.contains("val mirrorStatus by produceState<LocalMirrorStatus>(")
-        )
-        assertTrue(
-            "the settings probe must run on Dispatchers.IO",
-            settingsScreen.contains("withContext(Dispatchers.IO) {")
-        )
-        assertTrue(
-            "the checking state must have dedicated copy",
-            settingsScreen.contains("R.string.settings_local_folder_checking") &&
-                strings[R.string.settings_local_folder_checking] == "正在检查文件夹权限…"
+            "the capsule can switch between the two stored sides from the translation too",
+            resolveBilingualTargets(translation, candidates, manualPair).canToggle
         )
         assertFalse(
-            "a picked URI must not be written as connected before the ViewModel verifies it",
-            settingsScreen.contains("if (!busy) localMirrorInput = uriStr")
+            "a third PDF never inherits the manual pair",
+            resolveBilingualTargets(third, candidates, manualPair).canToggle
         )
+
+        val entries = buildPdfPickerEntries(
+            currentAttachment = original,
+            candidates = candidates,
+            strings = strings,
+            bilingualPair = resolveBilingualPair(candidates, manualPair)
+        ).associateBy { it.attachment.key }
+        assertEquals(PdfPairSide.ORIGINAL, entries.getValue(original.key).pairSide)
+        assertEquals(PdfPairSide.TRANSLATION, entries.getValue(translation.key).pairSide)
+        assertEquals(null, entries.getValue(third.key).pairSide)
     }
 
     @Test
     fun pdfSourceReadinessUsesProbedStatusNotNonBlankPath() {
+        val accessibleSaf = LocalMirrorStatus.SafAccessible("内部存储/Zotero")
+        val accessibleDirect = LocalMirrorStatus.DirectAccessible("/storage/Zotero")
+
         assertTrue(
-            "MainScreen must use the probed local folder status",
-            mainScreen.contains("val localFolderReady = localFolderStatus.isAccessible")
+            "a probed SAF folder is a usable source on its own",
+            resolvePdfSourceReadiness(false, false, accessibleSaf).let {
+                it.localFolderReady && it.isOneDriveReady
+            }
         )
         assertTrue(
-            "detail readiness must include the probed state",
-            mainScreen.contains("settings.hasOneDriveToken ||\n                localFolderReady")
-        )
-        assertFalse(
-            "a non-blank mirror path must no longer mark OneDrive as ready",
-            mainScreen.contains("settings.localStorageMirrorPath.isNotBlank()")
+            "a probed direct folder is a usable source on its own",
+            resolvePdfSourceReadiness(false, false, accessibleDirect).let {
+                it.localFolderReady && it.isOneDriveReady
+            }
         )
         assertTrue(
-            "a revoked SAF grant must produce a recoverable local-folder message",
-            viewModel.contains("deps.strings[R.string.viewmodel_local_folder_temporarily_unavailable]")
+            "a saved OneDrive token is a source even without a local folder",
+            resolvePdfSourceReadiness(false, true, LocalMirrorStatus.Disabled).let {
+                !it.localFolderReady && it.isOneDriveReady
+            }
+        )
+        assertTrue(
+            "a signed-in account is a source even while the local folder is unreadable",
+            resolvePdfSourceReadiness(true, false, LocalMirrorStatus.SafPermissionRevoked("Zotero")).let {
+                !it.localFolderReady && it.isOneDriveReady
+            }
+        )
+        val unusable = listOf(
+            LocalMirrorStatus.SafPermissionRevoked("内部存储/Zotero"),
+            LocalMirrorStatus.SafUnavailable("内部存储/Zotero"),
+            LocalMirrorStatus.DirectUnreadable("/storage/Zotero"),
+            LocalMirrorStatus.Checking,
+            LocalMirrorStatus.Disabled
+        )
+        for (status in unusable) {
+            val readiness = resolvePdfSourceReadiness(false, false, status)
+            assertFalse("$status must not count as a ready local folder", readiness.localFolderReady)
+            assertFalse("$status must not make OneDrive ready", readiness.isOneDriveReady)
+        }
+
+        val english = EnglishTestStrings()
+        val revoked = LocalMirrorStatus.SafPermissionRevoked("内部存储/Zotero")
+        assertEquals(
+            strings.format(R.string.viewmodel_local_folder_permission_revoked, revoked.displayLabel),
+            localFolderUnavailableMessage(revoked, strings)
+        )
+        assertEquals(
+            english.format(R.string.viewmodel_local_folder_permission_revoked, revoked.displayLabel),
+            localFolderUnavailableMessage(revoked, english)
+        )
+        val unavailable = LocalMirrorStatus.SafUnavailable("内部存储/Zotero")
+        assertEquals(
+            strings.format(R.string.viewmodel_local_folder_unavailable, unavailable.displayLabel),
+            localFolderUnavailableMessage(unavailable, strings)
+        )
+        assertEquals(
+            english.format(R.string.viewmodel_local_folder_unavailable, unavailable.displayLabel),
+            localFolderUnavailableMessage(unavailable, english)
+        )
+        val directUnreadable = LocalMirrorStatus.DirectUnreadable("/storage/Zotero")
+        assertEquals(
+            strings.format(R.string.viewmodel_local_folder_direct_unreadable, directUnreadable.path),
+            localFolderUnavailableMessage(directUnreadable, strings)
+        )
+        assertEquals(
+            english.format(R.string.viewmodel_local_folder_direct_unreadable, directUnreadable.path),
+            localFolderUnavailableMessage(directUnreadable, english)
+        )
+        assertEquals(
+            strings[R.string.viewmodel_local_folder_checking],
+            localFolderUnavailableMessage(LocalMirrorStatus.Checking, strings)
+        )
+        assertEquals(
+            english[R.string.viewmodel_local_folder_checking],
+            localFolderUnavailableMessage(LocalMirrorStatus.Checking, english)
+        )
+        assertEquals(
+            strings[R.string.viewmodel_local_folder_temporarily_unavailable],
+            localFolderUnavailableMessage(LocalMirrorStatus.Disabled, strings)
+        )
+        assertEquals(
+            english[R.string.viewmodel_local_folder_temporarily_unavailable],
+            localFolderUnavailableMessage(LocalMirrorStatus.Disabled, english)
         )
     }
 
     @Test
     fun offlineBadgesRequireAProbedReadableFile() {
-        assertTrue(
-            "the detail card must trust only the IO-probed offline set",
-            detailPane.contains("val isCached = isOffline")
-        )
-        assertFalse(
-            "the detail card must not OR a Cached state into the offline badge",
-            detailPane.contains("attachment.isCachedLocally() || downloadState is DownloadState.Cached")
-        )
-        assertTrue(
-            "the list badge must be cleared when no attachment is really readable",
-            mainScreen.contains("if (row.hasCachedPdf && row.key !in offlineItemKeys)")
-        )
-        assertTrue(
-            "the marker source must be an IO probe",
-            viewModel.contains("val (attachmentKeys, itemKeys) = withContext(Dispatchers.IO)")
-        )
-        assertTrue(
-            "the probe predicate must check all four file properties",
-            viewModel.contains(".filter { isOfflineTruth(it.localCachePath) }")
-        )
-    }
+        val readableRow = pdfAttachment("ROW_OK", parentItemKey = "ITEM_1")
+        val unreadableRow = pdfAttachment("ROW_BAD", parentItemKey = "ITEM_2")
+        val parentlessRow = pdfAttachment("ROW_SOLO", parentItemKey = null)
+        val readableState = DownloadState.Cached("STATE_OK", File("/cache/STATE_OK/paper.pdf"), 10L)
+        val unreadableState = DownloadState.Cached("STATE_BAD", File("/cache/STATE_BAD/paper.pdf"), 10L)
+        val orphanState = DownloadState.Cached("STATE_ORPHAN", File("/cache/STATE_ORPHAN/paper.pdf"), 10L)
+        val parentLookup = mutableListOf<String>()
 
-    @Test
-    fun prefetchReportsFinalRetainedAndEvictedCounts() {
-        assertTrue(
-            "the ViewModel summary must use the report",
-            viewModel.contains("emitSnackbar(prefetchSummary(collectionName, report, deps.strings))")
+        val keys = offlineTruthKeySets(
+            rows = listOf(readableRow, unreadableRow, parentlessRow),
+            cachedStates = listOf(readableState, unreadableState, orphanState),
+            rowReadable = { it.key != "ROW_BAD" },
+            cachedFileReadable = { it.attachmentKey != "STATE_BAD" },
+            parentItemKeyFor = { key ->
+                parentLookup += key
+                when (key) {
+                    "STATE_OK" -> "ITEM_3"
+                    else -> null
+                }
+            }
+        )
+
+        assertEquals(
+            setOf("ROW_OK", "ROW_SOLO", "STATE_OK", "STATE_ORPHAN"),
+            keys.attachmentKeys
+        )
+        assertEquals(setOf("ITEM_1", "ITEM_3"), keys.itemKeys)
+        assertEquals(listOf("STATE_OK", "STATE_ORPHAN"), parentLookup)
+        assertFalse(
+            "a row rejected by the probe is not offline even with a recorded path",
+            "ROW_BAD" in keys.attachmentKeys
         )
         assertFalse(
-            "the old success-count snackbar must be gone",
-            viewModel.contains("已离线缓存 \$count 个 PDF")
+            "a Cached state with an unreadable file is not offline",
+            "STATE_BAD" in keys.attachmentKeys
         )
+        assertTrue(
+            "a readable Cached state without a parent row still contributes its attachment key",
+            "STATE_ORPHAN" in keys.attachmentKeys
+        )
+        assertFalse("no parent row means no item key", "ITEM_2" in keys.itemKeys)
     }
 }

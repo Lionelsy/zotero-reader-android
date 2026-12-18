@@ -88,10 +88,8 @@ import io.github.lionelsy.zoteroreader.ui.list.intersectSearchWithView
 import io.github.lionelsy.zoteroreader.ui.list.isSearchScopedToView
 import io.github.lionelsy.zoteroreader.ui.list.resolveListSource
 import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
-import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairAssignOutcome
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfSwitchPagePlan
-import io.github.lionelsy.zoteroreader.ui.pdf.assignBilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.openedPdfSession
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfNoteSummariesFlow
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfSessionAfterPageReport
@@ -2267,36 +2265,22 @@ class MainViewModel(
      * the selection so a reader opened from the list (where nothing is selected in the detail
      * pane) still reads the same stored row as the detail entry.
      */
-    private val activePdfBilingualPair: Flow<BilingualPairEntity?> = _pdfSession
-        .map { it?.itemKey }
-        .distinctUntilChanged()
-        .flatMapLatest { itemKey ->
-            if (itemKey == null) {
-                flowOf(null)
-            } else {
-                libraryDao.observeBilingualPair(itemKey).catch { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_pdf_bilingual_pair", e)
-                    emit(null)
-                }
-            }
-        }
+    private val activePdfBilingualPair: Flow<BilingualPairEntity?> = bilingualPairForItemKeys(
+        itemKeys = _pdfSession.map { it?.itemKey },
+        observe = { itemKey -> libraryDao.observeBilingualPair(itemKey) },
+        onError = { _, e -> SafeCrashRecorder.recordNonFatal("flow_pdf_bilingual_pair", e) }
+    )
 
     /**
      * The stored manual original <-> translation choice of the selected item. The detail pane uses
      * it for the attachment-menu state and the PDF picker labels; the pure pair rules treat a
      * half-filled row as "not effective" and fall back to automatic detection.
      */
-    val selectedBilingualPair: StateFlow<BilingualPairEntity?> = _selectedItemKey
-        .flatMapLatest { itemKey ->
-            if (itemKey == null) {
-                flowOf(null)
-            } else {
-                libraryDao.observeBilingualPair(itemKey).catch { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_selected_bilingual_pair", e)
-                    emit(null)
-                }
-            }
-        }
+    val selectedBilingualPair: StateFlow<BilingualPairEntity?> = bilingualPairForItemKeys(
+        itemKeys = _selectedItemKey,
+        observe = { itemKey -> libraryDao.observeBilingualPair(itemKey) },
+        onError = { _, e -> SafeCrashRecorder.recordNonFatal("flow_selected_bilingual_pair", e) }
+    )
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -2307,15 +2291,13 @@ class MainViewModel(
         _pdfSwitchProgress,
         activePdfBilingualPair
     ) { session, noteSummaries, annotations, switchProgress, bilingualPair ->
-        session?.let {
-            OpenPdfReaderState(
-                session = it,
-                noteSummaries = noteSummaries,
-                annotations = annotations,
-                switchingProgress = switchProgress,
-                bilingualPair = bilingualPair
-            )
-        }
+        openPdfReaderStateFor(
+            session = session,
+            noteSummaries = noteSummaries,
+            annotations = annotations,
+            switchProgress = switchProgress,
+            bilingualPair = bilingualPair
+        )
     }
         .flowOn(Dispatchers.Default)
         .catch { e ->
@@ -3221,7 +3203,7 @@ class MainViewModel(
         target: AttachmentEntity,
         targetPageIndex: Int
     ) {
-        if (readerCoordinator.publishProgress(request, target.key)) {
+        publishOwnedPdfSwitchProgress(readerCoordinator, request, target.key) {
             _pdfSwitchProgress.value = PdfSwitchProgress(
                 targetAttachment = target,
                 targetPageIndex = targetPageIndex,
@@ -3232,7 +3214,7 @@ class MainViewModel(
 
     /** Clears the overlay only when [request] still owns it (a superseded request is a no-op). */
     private fun clearSwitchProgress(request: ReaderRequestCoordinator.Request) {
-        if (readerCoordinator.clearProgress(request)) {
+        clearOwnedPdfSwitchProgress(readerCoordinator, request) {
             _pdfSwitchProgress.value = null
         }
     }
@@ -3261,29 +3243,8 @@ class MainViewModel(
 
     /** Local-source failure copy: always points at the folder, never at OneDrive sign-in. */
     private fun showLocalFolderUnavailable(status: LocalMirrorStatus) {
-        val message = when (status) {
-            is LocalMirrorStatus.SafPermissionRevoked ->
-                deps.strings.format(
-                    R.string.viewmodel_local_folder_permission_revoked,
-                    status.displayLabel
-                )
-            is LocalMirrorStatus.SafUnavailable ->
-                deps.strings.format(
-                    R.string.viewmodel_local_folder_unavailable,
-                    status.displayLabel
-                )
-            is LocalMirrorStatus.DirectUnreadable ->
-                deps.strings.format(
-                    R.string.viewmodel_local_folder_direct_unreadable,
-                    status.path
-                )
-            LocalMirrorStatus.Checking ->
-                deps.strings[R.string.viewmodel_local_folder_checking]
-            else ->
-                deps.strings[R.string.viewmodel_local_folder_temporarily_unavailable]
-        }
         emitSnackbar(
-            message = message,
+            message = localFolderUnavailableMessage(status, deps.strings),
             actionLabel = deps.strings[R.string.viewmodel_action_open_settings],
             action = { openSettingsFor(SettingsFocus.ONEDRIVE) }
         )
@@ -3493,19 +3454,20 @@ class MainViewModel(
                 activePdfSwitchJob = null
             },
             cancelDownload = { request ->
-                request?.let {
-                    val ownerJob = ownerJobForReaderRequest(
-                        request = it,
-                        activeOpenAttachmentJobs = activeOpenAttachmentJobs,
-                        activePdfSwitchJob = cancelledSwitchJob
-                    )
-                    cancelOwnedDownloadOperation(
-                        files = deps.oneDriveFiles,
-                        attachmentKey = it.attachmentKey,
-                        ownerJob = ownerJob
-                    )
-                    scheduleOfflineTruthRefresh(ownerJob, it.attachmentKey)
-                }
+                cancelOwnedReaderRequestDownload(
+                    request = request,
+                    ownerJobFor = { active ->
+                        ownerJobForReaderRequest(
+                            request = active,
+                            activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                            activePdfSwitchJob = cancelledSwitchJob
+                        )
+                    },
+                    files = deps.oneDriveFiles,
+                    refreshAfterAbort = { ownerJob, key ->
+                        scheduleOfflineTruthRefresh(ownerJob, key)
+                    }
+                )
             },
             clearOverlay = { _pdfSwitchProgress.value = null }
         )
@@ -3590,23 +3552,24 @@ class MainViewModel(
                 activeOpenAttachmentJobs.clear()
             },
             cancelDownload = { request ->
-                request?.let {
-                    val ownerJob = if (it == closingRequest) {
-                        closingOwnerJob
-                    } else {
-                        ownerJobForReaderRequest(
-                            request = it,
-                            activeOpenAttachmentJobs = activeOpenAttachmentJobs,
-                            activePdfSwitchJob = activePdfSwitchJob
-                        )
+                cancelOwnedReaderRequestDownload(
+                    request = request,
+                    ownerJobFor = { active ->
+                        if (active == closingRequest) {
+                            closingOwnerJob
+                        } else {
+                            ownerJobForReaderRequest(
+                                request = active,
+                                activeOpenAttachmentJobs = activeOpenAttachmentJobs,
+                                activePdfSwitchJob = activePdfSwitchJob
+                            )
+                        }
+                    },
+                    files = deps.oneDriveFiles,
+                    refreshAfterAbort = { ownerJob, key ->
+                        scheduleOfflineTruthRefresh(ownerJob, key)
                     }
-                    cancelOwnedDownloadOperation(
-                        files = deps.oneDriveFiles,
-                        attachmentKey = it.attachmentKey,
-                        ownerJob = ownerJob
-                    )
-                    scheduleOfflineTruthRefresh(ownerJob, it.attachmentKey)
-                }
+                )
             },
             clearSession = {
                 _pdfSwitchProgress.value = null
@@ -3821,39 +3784,18 @@ class MainViewModel(
         // deleting anything) and re-checks the generation before it stores.
         launchClearableWriter(name = "bilingual-pair:${item.key}") {
             val outcome = withContext(Dispatchers.IO) {
-                val livePdfKeys = libraryDao.getAttachmentsForItem(item.key)
-                    .filter { it.isPdf() && !it.isDeleted }
-                    .mapTo(HashSet()) { it.key }
-                // The menu may have been opened before a sync removed the file or a wipe cleared
-                // the library; a pairing that no longer names a live side must not be stored.
-                if (attachment.key !in livePdfKeys) return@withContext null
-                // The stored row may name a file that was deleted/trashed since. Ignore such a
-                // side (as the reader also does) and drop it on the next write, so "both sides
-                // are set" below really means a usable pair.
-                val current = libraryDao.getBilingualPair(item.key)?.let { stored ->
-                    stored.copy(
-                        originalAttachmentKey = stored.originalAttachmentKey
-                            ?.takeIf { it in livePdfKeys },
-                        bilingualAttachmentKey = stored.bilingualAttachmentKey
-                            ?.takeIf { it in livePdfKeys }
-                    )
-                }
-                val assignment = assignBilingualPairSide(
+                persistBilingualPairAssignment(
                     itemKey = item.key,
                     attachmentKey = attachment.key,
                     side = side,
-                    current = current
-                )
-                assignment.persist?.let { pair ->
-                    if (isStaleClearEpoch(startedEpoch)) return@withContext null
-                    // The transactional liveness check also covers an account switch, which
-                    // deletes the library without a clear epoch of its own.
-                    if (!libraryDao.upsertBilingualPairIfAttachmentsLive(pair)) {
-                        return@withContext null
+                    startedEpoch = startedEpoch,
+                    liveAttachments = { libraryDao.getAttachmentsForItem(item.key) },
+                    readCurrent = { libraryDao.getBilingualPair(item.key) },
+                    isStaleEpoch = ::isStaleClearEpoch,
+                    writeIfLive = { pair ->
+                        libraryDao.upsertBilingualPairIfAttachmentsLive(pair)
                     }
-                    if (isStaleClearEpoch(startedEpoch)) return@withContext null
-                }
-                assignment.outcome
+                )
             }
             if (outcome != null) {
                 emitSnackbar(deps.strings[bilingualPairSnackbar(outcome)])
@@ -3867,10 +3809,12 @@ class MainViewModel(
         val startedEpoch = clearEpoch.get()
         launchClearableWriter(name = "bilingual-pair-clear:${item.key}") {
             val hadPair = withContext(Dispatchers.IO) {
-                if (isStaleClearEpoch(startedEpoch)) return@withContext null
-                val existed = libraryDao.getBilingualPair(item.key) != null
-                if (existed) libraryDao.deleteBilingualPair(item.key)
-                existed
+                clearStoredBilingualPair(
+                    startedEpoch = startedEpoch,
+                    isStaleEpoch = ::isStaleClearEpoch,
+                    readCurrent = { libraryDao.getBilingualPair(item.key) },
+                    deleteStored = { libraryDao.deleteBilingualPair(item.key) }
+                )
             }
             if (hadPair != null) {
                 emitSnackbar(
@@ -3884,14 +3828,6 @@ class MainViewModel(
                 )
             }
         }
-    }
-
-    private fun bilingualPairSnackbar(outcome: BilingualPairAssignOutcome): Int = when (outcome) {
-        BilingualPairAssignOutcome.PAIRED -> R.string.reader_bilingual_pair_active_notice
-        BilingualPairAssignOutcome.ORIGINAL_ONLY -> R.string.reader_bilingual_pair_original_only_hint
-        BilingualPairAssignOutcome.BILINGUAL_ONLY -> R.string.reader_bilingual_pair_translation_only_hint
-        BilingualPairAssignOutcome.REJECTED_SAME_ATTACHMENT ->
-            R.string.reader_bilingual_pair_same_file_rejected
     }
 
     fun cancelAttachmentDownload(attachmentKey: String) {
@@ -4143,16 +4079,20 @@ class MainViewModel(
         }
         if (isStaleClearEpoch(startedEpoch)) return
         _prefetchState.value = null
-        result.onSuccess { report ->
-            if (isStaleClearEpoch(startedEpoch)) return@onSuccess
-            emitSnackbar(prefetchSummary(collectionName, report, deps.strings))
-            refreshCacheStats()
-            refreshOfflineTruth()
-        }.onFailure { error ->
-            if (error !is CancellationException && !isStaleClearEpoch(startedEpoch)) {
-                showAttachmentFailure(prefix = deps.strings[R.string.viewmodel_prefetch_failed], error = error)
+        completePrefetchRun(
+            collectionName = collectionName,
+            result = result,
+            isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
+            strings = deps.strings,
+            emitSnackbar = ::emitSnackbar,
+            onSuccess = {
+                refreshCacheStats()
+                refreshOfflineTruth()
+            },
+            onFailure = { prefix, error ->
+                showAttachmentFailure(prefix = prefix, error = error)
             }
-        }
+        )
     }
 
     fun cancelCollectionPrefetch() {
@@ -5023,20 +4963,22 @@ class MainViewModel(
                         }
                     }
                 }
-                val fromStates = deps.oneDriveFiles.downloadStates.value.values
+                val cachedStates = deps.oneDriveFiles.downloadStates.value.values
                     .filterIsInstance<DownloadState.Cached>()
-                    .filter { OneDriveFileManager.isReadableLocalFile(it.localFile) }
-                val attachments = readableRows.map { it.key }.toSet() +
-                    fromStates.map { it.attachmentKey }
-                val items = HashSet<String>()
-                readableRows.forEach { row -> row.parentItemKey?.let(items::add) }
-                for (state in fromStates) {
-                    val parent = runCatching {
-                        libraryDao.getAttachmentByKey(state.attachmentKey)?.parentItemKey
-                    }.getOrNull()
-                    if (parent != null) items.add(parent)
-                }
-                attachments to items
+                val keys = offlineTruthKeySets(
+                    rows = rows,
+                    cachedStates = cachedStates,
+                    rowReadable = ::rowIsOffline,
+                    cachedFileReadable = { state ->
+                        OneDriveFileManager.isReadableLocalFile(state.localFile)
+                    },
+                    parentItemKeyFor = { attachmentKey ->
+                        runCatching {
+                            libraryDao.getAttachmentByKey(attachmentKey)?.parentItemKey
+                        }.getOrNull()
+                    }
+                )
+                keys.attachmentKeys to keys.itemKeys
             }
             // A newer probe (another cache mutation / settings change) wins; a slow older IO pass
             // must not resurrect keys whose cache was deleted afterwards.

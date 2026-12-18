@@ -474,7 +474,6 @@ fun MainScreen(
     // A reader open whose local folder copy contradicts Zotero's checksum. The dialog lives here,
     // above the workspace and the reader overlay, because the open that failed has no reader yet.
     val localCopyMismatchPrompt by viewModel.localCopyMismatchPrompt.collectAsStateWithLifecycle()
-    val localFolderReady = localFolderStatus.isAccessible
 
     val itemListState = rememberLazyListState()
     val noteListState = rememberLazyListState()
@@ -799,9 +798,12 @@ fun MainScreen(
             val prefetchState by viewModel.prefetchState.collectAsStateWithLifecycle()
             val oneDriveAccount by viewModel.oneDriveAccount.collectAsStateWithLifecycle()
             val oneDriveSignInPending by viewModel.oneDriveSignInPending.collectAsStateWithLifecycle()
-            val isOneDriveReady = oneDriveAccount.isSignedIn ||
-                settings.hasOneDriveToken ||
-                localFolderReady
+            val sourceReadiness = resolvePdfSourceReadiness(
+                signedIn = oneDriveAccount.isSignedIn,
+                hasOneDriveToken = settings.hasOneDriveToken,
+                localFolderStatus = localFolderStatus
+            )
+            val isOneDriveReady = sourceReadiness.isOneDriveReady
             val visibleItems = remember(displayedItems, offlineItemKeys, activeFilter) {
                 visibleItemsForOfflineTruth(displayedItems, offlineItemKeys, activeFilter)
             }
@@ -960,9 +962,12 @@ fun MainScreen(
                 ),
                 isAllItemsView = activeFilter == NavigationFilter.AllItems
             )
-            val isOneDriveReady = oneDriveAccount.isSignedIn ||
-                settings.hasOneDriveToken ||
-                localFolderReady
+            val sourceReadiness = resolvePdfSourceReadiness(
+                signedIn = oneDriveAccount.isSignedIn,
+                hasOneDriveToken = settings.hasOneDriveToken,
+                localFolderStatus = localFolderStatus
+            )
+            val isOneDriveReady = sourceReadiness.isOneDriveReady
 
             ItemDetailPane(
                 itemDetails = detailsForSelection,

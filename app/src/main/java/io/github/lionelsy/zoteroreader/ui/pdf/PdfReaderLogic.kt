@@ -1292,6 +1292,56 @@ internal fun resolvePdfViewerSwitchPage(
     )
 }
 
+/** Switch page and the page-transfer state to store for one in-reader attachment switch. */
+internal data class PdfViewerAttachmentSwitchPlan(
+    val switchPage: PdfBilingualSwitchPage,
+    val pendingPageTransfer: PageTransferState?
+)
+
+/**
+ * Plans a viewer attachment switch: only switches between the two sides of a proven automatic or
+ * manual pair transfer the current page; every other target opens at its own saved page and
+ * clears pendingPageTransfer.
+ */
+internal fun planPdfViewerAttachmentSwitch(
+    current: AttachmentEntity,
+    target: AttachmentEntity,
+    candidates: List<AttachmentEntity>,
+    manualPair: BilingualPairEntity? = null,
+    currentPageIndex: Int,
+    pageCount: Int,
+    activeRenderer: Any?,
+    settledRenderer: Any?
+): PdfViewerAttachmentSwitchPlan {
+    val isProvenPair = isProvenBilingualPairSwitch(
+        current = current,
+        target = target,
+        candidates = candidates,
+        manualPair = manualPair
+    )
+    val switchPage = resolvePdfViewerSwitchPage(
+        isProvenPair = isProvenPair,
+        sourcePageIndex = currentPageIndex,
+        sourceTotalPages = pageCount,
+        activeRenderer = activeRenderer,
+        settledRenderer = settledRenderer,
+        targetSavedPage = target.lastReadPage.coerceAtLeast(0)
+    )
+    val pendingPageTransfer = if (switchPage.transfersPage) {
+        PageTransferState(
+            targetAttachmentKey = target.key,
+            sourcePageIndex = currentPageIndex,
+            sourceTotalPages = pageCount
+        )
+    } else {
+        null
+    }
+    return PdfViewerAttachmentSwitchPlan(
+        switchPage = switchPage,
+        pendingPageTransfer = pendingPageTransfer
+    )
+}
+
 /**
  * Flushes the live page through the attachment's frozen callback only once the renderer has
  * pages and its initial landing scroll has settled.
