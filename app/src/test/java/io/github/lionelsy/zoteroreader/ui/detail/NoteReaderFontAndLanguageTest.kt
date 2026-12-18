@@ -6,7 +6,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 import java.util.Locale
 
 /**
@@ -15,18 +14,11 @@ import java.util.Locale
  * The production bug this pins: the note HTML hard-coded `lang="zh-CN"` and authored text in CSS
  * px with no explicit hand-off of the system font scale, so a 200% font setting and a
  * multilingual library were both untested. The helpers under test are pure Kotlin; the actual
- * WebView rendering at font_scale=2.0 still needs a device and is reported as not run in the
- * change summary.
+ * WebView settings at font_scale=2.0 are exercised on a device by `NoteWebViewTextZoomUiTest`.
  */
 class NoteReaderFontAndLanguageTest {
 
     private val strings = ResourceFileAppStrings()
-
-    private fun noteWebViewSource(): String {
-        val file = File("src/main/java/io/github/lionelsy/zoteroreader/ui/detail/NoteWebView.kt")
-        assertTrue("missing source file: ${file.absolutePath}", file.exists())
-        return file.readText().replace("\r\n", "\n")
-    }
 
     @Test
     fun textZoomFollowsTheSystemFontScale() {
@@ -349,27 +341,5 @@ class NoteReaderFontAndLanguageTest {
         assertEquals(null, normalizeNoteLanguageTag("x-private"))
         assertEquals(null, normalizeNoteLanguageTag("en--US"))
         assertEquals(null, normalizeNoteLanguageTag("zh_CN"))
-    }
-
-    @Test
-    fun webViewAppliesTheResolvedTextZoomAndFullReaderPassesTheScale() {
-        val source = noteWebViewSource()
-
-        assertTrue(
-            "the factory must seed WebSettings.textZoom from the resolved scale",
-            source.contains("textZoom = textZoomPercent")
-        )
-        assertTrue(
-            "a font-scale change while the WebView lives must re-apply the zoom",
-            source.contains("webView.settings.textZoom = textZoomPercent")
-        )
-        assertTrue(
-            "NoteWebView reads the system scale when the host does not pass one",
-            source.contains("fontScale ?: LocalDensity.current.fontScale")
-        )
-        assertTrue(
-            "the full-screen reader must pass its system font scale explicitly",
-            source.contains("fontScale = fontScale")
-        )
     }
 }

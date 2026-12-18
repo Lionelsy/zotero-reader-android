@@ -1947,12 +1947,11 @@ class MainViewModel(
      * change keeps the two halves together: a run reports that it stopped running only after both
      * are written, and dropping the pull rewrites the row.
      */
-    val fullRefetchPending: StateFlow<Boolean> = combine(syncStateUpdates, syncRunning) { state, _ ->
-        isFullRefetchPending(
-            persistedError = state?.lastError,
-            persistedFailureIsFullRefetch = deps.prefs.lastSyncFailureWasFullRefetch
-        )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    val fullRefetchPending: StateFlow<Boolean> = fullRefetchPendingFlow(
+        syncStateUpdates = syncStateUpdates,
+        syncRunning = syncRunning,
+        persistedFailureIsFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch }
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     // One SQL snapshot instead of five independent COUNT flows: one items/attachments/notes
     // invalidation now runs a single query, and the five badges can never disagree mid-frame.
@@ -4298,6 +4297,14 @@ class MainViewModel(
         // duplicate attempt never becomes the "failed operation" a retry should replay.
         lastRequestedFullSync = forceFullSync
         val startedEpoch = clearEpoch.get()
+        // Built before the wait (without reading prefs): the record is read only when a failure
+        // arrives, and the action captures the mode read at that moment.
+        val failureFeedback = SyncFailureFeedback(
+            forceFullSync = forceFullSync,
+            readPersistedFailureIsFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch },
+            fallbackMessage = { deps.strings[R.string.viewmodel_zotero_sync_failed] },
+            retryLabel = { deps.strings[R.string.viewmodel_action_retry] }
+        )
         // The sync job itself lives in the application scope. This coroutine only waits for its
         // result to show the in-app snackbar; leaving the Activity cancels the waiter, not the
         // sync (the foreground service keeps the process alive and the repository checkpoints).
@@ -4309,34 +4316,32 @@ class MainViewModel(
             } catch (t: Throwable) {
                 Result.failure(t)
             }
-            result.onSuccess {
-                if (isStaleClearEpoch(startedEpoch)) return@onSuccess
-                emitSnackbar(
-                    SyncCopy.completionMessage(
-                        progress = deps.zoteroSync.syncProgress.value,
-                        forceFullSync = forceFullSync,
-                        hasSyncedBefore = hasSyncedBefore,
-                        strings = deps.strings
-                    )
-                )
-                refreshCacheStats()
-            }.onFailure { error ->
-                if (error !is CancellationException && !isStaleClearEpoch(startedEpoch)) {
-                    // This snackbar belongs to THIS run, so its action replays what this run's
-                    // sentence says, read now instead of when it is tapped: a newer sync started
-                    // while the snackbar is on screen must not change what it replays. The run
-                    // had one mode; the only other thing its sentence may promise is the replay
-                    // of a full pull an earlier run left pending, and the run has just put that
-                    // fact on record next to the sentence.
-                    val replayAsFullRefetch = forceFullSync || deps.prefs.lastSyncFailureWasFullRefetch
+            handleSyncRunResult(
+                result = result,
+                isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
+                onSuccess = {
                     emitSnackbar(
-                        message = error.message?.takeIf { it.isNotBlank() }
-                            ?: deps.strings[R.string.viewmodel_zotero_sync_failed],
-                        actionLabel = deps.strings[R.string.viewmodel_action_retry],
-                        action = { syncLibrary(forceFullSync = replayAsFullRefetch) }
+                        SyncCopy.completionMessage(
+                            progress = deps.zoteroSync.syncProgress.value,
+                            forceFullSync = forceFullSync,
+                            hasSyncedBefore = hasSyncedBefore,
+                            strings = deps.strings
+                        )
                     )
+                    refreshCacheStats()
+                },
+                failureFeedback = failureFeedback,
+                emitFailure = { snackbar ->
+                    emitSnackbar(
+                        message = snackbar.message,
+                        actionLabel = snackbar.actionLabel,
+                        action = snackbar.action
+                    )
+                },
+                retry = { replayAsFullRefetch ->
+                    syncLibrary(forceFullSync = replayAsFullRefetch)
                 }
-            }
+            )
         }
     }
 
@@ -4362,13 +4367,10 @@ class MainViewModel(
      * Android runtime.
      */
     fun retryFailedSync() {
-        val progress = syncProgress.value
         syncLibrary(
-            forceFullSync = nextSyncRetryMode(
+            forceFullSync = resolveSyncRetryMode(
                 lastRequestedFullSync = lastRequestedFullSync,
-                // Only a failed run's flag is evidence; a successful full sync also leaves
-                // isFullSync true but has already cleared lastError, so it has no retry entry.
-                failedProgressIsFullSync = progress.errorMessage != null && progress.isFullSync,
+                progress = syncProgress.value,
                 persistedFailureIsFullRefetch = deps.prefs.lastSyncFailureWasFullRefetch
             )
         )
@@ -4385,22 +4387,19 @@ class MainViewModel(
      * then, so a tap that found nothing to drop promises nothing.
      */
     fun abandonFullRefetch() {
-        if (rejectWhileBusy()) return
-        // The strip is not on screen while a sync runs; this also covers a tap that raced one.
-        if (syncProgress.value.isRunning) return
-        val startedEpoch = clearEpoch.get()
-        // A writer like any other: clear-all stops and waits for it before wiping, so no sync
-        // state can be written after the wipe.
-        launchClearableWriter(name = "full-refetch-abandon") {
-            val dropped = deps.zoteroSync.abandonPendingFullRefetch()
-            if (!dropped || isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
-            emitSnackbar(
-                deps.strings.format(
-                    R.string.viewmodel_sync_full_refetch_abandoned,
-                    deps.strings[R.string.settings_sync_full_again]
-                )
-            )
-        }
+        abandonFullRefetchIfAllowed(
+            rejectWhileBusy = ::rejectWhileBusy,
+            // The strip is not on screen while a sync runs; this also covers a tap that raced one.
+            isSyncRunning = { syncProgress.value.isRunning },
+            currentEpoch = clearEpoch::get,
+            // A writer like any other: clear-all stops and waits for it before wiping, so no sync
+            // state can be written after the wipe.
+            launchWriter = { name, block -> launchClearableWriter(name = name) { block() } },
+            abandonPendingFullRefetch = { deps.zoteroSync.abandonPendingFullRefetch() },
+            isStaleEpoch = ::isStaleClearEpoch,
+            strings = deps.strings,
+            emitSnackbar = { message -> emitSnackbar(message) }
+        )
     }
 
     fun saveOneDriveConfig(clientId: String, basePath: String, localMirrorPath: String) {

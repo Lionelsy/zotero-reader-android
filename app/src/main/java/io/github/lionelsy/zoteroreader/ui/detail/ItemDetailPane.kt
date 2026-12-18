@@ -87,6 +87,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -1140,7 +1141,11 @@ private fun DetailTopBar(
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(DETAIL_TOP_BAR_TEST_TAG)
+    ) {
         // The fixed 58dp row must not clip labels when the user's font scale grows the text:
         // 360dp phones and 400dp three-pane details need the wrapped branch at 200% too.
         val wrapRows = AdaptiveLayoutPolicy.detailRowsMustWrap(
@@ -2669,12 +2674,13 @@ internal fun SectionTitleWithCount(title: String, count: Int) {
     }
 }
 
-private const val DETAIL_SECTION_INLINE_MIN_WIDTH_DP = 340f
-private const val DETAIL_SECTION_TITLE_COUNT_GAP_DP = 6f
-private const val DETAIL_SECTION_SUBTITLE_GAP_DP = 8f
-private const val DETAIL_SECTION_COUNT_BADGE_PADDING_DP = 12f
-private const val DETAIL_SECTION_ACTION_MIN_WIDTH_DP = 58f
-private const val DETAIL_SECTION_ACTION_PADDING_DP = 24f
+internal const val DETAIL_TOP_BAR_TEST_TAG = "detail_top_bar"
+internal const val DETAIL_SECTION_INLINE_MIN_WIDTH_DP = 340f
+internal const val DETAIL_SECTION_TITLE_COUNT_GAP_DP = 6f
+internal const val DETAIL_SECTION_SUBTITLE_GAP_DP = 8f
+internal const val DETAIL_SECTION_COUNT_BADGE_PADDING_DP = 12f
+internal const val DETAIL_SECTION_ACTION_MIN_WIDTH_DP = 58f
+internal const val DETAIL_SECTION_ACTION_PADDING_DP = 24f
 
 /**
  * Whether [DetailSectionHeader] may keep the subtitle on the title's row.

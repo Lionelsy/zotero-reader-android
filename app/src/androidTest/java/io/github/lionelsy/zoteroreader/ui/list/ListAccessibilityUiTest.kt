@@ -14,6 +14,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -27,10 +28,13 @@ import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -38,6 +42,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -45,6 +50,7 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
@@ -405,6 +411,124 @@ class ListAccessibilityUiTest {
         )
     }
 
+    @Test
+    fun theSyncErrorStripOffersDiscardOnlyWhilePendingAndWrapsAtLargeText() {
+        val errorMessage = "Full re-fetch stopped partway; retry it or discard the reminder."
+        val abandon = mutableStateOf<(() -> Unit)?>(null)
+        val fontScale = mutableStateOf(1f)
+        val width = mutableStateOf(360.dp)
+        var retryClicks = 0
+        var abandonClicks = 0
+        composeRule.setContent {
+            val density = LocalDensity.current
+            CompositionLocalProvider(
+                LocalContext provides englishContext,
+                LocalDensity provides Density(density.density, fontScale = fontScale.value)
+            ) {
+                ListPane(
+                    activeFilter = NavigationFilter.AllItems,
+                    syncState = SyncStateEntity(lastError = errorMessage),
+                    onRetrySync = { retryClicks++ },
+                    onAbandonSync = abandon.value,
+                    modifier = Modifier
+                        .width(width.value)
+                        .height(600.dp)
+                        .testTag(LIST_STRIP_ROOT_TAG)
+                )
+            }
+        }
+        val retryLabel = englishText(R.string.sidebar_list_action_retry)
+        val abandonLabel = englishText(R.string.sidebar_list_action_abandon_refetch)
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText(retryLabel).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.waitForIdle()
+
+        // No full re-fetch pending: only Retry is offered, sharing the row with the message.
+        composeRule.onNodeWithText(abandonLabel).assertDoesNotExist()
+        composeRule.onNodeWithText(retryLabel).assertIsDisplayed()
+        val nullMessageBounds = composeRule.onNodeWithText(errorMessage).getUnclippedBoundsInRoot()
+        val nullRetryBounds = composeRule.onNodeWithText(retryLabel).getUnclippedBoundsInRoot()
+        assertTrue(
+            "the single-row strip keeps the message beside Retry",
+            verticalOverlap(nullMessageBounds, nullRetryBounds)
+        )
+        composeRule.onNodeWithText(retryLabel).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, retryClicks)
+
+        // Pending: both actions appear, discard before retry, message on its own row.
+        composeRule.runOnIdle { abandon.value = { abandonClicks++ } }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(retryLabel).assertIsDisplayed()
+        composeRule.onNodeWithText(abandonLabel).assertIsDisplayed()
+        val messageBounds = composeRule.onNodeWithText(errorMessage).getUnclippedBoundsInRoot()
+        val discardBounds = composeRule.onNodeWithText(abandonLabel).getUnclippedBoundsInRoot()
+        val retryBounds = composeRule.onNodeWithText(retryLabel).getUnclippedBoundsInRoot()
+        assertFalse(
+            "the discard strip moves the message above the actions",
+            verticalOverlap(messageBounds, retryBounds)
+        )
+        assertTrue(
+            "discard stays before retry",
+            actionBefore(discardBounds, retryBounds)
+        )
+        composeRule.onNodeWithText(abandonLabel).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, abandonClicks)
+        composeRule.onNodeWithText(retryLabel).performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, retryClicks)
+
+        // Narrow pane at 200% text: both actions wrap inside the pane without overlapping.
+        composeRule.runOnIdle {
+            fontScale.value = 2f
+            width.value = 240.dp
+        }
+        composeRule.waitForIdle()
+        val rootBounds = composeRule.onNodeWithTag(LIST_STRIP_ROOT_TAG).getUnclippedBoundsInRoot()
+        val narrowDiscard = composeRule.onNodeWithText(abandonLabel).getUnclippedBoundsInRoot()
+        val narrowRetry = composeRule.onNodeWithText(retryLabel).getUnclippedBoundsInRoot()
+        assertTrue("discard stays inside the narrow pane", boundsInside(narrowDiscard, rootBounds))
+        assertTrue("retry stays inside the narrow pane", boundsInside(narrowRetry, rootBounds))
+        assertFalse(
+            "the two actions wrap instead of overlapping",
+            overlaps(narrowDiscard, narrowRetry)
+        )
+        assertTrue(
+            "discard stays before retry when wrapped",
+            actionBefore(narrowDiscard, narrowRetry)
+        )
+        composeRule.onNodeWithText(abandonLabel).assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(retryLabel).assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, abandonClicks)
+        assertEquals(3, retryClicks)
+    }
+
+    private fun verticalOverlap(first: DpRect, second: DpRect): Boolean =
+        first.top < second.bottom && second.top < first.bottom
+
+    private fun actionBefore(first: DpRect, second: DpRect): Boolean =
+        if (verticalOverlap(first, second)) {
+            first.left < second.left
+        } else {
+            first.top < second.top
+        }
+
+    private fun overlaps(first: DpRect, second: DpRect): Boolean =
+        first.left < second.right &&
+            second.left < first.right &&
+            first.top < second.bottom &&
+            second.top < first.bottom
+
+    private fun boundsInside(inner: DpRect, outer: DpRect): Boolean =
+        inner.left.value >= outer.left.value - 1f &&
+            inner.right.value <= outer.right.value + 1f &&
+            inner.top.value >= outer.top.value - 1f &&
+            inner.bottom.value <= outer.bottom.value + 1f
+
     private lateinit var focusManager: FocusManager
 
     private fun setSearchHintContent(width: Dp, fontScale: Float) {
@@ -492,6 +616,10 @@ private fun ListPane(
     showExpandSidebarButton: Boolean = false,
     activeFilter: NavigationFilter = NavigationFilter.AllItems,
     modifier: Modifier = Modifier,
+    syncProgress: SyncProgress = SyncProgress(),
+    syncState: SyncStateEntity? = null,
+    onRetrySync: () -> Unit = {},
+    onAbandonSync: (() -> Unit)? = null,
     onItemClick: (ItemListRow) -> Unit = {},
     onNoteClick: (NoteSummaryRow) -> Unit = {}
 ) {
@@ -506,7 +634,7 @@ private fun ListPane(
             selectedItemKey = selectedItemKey,
             manualTagsByItem = emptyMap(),
             noteCountsByItem = emptyMap(),
-            syncProgress = SyncProgress(),
+            syncProgress = syncProgress,
             prefetchState = null,
             hasZoteroConfigured = true,
             showDrawerMenuButton = false,
@@ -516,9 +644,9 @@ private fun ListPane(
             onSearchQueryChange = {},
             onSortOrderChange = {},
             onSyncClick = {},
-            onRetrySync = {},
+            onRetrySync = onRetrySync,
             onCancelSync = {},
-            onAbandonSync = null,
+            onAbandonSync = onAbandonSync,
             onOpenSettings = {},
             onClearFilterToAll = {},
             onSearchWholeLibrary = {},
@@ -528,9 +656,11 @@ private fun ListPane(
             appliedSearchQuery = "",
             searchMatchedAuthors = emptyMap(),
             contentLoaded = true,
-            syncState = null,
+            syncState = syncState,
             syncStateLoaded = true,
             isOneDriveReady = false
         )
     }
 }
+
+private const val LIST_STRIP_ROOT_TAG = "list_strip_test_root"
