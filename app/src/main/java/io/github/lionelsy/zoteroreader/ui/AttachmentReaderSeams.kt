@@ -291,10 +291,7 @@ internal data class PdfPageChangePlan(
     val updatedSession: PdfDocumentSession?,
     val pauseItemKey: String?,
     val progressWrite: PdfPageProgressWrite?
-) {
-    /** Page changes persist only attachment progress, never `items.lastReadAt`. */
-    val writesItemLastReadAt: Boolean get() = false
-}
+)
 
 internal fun planPdfPageChange(
     session: PdfDocumentSession?,

@@ -631,7 +631,7 @@ class AttachmentSourceWiringTest {
     }
 
     @Test
-    fun orphanPartSweepRunsAtStartupAndBeforeCacheStats() = runBlocking {
+    fun orphanPartSweepRunsAtStartupAndBeforeCacheStats() = runTest {
         val swept = SweepService()
         val sweepFailures = mutableListOf<Throwable>()
         launchOrphanPartSweep(
@@ -659,17 +659,23 @@ class AttachmentSourceWiringTest {
         // ordering and real directory cleanup.
         val nonSweeper = PlainFileService()
         var providerCalls = 0
+        val nonSweeperFailures = mutableListOf<Throwable>()
         launchOrphanPartSweep(
             scope = this,
             files = {
                 providerCalls++
                 nonSweeper
             },
-            onFailure = { failures += it }
+            onFailure = { nonSweeperFailures += it }
+        )
+        assertEquals(
+            "the service provider must not be evaluated on the caller thread before the launch runs",
+            0,
+            providerCalls
         )
         coroutineContext[Job]?.children?.forEach { it.join() }
         assertEquals("a plain service is accepted without a sweep hook", 1, providerCalls)
-        assertEquals(1, failures.size)
+        assertTrue("a plain service produces no sweep failure", nonSweeperFailures.isEmpty())
     }
 
     @Test

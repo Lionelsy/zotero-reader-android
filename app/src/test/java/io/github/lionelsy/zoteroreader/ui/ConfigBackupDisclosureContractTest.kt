@@ -5,14 +5,9 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
-import io.github.lionelsy.zoteroreader.ui.settings.CONFIG_BACKUP_WARNING_ICON_TAG
-import io.github.lionelsy.zoteroreader.ui.settings.CONFIG_BACKUP_WARNING_TAG
 import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupDisclosureCopy
 import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupExportChoice
 import io.github.lionelsy.zoteroreader.ui.settings.configBackupDialogCopy
-import io.github.lionelsy.zoteroreader.ui.settings.configBackupWarningPalette
-import io.github.lionelsy.zoteroreader.ui.theme.DarkStudyExtendedColors
-import io.github.lionelsy.zoteroreader.ui.theme.LightStudyExtendedColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -27,7 +22,8 @@ import org.junit.Test
  * it, as a warning, that the export dialog's progress choice starts checked, toggles from its
  * whole row and reaches the export, and that the reassuring half-sentence it replaces is gone.
  *
- * The dialog wiring itself is exercised by the instrumented `ConfigBackupDisclosureUiTest`.
+ * The dialog wiring, including the rendered warning surface, border, title colour, icon and its
+ * place above the passphrase field, is exercised by the instrumented `ConfigBackupDisclosureUiTest`.
  */
 class ConfigBackupDisclosureContractTest {
 
@@ -203,18 +199,5 @@ class ConfigBackupDisclosureContractTest {
         choice.resetOnOpen()
         assertTrue("reopening the export dialog starts checked again", choice.included)
         assertTrue("a cancelled picker cannot reuse the previous pending choice", choice.consumePending())
-    }
-
-    @Test
-    fun theWarningIsDrawnAsAWarning_notAsGreyBodyText() {
-        for (extended in listOf(LightStudyExtendedColors, DarkStudyExtendedColors)) {
-            val palette = configBackupWarningPalette(extended)
-            assertEquals(extended.warningBg, palette.background)
-            assertEquals(extended.warningBorder, palette.border)
-            assertEquals(extended.warningText, palette.text)
-        }
-        assertNotEquals(LightStudyExtendedColors.warningBg, DarkStudyExtendedColors.warningBg)
-        assertEquals("config_backup_secret_warning", CONFIG_BACKUP_WARNING_TAG)
-        assertEquals("config_backup_secret_warning_icon", CONFIG_BACKUP_WARNING_ICON_TAG)
     }
 }

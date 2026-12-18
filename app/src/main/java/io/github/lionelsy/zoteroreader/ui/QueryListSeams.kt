@@ -137,22 +137,30 @@ internal fun searchRowsSnapshot(
 }
 
 /**
+ * The search term a scoped view is loaded with: none. The hits come from the whole-library search
+ * in [scopedSearchRowsFlow]; the view list only supplies which keys are in the view, so feeding
+ * the term into it would narrow the view to the very hits being intersected (or run a second,
+ * conflicting search).
+ */
+internal const val SCOPED_VIEW_ROWS_QUERY = ""
+
+/**
  * Routes a search to the whole library or narrows it to the view's own rows: a scoped search
- * still runs the whole-library search, loads the view with no term, then intersects the hits with
- * the view's rows without inheriting a SQL ordering.
+ * still runs the whole-library search, loads the view with no term ([SCOPED_VIEW_ROWS_QUERY]),
+ * then intersects the hits with the view's rows without inheriting a SQL ordering.
  */
 internal fun scopedSearchRowsFlow(
     filter: NavigationFilter,
     query: String,
     searchItems: (String) -> Flow<List<ItemListRow>>,
-    viewRows: (NavigationFilter) -> Flow<RowsSnapshot>
+    viewRows: (NavigationFilter, String) -> Flow<RowsSnapshot>
 ): Flow<RowsSnapshot> =
     if (!isSearchScopedToView(filter)) {
         searchItems(query).map { rows -> RowsSnapshot(rows, Preordered.NONE) }
     } else {
         combine(
             searchItems(query),
-            viewRows(filter)
+            viewRows(filter, SCOPED_VIEW_ROWS_QUERY)
         ) { hits, view ->
             RowsSnapshot(intersectSearchWithView(hits, view.rows), Preordered.NONE)
         }

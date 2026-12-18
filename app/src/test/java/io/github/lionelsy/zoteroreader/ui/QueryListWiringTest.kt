@@ -50,7 +50,8 @@ import java.io.IOException
  *   while a sidebar switch keeps it;
  * - sync-burst projections coalesce their sources into five pipeline functions with the same
  *   catch/flowOn fallbacks;
- * - page changes plan only attachment progress, while open/pause/leave own `items.lastReadAt`;
+ * - page changes plan only attachment progress, while open/pause/leave own `items.lastReadAt`
+ *   (the database effect of a real page change is driven by `PdfReaderWiringInstrumentedTest`);
  * - a changed list key resets the loaded gate once, not on reconnecting to the same list.
  *
  * The SQL, coalescing, ordering, navigation and scroll halves are also covered by
@@ -305,6 +306,7 @@ class QueryListWiringTest {
 
         var searchQuery: String? = null
         var viewFilter: NavigationFilter? = null
+        var viewQuery: String? = null
         val scoped = scopedSearchRowsFlow(
             filter = NavigationFilter.Collection("C1", "Reading"),
             query = "attention",
@@ -312,13 +314,20 @@ class QueryListWiringTest {
                 searchQuery = query
                 flowOf(hits)
             },
-            viewRows = { filter ->
+            viewRows = { filter, query ->
                 viewFilter = filter
+                viewQuery = query
                 flowOf(RowsSnapshot(viewRows, Preordered.DATE_ADDED_DESC))
             }
         ).first()
         assertEquals("attention", searchQuery)
         assertEquals(NavigationFilter.Collection("C1", "Reading"), viewFilter)
+        assertEquals(
+            "a scoped view must be loaded with no search term; only the whole-library hits carry it",
+            SCOPED_VIEW_ROWS_QUERY,
+            viewQuery
+        )
+        assertEquals("", viewQuery)
         assertEquals(
             "the hits are intersected with the view's rows in search order, first occurrence wins",
             listOf("A", "C"),
@@ -351,7 +360,7 @@ class QueryListWiringTest {
                 unscopedQuery = query
                 flowOf(listOf(itemRow("A")))
             },
-            viewRows = {
+            viewRows = { _, _ ->
                 unscopedViewCalls += 1
                 flowOf(RowsSnapshot(emptyList(), Preordered.NONE))
             }
@@ -396,7 +405,7 @@ class QueryListWiringTest {
     }
 
     @Test
-    fun pageChangesPersistAttachmentProgressButNotTheItemLastReadTimestamp() {
+    fun pageChangesPlanAttachmentProgressAndStopWhileClearingAllData() {
         val attachment = AttachmentEntity(
             key = "ATT",
             parentItemKey = "ITEM",
@@ -426,7 +435,6 @@ class QueryListWiringTest {
         assertTrue(updated.hasLanded)
         assertEquals("ITEM", plan.pauseItemKey)
         assertEquals(PdfPageProgressWrite("ATT", 7, 20), plan.progressWrite)
-        assertFalse("page changes never write items.lastReadAt directly", plan.writesItemLastReadAt)
 
         val clearing = planPdfPageChange(
             session = session,
@@ -439,7 +447,6 @@ class QueryListWiringTest {
         assertNull(clearing.updatedSession)
         assertNull(clearing.pauseItemKey)
         assertNull(clearing.progressWrite)
-        assertFalse(clearing.writesItemLastReadAt)
     }
 
     @Test

@@ -2100,8 +2100,8 @@ class MainViewModel(
             filter = filter,
             query = query,
             searchItems = { searchTerm -> searchItemsCombined(searchTerm) },
-            viewRows = { viewFilter ->
-                listRowsFor(resolveListSource(viewFilter, ""), viewFilter, "")
+            viewRows = { viewFilter, viewQuery ->
+                listRowsFor(resolveListSource(viewFilter, viewQuery), viewFilter, viewQuery)
             }
         )
         ListSource.ALL ->
