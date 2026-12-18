@@ -95,7 +95,7 @@ internal class AndroidKeystoreSecretKeyProvider(
             .setRandomizedEncryptionRequired(true)
             .setUserAuthenticationRequired(false)
         if (requestStrongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            builder.setRequestStrongBoxBacked(true)
+            builder.setIsStrongBoxBacked(true)
         }
         generator.init(builder.build())
         return generator.generateKey()
