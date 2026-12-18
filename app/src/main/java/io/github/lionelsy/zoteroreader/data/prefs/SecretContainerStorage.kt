@@ -14,6 +14,13 @@ private const val MAX_CONTAINER_BYTES = 4 * 1024 * 1024
 internal fun newSecretContainerFile(noBackupFilesDir: File): File =
     File(noBackupFilesDir, NEW_SECRET_CONTAINER_FILE_NAME)
 
+/**
+ * Deletes only the new active container file and its temp sibling, leaving the new master key
+ * alias untouched so a corrupt container can be rebuilt without discarding a working key.
+ */
+internal fun resetNewSecretContainerFiles(noBackupFilesDir: File): Boolean =
+    AtomicFileContainerStorage(newSecretContainerFile(noBackupFilesDir)).delete()
+
 /** Storage seam for the encrypted secret container. */
 internal interface SecretContainerStorage {
     fun exists(): Boolean

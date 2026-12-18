@@ -24,6 +24,7 @@
     <string name="settings_secret_removal_forced_wipe">安全存储当时出错（%1$s），无法保存这次删除；已改为只用内存，已保存的凭据需要重新输入</string>
     <string name="settings_secret_pending_wipe_failed">启动时没能销毁磁盘上的加密凭据容器，所以这次启动不读取它，以免之前退出的登录回来；已保存的凭据这次读不到，需要重新输入%1$s</string>
     <string name="settings_secret_pending_wipe_record_stuck">上次没删干净的加密凭据容器已经销毁，但应用没能把这个结果记到磁盘上。为了不误删之后新保存的凭据，这次启动只用内存，下次启动时会先处理这条记录</string>
+    <string name="settings_secret_migration_unavailable_init">旧加密凭据还没完成迁移（%1$s），这次启动只用内存%2$s</string>
 
     <!-- 设置页页脚的「上次同步」行（UiCopy.relativeTimeLabel）。 -->
     <string name="settings_sync_last_synced">上次同步：%1$s</string>

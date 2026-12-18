@@ -2,13 +2,7 @@ package io.github.lionelsy.zoteroreader.data.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.content.pm.PackageManager
-import android.os.Build
-import android.security.keystore.KeyInfo
-import android.security.keystore.KeyProperties
 import android.util.Log
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
@@ -17,11 +11,7 @@ import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.io.IOException
-import java.security.KeyStore
 import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.SecretKey
-import javax.crypto.SecretKeyFactory
 
 /**
  * Observed Microsoft Graph OAuth scope posture for the active OneDrive token.
@@ -208,7 +198,7 @@ internal interface LegacySecretCleanupHook {
 
 /**
  * Abstraction for secret persistence.
- * Production uses Android Keystore-backed [EncryptedSharedPreferences];
+ * Production uses the Android Keystore AES-256-GCM versioned container ([KeystoreSecretStore]);
  * if Keystore fails on an anomalous device, fallback is STRICTLY volatile memory
  * (NEVER plaintext disk storage).
  */
@@ -216,7 +206,7 @@ interface SecretStore {
     /** Text source for user-facing failure diagnostics; handed in by the owner, never global. */
     val strings: AppStrings
 
-    /** True when persistent AES-256 [EncryptedSharedPreferences] storage is active on disk. */
+    /** True when persistent AES-256 storage is active on disk. */
     val isHardwareBackedPersistent: Boolean
 
     /**
@@ -340,72 +330,6 @@ class InMemorySecretStore(
     }
 }
 
-private class EncryptedPrefsSecretStore(
-    private val encryptedPrefs: SharedPreferences,
-    override val strings: AppStrings,
-    override val isInsideSecureHardware: Boolean,
-    override val isStrongBoxBacked: Boolean = false
-) : SecretStore {
-    override val isHardwareBackedPersistent: Boolean = true
-
-    override fun getString(key: String): String? = encryptedPrefs.getString(key, null)
-
-    override fun putString(key: String, value: String?) {
-        val editor = encryptedPrefs.edit()
-        if (value == null) editor.remove(key) else editor.putString(key, value)
-        editor.apply()
-    }
-
-    override fun getLong(key: String, defaultValue: Long): Long =
-        encryptedPrefs.getLong(key, defaultValue)
-
-    override fun putLong(key: String, value: Long) {
-        encryptedPrefs.edit().putLong(key, value).apply()
-    }
-
-    override fun removeKeys(vararg keys: String) {
-        val editor = encryptedPrefs.edit()
-        keys.forEach { editor.remove(it) }
-        editor.apply()
-    }
-
-    /**
-     * Written through before returning. `apply()` only queues the change, and a process that is
-     * killed before the queue is flushed takes the removal with it while the app has already said
-     * the credential is gone. A commit that fails is thrown, so the resilient store treats it as
-     * a removal that did not reach the disk.
-     */
-    override fun removeCredentials(vararg keys: String): CredentialRemoval {
-        val editor = encryptedPrefs.edit()
-        keys.forEach { editor.remove(it) }
-        if (!editor.commit()) throw IOException("EncryptedSharedPreferences removal commit returned false")
-        return CredentialRemoval.PERSISTED
-    }
-
-    override fun clearAll() {
-        // commit() (not apply()) makes a failed wipe observable: with apply() the encrypted
-        // credentials could stay on disk while the caller already reports them as cleared.
-        if (!encryptedPrefs.edit().clear().commit()) {
-            throw IllegalStateException("EncryptedSharedPreferences clear commit returned false")
-        }
-    }
-
-    override fun wipeAllSecrets(): SecretWipeResult {
-        return try {
-            clearAll()
-            SecretWipeResult(memoryCleared = true, diskCleared = true)
-        } catch (t: Throwable) {
-            // The caller (ResilientSecretStore) decides whether the disk container must now be
-            // destroyed; never report success when the encrypted commit failed.
-            SecretWipeResult(
-                memoryCleared = false,
-                diskCleared = false,
-                failure = strings.format(R.string.settings_secret_container_clear_failed, t.javaClass.simpleName)
-            )
-        }
-    }
-}
-
 /**
  * Runtime-resilient wrapper around any [SecretStore].
  *
@@ -421,9 +345,9 @@ private class EncryptedPrefsSecretStore(
  *   and removals are parked in [pending] (visible to later reads in this process) and replayed
  *   in order by the next operation that reaches the store. A container that is really broken is
  *   found by the probe of the next cold start. A failure counts only when the delegate throws:
- *   the production store queues an ordinary write or removal with `apply()`, which reports no
- *   refused disk write, so a plain save the disk refuses is neither parked nor announced (the
- *   privacy policy states the same limitation); the branch is entered by a failing read.
+ *   [KeystoreSecretStore] writes atomically and throws a sanitized `IOException` when a write
+ *   fails, so a refused save is parked and announced like any other transient failure and replayed
+ *   once the store answers again; the branch is entered by any failing read or write.
  *
  * Deleting stays strict, but only for a credential the user removed ([removeCredentials]): that
  * removal goes straight to the disk store and is written through. If the disk still refuses it
@@ -516,6 +440,26 @@ internal class ResilientSecretStore(
      */
     @Volatile
     internal var legacyCleanupHook: LegacySecretCleanupHook? = null
+
+    /**
+     * Seeds the legacy-cleanup state from a migration that already ran its cleanup step and left a
+     * readable legacy residual (or a pending cleanup record). Uses the same flags and note as a
+     * cleanup attempt on a user action, so Settings shows the residual immediately and a later
+     * sign-out or clear-all retries it through [legacyCleanupHook].
+     */
+    internal fun seedLegacyCleanupOutcome(outcome: ContainerDestruction?) {
+        val residualReadable = outcome?.secretsGone != true
+        val retryRecorded = outcome?.record != WipeRecord.UNRECORDED
+        applyLegacyCleanupResult(
+            LegacyCleanupAttempt(
+                attempted = outcome != null,
+                outcome = outcome,
+                residualReadable = residualReadable,
+                retryRecorded = retryRecorded,
+                destroyedReadableContainer = false
+            )
+        )
+    }
 
     override val savedSecretsMaySurviveWipe: Boolean
         get() = activeSavedSecretsMaySurvive || legacyCleanupResidual
@@ -1130,10 +1074,13 @@ private class SharedPrefsGeneralStore(
  * Security separation:
  * - Sensitive secrets (`zoteroApiKey`, `oneDriveAccessToken`, `oneDriveRefreshToken`,
  *   `oneDriveTokenExpiresAt`, `oneDrivePkceCodeVerifier`, `oneDriveOAuthState`,
- *   `oneDriveOAuthStateCreatedAt`, account email/display name) are stored EXCLUSIVELY in
- *   Android Keystore-backed [EncryptedSharedPreferences] (AES256_SIV + AES256_GCM). The master
- *   key resides in secure hardware only when the device provides it, which is what
- *   [SecretStore.isInsideSecureHardware] reports.
+ *   `oneDriveOAuthStateCreatedAt`, account email/display name) are stored EXCLUSIVELY in the
+ *   Android Keystore AES-256-GCM versioned container (`noBackupFilesDir/zotero_reader_secure_secrets_v2.bin`,
+ *   master key alias `zoteroreader_secret_master_v2`, see [KeystoreSecretStore]). The master key
+ *   resides in secure hardware only when the device provides it, which is what
+ *   [SecretStore.isInsideSecureHardware] reports. The legacy `EncryptedSharedPreferences`
+ *   container is only read during the one-time migration ([LegacySecretMigration]) and is never
+ *   the active store again.
  *   They are NEVER downgraded to plaintext SharedPreferences. If Keystore initialization or
  *   runtime decryption fails in a way that proves the container is lost (see
  *   [SecretFailureClassifier]), secrets stay in volatile memory only and
@@ -1173,19 +1120,20 @@ class AppPreferences internal constructor(
     }
 
     constructor(context: Context, strings: AppStrings) : this(
-        initStores(context.applicationContext, strings, ::destroyEncryptedContainer)
+        initStores(context.applicationContext, strings)
     )
 
     /**
-     * For device tests. [containerDestruction] stands in for destroying the encrypted container, so
-     * that a test can produce what none can produce on a real Keystore: a master key that survives
-     * its deletion. Production only uses the constructor above.
+     * For device tests. [newContainerDestruction] stands in for destroying the active new
+     * container (and its master key alias), so that a test can produce what none can produce on a
+     * real Keystore: a master key that survives its deletion. The legacy container destruction
+     * always runs the production path. Production only uses the constructor above.
      */
     internal constructor(
         context: Context,
         strings: AppStrings,
-        containerDestruction: (Context) -> ContainerDestruction
-    ) : this(initStores(context.applicationContext, strings, containerDestruction))
+        newContainerDestruction: (Context) -> ContainerDestruction
+    ) : this(initStores(context.applicationContext, strings, newContainerDestruction))
 
     private constructor(initResult: StoreInitResult) : this(
         secretStore = initResult.secretStore,
@@ -1212,11 +1160,17 @@ class AppPreferences internal constructor(
             activeSecretStore.wipeRetryIsRecorded -> strings[R.string.settings_secret_container_delete_failed_note]
             else -> strings[R.string.settings_secret_container_delete_failed_unrecorded_note]
         }
-        return when (failure.pendingWipe) {
-            PendingWipe.CONTAINER_STILL_READABLE ->
+        return when {
+            failure.pendingWipe == PendingWipe.CONTAINER_STILL_READABLE ->
                 strings.format(R.string.settings_secret_pending_wipe_failed, containerNote)
-            PendingWipe.RECORD_STUCK -> strings[R.string.settings_secret_pending_wipe_record_stuck]
-            null -> strings.format(R.string.settings_secret_unavailable_init, failure.errorType, containerNote)
+            failure.pendingWipe == PendingWipe.RECORD_STUCK ->
+                strings[R.string.settings_secret_pending_wipe_record_stuck]
+            failure.migrationPending -> strings.format(
+                R.string.settings_secret_migration_unavailable_init,
+                failure.errorType ?: "Exception",
+                containerNote
+            )
+            else -> strings.format(R.string.settings_secret_unavailable_init, failure.errorType, containerNote)
         }
     }
 
@@ -1241,7 +1195,7 @@ class AppPreferences internal constructor(
     }
 
     // -------------------------------------------------------------------------
-    // Sensitive Credentials (EncryptedSharedPreferences / Memory-Only Fallback)
+    // Sensitive Credentials (Android Keystore Container / Memory-Only Fallback)
     // -------------------------------------------------------------------------
 
     var zoteroApiKey: String?
@@ -1815,18 +1769,24 @@ class AppPreferences internal constructor(
     )
 
     /**
-     * A launch that could not open the encrypted store. Its text is built each time it is read:
-     * whether the container on disk was made unreadable can still change while the app runs (a
-     * sign-out or a clear-all retries the destruction), and the note has to follow.
+     * A launch that could not open the encrypted store or finish migrating the legacy container.
+     * Its text is built each time it is read: whether the container on disk was made unreadable can
+     * still change while the app runs (a sign-out or a clear-all retries the destruction), and the
+     * note has to follow.
      */
     internal data class StoreInitFailure(
         /**
          * The launch stayed off the disk because a recorded container destruction did not finish;
-         * null when the Keystore init is the reason.
+         * null when the Keystore init or a pending migration is the reason.
          */
         val pendingWipe: PendingWipe?,
         /** Exception type the Keystore init failed with; null when [pendingWipe] is the reason. */
-        val errorType: String?
+        val errorType: String?,
+        /**
+         * True when the legacy container could not be migrated and may still hold saved
+         * credentials; the launch stayed in memory without opening the new store.
+         */
+        val migrationPending: Boolean = false
     )
 
     /** Why a recorded container destruction kept a launch off the disk, see [PendingContainerWipe]. */
@@ -1841,11 +1801,6 @@ class AppPreferences internal constructor(
          */
         RECORD_STUCK
     }
-
-    private data class KeystoreHardwareStatus(
-        val insideSecureHardware: Boolean,
-        val strongBoxBacked: Boolean
-    )
 
     companion object {
         private const val TAG = "AppPreferences"
@@ -1927,234 +1882,32 @@ class AppPreferences internal constructor(
         private fun initStores(
             appContext: Context,
             strings: AppStrings,
-            containerDestruction: (Context) -> ContainerDestruction = ::destroyEncryptedContainer
+            newContainerDestruction: (Context) -> ContainerDestruction = ::destroyProductionSecretContainer
         ): StoreInitResult {
             val generalPrefs = appContext.getSharedPreferences(GENERAL_PREFS_NAME, Context.MODE_PRIVATE)
             val generalStore = SharedPrefsGeneralStore(generalPrefs)
-            // Shared by every path: a memory-only store must still be able to destroy a container
-            // that an earlier (or partially failed) encrypted init left behind. Each attempt is
-            // recorded before it starts, so a process that dies in the middle of one does not come
-            // back to a container it had decided to destroy.
-            val pendingWipe = PendingContainerWipe(
+            val noBackupFilesDir = appContext.noBackupFilesDir
+            val startup = SecretStoreStartup(
+                strings = strings,
                 generalStore = generalStore,
-                onRetry = { SafeCrashRecorder.recordNonFatal("secret_container_wipe_retry", it) }
-            )
-            val destroyContainer: () -> ContainerDestruction = { containerDestruction(appContext) }
-            val deleteDiskContainer: () -> ContainerDestruction = { pendingWipe.recorded(destroyContainer) }
-            // What a launch that could not open the encrypted store gets instead. [unfinished] is
-            // what the destruction such a launch attempted left behind.
-            fun memoryOnly(
-                pendingWipe: PendingWipe?,
-                errorType: String?,
-                unfinished: ContainerDestruction?
-            ) = StoreInitResult(
-                secretStore = ResilientSecretStore(
-                    delegate = InMemorySecretStore(strings),
-                    deleteDiskContainer = deleteDiskContainer,
-                    unfinishedDestruction = unfinished
+                legacyReader = AndroidLegacySecretContainerReader(appContext),
+                migrationTarget = KeystoreSecretMigrationTarget(
+                    storage = AtomicFileContainerStorage(newSecretContainerFile(noBackupFilesDir)),
+                    keyProvider = AndroidKeystoreSecretKeyProvider(appContext, NEW_SECRET_KEY_ALIAS)
                 ),
+                legacyDestroyer = { destroyLegacySecretContainer(appContext) },
+                newDestroyer = { newContainerDestruction(appContext) },
+                resetNewContainerFiles = { resetNewSecretContainerFiles(noBackupFilesDir) },
+                openNewStore = { openProductionSecretStore(appContext, strings) },
+                legacyArtifactsPresent = { legacySecretArtifactsPresent(appContext) }
+            )
+            val result = startup.start()
+            return StoreInitResult(
+                secretStore = result.secretStore,
                 generalStore = generalStore,
-                error = null,
-                initFailure = StoreInitFailure(pendingWipe = pendingWipe, errorType = errorType)
+                error = result.error,
+                initFailure = result.initFailure
             )
-
-            // A container an earlier process decided to destroy goes before anything is opened.
-            // Until the disk says nothing is left to do, the container is not opened either: reading
-            // it would bring back the credential the user deleted, and writing into it would put new
-            // credentials where the next launch deletes them. The latter also goes for a container
-            // that is gone while its record stayed.
-            val unfinishedWipe = pendingWipe.finishBeforeOpening(destroyContainer)
-            if (unfinishedWipe != null) {
-                val recordStuck = unfinishedWipe.secretsGone
-                SafeCrashRecorder.recordNonFatal(
-                    if (recordStuck) "secret_container_wipe_record_stuck" else "secret_container_wipe_pending",
-                    IllegalStateException(
-                        if (recordStuck) {
-                            "Encrypted container destroyed at launch, but the record of it could not be cleared"
-                        } else {
-                            "Encrypted container still readable at launch (filesGone=${unfinishedWipe.filesGone})"
-                        }
-                    )
-                )
-                runCatching {
-                    Log.e(
-                        TAG,
-                        if (recordStuck) {
-                            "Secret container a launch had to destroy is gone but its record stayed; staying off the disk"
-                        } else {
-                            "Secret container a launch had to destroy is still readable; staying off the disk"
-                        }
-                    )
-                }
-                return memoryOnly(
-                    pendingWipe = if (recordStuck) PendingWipe.RECORD_STUCK else PendingWipe.CONTAINER_STILL_READABLE,
-                    errorType = null,
-                    unfinished = unfinishedWipe
-                )
-            }
-
-            return try {
-                // A possibly transient failure is retried (bounded, nothing deleted) before the
-                // container is treated as lost; confirmed corruption goes straight to the rebuild.
-                val (encrypted, hwStatus) = SecretInitRetry.run(
-                    onRetry = { retryError ->
-                        SafeCrashRecorder.recordNonFatal("keystore_init_retry", retryError)
-                    }
-                ) { createEncryptedSharedPreferences(appContext) }
-                StoreInitResult(
-                    secretStore = ResilientSecretStore(
-                        delegate = EncryptedPrefsSecretStore(
-                            encryptedPrefs = encrypted,
-                            strings = strings,
-                            isInsideSecureHardware = hwStatus.insideSecureHardware,
-                            isStrongBoxBacked = hwStatus.strongBoxBacked
-                        ),
-                        deleteDiskContainer = deleteDiskContainer
-                    ),
-                    generalStore = generalStore,
-                    error = null
-                )
-            } catch (firstError: Throwable) {
-                SafeCrashRecorder.recordNonFatal("keystore_init_first", firstError)
-                runCatching {
-                    Log.w(
-                        TAG,
-                        "EncryptedSharedPreferences init failed (${firstError.javaClass.simpleName}); retrying once after clearing the store"
-                    )
-                }
-                try {
-                    appContext.deleteSharedPreferences(SECRET_PREFS_NAME)
-                    val (recreated, hwStatus) = createEncryptedSharedPreferences(appContext)
-                    StoreInitResult(
-                        secretStore = ResilientSecretStore(
-                            delegate = EncryptedPrefsSecretStore(
-                                encryptedPrefs = recreated,
-                                strings = strings,
-                                isInsideSecureHardware = hwStatus.insideSecureHardware,
-                                isStrongBoxBacked = hwStatus.strongBoxBacked
-                            ),
-                            deleteDiskContainer = deleteDiskContainer
-                        ),
-                        generalStore = generalStore,
-                        error = null
-                    )
-                } catch (secondError: Throwable) {
-                    // NEVER downgrade secrets to plaintext SharedPreferences.
-                    SafeCrashRecorder.recordNonFatal("keystore_init_fallback", secondError)
-                    runCatching {
-                        Log.e(
-                            TAG,
-                            "Android Keystore unavailable (${secondError.javaClass.simpleName}); keeping secrets in volatile memory only"
-                        )
-                    }
-                    // Degraded at init: the encrypted container is no longer readable, so it must
-                    // not survive on disk. A failure is surfaced here, and the record the attempt
-                    // left behind makes the next launch destroy the container before it opens it.
-                    // An attempt that did not even get to report is one that achieved nothing, and
-                    // nothing is known about a record of it: no retry may be promised then.
-                    val unfinished = runCatching { deleteDiskContainer() }.getOrElse {
-                        ContainerDestruction(filesGone = false, keyDeleted = false, record = WipeRecord.UNRECORDED)
-                    }
-                    if (!unfinished.secretsGone) {
-                        SafeCrashRecorder.recordNonFatal(
-                            "keystore_init_container_wipe",
-                            IllegalStateException("Encrypted container could not be deleted")
-                        )
-                    }
-                    memoryOnly(
-                        pendingWipe = null,
-                        errorType = secondError.javaClass.simpleName.ifBlank { "KeystoreException" },
-                        unfinished = unfinished
-                    )
-                }
-            }
-        }
-
-        /**
-         * Removes the encrypted Secret SharedPreferences container and its Keystore master key.
-         * Without the key, any ciphertext that a stale writer re-creates is permanently
-         * undecryptable (crypto-erase), so a credential reported as cleared can never be recovered
-         * from disk later. The two halves are reported apart: see [ContainerDestruction].
-         */
-        private fun destroyEncryptedContainer(appContext: Context): ContainerDestruction =
-            destroyLegacySecretContainer(appContext)
-
-        private fun createEncryptedSharedPreferences(
-            appContext: Context
-        ): Pair<SharedPreferences, KeystoreHardwareStatus> {
-            val masterKey = buildMasterKeyWithStrongBoxPreference(appContext)
-            val prefs = EncryptedSharedPreferences.create(
-                appContext,
-                SECRET_PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-            probeEncryptedPrefs(prefs)
-            val hardwareStatus = inspectMasterKeyHardwareStatus(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-            return prefs to hardwareStatus
-        }
-
-        private fun buildMasterKeyWithStrongBoxPreference(appContext: Context): MasterKey {
-            val supportsStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                runCatching {
-                    appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
-                }.getOrDefault(false)
-
-            if (supportsStrongBox) {
-                val strongBoxKey = runCatching {
-                    MasterKey.Builder(appContext)
-                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                        .setRequestStrongBoxBacked(true)
-                        .build()
-                }.getOrNull()
-                if (strongBoxKey != null) {
-                    return strongBoxKey
-                }
-            }
-
-            return MasterKey.Builder(appContext)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-        }
-
-        /**
-         * Probes decryption health immediately after opening [EncryptedSharedPreferences] so
-         * corrupted keysets/entries trigger the self-healing recreate path during init rather
-         * than crashing later on the UI thread.
-         */
-        private fun probeEncryptedPrefs(prefs: SharedPreferences) {
-            prefs.all.size
-            prefs.getString(SECRET_ZOTERO_API_KEY, null)
-            prefs.getString(SECRET_ONEDRIVE_ACCESS_TOKEN, null)
-            prefs.getString(SECRET_ONEDRIVE_REFRESH_TOKEN, null)
-            prefs.getLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, 0L)
-        }
-
-        private fun inspectMasterKeyHardwareStatus(keyAlias: String): KeystoreHardwareStatus {
-            return runCatching {
-                val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-                val secretKey = keyStore.getKey(keyAlias, null) as? SecretKey
-                    ?: return KeystoreHardwareStatus(insideSecureHardware = false, strongBoxBacked = false)
-                val factory = SecretKeyFactory.getInstance(secretKey.algorithm, "AndroidKeyStore")
-                val keyInfo = factory.getKeySpec(secretKey, KeyInfo::class.java) as? KeyInfo
-                    ?: return KeystoreHardwareStatus(insideSecureHardware = false, strongBoxBacked = false)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val isStrongBox = keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX
-                    val isHardware = isStrongBox ||
-                        keyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT
-                    KeystoreHardwareStatus(
-                        insideSecureHardware = isHardware,
-                        strongBoxBacked = isStrongBox
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    KeystoreHardwareStatus(
-                        insideSecureHardware = keyInfo.isInsideSecureHardware,
-                        strongBoxBacked = false
-                    )
-                }
-            }.getOrDefault(KeystoreHardwareStatus(insideSecureHardware = false, strongBoxBacked = false))
         }
     }
 }

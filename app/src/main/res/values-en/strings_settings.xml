@@ -27,6 +27,7 @@
     <string name="settings_secret_removal_forced_wipe">The secure store failed (%1$s) and could not save this removal; the app now keeps credentials in memory only, and saved credentials must be entered again</string>
     <string name="settings_secret_pending_wipe_failed">The on-disk encrypted credential container could not be destroyed at launch, so this run does not open it, lest the sign-out come back; saved credentials cannot be read in this run and must be entered again%1$s</string>
     <string name="settings_secret_pending_wipe_record_stuck">The encrypted credential container an earlier run could not destroy is destroyed now, but the app could not record that on disk. So that nothing saved in the meantime is deleted by mistake, this run keeps credentials in memory only and deals with the record first at the next launch</string>
+    <string name="settings_secret_migration_unavailable_init">Saved credentials have not finished migrating (%1$s); this run keeps credentials in memory only%2$s</string>
 
     <string name="settings_sync_last_synced">Last sync: %1$s</string>
 
