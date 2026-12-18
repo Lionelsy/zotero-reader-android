@@ -781,4 +781,187 @@ class ResilientLegacyCleanupTest {
         assertFalse(prefs.savedSecretsMaySurviveWipe)
         assertNull(prefs.zoteroApiKey)
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Readable-versus-present legacy cleanup semantics and destruction outcome boundaries
+    // ---------------------------------------------------------------------------------------
+
+    private class CleanupReadabilityScenario(
+        readable: Boolean,
+        strings: AppStrings
+    ) {
+        val events = mutableListOf<String>()
+        val general = CoordinatorGeneralStore(events)
+        val cleanupKey: String = SecretMigrationBridge.legacyCleanupKey()
+        var artifactsPresent: Boolean = true
+        var destroyCalls: Int = 0
+        val coordinator: Any = SecretMigrationBridge.createCoordinator(
+            generalStore = general,
+            destroyLegacyContainer = {
+                destroyCalls++
+                artifactsPresent = false
+                ContainerDestruction(filesGone = true, keyDeleted = true)
+            },
+            legacyArtifactsPresent = { artifactsPresent },
+            legacyReadableContainerPresent = { readable },
+            delaysMs = emptyList(),
+            sleep = {},
+            onRetry = {}
+        )
+        val prefs: AppPreferences
+
+        init {
+            val resilient = ResilientSecretStore(
+                delegate = InMemorySecretStore(strings),
+                deleteDiskContainer = { ContainerDestruction(filesGone = true, keyDeleted = true) }
+            )
+            SecretMigrationBridge.attachLegacyCleanupHook(resilient, coordinator)
+            prefs = AppPreferences.createForTesting(
+                secretStore = resilient,
+                generalStore = InMemoryGeneralPrefsStore(),
+                strings = strings
+            )
+        }
+    }
+
+    @Test
+    fun coordinatorDistinguishesUnreadableLegacyResidueFromAReadableContainer() {
+        val direct = CleanupReadabilityScenario(readable = false, strings = strings)
+        val attempt = SecretMigrationBridge.retryForUserAction(direct.coordinator)
+
+        assertTrue(SecretMigrationBridge.attemptAttempted(attempt))
+        assertFalse(
+            "destroying an unreadable residue is not destroying a readable container",
+            SecretMigrationBridge.attemptDestroyedReadableContainer(attempt)
+        )
+        assertFalse(SecretMigrationBridge.attemptResidualReadable(attempt))
+        assertEquals(1, direct.destroyCalls)
+        assertFalse(direct.general.getBoolean(direct.cleanupKey, false))
+
+        val memoryOnly = CleanupReadabilityScenario(readable = false, strings = strings)
+        memoryOnly.prefs.oneDriveAccessToken = accessTokenValue
+        memoryOnly.prefs.oneDriveRefreshToken = refreshTokenValue
+        memoryOnly.prefs.oneDriveAccountEmail = emailValue
+
+        val removal = memoryOnly.prefs.signOutOneDriveSession()
+
+        assertEquals(
+            "an unreadable legacy residue held no saved credentials to clear",
+            CredentialRemoval.NOTHING_PERSISTED,
+            removal
+        )
+        assertEquals(1, memoryOnly.destroyCalls)
+        assertFalse(memoryOnly.general.getBoolean(memoryOnly.cleanupKey, false))
+        assertFalse(memoryOnly.prefs.savedSecretsMaySurviveWipe)
+        assertNull(memoryOnly.prefs.secureStorageError)
+        assertNull(memoryOnly.prefs.oneDriveAccessToken)
+
+        val readable = CleanupReadabilityScenario(readable = true, strings = strings)
+        val readableAttempt = SecretMigrationBridge.retryForUserAction(readable.coordinator)
+        assertTrue(
+            "destroying a readable legacy container clears saved credentials",
+            SecretMigrationBridge.attemptDestroyedReadableContainer(readableAttempt)
+        )
+
+        val readableMemoryOnly = CleanupReadabilityScenario(readable = true, strings = strings)
+        readableMemoryOnly.prefs.oneDriveAccessToken = accessTokenValue
+        assertEquals(
+            CredentialRemoval.SAVED_CREDENTIALS_CLEARED,
+            readableMemoryOnly.prefs.signOutOneDriveSession()
+        )
+    }
+
+    // Regression/characterization for the remaining destruction-outcome boundaries: these hold
+    // on the previous coordinator as well and guard them while the readable-before flag changes.
+    @Test
+    fun coordinatorTreatsDeletedKeyAsDestroyedEvenWithFilesOrStaleRecordRemaining() {
+        val filesRemain = CoordinatorHarness(delaysMs = emptyList())
+        filesRemain.destroyOutcome = { ContainerDestruction(filesGone = false, keyDeleted = true) }
+
+        val kept = filesRemain.retry()
+
+        assertTrue(SecretMigrationBridge.attemptAttempted(kept))
+        assertFalse(
+            "a deleted key makes remaining files unreadable",
+            SecretMigrationBridge.attemptResidualReadable(kept)
+        )
+        assertTrue(SecretMigrationBridge.attemptRetryRecorded(kept))
+        assertTrue(SecretMigrationBridge.attemptDestroyedReadableContainer(kept))
+        val keptOutcome = SecretMigrationBridge.attemptOutcome(kept)!!
+        assertFalse(keptOutcome.filesGone)
+        assertTrue(keptOutcome.keyDeleted)
+        assertEquals(WipeRecord.SETTLED, keptOutcome.record)
+        assertTrue("a deleted key completes the cleanup", keptOutcome.finished)
+        assertFalse(filesRemain.general.getBoolean(filesRemain.cleanupKey, false))
+        assertEquals(1, filesRemain.destroyCalls)
+
+        val stale = CoordinatorHarness(delaysMs = emptyList())
+        stale.general.refuseDurable = { key, value -> key == stale.cleanupKey && !value }
+        stale.destroyOutcome = { ContainerDestruction(filesGone = true, keyDeleted = true) }
+
+        val staleAttempt = stale.retry()
+
+        val staleOutcome = SecretMigrationBridge.attemptOutcome(staleAttempt)!!
+        assertFalse(
+            "the key is deleted so nothing is readable",
+            SecretMigrationBridge.attemptResidualReadable(staleAttempt)
+        )
+        assertTrue(SecretMigrationBridge.attemptRetryRecorded(staleAttempt))
+        assertTrue(SecretMigrationBridge.attemptDestroyedReadableContainer(staleAttempt))
+        assertEquals(WipeRecord.STALE, staleOutcome.record)
+        assertFalse("a stale record keeps the next launch retrying", staleOutcome.finished)
+        assertTrue("a refused clear leaves the record in memory", stale.general.getBoolean(stale.cleanupKey, false))
+    }
+
+    @Test
+    fun coordinatorKeepsCleanupRecordAndRetriesWhenKeySurvivesEvenIfFilesAreGone() {
+        val h = CoordinatorHarness(delaysMs = listOf(5L))
+        h.destroyOutcome = { ContainerDestruction(filesGone = true, keyDeleted = false) }
+
+        val failed = h.retry()
+
+        assertTrue(SecretMigrationBridge.attemptAttempted(failed))
+        assertTrue("a surviving key leaves a readable residual", SecretMigrationBridge.attemptResidualReadable(failed))
+        assertTrue(SecretMigrationBridge.attemptRetryRecorded(failed))
+        assertFalse(SecretMigrationBridge.attemptDestroyedReadableContainer(failed))
+        val failedOutcome = SecretMigrationBridge.attemptOutcome(failed)!!
+        assertTrue(failedOutcome.filesGone)
+        assertFalse(failedOutcome.keyDeleted)
+        assertEquals(WipeRecord.SETTLED, failedOutcome.record)
+        assertFalse(failedOutcome.finished)
+        assertTrue("the cleanup record stays for the retry", h.general.getBoolean(h.cleanupKey, true))
+        assertEquals("one attempt plus one after each wait", 2, h.destroyCalls)
+        assertEquals(listOf(5L), h.sleeps)
+
+        h.destroyOutcome = { ContainerDestruction(filesGone = true, keyDeleted = true) }
+        val recovered = h.retry()
+
+        assertFalse(SecretMigrationBridge.attemptResidualReadable(recovered))
+        assertTrue(SecretMigrationBridge.attemptDestroyedReadableContainer(recovered))
+        assertFalse(h.general.getBoolean(h.cleanupKey, false))
+        assertEquals(3, h.destroyCalls)
+    }
+
+    @Test
+    fun coordinatorReportsUnrecordedResidualWhenKeySurvivesAndRecordIsRefused() {
+        val h = CoordinatorHarness(delaysMs = emptyList())
+        h.general.refuseDurable = { key, _ -> key == h.cleanupKey }
+        h.destroyOutcome = { ContainerDestruction(filesGone = true, keyDeleted = false) }
+
+        val attempt = h.retry()
+
+        assertTrue(SecretMigrationBridge.attemptAttempted(attempt))
+        assertTrue(SecretMigrationBridge.attemptResidualReadable(attempt))
+        assertFalse(
+            "no record reached the disk, so no automatic retry is promised",
+            SecretMigrationBridge.attemptRetryRecorded(attempt)
+        )
+        assertFalse(SecretMigrationBridge.attemptDestroyedReadableContainer(attempt))
+        val outcome = SecretMigrationBridge.attemptOutcome(attempt)!!
+        assertFalse(outcome.keyDeleted)
+        assertEquals(WipeRecord.UNRECORDED, outcome.record)
+        assertFalse(outcome.finished)
+        assertFalse(h.general.getBoolean(h.cleanupKey, false))
+        assertEquals(1, h.destroyCalls)
+    }
 }

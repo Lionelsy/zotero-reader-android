@@ -15,7 +15,10 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.charset.Charset
+import java.nio.file.Files
 import java.security.ProviderException
+import java.security.UnrecoverableKeyException
 
 private fun fullEntries(): Map<String, SecretEntry> = linkedMapOf(
     "zotero_api_key" to SecretEntry.Text("zotero-api-key-秘密🔑"),
@@ -110,6 +113,7 @@ class SecretMigrationTest {
         var readFailure: Throwable? = null
         var readFailuresRemaining: Int = 0
         var readFailureSupplier: () -> Throwable = { ProviderException("transient legacy read") }
+        var artifactsOverride: Boolean? = null
 
         var existsCalls: Int = 0
         var readCalls: Int = 0
@@ -131,6 +135,14 @@ class SecretMigrationTest {
                     }
                     readFailure?.let { throw it }
                     entries.toMap()
+                },
+                artifactsPresent = {
+                    existsFailure?.let { throw it }
+                    artifactsOverride ?: existsResult
+                },
+                readableArtifactsPresent = {
+                    existsFailure?.let { throw it }
+                    artifactsOverride ?: existsResult
                 }
             )
         }
@@ -509,12 +521,18 @@ class SecretMigrationTest {
     private fun legacyXmlPath(root: File): File =
         File(root, "shared_prefs/${AppPreferences.SECRET_PREFS_NAME}.xml")
 
-    private fun writeLegacyXml(root: File, content: String): File {
+    private fun writeLegacyXml(root: File, content: String): File =
+        writeLegacyXmlBytes(root, content.toByteArray(Charsets.UTF_8))
+
+    private fun writeLegacyXmlBytes(root: File, bytes: ByteArray): File {
         val file = legacyXmlPath(root)
         file.parentFile?.mkdirs()
-        file.writeText(content)
+        file.writeBytes(bytes)
         return file
     }
+
+    private fun strongKeysetJson(): String =
+        """{"primaryKeyId":123456789,"key":[{"keyData":{"typeUrl":"type.googleapis.com/google.crypto.tink.AesGcmKey","value":"GiBLb2NhbC1rZXlzZXQtYnl0ZXM=","keyMaterialType":"SYMMETRIC"},"status":"ENABLED","keyId":123456789,"outputPrefixType":"TINK"}]}"""
 
     private fun keysetXml(keyKeyset: String?, valueKeyset: String?): String {
         val builder = StringBuilder("<map>")
@@ -1174,5 +1192,214 @@ class SecretMigrationTest {
             h.destroyer.calls
         )
         assertSanitized(second)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Residual legacy cleanup and old pending-wipe residue
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun residualLegacyArtifactsWithoutMainXmlAreCleanedUpOnMigration() {
+        val h = Harness(legacyExists = false)
+        h.reader.existsResult = false
+        h.reader.artifactsOverride = true
+        h.reader.readFailure = AssertionError("legacy entries must not be read for residual cleanup")
+        h.destroyer.result = { ContainerDestruction(filesGone = true, keyDeleted = true) }
+
+        val result = h.migrate()
+
+        assertEquals("NO_LEGACY", SecretMigrationBridge.statusName(result))
+        assertEquals("the residual legacy artifacts are destroyed once", 1, h.destroyer.calls)
+        val cleanup = SecretMigrationBridge.legacyCleanup(result)
+        assertNotNull("the cleanup outcome must be reported", cleanup)
+        assertTrue("the cleanup outcome must say the key was deleted", cleanup!!.keyDeleted)
+        assertFalse(
+            "no legacy cleanup is left pending after success",
+            SecretMigrationBridge.legacyCleanupPending(result)
+        )
+        assertEquals("no legacy entry may be read for residual cleanup", 0, h.reader.readCalls)
+        assertEquals(0, h.target.writeCalls)
+        assertFalse(h.general.getBoolean(h.cleanupKey, false))
+        assertFalse(h.general.getBoolean(h.keyKey, false))
+        assertFalse(h.general.getBoolean(h.newKey, false))
+        assertSanitized(result)
+        assertSanitizedMessages(h)
+    }
+
+    @Test
+    fun legacyWipeWithDeletedKeyButRemainingFilesIsNotMigratedAndCleansResidual() {
+        val h = Harness()
+        h.general.seedBoolean(h.keyKey, true)
+        h.reader.existsResult = true
+        h.reader.entries = fullEntries()
+        h.reader.readFailure = UnrecoverableKeyException("Legacy secret master key is missing")
+        var attempts = 0
+        h.destroyer.result = {
+            attempts++
+            if (attempts == 1) {
+                ContainerDestruction(filesGone = false, keyDeleted = true)
+            } else {
+                ContainerDestruction(filesGone = true, keyDeleted = true)
+            }
+        }
+
+        val result = h.migrate()
+
+        assertEquals("NO_LEGACY", SecretMigrationBridge.statusName(result))
+        assertEquals("a wiped legacy container's entries must not be read", 0, h.reader.readCalls)
+        assertEquals("the wipe plus the residual cleanup run", 2, h.destroyer.calls)
+        assertFalse("the old wipe record is cleared", h.general.getBoolean(h.keyKey, false))
+        assertFalse("the cleanup record is cleared", h.general.getBoolean(h.cleanupKey, false))
+        assertNotNull("the cleanup result is reported", SecretMigrationBridge.legacyCleanup(result))
+        assertFalse(SecretMigrationBridge.legacyCleanupPending(result))
+        assertEquals(0, h.target.writeCalls)
+        assertSanitized(result)
+        assertSanitizedMessages(h)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Strengthened legacy XML precheck
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun weakLegacyKeysetsAreRejectedBeforeKeystoreAccess() {
+        val root = tempFolder.newFolder("weak_keysets")
+        val weak = "{\"primaryKeyId\":1,\"key\":[]}"
+        val file = writeLegacyXml(root, keysetXml(weak, weak))
+        val before = file.readBytes()
+        val reader = SecretMigrationBridge.androidLegacyReader(FakeFilesContext(root))
+
+        val error = expectFailure { SecretMigrationBridge.readerReadKnownEntries(reader) }
+
+        assertTrue("weak keysets must be secret container corruption: $error", SecretV2.isCorruption(error))
+        assertEquals(SecretFailureKind.CONFIRMED_CORRUPT, SecretFailureClassifier.classify(error))
+        assertArrayEquals("weak keyset rejection must not change the XML", before, file.readBytes())
+        assertFalse("no backup file may be created", File(file.path + ".bak").exists())
+        assertNoSecretMaterial(error.toString())
+    }
+
+    @Test
+    fun oversizedLegacyXmlIsRejectedAsConfirmedCorruptionWithoutChangingBytes() {
+        val root = tempFolder.newFolder("oversized_legacy_xml")
+        val keyset = strongKeysetJson()
+        val padding = "A".repeat(4 * 1024 * 1024 + 64)
+        val content = "<map>" +
+            "<string name=\"__androidx_security_crypto_encrypted_prefs_key_keyset__\">$keyset</string>" +
+            "<string name=\"__androidx_security_crypto_encrypted_prefs_value_keyset__\">$keyset</string>" +
+            "<string name=\"padding\">$padding</string>" +
+            "</map>"
+        val file = writeLegacyXml(root, content)
+        val before = file.readBytes()
+        assertTrue("fixture must exceed four megabytes", before.size > 4 * 1024 * 1024)
+        val reader = SecretMigrationBridge.androidLegacyReader(FakeFilesContext(root))
+
+        val error = expectFailure { SecretMigrationBridge.readerReadKnownEntries(reader) }
+
+        assertTrue("oversized legacy XML must be secret container corruption: $error", SecretV2.isCorruption(error))
+        assertEquals(SecretFailureKind.CONFIRMED_CORRUPT, SecretFailureClassifier.classify(error))
+        assertArrayEquals("oversized rejection must not change the XML", before, file.readBytes())
+        assertFalse("no backup file may be created", File(file.path + ".bak").exists())
+        assertNoSecretMaterial(error.toString())
+    }
+
+    @Test
+    fun legacyXmlSymlinkToValidVictimIsRejectedWithoutChangingVictimOrXml() {
+        val root = tempFolder.newFolder("legacy_xml_symlink")
+        val keyset = strongKeysetJson()
+        val victim = File(root, "victim-legacy.xml")
+        victim.writeText(keysetXml(keyset, keyset))
+        val victimBefore = victim.readBytes()
+        val link = legacyXmlPath(root)
+        link.parentFile?.mkdirs()
+        Files.createSymbolicLink(link.toPath(), victim.toPath())
+        val xmlBefore = link.readBytes()
+        val reader = SecretMigrationBridge.androidLegacyReader(FakeFilesContext(root))
+
+        val error = expectFailure { SecretMigrationBridge.readerReadKnownEntries(reader) }
+
+        assertTrue("a symlinked legacy XML must be secret container corruption: $error", SecretV2.isCorruption(error))
+        assertEquals(SecretFailureKind.CONFIRMED_CORRUPT, SecretFailureClassifier.classify(error))
+        assertArrayEquals("the victim file must stay byte-identical", victimBefore, victim.readBytes())
+        assertArrayEquals("the symlinked XML bytes must stay unchanged", xmlBefore, link.readBytes())
+        assertTrue("the symlink must remain a symlink", Files.isSymbolicLink(link.toPath()))
+        assertFalse("no backup file may be created", File(link.path + ".bak").exists())
+        assertNoSecretMaterial(error.toString())
+    }
+
+    // Regression/characterization: the current JVM parser may already reject these variants
+    // through the existing JAXP feature setup; the Android parser compatibility is verified on a
+    // device after implementation.
+    @Test
+    fun doctypeAndEntityLegacyXmlIsRejectedAcrossEncodings() {
+        val keyset = strongKeysetJson()
+        fun document(encoding: String): String =
+            "<?xml version=\"1.0\" encoding=\"$encoding\"?>" +
+                "<!DOCTYPE map [<!ENTITY padded \"expansion-value\">]>" +
+                "<map>" +
+                "<string name=\"__androidx_security_crypto_encrypted_prefs_key_keyset__\">$keyset</string>" +
+                "<string name=\"__androidx_security_crypto_encrypted_prefs_value_keyset__\">$keyset</string>" +
+                "<string name=\"padding\">&padded;</string>" +
+                "</map>"
+        val variants = listOf(
+            "utf8" to document("UTF-8").toByteArray(Charsets.UTF_8),
+            "utf16le-bom" to (byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
+                document("UTF-16").toByteArray(Charsets.UTF_16LE)),
+            "utf16be-bom" to (byteArrayOf(0xFE.toByte(), 0xFF.toByte()) +
+                document("UTF-16").toByteArray(Charsets.UTF_16BE)),
+            "utf32le-bom" to (byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x00) +
+                document("UTF-32").toByteArray(Charset.forName("UTF-32LE"))),
+            "utf32be-bom" to (byteArrayOf(0x00, 0x00, 0xFE.toByte(), 0xFF.toByte()) +
+                document("UTF-32").toByteArray(Charset.forName("UTF-32BE")))
+        )
+        for ((label, bytes) in variants) {
+            val root = tempFolder.newFolder("doctype_$label")
+            val file = writeLegacyXmlBytes(root, bytes)
+            val reader = SecretMigrationBridge.androidLegacyReader(FakeFilesContext(root))
+
+            val error = expectFailure { SecretMigrationBridge.readerReadKnownEntries(reader) }
+
+            assertTrue(
+                "$label DOCTYPE/ENTITY must be secret container corruption: $error",
+                SecretV2.isCorruption(error)
+            )
+            assertEquals(SecretFailureKind.CONFIRMED_CORRUPT, SecretFailureClassifier.classify(error))
+            assertArrayEquals("$label rejection must not change the XML", bytes, file.readBytes())
+            assertFalse("$label must not create a backup file", File(file.path + ".bak").exists())
+            assertNoSecretMaterial(error.toString())
+        }
+    }
+
+    // Regression/characterization: a valid legacy XML must keep passing the precheck and fail
+    // later on the missing JVM Android Keystore provider rather than as container corruption.
+    @Test
+    fun validLegacyKeysetXmlInUtf8AndUtf16PassesPrecheckWithoutChangingBytes() {
+        val keyset = strongKeysetJson()
+        val utf8Document = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + keysetXml(keyset, keyset)
+        val utf16Document = utf8Document.replace("UTF-8", "UTF-16")
+        val variants = listOf(
+            "utf8" to utf8Document.toByteArray(Charsets.UTF_8),
+            "utf16le-bom" to (byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
+                utf16Document.toByteArray(Charsets.UTF_16LE)),
+            "utf16be-bom" to (byteArrayOf(0xFE.toByte(), 0xFF.toByte()) +
+                utf16Document.toByteArray(Charsets.UTF_16BE))
+        )
+        for ((label, bytes) in variants) {
+            val root = tempFolder.newFolder("valid_xml_$label")
+            val file = writeLegacyXmlBytes(root, bytes)
+            val reader = SecretMigrationBridge.androidLegacyReader(FakeFilesContext(root))
+
+            assertTrue("reader.exists() must see $label", SecretMigrationBridge.readerExists(reader))
+            val error = expectFailure { SecretMigrationBridge.readerReadKnownEntries(reader) }
+
+            assertFalse("$label precheck must accept valid XML: $error", SecretV2.isCorruption(error))
+            assertNotEquals(
+                "$label precheck must reach the missing Android Keystore on the JVM",
+                SecretFailureKind.CONFIRMED_CORRUPT,
+                SecretFailureClassifier.classify(error)
+            )
+            assertArrayEquals("$label XML bytes must stay unchanged", bytes, file.readBytes())
+            assertFalse("$label must not create a backup file", File(file.path + ".bak").exists())
+            assertNoSecretMaterial(error.toString())
+        }
     }
 }

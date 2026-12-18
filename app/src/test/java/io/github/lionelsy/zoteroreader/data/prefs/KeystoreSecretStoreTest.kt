@@ -79,6 +79,36 @@ class KeystoreSecretStoreTest {
         )
     }
 
+    private inner class RotatingKeyProvider(initialKey: SecretKey) {
+        var currentKey: SecretKey = initialKey
+        var keyPresent: Boolean = true
+        var loadCalls = 0
+        var deleteCalls = 0
+        var containsCalls = 0
+
+        val proxy: Any = SecretV2.keyProvider(
+            loadOrCreateKey = {
+                loadCalls++
+                if (!keyPresent) {
+                    currentKey = newAesKey()
+                    keyPresent = true
+                }
+                currentKey
+            },
+            deleteKey = {
+                deleteCalls++
+                keyPresent = false
+                true
+            },
+            containsKey = {
+                containsCalls++
+                keyPresent
+            },
+            hardwareStatus = { SecretV2.hardwareStatus(true, false) },
+            loadExistingKey = { if (keyPresent) currentKey else null }
+        )
+    }
+
     private class ControllableFileOps {
         @Volatile
         var failWrites: Boolean = false
@@ -773,5 +803,113 @@ class KeystoreSecretStoreTest {
         assertSame("both failing must throw the last failure", secondError, thrown)
         assertEquals(listOf(true, false), failures)
         assertNoPlaintext(thrown.toString(), secretKeyName, secretValue)
+    }
+
+    // ---- master key rotation against old container snapshots ----
+
+    private fun assertOldSnapshotCannotBeReplayed(
+        operation: String,
+        afterRemoval: (SecretStore) -> Unit = {}
+    ) {
+        val file = newFile()
+        val provider = RotatingKeyProvider(newAesKey())
+        val store = SecretV2.store(SecretV2.atomicStorage(file), provider.proxy, strings)
+        store.putString("credential_key", "OLD-SECRET-VALUE")
+        store.putString("other_key", "OTHER-SECRET-VALUE")
+        val oldBytes = file.readBytes()
+        val oldKey = provider.currentKey
+
+        when (operation) {
+            "removeCredentials" -> assertEquals(
+                CredentialRemoval.PERSISTED,
+                store.removeCredentials("credential_key")
+            )
+            "clearAll" -> store.clearAll()
+            else -> throw AssertionError("unknown operation $operation")
+        }
+        afterRemoval(store)
+
+        assertTrue("$operation must delete the old master key", provider.deleteCalls >= 1)
+        assertFalse("$operation must replace the master key material", provider.currentKey === oldKey)
+        assertFalse(
+            "$operation must reseal the container with the new key",
+            oldBytes.contentEquals(file.readBytes())
+        )
+
+        file.writeBytes(oldBytes)
+        val replayError = expectThrows { store.getString("credential_key") }
+        assertTrue(
+            "$operation: replaying an old snapshot must fail authentication: $replayError",
+            replayError is AEADBadTagException
+        )
+        assertEquals(SecretFailureKind.CONFIRMED_CORRUPT, SecretFailureClassifier.classify(replayError))
+        assertNoPlaintext(replayError.toString(), "OLD-SECRET-VALUE", "credential_key")
+
+        val reopenError = expectThrows {
+            SecretV2.store(SecretV2.atomicStorage(file), provider.proxy, strings)
+        }
+        assertTrue(
+            "$operation: reopening a replayed old snapshot must fail authentication: $reopenError",
+            reopenError is AEADBadTagException
+        )
+        assertEquals(SecretFailureKind.CONFIRMED_CORRUPT, SecretFailureClassifier.classify(reopenError))
+    }
+
+    @Test
+    fun removeCredentialsRotatesMasterKeySoOldSnapshotCannotBeReplayed() {
+        assertOldSnapshotCannotBeReplayed("removeCredentials") { store ->
+            assertNull(store.getString("credential_key"))
+            assertEquals("OTHER-SECRET-VALUE", store.getString("other_key"))
+        }
+    }
+
+    @Test
+    fun clearAllRotatesMasterKeySoOldSnapshotCannotBeReplayed() {
+        assertOldSnapshotCannotBeReplayed("clearAll") { store ->
+            assertNull(store.getString("credential_key"))
+            assertNull(store.getString("other_key"))
+        }
+    }
+
+    // Regression: the first persist fails before rotation on the previous implementation too;
+    // the rotation path must still keep the old bytes and the key alias intact.
+    @Test
+    fun failedFirstPersistDuringRemovalOrClearKeepsOldBytesAndKeyIntact() {
+        for (operation in listOf("removeCredentials", "clearAll")) {
+            val file = newFile()
+            val provider = RotatingKeyProvider(newAesKey())
+            val seed = SecretV2.store(SecretV2.atomicStorage(file), provider.proxy, strings)
+            seed.putString("credential_key", "OLD-SECRET-VALUE")
+            val oldBytes = file.readBytes()
+            val oldKey = provider.currentKey
+            val deleteCallsBefore = provider.deleteCalls
+            val ops = ControllableFileOps().apply { failWrites = true }
+            val failingStore = SecretV2.store(
+                SecretV2.atomicStorage(file, SecretV2.defaultTempFile(file), ops.ops),
+                provider.proxy,
+                strings
+            )
+
+            val thrown = expectThrows {
+                if (operation == "removeCredentials") {
+                    failingStore.removeCredentials("credential_key")
+                } else {
+                    failingStore.clearAll()
+                }
+            }
+
+            assertTrue("$operation must throw IOException on the failed persist: $thrown", thrown is IOException)
+            assertNoPlaintext(thrown.toString(), "OLD-SECRET-VALUE", "credential_key")
+            assertArrayEquals("$operation must keep the old container byte-identical", oldBytes, file.readBytes())
+            assertEquals(
+                "$operation must not delete the master key before the first persist succeeds",
+                deleteCallsBefore,
+                provider.deleteCalls
+            )
+            assertSame("$operation must keep the current master key", oldKey, provider.currentKey)
+            assertTrue("$operation must keep the key alias present", provider.keyPresent)
+            assertFalse("$operation must not leave a temp file", SecretV2.defaultTempFile(file).exists())
+            assertEquals("OLD-SECRET-VALUE", seed.getString("credential_key"))
+        }
     }
 }

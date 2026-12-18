@@ -427,7 +427,8 @@ internal object SecretV2 {
         loadOrCreateKey: () -> SecretKey,
         deleteKey: () -> Boolean,
         containsKey: () -> Boolean,
-        hardwareStatus: () -> Any
+        hardwareStatus: () -> Any,
+        loadExistingKey: (() -> SecretKey?)? = null
     ): Any {
         val iface = productionClass("SecretKeyProvider")
         return Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { proxy, method, rawArgs ->
@@ -437,6 +438,8 @@ internal object SecretV2 {
                 "deleteKey" -> deleteKey()
                 "containsKey" -> containsKey()
                 "hardwareStatus" -> hardwareStatus()
+                "loadExistingKey" ->
+                    (loadExistingKey ?: { if (containsKey()) loadOrCreateKey() else null })()
                 "toString" -> "TestSecretKeyProvider"
                 "hashCode" -> System.identityHashCode(proxy)
                 "equals" -> proxy === args.firstOrNull()

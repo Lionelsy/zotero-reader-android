@@ -216,7 +216,9 @@ internal object SecretMigrationBridge {
 
     internal fun legacyReaderProxy(
         exists: () -> Boolean,
-        readKnownEntries: () -> Map<String, SecretEntry>
+        readKnownEntries: () -> Map<String, SecretEntry>,
+        artifactsPresent: (() -> Boolean)? = null,
+        readableArtifactsPresent: (() -> Boolean)? = null
     ): Any {
         val iface = productionClass("LegacySecretContainerReader")
         return Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { proxy, method, rawArgs ->
@@ -224,6 +226,9 @@ internal object SecretMigrationBridge {
             when (normalized(method.name)) {
                 "exists" -> exists()
                 "readKnownEntries" -> readKnownEntries()
+                "artifactsPresent" -> (artifactsPresent ?: exists)()
+                "readableArtifactsPresent" ->
+                    (readableArtifactsPresent ?: artifactsPresent ?: exists)()
                 "toString" -> "FakeLegacySecretContainerReader"
                 "hashCode" -> System.identityHashCode(proxy)
                 "equals" -> proxy === args.firstOrNull()
@@ -546,7 +551,8 @@ internal object SecretMigrationBridge {
         legacyArtifactsPresent: () -> Boolean,
         delaysMs: List<Long> = listOf(150L, 400L, 1000L),
         sleep: (Long) -> Unit = {},
-        onRetry: (Throwable) -> Unit = {}
+        onRetry: (Throwable) -> Unit = {},
+        legacyReadableContainerPresent: (() -> Boolean)? = null
     ): Any {
         val cls = productionClass("LegacySecretCleanupCoordinator")
         val hookIface = productionClass("LegacySecretCleanupHook")
@@ -557,6 +563,7 @@ internal object SecretMigrationBridge {
             sleep = sleep,
             onRetry = onRetry
         )
+        val readableContainerPresent = legacyReadableContainerPresent ?: legacyArtifactsPresent
         val constructors = cls.declaredConstructors
             .filter { !it.isSynthetic && it.parameterTypes.none { p -> p.simpleName == "DefaultConstructorMarker" } }
             .sortedByDescending { it.parameterCount }
@@ -588,9 +595,11 @@ internal object SecretMigrationBridge {
                         if (destroy) {
                             args[index] = destroyLegacyContainer
                             hasDestroy = true
-                        } else {
+                        } else if (!hasArtifacts) {
                             args[index] = legacyArtifactsPresent
                             hasArtifacts = true
+                        } else {
+                            args[index] = readableContainerPresent
                         }
                         function0Index++
                     }

@@ -13,6 +13,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.security.ProviderException
+import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -347,6 +348,8 @@ class SecretStoreStartupTest {
         var legacyReadFailure: Throwable? = null
         var legacyReadFailuresRemaining: Int = 0
         var legacyReadFailureSupplier: () -> Throwable = { ProviderException("transient legacy read") }
+        var legacyArtifactsOverride: Boolean? = null
+        var legacyReadableOverride: Boolean? = null
 
         var targetPresent: Boolean = false
         var targetStored: Map<String, SecretEntry> = emptyMap()
@@ -394,6 +397,14 @@ class SecretStoreStartupTest {
                 }
                 legacyReadFailure?.let { throw it }
                 legacyEntries.toMap()
+            },
+            artifactsPresent = {
+                legacyExistsFailure?.let { throw it }
+                legacyArtifactsOverride ?: legacyExists
+            },
+            readableArtifactsPresent = {
+                legacyExistsFailure?.let { throw it }
+                legacyReadableOverride ?: legacyArtifactsOverride ?: legacyExists
             }
         ) as LegacySecretContainerReader
 
@@ -1408,5 +1419,122 @@ class SecretStoreStartupTest {
         }
         assertNoSecretMaterial(h.general.stringValues.toString(), "general preference values")
         assertNoSecretMaterial(h.general.booleanValues.toString(), "general preference booleans")
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // (9) Old pending-wipe residue and production migrationPendingFallback state modelling
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun oldLegacyWipeWithDeletedKeyButRemainingFilesIsCleanedWithoutReadingEntries() {
+        val h = StartupHarness()
+        h.general.seedBoolean(legacyWipeKey, true)
+        h.legacyExists = true
+        h.legacyEntries = fullEntries()
+        h.legacyReadFailure = UnrecoverableKeyException("Legacy secret master key is missing")
+        var destroyAttempts = 0
+        h.legacyDestroyResult = {
+            destroyAttempts++
+            if (destroyAttempts == 1) {
+                ContainerDestruction(filesGone = false, keyDeleted = true)
+            } else {
+                destroyed()
+            }
+        }
+        h.openStoreProvider = { HealthyStore(strings, isHardwareBackedPersistent = true) }
+
+        val outcome = h.start()
+        val prefs = h.buildPrefs(outcome)
+
+        assertEquals("NO_LEGACY", outcome.migrationStatus?.name)
+        assertEquals("the wiped legacy entries must not be read", 0, h.legacyReadCalls)
+        assertEquals("the wipe plus the residual cleanup run", 2, h.legacyDestroyerCalls)
+        assertEquals(1, h.openCalls)
+        assertNull(outcome.initFailure)
+        assertTrue("the launch opens the persistent new store", outcome.store.isHardwareBackedPersistent)
+        assertTrue(prefs.isSecureStorageAvailable)
+        assertNull(prefs.secureStorageError)
+        assertFalse("the old wipe record is cleared", h.general.booleanValue(legacyWipeKey) == true)
+        assertFalse("the cleanup record is cleared", h.general.booleanValue(legacyCleanupKey) == true)
+        assertFalse(h.general.booleanValue(newWipeKey) == true)
+        assertFalse(prefs.savedSecretsMaySurviveWipe)
+        assertSanitizedOutcome(h, outcome, prefs, "old wipe residue")
+    }
+
+    @Test
+    fun migrationPendingFallbackWithAbsentTargetAndUnreadableLegacyReportsNothingPersisted() {
+        val h = StartupHarness()
+        h.legacyExists = true
+        h.legacyEntries = fullEntries()
+        h.legacyReadFailure = ProviderException("$rawExceptionMarker zotero_api_key")
+        h.legacyReadableOverride = false
+        h.targetPresent = false
+        h.legacyDestroyResult = { destroyed() }
+        h.openStoreProvider = { throw AssertionError("openNewStore must not be called when migration failed") }
+
+        val outcome = h.start()
+        val prefs = h.buildPrefs(outcome)
+
+        assertEquals("TRANSIENT_FAILURE", outcome.migrationStatus?.name)
+        assertEquals(0, h.openCalls)
+        assertNotNull(outcome.initFailure)
+        assertTrue(SecretStartupBridge.initFailureMigrationPending(outcome.initFailure!!))
+        assertFalse(
+            "nothing readable survives when the target is absent and the legacy residue is unreadable",
+            prefs.savedSecretsMaySurviveWipe
+        )
+        assertTrue(prefs.wipeRetryIsRecorded)
+
+        val removal = prefs.signOutOneDriveSession()
+
+        assertEquals(
+            "an unreadable legacy residue holds no readable saved credentials",
+            CredentialRemoval.NOTHING_PERSISTED,
+            removal
+        )
+        assertTrue("the unreadable legacy residue is still destroyed", h.legacyDestroyerCalls >= 1)
+        assertEquals("no active container exists to destroy", 0, h.newDestroyerCalls)
+        assertFalse("the cleanup record is cleared after success", h.general.booleanValue(legacyCleanupKey) == true)
+        assertFalse(h.general.booleanValue(legacyWipeKey) == true)
+        assertFalse(h.general.booleanValue(newWipeKey) == true)
+        assertFalse(prefs.savedSecretsMaySurviveWipe)
+        assertSanitizedOutcome(h, outcome, prefs, "unreadable legacy fallback")
+    }
+
+    // Regression boundary: with a readable active target the outcome stays CLEARED on both the
+    // previous and the corrected state model; only the active container destruction is real.
+    @Test
+    fun migrationPendingFallbackWithReadableTargetStillReportsClearedAfterDestroyingActiveContainer() {
+        val h = StartupHarness()
+        h.legacyExists = true
+        h.legacyEntries = fullEntries()
+        h.legacyReadFailure = ProviderException("$rawExceptionMarker onedrive_access_token")
+        h.legacyReadableOverride = false
+        h.targetPresent = true
+        h.targetStored = mapOf("zotero_api_key" to SecretEntry.Text("active-target-value"))
+        h.legacyDestroyResult = { destroyed() }
+        h.openStoreProvider = { throw AssertionError("openNewStore must not be called when migration failed") }
+
+        val outcome = h.start()
+        val prefs = h.buildPrefs(outcome)
+
+        assertEquals("TRANSIENT_FAILURE", outcome.migrationStatus?.name)
+        assertEquals(0, h.openCalls)
+        assertNotNull(outcome.initFailure)
+        assertTrue(SecretStartupBridge.initFailureMigrationPending(outcome.initFailure!!))
+
+        val removal = prefs.signOutOneDriveSession()
+
+        assertEquals(
+            "an active container may hold readable credentials, so its destruction clears saved credentials",
+            CredentialRemoval.SAVED_CREDENTIALS_CLEARED,
+            removal
+        )
+        assertEquals("the active container is destroyed once", 1, h.newDestroyerCalls)
+        assertTrue("the unreadable legacy residue is destroyed", h.legacyDestroyerCalls >= 1)
+        assertFalse(h.general.booleanValue(legacyCleanupKey) == true)
+        assertFalse(h.general.booleanValue(newWipeKey) == true)
+        assertFalse(prefs.savedSecretsMaySurviveWipe)
+        assertSanitizedOutcome(h, outcome, prefs, "readable target fallback")
     }
 }
