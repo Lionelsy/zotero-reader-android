@@ -8,6 +8,7 @@ import io.github.lionelsy.zoteroreader.domain.NoteImageLocalSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageMime
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,7 +20,6 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.ContinuationInterceptor
-import kotlin.coroutines.coroutineContext
 
 /**
  * JVM behaviour tests for keeping note image resolution, document rendering and document hashing
@@ -40,7 +40,7 @@ class NoteRenderingThreadingTest {
             override suspend fun resolve(keys: Collection<String>): Map<String, NoteImageLocalResult> {
                 observedThreads += Thread.currentThread()
                 observedDispatcher.set(
-                    coroutineContext[ContinuationInterceptor] as? CoroutineDispatcher
+                    currentCoroutineContext()[ContinuationInterceptor] as? CoroutineDispatcher
                 )
                 return keys.associateWith { key ->
                     NoteImageLocalResult.Available(
