@@ -114,7 +114,7 @@ class NoteWebViewSecurityInvariantsUiTest {
             assertFalse("form data must not be saved", settings.saveFormData)
             assertFalse(
                 "cookies must stay disabled for the note WebView",
-                CookieManager.getInstance().acceptCookie
+                CookieManager.getInstance().acceptCookie()
             )
         }
     }
