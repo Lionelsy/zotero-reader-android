@@ -12,6 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.GeneralSecurityException
 import javax.crypto.AEADBadTagException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -91,7 +92,8 @@ class AppPreferencesClearTest {
     private class RecordingSecretStore(
         override val strings: AppStrings,
         private val failOnRead: Boolean = false,
-        private val failOnClear: Boolean = false
+        private val failOnClear: Boolean = false,
+        private val onClearAll: (() -> Unit)? = null
     ) : SecretStore {
         override val isHardwareBackedPersistent: Boolean = true
         private val values = HashMap<String, String>()
@@ -128,6 +130,7 @@ class AppPreferencesClearTest {
         override fun clearAll() {
             clearAllCalls++
             if (failOnClear) throw GeneralSecurityException("encrypted commit failed")
+            onClearAll?.invoke()
             values.clear()
             longs.clear()
         }
@@ -294,6 +297,43 @@ class AppPreferencesClearTest {
         assertNull("a successful retry must clear the wipe failure", prefs.lastSecretWipeFailure)
         assertNull(prefs.zoteroApiKey)
         assertFalse(prefs.settingsFlow.value.hasZoteroApiKey)
+    }
+
+    @Test
+    fun runtimeFallback_clearAllThatRecreatesContainer_destroysItAgain() {
+        val containerOnDisk = AtomicBoolean(true)
+        val deletionAttempts = AtomicInteger(0)
+        val delegate = RecordingSecretStore(
+            strings = strings,
+            failOnRead = true,
+            onClearAll = { containerOnDisk.set(true) }
+        )
+        val resilient = newResilientSecretStore(
+            delegate = delegate,
+            deleteDiskContainer = {
+                deletionAttempts.incrementAndGet()
+                containerOnDisk.set(false)
+                destroyed()
+            },
+            unfinishedDestruction = null
+        )
+        val prefs = AppPreferences.createForTesting(secretStore = resilient, strings = strings)
+        assertEquals("activation must destroy the existing container", 1, deletionAttempts.get())
+        assertFalse(containerOnDisk.get())
+        prefs.zoteroApiKey = "MEMORY-ONLY-KEY"
+
+        val result = prefs.clearAllSecrets()
+
+        assertEquals(1, delegate.clearAllCalls)
+        assertEquals(
+            "clear-all must destroy the container recreated by the delegate",
+            2,
+            deletionAttempts.get()
+        )
+        assertTrue(result.isSuccess)
+        assertTrue(result.diskContainerDeleted)
+        assertFalse("no container may remain after the fallback wipe", containerOnDisk.get())
+        assertNull(prefs.zoteroApiKey)
     }
 
     @Test

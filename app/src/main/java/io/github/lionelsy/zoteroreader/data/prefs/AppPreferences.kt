@@ -669,6 +669,9 @@ internal class ResilientSecretStore(
 
         var delegateCleared = true
         var delegateError: String? = null
+        // A delegated clear may recreate an empty encrypted container. If this wipe must destroy
+        // the container below, do not let a successful earlier destruction hide the fresh file.
+        diskContainerDeleted = false
         try {
             // Always attempt the real encrypted store, even after the runtime fallback was
             // activated. Skipping it would leave ciphertext on disk while the UI reports the
