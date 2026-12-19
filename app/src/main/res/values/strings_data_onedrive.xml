@@ -72,6 +72,7 @@
     <string name="data_onedrive_file_notice_opened_possibly_stale">无法更新这份 PDF，已打开本机保存的副本，可能不是最新版本</string>
     <string name="data_onedrive_file_wait_reason_throttled">OneDrive 请求过于频繁</string>
     <string name="data_onedrive_file_wait_reason_transient">OneDrive 传输中断</string>
+    <string name="data_onedrive_file_wait_reason_queued">排队中，等待其他下载完成</string>
     <plurals name="data_onedrive_file_wait_label">
         <item quantity="other">%1$s，约 %2$s 秒后自动重试</item>
     </plurals>

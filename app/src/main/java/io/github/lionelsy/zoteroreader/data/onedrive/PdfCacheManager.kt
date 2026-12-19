@@ -359,7 +359,8 @@ class PdfCacheManager internal constructor(
             cacheRootDir = cacheRootDir,
             metadataStore = metadataStore,
             limitBytes = cacheLimitProvider(),
-            protectedAttachmentKey = null
+            protectedAttachmentKey = null,
+            activeAttachmentKeys = activeOperationKeys()
         )
         invalidateDownloadStates(outcome)
         if (outcome.evictedCount > 0 || outcome.clearedMissingKeys.isNotEmpty()) {
@@ -367,6 +368,14 @@ class PdfCacheManager internal constructor(
         }
         outcome.evictedCount
     }
+
+    /**
+     * Keys with a download or SAF copy in flight. An eviction pass leaves their key directories
+     * alone: between a download's atomic move and its pointer write its file is not tracked yet,
+     * and it must not go as an orphan when another download's commit triggers this pass.
+     */
+    private fun activeOperationKeys(): Set<String> =
+        (fileService as? DownloadQuiescer)?.activeOperationKeys()?.toSet().orEmpty()
 
     /**
      * Signals local image state observers (e.g. the note reader) after a cache operation that may
@@ -804,7 +813,8 @@ class PdfCacheManager internal constructor(
                 cacheRootDir = cacheRootDir,
                 metadataStore = metadataStore,
                 limitBytes = cacheLimitProvider(),
-                protectedAttachmentKey = protectedAttachmentKey
+                protectedAttachmentKey = protectedAttachmentKey,
+                activeAttachmentKeys = activeOperationKeys()
             )
             invalidateDownloadStates(eviction)
             if (eviction.evictedCount > 0 || eviction.clearedMissingKeys.isNotEmpty()) {

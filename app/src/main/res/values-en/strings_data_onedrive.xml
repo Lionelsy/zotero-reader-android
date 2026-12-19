@@ -75,6 +75,7 @@
     <string name="data_onedrive_file_notice_opened_possibly_stale">Couldn\'t refresh this PDF. Opened the copy saved on this device, which may not be the latest version</string>
     <string name="data_onedrive_file_wait_reason_throttled">OneDrive is receiving too many requests</string>
     <string name="data_onedrive_file_wait_reason_transient">OneDrive transfer interrupted</string>
+    <string name="data_onedrive_file_wait_reason_queued">Queued behind other downloads</string>
     <plurals name="data_onedrive_file_wait_label">
         <item quantity="one">%1$s; retrying automatically in about %2$s second</item>
         <item quantity="other">%1$s; retrying automatically in about %2$s seconds</item>
