@@ -13,18 +13,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Regression tests for the *cancelled* switch/open attempt.
+ * Regression tests for a switch/open attempt that is no longer the current intent.
  *
- * The failing sequence this pins: the user starts switching A->B, cancels, then starts A->C. B's
+ * The sequence this pins: the user starts switching A->B, then cancels or moves on to A->C. B's
  * blocking download may still return later. That stale attempt must not
  * - clear C's overlay (`clearProgress`/`finish` of B must be rejected),
  * - publish B's own progress,
  * - commit B's session.
  *
  * The first half drives [ReaderRequestCoordinator] (the production single-owner token). The second
- * half drives the production cancellation, switch, commit and open-publication flows with
- * callbacks, proving the ViewModel re-checks the token and clear epoch around the IO hop and
- * before writing the session rather than relying on `Job.cancel()` alone.
+ * half drives the production switch, commit and open-publication flows with callbacks, proving
+ * the ViewModel re-checks the token and clear epoch around the IO hop and before writing the
+ * session rather than relying on `Job.cancel()` alone. Which coroutine keeps running when the
+ * intent moves (none is cancelled any more, only an explicit cancel stops a download) is
+ * `PdfFileTaskCoordinatorTest`.
  */
 class ReaderRequestCancellationTest {
 
@@ -126,52 +128,6 @@ class ReaderRequestCancellationTest {
     // ------------------------------------------------------------------
     // Cancellation / commit / open publication flows
     // ------------------------------------------------------------------
-
-    @Test
-    fun cancelInvalidatesTheAttemptBeforeClearingTheOverlayAndCancelsTheDownload() {
-        val coordinator = ReaderRequestCoordinator()
-        val request = coordinator.begin(Kind.SWITCH, "TARGET_KEY")
-        assertTrue(coordinator.publishProgress(request, "TARGET_KEY"))
-
-        val events = mutableListOf<String>()
-        var cancelledKey: String? = null
-        var oldStillCurrentWhenJobCancelled = true
-        var oldStillCurrentWhenDownloadCancelled = true
-
-        cancelPdfSwitchRequest(
-            readerCoordinator = coordinator,
-            cancelJob = {
-                events += "cancelJob"
-                oldStillCurrentWhenJobCancelled = coordinator.isCurrent(request)
-            },
-            cancelDownload = { cancelled ->
-                events += "cancelDownload"
-                cancelledKey = cancelled?.attachmentKey
-                oldStillCurrentWhenDownloadCancelled = coordinator.isCurrent(request)
-            },
-            clearOverlay = {
-                events += "clearOverlay"
-                assertFalse(
-                    "a late attempt cannot clear progress after invalidation",
-                    coordinator.clearProgress(request)
-                )
-            }
-        )
-
-        assertEquals(listOf("cancelJob", "cancelDownload", "clearOverlay"), events)
-        assertEquals("the download is cancelled by the superseded request's key", "TARGET_KEY", cancelledKey)
-        assertFalse("the token is invalidated before the job is cancelled", oldStillCurrentWhenJobCancelled)
-        assertFalse("the token is invalidated before the download is cancelled", oldStillCurrentWhenDownloadCancelled)
-        assertNull(coordinator.currentRequest())
-        assertNull(coordinator.snapshot().progressTargetKey)
-
-        val replacement = coordinator.begin(Kind.SWITCH, "C")
-        assertTrue(coordinator.publishProgress(replacement, "C"))
-        assertFalse("the invalidated switch cannot touch the replacement's progress", coordinator.clearProgress(request))
-        assertFalse("the invalidated switch cannot finish the replacement", coordinator.finish(request))
-        assertEquals("C", coordinator.snapshot().progressTargetKey)
-        assertTrue(coordinator.isCurrent(replacement))
-    }
 
     @Test
     fun commitRechecksOwnershipBeforeDuringAndAfterTheIoHop() = runTest {
@@ -350,49 +306,6 @@ class ReaderRequestCancellationTest {
     }
 
     @Test
-    fun beginningARequestAbortsThePreviousDownloadBeforeTakingOwnership() {
-        val coordinator = ReaderRequestCoordinator()
-        val previous = coordinator.begin(Kind.SWITCH, "OLD_KEY")
-        val events = mutableListOf<String>()
-        var oldStillCurrentDuringCancel = false
-        var oldStillCurrentBeforeBegin = false
-
-        val request = beginReaderRequestWithAbort(
-            readerCoordinator = coordinator,
-            kind = Kind.OPEN,
-            attachmentKey = "NEW_KEY",
-            cancelPreviousDownload = { cancelled ->
-                events += "cancel:${cancelled.attachmentKey}"
-                oldStillCurrentDuringCancel = coordinator.isCurrent(previous) && cancelled == previous
-            },
-            beforeBegin = {
-                events += "cleanup"
-                oldStillCurrentBeforeBegin = coordinator.isCurrent(previous)
-            }
-        )
-
-        assertEquals(listOf("cancel:OLD_KEY", "cleanup"), events)
-        assertTrue("the old download is cancelled before a new owner begins", oldStillCurrentDuringCancel)
-        assertTrue("ownership changes only after cleanup", oldStillCurrentBeforeBegin)
-        assertFalse(coordinator.isCurrent(previous))
-        assertTrue("the returned token is the new current request", coordinator.isCurrent(request))
-        assertEquals("NEW_KEY", request.attachmentKey)
-        assertEquals(Kind.OPEN, request.kind)
-
-        val freshCoordinator = ReaderRequestCoordinator()
-        var cancellations = 0
-        val fresh = beginReaderRequestWithAbort(
-            readerCoordinator = freshCoordinator,
-            kind = Kind.SWITCH,
-            attachmentKey = "FIRST",
-            cancelPreviousDownload = { cancellations++ }
-        )
-        assertEquals("no previous request means no download cancel", 0, cancellations)
-        assertTrue(freshCoordinator.isCurrent(fresh))
-        assertEquals("FIRST", fresh.attachmentKey)
-    }
-
-    @Test
     fun cancelledOpenCannotClearProgressOrWriteASessionAfterTheDownload() = runTest {
         val freshAttachment = attachment("FRESH")
         val alternates = listOf(attachment("ALT"))
@@ -524,58 +437,5 @@ class ReaderRequestCancellationTest {
         )
         assertSame(freshAttachment, writtenAttachment)
         assertEquals(alternates, writtenAlternates)
-    }
-
-    @Test
-    fun closingTheReaderInvalidatesTheAttemptAndDropsTheSession() {
-        val coordinator = ReaderRequestCoordinator()
-        val active = coordinator.begin(Kind.OPEN, "TARGET_KEY")
-        val events = mutableListOf<String>()
-        var oldStillCurrentWhenJobsCancelled = true
-        var cancelledRequest: ReaderRequestCoordinator.Request? = null
-        var sessionCleared = false
-
-        closePdfReaderRequest(
-            readerCoordinator = coordinator,
-            cancelJobs = {
-                events += "cancelJobs"
-                oldStillCurrentWhenJobsCancelled = coordinator.isCurrent(active)
-            },
-            cancelDownload = { request ->
-                events += "cancelDownload"
-                cancelledRequest = request
-            },
-            clearSession = {
-                events += "clearSession"
-                sessionCleared = true
-                assertNull("the token is gone before the session is cleared", coordinator.currentRequest())
-            }
-        )
-
-        assertEquals(listOf("cancelJobs", "cancelDownload", "clearSession"), events)
-        assertFalse("the token is invalidated first", oldStillCurrentWhenJobsCancelled)
-        assertEquals(
-            "the download is cancelled by the active request's attachment key",
-            "TARGET_KEY",
-            cancelledRequest?.attachmentKey
-        )
-        assertTrue(sessionCleared)
-        assertNull(coordinator.currentRequest())
-        assertNull(coordinator.snapshot().progressTargetKey)
-        assertFalse("a late completion cannot resurrect the closed reader", coordinator.isCurrent(active))
-        assertFalse(coordinator.finish(active))
-        assertFalse(coordinator.clearProgress(active))
-
-        val noRequestCoordinator = ReaderRequestCoordinator()
-        var noRequestCancelledWrongly = false
-        var noRequestSessionCleared = false
-        closePdfReaderRequest(
-            readerCoordinator = noRequestCoordinator,
-            cancelJobs = {},
-            cancelDownload = { request -> noRequestCancelledWrongly = request != null },
-            clearSession = { noRequestSessionCleared = true }
-        )
-        assertFalse(noRequestCancelledWrongly)
-        assertTrue(noRequestSessionCleared)
     }
 }

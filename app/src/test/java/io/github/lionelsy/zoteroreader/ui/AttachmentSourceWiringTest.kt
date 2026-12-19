@@ -460,7 +460,7 @@ class AttachmentSourceWiringTest {
     }
 
     @Test
-    fun copyMismatchPromptAndUnverifiedOpenStayGatedByRequestAndEpoch() = runTest {
+    fun copyMismatchPromptIsBuiltFromTheFailureAndConsumedOnce() = runTest {
         val attachment = pdfAttachment("PROMPT_ATT", filename = "Paper.pdf", page = 3)
         val alternate = pdfAttachment("PROMPT_ALT", filename = "Supplement.pdf", page = 1)
         val item = ItemEntity(key = "PROMPT_ITEM", itemType = "journalArticle", title = "Paper Title")
@@ -503,51 +503,6 @@ class AttachmentSourceWiringTest {
         promptState.value = prompt
         clearLocalCopyMismatchPrompt(promptState)
         assertNull("cancel/back clears the prompt", promptState.value)
-
-        assertEquals(
-            strings.format(R.string.viewmodel_attachment_reload_failed, "OneDrive"),
-            mismatchRedownloadFailurePrefix("OneDrive", strings)
-        )
-
-        suspend fun complete(
-            result: Result<File>,
-            staleEpoch: Boolean = false,
-            supersede: Boolean = false
-        ): Pair<List<File>, List<Throwable>> {
-            val coordinator = ReaderRequestCoordinator()
-            val request = coordinator.begin(Kind.OPEN, attachment.key)
-            if (supersede) coordinator.begin(Kind.OPEN, "OTHER")
-            val published = mutableListOf<File>()
-            val failures = mutableListOf<Throwable>()
-            completeUnverifiedLocalCopyOpen(
-                openUnverified = { result },
-                isStaleEpoch = { staleEpoch },
-                readerCoordinator = coordinator,
-                request = request,
-                publishOpened = { file -> published += file },
-                reportFailure = { error -> failures += error }
-            )
-            return published to failures
-        }
-
-        val opened = File("/tmp/unverified/PROMPT_ATT/Paper.pdf")
-        assertEquals(listOf(opened) to emptyList<Throwable>(), complete(Result.success(opened)))
-        assertEquals(emptyList<File>() to emptyList<Throwable>(), complete(Result.success(opened), staleEpoch = true))
-        assertEquals(emptyList<File>() to emptyList<Throwable>(), complete(Result.success(opened), supersede = true))
-
-        val failure = IOException("read failed")
-        val failedCompletion = complete(Result.failure(failure))
-        assertTrue("a failed still-open attempt publishes no session", failedCompletion.first.isEmpty())
-        assertEquals(listOf(failure), failedCompletion.second)
-        val staleFailure = complete(Result.failure(failure), staleEpoch = true)
-        assertTrue(staleFailure.first.isEmpty())
-        assertTrue(staleFailure.second.isEmpty())
-        val supersededFailure = complete(Result.failure(failure), supersede = true)
-        assertTrue(supersededFailure.first.isEmpty())
-        assertTrue(supersededFailure.second.isEmpty())
-        val cancellation = complete(Result.failure(CancellationException("cancelled")))
-        assertTrue(cancellation.first.isEmpty())
-        assertTrue("a cancellation is not reported as a failure", cancellation.second.isEmpty())
     }
 
     @Test

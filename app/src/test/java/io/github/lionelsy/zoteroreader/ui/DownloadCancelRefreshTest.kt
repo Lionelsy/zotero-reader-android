@@ -16,15 +16,14 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
 /**
- * Scoped reader-request cancellation and offline-truth refresh helpers used by [MainViewModel]:
- * only the operation owned by the superseded/cancelled request is stopped, and the offline badge
- * is refreshed once after that download has actually stopped.
+ * Scoped download cancellation and offline-truth refresh helpers used by [MainViewModel]: only
+ * the operation owned by the cancelled task is stopped, and the offline badge is refreshed once
+ * after that download has actually stopped.
  */
 class DownloadCancelRefreshTest {
 
@@ -125,48 +124,6 @@ class DownloadCancelRefreshTest {
         cancelOwnedDownloadOperation(service, "ATT1", Job())
 
         assertEquals(listOf("ATT1"), service.cancelDownloadCalls)
-    }
-
-    @Test
-    fun ownerJobForReaderRequestMapsOpenAndSwitchRequestsToTheirJobs() {
-        val openJob = Job()
-        val otherOpenJob = Job()
-        val switchJob = Job()
-        val openJobs = mapOf("OPEN_KEY" to openJob, "OTHER_KEY" to otherOpenJob)
-
-        val openRequest = ReaderRequestCoordinator.Request(
-            id = 1L,
-            kind = ReaderRequestCoordinator.Kind.OPEN,
-            attachmentKey = "OPEN_KEY"
-        )
-        assertSame(
-            "an OPEN request is owned by the open job for its attachment",
-            openJob,
-            ownerJobForReaderRequest(openRequest, openJobs, switchJob)
-        )
-        assertNull(
-            "an OPEN request without a matching open job has no owner",
-            ownerJobForReaderRequest(
-                openRequest.copy(attachmentKey = "MISSING_KEY"),
-                openJobs,
-                switchJob
-            )
-        )
-
-        val switchRequest = ReaderRequestCoordinator.Request(
-            id = 2L,
-            kind = ReaderRequestCoordinator.Kind.SWITCH,
-            attachmentKey = "OPEN_KEY"
-        )
-        assertSame(
-            "a SWITCH request is owned by the active switch job",
-            switchJob,
-            ownerJobForReaderRequest(switchRequest, openJobs, switchJob)
-        )
-        assertNull(
-            "a SWITCH request without an active switch job has no owner",
-            ownerJobForReaderRequest(switchRequest, openJobs, null)
-        )
     }
 
     @Test

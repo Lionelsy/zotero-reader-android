@@ -33,6 +33,7 @@ import io.github.lionelsy.zoteroreader.data.db.TagWithCount
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportOutcome
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
+import io.github.lionelsy.zoteroreader.data.onedrive.DetachedDownloadFailurePublisher
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadQuiescer
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadStateSynchronizer
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
@@ -1174,53 +1175,6 @@ internal class ReaderRequestCoordinator {
 }
 
 /**
- * Cancels the active switch: the token is invalidated first, then the job and its blocking
- * download are stopped, and only then is the overlay cleared.
- */
-internal fun cancelPdfSwitchRequest(
-    readerCoordinator: ReaderRequestCoordinator,
-    cancelJob: () -> Unit,
-    cancelDownload: (ReaderRequestCoordinator.Request?) -> Unit,
-    clearOverlay: () -> Unit
-) {
-    val request = readerCoordinator.reset()
-    cancelJob()
-    cancelDownload(request)
-    clearOverlay()
-}
-
-/** Closes the reader: invalidate the token, stop its work and download, then drop the session. */
-internal fun closePdfReaderRequest(
-    readerCoordinator: ReaderRequestCoordinator,
-    cancelJobs: () -> Unit,
-    cancelDownload: (ReaderRequestCoordinator.Request?) -> Unit,
-    clearSession: () -> Unit
-) {
-    val request = readerCoordinator.reset()
-    cancelJobs()
-    cancelDownload(request)
-    clearSession()
-}
-
-/**
- * Starts a new open/switch request: aborts the superseded request's blocking download first, runs
- * the caller's synchronous cleanup, and finally takes ownership through [ReaderRequestCoordinator.begin].
- */
-internal fun beginReaderRequestWithAbort(
-    readerCoordinator: ReaderRequestCoordinator,
-    kind: ReaderRequestCoordinator.Kind,
-    attachmentKey: String,
-    cancelPreviousDownload: (ReaderRequestCoordinator.Request) -> Unit,
-    beforeBegin: () -> Unit = {}
-): ReaderRequestCoordinator.Request {
-    readerCoordinator.currentRequest()?.let { previous ->
-        cancelPreviousDownload(previous)
-    }
-    beforeBegin()
-    return readerCoordinator.begin(kind, attachmentKey)
-}
-
-/**
  * Guards the switch after the download returned: a stale clear epoch or a superseded request
  * returns false without touching progress or the session. Only the current request clears its
  * own overlay and runs [onCurrent].
@@ -1287,19 +1241,6 @@ internal fun cancelOwnedDownloadOperation(
     } else {
         scoped.cancelActiveDownload(attachmentKey)
     }
-}
-
-/**
- * Resolves the job that owns [request]: a reader open is owned by the open job registered for its
- * attachment, and an in-reader switch by the active switch job.
- */
-internal fun ownerJobForReaderRequest(
-    request: ReaderRequestCoordinator.Request,
-    activeOpenAttachmentJobs: Map<String, Job>,
-    activePdfSwitchJob: Job?
-): Job? = when (request.kind) {
-    ReaderRequestCoordinator.Kind.OPEN -> activeOpenAttachmentJobs[request.attachmentKey]
-    ReaderRequestCoordinator.Kind.SWITCH -> activePdfSwitchJob
 }
 
 /**
@@ -1400,57 +1341,11 @@ internal suspend fun redownloadAttachmentFromSources(
 }
 
 /**
- * Completes a copy-mismatch redownload. A successful download opens the document through
- * [publishOpened] once the request is still current and no clear started; a failed one is
- * reported through [reportFailure] under the same gates. Cancellation results (including a
- * download cancelled after its commit) are neither opened nor reported, and a cancellation thrown
- * by [redownload] keeps propagating.
- */
-internal suspend fun completeMismatchRedownload(
-    redownload: suspend () -> RedownloadSourceOutcome,
-    isStaleEpoch: () -> Boolean,
-    readerCoordinator: ReaderRequestCoordinator,
-    request: ReaderRequestCoordinator.Request,
-    publishOpened: suspend (File) -> Unit,
-    reportFailure: (String, Throwable) -> Unit
-) {
-    val outcome = redownload()
-    outcome.result.onSuccess { file ->
-        if (!isStaleEpoch() && readerCoordinator.isCurrent(request)) {
-            publishOpened(file)
-        }
-    }.onFailure { error ->
-        if (error !is CancellationException &&
-            !isStaleEpoch() &&
-            readerCoordinator.isCurrent(request)
-        ) {
-            reportFailure(outcome.sourceLabel, error)
-        }
-    }
-}
-
-/** Session for a fresh reader open after the copy-mismatch redownload, keeping its target page. */
-internal fun openedPdfSessionAfterMismatchRedownload(
-    prompt: LocalCopyMismatchPrompt,
-    freshAttachment: AttachmentEntity,
-    filePath: String,
-    alternateAttachments: List<AttachmentEntity>,
-    showTwoPageSpread: Boolean
-): PdfDocumentSession = openedPdfSession(
-    item = prompt.item,
-    attachment = freshAttachment,
-    filePath = filePath,
-    alternateAttachments = alternateAttachments,
-    landingPage = prompt.initialPageOverride,
-    showTwoPageSpread = showTwoPageSpread
-)
-
-/**
- * Where an open still in flight will land. A second request for the same attachment does not
- * restart that open (see [ReaderRequestCoordinator.inFlightFor]); one that names a page (an
- * annotation's "定位") only refines this value, so the reader lands on the annotation instead of on
- * the page the first tap asked for. Free of Android and coroutine types, so the rule is
- * unit-tested; the one in production is only touched on the main dispatcher.
+ * Where the open of one file task will land (see [PdfFileTaskCoordinator]). A later request for
+ * the same attachment never restarts that task; one that names a page (an annotation's "定位")
+ * only refines this value, so the reader lands on the annotation instead of on the page the first
+ * tap asked for. Free of Android and coroutine types, so the rule is unit-tested; the one in
+ * production is only touched on the main dispatcher.
  */
 internal class OpenLandingPage(initialPage: Int?) {
     var page: Int? = initialPage
@@ -1819,20 +1714,32 @@ class MainViewModel(
         get() = pointers.lastRequestedFullSync
         set(value) { pointers.lastRequestedFullSync = value }
 
-    private var activePdfSwitchJob: Job?
-        get() = pointers.activePdfSwitchJob
-        set(value) { pointers.activePdfSwitchJob = value }
     private var activePrefetchJob: Job?
         get() = pointers.activePrefetchJob
         set(value) { pointers.activePrefetchJob = value }
+
+    /** Jobs of the file tasks by attachment key; the library resets cancel them wholesale. */
     private val activeOpenAttachmentJobs: HashMap<String, Job>
         get() = pointers.activeOpenAttachmentJobs
 
     /**
-     * Landing page of the open in flight per attachment key ([OpenLandingPage]). Entered and left
-     * together with [activeOpenAttachmentJobs]; main dispatcher only.
+     * One download per attachment, kept apart from the intent to open it (see
+     * [PdfFileTaskCoordinator]). Opening another PDF, closing the reader or switching attachments
+     * moves the intent only; a download ends when it finishes or when the user cancels it.
      */
-    private val activeOpenLandingPages = HashMap<String, OpenLandingPage>()
+    private val pdfTasks = PdfFileTaskCoordinator(
+        readerCoordinator = readerCoordinator,
+        host = pdfFileTaskHost(),
+        clearEpoch = { clearEpoch.get() },
+        isStaleEpoch = { epoch -> isStaleClearEpoch(epoch) },
+        launch = { name, attachmentKey, block -> launchClearableWriter(name, attachmentKey, block) },
+        taskJobs = activeOpenAttachmentJobs,
+        onNewIntent = {
+            // A newer intent supersedes the switch overlay and an unanswered mismatch question.
+            _pdfSwitchProgress.value = null
+            _localCopyMismatchPrompt.value = null
+        }
+    )
 
     private val clearAllHandoff = ClearAllHandoff(
         owner = application.clearAllData.asClearAllDataOwner(),
@@ -1843,10 +1750,7 @@ class MainViewModel(
                 SafeCrashRecorder.leaveBreadcrumb("clear_all_stopped=${stoppedWriters.size}")
             }
         },
-        forgetStoppedWriters = {
-            pointers.forgetStoppedWriters()
-            activeOpenLandingPages.clear()
-        },
+        forgetStoppedWriters = { pointers.forgetStoppedWriters() },
         refusedMessage = { deps.strings[R.string.viewmodel_clear_start_refused] },
         inProgressMessage = { deps.strings[R.string.viewmodel_clearing_in_progress] },
         bumpClearEpoch = { clearEpoch.incrementAndGet() },
@@ -2835,86 +2739,24 @@ class MainViewModel(
         if (!isAttachmentReallyOffline(attachment) && !isAnyPdfSourceUsable()) {
             return
         }
-        // The same PDF is already on its way in (a second tap on the top-bar action or its picker
-        // row, or an annotation's "定位" tapped while it downloads). Beginning a new request would
-        // abort the download in flight and start it over from byte zero, so this request is that
-        // one: a plain tap adds nothing, and a "定位" only refines where the open lands.
-        val startedEpoch = clearEpoch.get()
-        val request = openReaderRequestUnlessInFlight(
-            readerCoordinator = readerCoordinator,
-            attachmentKey = attachment.key,
-            activeOpenLandingPages = activeOpenLandingPages,
-            initialPageOverride = initialPageOverride
-        ) {
-            beginReaderRequest(
-                kind = ReaderRequestCoordinator.Kind.OPEN,
-                attachmentKey = attachment.key
+        // A tap on a PDF that is still downloading never restarts it: the task coordinator only
+        // refines where the reader lands, or moves the intent back to a download the user had left
+        // for another PDF. The download itself is not the intent's to stop.
+        pdfTasks.requestOpen(
+            PdfOpenIntent(
+                item = item,
+                attachment = attachment,
+                allPdfAttachments = allPdfAttachments,
+                initialPage = initialPageOverride
             )
-        } ?: return
-        val landing = OpenLandingPage(initialPageOverride)
-        activeOpenLandingPages[attachment.key] = landing
-        val job = launchClearableWriter(
-            name = "pdf-open:${attachment.key}",
-            attachmentKey = attachment.key
-        ) {
-            try {
-                val result = resolveAttachmentFile(
-                    attachment,
-                    entry = AttachmentResolutionEntry.PRIMARY_READER_OPEN
-                )
-                result.onSuccess { file ->
-                    publishOpenedPdfSession(
-                        request = request,
-                        startedEpoch = startedEpoch,
-                        item = item,
-                        attachment = attachment,
-                        allPdfAttachments = allPdfAttachments,
-                        file = file,
-                        landing = landing
-                    )
-                }.onFailure { error ->
-                    if (error !is CancellationException &&
-                        !isStaleClearEpoch(startedEpoch) &&
-                        readerCoordinator.isCurrent(request)
-                    ) {
-                        val prompt = localCopyMismatchPromptForFailure(
-                            error = error,
-                            attachment = attachment,
-                            item = item,
-                            allPdfAttachments = allPdfAttachments,
-                            initialPageOverride = initialPageOverride,
-                            hasOneDriveSource = hasOneDriveSource()
-                        )
-                        if (prompt != null) {
-                            // The local folder holds a copy, but not the recorded one. Ask before
-                            // either reading those bytes or downloading over the local source.
-                            _localCopyMismatchPrompt.value = prompt
-                        } else {
-                            showAttachmentFailure(prefix = null, error = error)
-                        }
-                    }
-                }
-            } finally {
-                // Also when the coroutine was cancelled on the way ("取消下载" on the card stops
-                // it without going through `reset()`): a coroutine that has ended is not in flight,
-                // and the repeat-request guard above must not keep answering for it.
-                readerCoordinator.finish(request)
-            }
-        }
-        activeOpenAttachmentJobs[attachment.key] = job
-        job.invokeOnCompletion {
-            // Only remove this job: a newer open for the same attachment must stay registered.
-            if (activeOpenAttachmentJobs[attachment.key] === job) {
-                activeOpenAttachmentJobs.remove(attachment.key)
-                activeOpenLandingPages.remove(attachment.key)
-            }
-        }
+        )
     }
 
     /**
      * Publishes the reader session for a resolved [file], once [request] still owns the open and
      * no clear started meanwhile. Shared by an ordinary open, the copy-mismatch dialog's "仍打开"
-     * and its "改从 OneDrive 重新下载", which differ only in how [file] was obtained.
+     * and its "改从 OneDrive 重新下载", which differ only in how [file] was obtained. Returns
+     * false, without touching anything, when the intent moved on or a clear started on the way.
      */
     private suspend fun publishOpenedPdfSession(
         request: ReaderRequestCoordinator.Request,
@@ -2923,22 +2765,8 @@ class MainViewModel(
         attachment: AttachmentEntity,
         allPdfAttachments: List<AttachmentEntity>,
         file: File,
-        landing: OpenLandingPage,
-        buildSession: (
-            freshAttachment: AttachmentEntity,
-            refreshedAlternates: List<AttachmentEntity>,
-            filePath: String
-        ) -> PdfDocumentSession = { freshAttachment, refreshedAlternates, filePath ->
-            openedPdfSession(
-                item = item,
-                attachment = freshAttachment,
-                filePath = filePath,
-                alternateAttachments = refreshedAlternates,
-                landingPage = landing.page,
-                showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
-            )
-        }
-    ) {
+        landingPage: Int?
+    ): Boolean {
         val published = publishOpenedPdfSessionFlow(
             readerCoordinator = readerCoordinator,
             request = request,
@@ -2959,19 +2787,170 @@ class MainViewModel(
                 _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - key
             },
             writeSession = { freshAttachment, refreshedAlternates ->
-                _pdfSession.value = buildSession(
-                    freshAttachment,
-                    refreshedAlternates,
-                    file.absolutePath
+                _pdfSession.value = openedPdfSession(
+                    item = item,
+                    attachment = freshAttachment,
+                    filePath = file.absolutePath,
+                    alternateAttachments = refreshedAlternates,
+                    landingPage = landingPage,
+                    showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
                 )
             }
         )
-        if (!published) return
+        if (!published) return false
         // The open write above already set `items.lastReadAt`; this takes over the pause
         // timer and flushes a superseded item's session instead of letting it fire late.
         readTimestampOwner.onOpened(item.key)
         refreshCacheStats()
         refreshOfflineTruth()
+        return true
+    }
+
+    /** What the file tasks of [pdfTasks] need from this ViewModel; every call is on the main thread. */
+    private fun pdfFileTaskHost(): PdfFileTaskHost = object : PdfFileTaskHost {
+        override suspend fun resolve(
+            attachment: AttachmentEntity,
+            entry: AttachmentResolutionEntry
+        ): Result<File> = resolveAttachmentFile(attachment, entry)
+
+        override fun currentEpoch(): Long = clearEpoch.get()
+
+        override fun isStaleEpoch(startedEpoch: Long): Boolean = isStaleClearEpoch(startedEpoch)
+
+        override suspend fun publishOpen(
+            request: ReaderRequestCoordinator.Request,
+            intent: PdfOpenIntent,
+            startedEpoch: Long,
+            file: File,
+            landingPage: Int?
+        ): Boolean = publishOpenedPdfSession(
+            request = request,
+            startedEpoch = startedEpoch,
+            item = intent.item,
+            attachment = intent.attachment,
+            allPdfAttachments = intent.allPdfAttachments,
+            file = file,
+            landingPage = landingPage
+        )
+
+        override fun reportOpenFailure(
+            request: ReaderRequestCoordinator.Request,
+            intent: PdfOpenIntent,
+            error: Throwable,
+            landingPage: Int?
+        ) {
+            intent.reportFailure?.let { report ->
+                report(error)
+                return
+            }
+            val prompt = if (intent.surfaceLocalCopyMismatch) {
+                localCopyMismatchPromptForFailure(
+                    error = error,
+                    attachment = intent.attachment,
+                    item = intent.item,
+                    allPdfAttachments = intent.allPdfAttachments,
+                    initialPageOverride = landingPage,
+                    hasOneDriveSource = hasOneDriveSource()
+                )
+            } else {
+                null
+            }
+            if (prompt != null) {
+                // The local folder holds a copy, but not the recorded one. Ask before
+                // either reading those bytes or downloading over the local source.
+                _localCopyMismatchPrompt.value = prompt
+            } else {
+                showAttachmentFailure(prefix = null, error = error)
+            }
+        }
+
+        override suspend fun latestAttachment(attachment: AttachmentEntity): AttachmentEntity =
+            withContext(Dispatchers.IO) {
+                libraryDao.getAttachmentByKey(attachment.key) ?: attachment
+            }
+
+        override suspend fun reusableCachedFile(attachment: AttachmentEntity): File? =
+            resolveSwitchReusableCache(files = deps.oneDriveFiles, target = attachment)
+
+        override suspend fun commitSwitch(
+            request: ReaderRequestCoordinator.Request,
+            intent: PdfSwitchIntent,
+            startedEpoch: Long,
+            file: File
+        ): Boolean {
+            if (isStaleClearEpoch(startedEpoch)) return false
+            val freshTarget = withContext(Dispatchers.IO) {
+                libraryDao.getAttachmentByKey(intent.target.key) ?: intent.target
+            }
+            if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) return false
+            val committed = commitSwitchedPdfSession(
+                request = request,
+                sourceSession = intent.sourceSession,
+                targetAttachment = freshTarget,
+                file = file,
+                pagePlan = intent.pagePlan
+            )
+            if (committed) {
+                _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshTarget.key
+                refreshCacheStats()
+                refreshOfflineTruth()
+            }
+            return committed
+        }
+
+        override fun publishSwitchProgress(
+            request: ReaderRequestCoordinator.Request,
+            intent: PdfSwitchIntent
+        ) {
+            this@MainViewModel.publishSwitchProgress(
+                request,
+                intent.target,
+                intent.targetPageIndex
+            )
+        }
+
+        override fun clearSwitchProgress(request: ReaderRequestCoordinator.Request) {
+            this@MainViewModel.clearSwitchProgress(request)
+        }
+
+        override fun reportSwitchFailure(
+            request: ReaderRequestCoordinator.Request,
+            intent: PdfSwitchIntent,
+            error: Throwable
+        ) {
+            _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value + intent.target.key
+            showAttachmentFailure(
+                prefix = deps.strings[R.string.viewmodel_attachment_switch_failed],
+                error = error
+            )
+        }
+
+        override fun onDetachedResult(attachmentKey: String, result: Result<File>) {
+            // The file (or its failure) is back on the library's radar: sizes, badges and the
+            // offline lists catch up. Nothing is opened and nothing is reported.
+            refreshCacheStats()
+            val error = result.exceptionOrNull() ?: return
+            if (error is CancellationException) return
+            // The transfer already published `Failed` for its own failures; a local copy that
+            // contradicts Zotero's checksum is the exception (a focused open turns it into a
+            // dialog), so that one is put on the card here.
+            if (deps.oneDriveFiles.downloadStates.value[attachmentKey] !is DownloadState.Failed) {
+                (deps.oneDriveFiles as? DetachedDownloadFailurePublisher)
+                    ?.publishDetachedFailure(attachmentKey, error)
+            }
+        }
+
+        override fun cancelTask(job: Job?, attachmentKey: String) {
+            job?.cancel()
+            // Only this task's owned operation (or, with no task, the transfer currently on the
+            // wire) stops; another operation queued for the same attachment keeps running.
+            cancelOwnedDownloadOperation(
+                files = deps.oneDriveFiles,
+                attachmentKey = attachmentKey,
+                ownerJob = job
+            )
+            scheduleOfflineTruthRefresh(job, attachmentKey)
+        }
     }
 
     /**
@@ -2996,47 +2975,17 @@ class MainViewModel(
             )
             return
         }
-        val startedEpoch = clearEpoch.get()
-        val request = beginReaderRequest(
-            kind = ReaderRequestCoordinator.Kind.OPEN,
-            attachmentKey = prompt.attachment.key
+        pdfTasks.requestOpenWith(
+            intent = PdfOpenIntent(
+                item = prompt.item,
+                attachment = prompt.attachment,
+                allPdfAttachments = prompt.allPdfAttachments,
+                initialPage = prompt.initialPageOverride,
+                // These bytes were read on purpose, despite the checksum; a failure is a message.
+                surfaceLocalCopyMismatch = false
+            ),
+            resolver = { target, _ -> manager.openUnverifiedLocalCopy(target) }
         )
-        val landing = OpenLandingPage(prompt.initialPageOverride)
-        activeOpenLandingPages[prompt.attachment.key] = landing
-        val job = launchClearableWriter(
-            name = "pdf-open-unverified:${prompt.attachment.key}",
-            attachmentKey = prompt.attachment.key
-        ) {
-            try {
-                completeUnverifiedLocalCopyOpen(
-                    openUnverified = { manager.openUnverifiedLocalCopy(prompt.attachment) },
-                    isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
-                    readerCoordinator = readerCoordinator,
-                    request = request,
-                    publishOpened = { file ->
-                        publishOpenedPdfSession(
-                            request = request,
-                            startedEpoch = startedEpoch,
-                            item = prompt.item,
-                            attachment = prompt.attachment,
-                            allPdfAttachments = prompt.allPdfAttachments,
-                            file = file,
-                            landing = landing
-                        )
-                    },
-                    reportFailure = { error -> showAttachmentFailure(prefix = null, error = error) }
-                )
-            } finally {
-                readerCoordinator.finish(request)
-            }
-        }
-        activeOpenAttachmentJobs[prompt.attachment.key] = job
-        job.invokeOnCompletion {
-            if (activeOpenAttachmentJobs[prompt.attachment.key] === job) {
-                activeOpenAttachmentJobs.remove(prompt.attachment.key)
-                activeOpenLandingPages.remove(prompt.attachment.key)
-            }
-        }
     }
 
     /**
@@ -3058,72 +3007,39 @@ class MainViewModel(
             }
             return
         }
-        val startedEpoch = clearEpoch.get()
-        val request = beginReaderRequest(
-            kind = ReaderRequestCoordinator.Kind.OPEN,
-            attachmentKey = prompt.attachment.key
+        // The failure message names the source that was tried, which only the resolver learns.
+        var triedSource: String? = null
+        pdfTasks.requestOpenWith(
+            intent = PdfOpenIntent(
+                item = prompt.item,
+                attachment = prompt.attachment,
+                allPdfAttachments = prompt.allPdfAttachments,
+                initialPage = prompt.initialPageOverride,
+                surfaceLocalCopyMismatch = false,
+                reportFailure = { error ->
+                    showAttachmentFailure(
+                        prefix = mismatchRedownloadFailurePrefix(
+                            triedSource ?: "OneDrive",
+                            deps.strings
+                        ),
+                        error = error
+                    )
+                }
+            ),
+            resolver = { target, _ ->
+                redownloadAttachmentFromConfiguredSources(
+                    attachment = target,
+                    oneDriveSource = oneDriveSource,
+                    localSource = localSource,
+                    redownloadFromOneDrive = { deps.oneDriveFiles.redownloadAttachment(it) },
+                    ensureLocalMirror = { ensureLocalMirrorForRedownload(it) },
+                    strings = deps.strings
+                ).let { outcome ->
+                    triedSource = outcome.sourceLabel
+                    outcome.result
+                }
+            }
         )
-        val landing = OpenLandingPage(prompt.initialPageOverride)
-        activeOpenLandingPages[prompt.attachment.key] = landing
-        val job = launchClearableWriter(
-            name = "pdf-redownload-mismatch:${prompt.attachment.key}",
-            attachmentKey = prompt.attachment.key
-        ) {
-            try {
-                completeMismatchRedownload(
-                    redownload = {
-                        redownloadAttachmentFromConfiguredSources(
-                            attachment = prompt.attachment,
-                            oneDriveSource = oneDriveSource,
-                            localSource = localSource,
-                            redownloadFromOneDrive = { target ->
-                                deps.oneDriveFiles.redownloadAttachment(target)
-                            },
-                            ensureLocalMirror = { target -> ensureLocalMirrorForRedownload(target) },
-                            strings = deps.strings
-                        )
-                    },
-                    isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
-                    readerCoordinator = readerCoordinator,
-                    request = request,
-                    publishOpened = { file ->
-                        publishOpenedPdfSession(
-                            request = request,
-                            startedEpoch = startedEpoch,
-                            item = prompt.item,
-                            attachment = prompt.attachment,
-                            allPdfAttachments = prompt.allPdfAttachments,
-                            file = file,
-                            landing = landing,
-                            buildSession = { freshAttachment, refreshedAlternates, filePath ->
-                                openedPdfSessionAfterMismatchRedownload(
-                                    prompt = prompt,
-                                    freshAttachment = freshAttachment,
-                                    filePath = filePath,
-                                    alternateAttachments = refreshedAlternates,
-                                    showTwoPageSpread = pdfTwoPageSpreadByItem[prompt.item.key] == true
-                                )
-                            }
-                        )
-                    },
-                    reportFailure = { sourceLabel, error ->
-                        showAttachmentFailure(
-                            prefix = mismatchRedownloadFailurePrefix(sourceLabel, deps.strings),
-                            error = error
-                        )
-                    }
-                )
-            } finally {
-                readerCoordinator.finish(request)
-            }
-        }
-        activeOpenAttachmentJobs[prompt.attachment.key] = job
-        job.invokeOnCompletion {
-            if (activeOpenAttachmentJobs[prompt.attachment.key] === job) {
-                activeOpenAttachmentJobs.remove(prompt.attachment.key)
-                activeOpenLandingPages.remove(prompt.attachment.key)
-            }
-        }
     }
 
     fun dismissLocalCopyMismatch() {
@@ -3167,38 +3083,6 @@ class MainViewModel(
             }
         }
     }
-
-    /**
-     * Supersedes every older open/switch request and aborts its blocking download. Returns the new
-     * request token; only that token may publish a session or the switch overlay.
-     */
-    private fun beginReaderRequest(
-        kind: ReaderRequestCoordinator.Kind,
-        attachmentKey: String
-    ): ReaderRequestCoordinator.Request =
-        abortSupersededReaderRequest(
-            readerCoordinator = readerCoordinator,
-            kind = kind,
-            attachmentKey = attachmentKey,
-            activeOpenAttachmentJobs = activeOpenAttachmentJobs,
-            activePdfSwitchJob = activePdfSwitchJob,
-            files = deps.oneDriveFiles,
-            refreshAfterAbort = { ownerJob, key ->
-                // `Job.cancel()` alone cannot stop a blocking OkHttp/SAF read; cancelling only the
-                // superseded request's owned operation stops that copy without touching another
-                // operation (e.g. a prefetch) queued for the same attachment.
-                scheduleOfflineTruthRefresh(ownerJob, key)
-            },
-            beforeBegin = {
-                activePdfSwitchJob?.cancel()
-                activePdfSwitchJob = null
-                activeOpenAttachmentJobs.values.forEach { it.cancel() }
-                activeOpenAttachmentJobs.clear()
-                _pdfSwitchProgress.value = null
-                // A new reader request supersedes an unanswered mismatch question for the old one.
-                _localCopyMismatchPrompt.value = null
-            }
-        )
 
     /** Publishes the overlay only when [request] still owns the switch. */
     private fun publishSwitchProgress(
@@ -3260,19 +3144,19 @@ class MainViewModel(
      * the live session (`activeAttachment.lastReadPage`, kept current by [onPdfPageChanged]), so
      * annotation jumps can open a sibling PDF at the annotation's exact page without overwriting
      * the page the user was reading with the annotation's page number.
+     *
+     * The download the switch needs is a file task like any other: when an earlier open already
+     * started it, the switch adopts that download instead of starting it over.
      */
     fun switchPdfAttachmentInReader(targetAttachment: AttachmentEntity, targetPageIndex: Int) {
         if (rejectWhileBusy()) return
         val currentSession = _pdfSession.value ?: return
         if (currentSession.activeAttachment.key == targetAttachment.key) return
         // Ignore duplicate taps while already streaming the same target PDF.
-        if (_pdfSwitchProgress.value?.targetAttachment?.key == targetAttachment.key &&
-            activePdfSwitchJob?.isActive == true
-        ) {
+        if (readerCoordinator.inFlightFor(targetAttachment.key)?.kind == ReaderRequestCoordinator.Kind.SWITCH) {
             return
         }
 
-        val startedEpoch = clearEpoch.get()
         _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - targetAttachment.key
         // The source page is captured from the live session (kept current by [onPdfPageChanged]);
         // the target's initial page is [targetPageIndex] (viewer sends lastReadPage for unrelated
@@ -3281,10 +3165,18 @@ class MainViewModel(
         val sourcePageIndex = prevAttachment.lastReadPage.coerceAtLeast(0)
         val pagePlan = planPdfAttachmentSwitch(prevAttachment, targetPageIndex)
 
-        val request = beginReaderRequest(
-            kind = ReaderRequestCoordinator.Kind.SWITCH,
-            attachmentKey = targetAttachment.key
+        pdfTasks.requestSwitch(
+            PdfSwitchIntent(
+                target = targetAttachment,
+                targetPageIndex = targetPageIndex,
+                sourceSession = currentSession,
+                pagePlan = pagePlan
+            )
         )
+        val request = checkNotNull(readerCoordinator.currentRequest()) {
+            "requestSwitch always begins the switch request"
+        }
+        val startedEpoch = clearEpoch.get()
         val sourcePageWrite = planSwitchSourcePageWrite(
             sourceAttachmentKey = prevAttachment.key,
             sourceLastReadPage = sourcePageIndex,
@@ -3330,80 +3222,6 @@ class MainViewModel(
                 )
             }
         }
-
-        val job = launchClearableWriter(
-            name = "pdf-switch:${targetAttachment.key}",
-            attachmentKey = targetAttachment.key
-        ) {
-            val latestTarget = withContext(Dispatchers.IO) {
-                libraryDao.getAttachmentByKey(targetAttachment.key) ?: targetAttachment
-            }
-            if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
-                return@launchClearableWriter
-            }
-            // Contract §6/I6: only reuse a cache file after the full name/key/MD5 checks; a bare
-            // readable DB path may be a legacy wrong-name or cross-key file. A resolution error
-            // falls through to the normal open path instead of aborting the switch request.
-            val validCachedFile = resolveSwitchReusableCache(
-                files = deps.oneDriveFiles,
-                target = latestTarget
-            )
-            if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
-                return@launchClearableWriter
-            }
-            if (validCachedFile != null) {
-                if (commitSwitchedPdfSession(request, currentSession, latestTarget, validCachedFile, pagePlan)) {
-                    _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - latestTarget.key
-                }
-                readerCoordinator.finish(request)
-                return@launchClearableWriter
-            }
-
-            // Publish the overlay only through the owning request. A newer switch clears it on
-            // begin, and a superseded request's late clear is rejected by the coordinator.
-            publishSwitchProgress(request, latestTarget, targetPageIndex)
-            val result = resolveAttachmentFile(
-                latestTarget,
-                entry = AttachmentResolutionEntry.IN_READER_SWITCH
-            )
-            val proceeded = afterSwitchDownloadReturns(
-                isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
-                readerCoordinator = readerCoordinator,
-                request = request,
-                clearProgress = { clearSwitchProgress(request) }
-            ) {
-                result.onSuccess { file ->
-                    if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
-                        return@onSuccess
-                    }
-                    val freshTarget = withContext(Dispatchers.IO) {
-                        libraryDao.getAttachmentByKey(latestTarget.key) ?: latestTarget
-                    }
-                    if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) {
-                        return@onSuccess
-                    }
-                    if (commitSwitchedPdfSession(request, currentSession, freshTarget, file, pagePlan)) {
-                        _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshTarget.key
-                    }
-                    refreshCacheStats()
-                    refreshOfflineTruth()
-                }.onFailure { error ->
-                    if (error !is CancellationException &&
-                        !isStaleClearEpoch(startedEpoch) &&
-                        readerCoordinator.isCurrent(request)
-                    ) {
-                        _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value + latestTarget.key
-                        showAttachmentFailure(prefix = deps.strings[R.string.viewmodel_attachment_switch_failed], error = error)
-                    }
-                }
-            }
-            if (!proceeded) return@launchClearableWriter
-            readerCoordinator.finish(request)
-        }
-        activePdfSwitchJob = job
-        job.invokeOnCompletion {
-            if (activePdfSwitchJob === job) activePdfSwitchJob = null
-        }
     }
 
     /**
@@ -3444,36 +3262,14 @@ class MainViewModel(
     }
 
     fun cancelPdfAttachmentSwitch() {
-        // Invalidate the attempt *before* cancelling anything: any late return from this job sees a
-        // stale token, so it can neither publish the target session nor clear a newer attempt's
-        // progress. Cancelling the service download is what actually stops a blocking copy.
-        var cancelledSwitchJob: Job? = null
-        cancelPdfSwitchRequest(
-            readerCoordinator = readerCoordinator,
-            cancelJob = {
-                val job = activePdfSwitchJob
-                cancelledSwitchJob = job
-                job?.cancel()
-                activePdfSwitchJob = null
-            },
-            cancelDownload = { request ->
-                cancelOwnedReaderRequestDownload(
-                    request = request,
-                    ownerJobFor = { active ->
-                        ownerJobForReaderRequest(
-                            request = active,
-                            activeOpenAttachmentJobs = activeOpenAttachmentJobs,
-                            activePdfSwitchJob = cancelledSwitchJob
-                        )
-                    },
-                    files = deps.oneDriveFiles,
-                    refreshAfterAbort = { ownerJob, key ->
-                        scheduleOfflineTruthRefresh(ownerJob, key)
-                    }
-                )
-            },
-            clearOverlay = { _pdfSwitchProgress.value = null }
-        )
+        // Invalidate the attempt before cancelling anything: any late return from the download
+        // sees a stale token, so it can neither publish the target session nor clear a newer
+        // attempt's progress. Stopping the file task is what actually stops the blocking copy;
+        // it is the user's explicit cancel, so this download ends here while every other goes on.
+        readerCoordinator.currentRequest()
+            ?.takeIf { it.kind == ReaderRequestCoordinator.Kind.SWITCH }
+            ?.let { pdfTasks.cancel(it.attachmentKey) }
+        _pdfSwitchProgress.value = null
     }
 
     fun onPdfPageChanged(attachmentKey: String, pageIndex: Int, totalPages: Int) {
@@ -3535,51 +3331,14 @@ class MainViewModel(
         // Capture the session owner before the session is dropped: leaving the reader flushes
         // `items.lastReadAt` once (the "leave" event) instead of writing it on every page.
         val closingItemKey = _pdfSession.value?.itemKey
-        // The request and its owning job must be captured before cancelJobs clears the maps.
-        val closingRequest = readerCoordinator.currentRequest()
-        val closingOwnerJob = closingRequest?.let {
-            ownerJobForReaderRequest(
-                request = it,
-                activeOpenAttachmentJobs = activeOpenAttachmentJobs,
-                activePdfSwitchJob = activePdfSwitchJob
-            )
-        }
         // Invalidate any in-flight open/switch first so a late completion cannot repopulate the
-        // session after this call, then stop the job and the blocking download it owns.
-        closePdfReaderRequest(
-            readerCoordinator = readerCoordinator,
-            cancelJobs = {
-                activePdfSwitchJob?.cancel()
-                activePdfSwitchJob = null
-                activeOpenAttachmentJobs.values.forEach { it.cancel() }
-                activeOpenAttachmentJobs.clear()
-            },
-            cancelDownload = { request ->
-                cancelOwnedReaderRequestDownload(
-                    request = request,
-                    ownerJobFor = { active ->
-                        if (active == closingRequest) {
-                            closingOwnerJob
-                        } else {
-                            ownerJobForReaderRequest(
-                                request = active,
-                                activeOpenAttachmentJobs = activeOpenAttachmentJobs,
-                                activePdfSwitchJob = activePdfSwitchJob
-                            )
-                        }
-                    },
-                    files = deps.oneDriveFiles,
-                    refreshAfterAbort = { ownerJob, key ->
-                        scheduleOfflineTruthRefresh(ownerJob, key)
-                    }
-                )
-            },
-            clearSession = {
-                _pdfSwitchProgress.value = null
-                _pdfSession.value = null
-                _failedPdfSwitchKeys.value = emptySet()
-            }
-        )
+        // session after this call. The downloads themselves keep running: a PDF the user asked
+        // for finishes into the cache and opens from there next time; it is only no longer
+        // opened by itself.
+        pdfTasks.withdrawAll()
+        _pdfSwitchProgress.value = null
+        _pdfSession.value = null
+        _failedPdfSwitchKeys.value = emptySet()
         if (closingItemKey != null && !isClearingAllData.value) {
             readTimestampOwner.onLeft(closingItemKey)
         } else {
@@ -3834,30 +3593,11 @@ class MainViewModel(
     }
 
     fun cancelAttachmentDownload(attachmentKey: String) {
-        val job = activeOpenAttachmentJobs[attachmentKey]
-        job?.cancel()
-        // The open ends here, not when its coroutine gets round to its `finally`: a copy that
-        // is blocked in a non-cancellable read stays cancelled for a while, and until it
-        // returned the repeat-tap guard would have swallowed the next "阅读 PDF" without a
-        // word. Ending the request now also means the cancelled coroutine can no longer
-        // publish a session, whatever it was about to do.
-        endCancelledOpenRequest(
-            attachmentKey = attachmentKey,
-            openJob = job,
-            readerCoordinator = readerCoordinator,
-            activeOpenAttachmentJobs = activeOpenAttachmentJobs,
-            activeOpenLandingPages = activeOpenLandingPages
-        )
-        // Only this open's owned operation (or, with no open job, the transfer currently on the
-        // wire) stops; another operation queued for the same attachment keeps running.
-        cancelOwnedDownloadOperation(
-            files = deps.oneDriveFiles,
-            attachmentKey = attachmentKey,
-            ownerJob = job
-        )
+        // The one explicit stop. The intent for this PDF ends at once (a tap right after is a
+        // real new open), then its coroutine and the transfer it owns; the offline badges are
+        // re-probed once that download has actually stopped. Other PDFs keep downloading.
+        pdfTasks.cancel(attachmentKey)
         refreshCacheStats()
-        refreshOfflineTruth()
-        scheduleOfflineTruthRefresh(job, attachmentKey)
     }
 
     // -------------------------------------------------------------------------

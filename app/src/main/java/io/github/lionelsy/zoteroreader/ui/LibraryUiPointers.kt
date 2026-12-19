@@ -38,23 +38,30 @@ internal class LibraryUiPointers(
     val sortOrderState = SortOrderState(initialSortOrder, persistSortOrder)
     val sortOrder: MutableStateFlow<ItemSortOrder> get() = sortOrderState.mutableState
 
-    var activePdfSwitchJob: Job? = null
     var activePrefetchJob: Job? = null
+
+    /**
+     * The job of every PDF file task in flight, by attachment key: downloads are not cancelled by
+     * the next open, so several can run at once and both library resets have to stop them all.
+     */
     val activeOpenAttachmentJobs = HashMap<String, Job>()
     var lastRequestedFullSync: Boolean? = null
 
     /**
-     * Drops every pointer into the library for an account switch: the reader session, in-flight
-     * open/switch jobs, the prefetch (cancelled where it stands), pending pause writes, the
-     * selection and the failed-sync replay. The OneDrive browser label stays.
+     * Drops every pointer into the library for an account switch: the reader session, every
+     * in-flight PDF download (open or switch, foreground or left in the background), the prefetch
+     * (cancelled where it stands), pending pause writes, the selection and the failed-sync replay.
+     * The OneDrive browser label stays.
      */
     fun resetSelectionAndReaderSession() {
         val request = readerCoordinator.reset()
-        activePdfSwitchJob?.cancel()
-        activePdfSwitchJob = null
+        // No download may keep filling (or report on) rows that are about to go. Each one's
+        // transfer is stopped by key as well: cancelling the job asks it to stop, the key cancel
+        // also aborts a blocking read the coroutine cannot leave on its own.
+        val downloadKeys = activeOpenAttachmentJobs.keys.toSet() + setOfNotNull(request?.attachmentKey)
         activeOpenAttachmentJobs.values.forEach { it.cancel() }
         activeOpenAttachmentJobs.clear()
-        request?.let { cancelAttachmentDownload(it.attachmentKey) }
+        downloadKeys.forEach(cancelAttachmentDownload)
         // No offline-cache task may keep filling (or report on) a library that is about to go.
         activePrefetchJob?.cancel()
         activePrefetchJob = null
@@ -101,7 +108,6 @@ internal class LibraryUiPointers(
 
     /** The writers joined by "clear all data" are over for good: drop their handles. */
     fun forgetStoppedWriters() {
-        activePdfSwitchJob = null
         activePrefetchJob = null
         activeOpenAttachmentJobs.clear()
     }
