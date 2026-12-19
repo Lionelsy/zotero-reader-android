@@ -408,7 +408,10 @@ internal data class PdfSwitchIntent(
 /** What [PdfFileTaskCoordinator.requestOpen] did with a tap. */
 internal enum class PdfOpenRequest { REFINED, REBOUND, STARTED }
 
-/** Resolves the file of one attachment the way the task's launch entry demands (may download). */
+/**
+ * Resolves the file of one attachment (may download). [entry] says how a local copy that
+ * contradicts Zotero's checksum is treated: asked about, or passed over for OneDrive's.
+ */
 internal typealias PdfFileResolver =
     suspend (attachment: AttachmentEntity, entry: AttachmentResolutionEntry) -> Result<File>
 
@@ -425,14 +428,15 @@ internal interface PdfFileTaskHost {
 
     /**
      * Publishes the session of a reader open; false when the intent stopped being current, or a
-     * clear started, on the way.
+     * clear started, on the way. [landingPage] is read once the hops to the IO dispatcher are
+     * done, not before: a "定位" that arrives in the meantime is where the reader lands.
      */
     suspend fun publishOpen(
         request: ReaderRequestCoordinator.Request,
         intent: PdfOpenIntent,
         startedEpoch: Long,
         file: File,
-        landingPage: Int?
+        landingPage: () -> Int?
     ): Boolean
 
     /** Shows an open failure the way [PdfOpenIntent] asks: the copy-mismatch dialog, or a snackbar. */
@@ -490,6 +494,14 @@ internal interface PdfFileTaskHost {
  * task except an explicit [cancel]. The task that finishes while the intent is elsewhere settles
  * quietly (the file stays cached), and a tap on a PDF that is still downloading rebinds that task
  * instead of starting the download over. Main dispatcher only, like [ReaderRequestCoordinator].
+ *
+ * Every task gets its file the way a reader open does, so a local copy that contradicts Zotero's
+ * checksum comes back as a question for whoever is waiting. A reader switch never asks that
+ * question: handed it, the task takes OneDrive's copy instead. The download therefore means the
+ * same whoever started it, and either kind of intent may take it over without starting over.
+ *
+ * A result counts only while its task is still registered: one from a task that was stopped or
+ * replaced on purpose, or that outlived a wipe of the library, is dropped without a word.
  */
 internal class PdfFileTaskCoordinator(
     private val readerCoordinator: ReaderRequestCoordinator,
@@ -505,8 +517,6 @@ internal class PdfFileTaskCoordinator(
     private class Task(
         val attachment: AttachmentEntity,
         val startedEpoch: Long,
-        val entry: AttachmentResolutionEntry,
-        val landing: OpenLandingPage,
         /** Replaces [host]'s resolve (the copy-mismatch dialog's answers name their own source). */
         val resolver: PdfFileResolver? = null
     ) {
@@ -517,6 +527,9 @@ internal class PdfFileTaskCoordinator(
         var servedRequestId: Long = -1L
         var open: PdfOpenIntent? = null
         var switch: PdfSwitchIntent? = null
+
+        /** Where the reader lands when an open takes this file; a later "定位" moves it. */
+        var landing: OpenLandingPage = OpenLandingPage(null)
     }
 
     private val tasks = HashMap<String, Task>()
@@ -532,15 +545,12 @@ internal class PdfFileTaskCoordinator(
      */
     fun requestOpen(intent: PdfOpenIntent): PdfOpenRequest {
         val key = intent.attachment.key
-        readerCoordinator.inFlightFor(key)
-            ?.takeIf { it.kind == Kind.OPEN }
-            ?.let {
-                tasks[key]?.let { task ->
-                    task.landing.refine(intent.initialPage)
-                    task.open = intent
-                }
-                return PdfOpenRequest.REFINED
-            }
+        val task = tasks[key]
+        if (readerCoordinator.inFlightFor(key)?.kind == Kind.OPEN && task != null && task.job?.isActive == true) {
+            task.landing.refine(intent.initialPage)
+            task.open = intent
+            return PdfOpenRequest.REFINED
+        }
         return beginOpen(intent, resolver = null)
     }
 
@@ -560,16 +570,17 @@ internal class PdfFileTaskCoordinator(
         onNewIntent()
         val request = readerCoordinator.begin(Kind.OPEN, key)
         val task = tasks[key]
-        if (task != null && task.job?.isActive == true) {
+        if (task != null && canTakeAnIntent(task)) {
             task.servedRequestId = request.id
             task.open = intent
-            task.landing.refine(intent.initialPage)
+            // This tap says where the reader lands. A page named by an intent that is gone (a
+            // switch's page, an earlier locate) is not carried over.
+            task.landing = OpenLandingPage(intent.initialPage)
             return PdfOpenRequest.REBOUND
         }
         startTask(
             request = request,
             name = "pdf-open:$key",
-            entry = AttachmentResolutionEntry.PRIMARY_READER_OPEN,
             attachment = intent.attachment,
             open = intent,
             switch = null,
@@ -590,7 +601,7 @@ internal class PdfFileTaskCoordinator(
         onNewIntent()
         val request = readerCoordinator.begin(Kind.SWITCH, key)
         val task = tasks[key]
-        if (task != null && task.job?.isActive == true) {
+        if (task != null && canTakeAnIntent(task)) {
             task.servedRequestId = request.id
             task.switch = intent
             host.publishSwitchProgress(request, intent)
@@ -599,7 +610,6 @@ internal class PdfFileTaskCoordinator(
         startTask(
             request = request,
             name = "pdf-switch:$key",
-            entry = AttachmentResolutionEntry.IN_READER_SWITCH,
             attachment = intent.target,
             open = null,
             switch = intent,
@@ -620,6 +630,14 @@ internal class PdfFileTaskCoordinator(
         if (task == null || job == null || !job.isActive) {
             // No task of ours, but a prefetch or an external open may hold the key's transfer.
             host.cancelTask(null, attachmentKey)
+            // A switch waiting on such a transfer is over all the same, or it would keep blocking
+            // the next switch to the same PDF.
+            readerCoordinator.inFlightFor(attachmentKey)
+                ?.takeIf { it.kind == Kind.SWITCH }
+                ?.let { request ->
+                    host.clearSwitchProgress(request)
+                    readerCoordinator.finish(request)
+                }
             return false
         }
         tasks.remove(attachmentKey)
@@ -639,10 +657,13 @@ internal class PdfFileTaskCoordinator(
         readerCoordinator.reset()
     }
 
+    /** A task that may take an intent: still running, and not left over from before a wipe. */
+    private fun canTakeAnIntent(task: Task): Boolean =
+        task.job?.isActive == true && !isStaleEpoch(task.startedEpoch)
+
     private fun startTask(
         request: ReaderRequestCoordinator.Request,
         name: String,
-        entry: AttachmentResolutionEntry,
         attachment: AttachmentEntity,
         open: PdfOpenIntent?,
         switch: PdfSwitchIntent?,
@@ -652,13 +673,12 @@ internal class PdfFileTaskCoordinator(
         val task = Task(
             attachment = attachment,
             startedEpoch = clearEpoch(),
-            entry = entry,
-            landing = OpenLandingPage(initialPage),
             resolver = resolver
         )
         task.servedRequestId = request.id
         task.open = open
         task.switch = switch
+        task.landing = OpenLandingPage(initialPage)
         tasks[attachment.key] = task
         val job = launch(name, attachment.key) { runTask(task) }
         task.job = job
@@ -669,9 +689,9 @@ internal class PdfFileTaskCoordinator(
     private suspend fun runTask(task: Task) {
         try {
             val result = when {
-                task.resolver != null -> task.resolver.invoke(task.attachment, task.entry)
+                task.resolver != null -> task.resolver.invoke(task.attachment, AttachmentResolutionEntry.PRIMARY_READER_OPEN)
                 task.switch != null -> resolveForSwitch(task)
-                else -> host.resolve(task.attachment, task.entry)
+                else -> host.resolve(task.attachment, AttachmentResolutionEntry.PRIMARY_READER_OPEN)
             }
             deliver(task, result)
         } finally {
@@ -685,11 +705,14 @@ internal class PdfFileTaskCoordinator(
      * superseded on the way: the file is what matters, the intent is decided at delivery.
      */
     private suspend fun resolveForSwitch(task: Task): Result<File> {
-        val switch = task.switch ?: return host.resolve(task.attachment, task.entry)
+        val switch = task.switch
+            ?: return host.resolve(task.attachment, AttachmentResolutionEntry.PRIMARY_READER_OPEN)
         val latestTarget = host.latestAttachment(switch.target)
         host.reusableCachedFile(latestTarget)?.let { return Result.success(it) }
-        ownedIntent(task)?.let { request -> host.publishSwitchProgress(request, switch) }
-        return host.resolve(latestTarget, task.entry)
+        // The row read suspends: by now a later switch may own the task, and the overlay is its.
+        val waiting = task.switch ?: switch
+        ownedIntent(task)?.let { request -> host.publishSwitchProgress(request, waiting) }
+        return host.resolve(latestTarget, AttachmentResolutionEntry.PRIMARY_READER_OPEN)
     }
 
     /**
@@ -698,17 +721,22 @@ internal class PdfFileTaskCoordinator(
      * hops), so a delivery that lost its intent is tried once more before the result settles.
      */
     private suspend fun deliver(task: Task, result: Result<File>) {
+        if (!resultStillCounts(task)) return
         repeat(2) {
-            if (isStaleEpoch(task.startedEpoch)) return settleDetached(task, result)
             val focus = ownedIntent(task) ?: return settleDetached(task, result)
             val consumed = when (focus.kind) {
                 Kind.OPEN -> deliverOpen(task, focus, result)
                 Kind.SWITCH -> deliverSwitch(task, focus, result)
             }
             if (consumed) return
+            if (!resultStillCounts(task)) return
         }
         settleDetached(task, result)
     }
+
+    /** A stopped or replaced task says nothing, nor does a result that outlived a wipe. */
+    private fun resultStillCounts(task: Task): Boolean =
+        tasks[task.attachment.key] === task && !isStaleEpoch(task.startedEpoch)
 
     private suspend fun deliverOpen(
         task: Task,
@@ -722,9 +750,8 @@ internal class PdfFileTaskCoordinator(
                 request,
                 intent,
                 task.startedEpoch,
-                result.getOrThrow(),
-                task.landing.page
-            )
+                result.getOrThrow()
+            ) { task.landing.page }
             // A stopped download (the user's cancel, a cache wipe) reports nothing.
             error is CancellationException -> true
             else -> {
@@ -740,11 +767,25 @@ internal class PdfFileTaskCoordinator(
         result: Result<File>
     ): Boolean {
         val intent = task.switch ?: return false
-        val error = result.exceptionOrNull()
-        if (error == null) {
-            return host.commitSwitch(request, intent, task.startedEpoch, result.getOrThrow())
+        var outcome = result
+        if (outcome.exceptionOrNull() is LocalMirrorCopyMismatchException && task.resolver == null) {
+            // The task asked the checksum question because an open would have. The switch does
+            // not ask: it takes OneDrive's copy.
+            outcome = host.resolve(
+                host.latestAttachment(intent.target),
+                AttachmentResolutionEntry.IN_READER_SWITCH
+            )
         }
-        if (error is CancellationException) return true
+        val error = outcome.exceptionOrNull()
+        if (error == null) {
+            return host.commitSwitch(request, intent, task.startedEpoch, outcome.getOrThrow())
+        }
+        if (error is CancellationException) {
+            // Stopped from elsewhere than the overlay's own button (a cache wipe, this PDF's
+            // cache removed): the overlay goes with the switch all the same.
+            host.clearSwitchProgress(request)
+            return true
+        }
         // Only the switch that still owns the reader clears its own overlay and reports.
         afterSwitchDownloadReturns(
             isStaleEpoch = { isStaleEpoch(task.startedEpoch) },

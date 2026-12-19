@@ -1123,10 +1123,9 @@ internal class ReaderRequestCoordinator {
     fun currentRequest(): Request? = current
 
     /**
-     * The request still in flight for [attachmentKey], or null. A second request for that same
-     * attachment is the one already running, not a reason to abort it: beginning a new request
-     * cancels the download of the one it supersedes, and the download would start over from byte
-     * zero.
+     * The request still in flight for [attachmentKey], or null. A second tap on the PDF that has
+     * the intent keeps that request (it only refines where the reader lands); the download is not
+     * the request's to stop, see [PdfFileTaskCoordinator].
      */
     fun inFlightFor(attachmentKey: String): Request? =
         current?.takeIf { it.attachmentKey == attachmentKey }
@@ -2765,7 +2764,7 @@ class MainViewModel(
         attachment: AttachmentEntity,
         allPdfAttachments: List<AttachmentEntity>,
         file: File,
-        landingPage: Int?
+        landingPage: () -> Int?
     ): Boolean {
         val published = publishOpenedPdfSessionFlow(
             readerCoordinator = readerCoordinator,
@@ -2792,7 +2791,9 @@ class MainViewModel(
                     attachment = freshAttachment,
                     filePath = file.absolutePath,
                     alternateAttachments = refreshedAlternates,
-                    landingPage = landingPage,
+                    // Read here, after the IO hops: a "定位" that came in while the row was
+                    // being read is where the reader lands.
+                    landingPage = landingPage(),
                     showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
                 )
             }
@@ -2822,7 +2823,7 @@ class MainViewModel(
             intent: PdfOpenIntent,
             startedEpoch: Long,
             file: File,
-            landingPage: Int?
+            landingPage: () -> Int?
         ): Boolean = publishOpenedPdfSession(
             request = request,
             startedEpoch = startedEpoch,
