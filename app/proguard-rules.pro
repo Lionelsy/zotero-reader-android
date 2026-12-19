@@ -29,3 +29,11 @@
 -keep class * extends androidx.room.RoomDatabase
 -keep @androidx.room.Entity class *
 -dontwarn androidx.room.paging.**
+
+# Tink 1.8.0 references Error Prone annotations that are compile-time only.
+-dontwarn com.google.errorprone.annotations.**
+
+# SecretFailureClassifier matches these exception names at runtime, and crash
+# breadcrumbs record the exception class name.
+-keep class io.github.lionelsy.zoteroreader.data.prefs.SecretContainerCorruptedException
+-keep class com.google.crypto.tink.shaded.protobuf.InvalidProtocolBufferException

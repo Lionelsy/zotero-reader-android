@@ -97,7 +97,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             if (releaseSigningConfigured) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -109,7 +110,22 @@ android {
         debug {
             isMinifyEnabled = false
         }
+        // Debug-signed, debuggable build with release-style shrinking and R8, used by smoke runs.
+        create("minifiedDebug") {
+            initWith(getByName("debug"))
+            isDebuggable = true
+            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
     }
+
+    // -PminifiedSmoke runs instrumentation tests against the minified debug variant.
+    testBuildType = if (project.hasProperty("minifiedSmoke")) "minifiedDebug" else "debug"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
