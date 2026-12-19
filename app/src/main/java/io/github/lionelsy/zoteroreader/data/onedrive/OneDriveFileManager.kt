@@ -4049,7 +4049,8 @@ class OneDriveFileManager internal constructor(
 
             awaitDownloadSlot(operation, handle, safeKey)
             slotTaken = true
-            // The queue may have handed over the slot after the cancel landed.
+            // The queue may have handed over the slot after the cancel landed, and a slot that
+            // was free from the start says nothing about a cancel either.
             ensureOperationActive(operation, safeKey)
 
             var accessToken = authService.getValidAccessToken().getOrElse { err ->
@@ -4539,14 +4540,14 @@ class OneDriveFileManager internal constructor(
      * Takes one of the [maxConcurrentDownloads] transfer slots. While every slot is taken the
      * download is queued: it keeps its `Downloading` state, says so through a
      * [DownloadWaitReason.QUEUED] notice, and wakes on the next release. A cancel is honoured
-     * during the whole wait and is looked at again once a slot is in hand, so a queued download
-     * never starts for a user who already stopped it, not even when the slot is freed in the same
-     * instant the cancel lands (the release wakes the waiter straight into a successful attempt).
+     * during the whole wait. Whether the slot arrived before or after the cancel landed is for
+     * the caller to look at the moment this returns: a release wakes a cancelled waiter straight
+     * into a successful attempt, and that slot goes back unused.
      *
      * The permit is only ever taken by the non-suspending [Semaphore.tryAcquire]: wrapping a
      * suspending `acquire()` in a timeout could lose a permit that was granted in the same
      * instant the timeout fired, and a lost slot would shrink the limit for the rest of the
-     * process. A permit taken for a download that was cancelled in that instant goes straight back.
+     * process.
      */
     private suspend fun awaitDownloadSlot(
         operation: ActiveOperation,
@@ -4569,16 +4570,7 @@ class OneDriveFileManager internal constructor(
                 // attempt and this read would otherwise be noticed only on the next slice.
                 val releasesSeen = slotReleased.value
                 currentCoroutineContext().ensureActive()
-                if (downloadSlots.tryAcquire()) {
-                    // Looked at again with the slot in hand. A cancel that landed in the same
-                    // instant the slot was freed is noticed here and nowhere else: the release
-                    // wakes the waiter straight into a successful attempt.
-                    if (handle.isCancelled || operation.isCancelled) {
-                        releaseDownloadSlot()
-                        throw DownloadCancelledException(safeKey)
-                    }
-                    return
-                }
+                if (downloadSlots.tryAcquire()) return
                 if (handle.isCancelled || operation.isCancelled) {
                     throw DownloadCancelledException(safeKey)
                 }
