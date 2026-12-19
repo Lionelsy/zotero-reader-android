@@ -1,7 +1,14 @@
 package io.github.lionelsy.zoteroreader.data.prefs
 
+import io.github.lionelsy.zoteroreader.BuildConfig
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.util.AndroidPerfTraceBackend
+import io.github.lionelsy.zoteroreader.util.PerfTraceBackend
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import io.github.lionelsy.zoteroreader.util.traceWith
+
+/** Independent trace section for credential-store readiness, including migration and retries. */
+internal const val KEYSTORE_READY_TRACE = "keystore.ready"
 
 /**
  * Result of the startup orchestration: the active store and what Settings needs to describe a
@@ -33,6 +40,8 @@ internal data class SecretStoreStartupResult(
  *
  * Every wait is bounded by [delaysMs] through [SecretInitRetry]; non-fatal diagnostics go through
  * [recordNonFatal] with sanitized throwables that carry only a fixed message and an exception type.
+ * The whole startup is traced in [KEYSTORE_READY_TRACE] so Keystore initialization, migration and
+ * retries are timed separately from general preference loading.
  */
 internal class SecretStoreStartup(
     private val strings: AppStrings,
@@ -51,7 +60,16 @@ internal class SecretStoreStartup(
     }
 ) {
 
-    fun start(): SecretStoreStartupResult {
+    fun start(): SecretStoreStartupResult =
+        startWithTrace(BuildConfig.DEBUG, AndroidPerfTraceBackend)
+
+    internal fun startWithTrace(
+        isDebugBuild: Boolean,
+        backend: PerfTraceBackend
+    ): SecretStoreStartupResult =
+        traceWith(KEYSTORE_READY_TRACE, isDebugBuild, backend) { startInternal() }
+
+    private fun startInternal(): SecretStoreStartupResult {
         val retryReporter: (Throwable) -> Unit = { error ->
             recordNonFatal("secret_container_wipe_retry", sanitized(error))
         }

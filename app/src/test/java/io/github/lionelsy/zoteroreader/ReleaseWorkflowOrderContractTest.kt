@@ -24,6 +24,7 @@ class ReleaseWorkflowOrderContractTest {
     private companion object {
         const val GATE = "Verify NOTICE dependency list and embedded OkHttp PSL NOTICE"
         const val APK_UPLOAD = "Upload unsigned release APK and license materials"
+        const val MAPPING_UPLOAD = "Upload release mapping"
         val REPORT_UPLOADS = listOf("Upload unit test reports", "Upload lint reports")
     }
 
@@ -92,6 +93,38 @@ class ReleaseWorkflowOrderContractTest {
         )
         assertTrue(upload.contains("path: release-materials/"))
         assertTrue(upload.contains("if-no-files-found: error"))
+    }
+
+    @Test
+    fun theReleaseMappingIsUploadedSeparatelyAfterTheLicenseGate() {
+        val workflow = workflow()
+        val gate = position(workflow, GATE)
+        val mapping = position(workflow, MAPPING_UPLOAD)
+        assertTrue(
+            "the R8 mapping must only be archived after the license gate passed",
+            gate < mapping
+        )
+        val upload = step(workflow, MAPPING_UPLOAD)
+        assertNull(
+            "the mapping upload must carry no condition: the default is what keeps a build " +
+                "that failed the gate from leaving a mapping artifact behind",
+            conditional(upload)
+        )
+        assertTrue(upload.contains("name: zoterood-release-mapping"))
+        assertTrue(upload.contains("path: app/build/outputs/mapping/release/mapping.txt"))
+        assertTrue(upload.contains("if-no-files-found: error"))
+        assertFalse(
+            "the mapping must stay out of the staged release materials",
+            upload.contains("release-materials/")
+        )
+        assertFalse(
+            "the APK upload hands over release materials only, never the mapping",
+            step(workflow, APK_UPLOAD).contains("mapping")
+        )
+        assertFalse(
+            "the staging step must not copy the mapping into release-materials",
+            step(workflow, "Verify license packaging and stage release materials").contains("mapping")
+        )
     }
 
     @Test

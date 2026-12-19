@@ -13,6 +13,8 @@ import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeySaveOutcome
 import io.github.lionelsy.zoteroreader.domain.ZoteroSyncService
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import io.github.lionelsy.zoteroreader.util.perfTrace
+import io.github.lionelsy.zoteroreader.util.perfTraceSuspend
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -750,15 +752,17 @@ class ZoteroSyncRepository internal constructor(
                 // Batch payload + derived data (FTS rows, attachment flags) commit in ONE
                 // transaction, so the checkpoint written right after can never run ahead of
                 // the data it vouches for.
-                val invalidatedPaths = libraryDao.persistSyncBatchAndMaintainDerivedState(
-                    items = batch.items,
-                    itemKeysForRelations = batch.itemKeysForRelations,
-                    collectionRefs = batch.collectionRefs,
-                    tags = batch.tags,
-                    attachments = batch.attachments,
-                    notes = batch.notes,
-                    annotations = batch.annotations
-                )
+                val invalidatedPaths = perfTraceSuspend("sync.persist_batch") {
+                    libraryDao.persistSyncBatchAndMaintainDerivedState(
+                        items = batch.items,
+                        itemKeysForRelations = batch.itemKeysForRelations,
+                        collectionRefs = batch.collectionRefs,
+                        tags = batch.tags,
+                        attachments = batch.attachments,
+                        notes = batch.notes,
+                        annotations = batch.annotations
+                    )
+                }
                 if (invalidatedPaths.isNotEmpty()) {
                     runCatching { onInvalidateCachedFiles?.invoke(invalidatedPaths) }
                 }
@@ -791,7 +795,7 @@ class ZoteroSyncRepository internal constructor(
             if (forceFullSync) {
                 emitRunProgress(run, SyncStage.REBUILDING_INDEX, strings[R.string.data_zotero_sync_rebuilding_index])
                 libraryDao.refreshAllItemAttachmentFlags()
-                libraryDao.rebuildFtsIndex()
+                perfTraceSuspend("sync.rebuild_fts") { libraryDao.rebuildFtsIndex() }
             }
 
             // 5. Final commit: only a completed run updates "last successful sync".
@@ -1421,7 +1425,7 @@ class ZoteroSyncRepository internal constructor(
             )
         }
         val body = readSuccessfulBodyOrThrow(response)
-        return ZoteroJsonParser.parseItemsBatch(body)
+        return perfTrace("sync.parse_items") { ZoteroJsonParser.parseItemsBatch(body) }
     }
 
     /**
@@ -1458,18 +1462,20 @@ class ZoteroSyncRepository internal constructor(
             }
             val total = response.totalResults()
             val body = readSuccessfulBodyOrThrow(response)
-            val parsed = ZoteroJsonParser.parseItemsBatch(body)
+            val parsed = perfTrace("sync.parse_items") { ZoteroJsonParser.parseItemsBatch(body) }
             if (parsed.rawCount == 0) break
 
-            val invalidatedPaths = libraryDao.persistSyncBatchAndMaintainDerivedState(
-                items = parsed.items,
-                itemKeysForRelations = parsed.itemKeysForRelations,
-                collectionRefs = parsed.collectionRefs,
-                tags = parsed.tags,
-                attachments = parsed.attachments,
-                notes = parsed.notes,
-                annotations = parsed.annotations
-            )
+            val invalidatedPaths = perfTraceSuspend("sync.persist_batch") {
+                libraryDao.persistSyncBatchAndMaintainDerivedState(
+                    items = parsed.items,
+                    itemKeysForRelations = parsed.itemKeysForRelations,
+                    collectionRefs = parsed.collectionRefs,
+                    tags = parsed.tags,
+                    attachments = parsed.attachments,
+                    notes = parsed.notes,
+                    annotations = parsed.annotations
+                )
+            }
             if (invalidatedPaths.isNotEmpty()) {
                 runCatching { onInvalidateCachedFiles?.invoke(invalidatedPaths) }
             }
@@ -1732,7 +1738,9 @@ class ZoteroSyncRepository internal constructor(
         response: Response<ResponseBody>
     ): String {
         if (response.isSuccessful) {
-            return response.body()?.use { it.string() }.orEmpty()
+            return perfTrace("sync.read_body") {
+                response.body()?.use { it.string() }.orEmpty()
+            }
         }
         val code = response.code()
         response.errorBody()?.close()

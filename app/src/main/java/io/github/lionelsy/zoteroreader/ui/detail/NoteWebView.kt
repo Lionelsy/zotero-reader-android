@@ -88,6 +88,7 @@ import io.github.lionelsy.zoteroreader.ui.theme.resolveNotePalette
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import io.github.lionelsy.zoteroreader.util.perfTrace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
@@ -349,7 +350,9 @@ fun NoteWebView(
                     runCatching { CookieManager.getInstance().setAcceptCookie(false) }
 
                     val holder = NoteWebViewHolder()
-                    val webView = if (isCompactPreview) PreviewOnlyWebView(context) else WebView(context)
+                    val webView = perfTrace("note.webview_create") {
+                        if (isCompactPreview) PreviewOnlyWebView(context) else WebView(context)
+                    }
                     webView.apply {
                         tag = holder
                         if (isCompactPreview) {

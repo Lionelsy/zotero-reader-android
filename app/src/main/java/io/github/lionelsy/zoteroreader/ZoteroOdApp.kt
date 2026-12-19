@@ -40,8 +40,10 @@ import io.github.lionelsy.zoteroreader.sync.releaseAllPersistedSafPermissions
 import io.github.lionelsy.zoteroreader.sync.runClearAllWipe
 import io.github.lionelsy.zoteroreader.sync.startClearAllOnProcessStart
 import io.github.lionelsy.zoteroreader.ui.launchOrphanPartSweep
+import io.github.lionelsy.zoteroreader.ui.tracedPrefsLazy
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import io.github.lionelsy.zoteroreader.util.perfTrace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -104,12 +106,14 @@ class ZoteroOdApplication : Application(), AppDependencies {
         SafeCrashRecorder.install(this) { currentCrashSanitizerSecrets(prefsDelegate) }
         SafeCrashRecorder.leaveBreadcrumb("app_onCreate")
         super.onCreate()
-        // Nothing heavy on the main thread: prefs/SQLite/network/WebView warm-up all happen on an
-        // IO scope, so the first frame is not blocked by Keystore, schema migration or TLS setup.
-        warmUpCriticalDependencies()
-        // Touching the property is the point: a clear all that an earlier process did not finish
-        // is resumed here, before any screen exists that could start something the wipe must stop.
-        clearAllData
+        perfTrace("app.onCreate") {
+            // Nothing heavy on the main thread: prefs/SQLite/network/WebView warm-up all happen on an
+            // IO scope, so the first frame is not blocked by Keystore, schema migration or TLS setup.
+            warmUpCriticalDependencies()
+            // Touching the property is the point: a clear all that an earlier process did not finish
+            // is resumed here, before any screen exists that could start something the wipe must stop.
+            clearAllData
+        }
     }
 
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -191,12 +195,17 @@ class ZoteroOdApplication : Application(), AppDependencies {
      */
     private fun warmUpCriticalDependencies() {
         startupScope.launch {
+            // tracedPrefsLazy records the entry under app.warmup.prefs whichever coroutine (or
+            // later caller) forces the lazy first, so a concurrent path cannot move Keystore
+            // initialization outside the trace.
             runCatching { prefs }
                 .onFailure { SafeCrashRecorder.recordNonFatal("warmup_prefs", it) }
         }
         startupScope.launch {
-            runCatching { database.openHelper.writableDatabase }
-                .onFailure { SafeCrashRecorder.recordNonFatal("warmup_database", it) }
+            perfTrace("app.warmup.database") {
+                runCatching { database.openHelper.writableDatabase }
+                    .onFailure { SafeCrashRecorder.recordNonFatal("warmup_database", it) }
+            }
             // Only after the database is open (and its schema migration has run) can the derived
             // index be rebuilt from the creator arrays. `runOnce` keeps it to one background pass
             // and leaves the marker unset if the rebuild fails, so the next launch retries.
@@ -290,8 +299,9 @@ class ZoteroOdApplication : Application(), AppDependencies {
     }
 
     // Named so the crash recorder's provider can ask whether it is safe to read yet without
-    // forcing the initialization that may be recording the failure it is part of.
-    private val prefsDelegate = lazy { AppPreferences(this, strings) }
+    // forcing the initialization that may be recording the failure it is part of. The lazy
+    // initializer is traced so the first access, from whichever startup path, covers full init.
+    private val prefsDelegate = tracedPrefsLazy { AppPreferences(this, strings) }
 
     override val prefs: AppPreferences by prefsDelegate
 

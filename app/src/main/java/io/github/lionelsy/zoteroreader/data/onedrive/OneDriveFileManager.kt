@@ -26,6 +26,7 @@ import io.github.lionelsy.zoteroreader.domain.isValidNoteImageAttachmentKey
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.SafeUserMessageException
 import io.github.lionelsy.zoteroreader.util.SecretRedactor
+import io.github.lionelsy.zoteroreader.util.perfTrace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -2645,63 +2646,66 @@ class OneDriveFileManager internal constructor(
             treeUriString: String,
             operation: ActiveOperation?
         ): SafMirrorDocument? {
-            ensureOperationActive(operation, safeKey)
-            val context = appContext ?: return null
-            val resolver = context.contentResolver
-            val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull() ?: return null
-            val hasPersistedRead = runCatching {
-                resolver.persistedUriPermissions.any { it.uri == treeUri && it.isReadPermission }
-            }.getOrDefault(false)
-            if (!hasPersistedRead) {
-                Log.w(TAG, "SAF read permission for local mirror tree is missing or revoked")
-                throw LocalMirrorPermissionRevokedException(formatSafTreeLabel(treeUri, strings), strings)
-            }
+            return perfTrace("onedrive.saf_select") {
+                ensureOperationActive(operation, safeKey)
+                val context = appContext ?: return@perfTrace null
+                val resolver = context.contentResolver
+                val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull()
+                    ?: return@perfTrace null
+                val hasPersistedRead = runCatching {
+                    resolver.persistedUriPermissions.any { it.uri == treeUri && it.isReadPermission }
+                }.getOrDefault(false)
+                if (!hasPersistedRead) {
+                    Log.w(TAG, "SAF read permission for local mirror tree is missing or revoked")
+                    throw LocalMirrorPermissionRevokedException(formatSafTreeLabel(treeUri, strings), strings)
+                }
 
-            val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
-            if (rootDocId == null) {
-                throw LocalMirrorUnavailableException(formatSafTreeLabel(treeUri, strings), strings)
-            }
-            // The persisted grant can outlive the provider/tree. Report that as an unavailable local
-            // source instead of a generic "file not found" later in the caller.
-            val rootReachable = runCatching {
-                val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
-                resolver.query(
-                    rootUri,
-                    arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
-                    null,
-                    null,
-                    null
-                )?.use { cursor -> cursor.moveToFirst() } ?: false
-            }.getOrDefault(false)
-            if (!rootReachable) {
-                Log.w(TAG, "SAF local mirror tree root is not queryable while resolving an attachment")
-                throw LocalMirrorUnavailableException(formatSafTreeLabel(treeUri, strings), strings)
-            }
-            val keyDirDoc = querySafChildren(context, treeUri, rootDocId).firstOrNull { child ->
-                child.mimeType == DocumentsContract.Document.MIME_TYPE_DIR &&
-                    child.displayName == safeKey
-            } ?: return null
+                val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+                if (rootDocId == null) {
+                    throw LocalMirrorUnavailableException(formatSafTreeLabel(treeUri, strings), strings)
+                }
+                // The persisted grant can outlive the provider/tree. Report that as an unavailable local
+                // source instead of a generic "file not found" later in the caller.
+                val rootReachable = runCatching {
+                    val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+                    resolver.query(
+                        rootUri,
+                        arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor -> cursor.moveToFirst() } ?: false
+                }.getOrDefault(false)
+                if (!rootReachable) {
+                    Log.w(TAG, "SAF local mirror tree root is not queryable while resolving an attachment")
+                    throw LocalMirrorUnavailableException(formatSafTreeLabel(treeUri, strings), strings)
+                }
+                val keyDirDoc = querySafChildren(context, treeUri, rootDocId).firstOrNull { child ->
+                    child.mimeType == DocumentsContract.Document.MIME_TYPE_DIR &&
+                        child.displayName == safeKey
+                } ?: return@perfTrace null
 
-            // Eligibility (folders, hidden dot-files, blank names, zero-byte files) is enforced by
-            // the shared AttachmentNameMatcher, exactly as for Graph `/children`.
-            val children = querySafChildren(context, treeUri, keyDirDoc.docId)
-            if (children.isEmpty()) return null
+                // Eligibility (folders, hidden dot-files, blank names, zero-byte files) is enforced by
+                // the shared AttachmentNameMatcher, exactly as for Graph `/children`.
+                val children = querySafChildren(context, treeUri, keyDirDoc.docId)
+                if (children.isEmpty()) return@perfTrace null
 
-            val matchedDoc = when (val selection = selectBestSafChildOutcome(children, attachment)) {
-                is SafeChildSelection.Selected -> selection.child
-                is SafeChildSelection.NoMatch -> throw LocalMirrorMatchException(
-                    reason = selection.reason,
-                    candidateNames = selection.candidateNames,
-                    isPdf = attachment.isPdf(),
-                    strings = strings
+                val matchedDoc = when (val selection = selectBestSafChildOutcome(children, attachment)) {
+                    is SafeChildSelection.Selected -> selection.child
+                    is SafeChildSelection.NoMatch -> throw LocalMirrorMatchException(
+                        reason = selection.reason,
+                        candidateNames = selection.candidateNames,
+                        isPdf = attachment.isPdf(),
+                        strings = strings
+                    )
+                }
+                SafMirrorDocument(
+                    docId = matchedDoc.docId,
+                    displayName = matchedDoc.displayName,
+                    sizeBytes = matchedDoc.sizeBytes,
+                    lastModified = matchedDoc.lastModified
                 )
             }
-            return SafMirrorDocument(
-                docId = matchedDoc.docId,
-                displayName = matchedDoc.displayName,
-                sizeBytes = matchedDoc.sizeBytes,
-                lastModified = matchedDoc.lastModified
-            )
         }
 
         override fun openStream(treeUriString: String, document: SafMirrorDocument): InputStream {
@@ -3814,26 +3818,28 @@ class OneDriveFileManager internal constructor(
         operation: ActiveOperation?,
         safeKey: String?
     ): String? = withContext(ioDispatcher) {
-        try {
-            onDigestReadStarted?.invoke(file)
-            val digest = MessageDigest.getInstance("MD5")
-            val buffer = ByteArray(16 * 1024)
-            FileInputStream(file).use { input ->
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    if (operation != null && safeKey != null) {
-                        ensureOperationActive(operation, safeKey)
+        perfTrace("onedrive.md5") {
+            try {
+                onDigestReadStarted?.invoke(file)
+                val digest = MessageDigest.getInstance("MD5")
+                val buffer = ByteArray(16 * 1024)
+                FileInputStream(file).use { input ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        if (operation != null && safeKey != null) {
+                            ensureOperationActive(operation, safeKey)
+                        }
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        if (read > 0) digest.update(buffer, 0, read)
                     }
-                    val read = input.read(buffer)
-                    if (read == -1) break
-                    if (read > 0) digest.update(buffer, 0, read)
                 }
+                digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xFF) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
             }
-            digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xFF) }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            null
         }
     }
 

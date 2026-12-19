@@ -65,16 +65,26 @@ bash docker-build.sh :app:testDebugUnitTest :app:lintRelease :app:assembleReleas
 
 第二条是完整门。没有 `keystore.properties` 时产物是 `app/build/outputs/apk/release/app-release-unsigned.apk`，未签名，不能安装、不能分发，只能作为签名演练的输入；有该文件且四键齐全、`storeFile` 指向的仓库外文件存在时，`docker-build.sh` 会只读挂载 keystore 所在目录并启用 Gradle 签名，产物是 `app-release.apk`（§5.3 第 6 条）；键不齐或 `storeFile` 缺失仍在配置阶段失败，不会回退到未签名包。构建后现场核对 `output-metadata.json` 的 `versionCode`、`versionName`、`applicationId` 与 `version.properties`、`app/build.gradle.kts` 一致；未签名包可以用 `unzip -l <apk> | grep -E 'META-INF/.*(RSA|DSA|EC|SF)$'` 无输出、`tail -c 4096 <apk> | strings | grep -c 'APK Sig Block 42'` 为 0 来确认。
 
+release 构建类型开启 R8 minify 与资源压缩（`isMinifyEnabled = true`、`isShrinkResources = true`，规则为 `proguard-android-optimize.txt` 与 `app/proguard-rules.pro`），并产出 `app/build/outputs/mapping/release/mapping.txt`。`mapping.txt` 用于还原混淆后的堆栈，必须与对应 APK 一起长期归档，不能作为 Release 资产，也不能进入 `release-materials/`。
+
+`minifiedDebug` 是只用于本地模拟器冒烟的压缩调试变体：沿用 debug 签名且 `isDebuggable = true`，开启 R8 minify 与资源压缩，使用 `proguard-android-optimize.txt` 与 `app/proguard-rules.pro`。androidTest APK 与 app APK 共享运行时库而不自带副本，R8 对 app 裁剪会移除测试运行器与测试代码直接调用的库 API，因此该变体额外使用只含冒烟所需保留规则的 `app/minified-debug-app-rules.pro`（release 不用此文件），androidTest APK 使用 `app/minified-debug-test-rules.pro`。默认 `testBuildType` 仍是 `debug`，传 `-PminifiedSmoke` 时切到 `minifiedDebug`：
+
+```bash
+bash docker-build.sh :app:assembleMinifiedDebug :app:assembleMinifiedDebugAndroidTest -PminifiedSmoke
+```
+
+产物是 `app/build/outputs/apk/minifiedDebug/app-minifiedDebug.apk` 与 `app/build/outputs/apk/androidTest/minifiedDebug/app-minifiedDebug-androidTest.apk`。它只用于在模拟器上做压缩包的仪器测试冒烟，不得作为发布包，也不能替代 release 真机验证。压缩包的 Compose UI 套件在 AGP 8.7.3 下会依赖大量被 R8 裁掉的 Compose 运行时方法，不适合作为冒烟门槛；本地冒烟在模拟器 `zoterood_shots`（`-wipe-data`）上以 `zh-CN` 与 `en` 各运行 13 个不含 Compose 的仪器测试类共 42 项，完整 150 项仪器测试只在默认 `debug` 变体上双语执行。
+
 冻结候选前必须：工作区干净（`git status --porcelain` 为空），没有构建产物或 APK 入库，仓库里没有 keystore 或口令文件，全树没有硬编码凭据，测试没有被 `@Ignore` 或删除，暂存集里没有二进制。记录里写实际构建的提交（`git rev-parse HEAD`）和产物 SHA-256。候选之后如果只提交了文档，HEAD 与 APK 自报的 revision（`META-INF/version-control-info.textproto`）会不同，但 `app/` 树不变；记录要写明 APK 来自哪一个提交。构建失败时不得靠改版本号、删测试或放宽 lint 来“变绿”，失败原样记录并交维护者。
 
 ### 4.3 产物归档
 `dist/` 是本地目录（已 gitignore），不进入版本库。往 `dist/` 暂存任何产物时，在同目录维护 `MANIFEST.md`，逐个登记文件名、大小、SHA-256、`versionName`/`versionCode`、`applicationId`、来源提交与生成命令；从 `app/build/` 复制来的文件要注明是否与源文件逐字节一致（`cmp`）。未签名构建的暂存只用于签名演练，文件名带 `-unsigned` 或 `-rehearsal`，不得上传 Release。正式资产的目录与校验和按 §8.2 生成：`SHA256SUMS.txt` 必须按最终资产名在暂存目录内生成，`gh release create` 按 basename 上传，直接用仓库内相对路径生成会让下载后的 `shasum -c` 找不到文件。旧产物移走时清单与 `SHA256SUMS` 同步作废。
 
 ### 4.4 CI 的 release 工作流
-`release.yml` 在 `v*` tag 或手动触发时运行，环境是 `ubuntu-latest`、JDK 17、API 35 + Build Tools 35.0.0，构建命令与 §4.2 完整门一致。tag 触发时它先校验 tag 与 `versionName` 一致（手动触发会跳过，见 §3.1），再确认 `app/build/outputs/apk/release` 里恰好一个 APK 且以 `-unsigned.apk` 结尾，然后用 `cmp` 确认 `app/src/main/assets/licenses/` 的五个副本与仓库源文件逐字节一致，并从 APK 解包 `assets/licenses/` 的六个条目逐一比较；任一缺失或不同都失败。随后把未签名 APK、`LICENSE`、`NOTICE`、三份第三方文本和 `SHA256SUMS.txt` 暂存到 `release-materials/`，校验和覆盖暂存目录内除 `SHA256SUMS.txt` 自身外的全部资产文件，并运行 `scripts/license-check.sh --runner gradle`：把 `releaseRuntimeClasspath` 的坐标集合与 `NOTICE` §3.1/§3.2 双向比对，并把 APK 内 OkHttp 的 PSL NOTICE 与仓库副本逐字节比较。这道门禁排在 APK 上传之前，失败时没有 APK 产物可下载；测试与 lint 报告带 `always()`，成败都会上传。上传的是 workflow artifact `zoterood-release-unsigned-apk`（保留 14 天），不是 Release 资产。CI 不加载 keystore、不签名、不发布，`permissions: contents: read` 保证它不能创建 tag 或 Release。两个 workflow 中的全部 Actions 都按完整 commit SHA 固定，并在行尾注释保留对应版本号（`actions/checkout`、`actions/setup-java`、`android-actions/setup-android`、`actions/upload-artifact`），不依赖浮动 tag；只读权限与不签名、不发布的边界保持不变。
+`release.yml` 在 `v*` tag 或手动触发时运行，环境是 `ubuntu-latest`、JDK 17、API 35 + Build Tools 35.0.0，构建命令与 §4.2 完整门一致。tag 触发时它先校验 tag 与 `versionName` 一致（手动触发会跳过，见 §3.1），再确认 `app/build/outputs/apk/release` 里恰好一个 APK 且以 `-unsigned.apk` 结尾，然后用 `cmp` 确认 `app/src/main/assets/licenses/` 的五个副本与仓库源文件逐字节一致，并从 APK 解包 `assets/licenses/` 的六个条目逐一比较；任一缺失或不同都失败。随后把未签名 APK、`LICENSE`、`NOTICE`、三份第三方文本和 `SHA256SUMS.txt` 暂存到 `release-materials/`，校验和覆盖暂存目录内除 `SHA256SUMS.txt` 自身外的全部资产文件，并运行 `scripts/license-check.sh --runner gradle`：把 `releaseRuntimeClasspath` 的坐标集合与 `NOTICE` §3.1/§3.2 双向比对，并把 APK 内 OkHttp 的 PSL NOTICE 与仓库副本逐字节比较。这道门禁排在 APK 与 mapping 两类可下载产物之前：它失败时既没有可下载的 APK，也不会留下 mapping 产物。通过后先上传 workflow artifact `zoterood-release-unsigned-apk`（保留 14 天），再运行独立的 `Upload release mapping` 步骤，上传 artifact `zoterood-release-mapping`（路径 `app/build/outputs/mapping/release/mapping.txt`，`if-no-files-found: error`，保留 14 天）；两者都不是 Release 资产。mapping 上传步骤不带 `if`，只有 license gate 与 APK 上传等前面的步骤全部成功才会执行；`mapping.txt` 不进入 `release-materials/`、`SHA256SUMS.txt` 或 Release 资产。测试与 lint 报告仍带 `always()`，排在最后，成败都会上传。CI 只构建未签名 release，不构建 `minifiedDebug`；压缩调试变体只在本地模拟器冒烟（§4.2）。CI 不加载 keystore、不签名、不发布，`permissions: contents: read` 保证它不能创建 tag 或 Release。两个 workflow 中的全部 Actions 都按完整 commit SHA 固定，并在行尾注释保留对应版本号（`actions/checkout`、`actions/setup-java`、`android-actions/setup-android`、`actions/upload-artifact`），不依赖浮动 tag；只读权限与不签名、不发布的边界保持不变。
 
 ### 4.5 依赖巡检
-用完整的 `releaseRuntimeClasspath` 报告：`->` 取箭头后的版本，忽略 `(c)` 约束行，折叠 `(*)` 重复，KMP 根坐标与 `-android`/`-jvm` 变体都保留，按精确版本查 OSV `querybatch`，并带一个已知脆弱版本作正控制。最近一次完整清单是 115 个坐标，POM 许可均属 Apache-2.0 家族，OSV 查询 0 命中；0 命中只说明 OSV 索引没有匹配，不等于没有漏洞。debug/test/ksp/构建插件不在 release 运行时范围；NVD、Android Security Bulletin 和厂商公告没有覆盖；OSV 对 AndroidX 与 Google Maven 的覆盖也不完整。
+用完整的 `releaseRuntimeClasspath` 报告：`->` 取箭头后的版本，忽略 `(c)` 约束行，折叠 `(*)` 重复，KMP 根坐标与 `-android`/`-jvm` 变体都保留，按精确版本查 OSV `querybatch`，并带一个已知脆弱版本作正控制。最近一次完整清单是 115 个坐标，POM 许可均属 Apache-2.0 家族，OSV 查询 0 命中；0 命中只说明 OSV 索引没有匹配，不等于没有漏洞。debug/test/ksp/构建插件不在 release 运行时范围；NVD、Android Security Bulletin 和厂商公告没有覆盖；OSV 对 AndroidX 与 Google Maven 的覆盖也不完整。R8 与资源压缩只影响打包进 release APK 的类与资源，不改变 `releaseRuntimeClasspath` 的坐标集合，依赖巡检与 `NOTICE` §3.1/§3.2 的双向比对口径不变；`minifiedDebug` 只是本地冒烟变体，不属于 release 运行时依赖清单。
 
 **凭据存储依赖与迁移窗口**：活动凭据存储 `KeystoreSecretStore` 只使用 Android Keystore 与 Java 标准库（256 位 AES-GCM、随机 nonce、AAD 绑定版本与密钥代号），不使用 `androidx.security:security-crypto`、Tink 或 Gson 写入新凭据。`androidx.security:security-crypto:1.1.0-alpha06`（含它带入的 `com.google.crypto.tink:tink-android:1.8.0` 与 shaded protobuf、`com.google.code.gson:gson:2.8.9`）在本轮保留一个版本，仅作为旧容器 `zotero_od_secure_secrets.xml` 的只读迁移读取器；本轮不改 `app/build.gradle.kts` 依赖列表，不移除三个零引用依赖。依赖漏洞核查结论沿用上面的有界证据：`releaseRuntimeClasspath` 115 个坐标、POM 许可属 Apache-2.0 家族、OSV `querybatch` 0 命中并带已知脆弱版本正控制；本地可查证据未发现可复现 CVE，但 NVD、Android Security Bulletin 与厂商公告未覆盖，OSV 对 AndroidX 与 Google Maven 的覆盖不完整，0 命中不等于没有漏洞。`NOTICE` §7.6 仍把 security-crypto、Tink 与 Gson 列为分发前的安全复核项。后续版本移除该依赖、更新 `NOTICE` 与随包 `app/src/main/assets/licenses/NOTICE`、以及许可核对脚本的预期变更，都必须经维护者确认，并重跑依赖清单、POM 许可抓取、OSV 查询与 `scripts/license-check.sh`。
 
@@ -181,6 +191,8 @@ unzip -Z1 dist/zotero-reader-1.0.1.apk | grep '^assets/licenses/'
 
 期望：`apksigner` 显示正式证书 DN 与指纹以及 `Verifies`；`aapt` 显示 `package: name='io.github.lionelsy.zoteroreader' versionCode='2' versionName='1.0.1'`；`apkanalyzer` 输出 `false`；`zipalign` 退出码 0；`unzip` 列出 `assets/licenses/` 的六个文件：`LICENSE`、`NOTICE`、`MPL-2.0.txt`、`okhttp-publicsuffix-NOTICE.txt`、`protobuf-BSD-3-Clause.txt`、`INDEX.txt`。`apksigner` 可能把 v1 记为 `false` 而 v2/v3 为 `true`；`minSdk 26` 的实际安装路径是 v2/v3，v1 为 false 不代表不能安装。`zipalign -c -P 16` 只证明 zip 内未压缩条目的 16 KB 对齐，不等于 16 KB 页面设备兼容；还要看 ELF `PT_LOAD` 的 `p_align`、`extractNativeLibs=false`，并在 16 KB 设备上实际安装运行。
 
+R8 开启后 release 堆栈里的类名与方法名可能被混淆。发布候选必须从产出该 APK 的同一次 `assembleRelease`、同一构建提交归档 `app/build/outputs/mapping/release/mapping.txt`，与 `versionName`/`versionCode`、构建提交和正式 APK 的 SHA-256 一起本地长期保存，不得公开上传。CI 的 `zoterood-release-mapping` artifact 只保留 14 天，只供短期取回，长期归档由维护者离线完成。`mapping.txt` 不属于 7 个 Release 资产，不进入 `dist/release-materials/`、`SHA256SUMS.txt` 或 `gh release create` 参数；它只留在构建输出目录，不随 APK 打包。
+
 2. 解包核对，避免把不该有的东西发出去：权限集合与 `app/src/main/AndroidManifest.xml` 一致（`INTERNET`、前台服务、通知权限，没有存储、相机、位置等）；ABI 为 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`，每个 ABI 只有 `libandroidx.graphics.path.so`；`debuggable=false`；zipalign 通过；没有 keystore、mapping 或 androidTest APK。`kotlin-tooling-metadata.json`、`META-INF/version-control-info.textproto`（记录源码 revision，`local_root_path` 是占位符）、`DebugProbesKt.bin`、`assets/dexopt/baseline.prof`、`META-INF/*.version` 都是正常构建或库元数据，不是泄漏或 debug 标志。
 
 3. 按最终资产名暂存：把 APK、`LICENSE`、`NOTICE`、`third_party/licenses/` 下的三份文本复制到 `dist/release-materials/`，在该目录内用 `shasum -a 256` 生成 `SHA256SUMS.txt`（文件名不带目录前缀，否则下载后 `shasum -c` 找不到文件）。
@@ -231,6 +243,7 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 - [ ] 卸载重装：系统备份不恢复任何数据；重装后按引导重新配置，或用配置备份恢复凭据（勾选时还包括阅读进度）。
 - [ ] 升级覆盖：同包名、同证书、versionCode 递增的包 `install -r` 成功，§6.3 的种子数据逐字节保留。
 - [ ] 16 KB 页设备与 API 26–36：在 16 KB 设备上实际安装运行；API 26 最低版本能安装并启动，API 36 能完成同步与打开 PDF。
+- [ ] R8 压缩后的正式签名包：冷启动、同步、打开 PDF、笔记折叠/展开与设置页路径无崩溃；若出现混淆后的崩溃堆栈，确认能用该版本归档的 `mapping.txt` 还原类名与方法名。
 - [ ] 检查更新：只有点按钮才请求 GitHub；没有正式 Release 时显示“还没有正式发布”，有新版时打开浏览器而不是应用内下载。
 
 每条通过时记下机型、系统版本和候选包的版本号；没执行或没法核对的一律写“未验证”，不写通过。截图、日志和核对记录放在 `dist/release-evidence-<versionName>/`，本地保存，不入库。涉及数据库核对的条目只能用 debug 包执行，因为演练包 `debuggable=false`，不能用 `run-as`。
@@ -239,6 +252,7 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 
 - `1.1.0`（`8c91666`）已通过本机 Docker 门禁（JVM 187 套件 1603 条测试 0 失败、`lintRelease` 0 错误、`assembleRelease`）和模拟器 `zoterood_shots` 上的双语仪器测试（80 条在 `zh-CN` 与 `en` 下各 80/80）；已用仓库外正式 keystore 离线签名并通过 `apksigner`、`aapt`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release `v1.1.0` 已发布 7 个资产。维护者确认本轮不做真机验收，§9 各设备项未执行。
 - `release.yml` 有两次 tag 触发通过记录（`v1.0.1` 与 `v1.1.0`），tag 校验、许可打包校验、许可门禁与产物上传都通过；手动触发没有运行过。
+- **R8 与资源压缩（待发布）**：release 构建类型已开启 R8 minify 与资源压缩，但压缩后的 release 包尚未在真机上完成全功能回归；`release.yml` 的 `Upload release mapping` 步骤尚未在 GitHub Actions 上实际运行；`minifiedDebug` 压缩调试变体仅用于模拟器冒烟，不能替代 release 真机验证；`mapping.txt` 的长期归档由维护者离线完成。真机性能复测（详情页首条笔记事件日志、75 条笔记查询数与 WebView 创建数）未执行，模拟器结果不作为真机性能结论。
 - GitHub Release `v1.0.1` 仍是草稿，没有发布；`v1.1.0` 已发布；仓库是公开的。
 - Gradle 签名配置在 Docker 下的外部 keystore 只读挂载已实现（§5.3 第 6 条）：脚本生成的只读挂载参数由 JVM 行为测试用伪造 docker/git 覆盖，未在真实 Docker 引擎上用真实 keystore 执行签名构建，也未验证签名 APK；离线手工签名在 `1.0.1` 与 `1.1.0` 候选上执行过，但都只到 `apksigner verify` 为止，没有做同签名覆盖安装演练（§6.3）或 16 KB 页设备验证。
 - `buildToolsVersion = "35.0.0"` 与两个 workflow 的 Actions 完整 commit SHA 固定由静态契约测试校验；尚未在 GitHub Actions 上重新运行工作流，也没有重新构建复核 Build Tools 实际使用版本。

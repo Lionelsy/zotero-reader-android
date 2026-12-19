@@ -8,6 +8,7 @@ import android.util.LruCache
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import io.github.lionelsy.zoteroreader.util.perfTrace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -298,57 +299,59 @@ class PdfPageRenderer private constructor(
                 if (isClosed.get()) return@withContext null
                 bitmapCache.get(cacheKey)?.takeUnless { it.isRecycled }?.let { return@withContext it }
 
-                pdfRenderer.openPage(pageIndex).use { page ->
-                    val metrics = PdfPageMetrics(pageIndex, page.width, page.height)
-                    cacheMetrics(metrics)
+                perfTrace("pdf.render_page[page $pageIndex,tier ${tier.name}]") {
+                    pdfRenderer.openPage(pageIndex).use { page ->
+                        val metrics = PdfPageMetrics(pageIndex, page.width, page.height)
+                        cacheMetrics(metrics)
 
-                    val (targetWidth, targetHeight) = computeTargetBitmapSize(
-                        baseWidthPx = bucketedWidth,
-                        scaleMultiplier = tier.scaleMultiplier,
-                        aspectRatio = metrics.aspectRatio
-                    )
-
-                    // Re-check with the freshly probed aspect ratio: a neighbour tier may already
-                    // have produced exactly this size.
-                    findReusableCachedBitmap(pageIndex, targetWidth)?.let { return@withContext it }
-
-                    var rendered = renderToWhiteBitmap(page, targetWidth, targetHeight)
-                    var isFullResolution = rendered != null
-                    if (rendered == null) {
-                        // A page that scrolled away / a document that was switched must not spend
-                        // another full render or trim the cache the new page now depends on.
-                        val failureDecision = PdfRenderCachePolicy.decideAfterRenderFailure(
-                            currentCoroutineContext().isActive
+                        val (targetWidth, targetHeight) = computeTargetBitmapSize(
+                            baseWidthPx = bucketedWidth,
+                            scaleMultiplier = tier.scaleMultiplier,
+                            aspectRatio = metrics.aspectRatio
                         )
-                        if (failureDecision == PdfRenderFailureDecision.ABORT) {
-                            return@withContext null
+
+                        // Re-check with the freshly probed aspect ratio: a neighbour tier may already
+                        // have produced exactly this size.
+                        findReusableCachedBitmap(pageIndex, targetWidth)?.let { return@withContext it }
+
+                        var rendered = renderToWhiteBitmap(page, targetWidth, targetHeight)
+                        var isFullResolution = rendered != null
+                        if (rendered == null) {
+                            // A page that scrolled away / a document that was switched must not spend
+                            // another full render or trim the cache the new page now depends on.
+                            val failureDecision = PdfRenderCachePolicy.decideAfterRenderFailure(
+                                currentCoroutineContext().isActive
+                            )
+                            if (failureDecision == PdfRenderFailureDecision.ABORT) {
+                                return@withContext null
+                            }
+                            // OOM or render fallback: trim half of cache and retry at reduced resolution.
+                            bitmapCache.trimToSize(bitmapCache.maxSize() / 2)
+                            val fallbackW = (targetWidth * 0.6f).roundToInt().coerceAtLeast(MIN_BITMAP_SIDE_PX)
+                            val fallbackH = (targetHeight * 0.6f).roundToInt().coerceAtLeast(MIN_BITMAP_SIDE_PX)
+                            rendered = renderToWhiteBitmap(page, fallbackW, fallbackH)
+                            isFullResolution = false
                         }
-                        // OOM or render fallback: trim half of cache and retry at reduced resolution.
-                        bitmapCache.trimToSize(bitmapCache.maxSize() / 2)
-                        val fallbackW = (targetWidth * 0.6f).roundToInt().coerceAtLeast(MIN_BITMAP_SIDE_PX)
-                        val fallbackH = (targetHeight * 0.6f).roundToInt().coerceAtLeast(MIN_BITMAP_SIDE_PX)
-                        rendered = renderToWhiteBitmap(page, fallbackW, fallbackH)
-                        isFullResolution = false
-                    }
 
-                    val renderedBitmap = rendered
-                    if (renderedBitmap != null &&
-                        PdfRenderCachePolicy.shouldCacheRendered(
-                            isActive = currentCoroutineContext().isActive,
-                            isRecycled = renderedBitmap.isRecycled,
-                            isClosed = isClosed.get(),
-                            isFullResolution = isFullResolution
-                        )
-                    ) {
-                        // Cancellation is only observed when `withContext` resumes, so an old page
-                        // task can still get here after the reader switched pages/documents.
-                        // Inserting then would evict a bitmap the visible page is displaying.
-                        bitmapCache.put(cacheKey, renderedBitmap)
+                        val renderedBitmap = rendered
+                        if (renderedBitmap != null &&
+                            PdfRenderCachePolicy.shouldCacheRendered(
+                                isActive = currentCoroutineContext().isActive,
+                                isRecycled = renderedBitmap.isRecycled,
+                                isClosed = isClosed.get(),
+                                isFullResolution = isFullResolution
+                            )
+                        ) {
+                            // Cancellation is only observed when `withContext` resumes, so an old page
+                            // task can still get here after the reader switched pages/documents.
+                            // Inserting then would evict a bitmap the visible page is displaying.
+                            bitmapCache.put(cacheKey, renderedBitmap)
+                        }
+                        // A reduced-resolution rescue bitmap is returned for immediate display but is
+                        // deliberately NOT cached under the tier key, so a later attempt can retry at
+                        // full resolution instead of leaving that page permanently blurry.
+                        rendered?.takeUnless { it.isRecycled }
                     }
-                    // A reduced-resolution rescue bitmap is returned for immediate display but is
-                    // deliberately NOT cached under the tier key, so a later attempt can retry at
-                    // full resolution instead of leaving that page permanently blurry.
-                    rendered?.takeUnless { it.isRecycled }
                 }
             }
         } catch (ce: CancellationException) {
@@ -455,16 +458,18 @@ class PdfPageRenderer private constructor(
     ): Bitmap? {
         val safeWidth = width.coerceIn(MIN_BITMAP_SIDE_PX, MAX_BITMAP_DIMENSION_PX)
         val safeHeight = height.coerceIn(MIN_BITMAP_SIDE_PX, MAX_BITMAP_DIMENSION_PX)
-        return try {
-            val bitmap = Bitmap.createBitmap(safeWidth, safeHeight, Bitmap.Config.ARGB_8888)
-            // Crucial: PDFs frequently have transparent backgrounds; always paint opaque white first.
-            bitmap.eraseColor(Color.WHITE)
-            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            bitmap
-        } catch (_: OutOfMemoryError) {
-            null
-        } catch (_: Throwable) {
-            null
+        return perfTrace("pdf.render_bitmap[${safeWidth}x${safeHeight}]") {
+            try {
+                val bitmap = Bitmap.createBitmap(safeWidth, safeHeight, Bitmap.Config.ARGB_8888)
+                // Crucial: PDFs frequently have transparent backgrounds; always paint opaque white first.
+                bitmap.eraseColor(Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bitmap
+            } catch (_: OutOfMemoryError) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
         }
     }
 
