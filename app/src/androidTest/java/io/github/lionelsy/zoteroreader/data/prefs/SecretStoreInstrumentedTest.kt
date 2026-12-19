@@ -1049,11 +1049,11 @@ class SecretStoreInstrumentedTest {
         assertTrue(reader.artifactsPresent())
         assertFalse(reader.readableArtifactsPresent())
 
-        // .bak only, main XML and alias missing: residue, not readable, not a main container.
+        // .bak only, main XML and alias missing: recoverable source, not readable without alias.
         secretContainerBackupFile().writeBytes(xmlBefore)
         secretContainerFile().delete()
-        assertTrue("the .bak sibling is legacy residue", hasLegacyContainerFiles(context))
-        assertFalse("the .bak is not the main legacy container", reader.exists())
+        assertTrue("the .bak sibling is a legacy source", hasLegacyContainerFiles(context))
+        assertTrue("the .bak is a recoverable legacy source", reader.exists())
         assertTrue(legacySecretArtifactsPresent(context))
         assertFalse(legacySecretReadableContainerPresent(context))
         assertTrue(reader.artifactsPresent())
@@ -1573,16 +1573,21 @@ class SecretStoreInstrumentedTest {
         return File(context.noBackupFilesDir, container.name + ".tmp")
     }
 
+    private fun newSecretKeyAliases(): List<String> =
+        listOf(NEW_SECRET_KEY_ALIAS, "${NEW_SECRET_KEY_ALIAS}_rotation")
+
     private fun newSecretKeyAliasExists(): Boolean = runCatching {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        keyStore.containsAlias(NEW_SECRET_KEY_ALIAS)
+        newSecretKeyAliases().any { alias -> keyStore.containsAlias(alias) }
     }.getOrDefault(false)
 
     private fun deleteNewSecretKeyAlias() {
         runCatching {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (keyStore.containsAlias(NEW_SECRET_KEY_ALIAS)) {
-                keyStore.deleteEntry(NEW_SECRET_KEY_ALIAS)
+            newSecretKeyAliases().forEach { alias ->
+                if (keyStore.containsAlias(alias)) {
+                    keyStore.deleteEntry(alias)
+                }
             }
         }
     }

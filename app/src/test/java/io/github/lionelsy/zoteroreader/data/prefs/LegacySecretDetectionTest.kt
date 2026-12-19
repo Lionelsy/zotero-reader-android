@@ -29,8 +29,9 @@ import java.util.Enumeration
 
 /**
  * JVM behaviour of the production legacy-container detection helpers over a fake files context and
- * a fake AndroidKeyStore provider: `.bak`-only residue, alias-only residue, XML without the legacy
- * alias (unreadable) and XML with the alias (readable) must all be classified correctly without
+ * a fake AndroidKeyStore provider: a `.bak`-only recoverable source (readable when the old alias
+ * exists, an unreadable residue without it), alias-only residue, XML without the legacy alias
+ * (unreadable) and XML with the alias (readable) must all be classified correctly without
  * creating or deleting any legacy alias.
  */
 class LegacySecretDetectionTest {
@@ -98,16 +99,16 @@ class LegacySecretDetectionTest {
     }
 
     @Test
-    fun backupFileOnlyIsResidueButNotReadableInProductionDetection() {
+    fun backupFileOnlyIsALegacySourceButNotReadableWithoutAlias() {
         val root = tempFolder.newFolder("backup_only")
         writeFile(legacyBackupFile(root), "<map/>")
         val context = FakeFilesContext(root)
         val reader = AndroidLegacySecretContainerReader(context)
 
         assertTrue("the .bak sibling must count as legacy artifact", hasLegacyContainerFiles(context))
-        assertFalse("a .bak alone is not the main legacy container", reader.exists())
+        assertTrue("a .bak alone is a recoverable legacy source", reader.exists())
         assertTrue(legacySecretArtifactsPresent(context))
-        assertFalse(legacySecretReadableContainerPresent(context))
+        assertFalse("without the old alias nothing can be decrypted", legacySecretReadableContainerPresent(context))
         assertTrue(reader.artifactsPresent())
         assertFalse(reader.readableArtifactsPresent())
         assertTrue(FakeAndroidKeyStoreSpi.aliases.isEmpty())
@@ -166,7 +167,7 @@ class LegacySecretDetectionTest {
     }
 
     @Test
-    fun backupFileWithLegacyAliasIsStillNotReadableWithoutMainXml() {
+    fun backupFileWithLegacyAliasIsReadableWithoutMainXml() {
         val root = tempFolder.newFolder("backup_with_alias")
         writeFile(legacyBackupFile(root), "<map/>")
         addLegacyAlias()
@@ -174,14 +175,14 @@ class LegacySecretDetectionTest {
         val reader = AndroidLegacySecretContainerReader(context)
 
         assertTrue(hasLegacyContainerFiles(context))
-        assertFalse(reader.exists())
+        assertTrue("a .bak alone is a recoverable legacy source", reader.exists())
         assertTrue(legacySecretArtifactsPresent(context))
-        assertFalse(
-            "a .bak without the main XML is residue even when the old alias exists",
+        assertTrue(
+            "a .bak with the old alias can be restored and decrypted",
             legacySecretReadableContainerPresent(context)
         )
         assertTrue(reader.artifactsPresent())
-        assertFalse(reader.readableArtifactsPresent())
+        assertTrue(reader.readableArtifactsPresent())
     }
 
     @Test
@@ -241,6 +242,42 @@ class LegacySecretDetectionTest {
         )
         assertFalse(reader.readableArtifactsPresent())
         assertTrue("the path probe error still counts as an artifact", legacySecretArtifactsPresent(context))
+    }
+
+    @Test
+    fun backupFileOnlyWithLegacyAliasIsPrecheckedWithoutMutatingFiles() {
+        val root = tempFolder.newFolder("backup_precheck")
+        val keyset = "12300102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" +
+            "202122232425262728292a2b2c2d2e2f301a4208959aef3a123b0a30747970652e676f6f676c65" +
+            "617069732e636f6d2f676f6f676c652e63727970746f2e74696e6b2e41657347636d4b657910" +
+            "0118959aef3a2001"
+        val xml = "<map>" +
+            "<string name=\"__androidx_security_crypto_encrypted_prefs_key_keyset__\">$keyset</string>" +
+            "<string name=\"__androidx_security_crypto_encrypted_prefs_value_keyset__\">$keyset</string>" +
+            "</map>"
+        val backup = legacyBackupFile(root)
+        writeFile(backup, xml)
+        addLegacyAlias()
+        val context = FakeFilesContext(root)
+        val reader = AndroidLegacySecretContainerReader(context)
+
+        val error = try {
+            reader.readKnownEntries()
+            null
+        } catch (t: Throwable) {
+            t
+        }
+
+        assertTrue(
+            "valid .bak XML must pass the precheck and reach the key lookup: $error",
+            error is java.security.UnrecoverableKeyException
+        )
+        assertEquals("the .bak bytes under test must not change", xml, backup.readText())
+        assertFalse("reading must not create the main XML", legacyXmlFile(root).exists())
+        assertTrue(
+            "reading must not delete the old alias",
+            FakeAndroidKeyStoreSpi.aliases.contains(SecretV2.OLD_MASTER_KEY_ALIAS)
+        )
     }
 }
 

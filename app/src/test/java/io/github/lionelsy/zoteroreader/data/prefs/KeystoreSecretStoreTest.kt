@@ -448,7 +448,7 @@ class KeystoreSecretStoreTest {
         val original = file.readBytes()
 
         val truncate = original.copyOf(10)
-        val badVersion = original.copyOf().also { it[4] = 2 }
+        val badVersion = original.copyOf().also { it[4] = 3 }
         val badTag = original.copyOf().also {
             it[it.size - 1] = (it[it.size - 1].toInt() xor 1).toByte()
         }

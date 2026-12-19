@@ -61,7 +61,7 @@ class SecretMigrationTargetTest {
         val entries: Map<String, SecretEntry> = mapOf(
             "zotero_api_key" to SecretEntry.Text("existing-secret-value")
         )
-        file.writeBytes(SecretContainerFormat.seal(entries, realKey))
+        file.writeBytes(SecretContainerFormat.sealVersioned(entries, realKey, 0, epoch = 1L))
         val provider = FakeKeyProvider(realKey, decoyKey, keyPresent = false)
         val target = KeystoreSecretMigrationTarget(AtomicFileContainerStorage(file), provider.proxy)
 
@@ -96,7 +96,7 @@ class SecretMigrationTargetTest {
             "zotero_api_key" to SecretEntry.Text("existing-secret-value"),
             "onedrive_token_expires_at" to SecretEntry.Number(42L)
         )
-        file.writeBytes(SecretContainerFormat.seal(entries, realKey))
+        file.writeBytes(SecretContainerFormat.sealVersioned(entries, realKey, 0, epoch = 1L))
         val provider = FakeKeyProvider(realKey, decoyKey, keyPresent = true)
         val target = KeystoreSecretMigrationTarget(AtomicFileContainerStorage(file), provider.proxy)
 
@@ -133,5 +133,26 @@ class SecretMigrationTargetTest {
         assertTrue("a stat error on read must be transient: $error", error is IOException)
         assertEquals(SecretFailureKind.POSSIBLY_TRANSIENT, SecretFailureClassifier.classify(error))
         assertEquals("reading must not create a missing key", 0, provider.loadOrCreateCalls)
+    }
+
+    @Test
+    fun migrationTargetWritesVersionedContainerWithGenerationAndEpoch() {
+        val dir = tempFolder.newFolder("write_target")
+        val file = newSecretContainerFile(dir)
+        val realKey = newAesKey()
+        val entries: Map<String, SecretEntry> = mapOf(
+            "zotero_api_key" to SecretEntry.Text("migrated-secret-value")
+        )
+        val provider = FakeKeyProvider(realKey, realKey, keyPresent = true)
+        val target = KeystoreSecretMigrationTarget(AtomicFileContainerStorage(file), provider.proxy)
+
+        target.writeEntriesAtomically(entries)
+
+        val bytes = file.readBytes()
+        val header = SecretContainerFormat.inspectHeader(bytes)
+        assertTrue("migration must write the versioned store format", header.versioned)
+        assertEquals(0, header.generation)
+        assertTrue("migration must record a positive write epoch", header.epoch >= 1L)
+        assertEquals(entries, SecretContainerFormat.openVersioned(bytes, realKey))
     }
 }

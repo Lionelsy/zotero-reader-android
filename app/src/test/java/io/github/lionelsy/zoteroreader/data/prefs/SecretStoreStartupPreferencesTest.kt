@@ -240,6 +240,41 @@ class SecretStoreStartupPreferencesTest {
         assertEquals(0, fourthLaunch.legacyReader.readCalls)
     }
 
+    @Test
+    fun replayingSnapshotFromBeforeSignOutOrCredentialClearCannotRestoreSecrets() {
+        val signOutGeneral = InMemoryGeneralPrefsStore()
+        val signOutDir = tempFolder.newFolder("replay-sign-out")
+        val signOutKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val signOutLaunch = Launch(signOutGeneral, signOutDir, signOutKey)
+        val signOutPrefs = signOutLaunch.open()
+        signOutPrefs.zoteroApiKey = apiKey
+        signOutPrefs.oneDriveRefreshToken = refreshToken
+        val beforeSignOut = signOutLaunch.containerFile().readBytes()
+        signOutPrefs.clearOneDriveSession()
+        assertEquals(apiKey, signOutPrefs.zoteroApiKey)
+        assertNull(signOutPrefs.oneDriveRefreshToken)
+
+        signOutLaunch.containerFile().writeBytes(beforeSignOut)
+        val afterSignOutReplay = Launch(signOutGeneral, signOutDir, signOutKey).open()
+        assertTrue(afterSignOutReplay.isSecureStorageAvailable)
+        assertNull("a replayed snapshot must not restore a signed-out token", afterSignOutReplay.oneDriveRefreshToken)
+
+        val clearGeneral = InMemoryGeneralPrefsStore()
+        val clearDir = tempFolder.newFolder("replay-credential-clear")
+        val clearKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val clearLaunch = Launch(clearGeneral, clearDir, clearKey)
+        val clearPrefs = clearLaunch.open()
+        clearPrefs.zoteroApiKey = apiKey
+        val beforeClear = clearLaunch.containerFile().readBytes()
+        clearPrefs.clearZoteroCredentials()
+        assertNull(clearPrefs.zoteroApiKey)
+
+        clearLaunch.containerFile().writeBytes(beforeClear)
+        val afterClearReplay = Launch(clearGeneral, clearDir, clearKey).open()
+        assertTrue(afterClearReplay.isSecureStorageAvailable)
+        assertNull("a replayed snapshot must not restore a cleared API key", afterClearReplay.zoteroApiKey)
+    }
+
     private fun containsUtf8(haystack: ByteArray, text: String): Boolean {
         val needle = text.toByteArray(Charsets.UTF_8)
         if (needle.isEmpty()) return true

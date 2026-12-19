@@ -1119,6 +1119,81 @@ class SecretMigrationTest {
     }
 
     @Test
+    fun verifiedMarkerAfterCompletedCleanupMergesReappearedLegacyFromDowngrade() {
+        val targetValue: Map<String, SecretEntry> = mapOf(
+            "zotero_api_key" to SecretEntry.Text("before-downgrade-key"),
+            "onedrive_account_email" to SecretEntry.Text("kept@example.com")
+        )
+        val downgradeValue: Map<String, SecretEntry> = mapOf(
+            "zotero_api_key" to SecretEntry.Text("downgrade-key"),
+            "onedrive_refresh_token" to SecretEntry.Text("downgrade-token")
+        )
+        val h = Harness(
+            entries = downgradeValue,
+            targetPresent = true,
+            targetStored = targetValue,
+            marker = true
+        )
+        h.general.seedBoolean(SECRET_STORE_LEGACY_CLEANUP_DONE_KEY, true)
+
+        val result = h.migrate()
+
+        assertEquals("MIGRATED", SecretMigrationBridge.statusName(result))
+        assertEquals(2, SecretMigrationBridge.migratedEntryCount(result))
+        val expected: Map<String, SecretEntry> = mapOf(
+            "zotero_api_key" to SecretEntry.Text("downgrade-key"),
+            "onedrive_account_email" to SecretEntry.Text("kept@example.com"),
+            "onedrive_refresh_token" to SecretEntry.Text("downgrade-token")
+        )
+        assertEquals(
+            "downgrade-era legacy entries must be merged over the verified container",
+            expected,
+            h.target.stored
+        )
+        assertEquals(1, h.target.writeCalls)
+        assertEquals(2, h.target.readCalls)
+        assertEquals(1, h.destroyer.calls)
+        assertTrue(h.general.getBoolean(h.markerKey, false))
+        assertFalse(h.general.getBoolean(h.cleanupKey, false))
+        assertTrue(
+            "cleanup completion stays recorded",
+            h.general.getBoolean(SECRET_STORE_LEGACY_CLEANUP_DONE_KEY, false)
+        )
+        assertSanitized(result)
+        assertSanitizedMessages(h)
+    }
+
+    @Test
+    fun successfulMigrationRecordsCleanupCompletionOnlyWhenArtifactsAreGone() {
+        val completed = Harness()
+        val result = completed.migrate()
+        assertEquals("MIGRATED", SecretMigrationBridge.statusName(result))
+        assertTrue(
+            "a fully cleaned migration records completion for later downgrade detection",
+            completed.general.getBoolean(SECRET_STORE_LEGACY_CLEANUP_DONE_KEY, false)
+        )
+
+        val residue = Harness()
+        residue.destroyer.result = {
+            ContainerDestruction(filesGone = false, keyDeleted = true)
+        }
+        val residueResult = residue.migrate()
+        assertEquals("MIGRATED", SecretMigrationBridge.statusName(residueResult))
+        assertFalse(
+            "a reported cleanup that left legacy artifacts must not mark completion",
+            residue.general.getBoolean(SECRET_STORE_LEGACY_CLEANUP_DONE_KEY, false)
+        )
+
+        val fresh = Harness(legacyExists = false)
+        val freshResult = fresh.migrate()
+        assertEquals("NO_LEGACY", SecretMigrationBridge.statusName(freshResult))
+        assertTrue(
+            "a launch with no legacy artifacts also records cleanup completion",
+            fresh.general.getBoolean(SECRET_STORE_LEGACY_CLEANUP_DONE_KEY, false)
+        )
+    }
+
+    @Test
     fun verifiedMarkerWithCorruptOrTransientlyUnreadableTargetNeverBackfillsLegacy() {
         val corrupt = Harness(targetPresent = true, marker = true)
         corrupt.target.readFailure = SecretContainerCorruptedException("Corrupted secret container: bad tag")

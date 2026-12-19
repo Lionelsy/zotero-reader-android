@@ -69,6 +69,9 @@ class SecretKeyRotationTest {
         var failWritesAfterNextWrite: Boolean = false
 
         @Volatile
+        var failDelete: Boolean = false
+
+        @Volatile
         private var readsToFail: Int = 0
 
         @Volatile
@@ -98,7 +101,7 @@ class SecretKeyRotationTest {
             }
         }
 
-        override fun delete(): Boolean = delegate.delete()
+        override fun delete(): Boolean = if (failDelete) false else delegate.delete()
     }
 
     private class GenerationTestKeyProvider : GenerationSecretKeyProvider {
@@ -618,28 +621,116 @@ class SecretKeyRotationTest {
     }
 
     @Test
-    fun legacyV1ContainerOpensWithGenerationProviderAndUpgradesOnWrite() {
+    fun rollbackDeleteFailureAfterFailedReadbackKeepsNewContainerAndNewKey() {
+        val file = newFile()
+        val provider = GenerationTestKeyProvider()
+        val storage = FlakyReadStorage(AtomicFileContainerStorage(file))
+        val store = newStore(storage, provider)
+        storage.failReadsAfterNextWrite = 2
+        storage.failDelete = true
+
+        val removal = store.removeCredentials("zotero_api_key")
+
+        assertEquals(
+            "a failed rollback delete must not discard the new container state",
+            CredentialRemoval.PERSISTED,
+            removal
+        )
+        assertTrue("the new container must remain on disk", file.exists())
+        assertEquals(1, SecretContainerFormat.inspectHeader(file.readBytes()).generation)
+        assertTrue("the new generation key must be kept", provider.hasKey(1))
+        assertTrue("the old generation key waits for a verified read", provider.hasKey(0))
+
+        assertNull(store.getString("zotero_api_key"))
+        assertFalse("the verified read finishes the old-key cleanup", provider.hasKey(0))
+        assertTrue("the container must still be decryptable", provider.hasKey(1))
+        val reopened = newStore(file, provider)
+        assertNull(reopened.getString("zotero_api_key"))
+        assertTrue(provider.hasKey(1))
+    }
+
+    @Test
+    fun sameGenerationReplayOfRemovedOrReplacedCredentialIsRejected() {
+        val removedFile = newFile()
+        val removedProvider = GenerationTestKeyProvider()
+        val removedStore = newStore(removedFile, removedProvider)
+        seed(removedStore)
+        val beforeRemoval = removedFile.readBytes()
+        assertEquals(0, SecretContainerFormat.inspectHeader(beforeRemoval).generation)
+
+        removedStore.removeKeys("onedrive_refresh_token")
+
+        assertEquals(
+            "removeKeys must not rotate the key generation",
+            0,
+            SecretContainerFormat.inspectHeader(removedFile.readBytes()).generation
+        )
+        assertNull(removedStore.getString("onedrive_refresh_token"))
+        removedFile.writeBytes(beforeRemoval)
+        val removalReplay = expectThrows { removedStore.getString("zotero_api_key") }
+        assertTrue(
+            "a same-generation removal snapshot must be rejected: $removalReplay",
+            removalReplay is SecretContainerCorruptedException
+        )
+        assertEquals(SecretFailureKind.CONFIRMED_CORRUPT, SecretFailureClassifier.classify(removalReplay))
+        assertSanitized(removalReplay.toString(), "TOP-SECRET-KEEP-VALUE", "zotero_api_key")
+        val reopenRemovalReplay = expectThrows { newStore(removedFile, removedProvider) }
+        assertTrue(
+            "reopening a same-generation removed snapshot must be rejected: $reopenRemovalReplay",
+            reopenRemovalReplay is SecretContainerCorruptedException
+        )
+        assertEquals(
+            SecretFailureKind.CONFIRMED_CORRUPT,
+            SecretFailureClassifier.classify(reopenRemovalReplay)
+        )
+
+        val replacedFile = newFile()
+        val replacedProvider = GenerationTestKeyProvider()
+        val replacedStore = newStore(replacedFile, replacedProvider)
+        seed(replacedStore)
+        val beforeReplacement = replacedFile.readBytes()
+        replacedStore.putString("onedrive_refresh_token", "TOP-SECRET-NEW-VALUE")
+        assertEquals(
+            "a replaced credential stays in the same key generation",
+            0,
+            SecretContainerFormat.inspectHeader(replacedFile.readBytes()).generation
+        )
+        assertEquals("TOP-SECRET-NEW-VALUE", replacedStore.getString("onedrive_refresh_token"))
+        replacedFile.writeBytes(beforeReplacement)
+        val replacementReplay = expectThrows { replacedStore.getString("onedrive_refresh_token") }
+        assertTrue(
+            "a same-generation replaced snapshot must be rejected: $replacementReplay",
+            replacementReplay is SecretContainerCorruptedException
+        )
+        assertEquals(
+            SecretFailureKind.CONFIRMED_CORRUPT,
+            SecretFailureClassifier.classify(replacementReplay)
+        )
+        assertSanitized(replacementReplay.toString(), "TOP-SECRET-REMOVE-VALUE", "onedrive_refresh_token")
+    }
+
+    @Test
+    fun legacyUnversionedContainerIsRejectedByActiveStore() {
         val file = newFile()
         val provider = GenerationTestKeyProvider()
         val key = provider.loadOrCreateKey()
         val entries: Map<String, SecretEntry> = mapOf(
-            "zotero_api_key" to SecretEntry.Text("legacy-v1-retained")
+            "zotero_api_key" to SecretEntry.Text("legacy-v1-rejected")
         )
-        file.writeBytes(SecretContainerFormat.seal(entries, key))
+        val legacyBytes = SecretContainerFormat.seal(entries, key)
+        file.writeBytes(legacyBytes)
         val headerBefore = SecretContainerFormat.inspectHeader(file.readBytes())
         assertFalse(headerBefore.versioned)
         assertEquals(0, headerBefore.generation)
 
-        val store = newStore(file, provider)
-        assertEquals("legacy-v1-retained", store.getString("zotero_api_key"))
-        store.putString("added_after_upgrade", "new-value")
+        val failure = expectThrows { newStore(file, provider) }
 
-        val upgraded = SecretContainerFormat.inspectHeader(file.readBytes())
-        assertTrue(upgraded.versioned)
-        assertEquals(0, upgraded.generation)
-        val reopened = newStore(file, provider)
-        assertEquals("legacy-v1-retained", reopened.getString("zotero_api_key"))
-        assertEquals("new-value", reopened.getString("added_after_upgrade"))
+        assertTrue(
+            "an unversioned ZRSC container must be rejected: $failure",
+            failure is SecretContainerCorruptedException
+        )
+        assertEquals(SecretFailureKind.CONFIRMED_CORRUPT, SecretFailureClassifier.classify(failure))
+        assertArrayEquals("rejection must leave the file unchanged", legacyBytes, file.readBytes())
     }
 
     @Test
@@ -724,11 +815,12 @@ class SecretKeyRotationTest {
             "zotero_api_key" to SecretEntry.Text("TOP-SECRET-V2-VALUE"),
             "onedrive_token_expires_at" to SecretEntry.Number(42L)
         )
-        val first = SecretContainerFormat.sealVersioned(entries, key, 3)
-        val second = SecretContainerFormat.sealVersioned(entries, key, 3)
+        val first = SecretContainerFormat.sealVersioned(entries, key, 3, epoch = 7L)
+        val second = SecretContainerFormat.sealVersioned(entries, key, 3, epoch = 7L)
         val header = SecretContainerFormat.inspectHeader(first)
         assertTrue(header.versioned)
         assertEquals(3, header.generation)
+        assertEquals(7L, header.epoch)
         assertEquals(entries, SecretContainerFormat.openVersioned(first, key))
         assertFalse("each versioned seal must use a fresh nonce", first.copyOfRange(5, 17).contentEquals(second.copyOfRange(5, 17)))
         assertSanitized(
@@ -745,6 +837,19 @@ class SecretKeyRotationTest {
             generationFailure is AEADBadTagException
         )
 
+        val badEpoch = first.copyOf().also { it[28] = (it[28].toInt() xor 1).toByte() }
+        val epochFailure = expectThrows { SecretContainerFormat.openVersioned(badEpoch, key) }
+        assertTrue(
+            "tampered write epoch must fail authentication: $epochFailure",
+            epochFailure is AEADBadTagException
+        )
+
+        val negativeEpoch = first.copyOf().also { it[21] = (it[21].toInt() or 0x80).toByte() }
+        val negativeEpochFailure = expectThrows {
+            SecretContainerFormat.openVersioned(negativeEpoch, key)
+        }
+        assertTrue(negativeEpochFailure is SecretContainerCorruptedException)
+
         val badTag = first.copyOf().also { it[it.size - 1] = (it[it.size - 1].toInt() xor 1).toByte() }
         val tagFailure = expectThrows { SecretContainerFormat.openVersioned(badTag, key) }
         assertTrue(tagFailure is AEADBadTagException)
@@ -756,7 +861,7 @@ class SecretKeyRotationTest {
         val wrongKeyFailure = expectThrows { SecretContainerFormat.openVersioned(first, newAesKey()) }
         assertTrue(wrongKeyFailure is AEADBadTagException)
 
-        val badVersion = first.copyOf().also { it[4] = 2 }
+        val badVersion = first.copyOf().also { it[4] = 3 }
         val versionFailure = expectThrows { SecretContainerFormat.openVersioned(badVersion, key) }
         assertTrue(versionFailure is SecretContainerCorruptedException)
 
