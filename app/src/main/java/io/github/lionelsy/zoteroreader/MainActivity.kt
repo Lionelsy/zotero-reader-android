@@ -2,7 +2,6 @@ package io.github.lionelsy.zoteroreader
 
 import android.content.Intent
 import android.os.Bundle
-import android.view.Window
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -21,6 +20,7 @@ import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import io.github.lionelsy.zoteroreader.ui.theme.AppSystemBarAppearanceEffect
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.util.PerfFrameMetricsMonitor
+import io.github.lionelsy.zoteroreader.util.PerfFrameMetricsSession
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.perfTrace
 import kotlinx.coroutines.flow.first
@@ -31,7 +31,7 @@ class MainActivity : ComponentActivity() {
         MainViewModel.Factory(zoteroApplication())
     }
 
-    private var frameMetricsListener: Window.OnFrameMetricsAvailableListener? = null
+    private var frameMetricsSession: PerfFrameMetricsSession? = null
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -74,17 +74,30 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
-
-            if (BuildConfig.DEBUG) {
-                frameMetricsListener = PerfFrameMetricsMonitor.attach(window)
-            }
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (BuildConfig.DEBUG && frameMetricsSession == null) {
+            frameMetricsSession = PerfFrameMetricsMonitor.attach(window)
+        }
+    }
+
+    override fun onStop() {
+        detachFrameMetricsSession()
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        PerfFrameMetricsMonitor.detach(window, frameMetricsListener)
-        frameMetricsListener = null
+        detachFrameMetricsSession()
         super.onDestroy()
+    }
+
+    private fun detachFrameMetricsSession() {
+        val session = frameMetricsSession ?: return
+        frameMetricsSession = null
+        PerfFrameMetricsMonitor.detach(session)
     }
 }
 
