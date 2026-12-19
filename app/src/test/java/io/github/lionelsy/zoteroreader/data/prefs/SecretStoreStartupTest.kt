@@ -12,6 +12,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.ProviderException
 import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
@@ -1536,5 +1538,82 @@ class SecretStoreStartupTest {
         assertFalse(h.general.booleanValue(newWipeKey) == true)
         assertFalse(prefs.savedSecretsMaySurviveWipe)
         assertSanitizedOutcome(h, outcome, prefs, "readable target fallback")
+    }
+
+    @Test
+    fun migrationPendingFallbackTreatsTargetProbeErrorAsReadableActiveContainer() {
+        val root = tempFolder.newFolder("startup_target_probe_error")
+        val blocker = File(root, "blocker").apply { writeText("not a directory") }
+        val blockedContainer = File(blocker, NEW_SECRET_CONTAINER_FILE_NAME)
+        assertFalse(
+            "precondition: Files.exists hides the stat error as absent",
+            Files.exists(blockedContainer.toPath(), LinkOption.NOFOLLOW_LINKS)
+        )
+        val migrationTarget = KeystoreSecretMigrationTarget(
+            storage = AtomicFileContainerStorage(blockedContainer),
+            keyProvider = object : SecretKeyProvider {
+                override fun loadOrCreateKey(): SecretKey =
+                    throw AssertionError("a target probe must not load or create a key")
+
+                override fun deleteKey(): Boolean = true
+
+                override fun containsKey(): Boolean = false
+
+                override fun hardwareStatus(): SecretKeyHardwareStatus =
+                    SecretKeyHardwareStatus(insideSecureHardware = false, strongBoxBacked = false)
+            }
+        )
+        val events = mutableListOf<String>()
+        val general = RecordingGeneralStore(events)
+        val legacyReader = SecretMigrationBridge.legacyReaderProxy(
+            exists = { true },
+            readKnownEntries = { throw ProviderException("transient legacy read failure") },
+            artifactsPresent = { false },
+            readableArtifactsPresent = { false }
+        ) as LegacySecretContainerReader
+        var newDestroyerCalls = 0
+        val startup = SecretStartupBridge.createStartup(
+            strings = strings,
+            generalStore = general,
+            legacyReader = legacyReader,
+            migrationTarget = migrationTarget,
+            legacyDestroyer = { destroyed() },
+            newDestroyer = {
+                newDestroyerCalls++
+                destroyed()
+            },
+            resetNewContainerFiles = { throw AssertionError("reset must not run when migration failed") },
+            openNewStore = { throw AssertionError("openNewStore must not be called when migration failed") },
+            legacyArtifactsPresent = { false },
+            delaysMs = emptyList(),
+            sleep = {},
+            recordNonFatal = { _, _ -> }
+        )
+
+        val outcome = StartupOutcome(SecretStartupBridge.start(startup))
+        val failure = outcome.initFailure as AppPreferences.StoreInitFailure
+        val prefs = AppPreferences(
+            secretStore = outcome.store,
+            generalStore = general,
+            secureStorageError = outcome.error,
+            initFailure = failure
+        )
+
+        assertEquals("TRANSIENT_FAILURE", outcome.migrationStatus?.name)
+        assertTrue(SecretStartupBridge.initFailureMigrationPending(outcome.initFailure!!))
+        assertTrue(
+            "a target probe error must not be mistaken for an absent active container",
+            prefs.savedSecretsMaySurviveWipe
+        )
+
+        val removal = prefs.signOutOneDriveSession()
+
+        assertEquals(
+            "destroying the possibly readable active container clears saved credentials",
+            CredentialRemoval.SAVED_CREDENTIALS_CLEARED,
+            removal
+        )
+        assertEquals("the active container destruction is attempted once", 1, newDestroyerCalls)
+        assertFalse(prefs.savedSecretsMaySurviveWipe)
     }
 }

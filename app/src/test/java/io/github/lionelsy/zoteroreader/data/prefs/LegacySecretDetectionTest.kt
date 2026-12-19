@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ApplicationInfo
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -14,6 +15,8 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.Key
 import java.security.KeyStore
 import java.security.KeyStoreSpi
@@ -179,6 +182,65 @@ class LegacySecretDetectionTest {
         )
         assertTrue(reader.artifactsPresent())
         assertFalse(reader.readableArtifactsPresent())
+    }
+
+    @Test
+    fun pathProbeFailureIsTreatedAsPresentAndReadableWhileLegacyAliasExists() {
+        val root = tempFolder.newFolder("legacy_probe_error")
+        val blocker = File(root, "blocker").apply { writeText("not a directory") }
+        val blockedXml = File(
+            blocker,
+            "shared_prefs/${AppPreferences.SECRET_PREFS_NAME}.xml"
+        )
+        assertFalse(
+            "precondition: Files.exists hides the stat error as absent",
+            Files.exists(blockedXml.toPath(), LinkOption.NOFOLLOW_LINKS)
+        )
+        val context = FakeFilesContext(blocker)
+        val reader = AndroidLegacySecretContainerReader(context)
+        addLegacyAlias()
+
+        assertTrue("a legacy stat error must count as files present", hasLegacyContainerFiles(context))
+        assertTrue("a legacy stat error must count as artifacts present", legacySecretArtifactsPresent(context))
+        assertTrue("a legacy stat error must be treated as present", reader.exists())
+        assertTrue(reader.artifactsPresent())
+        assertTrue(
+            "a legacy stat error with the old alias present must be treated as readable",
+            legacySecretReadableContainerPresent(context)
+        )
+        assertTrue(reader.readableArtifactsPresent())
+
+        var destroyCalls = 0
+        val coordinator = LegacySecretCleanupCoordinator(
+            generalStore = InMemoryGeneralPrefsStore(),
+            destroyLegacyContainer = {
+                destroyCalls++
+                ContainerDestruction(filesGone = false, keyDeleted = true)
+            },
+            legacyArtifactsPresent = { reader.artifactsPresent() },
+            delaysMs = emptyList(),
+            sleep = {},
+            onRetry = {},
+            legacyReadableContainerPresent = { reader.readableArtifactsPresent() }
+        )
+
+        val attempt = coordinator.retryForUserAction()
+
+        assertTrue(attempt.attempted)
+        assertTrue(
+            "destroying a container that was readable before the stat error must be observable",
+            attempt.destroyedReadableContainer
+        )
+        assertFalse(attempt.residualReadable)
+        assertEquals(1, destroyCalls)
+
+        FakeAndroidKeyStoreSpi.aliases.clear()
+        assertFalse(
+            "without the legacy alias nothing can be recovered",
+            legacySecretReadableContainerPresent(context)
+        )
+        assertFalse(reader.readableArtifactsPresent())
+        assertTrue("the path probe error still counts as an artifact", legacySecretArtifactsPresent(context))
     }
 }
 

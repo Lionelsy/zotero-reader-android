@@ -244,6 +244,39 @@ class SecretContainerStorageTest {
     }
 
     @Test
+    fun existsProbeTreatsStatErrorAsPresentAndDoesNotClaimDeletion() {
+        val root = tempFolder.newFolder("exists_probe_error")
+        val blocker = File(root, "blocker").apply { writeText("not a directory") }
+        val blockedContainer = File(blocker, NEW_SECRET_CONTAINER_FILE_NAME)
+        assertFalse(
+            "precondition: Files.exists hides the stat error as absent",
+            Files.exists(blockedContainer.toPath(), LinkOption.NOFOLLOW_LINKS)
+        )
+        val storage = AtomicFileContainerStorage(blockedContainer)
+
+        assertTrue(
+            "an unreadable stat result must be treated conservatively as present",
+            storage.exists()
+        )
+
+        val readFailure = try {
+            storage.read()
+            throw AssertionError("Expected an exception")
+        } catch (error: Throwable) {
+            error
+        }
+        assertTrue("a stat error on read must be transient: $readFailure", readFailure is IOException)
+        assertEquals(SecretFailureKind.POSSIBLY_TRANSIENT, SecretFailureClassifier.classify(readFailure))
+
+        assertFalse("a failed delete must not claim the container is gone", storage.delete())
+        assertFalse(
+            "resetting must not report success when absence cannot be proven",
+            resetNewSecretContainerFiles(blocker)
+        )
+        assertTrue("the blocked path is left untouched", blocker.isFile)
+    }
+
+    @Test
     fun writeAtomicallyReplacesAStaleRegularTempSiblingAndLeavesNoTemp() {
         val dir = tempFolder.newFolder("write_stale_temp")
         val file = newSecretContainerFile(dir)

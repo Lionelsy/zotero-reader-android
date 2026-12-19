@@ -6,6 +6,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.UnrecoverableKeyException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -100,5 +104,34 @@ class SecretMigrationTargetTest {
         assertEquals(0, provider.loadOrCreateCalls)
         assertEquals("the existing key must read the container", entries, target.readAllEntries())
         assertEquals("an existing alias must not trigger key creation", 0, provider.loadOrCreateCalls)
+    }
+
+    @Test
+    fun targetExistsTreatsStatErrorAsPresentWithoutLoadingOrCreatingKey() {
+        val dir = tempFolder.newFolder("target_probe_error")
+        val blocker = File(dir, "blocker").apply { writeText("not a directory") }
+        val blockedContainer = File(blocker, NEW_SECRET_CONTAINER_FILE_NAME)
+        assertFalse(
+            "precondition: Files.exists hides the stat error as absent",
+            Files.exists(blockedContainer.toPath(), LinkOption.NOFOLLOW_LINKS)
+        )
+        val provider = FakeKeyProvider(newAesKey(), newAesKey(), keyPresent = false)
+        val target = KeystoreSecretMigrationTarget(
+            AtomicFileContainerStorage(blockedContainer),
+            provider.proxy
+        )
+
+        assertTrue("a target stat error must be treated as present", target.exists())
+        assertEquals("probing must not load or create a key", 0, provider.loadOrCreateCalls)
+
+        val error = try {
+            target.readAllEntries()
+            throw AssertionError("Expected an exception")
+        } catch (e: Throwable) {
+            e
+        }
+        assertTrue("a stat error on read must be transient: $error", error is IOException)
+        assertEquals(SecretFailureKind.POSSIBLY_TRANSIENT, SecretFailureClassifier.classify(error))
+        assertEquals("reading must not create a missing key", 0, provider.loadOrCreateCalls)
     }
 }
