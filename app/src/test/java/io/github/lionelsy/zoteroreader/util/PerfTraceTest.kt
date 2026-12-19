@@ -247,7 +247,7 @@ class PerfTraceTest {
         assertEquals("section 0ms", formatLogMessage("section", 999_999L))
         assertEquals("section 1ms", formatLogMessage("section", 1_000_000L))
         assertEquals("section 2ms", formatLogMessage("section", 2_999_999L))
-        assertEquals("section 0ms", formatLogMessage("https://example.com/a", -5L))
+        assertEquals("https___example.com_a 0ms", formatLogMessage("https://example.com/a", -5L))
         assertEquals("https___example.com_a 0ms", formatLogMessage("https://example.com/a", 0L))
 
         val previous = Locale.getDefault()

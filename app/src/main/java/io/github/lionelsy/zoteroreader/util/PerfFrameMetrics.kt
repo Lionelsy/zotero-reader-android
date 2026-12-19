@@ -87,7 +87,7 @@ internal object PerfFrameMetricsMonitor {
             layoutNs = metrics.getMetric(FrameMetrics.LAYOUT_MEASURE_DURATION),
             drawNs = metrics.getMetric(FrameMetrics.DRAW_DURATION),
             syncNs = metrics.getMetric(FrameMetrics.SYNC_DURATION),
-            commandNs = metrics.getMetric(FrameMetrics.COMMAND_EXECUTION_DURATION),
+            commandNs = metrics.getMetric(FrameMetrics.COMMAND_ISSUE_DURATION),
             swapNs = metrics.getMetric(FrameMetrics.SWAP_BUFFERS_DURATION)
         )
         val message = PerfFrameMetricsPolicy.formatSlowFrame(timing)

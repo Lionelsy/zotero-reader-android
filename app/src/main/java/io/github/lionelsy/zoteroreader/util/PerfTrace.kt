@@ -4,6 +4,7 @@ import android.os.Trace
 import android.util.Log
 import io.github.lionelsy.zoteroreader.BuildConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -23,8 +24,7 @@ object PerfTrace {
  * Test seam for [perfTrace], [perfTraceSuspend] and [perfTraceFirstEmission]. Production code
  * uses [AndroidPerfTraceBackend]; JVM tests inject a fake to control the trace/clock/log sink.
  */
-@PublishedApi
-internal interface PerfTraceBackend {
+interface PerfTraceBackend {
     fun beginSection(name: String)
     fun endSection()
     fun beginAsyncSection(name: String, cookie: Int)
@@ -33,8 +33,7 @@ internal interface PerfTraceBackend {
     fun nanoTime(): Long
 }
 
-@PublishedApi
-internal object AndroidPerfTraceBackend : PerfTraceBackend {
+object AndroidPerfTraceBackend : PerfTraceBackend {
     override fun beginSection(name: String) {
         Trace.beginSection(name)
     }
@@ -74,8 +73,7 @@ private fun nextPerfTraceCookie(): Int = perfTraceCookieCounter.incrementAndGet(
 inline fun <T> perfTrace(name: String, block: () -> T): T =
     traceWith(name, BuildConfig.DEBUG, AndroidPerfTraceBackend, block)
 
-@PublishedApi
-internal inline fun <T> traceWith(
+inline fun <T> traceWith(
     name: String,
     isDebugBuild: Boolean,
     backend: PerfTraceBackend,
@@ -170,8 +168,7 @@ internal fun <T> Flow<T>.perfTraceFirstEmissionWith(
     }
 }
 
-@PublishedApi
-internal fun logElapsedIfDebug(
+fun logElapsedIfDebug(
     isDebugBuild: Boolean,
     backend: PerfTraceBackend,
     sectionName: String,
@@ -188,8 +185,7 @@ internal fun logElapsedIfDebug(
 }
 
 /** Keeps Trace section names ASCII-safe and within the platform's 127-character limit. */
-@PublishedApi
-internal fun sanitizeSectionName(raw: String): String {
+fun sanitizeSectionName(raw: String): String {
     if (isSafeSectionName(raw)) return raw
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return FALLBACK_SECTION_NAME
@@ -226,8 +222,7 @@ private fun isAllowedSectionNameChar(c: Char): Boolean =
         c == ','
 
 /** Formats the debug-only log line: a safe ASCII section name and whole milliseconds. */
-@PublishedApi
-internal fun formatLogMessage(name: String, elapsedNanos: Long): String {
+fun formatLogMessage(name: String, elapsedNanos: Long): String {
     val safeName = sanitizeSectionName(name)
     val safeNanos = if (elapsedNanos < 0L) 0L else elapsedNanos
     return "$safeName ${safeNanos / NANOS_PER_MILLI}ms"
