@@ -101,15 +101,32 @@ class SecretStoreInstrumentedTest {
 
     @Before
     fun resetPersistentState() {
-        // Force the Application's lazy preferences singleton to open before the master key is
-        // removed. Otherwise its background warm-up could race this class and consume (and
-        // destroy) the incompatible key planted by the degraded-init test.
-        val application = context.applicationContext as? ZoteroOdApplication
-        runCatching { application?.prefs }
+        // The Application singleton opens its own preferences in a background warm-up, which reads
+        // OneDrive credentials while constructing the auth manager. Park that store in memory-only
+        // fallback before this class deletes the master keys; otherwise its later read of a deleted
+        // key degrades in the background and destroys the artifacts a test just planted.
+        parkApplicationPrefsInMemoryFallback()
 
         deletePreferencesFiles()
         deleteMasterKeyAlias()
         deleteNewSecretArtifacts()
+    }
+
+    /**
+     * Forces the process-wide Application preferences store into memory-only fallback so its
+     * background warm-up can no longer read the disk or destroy master keys behind a test's back.
+     */
+    private fun parkApplicationPrefsInMemoryFallback() {
+        val application = context.applicationContext as? ZoteroOdApplication ?: return
+        val appPrefs = runCatching { application.prefs }.getOrNull() ?: return
+        // Writing a probe gives the store a container whose decrypt needs the master key.
+        runCatching { appPrefs.oneDriveRefreshToken = "prefs-parking-probe" }
+        // Deleting the alias makes the next read fail as confirmed corruption, which moves the
+        // store to memory-only fallback and destroys its container and key.
+        deleteNewSecretKeyAlias()
+        runCatching { appPrefs.oneDriveRefreshToken }
+        // Do not keep the probe in the memory fallback visible to later tests.
+        runCatching { appPrefs.oneDriveRefreshToken = null }
     }
 
     @After
@@ -1445,7 +1462,8 @@ class SecretStoreInstrumentedTest {
 
     private fun newLegacyTarget(): KeystoreSecretMigrationTarget = KeystoreSecretMigrationTarget(
         AtomicFileContainerStorage(newSecretContainerFile(context.noBackupFilesDir)),
-        AndroidKeystoreSecretKeyProvider(context, NEW_SECRET_KEY_ALIAS)
+        AndroidKeystoreSecretKeyProvider(context, NEW_SECRET_KEY_ALIAS),
+        rollbackGuard = SharedPrefsSecretRollbackGuard(context)
     )
 
     private fun newLegacyMigration(
@@ -1499,6 +1517,12 @@ class SecretStoreInstrumentedTest {
      * master key alias are removed by [deleteNewSecretArtifacts].
      */
     private fun deletePreferencesFiles() {
+        // Remove the durable rollback floor from the cached instance before deleting its file so a
+        // stale epoch cannot leak into the next test through an old SharedPreferences reference.
+        context.getSharedPreferences(AppPreferences.GENERAL_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(SECRET_CONTAINER_WRITE_EPOCH_KEY)
+            .commit()
         context.deleteSharedPreferences(AppPreferences.SECRET_PREFS_NAME)
         context.deleteSharedPreferences(AppPreferences.GENERAL_PREFS_NAME)
         for (file in listOf(secretContainerFile(), secretContainerBackupFile())) {
