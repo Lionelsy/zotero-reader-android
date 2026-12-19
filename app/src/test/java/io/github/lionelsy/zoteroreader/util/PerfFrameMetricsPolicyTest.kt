@@ -9,7 +9,7 @@ import java.util.Locale
 /**
  * JVM behaviour tests for the debug-only slow-frame logging policy: threshold boundaries,
  * debug gating, locale-independent tenths-of-a-millisecond formatting and the fixed ASCII shape
- * of the log line.
+ * of the log line with threshold and cumulative aggregate fields.
  */
 class PerfFrameMetricsPolicyTest {
 
@@ -122,10 +122,12 @@ class PerfFrameMetricsPolicyTest {
         )
         val message = PerfFrameMetricsPolicy.formatSlowFrame(timing)
         assertEquals(
-            "frame.slow total 23.4ms input 1.2ms anim 0.1ms layout 0.2ms draw 3.4ms " +
-                "sync 4.5ms cmd 5.6ms swap 6.7ms",
+            "frame.slow total 23.4ms threshold 16.7ms input 1.2ms anim 0.1ms layout 0.2ms " +
+                "draw 3.4ms sync 4.5ms cmd 5.6ms swap 6.7ms slow 1 frames 1 worst 23.4ms",
             message
         )
+        assertTrue(message.contains("threshold 16.7ms"))
+        assertTrue(message.contains("slow 1 frames 1 worst 23.4ms"))
         assertTrue(message.matches(Regex("[a-z0-9. ]+")))
         assertTrue(message.all { it.code in 32..126 })
         assertTrue(message.startsWith("frame.slow total "))
@@ -133,6 +135,18 @@ class PerfFrameMetricsPolicyTest {
         val negative = PerfFrameMetricsPolicy.formatSlowFrame(
             FrameTiming(totalNs = -5L, inputNs = -1L)
         )
-        assertTrue(negative.startsWith("frame.slow total 0.0ms input 0.0ms "))
+        assertTrue(negative.startsWith("frame.slow total 0.0ms threshold 16.7ms input 0.0ms "))
+        assertTrue(negative.contains("threshold 16.7ms"))
+        assertTrue(negative.contains("slow 1 frames 1 worst 0.0ms"))
+    }
+
+    @Test
+    fun defaultSlowFrameThresholdRendersAsSixteenPointSevenMillis() {
+        assertEquals(
+            "16.7",
+            PerfFrameMetricsPolicy.formatTenthsMillis(
+                PerfFrameMetricsPolicy.SLOW_FRAME_THRESHOLD_NANOS
+            )
+        )
     }
 }
