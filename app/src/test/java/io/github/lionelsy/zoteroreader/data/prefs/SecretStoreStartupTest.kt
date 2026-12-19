@@ -3,6 +3,8 @@ package io.github.lionelsy.zoteroreader.data.prefs
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.util.PerfTrace
+import io.github.lionelsy.zoteroreader.util.PerfTraceBackend
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -333,6 +335,41 @@ class SecretStoreStartupTest {
         val migrationStatus: LegacyMigrationStatus? get() = SecretStartupBridge.resultMigrationStatus(raw)
     }
 
+    private class RecordingTraceBackend(
+        private val events: MutableList<String>
+    ) : PerfTraceBackend {
+        private val sections = ArrayDeque<String>()
+        private var nowNanos = 0L
+
+        fun advanceMillis(millis: Long) {
+            nowNanos += millis * 1_000_000L
+        }
+
+        override fun beginSection(name: String) {
+            sections.addLast(name)
+            events += "trace.begin:$name"
+        }
+
+        override fun endSection() {
+            val name = sections.removeLastOrNull() ?: "<empty>"
+            events += "trace.end:$name"
+        }
+
+        override fun beginAsyncSection(name: String, cookie: Int) {
+            events += "trace.beginAsync:$name#$cookie"
+        }
+
+        override fun endAsyncSection(name: String, cookie: Int) {
+            events += "trace.endAsync:$name#$cookie"
+        }
+
+        override fun log(tag: String, message: String) {
+            events += "trace.log:$tag:$message"
+        }
+
+        override fun nanoTime(): Long = nowNanos
+    }
+
     private inner class StartupHarness(
         initialDelaysMs: List<Long> = emptyList()
     ) {
@@ -343,6 +380,7 @@ class SecretStoreStartupTest {
         val general = RecordingGeneralStore(events)
 
         var delaysMs: List<Long> = initialDelaysMs
+        var sleepHook: (Long) -> Unit = {}
 
         var legacyExists: Boolean = false
         var legacyExistsFailure: Throwable? = null
@@ -449,8 +487,17 @@ class SecretStoreStartupTest {
             }
         ) as SecretMigrationTarget
 
-        fun start(): StartupOutcome {
-            val startup = SecretStartupBridge.createStartup(
+        fun start(): StartupOutcome = StartupOutcome(SecretStartupBridge.start(createStartup()))
+
+        fun startWithTrace(isDebugBuild: Boolean, backend: PerfTraceBackend): StartupOutcome {
+            val startup = createStartup()
+                as? SecretStoreStartup
+                ?: throw AssertionError("Startup must be a SecretStoreStartup instance")
+            return StartupOutcome(startup.startWithTrace(isDebugBuild, backend))
+        }
+
+        private fun createStartup(): Any {
+            return SecretStartupBridge.createStartup(
                 strings = appStrings,
                 generalStore = general,
                 legacyReader = legacyReader,
@@ -483,10 +530,12 @@ class SecretStoreStartupTest {
                     legacyArtifactsPresentProvider()
                 },
                 delaysMs = delaysMs,
-                sleep = { sleeps += it },
+                sleep = {
+                    sleeps += it
+                    sleepHook(it)
+                },
                 recordNonFatal = { label, error -> nonFatals += label to error }
             )
-            return StartupOutcome(SecretStartupBridge.start(startup))
         }
 
         fun buildPrefs(outcome: StartupOutcome): AppPreferences {
@@ -624,6 +673,44 @@ class SecretStoreStartupTest {
         assertNull(prefs.secureStorageError)
         assertTrue(prefs.isSecureStorageAvailable)
         assertSanitizedOutcome(h, outcome, prefs, "transient open")
+    }
+
+    @Test
+    fun keystoreReadinessRunsInItsOwnTraceSectionIncludingRetryWaits() {
+        val h = StartupHarness(initialDelaysMs = listOf(150L, 400L))
+        val backend = RecordingTraceBackend(h.events)
+        h.sleepHook = { backend.advanceMillis(it) }
+        h.legacyExists = false
+        h.openStoreProvider = {
+            if (h.openCalls <= 2) throw ProviderException("keystore daemon restarting")
+            HealthyStore(h.appStrings)
+        }
+
+        val outcome = h.startWithTrace(isDebugBuild = true, backend = backend)
+
+        assertEquals(listOf(150L, 400L), h.sleeps)
+        assertEquals("two retries then a successful open", 3, h.openCalls)
+        assertNull(outcome.initFailure)
+        val begin = h.events.indexOf("trace.begin:$KEYSTORE_READY_TRACE")
+        val end = h.events.indexOf("trace.end:$KEYSTORE_READY_TRACE")
+        val firstOpen = h.events.indexOf("openNewStore")
+        val lastOpen = h.events.lastIndexOf("openNewStore")
+        assertEquals("the keystore trace section must start first: ${h.events}", 0, begin)
+        assertTrue("the keystore trace section must close: ${h.events}", end > begin)
+        assertTrue(
+            "the initial open must run inside the keystore trace: ${h.events}",
+            firstOpen > begin && firstOpen < end
+        )
+        assertTrue(
+            "the retry open must run inside the keystore trace: ${h.events}",
+            lastOpen > begin && lastOpen < end
+        )
+        assertTrue(
+            "the retry wait time must be part of the logged trace duration: ${h.events}",
+            h.events.contains(
+                "trace.log:${PerfTrace.LOG_TAG}:$KEYSTORE_READY_TRACE 550ms"
+            )
+        )
     }
 
     // ---------------------------------------------------------------------------------------
