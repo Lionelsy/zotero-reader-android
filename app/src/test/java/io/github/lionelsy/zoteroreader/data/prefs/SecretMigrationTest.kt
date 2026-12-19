@@ -531,8 +531,10 @@ class SecretMigrationTest {
         return file
     }
 
-    private fun strongKeysetJson(): String =
-        """{"primaryKeyId":123456789,"key":[{"keyData":{"typeUrl":"type.googleapis.com/google.crypto.tink.AesGcmKey","value":"GiBLb2NhbC1rZXlzZXQtYnl0ZXM=","keyMaterialType":"SYMMETRIC"},"status":"ENABLED","keyId":123456789,"outputPrefixType":"TINK"}]}"""
+    private fun strongEncryptedKeysetHex(): String =
+        "12300102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f301a4208959aef3a123b0a30747970652e676f6f676c65617069732e636f6d2f676f6f676c652e63727970746f2e74696e6b2e41657347636d4b6579100118959aef3a2001"
+
+    private fun weakEncryptedKeysetHex(): String = "1201781a00"
 
     private fun keysetXml(keyKeyset: String?, valueKeyset: String?): String {
         val builder = StringBuilder("<map>")
@@ -552,13 +554,17 @@ class SecretMigrationTest {
 
     @Test
     fun corruptMissingBlankOrWrongTypeLegacyKeysetsFailAsConfirmedCorruptWithoutChangingXml() {
-        val validish = "{\"primaryKeyId\":1,\"key\":[]}"
+        val validish = strongEncryptedKeysetHex()
         val variants = listOf(
             "missing value keyset" to keysetXml(validish, null),
             "missing key keyset" to keysetXml(null, validish),
             "blank value keyset" to keysetXml(validish, "   "),
             "blank key keyset" to keysetXml("\n\t", validish),
             "corrupt keyset content" to keysetXml("@@@not-a-keyset@@@", "@@@not-a-keyset@@@"),
+            "plaintext JSON keyset" to keysetXml(
+                "{\"primaryKeyId\":1,\"key\":[{\"keyData\":{}}]}",
+                validish
+            ),
             "wrong element type" to
                 "<map><string name=\"__androidx_security_crypto_encrypted_prefs_key_keyset__\">$validish</string>" +
                 "<int name=\"__androidx_security_crypto_encrypted_prefs_value_keyset__\" value=\"1\" /></map>",
@@ -1264,7 +1270,7 @@ class SecretMigrationTest {
     @Test
     fun weakLegacyKeysetsAreRejectedBeforeKeystoreAccess() {
         val root = tempFolder.newFolder("weak_keysets")
-        val weak = "{\"primaryKeyId\":1,\"key\":[]}"
+        val weak = weakEncryptedKeysetHex()
         val file = writeLegacyXml(root, keysetXml(weak, weak))
         val before = file.readBytes()
         val reader = SecretMigrationBridge.androidLegacyReader(FakeFilesContext(root))
@@ -1281,7 +1287,7 @@ class SecretMigrationTest {
     @Test
     fun oversizedLegacyXmlIsRejectedAsConfirmedCorruptionWithoutChangingBytes() {
         val root = tempFolder.newFolder("oversized_legacy_xml")
-        val keyset = strongKeysetJson()
+        val keyset = strongEncryptedKeysetHex()
         val padding = "A".repeat(4 * 1024 * 1024 + 64)
         val content = "<map>" +
             "<string name=\"__androidx_security_crypto_encrypted_prefs_key_keyset__\">$keyset</string>" +
@@ -1305,7 +1311,7 @@ class SecretMigrationTest {
     @Test
     fun legacyXmlSymlinkToValidVictimIsRejectedWithoutChangingVictimOrXml() {
         val root = tempFolder.newFolder("legacy_xml_symlink")
-        val keyset = strongKeysetJson()
+        val keyset = strongEncryptedKeysetHex()
         val victim = File(root, "victim-legacy.xml")
         victim.writeText(keysetXml(keyset, keyset))
         val victimBefore = victim.readBytes()
@@ -1331,7 +1337,7 @@ class SecretMigrationTest {
     // device after implementation.
     @Test
     fun doctypeAndEntityLegacyXmlIsRejectedAcrossEncodings() {
-        val keyset = strongKeysetJson()
+        val keyset = strongEncryptedKeysetHex()
         fun document(encoding: String): String =
             "<?xml version=\"1.0\" encoding=\"$encoding\"?>" +
                 "<!DOCTYPE map [<!ENTITY padded \"expansion-value\">]>" +
@@ -1373,7 +1379,7 @@ class SecretMigrationTest {
     // later on the missing JVM Android Keystore provider rather than as container corruption.
     @Test
     fun validLegacyKeysetXmlInUtf8AndUtf16PassesPrecheckWithoutChangingBytes() {
-        val keyset = strongKeysetJson()
+        val keyset = strongEncryptedKeysetHex()
         val utf8Document = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + keysetXml(keyset, keyset)
         val utf16Document = utf8Document.replace("UTF-8", "UTF-16")
         val variants = listOf(

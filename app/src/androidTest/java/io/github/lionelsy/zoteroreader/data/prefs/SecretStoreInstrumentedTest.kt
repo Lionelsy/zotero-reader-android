@@ -948,11 +948,12 @@ class SecretStoreInstrumentedTest {
         )
 
         if (secretContainerBackupFile().exists()) secretContainerBackupFile().delete()
-        val validish = "{\"primaryKeyId\":1,\"key\":[]}"
+        val validish = strongEncryptedKeysetHex()
         val brokenFixtures = listOf(
             "missing keyset" to legacyKeysetXml(validish, null),
             "blank keyset" to legacyKeysetXml(validish, "   "),
             "corrupt keyset" to legacyKeysetXml("@@@not-a-keyset@@@", validish),
+            "weak hex keyset" to legacyKeysetXml("1201781a00", validish),
             "wrong keyset type" to
                 "<map><string name=\"__androidx_security_crypto_encrypted_prefs_key_keyset__\">$validish</string>" +
                 "<int name=\"__androidx_security_crypto_encrypted_prefs_value_keyset__\" value=\"1\" /></map>"
@@ -1405,6 +1406,9 @@ class SecretStoreInstrumentedTest {
         assertTrue("precondition: the legacy container write must commit", editor.commit())
         flushEncryptedContainer()
     }
+
+    private fun strongEncryptedKeysetHex(): String =
+        "12300102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f301a4208959aef3a123b0a30747970652e676f6f676c65617069732e636f6d2f676f6f676c652e63727970746f2e74696e6b2e41657347636d4b6579100118959aef3a2001"
 
     private fun legacyKeysetXml(keyKeyset: String?, valueKeyset: String?): String {
         val builder = StringBuilder("<map>")

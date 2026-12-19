@@ -19,7 +19,6 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.KeyStore
 import java.security.UnrecoverableKeyException
-import java.util.Base64
 import javax.crypto.SecretKey
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -38,8 +37,6 @@ private val FORBIDDEN_XML_DECLARATION =
     Regex("<!\\s*(?:DOCTYPE|ENTITY)\\b", RegexOption.IGNORE_CASE)
 private val XML_ENCODING_DECLARATION =
     Regex("^\\s*<\\?xml[^>]*?encoding\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
-private val JSON_PRIMARY_KEY_ID = Regex("\"primaryKeyId\"\\s*:\\s*[0-9]+")
-private val JSON_KEY_ARRAY = Regex("\"key\"\\s*:\\s*\\[\\s*\\{")
 
 /** Read-only access to the legacy EncryptedSharedPreferences container. */
 internal interface LegacySecretContainerReader {
@@ -487,19 +484,141 @@ internal class AndroidLegacySecretContainerReader(
         }
 
     private fun looksStructurallyValidKeyset(raw: String): Boolean {
+        // AndroidX stores Tink's EncryptedKeyset protobuf hex-encoded in SharedPreferences
+        // (SharedPrefKeysetWriter.write(EncryptedKeyset) -> Hex.encode; minSdk 26 always uses
+        // the encrypted keyset path). Validate that shape instead of plaintext JSON/Base64.
         val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return false
-        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-            return JSON_PRIMARY_KEY_ID.containsMatchIn(trimmed) &&
-                JSON_KEY_ARRAY.containsMatchIn(trimmed) &&
-                trimmed.contains("\"keyData\"")
+        if (trimmed.isEmpty() || trimmed.length % 2 != 0) return false
+        val bytes = ByteArray(trimmed.length / 2)
+        for (index in bytes.indices) {
+            val high = hexDigit(trimmed[index * 2])
+            val low = hexDigit(trimmed[index * 2 + 1])
+            if (high < 0 || low < 0) return false
+            bytes[index] = ((high shl 4) or low).toByte()
         }
-        val decoded = try {
-            Base64.getDecoder().decode(trimmed)
-        } catch (_: IllegalArgumentException) {
-            return false
+        return looksLikeEncryptedKeyset(bytes)
+    }
+
+    private fun hexDigit(char: Char): Int = when (char) {
+        in '0'..'9' -> char - '0'
+        in 'a'..'f' -> char - 'a' + 10
+        in 'A'..'F' -> char - 'A' + 10
+        else -> -1
+    }
+
+    private fun looksLikeEncryptedKeyset(bytes: ByteArray): Boolean {
+        val cursor = ProtoCursor(bytes)
+        var keysetInfo: ByteArray? = null
+        var encryptedKeyset: ByteArray? = null
+        while (cursor.hasRemaining()) {
+            val tag = cursor.readVarint() ?: return false
+            val fieldNumber = tag ushr 3
+            val wireType = (tag and 7L).toInt()
+            if (fieldNumber == 0L || wireType != 2) return false
+            val value = cursor.readLengthDelimited() ?: return false
+            when (fieldNumber) {
+                2L -> {
+                    if (encryptedKeyset != null) return false
+                    encryptedKeyset = value
+                }
+                3L -> {
+                    if (keysetInfo != null) return false
+                    keysetInfo = value
+                }
+                else -> return false
+            }
         }
-        return decoded.isNotEmpty()
+        val info = keysetInfo ?: return false
+        val encrypted = encryptedKeyset ?: return false
+        return encrypted.isNotEmpty() && looksLikeKeysetInfo(info)
+    }
+
+    private fun looksLikeKeysetInfo(bytes: ByteArray): Boolean {
+        val cursor = ProtoCursor(bytes)
+        var hasPrimaryKeyId = false
+        var keyCount = 0
+        while (cursor.hasRemaining()) {
+            val tag = cursor.readVarint() ?: return false
+            val fieldNumber = tag ushr 3
+            val wireType = (tag and 7L).toInt()
+            when {
+                fieldNumber == 1L && wireType == 0 -> {
+                    if (hasPrimaryKeyId) return false
+                    val primaryKeyId = cursor.readVarint() ?: return false
+                    if (primaryKeyId <= 0L || primaryKeyId > 0xFFFF_FFFFL) return false
+                    hasPrimaryKeyId = true
+                }
+                fieldNumber == 2L && wireType == 2 -> {
+                    val keyInfo = cursor.readLengthDelimited() ?: return false
+                    if (!looksLikeKeyInfo(keyInfo)) return false
+                    keyCount++
+                }
+                else -> return false
+            }
+        }
+        return hasPrimaryKeyId && keyCount > 0
+    }
+
+    private fun looksLikeKeyInfo(bytes: ByteArray): Boolean {
+        val cursor = ProtoCursor(bytes)
+        var typeUrl: String? = null
+        var keyId: Long? = null
+        while (cursor.hasRemaining()) {
+            val tag = cursor.readVarint() ?: return false
+            val fieldNumber = tag ushr 3
+            val wireType = (tag and 7L).toInt()
+            when {
+                fieldNumber == 1L && wireType == 2 -> {
+                    if (typeUrl != null) return false
+                    val rawUrl = cursor.readLengthDelimited() ?: return false
+                    val decoded = String(rawUrl, Charsets.UTF_8)
+                    if (decoded.isBlank()) return false
+                    typeUrl = decoded
+                }
+                fieldNumber == 2L && wireType == 0 -> {
+                    cursor.readVarint() ?: return false
+                }
+                fieldNumber == 3L && wireType == 0 -> {
+                    if (keyId != null) return false
+                    val value = cursor.readVarint() ?: return false
+                    if (value <= 0L || value > 0xFFFF_FFFFL) return false
+                    keyId = value
+                }
+                fieldNumber == 4L && wireType == 0 -> {
+                    cursor.readVarint() ?: return false
+                }
+                else -> return false
+            }
+        }
+        return typeUrl != null && keyId != null
+    }
+
+    private class ProtoCursor(private val bytes: ByteArray) {
+        private var offset = 0
+
+        fun hasRemaining(): Boolean = offset < bytes.size
+
+        fun readVarint(): Long? {
+            var result = 0L
+            var shift = 0
+            while (shift < 64) {
+                if (offset >= bytes.size) return null
+                val byte = bytes[offset++].toInt() and 0xFF
+                if (shift == 63 && (byte and 0xFE) != 0) return null
+                result = result or ((byte and 0x7F).toLong() shl shift)
+                if ((byte and 0x80) == 0) return result
+                shift += 7
+            }
+            return null
+        }
+
+        fun readLengthDelimited(): ByteArray? {
+            val length = readVarint() ?: return null
+            if (length < 0L || length > bytes.size - offset) return null
+            val start = offset
+            offset += length.toInt()
+            return bytes.copyOfRange(start, offset)
+        }
     }
 
     private fun legacyCorruptedKeysets(): SecretContainerCorruptedException =
