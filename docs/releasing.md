@@ -76,6 +76,8 @@ bash docker-build.sh :app:testDebugUnitTest :app:lintRelease :app:assembleReleas
 ### 4.5 依赖巡检
 用完整的 `releaseRuntimeClasspath` 报告：`->` 取箭头后的版本，忽略 `(c)` 约束行，折叠 `(*)` 重复，KMP 根坐标与 `-android`/`-jvm` 变体都保留，按精确版本查 OSV `querybatch`，并带一个已知脆弱版本作正控制。最近一次完整清单是 115 个坐标，POM 许可均属 Apache-2.0 家族，OSV 查询 0 命中；0 命中只说明 OSV 索引没有匹配，不等于没有漏洞。debug/test/ksp/构建插件不在 release 运行时范围；NVD、Android Security Bulletin 和厂商公告没有覆盖；OSV 对 AndroidX 与 Google Maven 的覆盖也不完整。
 
+**凭据存储依赖与迁移窗口**：活动凭据存储 `KeystoreSecretStore` 只使用 Android Keystore 与 Java 标准库（256 位 AES-GCM、随机 nonce、AAD 绑定版本与密钥代号），不使用 `androidx.security:security-crypto`、Tink 或 Gson 写入新凭据。`androidx.security:security-crypto:1.1.0-alpha06`（含它带入的 `com.google.crypto.tink:tink-android:1.8.0` 与 shaded protobuf、`com.google.code.gson:gson:2.8.9`）在本轮保留一个版本，仅作为旧容器 `zotero_od_secure_secrets.xml` 的只读迁移读取器；本轮不改 `app/build.gradle.kts` 依赖列表，不移除三个零引用依赖。依赖漏洞核查结论沿用上面的有界证据：`releaseRuntimeClasspath` 115 个坐标、POM 许可属 Apache-2.0 家族、OSV `querybatch` 0 命中并带已知脆弱版本正控制；本地可查证据未发现可复现 CVE，但 NVD、Android Security Bulletin 与厂商公告未覆盖，OSV 对 AndroidX 与 Google Maven 的覆盖不完整，0 命中不等于没有漏洞。`NOTICE` §7.6 仍把 security-crypto、Tink 与 Gson 列为分发前的安全复核项。后续版本移除该依赖、更新 `NOTICE` 与随包 `app/src/main/assets/licenses/NOTICE`、以及许可核对脚本的预期变更，都必须经维护者确认，并重跑依赖清单、POM 许可抓取、OSV 查询与 `scripts/license-check.sh`。
+
 `scripts/license-check.sh` 把依赖清单与 `NOTICE` 的坐标做双向集合比对，并把 APK 内的 OkHttp PSL NOTICE 与副本逐字节比较；`release.yml` 在每次 release 构建后执行它。依赖一旦变化，要重新列坐标、重抓 POM 许可证、重跑 OSV，并重新核对 APK 的 `META-INF` 版本标记与 dex。从候选冻结到 Release 发布之间不接受非安全依赖升级；安全升级需维护者批准，重跑完整门禁和相关设备用例，并在 `CHANGELOG.md` 记录。发布后一周内只接受阻断级或高优先级修复，不做常规升级。
 
 ### 4.6 可复现性
@@ -244,6 +246,7 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 - 维护者已在真机上安装并确认 debug 包可用，但签名正式包没有安装记录，§9 的逐项清单证据与签名正式包的安装/升级演练尚未按条目归档（含 `install -r`、TalkBack、200% 字体、API 26–36 与 16 KB 页设备运行时）。
 - 可复现性只有一次实测（两次构建字节不同），没有重跑，也没有做清空 Gradle 缓存、禁用 build cache 的 A/B；依赖巡检的 0 命中来自 OSV `querybatch` 的一次记录，复核者没有重跑依赖报告与 POM 抓取，NVD、Android Security Bulletin 与厂商公告未覆盖。
 - F-Droid 与 Google Play 未启动：`fdroid lint`、`fdroid build`、`checkupdates` 没有运行，Play 开发者账号与后台不存在。
+- **凭据存储替换（本轮代码，待发布）**：活动凭据存储已改为自实现的 Android Keystore AES-256-GCM 容器，`androidx.security:security-crypto:1.1.0-alpha06` 仅作为旧容器的只读迁移读取器保留在依赖与 `NOTICE` 中；`NOTICE` §7.6 对 security-crypto、Tink 与 Gson 的分发前安全复核项尚未关闭，依赖移除、`NOTICE` 及随包许可副本更新待维护者决定；三个零引用依赖的清理延后。旧容器只读迁移、StrongBox 优先与回退、强杀、失败降级与待删除清理分支尚无真机验收证据：真机上的 StrongBox 硬件密钥与同签名覆盖升级后的真实旧容器迁移未验证，模拟器或仪器测试结果不能替代真机；依赖漏洞核查仍受 OSV 范围限制，NVD、Android Security Bulletin 与厂商公告未覆盖。
 
 ## 11. 首发前要维护者决定的事
 

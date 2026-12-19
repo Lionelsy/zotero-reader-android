@@ -54,7 +54,8 @@ class OneDriveAuthException(
  *
  * Security guarantees:
  * - All tokens, PKCE verifiers, CSRF states, and PKCE timestamps are stored exclusively in
- *   [AppPreferences] Android Keystore-backed EncryptedSharedPreferences (memory-only fallback if Keystore fails).
+ *   [AppPreferences] over the Android Keystore AES-256-GCM container (memory-only fallback if
+ *   Keystore fails).
  * - Sensitive material (`code`, `code_verifier`, `state`, `access_token`, `refresh_token`,
  *   `Authorization` header, raw callback query, raw token JSON) is NEVER written to logs or
  *   retained in exception causes.

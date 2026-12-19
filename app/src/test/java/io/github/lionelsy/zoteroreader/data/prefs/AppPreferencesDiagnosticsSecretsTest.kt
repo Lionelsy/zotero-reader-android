@@ -86,4 +86,41 @@ class AppPreferencesDiagnosticsSecretsTest {
         initialized.value
         assertEquals(values.toSet(), currentCrashSanitizerSecrets(initialized).toSet())
     }
+
+    @Test
+    fun diagnosticsSecretValuesIncludeAccountPiiAndSanitizerStripsBareValues() {
+        val prefs = newPrefs()
+        val displayName = "Sensitive Account Display Name 424242"
+        val email = "sensitive.account@example.org"
+        prefs.oneDriveAccountDisplayName = displayName
+        prefs.oneDriveAccountEmail = email
+
+        val secrets = prefs.diagnosticsSecretValues()
+        assertTrue(
+            "diagnostics secrets must include the account display name: $secrets",
+            secrets.contains(displayName)
+        )
+        assertTrue(
+            "diagnostics secrets must include the account email: $secrets",
+            secrets.contains(email)
+        )
+
+        try {
+            SafeCrashRecorder.setExtraSecretsProvider { prefs.diagnosticsSecretValues() }
+            val sanitized = SafeCrashRecorder.sanitizeForDisplay(
+                "diagnostic failure mentioning $displayName and $email"
+            )
+            assertFalse(
+                "display text must not contain the bare display name: $sanitized",
+                sanitized.contains(displayName)
+            )
+            assertFalse(
+                "display text must not contain the bare email: $sanitized",
+                sanitized.contains(email)
+            )
+            assertTrue(sanitized.contains("[REDACTED]"))
+        } finally {
+            SafeCrashRecorder.setExtraSecretsProvider(null)
+        }
+    }
 }

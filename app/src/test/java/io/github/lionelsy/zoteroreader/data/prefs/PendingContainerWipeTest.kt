@@ -299,4 +299,111 @@ class PendingContainerWipeTest {
         assertEquals(2, attempts)
         assertTrue(wipe.isRecorded)
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Migration record-key ownership (resolved through SecretMigrationBridge until implemented)
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun threeContainerWipeRecordKeysAreDistinctAndKeepTheirWireValues() {
+        val legacy = SecretMigrationBridge.keyConstant()
+        val newContainer = SecretMigrationBridge.newContainerWipeKey()
+        val cleanup = SecretMigrationBridge.legacyCleanupKey()
+
+        assertEquals("the old record key is a permanent wire value", "secret_container_wipe_pending", legacy)
+        assertEquals("the new active container wipe key is separate", "secret_v2_container_wipe_pending", newContainer)
+        assertEquals("the post-migration legacy cleanup key is separate", "secret_legacy_container_cleanup_pending", cleanup)
+        assertTrue("all three record keys must differ", legacy != newContainer && legacy != cleanup && newContainer != cleanup)
+    }
+
+    @Test
+    fun recordKeyIsolationWritesAndClearsOnlyItsOwnKey() {
+        val legacyKey = SecretMigrationBridge.keyConstant()
+        val newContainerKey = SecretMigrationBridge.newContainerWipeKey()
+        val cleanupKey = SecretMigrationBridge.legacyCleanupKey()
+        val general = QueueingGeneralStore()
+        val keyWipe = SecretMigrationBridge.pendingWipe(general, legacyKey, sleep = {})
+        val cleanupWipe = SecretMigrationBridge.pendingWipe(general, cleanupKey, sleep = {})
+        val newWipe = SecretMigrationBridge.pendingWipe(general, newContainerKey, sleep = {})
+
+        keyWipe.recorded { ContainerDestruction(filesGone = false, keyDeleted = false) }
+        assertTrue(general.nextLaunch().getBoolean(legacyKey, false))
+        assertFalse(general.nextLaunch().getBoolean(cleanupKey, false))
+        assertFalse(general.nextLaunch().getBoolean(newContainerKey, false))
+
+        cleanupWipe.recorded { ContainerDestruction(filesGone = true, keyDeleted = true) }
+        assertTrue("the legacy record survives another key's wipe", general.nextLaunch().getBoolean(legacyKey, false))
+        assertFalse("a finished cleanup clears its own record", general.nextLaunch().getBoolean(cleanupKey, true))
+        assertFalse(general.nextLaunch().getBoolean(newContainerKey, false))
+
+        newWipe.recorded { ContainerDestruction(filesGone = false, keyDeleted = false) }
+        assertTrue(general.nextLaunch().getBoolean(legacyKey, false))
+        assertFalse(general.nextLaunch().getBoolean(cleanupKey, false))
+        assertTrue(general.nextLaunch().getBoolean(newContainerKey, false))
+
+        keyWipe.recorded { ContainerDestruction(filesGone = true, keyDeleted = true) }
+        assertFalse("the legacy record is cleared by its own key only", general.nextLaunch().getBoolean(legacyKey, true))
+        assertFalse(general.nextLaunch().getBoolean(cleanupKey, false))
+        assertTrue("another key's record is untouched", general.nextLaunch().getBoolean(newContainerKey, false))
+    }
+
+    @Test
+    fun defaultConstructionStillUsesTheLegacyRecordKeyOnly() {
+        val legacyKey = SecretMigrationBridge.keyConstant()
+        val newContainerKey = SecretMigrationBridge.newContainerWipeKey()
+        val cleanupKey = SecretMigrationBridge.legacyCleanupKey()
+        val general = QueueingGeneralStore()
+        val wipe = SecretMigrationBridge.pendingWipe(general, recordKey = null, sleep = {})
+
+        val outcome = wipe.recorded { ContainerDestruction(filesGone = false, keyDeleted = false) }
+
+        assertFalse(outcome.secretsGone)
+        assertTrue(general.nextLaunch().getBoolean(legacyKey, false))
+        assertFalse(general.nextLaunch().getBoolean(newContainerKey, false))
+        assertFalse(general.nextLaunch().getBoolean(cleanupKey, false))
+        assertTrue(wipe.isRecorded)
+    }
+
+    @Test
+    fun finishBeforeOpeningOnlyConsumesItsOwnRecordKey() {
+        val legacyKey = SecretMigrationBridge.keyConstant()
+        val newContainerKey = SecretMigrationBridge.newContainerWipeKey()
+        val cleanupKey = SecretMigrationBridge.legacyCleanupKey()
+        val general = QueueingGeneralStore()
+        general.putBooleanDurable(newContainerKey, true)
+        general.putBooleanDurable(cleanupKey, true)
+        val keyWipe = SecretMigrationBridge.pendingWipe(general, legacyKey, sleep = {})
+        val cleanupWipe = SecretMigrationBridge.pendingWipe(general, cleanupKey, sleep = {})
+        val newWipe = SecretMigrationBridge.pendingWipe(general, newContainerKey, sleep = {})
+
+        var keyAttempts = 0
+        assertNull(
+            "the legacy wipe record is absent, so it must not react to other keys",
+            keyWipe.finishBeforeOpening {
+                keyAttempts++
+                ContainerDestruction(filesGone = true, keyDeleted = true)
+            }
+        )
+        assertEquals(0, keyAttempts)
+
+        var newAttempts = 0
+        assertNull(newWipe.finishBeforeOpening {
+            newAttempts++
+            ContainerDestruction(filesGone = true, keyDeleted = true)
+        })
+        assertEquals(1, newAttempts)
+        assertFalse(general.nextLaunch().getBoolean(newContainerKey, true))
+        assertTrue("the cleanup record is independent and survives", general.nextLaunch().getBoolean(cleanupKey, true))
+        assertFalse(general.nextLaunch().getBoolean(legacyKey, false))
+
+        var cleanupAttempts = 0
+        assertNull(cleanupWipe.finishBeforeOpening {
+            cleanupAttempts++
+            ContainerDestruction(filesGone = true, keyDeleted = true)
+        })
+        assertEquals(1, cleanupAttempts)
+        assertFalse(general.nextLaunch().getBoolean(cleanupKey, true))
+        assertFalse(general.nextLaunch().getBoolean(legacyKey, false))
+        assertFalse(general.nextLaunch().getBoolean(newContainerKey, false))
+    }
 }
