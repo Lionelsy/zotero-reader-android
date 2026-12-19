@@ -4,6 +4,7 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalService
 import io.github.lionelsy.zoteroreader.ui.theme.resolveNotePalette
+import io.github.lionelsy.zoteroreader.util.perfTrace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -85,11 +86,13 @@ internal suspend fun renderNoteDocumentForDisplay(
     inlineImages: Map<String, NoteImageLocalResult> = emptyMap(),
     imageLimits: NoteImageInlineLimits = NoteImageInlineLimits()
 ): NoteDocumentSnapshot = withContext(Dispatchers.Default) {
-    val html = renderNoteDocument(
-        key = key,
-        inlineImages = inlineImages,
-        imageLimits = imageLimits
-    )
+    val html = perfTrace("note.build_html") {
+        renderNoteDocument(
+            key = key,
+            inlineImages = inlineImages,
+            imageLimits = imageLimits
+        )
+    }
     NoteDocumentSnapshot(html = html, contentHash = html.hashCode())
 }
 

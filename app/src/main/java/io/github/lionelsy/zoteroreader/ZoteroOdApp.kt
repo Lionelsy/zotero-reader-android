@@ -42,6 +42,7 @@ import io.github.lionelsy.zoteroreader.sync.startClearAllOnProcessStart
 import io.github.lionelsy.zoteroreader.ui.launchOrphanPartSweep
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import io.github.lionelsy.zoteroreader.util.perfTrace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -104,12 +105,14 @@ class ZoteroOdApplication : Application(), AppDependencies {
         SafeCrashRecorder.install(this) { currentCrashSanitizerSecrets(prefsDelegate) }
         SafeCrashRecorder.leaveBreadcrumb("app_onCreate")
         super.onCreate()
-        // Nothing heavy on the main thread: prefs/SQLite/network/WebView warm-up all happen on an
-        // IO scope, so the first frame is not blocked by Keystore, schema migration or TLS setup.
-        warmUpCriticalDependencies()
-        // Touching the property is the point: a clear all that an earlier process did not finish
-        // is resumed here, before any screen exists that could start something the wipe must stop.
-        clearAllData
+        perfTrace("app.onCreate") {
+            // Nothing heavy on the main thread: prefs/SQLite/network/WebView warm-up all happen on an
+            // IO scope, so the first frame is not blocked by Keystore, schema migration or TLS setup.
+            warmUpCriticalDependencies()
+            // Touching the property is the point: a clear all that an earlier process did not finish
+            // is resumed here, before any screen exists that could start something the wipe must stop.
+            clearAllData
+        }
     }
 
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -191,12 +194,16 @@ class ZoteroOdApplication : Application(), AppDependencies {
      */
     private fun warmUpCriticalDependencies() {
         startupScope.launch {
-            runCatching { prefs }
-                .onFailure { SafeCrashRecorder.recordNonFatal("warmup_prefs", it) }
+            perfTrace("app.warmup.prefs") {
+                runCatching { prefs }
+                    .onFailure { SafeCrashRecorder.recordNonFatal("warmup_prefs", it) }
+            }
         }
         startupScope.launch {
-            runCatching { database.openHelper.writableDatabase }
-                .onFailure { SafeCrashRecorder.recordNonFatal("warmup_database", it) }
+            perfTrace("app.warmup.database") {
+                runCatching { database.openHelper.writableDatabase }
+                    .onFailure { SafeCrashRecorder.recordNonFatal("warmup_database", it) }
+            }
             // Only after the database is open (and its schema migration has run) can the derived
             // index be rebuilt from the creator arrays. `runOnce` keeps it to one background pass
             // and leaves the marker unset if the rebuild fails, so the next launch retries.

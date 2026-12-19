@@ -110,6 +110,7 @@ import io.github.lionelsy.zoteroreader.sync.releasePersistedSafGrant
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.SecretRedactor
+import io.github.lionelsy.zoteroreader.util.perfTraceFirstEmission
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
@@ -2170,7 +2171,9 @@ class MainViewModel(
         noteSummariesForQueryFlow(
             query = query,
             allNotes = { libraryDao.observeAllNoteSummaries() },
-            searchNotes = { pattern -> libraryDao.searchNoteSummaries(pattern) },
+            searchNotes = { pattern ->
+                libraryDao.searchNoteSummaries(pattern).perfTraceFirstEmission("vm.search.notes")
+            },
             onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
         )
 
@@ -5052,8 +5055,12 @@ class MainViewModel(
     private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> =
         searchItemsCombinedFlow(
             query = query,
-            searchFts = { ftsQuery -> libraryDao.searchItemListRowsFts(ftsQuery) },
-            searchLike = { pattern -> libraryDao.searchItemListRowsLike(pattern) },
+            searchFts = { ftsQuery ->
+                libraryDao.searchItemListRowsFts(ftsQuery).perfTraceFirstEmission("vm.search.fts")
+            },
+            searchLike = { pattern ->
+                libraryDao.searchItemListRowsLike(pattern).perfTraceFirstEmission("vm.search.like")
+            },
             onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) },
             onAuthorHits = { safeQuery, matchedAuthors ->
                 _searchAuthorHits.value = SearchAuthorHits(safeQuery, matchedAuthors)

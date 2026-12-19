@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.Window
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -19,7 +20,9 @@ import io.github.lionelsy.zoteroreader.ui.MainScreen
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import io.github.lionelsy.zoteroreader.ui.theme.AppSystemBarAppearanceEffect
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import io.github.lionelsy.zoteroreader.util.PerfFrameMetricsMonitor
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import io.github.lionelsy.zoteroreader.util.perfTrace
 import kotlinx.coroutines.flow.first
 
 class MainActivity : ComponentActivity() {
@@ -28,46 +31,60 @@ class MainActivity : ComponentActivity() {
         MainViewModel.Factory(zoteroApplication())
     }
 
+    private var frameMetricsListener: Window.OnFrameMetricsAvailableListener? = null
+
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        perfTrace("mainActivityCreate") {
+            enableEdgeToEdge()
 
-        setContent {
-            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            setContent {
+                val settings by viewModel.settings.collectAsStateWithLifecycle()
 
-            // Startup metric only: report "fully drawn" once the list projection has loaded, so
-            // `am start -W` / logcat measure the app with real content rather than the skeleton.
-            LaunchedEffect(viewModel) {
-                viewModel.listContentLoaded.first { it }
-                reportFullyDrawn()
-            }
+                // Startup metric only: report "fully drawn" once the list projection has loaded, so
+                // `am start -W` / logcat measure the app with real content rather than the skeleton.
+                LaunchedEffect(viewModel) {
+                    viewModel.listContentLoaded.first { it }
+                    reportFullyDrawn()
+                }
 
-            DisposableEffect(settings.secureScreenEnabled) {
-                if (settings.secureScreenEnabled) {
-                    window.setFlags(
-                        WindowManager.LayoutParams.FLAG_SECURE,
-                        WindowManager.LayoutParams.FLAG_SECURE
+                DisposableEffect(settings.secureScreenEnabled) {
+                    if (settings.secureScreenEnabled) {
+                        window.setFlags(
+                            WindowManager.LayoutParams.FLAG_SECURE,
+                            WindowManager.LayoutParams.FLAG_SECURE
+                        )
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                    onDispose {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                }
+
+                val windowSizeClass = calculateWindowSizeClass(this)
+
+                ZoteroStudyTheme(themeMode = settings.themeMode) {
+                    AppSystemBarAppearanceEffect()
+
+                    MainScreen(
+                        viewModel = viewModel,
+                        windowWidthSizeClass = windowSizeClass.widthSizeClass
                     )
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
-                onDispose {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
             }
 
-            val windowSizeClass = calculateWindowSizeClass(this)
-
-            ZoteroStudyTheme(themeMode = settings.themeMode) {
-                AppSystemBarAppearanceEffect()
-
-                MainScreen(
-                    viewModel = viewModel,
-                    windowWidthSizeClass = windowSizeClass.widthSizeClass
-                )
+            if (BuildConfig.DEBUG) {
+                frameMetricsListener = PerfFrameMetricsMonitor.attach(window)
             }
         }
+    }
+
+    override fun onDestroy() {
+        PerfFrameMetricsMonitor.detach(window, frameMetricsListener)
+        frameMetricsListener = null
+        super.onDestroy()
     }
 }
 
