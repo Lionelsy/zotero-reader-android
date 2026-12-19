@@ -779,7 +779,7 @@ class SecretStoreInstrumentedTest {
     }
 
     // ---------------------------------------------------------------------------------------
-    // 13. Production destruction removes only the new container and new alias
+    // 13. Production destruction removes only the new container and new key aliases
     // ---------------------------------------------------------------------------------------
 
     @Test
@@ -796,6 +796,23 @@ class SecretStoreInstrumentedTest {
         val newContainer = newSecretContainerFile(context.noBackupFilesDir)
         assertTrue("precondition: new container exists", newContainer.exists())
         assertTrue("precondition: new master key exists", newSecretKeyAliasExists())
+
+        // Rotate once so the live master key moves to the odd-generation rotation alias and the
+        // primary alias is removed: destruction must clear both generation aliases.
+        assertEquals(
+            "credential removal must rotate the master key",
+            CredentialRemoval.PERSISTED,
+            store.removeCredentials("new_container_probe")
+        )
+        assertTrue("precondition: the container survives the rotation", newContainer.exists())
+        assertFalse(
+            "precondition: the primary alias is gone after rotation",
+            newSecretKeyAliasExists(listOf(NEW_SECRET_KEY_ALIAS))
+        )
+        assertTrue(
+            "precondition: the rotation alias now holds the live master key",
+            newSecretKeyAliasExists(listOf(NEW_SECRET_KEY_ROTATION_ALIAS))
+        )
 
         val destruction = destroyProductionSecretContainer(context)
 
@@ -1574,11 +1591,13 @@ class SecretStoreInstrumentedTest {
     }
 
     private fun newSecretKeyAliases(): List<String> =
-        listOf(NEW_SECRET_KEY_ALIAS, "${NEW_SECRET_KEY_ALIAS}_rotation")
+        listOf(NEW_SECRET_KEY_ALIAS, NEW_SECRET_KEY_ROTATION_ALIAS)
 
-    private fun newSecretKeyAliasExists(): Boolean = runCatching {
+    private fun newSecretKeyAliasExists(
+        aliases: List<String> = newSecretKeyAliases()
+    ): Boolean = runCatching {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        newSecretKeyAliases().any { alias -> keyStore.containsAlias(alias) }
+        aliases.any { alias -> keyStore.containsAlias(alias) }
     }.getOrDefault(false)
 
     private fun deleteNewSecretKeyAlias() {
@@ -1622,6 +1641,7 @@ class SecretStoreInstrumentedTest {
 
     private companion object {
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        const val NEW_SECRET_KEY_ROTATION_ALIAS = NEW_SECRET_KEY_ALIAS + "_rotation"
         const val VERIFIED_MARKER_KEY = "secret_store_v2_verified"
         const val API_KEY = "instrumented-zotero-api-key-1234"
         const val ACCESS_TOKEN = "instrumented-access-token"
