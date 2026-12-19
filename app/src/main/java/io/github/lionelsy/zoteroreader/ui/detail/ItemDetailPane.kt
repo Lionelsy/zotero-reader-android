@@ -938,10 +938,10 @@ private fun DetailTopBar(
         if (pdfAttachments.isNotEmpty()) {
             if (pdfAttachments.size == 1) {
                 val onlyPdf = pdfAttachments.single()
-                // A repeat request for a PDF that is still downloading used to cancel that
-                // download and start it over from byte zero; the ViewModel ignores it now. The
-                // action shows the progress where the user looks for feedback, and takes no taps
-                // until the file is there.
+                // While the PDF downloads, the action shows its progress where the user looks for
+                // feedback. A tap never restarts that download: it only moves the open intent back
+                // to this PDF, so the reader opens it the moment the file is there (when the user
+                // is reading another paper by then, it stays a cached copy until asked for).
                 val onlyDownload = downloadStates[onlyPdf.key] as? DownloadState.Downloading
                 Surface(
                     shape = RoundedCornerShape(9.dp),
@@ -949,7 +949,7 @@ private fun DetailTopBar(
                     modifier = Modifier
                         .clip(RoundedCornerShape(9.dp))
                         .heightIn(min = 48.dp)
-                        .clickable(enabled = onlyDownload == null) { onQuickReadPdf(onlyPdf) }
+                        .clickable { onQuickReadPdf(onlyPdf) }
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -1064,10 +1064,9 @@ private fun DetailTopBar(
                     ) {
                         pdfPickerEntries.forEach { entry ->
                             DropdownMenuItem(
-                                // A row whose PDF is downloading takes no taps: asking for it again
-                                // used to abort that download. The ViewModel ignores a repeat now,
-                                // so the row says so here (the card below is gated the same way).
-                                enabled = !entry.isDownloading,
+                                // A row whose PDF is downloading stays tappable: asking for it
+                                // again only moves the open intent to that download, which keeps
+                                // running (the card below follows the same rule).
                                 // The bookmark icon only conveys "current" visually; expose the
                                 // same state to TalkBack so the attachment owning this session
                                 // is announced when the picker opens.
@@ -1601,7 +1600,10 @@ private fun PdfAttachmentCard(
                 if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier
             )
             .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = !isDownloading, onClick = onClick)
+            // Tapping a card whose PDF is downloading moves the open intent to that download
+            // instead of restarting it; the cancel button in the progress row is the only way to
+            // stop it.
+            .clickable(onClick = onClick)
     ) {
         Column(
             modifier = Modifier
