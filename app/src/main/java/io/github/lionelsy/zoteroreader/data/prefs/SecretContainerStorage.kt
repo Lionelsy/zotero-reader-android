@@ -117,6 +117,9 @@ internal class AtomicFileContainerStorage(
 
     override fun exists(): Boolean = existsNoFollow(file)
 
+    internal fun rollbackIdentity(): String? =
+        runCatching { file.canonicalPath }.getOrNull()
+
     override fun read(): ByteArray? {
         val attributes = try {
             Files.readAttributes(
@@ -232,4 +235,9 @@ internal class AtomicFileContainerStorage(
         runCatching { Files.deleteIfExists(tempFile.toPath()) }
         return !existsNoFollow(file) && !existsNoFollow(tempFile)
     }
+}
+
+internal fun defaultSecretRollbackGuard(storage: SecretContainerStorage): SecretRollbackGuard {
+    val identity = (storage as? AtomicFileContainerStorage)?.rollbackIdentity()
+    return InProcessSecretRollbackGuard(identity)
 }

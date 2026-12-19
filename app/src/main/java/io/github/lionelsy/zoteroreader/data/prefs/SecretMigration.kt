@@ -25,6 +25,9 @@ import javax.xml.parsers.DocumentBuilderFactory
 /** Ordinary-preference boolean saying the new container was written and verified. */
 internal const val SECRET_STORE_V2_VERIFIED_KEY = "secret_store_v2_verified"
 
+/** Ordinary-preference boolean saying the post-migration legacy cleanup finished completely. */
+internal const val SECRET_STORE_LEGACY_CLEANUP_DONE_KEY = "secret_store_v2_legacy_cleanup_done"
+
 private const val ANDROID_KEYSTORE = "AndroidKeyStore"
 private const val AES_ALGORITHM = "AES"
 private const val LEGACY_KEY_KEYSET_NAME =
@@ -133,13 +136,24 @@ internal fun hasLegacyContainerFiles(context: Context): Boolean {
 }
 
 /**
- * True when the legacy encrypted container could still be read: the main XML exists and the
- * legacy master key alias is present. Alias lookup failures are treated conservatively as present.
+ * True when the legacy encrypted container could still be read: the main XML or its recoverable
+ * `.bak` sibling exists and the legacy master key alias is present. Alias lookup failures are
+ * treated conservatively as present.
  */
 internal fun legacySecretReadableContainerPresent(context: Context): Boolean {
     val appContext = context.applicationContext ?: context
-    if (!pathExistsNoFollow(legacyPrefsFile(appContext))) return false
+    if (!hasLegacyContainerFiles(appContext)) return false
     return legacyAliasPresent(appContext)
+}
+
+/**
+ * The legacy file Android would load: an interrupted SharedPreferences write leaves the newer
+ * content in `.bak`, which the framework restores over the main XML when it opens the prefs file.
+ */
+private fun legacySourceFile(context: Context): File {
+    val appContext = context.applicationContext ?: context
+    val backup = legacyBackupFile(appContext)
+    return if (pathExistsNoFollow(backup)) backup else legacyPrefsFile(appContext)
 }
 
 private fun readLegacyXmlSafely(file: File): ByteArray {
@@ -202,7 +216,7 @@ internal class AndroidLegacySecretContainerReader(
     private val context: Context
 ) : LegacySecretContainerReader {
 
-    override fun exists(): Boolean = pathExistsNoFollow(legacyPrefsFile(context))
+    override fun exists(): Boolean = hasLegacyContainerFiles(context)
 
     override fun artifactsPresent(): Boolean = legacySecretArtifactsPresent(context)
 
@@ -210,7 +224,7 @@ internal class AndroidLegacySecretContainerReader(
 
     override fun readKnownEntries(): Map<String, SecretEntry> {
         if (!exists()) return emptyMap()
-        val bytes = readLegacyXmlSafely(legacyPrefsFile(context))
+        val bytes = readLegacyXmlSafely(legacySourceFile(context))
         precheckLegacyKeysets(bytes)
         requireLegacyMasterKey(context)
         val prefs = try {
@@ -687,10 +701,11 @@ internal fun legacySecretArtifactsPresent(context: Context): Boolean {
  * lazily, so checking or inspecting does not create the new alias; writes seal the whole map with
  * a fresh nonce and replace the file atomically.
  */
-internal class KeystoreSecretMigrationTarget(
+internal class KeystoreSecretMigrationTarget @JvmOverloads constructor(
     private val storage: SecretContainerStorage,
     private val keyProvider: SecretKeyProvider,
-    private val cipher: GcmCipher = AndroidGcmCipher
+    private val cipher: GcmCipher = AndroidGcmCipher,
+    private val rollbackGuard: SecretRollbackGuard = defaultSecretRollbackGuard(storage)
 ) : SecretMigrationTarget {
 
     private val lock = Any()
@@ -707,13 +722,21 @@ internal class KeystoreSecretMigrationTarget(
         val bytes = storage.read()
         if (bytes == null) return@synchronized emptyMap()
         val header = SecretContainerFormat.inspectHeader(bytes)
+        if (!header.versioned) {
+            throw SecretContainerCorruptedException(
+                "Corrupted secret container: unsupported format"
+            )
+        }
         val existingKey = cachedKey ?: loadExistingKeyForRead(header.generation)
             ?: throw UnrecoverableKeyException("Secret master key is missing")
-        if (header.versioned) {
-            SecretContainerFormat.openVersioned(bytes, existingKey, cipher)
-        } else {
-            SecretContainerFormat.open(bytes, existingKey, cipher)
+        val entries = SecretContainerFormat.openVersioned(bytes, existingKey, cipher)
+        val floor = rollbackGuard.floor() ?: 0L
+        if (header.epoch < floor) {
+            throw SecretContainerCorruptedException(
+                "Corrupted secret container: replayed container"
+            )
         }
+        entries
     }
 
     private fun loadExistingKeyForRead(generation: Int): SecretKey? {
@@ -727,8 +750,29 @@ internal class KeystoreSecretMigrationTarget(
     }
 
     override fun writeEntriesAtomically(entries: Map<String, SecretEntry>): Unit = synchronized(lock) {
-        val container = SecretContainerFormat.seal(entries, key(), cipher)
+        val existingBytes = storage.read()
+        val existingEpoch = try {
+            existingBytes?.let { SecretContainerFormat.inspectHeader(it).epoch } ?: 0L
+        } catch (_: SecretContainerCorruptedException) {
+            0L
+        }
+        val floor = rollbackGuard.floor() ?: 0L
+        val base = maxOf(floor, existingEpoch)
+        if (base >= Long.MAX_VALUE) {
+            throw IOException("Secret container write epoch exhausted")
+        }
+        val epoch = base + 1
+        val container = SecretContainerFormat.sealVersioned(
+            entries,
+            key(),
+            0,
+            cipher,
+            epoch
+        )
         storage.writeAtomically(container)
+        if (!rollbackGuard.record(epoch)) {
+            throw IOException("Secret container write epoch was not recorded")
+        }
     }
 
     override fun deleteNewContainer(): Boolean = synchronized(lock) {
@@ -822,10 +866,10 @@ internal class LegacySecretMigration(
             }
         }
 
-        // 3. No legacy container: nothing to migrate. Any leftover legacy files or alias (for
-        // example only a `.bak` or only the old alias) are unreadable residue and are destroyed
-        // through the recorded cleanup path without reading entries. The marker is best-effort
-        // for an app that never had one; a failure here does not block opening the new store.
+        // 3. No legacy container file (main XML or recoverable .bak): nothing to migrate. Any
+        // leftover legacy alias or file residue is unreadable and is destroyed through the
+        // recorded cleanup path without reading entries. The marker is best-effort for an app
+        // that never had one; a failure here does not block opening the new store.
         val legacyExists = if (legacyWipeFinished) {
             false
         } else {
@@ -867,6 +911,7 @@ internal class LegacySecretMigration(
                 is MarkerRead.Value -> {
                     val markerAlreadySet = marker.verified
                     val markerSet = if (markerAlreadySet) true else writeMarker(true)
+                    if (!artifactsPresent) markLegacyCleanupDoneIfAbsent()
                     LegacyMigrationResult(
                         status = LegacyMigrationStatus.NO_LEGACY,
                         migratedEntryCount = 0,
@@ -907,9 +952,10 @@ internal class LegacySecretMigration(
     }
 
     private fun handleVerifiedExisting(targetExists: Boolean): LegacyMigrationResult {
+        var targetEntries: Map<String, SecretEntry> = emptyMap()
         if (targetExists) {
             try {
-                SecretInitRetry.run(
+                targetEntries = SecretInitRetry.run(
                     delaysMs = delaysMs,
                     sleep = sleep,
                     onRetry = { report(onRetry, it) }
@@ -930,12 +976,135 @@ internal class LegacySecretMigration(
                 )
             }
         }
+
+        if (readLegacyCleanupDone()) {
+            val legacyReadable = try {
+                legacyReader.readableArtifactsPresent()
+            } catch (t: Throwable) {
+                report(recordNonFatal, t)
+                return LegacyMigrationResult(
+                    status = LegacyMigrationStatus.TRANSIENT_FAILURE,
+                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    verifiedMarkerSet = true
+                )
+            }
+            if (legacyReadable) {
+                return mergeReappearedLegacy(targetEntries)
+            }
+        }
+
         // The committed new container is authoritative (even when empty or missing): old values
         // are never read back into it. Only a recorded cleanup of the old source is done.
         val cleanup = runLegacyCleanupRecorded()
         return LegacyMigrationResult(
             status = LegacyMigrationStatus.ALREADY_MIGRATED,
             migratedEntryCount = 0,
+            legacyCleanup = cleanup.destruction,
+            legacyCleanupPending = cleanup.pending,
+            verifiedMarkerSet = true
+        )
+    }
+
+    /**
+     * A legacy container that is readable again after the post-migration cleanup completed was
+     * written by an older release after a downgrade (its legacy alias had been destroyed with the
+     * migration). Merge those entries into the verified new container instead of deleting them.
+     */
+    private fun mergeReappearedLegacy(
+        targetEntries: Map<String, SecretEntry>
+    ): LegacyMigrationResult {
+        val legacyEntries = try {
+            SecretInitRetry.run(
+                delaysMs = delaysMs,
+                sleep = sleep,
+                onRetry = { report(onRetry, it) }
+            ) {
+                legacyReader.readKnownEntries()
+            }
+        } catch (t: Throwable) {
+            if (SecretFailureClassifier.classify(t) == SecretFailureKind.CONFIRMED_CORRUPT) {
+                report(recordNonFatal, t)
+                val cleanup = runLegacyCleanupRecorded()
+                return LegacyMigrationResult(
+                    status = LegacyMigrationStatus.LEGACY_CORRUPT,
+                    migratedEntryCount = 0,
+                    legacyCleanup = cleanup.destruction,
+                    legacyCleanupPending = cleanup.pending,
+                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    verifiedMarkerSet = true
+                )
+            }
+            report(recordNonFatal, t)
+            return LegacyMigrationResult(
+                status = LegacyMigrationStatus.TRANSIENT_FAILURE,
+                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                verifiedMarkerSet = true
+            )
+        }
+
+        val merged = LinkedHashMap<String, SecretEntry>(targetEntries)
+        var changed = false
+        for ((key, entry) in legacyEntries) {
+            if (merged[key] != entry) {
+                merged[key] = entry
+                changed = true
+            }
+        }
+        if (changed) {
+            try {
+                SecretInitRetry.run(
+                    delaysMs = delaysMs,
+                    sleep = sleep,
+                    onRetry = { report(onRetry, it) }
+                ) {
+                    target.writeEntriesAtomically(merged)
+                }
+            } catch (t: Throwable) {
+                report(recordNonFatal, t)
+                val status = if (SecretFailureClassifier.classify(t) == SecretFailureKind.CONFIRMED_CORRUPT) {
+                    LegacyMigrationStatus.NEW_CONTAINER_CORRUPT
+                } else {
+                    LegacyMigrationStatus.TRANSIENT_FAILURE
+                }
+                return LegacyMigrationResult(
+                    status = status,
+                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    verifiedMarkerSet = true
+                )
+            }
+            val readback = try {
+                SecretInitRetry.run(
+                    delaysMs = delaysMs,
+                    sleep = sleep,
+                    onRetry = { report(onRetry, it) }
+                ) {
+                    target.readAllEntries()
+                }
+            } catch (t: Throwable) {
+                report(recordNonFatal, t)
+                val status = if (SecretFailureClassifier.classify(t) == SecretFailureKind.CONFIRMED_CORRUPT) {
+                    LegacyMigrationStatus.NEW_CONTAINER_CORRUPT
+                } else {
+                    LegacyMigrationStatus.TRANSIENT_FAILURE
+                }
+                return LegacyMigrationResult(
+                    status = status,
+                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    verifiedMarkerSet = true
+                )
+            }
+            if (readback != merged) {
+                report(recordNonFatal, IllegalStateException("Secret migration readback mismatch"))
+                return LegacyMigrationResult(
+                    status = LegacyMigrationStatus.VERIFICATION_FAILED,
+                    verifiedMarkerSet = true
+                )
+            }
+        }
+        val cleanup = runLegacyCleanupRecorded()
+        return LegacyMigrationResult(
+            status = if (changed) LegacyMigrationStatus.MIGRATED else LegacyMigrationStatus.ALREADY_MIGRATED,
+            migratedEntryCount = legacyEntries.size,
             legacyCleanup = cleanup.destruction,
             legacyCleanupPending = cleanup.pending,
             verifiedMarkerSet = true
@@ -1145,11 +1314,41 @@ internal class LegacySecretMigration(
             }
         }
         val outcome = last
+        val pending = outcome == null || !outcome.finished
+        if (!pending) markLegacyCleanupDoneIfAbsent()
         return CleanupOutcome(
             destruction = outcome,
-            pending = outcome == null || !outcome.finished
+            pending = pending
         )
     }
+
+    private fun markLegacyCleanupDoneIfAbsent() {
+        val artifactsPresent = try {
+            legacyReader.artifactsPresent()
+        } catch (t: Throwable) {
+            report(recordNonFatal, t)
+            true
+        }
+        if (artifactsPresent) return
+        try {
+            if (!generalStore.putBooleanDurable(SECRET_STORE_LEGACY_CLEANUP_DONE_KEY, true)) {
+                report(
+                    recordNonFatal,
+                    IOException("Legacy cleanup completion marker could not be written")
+                )
+            }
+        } catch (t: Throwable) {
+            report(recordNonFatal, t)
+        }
+    }
+
+    private fun readLegacyCleanupDone(): Boolean =
+        try {
+            generalStore.getBoolean(SECRET_STORE_LEGACY_CLEANUP_DONE_KEY, false)
+        } catch (t: Throwable) {
+            report(recordNonFatal, t)
+            false
+        }
 
     private sealed interface MarkerRead {
         data class Value(val verified: Boolean) : MarkerRead
@@ -1279,7 +1478,9 @@ internal fun openProductionSecretMigration(
         legacyReader = AndroidLegacySecretContainerReader(appContext),
         target = KeystoreSecretMigrationTarget(
             storage = AtomicFileContainerStorage(newSecretContainerFile(appContext.noBackupFilesDir)),
-            keyProvider = AndroidKeystoreSecretKeyProvider(appContext, NEW_SECRET_KEY_ALIAS)
+            keyProvider = AndroidKeystoreSecretKeyProvider(appContext, NEW_SECRET_KEY_ALIAS),
+            cipher = AndroidGcmCipher,
+            rollbackGuard = SharedPrefsSecretRollbackGuard(appContext)
         ),
         destroyLegacyContainer = { destroyLegacySecretContainer(appContext) },
         legacyWipe = PendingContainerWipe(

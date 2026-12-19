@@ -256,12 +256,13 @@ internal class AndroidKeystoreSecretKeyProvider(
  * key intact, and a failed old-key deletion leaves the verified new container readable while the
  * cleanup is retried on the next operation or launch.
  */
-internal class KeystoreSecretStore(
+internal class KeystoreSecretStore @JvmOverloads constructor(
     private val storage: SecretContainerStorage,
     private val keyProvider: SecretKeyProvider,
     override val strings: AppStrings,
     private val cipher: GcmCipher = AndroidGcmCipher,
-    private val lock: Any = Any()
+    private val lock: Any = Any(),
+    private val rollbackGuard: SecretRollbackGuard = defaultSecretRollbackGuard(storage)
 ) : SecretStore {
 
     private val generationProvider: GenerationSecretKeyProvider? =
@@ -271,6 +272,9 @@ internal class KeystoreSecretStore(
 
     @Volatile
     private var activeGeneration: Int = 0
+
+    @Volatile
+    private var activeEpoch: Long = 0L
 
     @Volatile
     private var pendingStaleGenerationCleanup: Int? = null
@@ -291,25 +295,77 @@ internal class KeystoreSecretStore(
             if (storage.exists()) {
                 val bytes = storage.read()
                 if (bytes != null) {
-                    SecretContainerFormat.open(bytes, masterKey, cipher)
+                    openVersionedContainer(bytes, masterKey)
                 }
             }
         } else {
             val bytes = if (storage.exists()) storage.read() else null
             if (bytes == null) {
                 activeGeneration = 0
+                activeEpoch = 0L
                 masterKey = provider.loadOrCreateKeyForGeneration(0)
             } else {
                 val header = SecretContainerFormat.inspectHeader(bytes)
+                if (!header.versioned) {
+                    throw SecretContainerCorruptedException(
+                        "Corrupted secret container: unsupported format"
+                    )
+                }
                 activeGeneration = header.generation
                 masterKey = provider.loadOrCreateKeyForGeneration(header.generation)
-                if (header.versioned) {
-                    SecretContainerFormat.openVersioned(bytes, masterKey, cipher)
-                } else {
-                    SecretContainerFormat.open(bytes, masterKey, cipher)
-                }
+                openVersionedContainer(bytes, masterKey)
             }
             cleanupStaleGenerationKeysAfterOpen(provider)
+        }
+    }
+
+    private fun openVersionedContainer(
+        bytes: ByteArray,
+        key: SecretKey
+    ): Map<String, SecretEntry> {
+        val header = SecretContainerFormat.inspectHeader(bytes)
+        if (!header.versioned) {
+            throw SecretContainerCorruptedException(
+                "Corrupted secret container: unsupported format"
+            )
+        }
+        val entries = SecretContainerFormat.openVersioned(bytes, key, cipher)
+        validateContainerEpoch(header)
+        activeEpoch = maxOf(activeEpoch, header.epoch)
+        recordEpochFloor(activeEpoch)
+        return entries
+    }
+
+    private fun validateContainerEpoch(header: SecretContainerHeader) {
+        val floor = rollbackGuard.floor() ?: 0L
+        if (header.epoch < floor) {
+            throw SecretContainerCorruptedException(
+                "Corrupted secret container: replayed container"
+            )
+        }
+    }
+
+    private fun nextEpoch(): Long {
+        val floor = rollbackGuard.floor() ?: 0L
+        val base = maxOf(activeEpoch, floor)
+        if (base >= Long.MAX_VALUE) {
+            throw IOException("Secret container write epoch exhausted")
+        }
+        return base + 1
+    }
+
+    private fun recordEpochFloor(epoch: Long) {
+        val recorded = try {
+            rollbackGuard.record(epoch)
+        } catch (t: Throwable) {
+            recordRotationFailure("epoch", t)
+            false
+        }
+        if (!recorded) {
+            recordRotationFailure(
+                "epoch",
+                IllegalStateException("Secret container epoch floor was not recorded")
+            )
         }
     }
 
@@ -439,35 +495,42 @@ internal class KeystoreSecretStore(
 
     private fun loadEntriesAndBytes(): Pair<Map<String, SecretEntry>, ByteArray?> {
         val bytes = storage.read() ?: return emptyMap<String, SecretEntry>() to null
-        val provider = generationProvider
-        if (provider == null) {
-            return SecretContainerFormat.open(bytes, masterKey, cipher) to bytes
-        }
         val header = SecretContainerFormat.inspectHeader(bytes)
-        if (header.generation != activeGeneration) {
+        if (!header.versioned) {
+            throw SecretContainerCorruptedException(
+                "Corrupted secret container: unsupported format"
+            )
+        }
+        val provider = generationProvider
+        if (provider != null && header.generation != activeGeneration) {
             throw AEADBadTagException("Secret container key generation mismatch")
         }
-        val entries = if (header.versioned) {
-            SecretContainerFormat.openVersioned(bytes, masterKey, cipher)
-        } else {
-            SecretContainerFormat.open(bytes, masterKey, cipher)
+        val entries = SecretContainerFormat.openVersioned(bytes, masterKey, cipher)
+        validateContainerEpoch(header)
+        if (header.epoch > activeEpoch) {
+            activeEpoch = header.epoch
+            recordEpochFloor(activeEpoch)
         }
         val postReadCleanup = pendingPostReadOldKeyCleanup
         if (postReadCleanup != null) {
             pendingPostReadOldKeyCleanup = null
-            deleteGenerationKeyBestEffort(provider, postReadCleanup)
+            deleteGenerationKeyBestEffort(provider!!, postReadCleanup)
         }
         return entries to bytes
     }
 
     private fun persist(entries: Map<String, SecretEntry>) {
-        val provider = generationProvider
-        val container = if (provider == null) {
-            SecretContainerFormat.seal(entries, masterKey, cipher)
-        } else {
-            SecretContainerFormat.sealVersioned(entries, masterKey, activeGeneration, cipher)
-        }
+        val epoch = nextEpoch()
+        val container = SecretContainerFormat.sealVersioned(
+            entries,
+            masterKey,
+            activeGeneration,
+            cipher,
+            epoch
+        )
         storage.writeAtomically(container)
+        activeEpoch = epoch
+        recordEpochFloor(epoch)
     }
 
     /**
@@ -535,8 +598,21 @@ internal class KeystoreSecretStore(
         // previously pending cleanup of the same slot.
         pendingStaleGenerationCleanup = null
         pendingCleanupReported = false
+        val nextEpoch = try {
+            nextEpoch()
+        } catch (t: Throwable) {
+            deleteGenerationKeyBestEffort(provider, nextGeneration)
+            recordRotationFailure("seal", t)
+            throw IOException("Failed to rotate secret master key")
+        }
         val sealed = try {
-            SecretContainerFormat.sealVersioned(entries, newKey, nextGeneration, cipher)
+            SecretContainerFormat.sealVersioned(
+                entries,
+                newKey,
+                nextGeneration,
+                cipher,
+                nextEpoch
+            )
         } catch (t: Throwable) {
             deleteGenerationKeyBestEffort(provider, nextGeneration)
             recordRotationFailure("seal", t)
@@ -558,6 +634,8 @@ internal class KeystoreSecretStore(
             if (tryAdoptWrittenContainer(newKey, entries)) {
                 masterKey = newKey
                 activeGeneration = nextGeneration
+                activeEpoch = nextEpoch
+                recordEpochFloor(nextEpoch)
                 deleteOldGenerationAfterCommit(provider, oldGeneration, failOnCleanup)
                 return
             }
@@ -573,6 +651,8 @@ internal class KeystoreSecretStore(
             recordRotationFailure("verify", t)
             masterKey = newKey
             activeGeneration = nextGeneration
+            activeEpoch = nextEpoch
+            recordEpochFloor(nextEpoch)
             pendingPostReadOldKeyCleanup = oldGeneration
             if (failOnCleanup) {
                 throw IOException("Failed to rotate secret master key")
@@ -581,6 +661,8 @@ internal class KeystoreSecretStore(
         }
         masterKey = newKey
         activeGeneration = nextGeneration
+        activeEpoch = nextEpoch
+        recordEpochFloor(nextEpoch)
         deleteOldGenerationAfterCommit(provider, oldGeneration, failOnCleanup)
     }
 
@@ -599,10 +681,17 @@ internal class KeystoreSecretStore(
         return try {
             if (previousBytes != null) {
                 storage.writeAtomically(previousBytes)
+                true
             } else {
-                storage.delete()
+                val deleted = storage.delete()
+                if (!deleted) {
+                    recordRotationFailure(
+                        "rollback",
+                        IllegalStateException("Secret container rollback deletion failed")
+                    )
+                }
+                deleted
             }
-            true
         } catch (t: Throwable) {
             recordRotationFailure("rollback", t)
             false
@@ -786,7 +875,10 @@ internal fun openProductionSecretStore(
     return KeystoreSecretStore(
         storage = AtomicFileContainerStorage(newSecretContainerFile(appContext.noBackupFilesDir)),
         keyProvider = AndroidKeystoreSecretKeyProvider(appContext, NEW_SECRET_KEY_ALIAS),
-        strings = strings
+        strings = strings,
+        cipher = AndroidGcmCipher,
+        lock = Any(),
+        rollbackGuard = SharedPrefsSecretRollbackGuard(appContext)
     )
 }
 

@@ -35,7 +35,8 @@ internal sealed interface SecretEntry {
  */
 internal data class SecretContainerHeader(
     val versioned: Boolean,
-    val generation: Int
+    val generation: Int,
+    val epoch: Long = 0L
 )
 
 /** Output of [GcmCipher.seal]: the fresh nonce and the authenticated ciphertext (tag included). */
@@ -130,11 +131,13 @@ internal object SecretContainerFormat {
     private const val MAX_VALUE_BYTES = 4 * 1024 * 1024
     private const val MIN_ENTRY_BYTES = 10L
 
-    // Store containers identify the key generation in the clear header and bind it in the AAD.
+    // Store containers identify the key generation and monotonic write epoch in the clear header
+    // and bind both in the AAD.
     private const val STORE_MAGIC = "ZRS2"
-    private const val STORE_FORMAT_VERSION: Byte = 1
-    private const val STORE_HEADER_SIZE = 21
+    private const val STORE_FORMAT_VERSION: Byte = 2
+    private const val STORE_HEADER_SIZE = 29
     private const val GENERATION_OFFSET = 17
+    private const val EPOCH_OFFSET = 21
     private const val MAX_GENERATION = 1_000_000_000
 
     private val MAGIC_BYTES = MAGIC.toByteArray(Charsets.US_ASCII)
@@ -212,25 +215,35 @@ internal object SecretContainerFormat {
             if (generation < 0 || generation > MAX_GENERATION) {
                 throw corrupted("invalid key generation")
             }
-            return SecretContainerHeader(versioned = true, generation = generation)
+            val epoch = readLong(container, EPOCH_OFFSET)
+            if (epoch < 0L) {
+                throw corrupted("invalid write epoch")
+            }
+            return SecretContainerHeader(
+                versioned = true,
+                generation = generation,
+                epoch = epoch
+            )
         }
         throw corrupted("bad magic")
     }
 
     /**
-     * Seals [entries] into the store container format for [generation]. The clear header carries
-     * magic, format version, nonce and key generation; the AAD binds the protocol domain, store
-     * magic, container version and the generation bytes.
+     * Seals [entries] into the store container format for [generation] and [epoch]. The clear
+     * header carries magic, format version, nonce, key generation and write epoch; the AAD binds
+     * the protocol domain, store magic, container version, generation and epoch bytes.
      */
     fun sealVersioned(
         entries: Map<String, SecretEntry>,
         key: SecretKey,
         generation: Int,
-        cipher: GcmCipher = AndroidGcmCipher
+        cipher: GcmCipher = AndroidGcmCipher,
+        epoch: Long = 0L
     ): ByteArray {
         require(generation in 0..MAX_GENERATION) { "Invalid secret key generation" }
+        require(epoch >= 0L) { "Invalid secret container write epoch" }
         val payload = encodePayload(entries)
-        val sealed = cipher.seal(key, storeAad(generation), payload)
+        val sealed = cipher.seal(key, storeAad(generation, epoch), payload)
         if (sealed.nonce.size != NONCE_SIZE) {
             throw IllegalStateException("AES-GCM cipher returned an unexpected nonce length")
         }
@@ -239,11 +252,12 @@ internal object SecretContainerFormat {
         output.write(STORE_FORMAT_VERSION.toInt())
         output.write(sealed.nonce)
         output.write(intBytes(generation))
+        output.write(longBytes(epoch))
         output.write(sealed.ciphertext)
         return output.toByteArray()
     }
 
-    /** Opens a store container and authenticates it against its header key generation. */
+    /** Opens a store container and authenticates it against its header generation and epoch. */
     fun openVersioned(
         container: ByteArray,
         key: SecretKey,
@@ -265,20 +279,37 @@ internal object SecretContainerFormat {
         if (generation < 0 || generation > MAX_GENERATION) {
             throw corrupted("invalid key generation")
         }
+        val epoch = readLong(container, EPOCH_OFFSET)
+        if (epoch < 0L) {
+            throw corrupted("invalid write epoch")
+        }
         val nonce = container.copyOfRange(NONCE_OFFSET, NONCE_OFFSET + NONCE_SIZE)
         val ciphertext = container.copyOfRange(STORE_HEADER_SIZE, container.size)
-        val plaintext = cipher.open(key, nonce, storeAad(generation), ciphertext)
+        val plaintext = cipher.open(key, nonce, storeAad(generation, epoch), ciphertext)
         return decodePayload(plaintext)
     }
 
-    private fun storeAad(generation: Int): ByteArray =
+    private fun storeAad(generation: Int, epoch: Long): ByteArray =
         AAD_DOMAIN.toByteArray(Charsets.UTF_8) +
             STORE_MAGIC_BYTES +
             byteArrayOf(STORE_FORMAT_VERSION) +
-            intBytes(generation)
+            intBytes(generation) +
+            longBytes(epoch)
 
     private fun intBytes(value: Int): ByteArray =
         byteArrayOf(
+            (value ushr 24).toByte(),
+            (value ushr 16).toByte(),
+            (value ushr 8).toByte(),
+            value.toByte()
+        )
+
+    private fun longBytes(value: Long): ByteArray =
+        byteArrayOf(
+            (value ushr 56).toByte(),
+            (value ushr 48).toByte(),
+            (value ushr 40).toByte(),
+            (value ushr 32).toByte(),
             (value ushr 24).toByte(),
             (value ushr 16).toByte(),
             (value ushr 8).toByte(),

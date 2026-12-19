@@ -1895,7 +1895,9 @@ class AppPreferences internal constructor(
                 legacyReader = AndroidLegacySecretContainerReader(appContext),
                 migrationTarget = KeystoreSecretMigrationTarget(
                     storage = AtomicFileContainerStorage(newSecretContainerFile(noBackupFilesDir)),
-                    keyProvider = AndroidKeystoreSecretKeyProvider(appContext, NEW_SECRET_KEY_ALIAS)
+                    keyProvider = AndroidKeystoreSecretKeyProvider(appContext, NEW_SECRET_KEY_ALIAS),
+                    cipher = AndroidGcmCipher,
+                    rollbackGuard = SharedPrefsSecretRollbackGuard(appContext)
                 ),
                 legacyDestroyer = { destroyLegacySecretContainer(appContext) },
                 newDestroyer = { newContainerDestruction(appContext) },
