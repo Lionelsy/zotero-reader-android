@@ -1333,6 +1333,9 @@ class LibraryDatabaseAndQueryStressTest {
         val ftsEntries = mutableListOf<ItemFtsEntity>()
         var syncState: SyncStateEntity? = null
 
+        /** The marker row `LibraryDao.markFtsRebuildPending` writes; `deleteAllFts` removes it. */
+        var ftsRebuildPending: Boolean = false
+
         var directNoteReadCalls: Int = 0
         var htmlChunkReadCalls: Int = 0
         var maxFtsChunkSize: Int = 0
@@ -1988,7 +1991,14 @@ class LibraryDatabaseAndQueryStressTest {
 
         override suspend fun deleteAllFts() {
             ftsEntries.clear()
+            ftsRebuildPending = false
         }
+
+        override suspend fun markFtsRebuildPending() {
+            ftsRebuildPending = true
+        }
+
+        override suspend fun isFtsRebuildPending(): Boolean = ftsRebuildPending
 
         override suspend fun insertFtsEntries(entries: List<ItemFtsEntity>) {
             ftsEntries.addAll(entries)

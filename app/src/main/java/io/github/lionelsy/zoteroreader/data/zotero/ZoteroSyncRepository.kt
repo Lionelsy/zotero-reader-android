@@ -18,6 +18,7 @@ import io.github.lionelsy.zoteroreader.util.perfTraceSuspend
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -84,9 +85,16 @@ data class SyncOutcome(
  *   preserving local PDF cache paths, ETags, cached sizes, read status, and `lastReadPage` /
  *   `totalPages` progress.
  * - Derived data ([io.github.lionelsy.zoteroreader.data.db.ItemFtsEntity] rows and the denormalized
- *   `hasPdfAttachment` / `hasBilingualDualPdf` / `hasCachedPdf` columns) is maintained
- *   incrementally for the keys touched by each batch, in the same logical step as the batch
- *   write; a full rebuild only happens for an explicit "re-fetch everything" run.
+ *   `hasPdfAttachment` / `hasBilingualDualPdf` / `hasCachedPdf` columns) is maintained in the same
+ *   transaction as each batch. Incremental runs refresh FTS rows for the keys touched by the
+ *   batch; a full sync (first sync or explicit "re-fetch everything") skips per-batch FTS work,
+ *   marks the index pending in each batch transaction and rebuilds the whole index once at the
+ *   end. A cancelled or failed full sync repairs the index before it returns, and the next sync
+ *   repairs a pending mark left behind by a killed process before any other work.
+ * - A large first sync into an empty local library pre-reads `/items/top`. Records persisted by
+ *   that pass are not requested or written again by the version-ordered loop, but still hold
+ *   their positions there so checkpoints keep describing the lowest unpersisted version. An
+ *   explicit full re-fetch does not pre-read `/items/top`.
  * - The library-version watermark (the next `since`) advances incrementally: after each
  *   persisted batch it moves to just below the lowest version that is still unpersisted, and
  *   never above `min(Last-Modified-Version(/deleted), Last-Modified-Version(/items))`. That
@@ -120,10 +128,12 @@ class ZoteroSyncRepository internal constructor(
      */
     private val onSyncCompleted: (suspend () -> Unit)? = null,
     /**
-     * Best-effort "papers first" pass for a large full sync. The primary constructor defaults to
-     * false so unit tests keep their exact request sequences; the production constructor enables
-     * it explicitly. The pass never advances the watermark; a failed page is simply retried by
-     * the normal key batches.
+     * Best-effort "papers first" pass for a large first sync into an empty local library. The
+     * primary constructor defaults to false so unit tests keep their exact request sequences; the
+     * production constructor enables it explicitly. It never runs for an explicit full re-fetch,
+     * whose library is already on screen. The pass never advances the watermark; a failed page is
+     * simply retried by the normal key batches, and records it persisted at a version are skipped
+     * by the key loop without losing their checkpoint position.
      */
     private val topFirstEnabled: Boolean = false,
     private val strings: AppStrings
@@ -445,8 +455,20 @@ class ZoteroSyncRepository internal constructor(
             .keys
             .toSet()
         val quarantinedParseKeys = mutableSetOf<String>()
+        // Records persisted by this run's /items/top pre-read, keyed to the version written. The
+        // version-ordered loop skips them without dropping their place in `sortedKeys`.
+        val persistedTopVersions = LinkedHashMap<String, Long>()
+        // Whether this run wrote batches while FTS maintenance was deferred to one rebuild.
+        var ftsDeferred = false
 
         try {
+            // A process killed in the middle of a full sync can leave the pending marker behind.
+            // Repair the index before any network work, so even a sync that then fails (or is
+            // attempted offline) leaves the items persisted earlier searchable.
+            if (runCatching { libraryDao.isFtsRebuildPending() }.getOrDefault(false)) {
+                emitRunProgress(run, SyncStage.REBUILDING_INDEX, strings[R.string.data_zotero_sync_rebuilding_index])
+                perfTraceSuspend("sync.rebuild_fts") { libraryDao.rebuildFtsIndex() }
+            }
             var userId = prefs.zoteroUserId?.trim().orEmpty()
             if (userId.isEmpty()) {
                 emitBase(
@@ -574,14 +596,25 @@ class ZoteroSyncRepository internal constructor(
 
             // Large first sync: load top-level papers before the much larger child-record stream,
             // so the list becomes readable while notes/attachments/annotations are still arriving.
+            // Only a first sync into an empty local library pre-reads: an explicit full re-fetch
+            // already has the library on screen, and a library with active rows is not fresh.
             // This pass is deliberately best-effort and DOES NOT touch the library watermark: the
-            // normal version-ordered key loop below re-fetches the same records and remains the
-            // only writer allowed to advance `sync_state.libraryVersion`.
-            if (isFullSync && topFirstEnabled &&
-                run.totalCount >= TOP_FIRST_MIN_KEYS
-            ) {
+            // normal version-ordered key loop below remains the only writer allowed to advance
+            // `sync_state.libraryVersion`, and it skips records this pass already persisted at
+            // their listed version instead of requesting and writing them a second time.
+            val preReadTopItems = isFullSync && !forceFullSync &&
+                floorLibraryVersion == 0L && topFirstEnabled &&
+                run.totalCount >= TOP_FIRST_MIN_KEYS &&
+                libraryDao.countActiveItems() == 0
+            if (preReadTopItems) {
                 try {
-                    fetchTopItems(userId = userId, apiKey = apiKey, run = run)
+                    fetchTopItems(
+                        userId = userId,
+                        apiKey = apiKey,
+                        run = run,
+                        maintainFts = !isFullSync,
+                        persistedTopVersions = persistedTopVersions
+                    )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
@@ -589,6 +622,7 @@ class ZoteroSyncRepository internal constructor(
                     // fail the sync: the normal key loop is sufficient and still starts below.
                     SafeCrashRecorder.recordNonFatal("zotero_top_first", t)
                 }
+                if (persistedTopVersions.isNotEmpty()) ftsDeferred = true
             }
 
             // A malformed record must not be silently skipped past: the checkpoint is held below
@@ -597,13 +631,35 @@ class ZoteroSyncRepository internal constructor(
 
             for (chunk in sortedKeys.chunked(ZoteroApiConstants.ITEM_KEY_BATCH_SIZE)) {
                 emitRunProgress(run, SyncStage.FETCHING_ITEMS, currentBatchMessage())
-                val batch = fetchItemsBatch(
-                    userId = userId,
-                    apiKey = apiKey,
-                    keys = chunk.map { it.key }
-                )
+                // Records the /items/top pre-read already persisted at this or a newer version
+                // need neither a request nor a write. They stay in `chunk` so `processedCount`
+                // and `remainingMinVersion` below still count them and keep the checkpoint just
+                // below the lowest version that has not been persisted.
+                var skippedMaxVersion = 0L
+                val keysToFetch = chunk.filterNot { entry ->
+                    val persistedVersion = persistedTopVersions[entry.key]
+                    val skipped = persistedVersion != null && persistedVersion >= entry.value
+                    if (skipped && entry.value > skippedMaxVersion) {
+                        skippedMaxVersion = entry.value
+                    }
+                    skipped
+                }.map { it.key }
+                val batch = if (keysToFetch.isEmpty()) {
+                    ParsedItemsBatch()
+                } else {
+                    fetchItemsBatch(
+                        userId = userId,
+                        apiKey = apiKey,
+                        keys = keysToFetch
+                    )
+                }
                 if (batch.maxVersion > maxItemVersion) {
                     maxItemVersion = batch.maxVersion
+                }
+                // A skipped key is already persisted, so its listed version is as safe a floor
+                // for the headerless checkpoint ceiling as a fetched record's version.
+                if (skippedMaxVersion > maxItemVersion) {
+                    maxItemVersion = skippedMaxVersion
                 }
                 // Counters describe PERSISTED data only: they move after the batch transaction
                 // succeeds. A disk/database failure must not report a batch that was never saved.
@@ -731,37 +787,68 @@ class ZoteroSyncRepository internal constructor(
                         key !in pendingParseKeysAtStart &&
                         persistedVersion != null &&
                         persistedVersion >= version
-                val newItems = batch.items.filterNot {
+                val replayedItems = batch.items.count {
                     isReplayedDuplicate(it.key, it.version, persistedItemVersions[it.key])
                 }
-                val newNotes = batch.notes.filterNot {
+                val replayedNotes = batch.notes.count {
                     isReplayedDuplicate(it.key, it.version, persistedNoteVersions[it.key])
                 }
-                val newAttachments = batch.attachments.filterNot {
+                val replayedAttachments = batch.attachments.count {
                     isReplayedDuplicate(it.key, it.version, persistedAttachmentVersions[it.key])
                 }
-                val newAnnotations = batch.annotations.filterNot {
+                val replayedAnnotations = batch.annotations.count {
                     isReplayedDuplicate(it.key, it.version, persistedAnnotationVersions[it.key])
                 }
+                // A record the /items/top pre-read already persisted and counted in this run is
+                // written again only when its version advanced; it must not be counted twice.
+                val newItems = batch.items.filterNot {
+                    it.key in persistedTopVersions ||
+                        isReplayedDuplicate(it.key, it.version, persistedItemVersions[it.key])
+                }
+                val newNotes = batch.notes.filterNot {
+                    it.key in persistedTopVersions ||
+                        isReplayedDuplicate(it.key, it.version, persistedNoteVersions[it.key])
+                }
+                val newAttachments = batch.attachments.filterNot {
+                    it.key in persistedTopVersions ||
+                        isReplayedDuplicate(it.key, it.version, persistedAttachmentVersions[it.key])
+                }
+                val newAnnotations = batch.annotations.filterNot {
+                    it.key in persistedTopVersions ||
+                        isReplayedDuplicate(it.key, it.version, persistedAnnotationVersions[it.key])
+                }
                 val replayedCount =
-                    (batch.items.size - newItems.size) +
-                        (batch.notes.size - newNotes.size) +
-                        (batch.attachments.size - newAttachments.size) +
-                        (batch.annotations.size - newAnnotations.size)
+                    replayedItems + replayedNotes + replayedAttachments + replayedAnnotations
 
-                // Batch payload + derived data (FTS rows, attachment flags) commit in ONE
-                // transaction, so the checkpoint written right after can never run ahead of
-                // the data it vouches for.
-                val invalidatedPaths = perfTraceSuspend("sync.persist_batch") {
-                    libraryDao.persistSyncBatchAndMaintainDerivedState(
-                        items = batch.items,
-                        itemKeysForRelations = batch.itemKeysForRelations,
-                        collectionRefs = batch.collectionRefs,
-                        tags = batch.tags,
-                        attachments = batch.attachments,
-                        notes = batch.notes,
-                        annotations = batch.annotations
-                    )
+                // Batch payload + derived data commit in ONE transaction, so the checkpoint
+                // written right after can never run ahead of the data it vouches for. Incremental
+                // runs also refresh the touched FTS rows there; a full sync skips that and records
+                // the pending rebuild in the same transaction, to rebuild once after the loop.
+                val hasBatchPayload = batch.items.isNotEmpty() ||
+                    batch.itemKeysForRelations.isNotEmpty() ||
+                    batch.collectionRefs.isNotEmpty() ||
+                    batch.tags.isNotEmpty() ||
+                    batch.attachments.isNotEmpty() ||
+                    batch.notes.isNotEmpty() ||
+                    batch.annotations.isNotEmpty()
+                val invalidatedPaths = if (hasBatchPayload) {
+                    perfTraceSuspend("sync.persist_batch") {
+                        libraryDao.persistSyncBatchAndMaintainDerivedState(
+                            items = batch.items,
+                            itemKeysForRelations = batch.itemKeysForRelations,
+                            collectionRefs = batch.collectionRefs,
+                            tags = batch.tags,
+                            attachments = batch.attachments,
+                            notes = batch.notes,
+                            annotations = batch.annotations,
+                            maintainFts = !isFullSync
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+                if (hasBatchPayload && isFullSync) {
+                    ftsDeferred = true
                 }
                 if (invalidatedPaths.isNotEmpty()) {
                     runCatching { onInvalidateCachedFiles?.invoke(invalidatedPaths) }
@@ -790,12 +877,16 @@ class ZoteroSyncRepository internal constructor(
                 emitRunProgress(run, SyncStage.FETCHING_ITEMS, currentBatchMessage())
             }
 
-            // 4. Only an explicit "re-fetch everything" pays for a full self-heal (also
-            //    reclaims FTS4 delete residue).
-            if (forceFullSync) {
+            // 4. A full sync (first sync or explicit "re-fetch everything") skipped per-batch FTS
+            //    work and owes one whole-index rebuild here. Only an explicit re-fetch also pays
+            //    for refreshing every attachment flag.
+            if (isFullSync) {
                 emitRunProgress(run, SyncStage.REBUILDING_INDEX, strings[R.string.data_zotero_sync_rebuilding_index])
-                libraryDao.refreshAllItemAttachmentFlags()
+                if (forceFullSync) {
+                    libraryDao.refreshAllItemAttachmentFlags()
+                }
                 perfTraceSuspend("sync.rebuild_fts") { libraryDao.rebuildFtsIndex() }
+                ftsDeferred = false
             }
 
             // 5. Final commit: only a completed run updates "last successful sync".
@@ -880,6 +971,9 @@ class ZoteroSyncRepository internal constructor(
                 )
             )
         } catch (e: CancellationException) {
+            // A full sync deferred FTS to its end; a cancelled run never reaches that end, so
+            // repair the index before returning, outside the cancellation.
+            repairDeferredFtsAfterInterruptedFullSync(ftsDeferred || persistedTopVersions.isNotEmpty())
             // Batches already persisted keep their checkpoint; never leave the UI "running" or
             // stuck on a retry/cooldown wait this cancelled run will never continue. Keep the
             // stage as it was: a cancel is not a failure and not a completion.
@@ -895,6 +989,9 @@ class ZoteroSyncRepository internal constructor(
             )
             throw e
         } catch (e: Throwable) {
+            // Same obligation as the cancel path: batches committed without FTS maintenance must
+            // stay searchable even when the run failed halfway through.
+            repairDeferredFtsAfterInterruptedFullSync(ftsDeferred || persistedTopVersions.isNotEmpty())
             // Keep consecutive-failure counters even for an aborted run, otherwise a malformed
             // record could never reach the quarantine threshold when the sync fails elsewhere.
             val safeMessage = buildSafeSyncErrorMessage(
@@ -977,6 +1074,19 @@ class ZoteroSyncRepository internal constructor(
             }
             prefs.parseFailureAppliedThroughVersion =
                 if (pendingExists) run.maxAppliedVersion else 0L
+        }
+    }
+
+    /**
+     * Repairs `item_fts` after a full sync that deferred FTS maintenance ended before its
+     * whole-index rebuild. Runs under [NonCancellable] so a cancelled run finishes the repair
+     * before releasing the sync mutex. A failed repair is swallowed because each deferred batch
+     * already committed the pending marker, so the next sync retries [LibraryDao.rebuildFtsIndex].
+     */
+    private suspend fun repairDeferredFtsAfterInterruptedFullSync(deferred: Boolean) {
+        if (!deferred) return
+        withContext(NonCancellable) {
+            runCatching { libraryDao.rebuildFtsIndex() }
         }
     }
 
@@ -1433,14 +1543,21 @@ class ZoteroSyncRepository internal constructor(
      *
      * The pass intentionally has no checkpoint side effects. It writes parsed rows through the
      * same preserving batch path as the authoritative loop (so local cache paths and reading
-     * progress survive), and the normal version-ordered batches still run afterwards. If this
-     * pass is interrupted, nothing is lost: the watermark is still at its pre-run value and the
-     * next sync replays the whole range.
+     * progress survive) and records every key it wrote, with the version written, in
+     * [persistedTopVersions]. The version-ordered batches still run afterwards and remain the only
+     * writer allowed to advance the watermark; they skip a key listed there at a version not newer
+     * than the listing (no request, no second write) while keeping its position for the
+     * checkpoint. Counters move when a page is persisted, like in the authoritative loop, and a
+     * record that failed to parse stays out of [persistedTopVersions] so the batches fetch and
+     * account for it. If this pass is interrupted, the keys it already wrote stay listed and the
+     * watermark is still at its pre-run value.
      */
     private suspend fun fetchTopItems(
         userId: String,
         apiKey: String,
-        run: SyncRunState
+        run: SyncRunState,
+        maintainFts: Boolean,
+        persistedTopVersions: MutableMap<String, Long>
     ) {
         var offset = 0
         var pages = 0
@@ -1465,19 +1582,48 @@ class ZoteroSyncRepository internal constructor(
             val parsed = perfTrace("sync.parse_items") { ZoteroJsonParser.parseItemsBatch(body) }
             if (parsed.rawCount == 0) break
 
-            val invalidatedPaths = perfTraceSuspend("sync.persist_batch") {
-                libraryDao.persistSyncBatchAndMaintainDerivedState(
-                    items = parsed.items,
-                    itemKeysForRelations = parsed.itemKeysForRelations,
-                    collectionRefs = parsed.collectionRefs,
-                    tags = parsed.tags,
-                    attachments = parsed.attachments,
-                    notes = parsed.notes,
-                    annotations = parsed.annotations
-                )
-            }
-            if (invalidatedPaths.isNotEmpty()) {
-                runCatching { onInvalidateCachedFiles?.invoke(invalidatedPaths) }
+            val hasPagePayload = parsed.items.isNotEmpty() ||
+                parsed.itemKeysForRelations.isNotEmpty() ||
+                parsed.collectionRefs.isNotEmpty() ||
+                parsed.tags.isNotEmpty() ||
+                parsed.attachments.isNotEmpty() ||
+                parsed.notes.isNotEmpty() ||
+                parsed.annotations.isNotEmpty()
+            if (hasPagePayload) {
+                val invalidatedPaths = perfTraceSuspend("sync.persist_batch") {
+                    libraryDao.persistSyncBatchAndMaintainDerivedState(
+                        items = parsed.items,
+                        itemKeysForRelations = parsed.itemKeysForRelations,
+                        collectionRefs = parsed.collectionRefs,
+                        tags = parsed.tags,
+                        attachments = parsed.attachments,
+                        notes = parsed.notes,
+                        annotations = parsed.annotations,
+                        maintainFts = maintainFts
+                    )
+                }
+                if (invalidatedPaths.isNotEmpty()) {
+                    runCatching { onInvalidateCachedFiles?.invoke(invalidatedPaths) }
+                }
+                parsed.items.forEach { persistedTopVersions[it.key] = it.version }
+                parsed.notes.forEach { persistedTopVersions[it.key] = it.version }
+                parsed.attachments.forEach { persistedTopVersions[it.key] = it.version }
+                parsed.annotations.forEach { persistedTopVersions[it.key] = it.version }
+                run.papers += parsed.items.size
+                run.notes += parsed.notes.size
+                run.attachments += parsed.attachments.size
+                run.annotations += parsed.annotations.size
+                // Only versions actually persisted count as applied; a malformed sibling on the
+                // same page must not lift the replay-dedupe baseline past an unpersisted version.
+                val pageAppliedVersion = listOf(
+                    parsed.items.maxOfOrNull { it.version } ?: 0L,
+                    parsed.notes.maxOfOrNull { it.version } ?: 0L,
+                    parsed.attachments.maxOfOrNull { it.version } ?: 0L,
+                    parsed.annotations.maxOfOrNull { it.version } ?: 0L
+                ).maxOrNull() ?: 0L
+                if (pageAppliedVersion > run.maxAppliedVersion) {
+                    run.maxAppliedVersion = pageAppliedVersion
+                }
             }
             offset += parsed.rawCount
             emitProgress(
