@@ -1016,6 +1016,56 @@ class SecretStoreInstrumentedTest {
             newSecretContainerFile(context.noBackupFilesDir).exists()
         )
         assertFalse("reading must not create the new master key", newSecretKeyAliasExists())
+
+        // Production detection helpers must agree with the reader over the real legacy artifacts.
+        assertTrue("production detection must see legacy files", hasLegacyContainerFiles(context))
+        assertTrue("production detection must see legacy artifacts", legacySecretArtifactsPresent(context))
+        assertTrue(
+            "production detection must see a readable legacy container",
+            legacySecretReadableContainerPresent(context)
+        )
+
+        // Alias only, main XML and .bak removed: an artifact, but not readable.
+        secretContainerFile().delete()
+        secretContainerBackupFile().delete()
+        assertFalse(hasLegacyContainerFiles(context))
+        assertFalse(reader.exists())
+        assertTrue("the old alias alone is a legacy artifact", legacySecretArtifactsPresent(context))
+        assertTrue("the old alias alone is a legacy artifact", reader.artifactsPresent())
+        assertFalse("no XML is readable", reader.readableArtifactsPresent())
+        assertFalse("no XML is readable", legacySecretReadableContainerPresent(context))
+
+        // XML present but the legacy alias missing: an artifact, not readable.
+        deleteMasterKeyAlias()
+        secretContainerFile().writeBytes(xmlBefore)
+        assertTrue(hasLegacyContainerFiles(context))
+        assertTrue(reader.exists())
+        assertTrue(legacySecretArtifactsPresent(context))
+        assertFalse(
+            "XML without the old alias must not be reported readable",
+            legacySecretReadableContainerPresent(context)
+        )
+        assertTrue(reader.artifactsPresent())
+        assertFalse(reader.readableArtifactsPresent())
+
+        // .bak only, main XML and alias missing: residue, not readable, not a main container.
+        secretContainerBackupFile().writeBytes(xmlBefore)
+        secretContainerFile().delete()
+        assertTrue("the .bak sibling is legacy residue", hasLegacyContainerFiles(context))
+        assertFalse("the .bak is not the main legacy container", reader.exists())
+        assertTrue(legacySecretArtifactsPresent(context))
+        assertFalse(legacySecretReadableContainerPresent(context))
+        assertTrue(reader.artifactsPresent())
+        assertFalse(reader.readableArtifactsPresent())
+
+        // Neither files nor alias: no legacy artifact remains.
+        secretContainerBackupFile().delete()
+        assertFalse(hasLegacyContainerFiles(context))
+        assertFalse(legacySecretArtifactsPresent(context))
+        assertFalse(legacySecretReadableContainerPresent(context))
+        assertFalse(reader.exists())
+        assertFalse(reader.artifactsPresent())
+        assertFalse(reader.readableArtifactsPresent())
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1239,6 +1289,12 @@ class SecretStoreInstrumentedTest {
         assertFalse("the legacy alias is destroyed", masterKeyAliasExists())
         assertFalse("an old pending wipe must not create the new container", newSecretContainerFile(context.noBackupFilesDir).exists())
         assertFalse("an old pending wipe must not create the new alias", newSecretKeyAliasExists())
+        assertFalse("production detection must see no legacy files", hasLegacyContainerFiles(context))
+        assertFalse("production detection must see no legacy artifacts", legacySecretArtifactsPresent(context))
+        assertFalse(
+            "production detection must see no readable legacy container",
+            legacySecretReadableContainerPresent(context)
+        )
 
         val fresh = openProductionSecretStore(context, ResourceAppStrings(context.resources))
         assertNull("old credentials must not be migrated after an old pending wipe", fresh.getString("zotero_api_key"))
