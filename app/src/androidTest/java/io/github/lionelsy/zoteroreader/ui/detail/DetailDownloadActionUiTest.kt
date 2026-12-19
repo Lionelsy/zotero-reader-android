@@ -200,28 +200,43 @@ class DetailDownloadActionUiTest {
             opened += attachment.key to allPdfs.map { it.key }
         }
 
-        // The downloading attachment's card follows the same rule as its picker row: a tap asks
-        // for that PDF, it does not restart the download.
-        composeRule.onNodeWithText("alpha.pdf").assertIsDisplayed().assertIsEnabled()
-        composeRule.onNodeWithText("beta.pdf").assertIsDisplayed().assertIsEnabled()
+        val all = listOf("ATT_ALPHA", "ATT_BETA")
+
+        // The attachment cards follow the same rule as their picker rows: a tap asks for that
+        // PDF, it does not restart the download.
+        composeRule.onNodeWithText("alpha.pdf").assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.onNodeWithText("beta.pdf").assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            "a card asks for its PDF with every candidate listed, downloading or not",
+            listOf("ATT_ALPHA" to all, "ATT_BETA" to all),
+            opened
+        )
 
         val pickerLabel = app.getString(R.string.reader_item_detail_select_pdf, 2)
-        composeRule.onNodeWithText(pickerLabel).assertIsDisplayed().performClick()
-        composeRule.waitForIdle()
-
         val alphaRow = hasText("alpha.pdf") and hasAnyAncestor(isPopup())
         val betaRow = hasText("beta.pdf") and hasAnyAncestor(isPopup())
+
+        composeRule.onNodeWithText(pickerLabel).assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
         composeRule.onNode(alphaRow).assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            "the downloading row asks for its PDF too",
+            listOf("ATT_ALPHA" to all),
+            opened.drop(2)
+        )
+        // Picking a row closes the picker, as it always did.
+        composeRule.onNode(hasAnyAncestor(isPopup()) and hasText("alpha.pdf")).assertDoesNotExist()
+
+        composeRule.onNodeWithText(pickerLabel).assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
         composeRule.onNode(betaRow).assertIsDisplayed().assertIsEnabled().performClick()
         composeRule.waitForIdle()
-
         assertEquals(
-            "each picker row asks for its PDF with every candidate listed, downloading or not",
-            listOf(
-                "ATT_ALPHA" to listOf("ATT_ALPHA", "ATT_BETA"),
-                "ATT_BETA" to listOf("ATT_ALPHA", "ATT_BETA")
-            ),
-            opened
+            "so does the other row, from the picker opened again",
+            listOf("ATT_BETA" to all),
+            opened.drop(3)
         )
         composeRule.onNode(hasAnyAncestor(isPopup()) and hasText("beta.pdf")).assertDoesNotExist()
     }

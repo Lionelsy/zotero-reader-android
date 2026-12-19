@@ -26,6 +26,7 @@ import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +44,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Drives the real [MainViewModel], the in-memory database and the real [MainScreen] for the
@@ -51,7 +53,9 @@ import java.util.Locale
  * - a page change persists the attachment's page progress and leaves `items.lastReadAt` alone, so
  *   flipping pages never rewrites the list-level timestamp;
  * - a failed in-reader attachment switch publishes the target key in `failedPdfSwitchKeys`, and
- *   MainScreen forwards that set to the reader so the PDF picker marks the failed row.
+ *   MainScreen forwards that set to the reader so the PDF picker marks the failed row;
+ * - a download the user looked away from keeps running, and when its file arrives it only
+ *   refreshes the cache: the reader stays on the PDF that was asked for last.
  */
 @RunWith(AndroidJUnit4::class)
 class PdfReaderWiringInstrumentedTest {
@@ -63,15 +67,23 @@ class PdfReaderWiringInstrumentedTest {
         ApplicationProvider.getApplicationContext<ZoteroOdApplication>()
 
     private class FakePdfFileService(
-        private val results: Map<String, Result<File>>
+        private val results: Map<String, Result<File>>,
+        /** Downloads the test lets go by hand; a key without a gate answers at once. */
+        private val gates: Map<String, CompletableDeferred<Unit>> = emptyMap()
     ) : OneDriveFileService {
         override val downloadStates: StateFlow<Map<String, DownloadState>> =
             MutableStateFlow(emptyMap())
 
-        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
-            results[attachment.key] ?: Result.failure(
+        /** Every attachment asked for, in order. */
+        val asked = CopyOnWriteArrayList<String>()
+
+        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> {
+            asked += attachment.key
+            gates[attachment.key]?.await()
+            return results[attachment.key] ?: Result.failure(
                 IOException("no fake file for ${attachment.key}")
             )
+        }
 
         override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
             ensureCachedAttachment(attachment)
@@ -80,7 +92,11 @@ class PdfReaderWiringInstrumentedTest {
     }
 
     private class EmptyPdfCache : PdfCacheService {
-        override suspend fun getCacheStats(): CacheStats = CacheStats()
+        /** How often the cache was asked for its size; the ViewModel asks after every cache change. */
+        @Volatile
+        var statsReads = 0L
+
+        override suspend fun getCacheStats(): CacheStats = CacheStats(totalBytes = ++statsReads)
         override suspend fun evictIfNeeded(): Int = 0
         override suspend fun removeAttachmentCache(attachmentKey: String): Boolean = false
         override suspend fun clearAllCache(): Int = 0
@@ -218,7 +234,7 @@ class PdfReaderWiringInstrumentedTest {
         }
 
     @Test
-    fun aFailedAttachmentSwitchIsPublishedAndReachesThePdfPicker() {
+    fun aDownloadLeftInBackgroundSettlesQuietlyAndAFailedSwitchReachesThePdfPicker() {
         val db = AppDatabase.createInMemory(app)
         val strings = ResourceAppStrings(app.resources)
         val prefs = testPrefs(strings)
@@ -228,33 +244,35 @@ class PdfReaderWiringInstrumentedTest {
         val itemKey = "SWITCH_ITEM"
         val sourceKey = "SWITCH_SOURCE"
         val targetKey = "SWITCH_TARGET"
+        val backgroundKey = "SWITCH_BGND"
         val item = ItemEntity(
             key = itemKey,
             itemType = "journalArticle",
             title = "Switch wiring"
         )
-        val source = AttachmentEntity(
-            key = sourceKey,
+        fun pdf(key: String, filename: String) = AttachmentEntity(
+            key = key,
             parentItemKey = itemKey,
-            filename = "Original.pdf",
+            filename = filename,
             contentType = "application/pdf",
             lastReadPage = 0,
             totalPages = 1
         )
-        val target = AttachmentEntity(
-            key = targetKey,
-            parentItemKey = itemKey,
-            filename = "Supplement.pdf",
-            contentType = "application/pdf",
-            lastReadPage = 0,
-            totalPages = 1
-        )
+        val source = pdf(sourceKey, "Original.pdf")
+        val target = pdf(targetKey, "Supplement.pdf")
+        val background = pdf(backgroundKey, "Slow.pdf")
+        val everyCandidate = listOf(source, target, background)
+        // Slow.pdf is still downloading until the test lets it go.
+        val letTheDownloadFinish = CompletableDeferred<Unit>()
         val files = FakePdfFileService(
             mapOf(
                 sourceKey to Result.success(pdfFile),
-                targetKey to Result.failure(IOException("target download failed"))
-            )
+                targetKey to Result.failure(IOException("target download failed")),
+                backgroundKey to Result.success(pdfFile)
+            ),
+            gates = mapOf(backgroundKey to letTheDownloadFinish)
         )
+        val cache = EmptyPdfCache()
         val viewModel = MainViewModel(
             TestDependencies(
                 app = app,
@@ -262,14 +280,14 @@ class PdfReaderWiringInstrumentedTest {
                 prefs = prefs,
                 strings = strings,
                 oneDriveFiles = files,
-                pdfCache = EmptyPdfCache()
+                pdfCache = cache
             ),
             app
         )
         try {
             runBlocking {
                 db.libraryDao().upsertItems(listOf(item))
-                db.libraryDao().upsertAttachments(listOf(source, target))
+                db.libraryDao().upsertAttachments(everyCandidate)
             }
             composeRule.setContent {
                 ZoteroStudyTheme(darkTheme = false) {
@@ -280,12 +298,34 @@ class PdfReaderWiringInstrumentedTest {
                 }
             }
             composeRule.waitForIdle()
+
+            // The user asks for a PDF that is still downloading, then reads another one.
             composeRule.runOnIdle {
                 viewModel.selectItem(itemKey)
-                viewModel.openAttachmentInReader(item, source, listOf(source, target))
+                viewModel.openAttachmentInReader(item, background, everyCandidate)
             }
-            composeRule.waitUntil(10_000) { viewModel.openPdfState.value != null }
+            composeRule.waitUntil(10_000) { backgroundKey in files.asked }
+            composeRule.runOnIdle { viewModel.openAttachmentInReader(item, source, everyCandidate) }
+            composeRule.waitUntil(10_000) {
+                viewModel.openPdfState.value?.session?.activeAttachment?.key == sourceKey
+            }
             composeRule.waitForIdle()
+            val readsBeforeTheDownloadFinished = cache.statsReads
+
+            composeRule.runOnIdle { letTheDownloadFinish.complete(Unit) }
+
+            // The download was not cancelled with the move to another PDF, and its file only
+            // brings the cache numbers up to date: the reader stays on the PDF asked for last.
+            composeRule.waitUntil(10_000) { cache.statsReads > readsBeforeTheDownloadFinished }
+            composeRule.waitForIdle()
+            composeRule.runOnIdle {
+                assertEquals(
+                    "a download that finishes late must not replace the PDF being read",
+                    sourceKey,
+                    viewModel.openPdfState.value?.session?.activeAttachment?.key
+                )
+                assertEquals(2, files.asked.size)
+            }
 
             val moreActions = app.getString(R.string.reader_pdf_viewer_more_actions)
             composeRule.waitUntil(10_000) {
