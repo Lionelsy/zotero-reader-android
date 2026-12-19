@@ -259,7 +259,7 @@ bash docker-build.sh                      # 默认跑 testDebugUnitTest + assemb
 
 CI 的 `check.yml` 在每次 push/PR 上跑 `:app:testDebugUnitTest :app:lintRelease`；`release.yml` 额外构建未签名 release。CI 不跑 `androidTest`；`docker-build.sh` 默认只编译它。仓库里没有设备执行记录，真机行为不能由 JVM 测试替代。
 
-`release` 构建类型开启 R8 minify 与资源压缩（规则为 `proguard-android-optimize.txt` 加 `app/proguard-rules.pro`），并生成 `app/build/outputs/mapping/release/mapping.txt`；`minifiedDebug` 是沿用 debug 签名、`isDebuggable = true` 的压缩冒烟变体，传 `-PminifiedSmoke` 时 `testBuildType` 从 `debug` 切到它。`release.yml` 把 `mapping.txt` 作为独立于 `release-materials/` 的 workflow artifact 上传。
+`release` 构建类型开启 R8 minify 与资源压缩（规则为 `proguard-android-optimize.txt` 加 `app/proguard-rules.pro`），并生成 `app/build/outputs/mapping/release/mapping.txt`；`minifiedDebug` 是沿用 debug 签名、`isDebuggable = true` 的压缩冒烟变体，使用同一套 release 规则并附加仅保留共享测试运行时 API 的 `app/minified-debug-app-rules.pro`，传 `-PminifiedSmoke` 时 `testBuildType` 从 `debug` 切到它。`release.yml` 把 `mapping.txt` 作为独立于 `release-materials/` 的 workflow artifact 上传。
 
 各类测试守的东西不同：
 

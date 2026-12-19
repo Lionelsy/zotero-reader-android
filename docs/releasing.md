@@ -67,13 +67,13 @@ bash docker-build.sh :app:testDebugUnitTest :app:lintRelease :app:assembleReleas
 
 release 构建类型开启 R8 minify 与资源压缩（`isMinifyEnabled = true`、`isShrinkResources = true`，规则为 `proguard-android-optimize.txt` 与 `app/proguard-rules.pro`），并产出 `app/build/outputs/mapping/release/mapping.txt`。`mapping.txt` 用于还原混淆后的堆栈，必须与对应 APK 一起长期归档，不能作为 Release 资产，也不能进入 `release-materials/`。
 
-`minifiedDebug` 是只用于本地模拟器冒烟的压缩调试变体：沿用 debug 签名且 `isDebuggable = true`，开启与 release 相同的 R8 minify、资源压缩与规则，并为 androidTest APK 使用 `app/minified-debug-test-rules.pro`。默认 `testBuildType` 仍是 `debug`，传 `-PminifiedSmoke` 时切到 `minifiedDebug`：
+`minifiedDebug` 是只用于本地模拟器冒烟的压缩调试变体：沿用 debug 签名且 `isDebuggable = true`，开启 R8 minify 与资源压缩，使用 `proguard-android-optimize.txt` 与 `app/proguard-rules.pro`。androidTest APK 与 app APK 共享运行时库而不自带副本，R8 对 app 裁剪会移除测试运行器与测试代码直接调用的库 API，因此该变体额外使用只含冒烟所需保留规则的 `app/minified-debug-app-rules.pro`（release 不用此文件），androidTest APK 使用 `app/minified-debug-test-rules.pro`。默认 `testBuildType` 仍是 `debug`，传 `-PminifiedSmoke` 时切到 `minifiedDebug`：
 
 ```bash
 bash docker-build.sh :app:assembleMinifiedDebug :app:assembleMinifiedDebugAndroidTest -PminifiedSmoke
 ```
 
-产物是 `app/build/outputs/apk/minifiedDebug/app-minifiedDebug.apk` 与 `app/build/outputs/apk/androidTest/minifiedDebug/app-minifiedDebug-androidTest.apk`。它只用于在模拟器上做压缩包的仪器测试冒烟，不得作为发布包，也不能替代 release 真机验证。
+产物是 `app/build/outputs/apk/minifiedDebug/app-minifiedDebug.apk` 与 `app/build/outputs/apk/androidTest/minifiedDebug/app-minifiedDebug-androidTest.apk`。它只用于在模拟器上做压缩包的仪器测试冒烟，不得作为发布包，也不能替代 release 真机验证。压缩包的 Compose UI 套件在 AGP 8.7.3 下会依赖大量被 R8 裁掉的 Compose 运行时方法，不适合作为冒烟门槛；本地冒烟在模拟器 `zoterood_shots`（`-wipe-data`）上以 `zh-CN` 与 `en` 各运行 13 个不含 Compose 的仪器测试类共 42 项，完整 150 项仪器测试只在默认 `debug` 变体上双语执行。
 
 冻结候选前必须：工作区干净（`git status --porcelain` 为空），没有构建产物或 APK 入库，仓库里没有 keystore 或口令文件，全树没有硬编码凭据，测试没有被 `@Ignore` 或删除，暂存集里没有二进制。记录里写实际构建的提交（`git rev-parse HEAD`）和产物 SHA-256。候选之后如果只提交了文档，HEAD 与 APK 自报的 revision（`META-INF/version-control-info.textproto`）会不同，但 `app/` 树不变；记录要写明 APK 来自哪一个提交。构建失败时不得靠改版本号、删测试或放宽 lint 来“变绿”，失败原样记录并交维护者。
 
