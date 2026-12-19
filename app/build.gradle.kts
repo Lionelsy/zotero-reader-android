@@ -121,6 +121,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // The smoke androidTest APK also runs R8 and needs test-only rules.
+            testProguardFiles("minified-debug-test-rules.pro")
         }
     }
 
