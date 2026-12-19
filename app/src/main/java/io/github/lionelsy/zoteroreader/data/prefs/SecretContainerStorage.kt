@@ -77,7 +77,20 @@ internal object DefaultContainerFileOps : ContainerFileOps {
 }
 
 private fun existsNoFollow(file: File): Boolean =
-    runCatching { Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false)
+    try {
+        Files.readAttributes(
+            file.toPath(),
+            BasicFileAttributes::class.java,
+            LinkOption.NOFOLLOW_LINKS
+        )
+        true
+    } catch (_: NoSuchFileException) {
+        false
+    } catch (_: Throwable) {
+        // Files.exists() reports I/O errors as false; without proof of absence treat the entry
+        // as present so destruction and probes never fail open.
+        true
+    }
 
 private fun isSymbolicLinkNoFollow(file: File): Boolean =
     runCatching {
