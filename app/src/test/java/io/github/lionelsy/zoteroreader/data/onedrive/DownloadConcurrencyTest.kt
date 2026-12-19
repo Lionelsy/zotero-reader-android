@@ -67,6 +67,9 @@ class DownloadConcurrencyTest {
     private lateinit var prefs: AppPreferences
     private var gated: GatedDownloads? = null
 
+    /** Every ask for an access token; a download that was cancelled must not ask at all. */
+    private val tokenRequests = AtomicInteger()
+
     private fun body(key: String): ByteArray = "%PDF-1.7\nConcurrent transfer $key".toByteArray()
 
     /**
@@ -125,6 +128,7 @@ class DownloadConcurrencyTest {
             oneDriveBasePath = "Zotero/storage"
         }
         metadata = FakeAttachmentCacheMetadataStore()
+        tokenRequests.set(0)
     }
 
     @After
@@ -166,7 +170,12 @@ class DownloadConcurrencyTest {
         maxConcurrentDownloads: Int? = null,
         metadataStore: AttachmentCacheMetadataStore = metadata
     ): OneDriveFileManager {
-        val authService = FakeOneDriveAuthService(tokenProvider = { Result.success("test-access-token") })
+        val authService = FakeOneDriveAuthService(
+            tokenProvider = {
+                tokenRequests.incrementAndGet()
+                Result.success("test-access-token")
+            }
+        )
         val client = OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
@@ -363,6 +372,11 @@ class DownloadConcurrencyTest {
             "it is back to idle, not left half way: ${files.downloadStates.value[queued]}",
             files.downloadStates.value[queued].let { it == null || it == DownloadState.Idle }
         )
+        assertEquals(
+            "only the download that held the slot asked for a token: the cancelled one never got as far as that",
+            1,
+            tokenRequests.get()
+        )
         assertFalse(cachedFile(queued).exists())
 
         // The slot it was handed for an instant went straight back.
@@ -370,6 +384,7 @@ class DownloadConcurrencyTest {
         assertEquals(setOf(after), awaitReached(gated, listOf(after), 1))
         withTimeout(15_000L) { next.job.join() }
         assertTrue("the next download runs at once: ${awaitResult(next).exceptionOrNull()}", awaitResult(next).isSuccess)
+        assertEquals("and it asks for its token like any download", 2, tokenRequests.get())
     }
 
     @Test
