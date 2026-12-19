@@ -35,10 +35,10 @@ SAF 镜像 / Microsoft Graph ──► files/pdf_cache/<附件Key>/ ──► Pd
 
 一次同步按固定顺序执行：
 
-1. 读取 `sync_state` 的 `libraryVersion`；`forceFullSync` 或水位为 0 视为全量。先拉 collections，然后在任何条目批次之前拉 `/deleted`——它的 `Last-Modified-Version` 是后续所有检查点的上限，先处理删除再处理条目，避免水位越过尚未应用的墓碑。
+1. 读取 `sync_state` 的 `libraryVersion`；`forceFullSync` 或水位为 0 视为全量。先拉 collections，然后在任何条目批次之前拉 `/deleted`——它的 `Last-Modified-Version` 是后续所有检查点的上限，先处理删除再处理条目，避免水位越过尚未应用的墓碑。全量同步的删除事务同样跳过批内 FTS 维护，并留下待重建标记。
 2. 拉取 `items?format=versions`，按版本升序排序。只有首次全量同步（水位为 0 且本地没有活跃文献）且变更 key 数达到阈值时，才先 best-effort 拉 `/items/top` 预取顶层条目；这趟不推进水位，但记录它已写入的 key 与版本。主循环里同一版本或更旧版本已被预取消化的条目既不发详情请求也不再写一遍，同时仍保留它们在排序 key 列表中的位置，检查点继续落在最低未持久化版本之下。显式全量重拉和本地已有活跃文献的同步不做这趟预取。
-3. 每 50 个 key 一批拉详情；每批解析后在一个 Room 事务里写入条目、关系、标签、笔记、批注和附件派生标记。增量同步在同一事务里只重建本批触达的 FTS 行；全量同步（首次或显式重拉）跳过批内 FTS 维护，在同一事务里给索引留下待重建标记，供末尾一次整库重建。事务成功后推进水位并报告进度。
-4. 全量同步在末尾整库重建 FTS（`rebuildFtsIndex` 自带删空再建，待重建标记随删空一并消失）；显式全量还重建全部附件标记。中途被用户取消或失败时，收尾会在不可取消的上下文里为已写入批次补建 FTS；进程被杀留下的待重建标记由下一次同步在发起任何网络请求前先补建，因此离线重试或同步较早失败时已入库的条目仍可搜索。只有整次运行成功才写 `lastSyncTimestamp` 并清空 `lastError`。
+3. 每 50 个 key 一批拉详情；每批解析后在一个 Room 事务里写入条目、关系、标签、笔记、批注和附件派生标记。增量同步在同一事务里只重建本批触达的 FTS 行；全量同步（首次或显式重拉）跳过批内 FTS 维护，在同一事务里给索引留下待重建标记，供末尾一次整库重建。事务成功后推进水位并报告进度。全量同步进行中直到重建完成前，新写入条目的全文/作者搜索暂不完整，重建完成后恢复。
+4. 全量同步在末尾整库重建 FTS（`rebuildFtsIndex` 自带删空再建，待重建标记随删空一并消失）；显式全量还重建全部附件标记。中途被用户取消或失败时，收尾会在不可取消的上下文里为已写入批次补建 FTS；进程被杀留下的待重建标记由下一次同步的最前面先补建（包括空 Key 或长冷却不发网络请求就提前返回的路径），因此离线重试或同步较早失败时已入库的条目仍可搜索，随后这些路径仍按原语义报告各自错误。只有整次运行成功才写 `lastSyncTimestamp` 并清空 `lastError`。
 
 检查点取“已持久化的最低版本前缀”：`max(floor, min(nextUnpersistedVersion - 1, min(LMV(/deleted), LMV(/items))))`。`advanceWatermarks` 再做一次单调合并，水位绝不后退。解析失败的记录会把检查点压在其版本之下，下一轮重试；同一 key 连续失败达到阈值后被隔离，避免一条坏数据永久钉住整个文库。全量重建时，低于水位地板的坏记录无法靠增量重试补回，会计入 `skippedParseCount`，不会假装成功。
 
@@ -198,7 +198,7 @@ MD5 不符时不删除文件。这份副本作为“可能过期的副本”留�
 
 Room 数据库 `zotero_od.db` 当前 schema 版本 4，十张表：`collections`、`items`、`item_collections`、`item_tags` 存书目、分组、关系和标签；`notes` 存笔记 HTML 与纯文本；`annotations` 存批注、摘录、评论和页码标签；`attachments` 存文件名、Content-Type、MD5、`localCachePath`、`remoteETag`、`cachedSizeBytes`、`lastOpenedAt`、`lastReadPage`、`totalPages` 和双语标记；`item_fts` 是手工维护的 FTS4 索引（列为标题、作者摘要、全部作者姓名、出版物、摘要、标签和笔记文本，`itemKey` 声明为 `notindexed`，见 2.5）；`bilingual_pairs` 存用户手动指定的双语配对（文献键、原版附件键、译文附件键，两侧都可为空）；`sync_state` 是单行，保存文库水位、collection 水位、上次同步时间和 `lastError`。
 
-FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`hasCachedPdf`）随同步批次维护附件标记；增量同步只对批次触达的 item 增量维护 FTS，首次全量同步和显式全量重拉在批内跳过 FTS 维护并在末尾各重建一次（显式重拉同时重建全部附件标记），中断收尾或下一次同步会完成待重建的索引；v4 升级后的那一次重建也会全量重建 FTS。迁移是非破坏性的：`AppDatabase` 显式注册 `MIGRATION_1_2`、`MIGRATION_2_3`、`MIGRATION_3_4`，`fallbackToDestructiveMigration` 被刻意禁用；不要用“删库重建”换 schema。`MIGRATION_3_4` 重建的是派生索引 `item_fts`，不丢用户状态。
+FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`hasCachedPdf`）随同步批次维护附件标记；增量同步只对批次触达的 item 增量维护 FTS，首次全量同步和显式全量重拉（包括 `/deleted` 删除事务与 `/items/top` 预取）在批内跳过 FTS 维护并在末尾各重建一次（显式重拉同时重建全部附件标记），中断收尾由待重建标记兜底补建，下一次同步（含空 Key/长冷却早退路径）会完成待重建的索引；全量重建完成前新写入条目的搜索暂不完整，v4 升级后的那一次重建也会全量重建 FTS。迁移是非破坏性的：`AppDatabase` 显式注册 `MIGRATION_1_2`、`MIGRATION_2_3`、`MIGRATION_3_4`，`fallbackToDestructiveMigration` 被刻意禁用；不要用“删库重建”换 schema。`MIGRATION_3_4` 重建的是派生索引 `item_fts`，不丢用户状态。
 
 本地库**不做应用层加密**：没有 SQLCipher 一类的依赖，依赖 Android 应用沙盒与系统文件级加密；连接打开时执行 `PRAGMA secure_delete = ON`，减少删除后的页残留，但不等于给数据库加密。Zotero Key、OneDrive 令牌和账号资料不在数据库里，而在 Android Keystore AES-256-GCM 加密凭据容器 `noBackupFilesDir/zotero_reader_secure_secrets_v2.bin` 中（见 5.1）；旧版 `EncryptedSharedPreferences` 容器只在升级后用于只读迁移。配置备份是另一条路径：PBKDF2-HMAC-SHA256 + AES-256-GCM 的加密容器，格式版本 2；默认含 Zotero 凭据、OneDrive Client ID/刷新令牌与账号资料、云端路径和四项阅读偏好；导出时勾选「包含本地阅读进度」还会带上条目 key 与已读标记/最后阅读时间、附件 key 与页码/总页数、折叠与固定分组 key（只有标识符、数字和布尔值），不含文库、笔记、批注或 PDF。版本 1 的旧备份仍可导入，未勾选时写出的仍是版本 2、不带 `progress` 段。
 
