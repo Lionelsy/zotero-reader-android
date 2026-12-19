@@ -434,9 +434,11 @@ NOTICE 原文（逐字；jar 内文件、release APK 内的同名文件与
     `META-INF/proguard/protobuf.pro`；这是 Google protobuf 的 relocate 副本。
   - Tink 的 POM 只声明 Apache-2.0；jar 的 `META-INF/` 只有 `MANIFEST.MF`
     与 `proguard/`，没有 LICENSE/NOTICE/COPYING。
-  - release 未启用 minify（`app/build.gradle.kts:99`）；release APK 的 3 个
-    dex 中 `Lcom/google/crypto/tink/shaded/protobuf/` 出现 406 次（§3.4），
-    这些 class 随 Tink 进入 release。
+  - release 已启用 R8 minify 与资源压缩（`app/build.gradle.kts` 的 release 构建
+    类型为 `isMinifyEnabled = true`、`isShrinkResources = true`）；Tink 仍是
+    release 运行时依赖（§3.2），其 shaded protobuf 中未被引用且未被保留规则
+    命中的类会被 R8 裁掉，类名也可能被混淆；§3.4 的 406 次是该次未压缩构建的
+    历史核对值，不代表当前压缩后的计数。
   - Google protobuf 的许可是 BSD-3-Clause（`Copyright 2008 Google Inc.`），
     不是 Apache-2.0。BSD-3-Clause 第 2 条要求二进制分发在文档/随附材料中
     复现版权声明、条件与免责声明。
@@ -491,8 +493,9 @@ NOTICE 原文（逐字；jar 内文件、release APK 内的同名文件与
     在 release 与 debug 的 dex 中均为 0（§3.4）。
   - `ksp("androidx.room:room-compiler:2.6.1")`（`:175`）只在构建期运行，
     不进入 APK。
-  - release 未开启 minify（`:99` 的 `isMinifyEnabled = false`），依赖类
-    不会被裁掉。
+  - release 已开启 R8 minify 与资源压缩（`app/build.gradle.kts` 的 release 构建
+    类型 `isMinifyEnabled = true`、`isShrinkResources = true`），未被引用且未被
+    保留规则命中的依赖类会被裁掉；§3.1、§3.2 依赖清单不因此改变。
 
 5.3 APK 内许可文本
 
