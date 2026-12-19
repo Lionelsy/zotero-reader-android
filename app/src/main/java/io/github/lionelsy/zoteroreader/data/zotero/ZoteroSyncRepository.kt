@@ -391,6 +391,7 @@ class ZoteroSyncRepository internal constructor(
         val isFullSync = forceFullSync || floorLibraryVersion == 0L
 
         if (apiKey.isEmpty()) {
+            repairPendingFtsSafely()
             val message = strings[R.string.data_zotero_sync_key_missing]
             emitBase(
                 SyncProgress(
@@ -411,6 +412,7 @@ class ZoteroSyncRepository internal constructor(
         // fast until that cooldown elapses instead of hitting the server again immediately.
         val remainingCooldownSeconds = remainingLongServerHintSeconds()
         if (remainingCooldownSeconds > 0L) {
+            repairPendingFtsSafely()
             val seconds = remainingCooldownSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             val message = strings.format(
                 R.string.data_zotero_sync_failed,
@@ -465,7 +467,7 @@ class ZoteroSyncRepository internal constructor(
             // A process killed in the middle of a full sync can leave the pending marker behind.
             // Repair the index before any network work, so even a sync that then fails (or is
             // attempted offline) leaves the items persisted earlier searchable.
-            if (runCatching { libraryDao.isFtsRebuildPending() }.getOrDefault(false)) {
+            if (pendingFtsRebuildIsNeeded()) {
                 emitRunProgress(run, SyncStage.REBUILDING_INDEX, strings[R.string.data_zotero_sync_rebuilding_index])
                 perfTraceSuspend("sync.rebuild_fts") { libraryDao.rebuildFtsIndex() }
             }
@@ -527,8 +529,12 @@ class ZoteroSyncRepository internal constructor(
                 run.deleted = deletedData.collections.size + deletedData.items.size
                 val invalidated = applyRemoteDeletions(
                     deletedData = deletedData,
-                    newCollectionVersion = newCollectionVersion
+                    newCollectionVersion = newCollectionVersion,
+                    maintainFts = !isFullSync
                 )
+                if (isFullSync && deletedData.items.any { it.isNotBlank() }) {
+                    ftsDeferred = true
+                }
                 if (invalidated.isNotEmpty()) {
                     runCatching { onInvalidateCachedFiles?.invoke(invalidated) }
                 }
@@ -1077,15 +1083,50 @@ class ZoteroSyncRepository internal constructor(
         }
     }
 
+    private suspend fun pendingFtsRebuildIsNeeded(): Boolean =
+        try {
+            libraryDao.isFtsRebuildPending()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("zotero_fts_pending", t)
+            false
+        }
+
+    /**
+     * Repairs a pending FTS rebuild before an early return that will issue no network request.
+     * Kept best-effort so an empty key or long cooldown still reports its normal error; a
+     * cancellation always propagates and a marker that cannot be repaired stays for the next run.
+     */
+    private suspend fun repairPendingFtsSafely() {
+        try {
+            if (!pendingFtsRebuildIsNeeded()) return
+            perfTraceSuspend("sync.rebuild_fts") { libraryDao.rebuildFtsIndex() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("zotero_fts_pending_repair", t)
+        }
+    }
+
     /**
      * Repairs `item_fts` after a full sync that deferred FTS maintenance ended before its
      * whole-index rebuild. Runs under [NonCancellable] so a cancelled run finishes the repair
-     * before releasing the sync mutex. A failed repair is swallowed because each deferred batch
-     * already committed the pending marker, so the next sync retries [LibraryDao.rebuildFtsIndex].
+     * before releasing the sync mutex. The committed pending marker is checked as well as
+     * [deferred] so a cancellation right after a batch transaction commits still repairs the
+     * index. A failed repair is swallowed because each deferred batch already committed the
+     * pending marker, so the next sync retries [LibraryDao.rebuildFtsIndex].
      */
     private suspend fun repairDeferredFtsAfterInterruptedFullSync(deferred: Boolean) {
-        if (!deferred) return
         withContext(NonCancellable) {
+            val markerPending = try {
+                libraryDao.isFtsRebuildPending()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                deferred
+            }
+            if (!deferred && !markerPending) return@withContext
             runCatching { libraryDao.rebuildFtsIndex() }
         }
     }
@@ -1325,14 +1366,16 @@ class ZoteroSyncRepository internal constructor(
      */
     private suspend fun applyRemoteDeletions(
         deletedData: ZoteroDeletedResponseDto,
-        newCollectionVersion: Long
+        newCollectionVersion: Long,
+        maintainFts: Boolean = true
     ): List<String> {
         val itemKeys = deletedData.items.filter { it.isNotBlank() }.distinct()
         // Tombstone marking, attachment-flag refresh and FTS maintenance commit in one
         // transaction: observers must never see deleted rows next to stale derived state.
         val invalidatedPaths = libraryDao.applyDeletedKeysAndMaintainDerivedState(
             collectionKeys = deletedData.collections,
-            itemKeys = itemKeys
+            itemKeys = itemKeys,
+            maintainFts = maintainFts
         )
         // Deletions themselves do not move the library watermark; the item batches do.
         advanceWatermarks(libraryVersion = 0L, collectionVersion = newCollectionVersion)
@@ -1605,14 +1648,18 @@ class ZoteroSyncRepository internal constructor(
                 if (invalidatedPaths.isNotEmpty()) {
                     runCatching { onInvalidateCachedFiles?.invoke(invalidatedPaths) }
                 }
-                parsed.items.forEach { persistedTopVersions[it.key] = it.version }
-                parsed.notes.forEach { persistedTopVersions[it.key] = it.version }
-                parsed.attachments.forEach { persistedTopVersions[it.key] = it.version }
-                parsed.annotations.forEach { persistedTopVersions[it.key] = it.version }
-                run.papers += parsed.items.size
-                run.notes += parsed.notes.size
-                run.attachments += parsed.attachments.size
-                run.annotations += parsed.annotations.size
+                parsed.items.forEach {
+                    if (persistedTopVersions.put(it.key, it.version) == null) run.papers += 1
+                }
+                parsed.notes.forEach {
+                    if (persistedTopVersions.put(it.key, it.version) == null) run.notes += 1
+                }
+                parsed.attachments.forEach {
+                    if (persistedTopVersions.put(it.key, it.version) == null) run.attachments += 1
+                }
+                parsed.annotations.forEach {
+                    if (persistedTopVersions.put(it.key, it.version) == null) run.annotations += 1
+                }
                 // Only versions actually persisted count as applied; a malformed sibling on the
                 // same page must not lift the replay-dedupe baseline past an unpersisted version.
                 val pageAppliedVersion = listOf(

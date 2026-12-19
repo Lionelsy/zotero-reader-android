@@ -1160,7 +1160,7 @@ abstract class LibraryDao {
     @Query("UPDATE annotations SET isDeleted = 1 WHERE `key` IN (:keys)")
     abstract suspend fun markAnnotationsDeletedChunk(keys: List<String>)
 
-    @Query("DELETE FROM item_fts")
+    @Query(DELETE_ALL_FTS_SQL)
     abstract suspend fun deleteAllFts()
 
     /**
@@ -1484,12 +1484,16 @@ abstract class LibraryDao {
      * still visible. The pre-delete reads necessarily run inside the same transaction: they map
      * deleted keys back to the item rows that must be re-indexed.
      *
+     * With [maintainFts] false (a full sync, which rebuilds the whole index once at its end) the
+     * transaction records the pending rebuild marker instead of re-indexing the touched keys.
+     *
      * @return Local PDF cache paths that must be removed from disk.
      */
     @Transaction
     open suspend fun applyDeletedKeysAndMaintainDerivedState(
         collectionKeys: List<String>,
-        itemKeys: List<String>
+        itemKeys: List<String>,
+        maintainFts: Boolean = true
     ): List<String> {
         val uniqueItems = itemKeys.filter { it.isNotBlank() }.distinct()
         val staleAttachments = if (uniqueItems.isEmpty()) {
@@ -1513,7 +1517,11 @@ abstract class LibraryDao {
             annotationKeys = uniqueItems
         )
         refreshAttachmentFlagsForItems(staleAttachments.mapNotNull { it.parentItemKey })
-        rebuildFtsIndexForItems(uniqueItems + noteParentKeys)
+        if (maintainFts) {
+            rebuildFtsIndexForItems(uniqueItems + noteParentKeys)
+        } else if (uniqueItems.isNotEmpty() || noteParentKeys.isNotEmpty()) {
+            markFtsRebuildPending()
+        }
         return invalidatedPaths
     }
 
@@ -1655,6 +1663,13 @@ abstract class LibraryDao {
         /** Rowid lookup for the row above; the FTS4 `docid` is what makes it cheap. */
         internal const val FTS_REBUILD_PENDING_CHECK_SQL =
             "SELECT EXISTS(SELECT 1 FROM item_fts WHERE docid = -1)"
+
+        /**
+         * The production cleanup behind [deleteAllFts]; kept as a `const` so
+         * [io.github.lionelsy.zoteroreader.data.db.FtsRebuildPendingMarkerSqlTest] runs the exact
+         * statement and proves it removes the pending-rebuild marker too.
+         */
+        internal const val DELETE_ALL_FTS_SQL = "DELETE FROM item_fts"
 
         internal const val SAFE_DIRECT_NOTE_CHARS = 350_000
         internal const val NOTE_SUBSTR_CHUNK_CHARS = 200_000
