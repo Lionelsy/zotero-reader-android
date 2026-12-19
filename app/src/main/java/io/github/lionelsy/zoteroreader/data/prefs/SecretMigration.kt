@@ -574,9 +574,24 @@ internal class KeystoreSecretMigrationTarget(
     override fun readAllEntries(): Map<String, SecretEntry> = synchronized(lock) {
         val bytes = storage.read()
         if (bytes == null) return@synchronized emptyMap()
-        val existingKey = cachedKey ?: keyProvider.loadExistingKey()
+        val header = SecretContainerFormat.inspectHeader(bytes)
+        val existingKey = cachedKey ?: loadExistingKeyForRead(header.generation)
             ?: throw UnrecoverableKeyException("Secret master key is missing")
-        SecretContainerFormat.open(bytes, existingKey, cipher)
+        if (header.versioned) {
+            SecretContainerFormat.openVersioned(bytes, existingKey, cipher)
+        } else {
+            SecretContainerFormat.open(bytes, existingKey, cipher)
+        }
+    }
+
+    private fun loadExistingKeyForRead(generation: Int): SecretKey? {
+        if (generation != 0) {
+            val generationProvider = keyProvider as? GenerationSecretKeyProvider
+            if (generationProvider != null) {
+                return generationProvider.loadExistingKeyForGeneration(generation)
+            }
+        }
+        return keyProvider.loadExistingKey()
     }
 
     override fun writeEntriesAtomically(entries: Map<String, SecretEntry>): Unit = synchronized(lock) {

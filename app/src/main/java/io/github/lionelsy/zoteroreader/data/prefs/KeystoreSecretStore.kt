@@ -12,6 +12,7 @@ import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import java.io.IOException
 import java.security.KeyStore
 import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
@@ -46,6 +47,27 @@ internal interface SecretKeyProvider {
 }
 
 /**
+ * Optional capability for providers that keep one Keystore alias per key generation. The
+ * production [AndroidKeystoreSecretKeyProvider] implements it so master-key rotation can create
+ * the next generation key without destroying the current one first: the new container is sealed,
+ * atomically written and verified before the previous generation key is deleted. Providers that
+ * only implement the single-key seam keep the legacy two-pass rotation path.
+ */
+internal interface GenerationSecretKeyProvider : SecretKeyProvider {
+    fun createKeyForGeneration(generation: Int): SecretKey
+
+    fun loadOrCreateKeyForGeneration(generation: Int): SecretKey
+
+    fun loadExistingKeyForGeneration(generation: Int): SecretKey?
+
+    fun deleteKeyForGeneration(generation: Int): Boolean
+
+    fun containsKeyForGeneration(generation: Int): Boolean
+
+    fun hardwareStatusForGeneration(generation: Int): SecretKeyHardwareStatus
+}
+
+/**
  * Requests a StrongBox-backed key when the device advertises StrongBox, falling back to a regular
  * Android Keystore key only when key creation fails. Errors bubble up without credential data.
  */
@@ -71,32 +93,48 @@ internal object StrongBoxKeyPolicy {
 internal class AndroidKeystoreSecretKeyProvider(
     private val context: Context,
     private val alias: String = NEW_SECRET_KEY_ALIAS
-) : SecretKeyProvider {
+) : GenerationSecretKeyProvider {
 
-    override fun loadOrCreateKey(): SecretKey {
-        loadExistingKey()?.let { return it }
-        val supportsStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && runCatching {
-            context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
-        }.getOrDefault(false)
-        return StrongBoxKeyPolicy.createKey(supportsStrongBox) { requestStrongBox ->
-            generateAesKey(requestStrongBox)
-        }
+    /** Even generations use the primary alias, odd generations the separate rotation alias. */
+    private fun aliasForGeneration(generation: Int): String {
+        require(generation >= 0) { "Invalid secret key generation" }
+        return if (generation % 2 == 0) alias else "${alias}_rotation"
     }
 
-    override fun loadExistingKey(): SecretKey? {
+    override fun loadOrCreateKey(): SecretKey = loadOrCreateKeyForGeneration(0)
+
+    override fun loadExistingKey(): SecretKey? = loadExistingKeyForGeneration(0)
+
+    override fun loadOrCreateKeyForGeneration(generation: Int): SecretKey {
+        loadExistingKeyForGeneration(generation)?.let { return it }
+        return createKeyForGeneration(generation)
+    }
+
+    override fun loadExistingKeyForGeneration(generation: Int): SecretKey? {
+        val targetAlias = aliasForGeneration(generation)
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (!keyStore.containsAlias(alias)) return null
-        val existing = keyStore.getKey(alias, null)
+        if (!keyStore.containsAlias(targetAlias)) return null
+        val existing = keyStore.getKey(targetAlias, null)
         if (existing is SecretKey && existing.algorithm.equals(AES_ALGORITHM, ignoreCase = true)) {
             return existing
         }
         throw UnrecoverableKeyException("Secret master key alias does not hold an AES key")
     }
 
-    private fun generateAesKey(requestStrongBox: Boolean): SecretKey {
+    override fun createKeyForGeneration(generation: Int): SecretKey {
+        val targetAlias = aliasForGeneration(generation)
+        val supportsStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && runCatching {
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+        }.getOrDefault(false)
+        return StrongBoxKeyPolicy.createKey(supportsStrongBox) { requestStrongBox ->
+            generateAesKey(targetAlias, requestStrongBox)
+        }
+    }
+
+    private fun generateAesKey(targetAlias: String, requestStrongBox: Boolean): SecretKey {
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val builder = KeyGenParameterSpec.Builder(
-            alias,
+            targetAlias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setKeySize(256)
@@ -111,13 +149,31 @@ internal class AndroidKeystoreSecretKeyProvider(
         return generator.generateKey()
     }
 
+    /** Deletes both generation aliases so a destroyed container cannot be opened by either. */
     override fun deleteKey(): Boolean {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (keyStore.containsAlias(alias)) {
-                keyStore.deleteEntry(alias)
+            for (generation in 0..1) {
+                val generationAlias = aliasForGeneration(generation)
+                if (keyStore.containsAlias(generationAlias)) {
+                    keyStore.deleteEntry(generationAlias)
+                }
             }
-            !keyStore.containsAlias(alias)
+            (0..1).none { generation -> keyStore.containsAlias(aliasForGeneration(generation)) }
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("secret_container_master_key_delete", t)
+            false
+        }
+    }
+
+    override fun deleteKeyForGeneration(generation: Int): Boolean {
+        val targetAlias = aliasForGeneration(generation)
+        return try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(targetAlias)) {
+                keyStore.deleteEntry(targetAlias)
+            }
+            !keyStore.containsAlias(targetAlias)
         } catch (t: Throwable) {
             SafeCrashRecorder.recordNonFatal("secret_container_master_key_delete", t)
             false
@@ -127,7 +183,7 @@ internal class AndroidKeystoreSecretKeyProvider(
     override fun containsKey(): Boolean {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            keyStore.containsAlias(alias)
+            (0..1).any { generation -> keyStore.containsAlias(aliasForGeneration(generation)) }
         } catch (t: Throwable) {
             // Conservative: without proof the alias is gone, assume the key may still exist.
             SafeCrashRecorder.recordNonFatal("secret_container_master_key_check", t)
@@ -135,10 +191,25 @@ internal class AndroidKeystoreSecretKeyProvider(
         }
     }
 
-    override fun hardwareStatus(): SecretKeyHardwareStatus {
+    override fun containsKeyForGeneration(generation: Int): Boolean {
+        val targetAlias = aliasForGeneration(generation)
+        return try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            keyStore.containsAlias(targetAlias)
+        } catch (t: Throwable) {
+            // Conservative: without proof the alias is gone, assume the key may still exist.
+            SafeCrashRecorder.recordNonFatal("secret_container_master_key_check", t)
+            true
+        }
+    }
+
+    override fun hardwareStatus(): SecretKeyHardwareStatus = hardwareStatusForGeneration(0)
+
+    override fun hardwareStatusForGeneration(generation: Int): SecretKeyHardwareStatus {
+        val targetAlias = aliasForGeneration(generation)
         return runCatching {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val secretKey = keyStore.getKey(alias, null) as? SecretKey
+            val secretKey = keyStore.getKey(targetAlias, null) as? SecretKey
                 ?: return@runCatching SecretKeyHardwareStatus(
                     insideSecureHardware = false,
                     strongBoxBacked = false
@@ -177,6 +248,13 @@ internal class AndroidKeystoreSecretKeyProvider(
  * memory between operations and corruption surfaces on the call that touches it. The constructor
  * loads/creates the key and probes an existing container so initialization failures can be
  * classified by [SecretInitRetry] before use.
+ *
+ * With a [GenerationSecretKeyProvider] the container header records the key generation and the AAD
+ * binds it. Rotating the master key creates the next generation key in its own Keystore alias,
+ * writes and verifies the re-sealed container atomically, and only then deletes the previous
+ * generation key. A crash or write failure before that point leaves the previous container and its
+ * key intact, and a failed old-key deletion leaves the verified new container readable while the
+ * cleanup is retried on the next operation or launch.
  */
 internal class KeystoreSecretStore(
     private val storage: SecretContainerStorage,
@@ -186,31 +264,72 @@ internal class KeystoreSecretStore(
     private val lock: Any = Any()
 ) : SecretStore {
 
-    private var masterKey: SecretKey = keyProvider.loadOrCreateKey()
-    private val hardwareStatus: SecretKeyHardwareStatus by lazy(LazyThreadSafetyMode.NONE) {
+    private val generationProvider: GenerationSecretKeyProvider? =
+        keyProvider as? GenerationSecretKeyProvider
+
+    private var masterKey: SecretKey
+
+    @Volatile
+    private var activeGeneration: Int = 0
+
+    @Volatile
+    private var pendingStaleGenerationCleanup: Int? = null
+
+    @Volatile
+    private var pendingPostReadOldKeyCleanup: Int? = null
+
+    private var pendingCleanupReported: Boolean = false
+
+    private val legacyHardwareStatus: SecretKeyHardwareStatus by lazy(LazyThreadSafetyMode.NONE) {
         keyProvider.hardwareStatus()
     }
 
     init {
-        if (storage.exists()) {
-            val bytes = storage.read()
-            if (bytes != null) {
-                SecretContainerFormat.open(bytes, masterKey, cipher)
+        val provider = generationProvider
+        if (provider == null) {
+            masterKey = keyProvider.loadOrCreateKey()
+            if (storage.exists()) {
+                val bytes = storage.read()
+                if (bytes != null) {
+                    SecretContainerFormat.open(bytes, masterKey, cipher)
+                }
             }
+        } else {
+            val bytes = if (storage.exists()) storage.read() else null
+            if (bytes == null) {
+                activeGeneration = 0
+                masterKey = provider.loadOrCreateKeyForGeneration(0)
+            } else {
+                val header = SecretContainerFormat.inspectHeader(bytes)
+                activeGeneration = header.generation
+                masterKey = provider.loadOrCreateKeyForGeneration(header.generation)
+                if (header.versioned) {
+                    SecretContainerFormat.openVersioned(bytes, masterKey, cipher)
+                } else {
+                    SecretContainerFormat.open(bytes, masterKey, cipher)
+                }
+            }
+            cleanupStaleGenerationKeysAfterOpen(provider)
         }
     }
 
     override val isHardwareBackedPersistent: Boolean = true
 
     override val isInsideSecureHardware: Boolean
-        get() = hardwareStatus.insideSecureHardware
+        get() = currentHardwareStatus().insideSecureHardware
 
     override val isStrongBoxBacked: Boolean
-        get() = hardwareStatus.strongBoxBacked
+        get() = currentHardwareStatus().strongBoxBacked
 
     override val runtimeFailureError: String? = null
 
+    private fun currentHardwareStatus(): SecretKeyHardwareStatus {
+        val provider = generationProvider ?: return legacyHardwareStatus
+        return provider.hardwareStatusForGeneration(activeGeneration)
+    }
+
     override fun getString(key: String): String? = synchronized(lock) {
+        cleanupPendingGenerationKey()
         when (val entry = loadEntries()[key]) {
             is SecretEntry.Text -> entry.value
             else -> null
@@ -219,6 +338,7 @@ internal class KeystoreSecretStore(
 
     override fun putString(key: String, value: String?) {
         synchronized(lock) {
+            cleanupPendingGenerationKey()
             val entries = loadEntries().toMutableMap()
             if (value == null) {
                 entries.remove(key)
@@ -230,6 +350,7 @@ internal class KeystoreSecretStore(
     }
 
     override fun getLong(key: String, defaultValue: Long): Long = synchronized(lock) {
+        cleanupPendingGenerationKey()
         when (val entry = loadEntries()[key]) {
             is SecretEntry.Number -> entry.value
             else -> defaultValue
@@ -238,6 +359,7 @@ internal class KeystoreSecretStore(
 
     override fun putLong(key: String, value: Long) {
         synchronized(lock) {
+            cleanupPendingGenerationKey()
             val entries = loadEntries().toMutableMap()
             entries[key] = SecretEntry.Number(value)
             persist(entries)
@@ -246,6 +368,7 @@ internal class KeystoreSecretStore(
 
     override fun removeKeys(vararg keys: String) {
         synchronized(lock) {
+            cleanupPendingGenerationKey()
             val entries = loadEntries().toMutableMap()
             keys.forEach { entries.remove(it) }
             persist(entries)
@@ -254,19 +377,45 @@ internal class KeystoreSecretStore(
 
     override fun removeCredentials(vararg keys: String): CredentialRemoval {
         synchronized(lock) {
-            val entries = loadEntries().toMutableMap()
+            cleanupPendingGenerationKey()
+            val provider = generationProvider
+            if (provider == null) {
+                val entries = loadEntries().toMutableMap()
+                keys.forEach { entries.remove(it) }
+                persist(entries)
+                rotateMasterKeyAndPersistLegacy(entries)
+                return CredentialRemoval.PERSISTED
+            }
+            val (current, previousBytes) = loadEntriesAndBytes()
+            val entries = current.toMutableMap()
             keys.forEach { entries.remove(it) }
-            persist(entries)
-            rotateMasterKeyAndPersist(entries)
+            rotateGenerationAndPersist(
+                provider = provider,
+                entries = entries,
+                previousBytes = previousBytes,
+                failOnCleanup = false
+            )
         }
         return CredentialRemoval.PERSISTED
     }
 
     override fun clearAll() {
         synchronized(lock) {
-            val entries = emptyMap<String, SecretEntry>()
-            persist(entries)
-            rotateMasterKeyAndPersist(entries)
+            cleanupPendingGenerationKey()
+            val provider = generationProvider
+            if (provider == null) {
+                val entries = emptyMap<String, SecretEntry>()
+                persist(entries)
+                rotateMasterKeyAndPersistLegacy(entries)
+                return
+            }
+            val (_, previousBytes) = loadEntriesAndBytes()
+            rotateGenerationAndPersist(
+                provider = provider,
+                entries = emptyMap(),
+                previousBytes = previousBytes,
+                failOnCleanup = true
+            )
         }
     }
 
@@ -286,22 +435,47 @@ internal class KeystoreSecretStore(
         }
     }
 
-    private fun loadEntries(): Map<String, SecretEntry> {
-        val bytes = storage.read() ?: return emptyMap()
-        return SecretContainerFormat.open(bytes, masterKey, cipher)
+    private fun loadEntries(): Map<String, SecretEntry> = loadEntriesAndBytes().first
+
+    private fun loadEntriesAndBytes(): Pair<Map<String, SecretEntry>, ByteArray?> {
+        val bytes = storage.read() ?: return emptyMap<String, SecretEntry>() to null
+        val provider = generationProvider
+        if (provider == null) {
+            return SecretContainerFormat.open(bytes, masterKey, cipher) to bytes
+        }
+        val header = SecretContainerFormat.inspectHeader(bytes)
+        if (header.generation != activeGeneration) {
+            throw AEADBadTagException("Secret container key generation mismatch")
+        }
+        val entries = if (header.versioned) {
+            SecretContainerFormat.openVersioned(bytes, masterKey, cipher)
+        } else {
+            SecretContainerFormat.open(bytes, masterKey, cipher)
+        }
+        val postReadCleanup = pendingPostReadOldKeyCleanup
+        if (postReadCleanup != null) {
+            pendingPostReadOldKeyCleanup = null
+            deleteGenerationKeyBestEffort(provider, postReadCleanup)
+        }
+        return entries to bytes
     }
 
     private fun persist(entries: Map<String, SecretEntry>) {
-        val container = SecretContainerFormat.seal(entries, masterKey, cipher)
+        val provider = generationProvider
+        val container = if (provider == null) {
+            SecretContainerFormat.seal(entries, masterKey, cipher)
+        } else {
+            SecretContainerFormat.sealVersioned(entries, masterKey, activeGeneration, cipher)
+        }
         storage.writeAtomically(container)
     }
 
     /**
-     * Destroying a credential also retires the master key once the new state is on disk, so an
-     * older container snapshot copied back cannot be decrypted again. A failed first persist
-     * leaves the previous container bytes and key untouched.
+     * Legacy single-key rotation for providers without [GenerationSecretKeyProvider]: persist
+     * the new state with the old key, then replace the single key and reseal. Production uses
+     * [rotateGenerationAndPersist] instead.
      */
-    private fun rotateMasterKeyAndPersist(entries: Map<String, SecretEntry>) {
+    private fun rotateMasterKeyAndPersistLegacy(entries: Map<String, SecretEntry>) {
         val deleted = try {
             keyProvider.deleteKey()
         } catch (_: Throwable) {
@@ -326,6 +500,237 @@ internal class KeystoreSecretStore(
         }
         masterKey = rotatedKey
         persist(entries)
+    }
+
+    /**
+     * Crash-safe restart-free rotation over two key generations:
+     * 1. create the next generation key in a separate Keystore alias while the old key stays;
+     * 2. seal the new state with the new key and generation, write it atomically and read it back;
+     * 3. switch in-memory state, then delete the old generation key. If that last deletion fails,
+     *    the verified new container stays readable and the cleanup is retried later.
+     * A failure while creating, sealing or writing leaves the previous container and its key
+     * intact. A verification failure is retried once, then rolls back to the previous bytes; if
+     * the rollback write also fails, the new key stays active and the old key is only cleaned up
+     * after a later verified read.
+     */
+    private fun rotateGenerationAndPersist(
+        provider: GenerationSecretKeyProvider,
+        entries: Map<String, SecretEntry>,
+        previousBytes: ByteArray?,
+        failOnCleanup: Boolean
+    ) {
+        val oldGeneration = activeGeneration
+        if (oldGeneration >= MAX_SECRET_KEY_GENERATION) {
+            recordRotationFailure("create", IllegalStateException("Generation limit reached"))
+            throw IOException("Failed to rotate secret master key")
+        }
+        val nextGeneration = oldGeneration + 1
+        val newKey = try {
+            provider.createKeyForGeneration(nextGeneration)
+        } catch (t: Throwable) {
+            recordRotationFailure("create", t)
+            throw IOException("Failed to rotate secret master key")
+        }
+        // Creating the target generation key replaces any orphan in that alias slot, resolving a
+        // previously pending cleanup of the same slot.
+        pendingStaleGenerationCleanup = null
+        pendingCleanupReported = false
+        val sealed = try {
+            SecretContainerFormat.sealVersioned(entries, newKey, nextGeneration, cipher)
+        } catch (t: Throwable) {
+            deleteGenerationKeyBestEffort(provider, nextGeneration)
+            recordRotationFailure("seal", t)
+            throw IOException("Failed to rotate secret master key")
+        }
+        var written = false
+        try {
+            storage.writeAtomically(sealed)
+            written = true
+            verifyWrittenContainer(storage, newKey, entries)
+        } catch (t: Throwable) {
+            if (!written) {
+                deleteGenerationKeyBestEffort(provider, nextGeneration)
+                recordRotationFailure("write", t)
+                throw IOException("Failed to rotate secret master key")
+            }
+            // The atomic write returned success; retry a read and authentication once in case
+            // the readback failure was transient rather than rolling the removal back.
+            if (tryAdoptWrittenContainer(newKey, entries)) {
+                masterKey = newKey
+                activeGeneration = nextGeneration
+                deleteOldGenerationAfterCommit(provider, oldGeneration, failOnCleanup)
+                return
+            }
+            if (restorePreviousContainer(previousBytes)) {
+                deleteGenerationKeyBestEffort(provider, nextGeneration)
+                recordRotationFailure("verify", t)
+                throw IOException("Failed to rotate secret master key")
+            }
+            // The new container write succeeded atomically, but both verification and restoring
+            // the previous bytes failed. Keep the new key and active generation so the written
+            // container stays readable once reads recover; keep the old key until a verified read
+            // succeeds, then clean it up.
+            recordRotationFailure("verify", t)
+            masterKey = newKey
+            activeGeneration = nextGeneration
+            pendingPostReadOldKeyCleanup = oldGeneration
+            if (failOnCleanup) {
+                throw IOException("Failed to rotate secret master key")
+            }
+            return
+        }
+        masterKey = newKey
+        activeGeneration = nextGeneration
+        deleteOldGenerationAfterCommit(provider, oldGeneration, failOnCleanup)
+    }
+
+    private fun deleteOldGenerationAfterCommit(
+        provider: GenerationSecretKeyProvider,
+        oldGeneration: Int,
+        failOnCleanup: Boolean
+    ) {
+        val cleaned = deleteGenerationKeyBestEffort(provider, oldGeneration)
+        if (!cleaned && failOnCleanup) {
+            throw IOException("Failed to rotate secret master key")
+        }
+    }
+
+    private fun restorePreviousContainer(previousBytes: ByteArray?): Boolean {
+        return try {
+            if (previousBytes != null) {
+                storage.writeAtomically(previousBytes)
+            } else {
+                storage.delete()
+            }
+            true
+        } catch (t: Throwable) {
+            recordRotationFailure("rollback", t)
+            false
+        }
+    }
+
+    private fun verifyWrittenContainer(
+        storage: SecretContainerStorage,
+        newKey: SecretKey,
+        entries: Map<String, SecretEntry>
+    ) {
+        val readBack = storage.read()
+            ?: throw IOException("Secret container verification failed")
+        val opened = SecretContainerFormat.openVersioned(readBack, newKey, cipher)
+        if (opened != entries) {
+            throw IOException("Secret container verification failed")
+        }
+    }
+
+    private fun tryAdoptWrittenContainer(
+        newKey: SecretKey,
+        entries: Map<String, SecretEntry>
+    ): Boolean {
+        return try {
+            verifyWrittenContainer(storage, newKey, entries)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun cleanupStaleGenerationKeysAfterOpen(provider: GenerationSecretKeyProvider) {
+        val otherGeneration = if (activeGeneration % 2 == 0) 1 else 0
+        val present = try {
+            provider.containsKeyForGeneration(otherGeneration)
+        } catch (t: Throwable) {
+            recordRotationFailure("check", t)
+            pendingStaleGenerationCleanup = otherGeneration
+            pendingCleanupReported = false
+            reportPendingCleanup()
+            return
+        }
+        if (!present) {
+            clearPendingCleanupMatching(otherGeneration)
+            return
+        }
+        deleteGenerationKeyBestEffort(provider, otherGeneration)
+    }
+
+    private fun cleanupPendingGenerationKey() {
+        val provider = generationProvider ?: return
+        val pending = pendingStaleGenerationCleanup ?: return
+        val deleted = try {
+            provider.deleteKeyForGeneration(pending)
+        } catch (_: Throwable) {
+            false
+        }
+        val stillPresent = if (!deleted) {
+            true
+        } else {
+            try {
+                provider.containsKeyForGeneration(pending)
+            } catch (_: Throwable) {
+                true
+            }
+        }
+        if (!stillPresent) {
+            pendingStaleGenerationCleanup = null
+            pendingCleanupReported = false
+        }
+    }
+
+    private fun deleteGenerationKeyBestEffort(
+        provider: GenerationSecretKeyProvider,
+        generation: Int
+    ): Boolean {
+        val deleted = try {
+            provider.deleteKeyForGeneration(generation)
+        } catch (t: Throwable) {
+            recordRotationFailure("delete", t)
+            false
+        }
+        val stillPresent = if (!deleted) {
+            true
+        } else {
+            try {
+                provider.containsKeyForGeneration(generation)
+            } catch (t: Throwable) {
+                recordRotationFailure("check", t)
+                true
+            }
+        }
+        if (!deleted || stillPresent) {
+            pendingStaleGenerationCleanup = generation
+            reportPendingCleanup()
+            return false
+        }
+        clearPendingCleanupMatching(generation)
+        return true
+    }
+
+    private fun clearPendingCleanupMatching(generation: Int) {
+        val pending = pendingStaleGenerationCleanup
+        if (pending != null && pending % 2 == generation % 2) {
+            pendingStaleGenerationCleanup = null
+            pendingCleanupReported = false
+        }
+    }
+
+    private fun reportPendingCleanup() {
+        if (pendingCleanupReported) return
+        pendingCleanupReported = true
+        SafeCrashRecorder.recordNonFatal(
+            "secret_container_old_key_cleanup",
+            IllegalStateException("Old secret container master key cleanup is pending")
+        )
+    }
+
+    private fun recordRotationFailure(stage: String, error: Throwable) {
+        val type = error.javaClass.simpleName.ifBlank { "Exception" }
+        SafeCrashRecorder.recordNonFatal(
+            "secret_container_key_rotation",
+            IllegalStateException("Secret container key rotation failed ($stage, $type)")
+        )
+    }
+
+    private companion object {
+        const val MAX_SECRET_KEY_GENERATION = 1_000_000_000
     }
 }
 

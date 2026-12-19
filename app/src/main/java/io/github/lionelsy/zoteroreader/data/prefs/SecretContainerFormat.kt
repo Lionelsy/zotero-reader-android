@@ -28,6 +28,16 @@ internal sealed interface SecretEntry {
     data class Number(val value: Long) : SecretEntry
 }
 
+/**
+ * Clear header facts of a secret container. Legacy containers (magic "ZRSC") belong to key
+ * generation 0; store containers (magic "ZRS2") carry an explicit key generation that is bound
+ * into the authenticated data.
+ */
+internal data class SecretContainerHeader(
+    val versioned: Boolean,
+    val generation: Int
+)
+
 /** Output of [GcmCipher.seal]: the fresh nonce and the authenticated ciphertext (tag included). */
 internal data class SealedPayload(
     val nonce: ByteArray,
@@ -120,7 +130,15 @@ internal object SecretContainerFormat {
     private const val MAX_VALUE_BYTES = 4 * 1024 * 1024
     private const val MIN_ENTRY_BYTES = 10L
 
+    // Store containers identify the key generation in the clear header and bind it in the AAD.
+    private const val STORE_MAGIC = "ZRS2"
+    private const val STORE_FORMAT_VERSION: Byte = 1
+    private const val STORE_HEADER_SIZE = 21
+    private const val GENERATION_OFFSET = 17
+    private const val MAX_GENERATION = 1_000_000_000
+
     private val MAGIC_BYTES = MAGIC.toByteArray(Charsets.US_ASCII)
+    private val STORE_MAGIC_BYTES = STORE_MAGIC.toByteArray(Charsets.US_ASCII)
     private val CANONICAL_AAD: ByteArray =
         AAD_DOMAIN.toByteArray(Charsets.UTF_8) + MAGIC_BYTES + byteArrayOf(FORMAT_VERSION)
 
@@ -153,7 +171,7 @@ internal object SecretContainerFormat {
         if (container.size > MAX_CONTAINER_BYTES) {
             throw corrupted("container is too large")
         }
-        if (!hasMagic(container)) {
+        if (!hasMagic(container, MAGIC_BYTES)) {
             throw corrupted("bad magic")
         }
         if (container[4] != FORMAT_VERSION) {
@@ -165,10 +183,112 @@ internal object SecretContainerFormat {
         return decodePayload(plaintext)
     }
 
-    private fun hasMagic(container: ByteArray): Boolean {
-        if (container.size < MAGIC_BYTES.size) return false
-        for (index in MAGIC_BYTES.indices) {
-            if (container[index] != MAGIC_BYTES[index]) return false
+    /**
+     * Inspects only the clear header of a container without touching a key. Unknown magic,
+     * unsupported versions, negative generations and truncated headers are confirmed corruption
+     * with fixed messages that carry no key material.
+     */
+    fun inspectHeader(container: ByteArray): SecretContainerHeader {
+        if (container.size < HEADER_SIZE + TAG_SIZE) {
+            throw corrupted("container is too short")
+        }
+        if (container.size > MAX_CONTAINER_BYTES) {
+            throw corrupted("container is too large")
+        }
+        if (hasMagic(container, MAGIC_BYTES)) {
+            if (container[4] != FORMAT_VERSION) {
+                throw corrupted("unsupported format version")
+            }
+            return SecretContainerHeader(versioned = false, generation = 0)
+        }
+        if (hasMagic(container, STORE_MAGIC_BYTES)) {
+            if (container[4] != STORE_FORMAT_VERSION) {
+                throw corrupted("unsupported format version")
+            }
+            if (container.size < STORE_HEADER_SIZE + TAG_SIZE) {
+                throw corrupted("container is too short")
+            }
+            val generation = readInt(container, GENERATION_OFFSET)
+            if (generation < 0 || generation > MAX_GENERATION) {
+                throw corrupted("invalid key generation")
+            }
+            return SecretContainerHeader(versioned = true, generation = generation)
+        }
+        throw corrupted("bad magic")
+    }
+
+    /**
+     * Seals [entries] into the store container format for [generation]. The clear header carries
+     * magic, format version, nonce and key generation; the AAD binds the protocol domain, store
+     * magic, container version and the generation bytes.
+     */
+    fun sealVersioned(
+        entries: Map<String, SecretEntry>,
+        key: SecretKey,
+        generation: Int,
+        cipher: GcmCipher = AndroidGcmCipher
+    ): ByteArray {
+        require(generation in 0..MAX_GENERATION) { "Invalid secret key generation" }
+        val payload = encodePayload(entries)
+        val sealed = cipher.seal(key, storeAad(generation), payload)
+        if (sealed.nonce.size != NONCE_SIZE) {
+            throw IllegalStateException("AES-GCM cipher returned an unexpected nonce length")
+        }
+        val output = ByteArrayOutputStream(STORE_HEADER_SIZE + sealed.ciphertext.size)
+        output.write(STORE_MAGIC_BYTES)
+        output.write(STORE_FORMAT_VERSION.toInt())
+        output.write(sealed.nonce)
+        output.write(intBytes(generation))
+        output.write(sealed.ciphertext)
+        return output.toByteArray()
+    }
+
+    /** Opens a store container and authenticates it against its header key generation. */
+    fun openVersioned(
+        container: ByteArray,
+        key: SecretKey,
+        cipher: GcmCipher = AndroidGcmCipher
+    ): Map<String, SecretEntry> {
+        if (container.size < STORE_HEADER_SIZE + TAG_SIZE) {
+            throw corrupted("container is too short")
+        }
+        if (container.size > MAX_CONTAINER_BYTES) {
+            throw corrupted("container is too large")
+        }
+        if (!hasMagic(container, STORE_MAGIC_BYTES)) {
+            throw corrupted("bad magic")
+        }
+        if (container[4] != STORE_FORMAT_VERSION) {
+            throw corrupted("unsupported format version")
+        }
+        val generation = readInt(container, GENERATION_OFFSET)
+        if (generation < 0 || generation > MAX_GENERATION) {
+            throw corrupted("invalid key generation")
+        }
+        val nonce = container.copyOfRange(NONCE_OFFSET, NONCE_OFFSET + NONCE_SIZE)
+        val ciphertext = container.copyOfRange(STORE_HEADER_SIZE, container.size)
+        val plaintext = cipher.open(key, nonce, storeAad(generation), ciphertext)
+        return decodePayload(plaintext)
+    }
+
+    private fun storeAad(generation: Int): ByteArray =
+        AAD_DOMAIN.toByteArray(Charsets.UTF_8) +
+            STORE_MAGIC_BYTES +
+            byteArrayOf(STORE_FORMAT_VERSION) +
+            intBytes(generation)
+
+    private fun intBytes(value: Int): ByteArray =
+        byteArrayOf(
+            (value ushr 24).toByte(),
+            (value ushr 16).toByte(),
+            (value ushr 8).toByte(),
+            value.toByte()
+        )
+
+    private fun hasMagic(container: ByteArray, magic: ByteArray): Boolean {
+        if (container.size < magic.size) return false
+        for (index in magic.indices) {
+            if (container[index] != magic[index]) return false
         }
         return true
     }
