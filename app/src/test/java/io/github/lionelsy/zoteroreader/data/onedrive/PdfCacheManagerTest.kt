@@ -124,6 +124,38 @@ class PdfCacheManagerTest {
     }
 
     @Test
+    fun evictIfNeeded_leavesTheKeyDirectoryOfADownloadInFlightAlone() = runBlocking {
+        val idle = createCachedAttachment(key = "IDLE0001", itemKey = "I1", sizeBytes = 500, lastOpenedAt = 100L)
+        val recent = createCachedAttachment(key = "REC00001", itemKey = "I2", sizeBytes = 500, lastOpenedAt = 300L)
+        // A download is between its atomic move and its cache-pointer write: to the scan this
+        // file is an orphan.
+        val fresh = File(File(cacheDir, "ACTIVE001").apply { mkdirs() }, "Paper.pdf").apply {
+            writeBytes(ByteArray(400))
+        }
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = object : OneDriveFileService by stubFileService, DownloadQuiescer {
+                override fun beginClear() = Unit
+                override fun endClear() = Unit
+                override fun cancelAllDownloads() = Unit
+                override suspend fun cancelAllDownloadsAndAwait(timeoutMillis: Long): Boolean = true
+                override suspend fun awaitDownloadIdle(attachmentKey: String, timeoutMillis: Long): Boolean = true
+                override fun activeOperationKeys(): List<String> = listOf("ACTIVE001")
+            },
+            strings = strings
+        ).apply { cacheLimitProvider = { 1_000L } }
+
+        val evicted = manager.evictIfNeeded()
+
+        assertEquals("400 bytes over the limit: one idle copy pays", 1, evicted)
+        assertTrue("the file inside the download's key directory stays", fresh.exists())
+        assertFalse(idle.exists())
+        assertTrue(recent.exists())
+    }
+
+    @Test
     fun removeAttachmentCache_andClearAllCache_cleanDiskAndDatabaseState() = runBlocking {
         val fileA = createCachedAttachment(key = "KEYA", itemKey = "ITEMA", sizeBytes = 300, lastOpenedAt = 100L)
         val fileB = createCachedAttachment(key = "KEYB", itemKey = "ITEMB", sizeBytes = 400, lastOpenedAt = 200L)

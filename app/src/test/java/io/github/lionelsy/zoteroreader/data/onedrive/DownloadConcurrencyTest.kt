@@ -5,6 +5,7 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -45,10 +46,13 @@ import java.util.concurrent.atomic.AtomicInteger
  * cache must not delete a file a concurrent download has just written.
  *
  * - At most [DEFAULT_MAX_CONCURRENT_DOWNLOADS] transfers run by default; the rest wait for a free
- *   slot, say so through a [DownloadWaitReason.QUEUED] notice, and can be cancelled while waiting.
+ *   slot, say so through a [DownloadWaitReason.QUEUED] notice, and can be cancelled while waiting,
+ *   even in the very moment a slot frees.
  * - A cache wipe stops the queued downloads together with the running ones and waits for all.
  * - An eviction pass never deletes anything inside the key directory of an operation in flight:
  *   between its atomic move and its cache-pointer write, a fresh PDF is an "orphan" to the scan.
+ *   The pass asks which keys are active while it runs, and reads the rows again before deleting.
+ * - A failure nobody waited for lands on its attachment's card only while that card is idle.
  */
 class DownloadConcurrencyTest {
 
@@ -61,6 +65,7 @@ class DownloadConcurrencyTest {
     private lateinit var cacheDir: File
     private lateinit var metadata: FakeAttachmentCacheMetadataStore
     private lateinit var prefs: AppPreferences
+    private var gated: GatedDownloads? = null
 
     private fun body(key: String): ByteArray = "%PDF-1.7\nConcurrent transfer $key".toByteArray()
 
@@ -125,6 +130,9 @@ class DownloadConcurrencyTest {
     @After
     fun tearDown() {
         metadata.attachments.keys.forEach { key -> manager?.cancelDownload(key) }
+        // Let the mock server's dispatcher threads return before it is shut down, whatever the
+        // test got round to.
+        gated?.releaseAll()
         server.shutdown()
     }
 
@@ -133,8 +141,9 @@ class DownloadConcurrencyTest {
     }
 
     private fun gate(vararg keys: String): GatedDownloads =
-        GatedDownloads(keys.toList(), server.url("/download/").toString(), ::body).also { gated ->
-            server.dispatcher = gated
+        GatedDownloads(keys.toList(), server.url("/download/").toString(), ::body).also { dispatcher ->
+            server.dispatcher = dispatcher
+            gated = dispatcher
         }
 
     /** Answers every request of [keys] at once, with no gating. */
@@ -318,12 +327,60 @@ class DownloadConcurrencyTest {
     }
 
     @Test
+    fun aQueuedDownloadCancelledAsASlotFreesNeverStarts() = runBlocking {
+        val running = "CONC0001"
+        val queued = "CONC0002"
+        val after = "CONC0003"
+        register(running, queued, after)
+        val gated = gate(running, queued, after)
+        val files = newManager(maxConcurrentDownloads = 1).apply {
+            // Only a release may wake the queued download: its own 250 ms look at the flags is
+            // pushed out of the way, so the cancel cannot be noticed before the slot is free.
+            downloadSlotWaitSliceMillis = 60_000L
+        }
+
+        val active = startDownload(files, running)
+        assertEquals(setOf(running), awaitReached(gated, listOf(running, queued), 1))
+        val waiting = startDownload(files, queued)
+        withTimeout(5_000L) { files.downloadWaitNotices.first { it[queued] != null } }
+
+        assertTrue(files.cancelOperation(queued, waiting.job))
+        assertTrue("the cancelled download is still parked in the queue", waiting.job.isActive)
+
+        // The running download finishes right after: its slot is released onto a cancelled waiter.
+        gated.releaseAll()
+        withTimeout(5_000L) { waiting.job.join() }
+        withTimeout(15_000L) { active.job.join() }
+
+        assertTrue("the download that held the slot still succeeds", awaitResult(active).isSuccess)
+        val outcome = awaitResult(waiting)
+        assertTrue(
+            "the queued download ends as cancelled, not as a failure: $outcome",
+            outcome.exceptionOrNull() is DownloadCancelledException
+        )
+        assertEquals("it never reached the server", 0, gated.lookupsFor(queued))
+        assertTrue(
+            "it is back to idle, not left half way: ${files.downloadStates.value[queued]}",
+            files.downloadStates.value[queued].let { it == null || it == DownloadState.Idle }
+        )
+        assertFalse(cachedFile(queued).exists())
+
+        // The slot it was handed for an instant went straight back.
+        val next = startDownload(files, after)
+        assertEquals(setOf(after), awaitReached(gated, listOf(after), 1))
+        withTimeout(15_000L) { next.job.join() }
+        assertTrue("the next download runs at once: ${awaitResult(next).exceptionOrNull()}", awaitResult(next).isSuccess)
+    }
+
+    @Test
     fun aCacheWipeStopsTheRunningAndTheQueuedDownloadsAndWaitsForThem() = runBlocking {
         val active = "CONC0001"
         val queued = "CONC0002"
         register(active, queued)
         val gated = gate(active, queued)
-        val files = newManager(maxConcurrentDownloads = 1)
+        val files = newManager(maxConcurrentDownloads = 1).apply {
+            downloadSlotWaitSliceMillis = 60_000L
+        }
 
         val running = startDownload(files, active)
         assertEquals(setOf(active), awaitReached(gated, listOf(active, queued), 1))
@@ -336,6 +393,9 @@ class DownloadConcurrencyTest {
                 "the wipe must wait for the running and the queued download",
                 files.cancelAllDownloadsAndAwait()
             )
+            // Said the moment the quiescer returns, before anything is joined: nothing is left.
+            assertTrue("every operation is gone once the quiescer returns", files.activeOperationKeys().isEmpty())
+            assertTrue(files.downloadWaitNotices.value.isEmpty())
         } finally {
             files.endClear()
         }
@@ -344,11 +404,7 @@ class DownloadConcurrencyTest {
         assertTrue(awaitResult(running).isFailure)
         assertTrue(awaitResult(waiting).isFailure)
         assertEquals("the queued download never reached the server", 0, gated.lookupsFor(queued))
-        assertTrue(files.activeOperationKeys().isEmpty())
-        assertTrue(files.downloadWaitNotices.value.isEmpty())
         assertFalse(cachedFile(queued).exists())
-        // Let the mock server's dispatcher thread return before it is shut down.
-        gated.releaseAll()
     }
 
     @Test
@@ -369,7 +425,7 @@ class DownloadConcurrencyTest {
             metadataStore = metadata,
             limitBytes = 150L,
             protectedAttachmentKey = null,
-            activeAttachmentKeys = setOf(active)
+            activeAttachmentKeys = { setOf(active) }
         )
         assertTrue("a file a download just wrote must not be evicted as an orphan", fresh.exists())
         assertEquals(setOf(idle), untracked.evictedKeys)
@@ -386,7 +442,7 @@ class DownloadConcurrencyTest {
             metadataStore = metadata,
             limitBytes = 150L,
             protectedAttachmentKey = null,
-            activeAttachmentKeys = setOf(active)
+            activeAttachmentKeys = { setOf(active) }
         )
         assertTrue("the tracked copy of an active key survives", fresh.exists())
         assertFalse("the idle copy still goes", old.exists())
@@ -414,18 +470,100 @@ class DownloadConcurrencyTest {
     }
 
     @Test
+    fun aDownloadThatRegistersWhileAPassIsUnderWayIsStillProtected() = runBlocking {
+        val late = "LATE00001"
+        val idle = "IDLE00001"
+        val fresh = File(File(cacheDir, late).apply { mkdirs() }, "Paper.pdf").apply {
+            writeBytes(ByteArray(100) { 1 })
+        }
+        val old = File(File(cacheDir, idle).apply { mkdirs() }, "Paper.pdf").apply {
+            writeBytes(ByteArray(100) { 2 })
+        }
+        metadata.putAttachment(pdfAttachment(idle).copy(localCachePath = old.path, lastOpenedAt = 5L))
+        var registered: Set<String> = emptySet()
+        val store = object : AttachmentCacheMetadataStore by metadata {
+            override suspend fun getCachedAttachmentsOrderByLru(): List<AttachmentEntity> {
+                val rows = metadata.getCachedAttachmentsOrderByLru()
+                if (metadata.lruQueryCount > 1 && registered.isEmpty()) {
+                    // The pass has scanned and is reading the rows for its deletions: now a
+                    // download registers and puts its file where the scan already looked.
+                    registered = setOf(late)
+                }
+                return rows
+            }
+        }
+
+        val outcome = PdfCacheEvictor.evictWithOutcome(
+            cacheRootDir = cacheDir,
+            metadataStore = store,
+            limitBytes = 150L,
+            protectedAttachmentKey = null,
+            activeAttachmentKeys = { registered }
+        )
+
+        assertTrue("the pass was under way when the download registered", registered == setOf(late))
+        assertTrue("its file must not go as an orphan", fresh.exists())
+        assertFalse("the idle copy pays instead", old.exists())
+        assertEquals(setOf(idle), outcome.evictedKeys)
+    }
+
+    @Test
+    fun aFileThatGotItsCachePointerDuringThePassIsNotTakenForAnOrphan() = runBlocking {
+        val committed = "COMMIT001"
+        val idle = "IDLE00001"
+        val fresh = File(File(cacheDir, committed).apply { mkdirs() }, "Paper.pdf").apply {
+            writeBytes(ByteArray(100) { 1 })
+        }
+        val old = File(File(cacheDir, idle).apply { mkdirs() }, "Paper.pdf").apply {
+            writeBytes(ByteArray(100) { 2 })
+        }
+        metadata.putAttachment(pdfAttachment(idle).copy(localCachePath = old.path, lastOpenedAt = 5L))
+        val store = object : AttachmentCacheMetadataStore by metadata {
+            override suspend fun getCachedAttachmentsOrderByLru(): List<AttachmentEntity> {
+                val rows = metadata.getCachedAttachmentsOrderByLru()
+                if (metadata.lruQueryCount == 1) {
+                    // The pass has read the rows; the download commits and is over from here on,
+                    // so no active key can vouch for its file any more.
+                    metadata.putAttachment(
+                        pdfAttachment(committed).copy(localCachePath = fresh.path, lastOpenedAt = 9L)
+                    )
+                }
+                return rows
+            }
+        }
+
+        val outcome = PdfCacheEvictor.evictWithOutcome(
+            cacheRootDir = cacheDir,
+            metadataStore = store,
+            limitBytes = 150L,
+            protectedAttachmentKey = null,
+            activeAttachmentKeys = { emptySet() }
+        )
+
+        assertTrue("a file whose row was written during the pass must stay", fresh.exists())
+        assertEquals(fresh.path, metadata.attachments.getValue(committed).localCachePath)
+        assertFalse("the idle copy pays instead", old.exists())
+        assertEquals(setOf(idle), outcome.evictedKeys)
+    }
+
+    @Test
     fun aConcurrentCommitSurvivesAnotherDownloadsPostCommitEviction() = runBlocking {
         val paused = "PAUSED01"
         val other = "OTHER001"
+        val idle = "IDLE00001"
         register(paused, other)
+        // A copy nobody is reading: with the cache over the limit the pass has to take something,
+        // which proves it really ran (and it must pick this one, not the file in its commit window).
+        val idleCopy = File(File(cacheDir, idle).apply { mkdirs() }, "Paper.pdf").apply {
+            writeBytes(ByteArray(64))
+        }
+        metadata.putAttachment(pdfAttachment(idle).copy(localCachePath = idleCopy.path, lastOpenedAt = 5L))
         val reachedCommit = CountDownLatch(1)
         val releaseCommit = CountDownLatch(1)
         val heldOnce = AtomicBoolean(false)
         serveImmediately(paused, other)
         val files = newManager(maxConcurrentDownloads = 2).apply {
-            // Both files together exceed the limit, so the second commit's eviction pass has to
-            // delete something unless the paused download's file is protected.
-            cacheLimitProvider = { (body(paused).size + body(other).size - 1).toLong() }
+            cacheLimitProvider = { (body(paused).size + body(other).size + 64 - 1).toLong() }
         }
         files.onDownloadCommitCheckpoint = { checkpoint ->
             // Hold whichever download reaches the window first; the other one must run through.
@@ -454,6 +592,7 @@ class DownloadConcurrencyTest {
                 "the second download must succeed: ${otherResult.exceptionOrNull()}",
                 otherResult.isSuccess
             )
+            assertFalse("the other download's eviction pass really ran", idleCopy.exists())
             assertTrue(
                 "the paused download's freshly written file survives the other download's eviction pass",
                 cachedFile(paused).exists()
@@ -547,6 +686,54 @@ class DownloadConcurrencyTest {
     }
 
     @Test
+    fun aLateFailureLandsOnAnIdleCardOnly() = runBlocking {
+        val busy = "CONC0001"
+        val idle = "CONC0002"
+        register(busy, idle)
+        val gated = gate(busy)
+        val files = newManager()
+        val failure = LocalMirrorCopyMismatchException(strings)
+
+        val download = startDownload(files, busy)
+        assertEquals(setOf(busy), awaitReached(gated, listOf(busy), 1))
+        files.publishDetachedFailure(busy, failure)
+        assertTrue(
+            "an operation in flight owns its card: ${files.downloadStates.value[busy]}",
+            files.downloadStates.value[busy] is DownloadState.Downloading
+        )
+
+        gated.releaseAll()
+        withTimeout(15_000L) { download.job.join() }
+        assertTrue(awaitResult(download).isSuccess)
+        files.publishDetachedFailure(busy, failure)
+        assertTrue(
+            "a copy that arrived is not overwritten by a failure that is late: ${files.downloadStates.value[busy]}",
+            files.downloadStates.value[busy] is DownloadState.Cached
+        )
+
+        files.publishDetachedFailure(idle, failure)
+        assertEquals(
+            "an idle card takes it",
+            DownloadState.Failed(
+                idle,
+                strings[R.string.data_onedrive_file_local_folder_copy_mismatch],
+                isNotFound = false
+            ),
+            files.downloadStates.value[idle]
+        )
+    }
+
+    /** The strings a label read, so a label can be checked for what it did not ask for. */
+    private class AskingStrings(private val real: AppStrings) : AppStrings by real {
+        val asked = mutableListOf<Int>()
+
+        override fun get(id: Int): String {
+            asked += id
+            return real[id]
+        }
+    }
+
+    @Test
     fun aQueuedDownloadIsExplainedWithoutARetryCountdown() {
         val queued = DownloadWaitNotice(
             attachmentKey = "QUEUED01",
@@ -555,13 +742,28 @@ class DownloadConcurrencyTest {
             totalMillis = 0L,
             remainingMillis = 0L
         )
-        val english = EnglishTestStrings()
-        assertEquals(strings[R.string.data_onedrive_file_wait_reason_queued], queued.label(strings))
-        assertEquals(english[R.string.data_onedrive_file_wait_reason_queued], queued.label(english))
-        assertFalse("a queue has no countdown", queued.label(english).contains("0"))
+        val english = AskingStrings(EnglishTestStrings())
         assertEquals(
-            strings[R.string.data_onedrive_file_wait_reason_queued],
-            DownloadWaitReason.QUEUED.label(strings)
+            english[R.string.data_onedrive_file_wait_reason_queued],
+            queued.label(english)
+        )
+        assertEquals(
+            "a queue is described by its reason alone: no attempt counter, no seconds",
+            listOf(R.string.data_onedrive_file_wait_reason_queued, R.string.data_onedrive_file_wait_reason_queued),
+            english.asked.toList()
+        )
+
+        val waiting = AskingStrings(EnglishTestStrings())
+        DownloadWaitNotice(
+            attachmentKey = "WAITING1",
+            reason = DownloadWaitReason.THROTTLED,
+            attempt = 2,
+            totalMillis = 5_000L,
+            remainingMillis = 4_200L
+        ).label(waiting)
+        assertTrue(
+            "any other wait does count down, which is what makes the queue the exception: ${waiting.asked}",
+            R.string.data_onedrive_file_wait_reason_throttled in waiting.asked
         )
     }
 }

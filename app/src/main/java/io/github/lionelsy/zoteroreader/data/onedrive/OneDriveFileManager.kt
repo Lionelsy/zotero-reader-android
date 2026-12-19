@@ -927,7 +927,11 @@ interface DownloadQuiescer {
  * (the reader open turns it into a dialog), so that one is published here.
  */
 interface DetachedDownloadFailurePublisher {
-    /** Records [error] as the published state of [attachmentKey]; a running download is not touched. */
+    /**
+     * Records [error] as the published state of [attachmentKey]. A running download is not touched,
+     * and neither is a copy that is downloading or already cached: the card keeps whichever state
+     * is newer than this late result.
+     */
     fun publishDetachedFailure(attachmentKey: String, error: Throwable)
 }
 
@@ -1200,7 +1204,7 @@ internal object PdfCacheEvictor {
         metadataStore: AttachmentCacheMetadataStore,
         limitBytes: Long,
         protectedAttachmentKey: String? = null,
-        activeAttachmentKeys: Set<String> = emptySet()
+        activeAttachmentKeys: () -> Set<String> = { emptySet() }
     ): Int = evictWithOutcome(
         cacheRootDir = cacheRootDir,
         metadataStore = metadataStore,
@@ -1232,7 +1236,7 @@ internal object PdfCacheEvictor {
         protectedAttachmentKey: String? = null,
         committedBytes: Long = 0L,
         additionalProtectedAttachmentKeys: Set<String> = emptySet(),
-        activeAttachmentKeys: Set<String> = emptySet()
+        activeAttachmentKeys: () -> Set<String> = { emptySet() }
     ): EvictionOutcome? {
         val gate = gateFor(cacheRootDir)
         if (!gate.onCommit(committedBytes, limitBytes)) return null
@@ -1282,6 +1286,14 @@ internal object PdfCacheEvictor {
      * pointer yet looks exactly like an orphan to this scan, and with several downloads running
      * at once another one's commit can trigger a pass right inside that window. Their bytes still
      * count towards the total, so the pass evicts other files to get under [limitBytes].
+     *
+     * [activeAttachmentKeys] is asked rather than handed a set: once for the tracked rows, again
+     * after the disk scan (a pass can wait a long while for [evictionMutex], and the metadata
+     * reads inside it queue behind sync transactions), and once more before every deletion. A
+     * download that registers in that time would otherwise be scanned as, or deleted as, an
+     * orphan it never got to protect. When a pass has to delete, the rows are read once more as
+     * well: a download that committed while the pass was reading and scanning is over by then, so
+     * the active keys cannot vouch for its file any more, only its row can.
      */
     suspend fun evictWithOutcome(
         cacheRootDir: File,
@@ -1289,7 +1301,7 @@ internal object PdfCacheEvictor {
         limitBytes: Long,
         protectedAttachmentKey: String? = null,
         additionalProtectedAttachmentKeys: Set<String> = emptySet(),
-        activeAttachmentKeys: Set<String> = emptySet()
+        activeAttachmentKeys: () -> Set<String> = { emptySet() }
     ): EvictionOutcome {
         val gate = gateFor(cacheRootDir)
         var completed = false
@@ -1308,16 +1320,10 @@ internal object PdfCacheEvictor {
         val existingEntries = ArrayList<Pair<AttachmentEntity, File>>()
         val clearedMissingKeys = LinkedHashSet<String>()
 
-        // Key directories an operation still owns. Resolved once against the canonical root; a key
-        // that cannot name a directory protects nothing (and names no file either).
-        val activeKeyDirectories = activeAttachmentKeys
-            .mapNotNull { key ->
-                runCatching { OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, key).path }.getOrNull()
-            }
-            .toSet()
+        val trackedActiveKeys = activeAttachmentKeys()
 
         for (att in lruAttachments) {
-            if (att.key in activeAttachmentKeys) continue
+            if (att.key in trackedActiveKeys) continue
             val path = att.localCachePath
             if (path.isNullOrBlank()) continue
             val file = File(path)
@@ -1354,6 +1360,30 @@ internal object PdfCacheEvictor {
         }
 
         val diskScan = scanCachedFiles(cacheRootDir)
+
+        // Key directories an operation still owns, read after the scan: a download registers
+        // long before it moves its file into place, so every file the scan saw without a cache
+        // pointer belongs to a key that is in this set. Asked again before each deletion, since a
+        // pass has room for a download to register while it runs.
+        var activeKeys = activeAttachmentKeys()
+
+        fun refreshActiveKeys() {
+            val now = activeAttachmentKeys()
+            if (now != activeKeys) activeKeys = now
+        }
+
+        // Resolved against the canonical root; a key that cannot name a directory protects
+        // nothing (and names no file either).
+        fun ownedByAnOperation(file: File): Boolean {
+            val parentPath = file.parentFile?.path ?: return false
+            return activeKeys.any { key ->
+                val dir = runCatching {
+                    OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, key).path
+                }.getOrNull()
+                dir != null && (parentPath == dir || parentPath.startsWith(dir + File.separator))
+            }
+        }
+
         val orphanFiles = diskScan.files
             .map { it.canonicalFile }
             .filter { it.path !in trackedCanonicalPaths }
@@ -1369,18 +1399,22 @@ internal object PdfCacheEvictor {
         var evictedCount = 0
         val evictedKeys = LinkedHashSet<String>()
 
+        // The rows as they are now. A download that committed while this pass was reading and
+        // scanning is over by the time the deletions start, so the active keys cannot vouch for
+        // its file any more; its row can. Such a file is left alone this once (it is not in
+        // [existingEntries] either) and counts as tracked from the next pass on.
+        val committedMeanwhile = metadataStore.getCachedAttachmentsOrderByLru()
+            .mapNotNull { att -> att.localCachePath?.takeIf { it.isNotBlank() } }
+            .mapNotNull { path -> runCatching { File(path).canonicalFile }.getOrNull()?.path }
+            .toSet()
+
         // Evict unreferenced orphan files first, skipping what sits in a key directory an
         // operation in flight owns (the file may be its next tracked copy).
-        val activeOrphans = HashSet<String>()
-        for (orphan in orphanFiles) {
-            val parentPath = orphan.parentFile?.path ?: continue
-            if (activeKeyDirectories.any { dir -> parentPath == dir || parentPath.startsWith(dir + File.separator) }) {
-                activeOrphans.add(orphan.path)
-            }
-        }
         for (orphan in orphanFiles) {
             if (totalBytes <= limitBytes) break
-            if (orphan.path in activeOrphans) continue
+            if (orphan.path in committedMeanwhile) continue
+            refreshActiveKeys()
+            if (ownedByAnOperation(orphan)) continue
             val size = orphan.length()
             if (orphan.delete()) {
                 totalBytes = (totalBytes - size).coerceAtLeast(0L)
@@ -1394,6 +1428,8 @@ internal object PdfCacheEvictor {
         for ((att, file) in existingEntries) {
             if (totalBytes <= limitBytes) break
             if (att.key in protectedKeys) continue
+            refreshActiveKeys()
+            if (att.key in activeKeys) continue
 
             val size = file.length()
             val deleted = !file.exists() || file.delete()
@@ -1681,6 +1717,12 @@ class OneDriveFileManager internal constructor(
 
     /** Bumped on every released slot; a queued download waits for the next value or a slice. */
     private val slotReleased = MutableStateFlow(0L)
+
+    /**
+     * How long a queued download sleeps before it looks at its cancel flags again when no slot was
+     * released. Tests stretch it, so that only a release can wake the download.
+     */
+    internal var downloadSlotWaitSliceMillis: Long = DOWNLOAD_SLOT_WAIT_SLICE_MS
 
     /**
      * Every resolve/download/SAF-copy call currently running, guarded by [operationLock] together
@@ -2435,19 +2477,6 @@ class OneDriveFileManager internal constructor(
      * operation that just deleted files; a key whose file still reads (e.g. re-downloaded
      * concurrently) keeps its state.
      */
-    override fun publishDetachedFailure(attachmentKey: String, error: Throwable) {
-        val safeKey = normalizeCancelKey(attachmentKey)
-        val message = SecretRedactor.redactText(safeDownloadFailureMessage(error, strings))
-        updateState(
-            safeKey,
-            DownloadState.Failed(
-                safeKey,
-                message,
-                isNotFound = error is SafeAttachmentNotFoundException
-            )
-        )
-    }
-
     override fun invalidateCachedStates(attachmentKeys: Collection<String>) {
         if (attachmentKeys.isEmpty()) return
         val keys = attachmentKeys.toSet()
@@ -2466,6 +2495,33 @@ class OneDriveFileManager internal constructor(
         }.keys
         if (stale.isNotEmpty()) {
             _downloadStates.update { current -> current - stale }
+        }
+    }
+
+    /**
+     * Only an idle key takes the failure. An operation still running for it (a prefetch, an
+     * external open, a re-download) owns its card until it finishes, and a copy that is
+     * downloading or already cached is not overwritten by a result that arrived late. The check
+     * and the write share [operationLock] with [registerOperation], so an operation that
+     * registers afterwards publishes its own state after this one.
+     */
+    override fun publishDetachedFailure(attachmentKey: String, error: Throwable) {
+        val safeKey = normalizeCancelKey(attachmentKey)
+        val message = SecretRedactor.redactText(safeDownloadFailureMessage(error, strings))
+        synchronized(operationLock) {
+            if (activeOperations.any { it.attachmentKey == safeKey }) return
+            when (_downloadStates.value[safeKey]) {
+                is DownloadState.Downloading, is DownloadState.Cached -> return
+                else -> Unit
+            }
+            updateState(
+                safeKey,
+                DownloadState.Failed(
+                    safeKey,
+                    message,
+                    isNotFound = error is SafeAttachmentNotFoundException
+                )
+            )
         }
     }
 
@@ -2954,7 +3010,7 @@ class OneDriveFileManager internal constructor(
                     protectedAttachmentKey = safeKey,
                     committedBytes = targetFile.length(),
                     additionalProtectedAttachmentKeys = protectedAttachmentKeys,
-                    activeAttachmentKeys = activeOperationKeys().toSet()
+                    activeAttachmentKeys = { activeOperationKeys().toSet() }
                 )
                 outcome?.let {
                     invalidateCachedStates(it.evictedKeys)
@@ -3993,6 +4049,8 @@ class OneDriveFileManager internal constructor(
 
             awaitDownloadSlot(operation, handle, safeKey)
             slotTaken = true
+            // The queue may have handed over the slot after the cancel landed.
+            ensureOperationActive(operation, safeKey)
 
             var accessToken = authService.getValidAccessToken().getOrElse { err ->
                 val message = safeDownloadFailureMessage(err, strings)
@@ -4398,7 +4456,7 @@ class OneDriveFileManager internal constructor(
                     additionalProtectedAttachmentKeys = protectedAttachmentKeys,
                     // Other downloads may sit in their own commit window right now: their freshly
                     // written files are not tracked yet and must not go as orphans.
-                    activeAttachmentKeys = activeOperationKeys().toSet()
+                    activeAttachmentKeys = { activeOperationKeys().toSet() }
                 )
                 // Evicted files must not keep a `Cached` badge. The just-downloaded key is
                 // protected and therefore never in `evictedKeys`.
@@ -4481,12 +4539,14 @@ class OneDriveFileManager internal constructor(
      * Takes one of the [maxConcurrentDownloads] transfer slots. While every slot is taken the
      * download is queued: it keeps its `Downloading` state, says so through a
      * [DownloadWaitReason.QUEUED] notice, and wakes on the next release. A cancel is honoured
-     * during the whole wait, so a queued download never starts for a user who already stopped it.
+     * during the whole wait and is looked at again once a slot is in hand, so a queued download
+     * never starts for a user who already stopped it, not even when the slot is freed in the same
+     * instant the cancel lands (the release wakes the waiter straight into a successful attempt).
      *
      * The permit is only ever taken by the non-suspending [Semaphore.tryAcquire]: wrapping a
      * suspending `acquire()` in a timeout could lose a permit that was granted in the same
      * instant the timeout fired, and a lost slot would shrink the limit for the rest of the
-     * process.
+     * process. A permit taken for a download that was cancelled in that instant goes straight back.
      */
     private suspend fun awaitDownloadSlot(
         operation: ActiveOperation,
@@ -4504,13 +4564,25 @@ class OneDriveFileManager internal constructor(
             )
         )
         try {
-            while (!downloadSlots.tryAcquire()) {
+            while (true) {
+                // Read the release counter before the next attempt: a slot freed between a failed
+                // attempt and this read would otherwise be noticed only on the next slice.
+                val releasesSeen = slotReleased.value
+                currentCoroutineContext().ensureActive()
+                if (downloadSlots.tryAcquire()) {
+                    // Looked at again with the slot in hand. A cancel that landed in the same
+                    // instant the slot was freed is noticed here and nowhere else: the release
+                    // wakes the waiter straight into a successful attempt.
+                    if (handle.isCancelled || operation.isCancelled) {
+                        releaseDownloadSlot()
+                        throw DownloadCancelledException(safeKey)
+                    }
+                    return
+                }
                 if (handle.isCancelled || operation.isCancelled) {
                     throw DownloadCancelledException(safeKey)
                 }
-                currentCoroutineContext().ensureActive()
-                val releasesSeen = slotReleased.value
-                withTimeoutOrNull(DOWNLOAD_SLOT_WAIT_SLICE_MS) {
+                withTimeoutOrNull(downloadSlotWaitSliceMillis) {
                     slotReleased.first { it > releasesSeen }
                 }
             }
@@ -4521,7 +4593,7 @@ class OneDriveFileManager internal constructor(
 
     private fun releaseDownloadSlot() {
         downloadSlots.release()
-        slotReleased.value = slotReleased.value + 1L
+        slotReleased.update { it + 1L }
     }
 
     /**

@@ -360,7 +360,7 @@ class PdfCacheManager internal constructor(
             metadataStore = metadataStore,
             limitBytes = cacheLimitProvider(),
             protectedAttachmentKey = null,
-            activeAttachmentKeys = activeOperationKeys()
+            activeAttachmentKeys = { activeOperationKeys() }
         )
         invalidateDownloadStates(outcome)
         if (outcome.evictedCount > 0 || outcome.clearedMissingKeys.isNotEmpty()) {
@@ -814,7 +814,7 @@ class PdfCacheManager internal constructor(
                 metadataStore = metadataStore,
                 limitBytes = cacheLimitProvider(),
                 protectedAttachmentKey = protectedAttachmentKey,
-                activeAttachmentKeys = activeOperationKeys()
+                activeAttachmentKeys = { activeOperationKeys() }
             )
             invalidateDownloadStates(eviction)
             if (eviction.evictedCount > 0 || eviction.clearedMissingKeys.isNotEmpty()) {
