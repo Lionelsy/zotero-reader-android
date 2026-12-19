@@ -65,13 +65,22 @@ class SyncProjectionCoalescingTest {
         runCurrent()
         assertEquals(listOf(listOf(1), listOf(5)), values)
 
-        // After the sync flag drops, values pass through immediately.
+        // After the sync flag drops, values pass through immediately. Switching from the
+        // sampling branch re-subscribes to the source and replays the current projection once.
         running.value = false
         runCurrent()
+        assertEquals(
+            "resubscribing when sync ends replays the latest projection immediately",
+            listOf(listOf(1), listOf(5), listOf(5)),
+            values
+        )
         latest.value = listOf(6)
         runCurrent()
         latest.value = listOf(7)
         runCurrent()
-        assertEquals(7, values.last().single())
+        assertEquals(
+            listOf(listOf(1), listOf(5), listOf(5), listOf(6), listOf(7)),
+            values
+        )
     }
 }

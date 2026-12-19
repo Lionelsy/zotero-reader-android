@@ -515,6 +515,26 @@ class QueryListWiringTest {
     // ------------------------------------------------------------------
 
     @Test
+    fun identicalSidebarSnapshotsAreDeduplicatedEvenWhenTheSourceEmitsThemTwice() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seen = mutableListOf<SidebarCounts>()
+        backgroundScope.launch {
+            projectSidebarCounts(
+                source = flowOf(SidebarCountsRow(1, 2, 3, 4, 5), SidebarCountsRow(1, 2, 3, 4, 5)),
+                syncRunning = MutableStateFlow(false),
+                onError = { _, _ -> },
+                dispatcher = dispatcher
+            ).collect { seen += it }
+        }
+        runCurrent()
+        assertEquals(
+            "identical snapshots are deduplicated before projection",
+            listOf(SidebarCounts(1, 2, 3, 4, 5)),
+            seen
+        )
+    }
+
+    @Test
     fun sidebarAndMetadataProjectionsCoalesceBurstsAndCatchErrors() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val source = MutableStateFlow(SidebarCountsRow(1, 2, 3, 4, 5))
@@ -531,9 +551,6 @@ class QueryListWiringTest {
         }
         runCurrent()
         assertEquals(listOf(SidebarCounts(1, 2, 3, 4, 5)), seen)
-        source.value = SidebarCountsRow(1, 2, 3, 4, 5)
-        runCurrent()
-        assertEquals("identical snapshots are deduplicated", 1, seen.size)
 
         running.value = true
         source.value = SidebarCountsRow(2, 0, 0, 0, 0)

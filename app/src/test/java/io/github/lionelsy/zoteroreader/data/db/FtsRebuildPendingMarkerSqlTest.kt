@@ -9,14 +9,15 @@ import java.sql.Connection
 import java.sql.DriverManager
 
 /**
- * Runs the two production FTS-pending statements ([LibraryDao.FTS_REBUILD_PENDING_MARKER_SQL] and
- * [LibraryDao.FTS_REBUILD_PENDING_CHECK_SQL]) against a real SQLite FTS4 engine through
- * sqlite-jdbc.
+ * Runs the production FTS-pending statements ([LibraryDao.FTS_REBUILD_PENDING_MARKER_SQL] and
+ * [LibraryDao.FTS_REBUILD_PENDING_CHECK_SQL]), the production cleanup behind `deleteAllFts`
+ * ([LibraryDao.DELETE_ALL_FTS_SQL]) and the production item-list search statements against a real
+ * SQLite FTS4 engine through sqlite-jdbc.
  *
  * The marker is a reserved row inside `item_fts` (docid -1, all indexed columns empty), so the
- * full-index rebuild's `DELETE FROM item_fts` removes it atomically. These tests pin that the row
- * cannot collide with ordinary inserts, cannot be matched by the production search statements, and
- * disappears together with the index content.
+ * full-index rebuild's DELETE removes it atomically. These tests pin that the row cannot collide
+ * with ordinary inserts, cannot be matched by the production search statements, and disappears
+ * together with the index content.
  */
 class FtsRebuildPendingMarkerSqlTest {
 
@@ -67,8 +68,8 @@ class FtsRebuildPendingMarkerSqlTest {
                 }
             )
 
-            // What rebuildFtsIndex starts with: the marker leaves atomically with the old rows.
-            exec(connection, "DELETE FROM item_fts")
+            // What rebuildFtsIndex starts with: the production delete removes the marker atomically.
+            exec(connection, LibraryDao.DELETE_ALL_FTS_SQL)
             assertFalse(isPending(connection))
             assertEquals(0, count(connection, "SELECT COUNT(*) FROM item_fts"))
 
@@ -102,17 +103,19 @@ class FtsRebuildPendingMarkerSqlTest {
             }
             assertEquals("the production FTS search returns only the real item", listOf("ITEM0001"), hits)
 
-            // The LIKE half reads item_fts.creatorsText; the marker's itemKey is not an items row,
-            // so even a wildcard pattern that matches its empty column cannot surface a phantom.
-            val likeHits = connection.prepareStatement(
-                "SELECT items.`key` FROM items WHERE items.`key` IN (" +
-                    "SELECT itemKey FROM item_fts WHERE creatorsText LIKE '%%')"
-            ).use { statement ->
-                statement.executeQuery().use { rs ->
-                    buildList { while (rs.next()) add(rs.getString(1)) }
-                }
-            }
-            assertEquals(listOf("ITEM0001"), likeHits)
+            // The LIKE half reads item_fts.creatorsText through the production statement; the
+            // marker's itemKey is not an items row and its empty creatorsText cannot surface a
+            // phantom item, even for the wildcard-shaped pattern built from an empty query.
+            assertEquals(
+                "the production LIKE search returns only the real item",
+                listOf("ITEM0001"),
+                searchLike(connection, "Deep")
+            )
+            assertEquals(listOf("ITEM0001"), searchLike(connection, ""))
+            assertEquals(
+                listOf(emptyList<String>()),
+                listOf(searchLike(connection, "__fts_rebuild_pending__"))
+            )
             assertEquals(
                 "the marker row is never matched as a token of its own",
                 0,
@@ -145,6 +148,20 @@ class FtsRebuildPendingMarkerSqlTest {
         connection.createStatement().use { statement -> statement.executeUpdate(sql) }
     }
 
+    /** Runs the production LIKE statement with the production pattern for [rawQuery]. */
+    private fun searchLike(connection: Connection, rawQuery: String): List<String> {
+        val pattern = LibraryQueryHelpers.buildLikePattern(rawQuery)
+        val sql = LibraryDao.ITEM_LIST_LIKE_SEARCH_SQL.replace(":pattern", "?")
+        val bindCount = sql.count { it == '?' }
+        assertTrue("the statement must bind the pattern", bindCount >= 1)
+        return connection.prepareStatement(sql).use { statement ->
+            repeat(bindCount) { index -> statement.setString(index + 1, pattern) }
+            statement.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.getString("key")) }
+            }
+        }
+    }
+
     private fun withDatabase(block: (Connection) -> Unit) {
         Class.forName("org.sqlite.JDBC")
         DriverManager.getConnection("jdbc:sqlite::memory:").use { connection ->
@@ -154,8 +171,10 @@ class FtsRebuildPendingMarkerSqlTest {
                         "title TEXT NOT NULL DEFAULT '', creatorsJson TEXT NOT NULL DEFAULT '[]', " +
                         "creatorsSummary TEXT NOT NULL DEFAULT '', date TEXT NOT NULL DEFAULT '', " +
                         "year TEXT NOT NULL DEFAULT '', publicationTitle TEXT NOT NULL DEFAULT '', " +
-                        "dateAdded TEXT NOT NULL DEFAULT '', dateModified TEXT NOT NULL DEFAULT '', " +
-                        "isRead INTEGER NOT NULL DEFAULT 0, lastReadAt INTEGER NOT NULL DEFAULT 0, " +
+                        "doi TEXT NOT NULL DEFAULT '', abstractNote TEXT NOT NULL DEFAULT '', " +
+                        "citationKey TEXT NOT NULL DEFAULT '', dateAdded TEXT NOT NULL DEFAULT '', " +
+                        "dateModified TEXT NOT NULL DEFAULT '', isRead INTEGER NOT NULL DEFAULT 0, " +
+                        "lastReadAt INTEGER NOT NULL DEFAULT 0, " +
                         "hasPdfAttachment INTEGER NOT NULL DEFAULT 0, " +
                         "hasBilingualDualPdf INTEGER NOT NULL DEFAULT 0, " +
                         "hasCachedPdf INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, " +
@@ -167,6 +186,16 @@ class FtsRebuildPendingMarkerSqlTest {
                         "`creatorsText` TEXT NOT NULL, `publicationTitle` TEXT NOT NULL, " +
                         "`abstractNote` TEXT NOT NULL, `tagsText` TEXT NOT NULL, " +
                         "`notesText` TEXT NOT NULL, notindexed=`itemKey`)"
+                )
+                statement.executeUpdate(
+                    "CREATE TABLE item_tags (`itemKey` TEXT NOT NULL, `tag` TEXT NOT NULL, " +
+                        "isAutomatic INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`itemKey`, `tag`))"
+                )
+                statement.executeUpdate(
+                    "CREATE TABLE notes (`key` TEXT NOT NULL PRIMARY KEY, parentItemKey TEXT, " +
+                        "title TEXT NOT NULL DEFAULT '', plainText TEXT NOT NULL DEFAULT '', " +
+                        "dateAdded TEXT NOT NULL DEFAULT '', dateModified TEXT NOT NULL DEFAULT '', " +
+                        "isDeleted INTEGER NOT NULL DEFAULT 0)"
                 )
             }
             block(connection)
