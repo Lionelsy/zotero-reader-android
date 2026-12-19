@@ -77,6 +77,8 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 同步任务挂在应用级作用域，由 `syncMutex` 单飞；项目没有 WorkManager、AlarmManager 或开机自启，进程被杀后不会自动续跑，下次由用户触发的同步从已保存水位继续。下载侧每个附件一把 `Mutex`，清除开始时 `beginClear`/`DownloadQuiescer` 拒绝新操作并取消在途下载与 SAF 复制；UI 侧 `clearEpoch` 让晚到的协程结果作废，防止清除后旧结果把数据或阅读器状态写回来。
 
+多篇 PDF 可以同时下载。OneDrive 传输最多 `DEFAULT_MAX_CONCURRENT_DOWNLOADS`（3）路并行，这个上限可以在构造 `OneDriveFileManager` 时注入（测试用）；超出的下载在管理器内部排队等空位，期间保持 `Downloading` 状态并发布一条 `DownloadWaitReason.QUEUED` 等待提示（只有原因，没有倒计时），排队中同样可以随时取消，清库也会把排队中的一并停掉并等待。每把 `perKeyLocks` 仍保证同一个附件不会重复下载。排队等待只通过不挂起的 `tryAcquire` 取名额，释放名额时唤醒等待者；不把挂起的 `acquire()` 包进超时，是因为放行与超时同时发生时可能丢掉一个名额，上限就会在进程余下的时间里变小。
+
 ### 2.7 笔记渲染
 
 笔记从同步写入的 `notes.htmlContent` 到显示有两条路径。详情页的 `EmbeddedNoteCard` 是 Compose 纯文本预览，不是 WebView：它只使用 `NoteSummaryRow.previewText`（`LibraryDao` 对 `notes.plainText` 的 `SUBSTR(..., 1, 500)` 投影，不读取 `htmlContent`）；折叠时显示前 480 字符并压缩空白、最多 3 行，展开时显示去掉首尾空白的纯文本（空白时显示无预览文案）、最多 12 行，再由「全屏」按钮打开完整阅读器。完整 HTML 渲染由 `NoteWebView` 完成：它在关闭 JavaScript、拦截远程子资源的前提下渲染，只用于全屏笔记阅读器 `FullScreenNoteReader`（详情页和「全部笔记」都会打开它）以及 PDF 阅读器的分屏笔记栏（点「展开正文」后）。四条与用户可见行为有关的规则：
@@ -118,9 +120,13 @@ SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退�
 
 缓存根目录固定为 `filesDir/pdf_cache`，布局是 `pdf_cache/<附件Key>/<sanitized filename>`；另有 `pdf_cache/external_preview/<sanitized filename>`，存放“用其他应用打开”时对位于 `files/pdf_cache/` 之外的本地镜像文件制作的只读预览副本（`ExternalPdfOpener.prepareShareableFile` 写入，因为 `file_paths.xml` 只暴露 `files/pdf_cache/`），每次暂存会清理该目录中更早的副本。这个目录不是隐藏目录，会计入 `PdfCacheEvictor.scanCachedFiles` 与缓存统计，超限时作为没有附件元数据的孤儿文件优先淘汰；清空缓存和“清除全部数据”会随 `pdf_cache` 一并删除它。`PdfCacheEvictor` 按 `lastOpenedAt` 从旧到新淘汰，从未打开过的预取文件排在最前；当前阅读的附件通过 `protectedAttachmentKeys` 跳过本轮清理，因此一轮淘汰可能暂时高于上限，但不会删掉正在看的 PDF。默认上限 2 GB，设置页可选 500 MB / 1 GB / 2 GB / 5 GB / 不限。
 
+一次淘汰不删除任何“有操作在途”的附件 key 目录里的文件，已跟踪的副本和尚无缓存指针的新文件都算在内。多路下载并行时，某一路刚把文件原子落盘、还没写缓存指针，这次扫描就会把它当成孤儿；另一路下载提交时触发的淘汰不能把它删掉。这些字节仍计入总量，所以同一轮会转而清理其他文件，一轮下来可能暂时高于上限。管理器提交后的那次淘汰和 `PdfCacheManager` 的淘汰（设置页改上限、预取收尾）都通过 `activeOperationKeys()` 取到在途的 key。
+
 缓存扫描不认 `.part`，所以进程在下载或 SAF 复制途中被结束时，残留的 `.part` 既不计入统计也不受上限约束。`OneDriveFileManager` 实现 `OrphanPartSweeper`：`ZoteroOdApplication` 在启动时、`PdfCacheManager.getCacheStats` 在测量缓存前调用 `sweepOrphanPartFiles`，删除 `pdf_cache` 下超过 `ORPHAN_PART_MIN_AGE_MS`（10 分钟）且所属附件没有在途操作的 `.part` 文件；`pdf_cache` 以外的目录不动。
 
 集合预取是随界面（`viewModelScope`）运行的前台协程，不是系统调度任务；只配置本地文件夹时走 `ensureLocalMirrorForPrefetch`，单篇失败只记录并继续，整批没有任何可用文件才返回失败。
+
+**下载的生命周期与“打开哪一篇”是两件事。** 界面侧由 `PdfFileTaskCoordinator` 为每个附件保留至多一个取文件任务（解析、下载、提交缓存），任务的寿命只取决于文件何时到手；“打开哪一篇”是单独的意图，即 `ReaderRequestCoordinator` 的当前请求。打开另一篇 PDF、关闭阅读器、在阅读器里切换附件都只移动意图，不取消任何下载；只有用户点卡片或浮层上的「取消下载」才会停掉对应附件的任务，其余正在下载的 PDF 不受影响。文件到手时任务按当时的意图交付：意图仍指向这一篇就打开它，或提交阅读器内的切换；否则只刷新缓存统计与「已离线」状态，不抢屏，也不弹提示。已被取代的下载失败时同样安静：失败只反映在该附件自己的卡片上（`DownloadState.Failed`；本地副本校验不一致这种原本会弹对话框的失败，由 `DetachedDownloadFailurePublisher` 补发到卡片上），不弹对话框。再次点击仍在下载的 PDF（包括批注的「定位」）不会重启下载，而是把意图重新绑回这路在途下载，并更新落点页码；在阅读器里切换到一篇此前已在后台下载的 PDF 时直接沿用那次下载。换账号、导入配置备份与「清除全部数据」会取消全部在途任务：「清除全部数据」先经 `ClearAllWriters` 逐个取消并等待每个任务结束；另外两条路径取消任务协程，再由 `PdfCacheManager.clearAllCache` 经 `DownloadQuiescer` 等待全部操作退出后才清缓存。下载提交之后、发布 `Cached` 之前如果文件已经不可读（例如被外部清理工具删掉），这次提交写入的缓存指针会被回滚，不留指向缺失文件的行。
 
 “已缓存离线”只认一个事实：路径存在、是普通文件、可读、长度大于 0，并且位于本附件的 `pdf_cache/<附件Key>/` 内、文件名与期望名有名称依据。`.part`、隐藏文件、其他附件的 key 目录、名称不符的旧文件都不算。界面上的离线标记和阅读器的缓存命中共用同一套 `inspectCachedCandidate` 检查，所以徽标与打开行为不会互相矛盾；缓存扫描/淘汰路径会发现数据库里的陈旧指针并清掉缓存列，而不是继续显示“已离线”。
 
@@ -186,7 +192,7 @@ MD5 不符时不删除文件。这份副本作为“可能过期的副本”留�
 
 ### 4.4 多 PDF 与双语配对
 
-同一文献有多份 PDF 时，详情页和阅读器不会默认打开第一份。详情页在候选数 ≥2 时打开显式列表；阅读器更多菜单也逐行列出。每行使用真实的 `attachment.filename`（为空时用可识别占位），并标记当前、下载中、下载失败或上次阅读页，**不得用 Zotero 标题冒充文件名**。两份或多份 PDF 的文件名在忽略首尾空白与大小写后相同（或仅大小写不同）时，在真实文件名前加短附件 key 前缀区分（取 key 末尾最多 4 个字符，碰撞时加长，如 `1234 · Paper.pdf`），让单行省略时区分信息仍在行首可见；前缀只用于区分、不替代真实文件名，唯一文件名和空文件名占位保持原样，详情页附件卡与两处列表共用同一映射，列表按文件名与附件 key 稳定排序。§4.2 的匹配失败候选提示与“不提供手动路径映射或手动候选选择”的边界保持不变。
+同一文献有多份 PDF 时，详情页和阅读器不会默认打开第一份。详情页在候选数 ≥2 时打开显式列表；阅读器更多菜单也逐行列出。每行使用真实的 `attachment.filename`（为空时用可识别占位），并标记当前、下载中、下载失败或上次阅读页，**不得用 Zotero 标题冒充文件名**。「下载中」的行与详情页的附件卡仍然可以点击：点击只把打开意图移到这路在途下载，不会重启它。两份或多份 PDF 的文件名在忽略首尾空白与大小写后相同（或仅大小写不同）时，在真实文件名前加短附件 key 前缀区分（取 key 末尾最多 4 个字符，碰撞时加长，如 `1234 · Paper.pdf`），让单行省略时区分信息仍在行首可见；前缀只用于区分、不替代真实文件名，唯一文件名和空文件名占位保持原样，详情页附件卡与两处列表共用同一映射，列表按文件名与附件 key 稳定排序。§4.2 的匹配失败候选提示与“不提供手动路径映射或手动候选选择”的边界保持不变。
 
 “原版 / 双语”快捷切换的配对来源有两条：用户手动指定优先，其后才是文件名自动判断。`resolveBilingualPair`（PDF 列表）与 `resolveBilingualTargets`（当前附件的切换）都按这个顺序取值。自动规则仍是排除文件名像补充材料的 PDF 后，恰好一份双语 PDF 加恰好一份普通 PDF；自动判断下补充材料不会被选为任何一方，也不占普通 PDF 的名额；两份普通 PDF、多个双语副本或缺少一方时不出现开关，不猜配对。这里的“双语 PDF”由 `BilingualPdfDetector.isBilingualDual` 统一判定：文件名包含 `BilingualPdfDetector.DUAL_FILENAME_MARKER`（`_zh-CN_dual`，大小写不敏感的任意位置子串，`Paper_zh-CN_dual (1).pdf`、`Paper_zh-CN_dual_v2.pdf` 这类副本或版本后缀都算），或带 `BabelDOC_translated` 标签（忽略大小写）；同步解析 `ZoteroJsonParser` 与阅读器 `PdfReaderLogic` 共用这一判定和同一个常量，没有第二套文件名标记。手动配对存在 `bilingual_pairs` 表：主键是文献键，`originalAttachmentKey` 与 `bilingualAttachmentKey` 各存一个附件键，可以只填一边。它只在两边都指向该文献下现存、未删除的 PDF 且不是同一份文件时生效，生效后优先于自动规则，文件名不再参与判断，改名不会破坏配对。只填一边、附件被删除或键不再对得上时视为无效，回到自动规则；解析过程不改写这一行，下一次设置配对时才会丢弃已不存在的附件键再写回。详情页的附件菜单负责设置与清除，详情页和阅读器的 PDF 列表用同一个 `resolveBilingualPair` 标出「原版」「双语译文」。
 
@@ -264,11 +270,11 @@ CI 的 `check.yml` 在每次 push/PR 上跑 `:app:testDebugUnitTest :app:lintRel
 各类测试守的东西不同：
 
 - **Zotero 解析与同步**：`ZoteroJsonParserTest`、`ZoteroSyncRepositoryTest`、`ZoteroAccountSwitchTest`、`SyncRetryFlowTest` 守字段解析、水位/批次、重试模式和换账号确认。
-- **附件匹配与缓存**：`AttachmentNameMatcherStrictTest` 是 R1/R2/R3/R4/歧义/空集的表驱动测试；`OneDriveGraphClientTest` 守精确路径、404 回退、失败无下载；`OneDriveFileManagerAttachmentMatchTest` 守旧缓存复用、定向失效和保留阅读进度；`PdfCacheManagerTest`、`OfflineTruthTest` 守 LRU、删除范围和离线判定。
+- **附件匹配与缓存**：`AttachmentNameMatcherStrictTest` 是 R1/R2/R3/R4/歧义/空集的表驱动测试；`OneDriveGraphClientTest` 守精确路径、404 回退、失败无下载；`OneDriveFileManagerAttachmentMatchTest` 守旧缓存复用、定向失效和保留阅读进度；`PdfCacheManagerTest`、`OfflineTruthTest` 守 LRU、删除范围和离线判定；`DownloadConcurrencyTest` 守并发下载上限、排队与排队中取消、清库时排队与在途下载一起收口、淘汰不碰在途 key 目录，以及后台失败的卡片状态。
 - **数据库**：`Migration2To3ExecutionTest`、`Migration3To4ExecutionTest` 用桌面 SQLite JDBC 执行迁移，`LibraryDatabaseAndQueryStressTest` 守查询与规模；这能抓 SQL 语法和 FTS 回填错误，但不能替代设备上的 Room 迁移执行。
 - **加密凭据存储**：`SecretContainerFormatTest`、`SecretContainerStorageTest`、`KeystoreSecretStoreTest`、`SecretKeyRotationTest`、`SecretMigrationTest`、`SecretMigrationTargetTest`、`SecretStoreStartupTest`、`SecretStoreStartupPreferencesTest`、`SecretStoreLaunchDiagnosticsTest`、`SecretStoreTransientFailureTest`、`PendingContainerWipeTest`、`ResilientLegacyCleanupTest`、`LegacySecretDetectionTest`、`SecretFailureClassifierTest` 与 `AppPreferencesDiagnosticsSecretsTest` 等 JVM 测试通过可注入的 GCM、KeyProvider、文件操作、旧读取器与迁移目标缝验证容器格式、AAD 绑定、nonce、原子写入、代际轮换、迁移与启动编排；`SecretStoreInstrumentedTest` 等设备测试才覆盖真实 Android Keystore 容器、旧 `security-crypto` 只读读取器、篡改与错误密钥、迁移清理与待删除流程，StrongBox 申请与回退策略由 JVM 策略测试覆盖；真机上的 StrongBox 硬件密钥与同签名覆盖升级后的真实旧容器迁移仍需设备证据，不能由 JVM 或模拟器结果替代。
 - **清除全部数据**：`ClearAllDataControllerTest`、`ClearAllWipeOrderTest` 守应用级所有权、顺序和续做语义；`ClearAllOwnershipContractTest`、`ClearAllDataFlowTest` 守 ViewModel 不再自己擦除。
-- **PDF 与 UI 逻辑**：`PdfReaderLogicTest` 守双语文档配对、页码迁移、picker 文件名；`PdfSplitNoteBodyControllerTest` 守“切 chip 不读正文、展开只读一条”；`AdaptiveLayoutPolicyTest` 守 600/840/1002dp 分档；`SafeDrawingInsetsPolicyTest` 守横向安全区只保留左右两侧 inset 且在根修饰符上生效。
+- **PDF 与 UI 逻辑**：`PdfReaderLogicTest` 守双语文档配对、页码迁移、picker 文件名；`PdfFileTaskCoordinatorTest` 守“下载不随打开意图中断”的全部次序：打开别的 PDF 不取消下载、完成后不抢屏、多篇并发只有最新意图自动打开、再次点击重新绑定、单篇取消互不影响、阅读器内切换沿用后台下载、关闭阅读器后安静落盘、非焦点失败只上卡片；`PdfSplitNoteBodyControllerTest` 守“切 chip 不读正文、展开只读一条”；`AdaptiveLayoutPolicyTest` 守 600/840/1002dp 分档；`SafeDrawingInsetsPolicyTest` 守横向安全区只保留左右两侧 inset 且在根修饰符上生效。
 - **笔记内嵌图片**：`NoteImageLocalResolverTest`、`OneDriveNoteImageLocalSourceTest`、`NoteImageLocalResolutionPreconditionTest` 守本地来源只读、magic bytes 格式校验、单图与合计限额，以及不为图片发起下载或写入缓存元数据；`NoteInlineImageRenderTest`、`NoteInlineImagePipelineTest`、`NoteInlineImageSecurityHardeningTest` 守清洗与 `data-attachment-key` 处理、单图与合计预算差异、占位降级、32 个 key 截断和 WebView 侧不变量；`NoteImageCacheLifecycleTest` 守文档缓存有界、文件字节变化或删除、缓存失效与换账号后的重解析。
 - **更新检查**：`AppUpdateCheckerTest`、`GitHubClientGuardTest`、`GitHubReleaseParserTest` 与 `AppUpdateContractTest` 一起守“只有设置按钮能触发、匿名、只读、不安装”。
 - **国际化与文案**：`ResourceParityTest`、`HardcodedUiTextTest`、`StringResourceCallSiteTest` 等守中英资源、占位符和硬编码界面文案。
