@@ -1,5 +1,7 @@
 package io.github.lionelsy.zoteroreader.util
 
+import android.annotation.SuppressLint
+import android.os.Build
 import android.os.Trace
 import android.util.Log
 import io.github.lionelsy.zoteroreader.BuildConfig
@@ -34,6 +36,8 @@ interface PerfTraceBackend {
 }
 
 object AndroidPerfTraceBackend : PerfTraceBackend {
+    // beginSection/endSection are paired by traceWith's try/finally across these two methods.
+    @SuppressLint("UnclosedTrace")
     override fun beginSection(name: String) {
         Trace.beginSection(name)
     }
@@ -43,11 +47,16 @@ object AndroidPerfTraceBackend : PerfTraceBackend {
     }
 
     override fun beginAsyncSection(name: String, cookie: Int) {
-        Trace.beginAsyncSection(name, cookie)
+        // Async sections are only available on API 29+; older devices still get debug timing logs.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Trace.beginAsyncSection(name, cookie)
+        }
     }
 
     override fun endAsyncSection(name: String, cookie: Int) {
-        Trace.endAsyncSection(name, cookie)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Trace.endAsyncSection(name, cookie)
+        }
     }
 
     override fun log(tag: String, message: String) {
