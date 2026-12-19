@@ -782,6 +782,63 @@ class ZoteroJsonParserTest {
     }
 
     @Test
+    fun parseNote_scansInlineBase64OncePerNoteInsteadOfOncePerDerivedField() {
+        val threeMbBase64 = "A".repeat(3_000_000)
+        val oversizedHtml = """
+            <div>
+              <h1>单遍剥离</h1>
+              <p>正文段落保留。</p>
+              <img src="data:image/png;base64,$threeMbBase64" alt="diagram" />
+            </div>
+        """.trimIndent()
+        val smallHtml = """<p>短笔记 <img src="data:image/png;base64,${"B".repeat(200)}" /></p>"""
+
+        fun noteJson(key: String, html: String): String = """
+            [
+              {
+                "key": "$key",
+                "version": 5,
+                "meta": [],
+                "data": {
+                  "key": "$key",
+                  "version": 5,
+                  "itemType": "note",
+                  "parentItem": "ITEM0001",
+                  "note": ${ZoteroJsonParser.json.encodeToString(String.serializer(), html)}
+                }
+              }
+            ]
+        """.trimIndent()
+
+        // Oversized note: the stripped HTML feeds both plainText and the stored HTML.
+        var oversizedStripCalls = 0
+        val oversized = ZoteroJsonParser.parseItemsBatch(noteJson("BIGONCE1", oversizedHtml)) { html ->
+            oversizedStripCalls++
+            ZoteroJsonParser.stripInlineBase64DataUris(html)
+        }.notes.single()
+        assertEquals(
+            "an oversized note must be scanned once, not once for plainText and again for stored HTML",
+            1,
+            oversizedStripCalls
+        )
+        assertEquals("单遍剥离", oversized.title)
+        assertTrue(oversized.plainText.contains("正文段落保留。"))
+        assertFalse(oversized.plainText.contains("AAAA".repeat(16)))
+        assertTrue(oversized.htmlContent.contains(NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER))
+        assertFalse(oversized.htmlContent.contains("AAAA".repeat(16)))
+
+        // Small note: plainText strips once and the stored HTML keeps the raw markup unchanged.
+        var smallStripCalls = 0
+        val small = ZoteroJsonParser.parseItemsBatch(noteJson("SMALLONCE", smallHtml)) { html ->
+            smallStripCalls++
+            ZoteroJsonParser.stripInlineBase64DataUris(html)
+        }.notes.single()
+        assertEquals("a small note is scanned once as well", 1, smallStripCalls)
+        assertEquals(smallHtml, small.htmlContent)
+        assertFalse(small.plainText.contains("BBBB".repeat(16)))
+    }
+
+    @Test
     fun parseNote_boundsChineseCjkNoteByUtf8BytesAndZoteroKeyInfoMasksToString() {
         // 500,000 Chinese chars = ~1.5 MB UTF-8 for HTML alone (plus plainText would exceed 2 MB CursorWindow).
         val hugeCjkBody = "世".repeat(500_000)
