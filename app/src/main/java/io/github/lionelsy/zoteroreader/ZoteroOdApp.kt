@@ -40,6 +40,7 @@ import io.github.lionelsy.zoteroreader.sync.releaseAllPersistedSafPermissions
 import io.github.lionelsy.zoteroreader.sync.runClearAllWipe
 import io.github.lionelsy.zoteroreader.sync.startClearAllOnProcessStart
 import io.github.lionelsy.zoteroreader.ui.launchOrphanPartSweep
+import io.github.lionelsy.zoteroreader.ui.tracedPrefsLazy
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.perfTrace
@@ -194,10 +195,11 @@ class ZoteroOdApplication : Application(), AppDependencies {
      */
     private fun warmUpCriticalDependencies() {
         startupScope.launch {
-            perfTrace("app.warmup.prefs") {
-                runCatching { prefs }
-                    .onFailure { SafeCrashRecorder.recordNonFatal("warmup_prefs", it) }
-            }
+            // tracedPrefsLazy records the entry under app.warmup.prefs whichever coroutine (or
+            // later caller) forces the lazy first, so a concurrent path cannot move Keystore
+            // initialization outside the trace.
+            runCatching { prefs }
+                .onFailure { SafeCrashRecorder.recordNonFatal("warmup_prefs", it) }
         }
         startupScope.launch {
             perfTrace("app.warmup.database") {
@@ -297,8 +299,9 @@ class ZoteroOdApplication : Application(), AppDependencies {
     }
 
     // Named so the crash recorder's provider can ask whether it is safe to read yet without
-    // forcing the initialization that may be recording the failure it is part of.
-    private val prefsDelegate = lazy { AppPreferences(this, strings) }
+    // forcing the initialization that may be recording the failure it is part of. The lazy
+    // initializer is traced so the first access, from whichever startup path, covers full init.
+    private val prefsDelegate = tracedPrefsLazy { AppPreferences(this, strings) }
 
     override val prefs: AppPreferences by prefsDelegate
 
