@@ -1,6 +1,6 @@
 # Zotero Reader 版本、签名与发布流程
 
-本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 5` / `versionName 1.2.0`：版本号与发布记录已准备，候选提交待冻结；未签名、未打 tag、未发布。上一版 `1.1.0`（`versionCode 4`）：提交 `8c91666`，已通过 Docker 门禁与模拟器双语仪器测试，使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认该轮不做真机验收，§9 各项未验证。此前的 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。更早的 `1.0.1`（`versionCode 2`）：维护者已在真机上安装并确认 debug 包运行正常，候选包已用正式 keystore 签名，tag 已推送且 `release.yml` 通过，GitHub Release 已建为草稿并复核过资产，尚未发布；§9 清单中的单项设备证据仍未逐项归档。
+本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 5` / `versionName 1.2.0`：候选提交为 `27c7cb0`，未签名包已通过 Docker 门禁（含 androidTest 编译）与模拟器双语仪器测试（debug 变体 150 条、`minifiedDebug` 非 Compose 冒烟 42 条，`zh-CN` 与 `en` 各一遍）；未签名、未打 tag、未发布，维护者确认本轮不做真机验收。上一版 `1.1.0`（`versionCode 4`）：提交 `8c91666`，已通过 Docker 门禁与模拟器双语仪器测试，使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认该轮不做真机验收，§9 各项未验证。此前的 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。更早的 `1.0.1`（`versionCode 2`）：维护者已在真机上安装并确认 debug 包运行正常，候选包已用正式 keystore 签名，tag 已推送且 `release.yml` 通过，GitHub Release 已建为草稿并复核过资产，尚未发布；§9 清单中的单项设备证据仍未逐项归档。
 
 ## 1. 事实基线
 ### 1.1 当前状态
@@ -40,7 +40,7 @@
 | 1.0.1 | 2 | `d2b5f75167867ff644155178265756610822711d` | `v1.0.1` | GitHub Releases | 已签名，tag 已推送，Release 草稿已建、未发布 |
 | 1.0.2 | 3 | `cac2f8b7266fcbd8baf48dbba3fecf7f5727b8ca` | — | GitHub Releases | 未发布；本地未签名候选，已由 1.1.0 取代 |
 | 1.1.0 | 4 | `8c916664acf3b8b813ede704f53916d3728f6322` | `v1.1.0` | GitHub Releases | 已签名，tag 已推送，GitHub Release 已发布；门禁与模拟器双语仪器测试通过，真机未验收（维护者确认不做） |
-| 1.2.0 | 5 | 待冻结 | — | GitHub Releases | 候选准备中：未签名、未打 tag、未发布 |
+| 1.2.0 | 5 | `27c7cb01dd54e58c1a7455eff88da790e0233a50` | — | GitHub Releases | 候选：未签名、未打 tag、未发布；Docker 门禁（含 androidTest 编译）与模拟器双语仪器测试通过，真机未验收（维护者确认跳过） |
 
 本表是发布记录的唯一清单；没有表行、没有 tag、没有签名指纹的版本，不得对外称为“已发布”。打 tag 前工作区必须干净（`git status --porcelain` 为空），否则 tag 指向的提交与构建内容不一致。提交 SHA 列在打 tag 前填 RC_SHA；APK SHA-256 与证书指纹记入 §5.5。发布日期以 GitHub Release 或 tag 的时间为准，不另设列。
 
@@ -133,7 +133,7 @@ docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -w /workspace zotero
 |---|---|---|---|---|
 | `1.0.1` / `2` | `d2b5f75167867ff644155178265756610822711d` | `CN=lionelsy, O=Zotero Reader` / `zoteroreader`（RSA 4096，v2/v3，有效期 10000 天） | `10fe826f5768c8638fee0b19655e05d61a2acab45c8f7d9e6e091abe115fe9cc` | `63bc0f7281f0fd1b399b06ef61e22a3c5e3f270c0f410778477fa7cfa4b1e00f` |
 | `1.1.0` / `4` | `8c916664acf3b8b813ede704f53916d3728f6322` | `CN=lionelsy, O=Zotero Reader` / `zoteroreader`（RSA 4096，v2/v3，有效期 10000 天） | `10fe826f5768c8638fee0b19655e05d61a2acab45c8f7d9e6e091abe115fe9cc` | `cd2cbe74d1f0aebbcbe986420070be05e0c9a874322c5c123c4fabdd37cb30ea` |
-| `1.2.0` / `5` | 待冻结 | 待正式签名 | 待正式签名 | 待正式签名 |
+| `1.2.0` / `5` | `27c7cb01dd54e58c1a7455eff88da790e0233a50` | 待正式签名 | 待正式签名 | 未签名候选 SHA-256 `1c6bd5a70bc5bc5b11f9a11ec80b95d40565759cc5e36fa3aa39e105252db03a`；正式签名后更新 |
 
 ## 6. 同签名原位升级
 ### 6.1 条件
@@ -254,7 +254,7 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 
 ## 10. 未执行 / 未覆盖
 
-- `1.2.0` 候选（`versionCode 5`）的版本与发布记录已准备，待冻结提交并完成 Docker 门禁与双语仪器测试；还没有签名、真机安装、tag 或 GitHub Release。
+- `1.2.0` 候选（`27c7cb0`）的未签名包已在本机 Docker 门禁（JVM 222 套件 2019 条测试 0 失败 0 错误 1 跳过、`lintRelease` 0 错误、`assembleRelease`、`compileDebugAndroidTestKotlin`）和模拟器 `zoterood_shots`（`-wipe-data`）上跑过：debug 变体的 150 条仪器测试在 `zh-CN` 与 `en` 下各 150/150，`minifiedDebug` 变体的非 Compose 冒烟 42 条各 42/42；维护者确认本轮跳过真机验收，§9 各设备项未执行，`v4` → `v5` 的同签名覆盖升级与旧凭据容器迁移在真机上未验证。还没有签名、tag 或 GitHub Release。
 - `1.1.0`（`8c91666`）已通过本机 Docker 门禁（JVM 187 套件 1603 条测试 0 失败、`lintRelease` 0 错误、`assembleRelease`）和模拟器 `zoterood_shots` 上的双语仪器测试（80 条在 `zh-CN` 与 `en` 下各 80/80）；已用仓库外正式 keystore 离线签名并通过 `apksigner`、`aapt`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release `v1.1.0` 已发布 7 个资产。维护者确认本轮不做真机验收，§9 各设备项未执行。
 - `release.yml` 有两次 tag 触发通过记录（`v1.0.1` 与 `v1.1.0`），tag 校验、许可打包校验、许可门禁与产物上传都通过；手动触发没有运行过。
 - **R8 与资源压缩（待发布）**：release 构建类型已开启 R8 minify 与资源压缩，但压缩后的 release 包尚未在真机上完成全功能回归；`release.yml` 的 `Upload release mapping` 步骤尚未在 GitHub Actions 上实际运行；`minifiedDebug` 压缩调试变体仅用于模拟器冒烟，不能替代 release 真机验证；`mapping.txt` 的长期归档由维护者离线完成。真机性能复测（详情页首条笔记事件日志、75 条笔记查询数与 WebView 创建数）未执行，模拟器结果不作为真机性能结论。
