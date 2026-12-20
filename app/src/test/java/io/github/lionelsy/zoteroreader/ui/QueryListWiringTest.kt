@@ -19,7 +19,6 @@ import io.github.lionelsy.zoteroreader.ui.list.isSearchScopedToView
 import io.github.lionelsy.zoteroreader.ui.list.shouldOfferWholeLibraryAction
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
@@ -516,9 +515,29 @@ class QueryListWiringTest {
     // ------------------------------------------------------------------
 
     @Test
+    fun identicalSidebarSnapshotsAreDeduplicatedEvenWhenTheSourceEmitsThemTwice() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seen = mutableListOf<SidebarCounts>()
+        backgroundScope.launch {
+            projectSidebarCounts(
+                source = flowOf(SidebarCountsRow(1, 2, 3, 4, 5), SidebarCountsRow(1, 2, 3, 4, 5)),
+                syncRunning = MutableStateFlow(false),
+                onError = { _, _ -> },
+                dispatcher = dispatcher
+            ).collect { seen += it }
+        }
+        runCurrent()
+        assertEquals(
+            "identical snapshots are deduplicated before projection",
+            listOf(SidebarCounts(1, 2, 3, 4, 5)),
+            seen
+        )
+    }
+
+    @Test
     fun sidebarAndMetadataProjectionsCoalesceBurstsAndCatchErrors() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val source = MutableSharedFlow<SidebarCountsRow>(extraBufferCapacity = 16)
+        val source = MutableStateFlow(SidebarCountsRow(1, 2, 3, 4, 5))
         val running = MutableStateFlow(false)
         val seen = mutableListOf<SidebarCounts>()
         val errors = mutableListOf<String>()
@@ -531,30 +550,26 @@ class QueryListWiringTest {
             ).collect { seen += it }
         }
         runCurrent()
-
-        source.tryEmit(SidebarCountsRow(1, 2, 3, 4, 5))
-        runCurrent()
         assertEquals(listOf(SidebarCounts(1, 2, 3, 4, 5)), seen)
-        source.tryEmit(SidebarCountsRow(1, 2, 3, 4, 5))
-        runCurrent()
-        assertEquals("identical snapshots are deduplicated", 1, seen.size)
 
         running.value = true
+        source.value = SidebarCountsRow(2, 0, 0, 0, 0)
         runCurrent()
-        source.tryEmit(SidebarCountsRow(2, 0, 0, 0, 0))
+        assertEquals("the first snapshot of the sync window is delivered at once", 2, seen.last().allItems)
+        val sizeAfterFirst = seen.size
+        source.value = SidebarCountsRow(3, 0, 0, 0, 0)
         advanceTimeBy(50)
-        source.tryEmit(SidebarCountsRow(3, 0, 0, 0, 0))
-        advanceTimeBy(50)
-        source.tryEmit(SidebarCountsRow(4, 0, 0, 0, 0))
+        source.value = SidebarCountsRow(4, 0, 0, 0, 0)
         runCurrent()
-        assertEquals("nothing is published inside the sampling window", 1, seen.size)
-        advanceTimeBy(400)
+        assertEquals("nothing else is published inside the sampling window", sizeAfterFirst, seen.size)
+        advanceTimeBy(450)
         runCurrent()
-        assertEquals("the tick emits only the newest snapshot", 4, seen.last().allItems)
+        assertEquals("the window ends with only the newest snapshot", 4, seen.last().allItems)
+        assertEquals(sizeAfterFirst + 1, seen.size)
 
         running.value = false
         runCurrent()
-        source.tryEmit(SidebarCountsRow(5, 0, 0, 0, 0))
+        source.value = SidebarCountsRow(5, 0, 0, 0, 0)
         runCurrent()
         assertEquals("after sync drops, the first value is delivered immediately", 5, seen.last().allItems)
         assertTrue(errors.isEmpty())
@@ -573,7 +588,7 @@ class QueryListWiringTest {
         assertEquals(listOf(SidebarCounts()), failedSeen)
         assertEquals(listOf("flow_sidebar_counts"), failedErrors)
 
-        val metaSource = MutableSharedFlow<List<ItemListMetaRow>>(extraBufferCapacity = 16)
+        val metaSource = MutableStateFlow(listOf(ItemListMetaRow("A", 1)))
         val metaRunning = MutableStateFlow(true)
         val metaSeen = mutableListOf<List<ItemListMetaRow>>()
         backgroundScope.launch {
@@ -585,17 +600,18 @@ class QueryListWiringTest {
             ).collect { metaSeen += it }
         }
         runCurrent()
-        metaSource.tryEmit(listOf(ItemListMetaRow("A", 1)))
+        assertEquals("the first metadata snapshot is delivered at once", listOf(listOf(ItemListMetaRow("A", 1))), metaSeen)
+        metaSource.value = listOf(ItemListMetaRow("A", 2))
         advanceTimeBy(100)
-        metaSource.tryEmit(listOf(ItemListMetaRow("A", 2)))
-        advanceTimeBy(100)
-        metaSource.tryEmit(listOf(ItemListMetaRow("A", 3)))
-        advanceTimeBy(300)
+        metaSource.value = listOf(ItemListMetaRow("A", 3))
         runCurrent()
-        assertEquals("per-item metadata is sampled during sync bursts", listOf(listOf(ItemListMetaRow("A", 3))), metaSeen)
+        assertEquals("metadata inside the window is not republished", 1, metaSeen.size)
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals("per-item metadata is coalesced during sync bursts", listOf(listOf(ItemListMetaRow("A", 1)), listOf(ItemListMetaRow("A", 3))), metaSeen)
         metaRunning.value = false
         runCurrent()
-        metaSource.tryEmit(listOf(ItemListMetaRow("A", 4)))
+        metaSource.value = listOf(ItemListMetaRow("A", 4))
         runCurrent()
         assertEquals("after sync drops, the first value is delivered immediately", 4, metaSeen.last().single().noteCount)
 
@@ -761,8 +777,8 @@ class QueryListWiringTest {
         assertTrue(failedTags.isEmpty())
         assertEquals(listOf("flow_tags"), tagErrors)
 
-        // Burst coalescing through the tag pipeline: one sample per 500ms window, latest wins.
-        val tagBurstSource = MutableSharedFlow<List<TagWithCount>>(extraBufferCapacity = 8)
+        // Burst coalescing through the tag pipeline: first snapshot at once, then one per window.
+        val tagBurstSource = MutableStateFlow(listOf(TagWithCount("A", false, 1)))
         val tagRunning = MutableStateFlow(true)
         val tagSeen = mutableListOf<List<TagWithCount>>()
         backgroundScope.launch {
@@ -776,21 +792,22 @@ class QueryListWiringTest {
             ).collect { tagSeen += it }
         }
         runCurrent()
-        tagBurstSource.tryEmit(listOf(TagWithCount("A", false, 1)))
+        assertEquals(listOf(listOf(TagWithCount("A", false, 1))), tagSeen)
+        tagBurstSource.value = listOf(TagWithCount("A", false, 2))
         advanceTimeBy(100)
-        tagBurstSource.tryEmit(listOf(TagWithCount("A", false, 2)))
-        advanceTimeBy(100)
-        tagBurstSource.tryEmit(listOf(TagWithCount("A", false, 3)))
-        advanceTimeBy(300)
+        tagBurstSource.value = listOf(TagWithCount("A", false, 3))
         runCurrent()
-        assertEquals(listOf(listOf(TagWithCount("A", false, 3))), tagSeen)
+        assertEquals("tags inside the window are not republished", 1, tagSeen.size)
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals(listOf(listOf(TagWithCount("A", false, 1)), listOf(TagWithCount("A", false, 3))), tagSeen)
 
         // Notes projection: only AllNotes loads rows; other views return an empty keyed list.
         val resetCount = mutableListOf<Int>()
         val tracker = ListLoadResetTracker<ListQueryKey>()
         val notesFilter = MutableStateFlow<NavigationFilter>(NavigationFilter.AllItems)
         val notesQuery = MutableStateFlow("")
-        val noteSource = MutableSharedFlow<List<NoteSummaryRow>>(extraBufferCapacity = 8)
+        val noteSource = MutableStateFlow(emptyList<NoteSummaryRow>())
         val noteRunning = MutableStateFlow(true)
         val noteSeen = mutableListOf<DisplayedList<NoteSummaryRow>?>()
         backgroundScope.launch {
@@ -812,9 +829,9 @@ class QueryListWiringTest {
         notesFilter.value = NavigationFilter.AllNotes
         runCurrent()
         assertEquals(2, resetCount.size)
-        noteSource.tryEmit(listOf(note("N1")))
+        noteSource.value = listOf(note("N1"))
         advanceTimeBy(100)
-        noteSource.tryEmit(listOf(note("N2")))
+        noteSource.value = listOf(note("N2"))
         advanceTimeBy(500)
         runCurrent()
         assertEquals(listOf("N2"), noteSeen.last()?.rows?.map { it.key })

@@ -1160,7 +1160,7 @@ abstract class LibraryDao {
     @Query("UPDATE annotations SET isDeleted = 1 WHERE `key` IN (:keys)")
     abstract suspend fun markAnnotationsDeletedChunk(keys: List<String>)
 
-    @Query("DELETE FROM item_fts")
+    @Query(DELETE_ALL_FTS_SQL)
     abstract suspend fun deleteAllFts()
 
     /**
@@ -1169,6 +1169,26 @@ abstract class LibraryDao {
      */
     @Query("DELETE FROM item_fts WHERE itemKey IN (:itemKeys)")
     abstract suspend fun deleteFtsEntriesForItemsChunk(itemKeys: List<String>)
+
+    /**
+     * Writes the row that says `item_fts` is behind the library: some items were persisted without
+     * their FTS rows and a whole-index rebuild is owed. A full sync writes its batches that way and
+     * rebuilds once at its end, so this runs in the same transaction as every such batch.
+     *
+     * The row lives in the index it describes, under a reserved `docid` no ordinary insert can take
+     * (rows written by [insertFtsEntries] get the next free docid) and with every indexed column
+     * empty, so no `MATCH` can return it. It is gone the moment the index is rebuilt, because
+     * [rebuildFtsIndex] and [clearAllLibraryData] start with `DELETE FROM item_fts`: the mark can
+     * never outlive the rebuild it asks for, and no rebuild can leave it behind. [isFtsRebuildPending]
+     * is a rowid lookup, so a sync can ask on every run. Kept as a `const` so
+     * [io.github.lionelsy.zoteroreader.data.db.FtsRebuildPendingMarkerSqlTest] can run the same SQL.
+     */
+    @Query(FTS_REBUILD_PENDING_MARKER_SQL)
+    abstract suspend fun markFtsRebuildPending()
+
+    /** Whether a full sync left [markFtsRebuildPending] behind; see [FTS_REBUILD_PENDING_CHECK_SQL]. */
+    @Query(FTS_REBUILD_PENDING_CHECK_SQL)
+    abstract suspend fun isFtsRebuildPending(): Boolean
 
     /**
      * FTS source projection for a bounded key chunk. Mirrors [getAllActiveItemsForFts] so
@@ -1373,9 +1393,15 @@ abstract class LibraryDao {
     /**
      * Same contract as [persistSyncBatch] but also keeps derived state in step with the batch,
      * inside one transaction:
-     * - FTS rows for the touched items (and for parents of touched notes) are rebuilt
-     *   incrementally instead of rebuilding the whole index after a sync. Parents that notes were
-     *   moved away from are refreshed too so their stale note text is cleared.
+     * - With [maintainFts] true, FTS rows for the touched items (and for parents of touched notes)
+     *   are rebuilt incrementally instead of rebuilding the whole index after a sync. Parents that
+     *   notes were moved away from are refreshed too so their stale note text is cleared.
+     * - With [maintainFts] false, the batch's FTS rows are not touched: a full sync pays for one
+     *   whole-index rebuild at its end instead of every batch, and [markFtsRebuildPending] records
+     *   the debt in that same transaction. A cancelled, failed or killed full sync therefore never
+     *   leaves persisted items unindexed without a mark: the sync repairs on its way out and the
+     *   next sync repairs a mark left by a killed process before it does anything else, and the
+     *   rebuild (`DELETE FROM item_fts` inside [rebuildFtsIndex]) clears the mark with it.
      * - Attachment-derived item flags (`hasPdfAttachment`, `hasBilingualDualPdf`, `hasCachedPdf`)
      *   are refreshed for every item in the batch as well as the parents of touched attachments,
      *   including the previous parents of attachments moved to another item or to standalone.
@@ -1393,7 +1419,8 @@ abstract class LibraryDao {
         tags: List<ItemTagEntity>,
         attachments: List<AttachmentEntity>,
         notes: List<NoteEntity>,
-        annotations: List<AnnotationEntity>
+        annotations: List<AnnotationEntity>,
+        maintainFts: Boolean = true
     ): List<String> {
         val previousNoteParents = if (notes.isEmpty()) {
             emptyList()
@@ -1415,9 +1442,13 @@ abstract class LibraryDao {
             notes = notes,
             annotations = annotations
         )
-        rebuildFtsIndexForItems(
-            itemKeysForRelations + notes.mapNotNull { it.parentItemKey } + previousNoteParents
-        )
+        if (maintainFts) {
+            rebuildFtsIndexForItems(
+                itemKeysForRelations + notes.mapNotNull { it.parentItemKey } + previousNoteParents
+            )
+        } else {
+            markFtsRebuildPending()
+        }
         refreshAttachmentFlagsForItems(
             (
                 items.map { it.key } +
@@ -1453,12 +1484,16 @@ abstract class LibraryDao {
      * still visible. The pre-delete reads necessarily run inside the same transaction: they map
      * deleted keys back to the item rows that must be re-indexed.
      *
+     * With [maintainFts] false (a full sync, which rebuilds the whole index once at its end) the
+     * transaction records the pending rebuild marker instead of re-indexing the touched keys.
+     *
      * @return Local PDF cache paths that must be removed from disk.
      */
     @Transaction
     open suspend fun applyDeletedKeysAndMaintainDerivedState(
         collectionKeys: List<String>,
-        itemKeys: List<String>
+        itemKeys: List<String>,
+        maintainFts: Boolean = true
     ): List<String> {
         val uniqueItems = itemKeys.filter { it.isNotBlank() }.distinct()
         val staleAttachments = if (uniqueItems.isEmpty()) {
@@ -1482,7 +1517,11 @@ abstract class LibraryDao {
             annotationKeys = uniqueItems
         )
         refreshAttachmentFlagsForItems(staleAttachments.mapNotNull { it.parentItemKey })
-        rebuildFtsIndexForItems(uniqueItems + noteParentKeys)
+        if (maintainFts) {
+            rebuildFtsIndexForItems(uniqueItems + noteParentKeys)
+        } else if (uniqueItems.isNotEmpty() || noteParentKeys.isNotEmpty()) {
+            markFtsRebuildPending()
+        }
         return invalidatedPaths
     }
 
@@ -1610,6 +1649,28 @@ abstract class LibraryDao {
     companion object {
         private const val SQLITE_BIND_CHUNK = 500
         private const val FTS_INSERT_BATCH = 200
+
+        /**
+         * The row [markFtsRebuildPending] writes: docid -1 (never handed out to an ordinary insert)
+         * and a key no Zotero record can have, with every indexed column empty. `OR IGNORE` keeps a
+         * second full-sync batch in the same run from failing on the primary key.
+         */
+        internal const val FTS_REBUILD_PENDING_MARKER_SQL =
+            "INSERT OR IGNORE INTO item_fts(docid, itemKey, title, creatorsSummary, creatorsText, " +
+                "publicationTitle, abstractNote, tagsText, notesText) " +
+                "VALUES(-1, '__fts_rebuild_pending__', '', '', '', '', '', '', '')"
+
+        /** Rowid lookup for the row above; the FTS4 `docid` is what makes it cheap. */
+        internal const val FTS_REBUILD_PENDING_CHECK_SQL =
+            "SELECT EXISTS(SELECT 1 FROM item_fts WHERE docid = -1)"
+
+        /**
+         * The production cleanup behind [deleteAllFts]; kept as a `const` so
+         * [io.github.lionelsy.zoteroreader.data.db.FtsRebuildPendingMarkerSqlTest] runs the exact
+         * statement and proves it removes the pending-rebuild marker too.
+         */
+        internal const val DELETE_ALL_FTS_SQL = "DELETE FROM item_fts"
+
         internal const val SAFE_DIRECT_NOTE_CHARS = 350_000
         internal const val NOTE_SUBSTR_CHUNK_CHARS = 200_000
         internal const val MAX_SAFE_NOTE_HTML_CHARS = 4_000_000

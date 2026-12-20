@@ -9,7 +9,6 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -43,33 +42,45 @@ class SyncProjectionCoalescingTest {
 
     @Test
     fun syncBurstCollapsesToTheLatestProjection() = runTest {
-        val upstream = MutableSharedFlow<List<Int>>(extraBufferCapacity = 16)
+        // A conflated source mirrors the Room projections: the latest snapshot is what matters,
+        // and while the window delay holds the collector the intermediate values collapse there.
+        val latest = MutableStateFlow(listOf(1))
         val running = MutableStateFlow(true)
         val values = mutableListOf<List<Int>>()
         backgroundScope.launch {
-            upstream.coalesceDuringSync(running).collect { values += it }
+            latest.coalesceDuringSync(running).collect { values += it }
         }
         runCurrent()
+        assertEquals("the first projection is forwarded at once", listOf(listOf(1)), values)
 
-        listOf(1, 2, 3, 4, 5).forEach { value ->
-            upstream.tryEmit(listOf(value))
+        listOf(2, 3, 4, 5).forEach { value ->
+            latest.value = listOf(value)
             advanceTimeBy(50)
         }
         runCurrent()
-        assertTrue("nothing inside the first sampling window", values.isEmpty())
+        assertEquals("nothing inside the window is republished", 1, values.size)
 
-        // The tick at 500 ms emits only the newest projection, not five list rebuilds.
-        advanceTimeBy(250)
+        // The window ends by publishing only the newest projection, not four list rebuilds.
+        advanceTimeBy(300)
         runCurrent()
-        assertEquals(listOf(listOf(5)), values)
+        assertEquals(listOf(listOf(1), listOf(5)), values)
 
-        // After the sync flag drops, the upstream is re-subscribed and values pass immediately.
+        // After the sync flag drops, values pass through immediately. Switching from the
+        // sampling branch re-subscribes to the source and replays the current projection once.
         running.value = false
         runCurrent()
-        upstream.tryEmit(listOf(6))
+        assertEquals(
+            "resubscribing when sync ends replays the latest projection immediately",
+            listOf(listOf(1), listOf(5), listOf(5)),
+            values
+        )
+        latest.value = listOf(6)
         runCurrent()
-        upstream.tryEmit(listOf(7))
+        latest.value = listOf(7)
         runCurrent()
-        assertEquals(listOf(listOf(5), listOf(6), listOf(7)), values)
+        assertEquals(
+            listOf(listOf(1), listOf(5), listOf(5), listOf(6), listOf(7)),
+            values
+        )
     }
 }

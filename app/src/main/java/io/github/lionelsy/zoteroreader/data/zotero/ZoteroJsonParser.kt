@@ -269,7 +269,18 @@ object ZoteroJsonParser {
     // /users/{uid}/items?itemKey=...
     // -------------------------------------------------------------------------
 
-    fun parseItemsBatch(jsonString: String): ParsedItemsBatch {
+    fun parseItemsBatch(jsonString: String): ParsedItemsBatch =
+        parseItemsBatch(jsonString, ::stripInlineBase64DataUris)
+
+    /**
+     * Same as [parseItemsBatch], with the inline-base64 stripper a note's HTML goes through passed
+     * in. Production uses [stripInlineBase64DataUris]; a test can pass a counting wrapper to prove
+     * each note is scanned once.
+     */
+    internal fun parseItemsBatch(
+        jsonString: String,
+        stripInlineBase64: (String) -> String
+    ): ParsedItemsBatch {
         if (jsonString.isBlank()) return ParsedItemsBatch()
         val root = json.parseToJsonElement(jsonString)
         val elements: List<JsonElement> = when (root) {
@@ -353,7 +364,7 @@ object ZoteroJsonParser {
                     if (parsed != null) attachments.add(parsed) else markParseFailure(key, version)
                 }
                 "note" -> {
-                    val parsed = runCatching { parseNote(key, version, data) }.getOrNull()
+                    val parsed = runCatching { parseNote(key, version, data, stripInlineBase64) }.getOrNull()
                     if (parsed != null) notes.add(parsed) else markParseFailure(key, version)
                 }
                 "annotation" -> {
@@ -542,13 +553,17 @@ object ZoteroJsonParser {
     private fun parseNote(
         key: String,
         version: Long,
-        data: JsonObject
+        data: JsonObject,
+        stripInlineBase64: (String) -> String
     ): NoteEntity {
         val parentItemKey = parseParentKey(data["parentItem"])
         val rawHtml = data.optRawString("note")
-        val plainText = htmlToPlainText(rawHtml)
+        // Strip inline base64 once per note: the stripped HTML feeds plainText and, for an
+        // oversized raw note, the stored HTML as well (previously a huge note was scanned twice).
+        val strippedHtml = stripInlineBase64(rawHtml)
+        val plainText = plainTextOfNoteHtml(strippedHtml)
         val title = extractNoteTitle(plainText)
-        val htmlContent = sanitizeStoredNoteHtml(rawHtml)
+        val htmlContent = sanitizeStoredNoteHtml(rawHtml, strippedHtml)
         val dateAdded = data.optString("dateAdded")
         val dateModified = data.optString("dateModified").ifEmpty { dateAdded }
 
@@ -571,14 +586,16 @@ object ZoteroJsonParser {
      * Bounds stored HTML strictly by UTF-8 byte length ([MAX_STORED_NOTE_HTML_UTF8_BYTES],
      * 1.0 MB) so `htmlContent` + `plainText` (<= 200 KB UTF-8) never exceed 1.2 MB UTF-8 per row.
      */
-    private fun sanitizeStoredNoteHtml(rawHtml: String): String {
+    private fun sanitizeStoredNoteHtml(
+        rawHtml: String,
+        strippedHtml: String
+    ): String {
         if (utf8ByteLength(rawHtml) <= MAX_STORED_NOTE_HTML_UTF8_BYTES) return rawHtml
 
-        val stripped = stripInlineBase64DataUris(rawHtml)
-        var result = if (stripped.length < rawHtml.length) {
-            OVERSIZED_BASE64_NOTICE_HTML + stripped
+        var result = if (strippedHtml.length < rawHtml.length) {
+            OVERSIZED_BASE64_NOTICE_HTML + strippedHtml
         } else {
-            stripped
+            strippedHtml
         }
         if (utf8ByteLength(result) > MAX_STORED_NOTE_HTML_UTF8_BYTES) {
             val noticeBytes = utf8ByteLength(OVERSIZED_NOTE_TRUNCATED_NOTICE_HTML)
@@ -673,10 +690,14 @@ object ZoteroJsonParser {
      * HTML-tag regexes and bounds the result to [MAX_NOTE_PLAIN_TEXT_CHARS] to avoid
      * OOM and CursorWindow overflow on multi-megabyte notes.
      */
-    fun htmlToPlainText(html: String): String {
-        if (html.isBlank()) return ""
+    fun htmlToPlainText(html: String): String =
+        plainTextOfNoteHtml(stripInlineBase64DataUris(html))
 
-        val withoutBase64 = stripInlineBase64DataUris(html)
+    /** [htmlToPlainText] for HTML whose inline base64 was already stripped. */
+    private fun plainTextOfNoteHtml(strippedHtml: String): String {
+        if (strippedHtml.isBlank()) return ""
+
+        val withoutBase64 = strippedHtml
         val scanInput = if (withoutBase64.length > MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS) {
             withoutBase64.substring(0, MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS)
         } else {
