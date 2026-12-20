@@ -834,9 +834,10 @@ class AccountSwitchWiringContractTest {
         val openJob = CoroutineScopeHolder.job()
         fillPointers()
         coordinator.begin(ReaderRequestCoordinator.Kind.OPEN, "ATT1")
-        pointers.activePdfSwitchJob = switchJob
-        pointers.activePrefetchJob = prefetchJob
+        // A switch is a file task like any open: several may be downloading at once.
         pointers.activeOpenAttachmentJobs["ATT2"] = openJob
+        pointers.activeOpenAttachmentJobs["ATT3"] = switchJob
+        pointers.activePrefetchJob = prefetchJob
 
         pointers.resetSelectionAndReaderSession()
 
@@ -848,14 +849,17 @@ class AccountSwitchWiringContractTest {
         assertNull(pointers.prefetchState.value)
         assertNull(pointers.localCopyMismatchPrompt.value)
         assertNull(pointers.lastRequestedFullSync)
-        assertNull(pointers.activePdfSwitchJob)
         assertNull(pointers.activePrefetchJob)
         assertTrue(pointers.activeOpenAttachmentJobs.isEmpty())
         assertTrue("the account switch cancels the prefetch where it stands", prefetchJob.isCancelled)
-        assertTrue(switchJob.isCancelled)
+        assertTrue("the switch's download is stopped with the library", switchJob.isCancelled)
         assertTrue(openJob.isCancelled)
         assertTrue(events.contains("cancel-last-read"))
-        assertTrue(events.contains("cancel-download:ATT1"))
+        assertTrue("the intent's own key is cancelled", events.contains("cancel-download:ATT1"))
+        assertTrue(
+            "every download left in the background is cancelled by its own key",
+            events.contains("cancel-download:ATT2") && events.contains("cancel-download:ATT3")
+        )
         assertEquals(
             "the OneDrive browser hint belongs to the Microsoft sign-in, not the Zotero library",
             "Edge",

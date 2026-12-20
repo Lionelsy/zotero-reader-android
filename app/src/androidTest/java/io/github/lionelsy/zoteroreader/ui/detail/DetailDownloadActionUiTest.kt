@@ -40,13 +40,14 @@ import org.junit.runner.RunWith
 import java.io.File
 
 /**
- * Instrumented checks for the detail pane's PDF download gates:
+ * Instrumented checks for the detail pane's PDF download actions:
  *
- * - while the only PDF is downloading, the top-bar action shows the live percent and takes no
- *   taps; once the state is cached the same action opens the PDF in the reader exactly once;
+ * - while the only PDF is downloading, the top-bar action shows the live percent and a tap asks
+ *   for that PDF (the ViewModel only moves the open intent to the running download); once the
+ *   state is cached the same action opens the PDF in the reader exactly once;
  * - with several PDFs the top bar never guesses a primary target: it opens the picker listing
- *   every filename, the downloading row is disabled while another row still opens its PDF, and
- *   the attachment card below is gated the same way as its picker row.
+ *   every filename, a downloading row takes the same tap as any other row, and the attachment
+ *   card below follows its picker row.
  *
  * The pane is rendered at half density in a tall box so the top bar, the PDF cards and the picker
  * rows all fit one phone-sized test window; dp geometry and font scale stay unchanged.
@@ -134,7 +135,7 @@ class DetailDownloadActionUiTest {
     }
 
     @Test
-    fun aSinglePdfDownloadingShowsProgressTakesNoTapsAndOpensOnceCached() {
+    fun aSinglePdfDownloadingShowsProgressAndATapAsksForThatPdf() {
         val pdf = attachment("ATT_1", "paper.pdf")
         val states = mutableStateOf<Map<String, DownloadState>>(
             mapOf("ATT_1" to DownloadState.Downloading("ATT_1", bytesRead = 25L, totalBytes = 100L))
@@ -145,8 +146,15 @@ class DetailDownloadActionUiTest {
         }
 
         val downloadingLabel = app.getString(R.string.reader_item_detail_downloading_percent, "25")
-        composeRule.onNodeWithText(downloadingLabel).assertIsDisplayed().assertIsNotEnabled()
-        assertEquals("a downloading single-PDF action must not open the reader", 0, opened.size)
+        // A tap while downloading is the request to open this PDF once it is there. It never
+        // restarts the download, so the action stays enabled.
+        composeRule.onNodeWithText(downloadingLabel).assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            "a tap on the downloading action asks for that PDF once",
+            listOf("ATT_1" to listOf("ATT_1")),
+            opened
+        )
 
         composeRule.runOnIdle {
             states.value = mapOf(
@@ -168,14 +176,14 @@ class DetailDownloadActionUiTest {
         composeRule.waitForIdle()
 
         assertEquals(
-            "the cached single PDF opens once with the item's PDF list",
-            listOf("ATT_1" to listOf("ATT_1")),
+            "the cached single PDF opens again from the same action",
+            listOf("ATT_1" to listOf("ATT_1"), "ATT_1" to listOf("ATT_1")),
             opened
         )
     }
 
     @Test
-    fun multiplePdfsListEveryFilenameAndKeepDownloadingPickerRowsAndCardsDisabled() {
+    fun multiplePdfsListEveryFilenameAndLetDownloadingRowsAndCardsAskForTheirPdf() {
         val alpha = attachment("ATT_ALPHA", "alpha.pdf")
         val beta = attachment("ATT_BETA", "beta.pdf")
         val states = mutableStateOf<Map<String, DownloadState>>(
@@ -192,24 +200,43 @@ class DetailDownloadActionUiTest {
             opened += attachment.key to allPdfs.map { it.key }
         }
 
-        // The downloading attachment's card is gated exactly like its picker row.
-        composeRule.onNodeWithText("alpha.pdf").assertIsDisplayed().assertIsNotEnabled()
-        composeRule.onNodeWithText("beta.pdf").assertIsDisplayed().assertIsEnabled()
+        val all = listOf("ATT_ALPHA", "ATT_BETA")
+
+        // The attachment cards follow the same rule as their picker rows: a tap asks for that
+        // PDF, it does not restart the download.
+        composeRule.onNodeWithText("alpha.pdf").assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.onNodeWithText("beta.pdf").assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            "a card asks for its PDF with every candidate listed, downloading or not",
+            listOf("ATT_ALPHA" to all, "ATT_BETA" to all),
+            opened
+        )
 
         val pickerLabel = app.getString(R.string.reader_item_detail_select_pdf, 2)
-        composeRule.onNodeWithText(pickerLabel).assertIsDisplayed().performClick()
-        composeRule.waitForIdle()
-
         val alphaRow = hasText("alpha.pdf") and hasAnyAncestor(isPopup())
         val betaRow = hasText("beta.pdf") and hasAnyAncestor(isPopup())
-        composeRule.onNode(alphaRow).assertIsDisplayed().assertIsNotEnabled()
+
+        composeRule.onNodeWithText(pickerLabel).assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(alphaRow).assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            "the downloading row asks for its PDF too",
+            listOf("ATT_ALPHA" to all),
+            opened.drop(2)
+        )
+        // Picking a row closes the picker, as it always did.
+        composeRule.onNode(hasAnyAncestor(isPopup()) and hasText("alpha.pdf")).assertDoesNotExist()
+
+        composeRule.onNodeWithText(pickerLabel).assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
         composeRule.onNode(betaRow).assertIsDisplayed().assertIsEnabled().performClick()
         composeRule.waitForIdle()
-
         assertEquals(
-            "the enabled picker row opens that PDF with every candidate listed",
-            listOf("ATT_BETA" to listOf("ATT_ALPHA", "ATT_BETA")),
-            opened
+            "so does the other row, from the picker opened again",
+            listOf("ATT_BETA" to all),
+            opened.drop(3)
         )
         composeRule.onNode(hasAnyAncestor(isPopup()) and hasText("beta.pdf")).assertDoesNotExist()
     }

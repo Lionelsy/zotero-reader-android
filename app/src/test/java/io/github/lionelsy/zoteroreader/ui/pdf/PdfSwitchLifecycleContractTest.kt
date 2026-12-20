@@ -6,21 +6,14 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
-import io.github.lionelsy.zoteroreader.data.onedrive.ScopedDownloadCanceller
 import io.github.lionelsy.zoteroreader.domain.DownloadState
-import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.ui.ReaderRequestCoordinator
 import io.github.lionelsy.zoteroreader.ui.ReaderRequestCoordinator.Kind
-import io.github.lionelsy.zoteroreader.ui.cancelOwnedReaderRequestDownload
 import io.github.lionelsy.zoteroreader.ui.clearOwnedPdfSwitchProgress
 import io.github.lionelsy.zoteroreader.ui.localFolderUnavailableMessage
 import io.github.lionelsy.zoteroreader.ui.offlineTruthKeySets
-import io.github.lionelsy.zoteroreader.ui.ownerJobForReaderRequest
 import io.github.lionelsy.zoteroreader.ui.publishOwnedPdfSwitchProgress
 import io.github.lionelsy.zoteroreader.ui.resolvePdfSourceReadiness
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,62 +23,13 @@ import java.io.File
 
 /**
  * Behaviour tests for the PDF switch lifecycle seams the ViewModel and the Compose screens call:
- * switch progress ownership, scoped cancellation of the request's own download, the multi-PDF
- * picker model, manual pair selection, probed PDF-source readiness, local-folder failure copy
- * and the probed offline key set.
+ * switch progress ownership, the multi-PDF picker model, manual pair selection, probed PDF-source
+ * readiness, local-folder failure copy and the probed offline key set. Stopping a download is
+ * `DownloadCancelRefreshTest` (the scoped cancel) and `PdfFileTaskCoordinatorTest` (which task).
  */
 class PdfSwitchLifecycleContractTest {
 
     private val strings = ResourceFileAppStrings()
-
-    private class ScopedCancelService(
-        val events: MutableList<String>
-    ) : OneDriveFileService, ScopedDownloadCanceller {
-        override val downloadStates: StateFlow<Map<String, DownloadState>> =
-            MutableStateFlow(emptyMap())
-
-        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
-            Result.failure(UnsupportedOperationException("not used"))
-
-        override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
-            Result.failure(UnsupportedOperationException("not used"))
-
-        override fun cancelDownload(attachmentKey: String) {
-            events += "cancelDownload:$attachmentKey"
-        }
-
-        override fun cancelOperation(attachmentKey: String, ownerJob: Job): Boolean {
-            events += "cancelOperation:$attachmentKey"
-            return true
-        }
-
-        override fun cancelActiveDownload(attachmentKey: String): Boolean {
-            events += "cancelActiveDownload:$attachmentKey"
-            return true
-        }
-
-        override fun cancelOperationsOwnedBy(ownerJob: Job): Int {
-            events += "cancelOperationsOwnedBy"
-            return 1
-        }
-    }
-
-    private class PlainCancelService(
-        val events: MutableList<String>
-    ) : OneDriveFileService {
-        override val downloadStates: StateFlow<Map<String, DownloadState>> =
-            MutableStateFlow(emptyMap())
-
-        override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
-            Result.failure(UnsupportedOperationException("not used"))
-
-        override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> =
-            Result.failure(UnsupportedOperationException("not used"))
-
-        override fun cancelDownload(attachmentKey: String) {
-            events += "cancelDownload:$attachmentKey"
-        }
-    }
 
     private fun pdfAttachment(
         key: String,
@@ -149,85 +93,6 @@ class PdfSwitchLifecycleContractTest {
         assertFalse(clearOwnedPdfSwitchProgress(coordinator, open) { published += "open-clear" })
         assertEquals(listOf("TARGET", "cleared", "NEW"), published)
         assertEquals(null, coordinator.snapshot().progressTargetKey)
-    }
-
-    @Test
-    fun cancelCancelsOnlyTheRequestsOwnedDownloadAndRefreshesAfterIt() {
-        val scopedEvents = mutableListOf<String>()
-        val scoped = ScopedCancelService(scopedEvents)
-        val refreshEvents = mutableListOf<String>()
-        val openJob = Job()
-        val otherOpenJob = Job()
-        val switchJob = Job()
-        val openJobs = mapOf("OPEN_KEY" to openJob, "OTHER_KEY" to otherOpenJob)
-        val openRequest = ReaderRequestCoordinator.Request(1L, Kind.OPEN, "OPEN_KEY")
-        val switchRequest = ReaderRequestCoordinator.Request(2L, Kind.SWITCH, "SWITCH_KEY")
-
-        cancelOwnedReaderRequestDownload(
-            request = openRequest,
-            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
-            files = scoped,
-            refreshAfterAbort = { job, key ->
-                refreshEvents += "${if (job === openJob) "openJob" else "other"}:$key"
-            }
-        )
-        assertEquals(listOf("cancelOperation:OPEN_KEY"), scopedEvents)
-        assertEquals(listOf("openJob:OPEN_KEY"), refreshEvents)
-
-        scopedEvents.clear()
-        refreshEvents.clear()
-        cancelOwnedReaderRequestDownload(
-            request = switchRequest,
-            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
-            files = scoped,
-            refreshAfterAbort = { job, key ->
-                refreshEvents += "${if (job === switchJob) "switchJob" else "other"}:$key"
-            }
-        )
-        assertEquals(listOf("cancelOperation:SWITCH_KEY"), scopedEvents)
-        assertEquals(listOf("switchJob:SWITCH_KEY"), refreshEvents)
-
-        // With no owner job a scoped service cancels only the active transfer for that key.
-        scopedEvents.clear()
-        refreshEvents.clear()
-        val ownerless = openRequest.copy(attachmentKey = "NO_OWNER")
-        cancelOwnedReaderRequestDownload(
-            request = ownerless,
-            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
-            files = scoped,
-            refreshAfterAbort = { job, key ->
-                refreshEvents += "${if (job == null) "noJob" else "job"}:$key"
-            }
-        )
-        assertEquals(listOf("cancelActiveDownload:NO_OWNER"), scopedEvents)
-        assertEquals(listOf("noJob:NO_OWNER"), refreshEvents)
-        assertFalse(
-            "cancellation must never whole-key cancel the request's attachment",
-            scopedEvents.any { it.startsWith("cancelDownload:") }
-        )
-
-        // A non-scoped service falls back to its whole-key cancel boundary.
-        val plainEvents = mutableListOf<String>()
-        val plain = PlainCancelService(plainEvents)
-        cancelOwnedReaderRequestDownload(
-            request = openRequest,
-            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
-            files = plain,
-            refreshAfterAbort = { _, _ -> }
-        )
-        assertEquals(listOf("cancelDownload:OPEN_KEY"), plainEvents)
-
-        // No active request: nothing is cancelled and no offline refresh is scheduled.
-        scopedEvents.clear()
-        refreshEvents.clear()
-        cancelOwnedReaderRequestDownload(
-            request = null,
-            ownerJobFor = { ownerJobForReaderRequest(it, openJobs, switchJob) },
-            files = scoped,
-            refreshAfterAbort = { job, key -> refreshEvents += "refresh:$key" }
-        )
-        assertTrue(scopedEvents.isEmpty())
-        assertTrue(refreshEvents.isEmpty())
     }
 
     @Test
