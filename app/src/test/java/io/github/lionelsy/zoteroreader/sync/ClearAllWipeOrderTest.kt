@@ -34,6 +34,7 @@ class ClearAllWipeOrderTest {
     /** What each step does besides recording that it ran. */
     private class Steps(
         val stopWriters: suspend () -> Unit = {},
+        val stopTransfers: suspend () -> Unit = {},
         val joinSync: suspend () -> Unit = {},
         val awaitOAuthCallbacks: suspend () -> Unit = {},
         val releaseFolderGrants: suspend () -> Unit = {},
@@ -51,6 +52,7 @@ class ClearAllWipeOrderTest {
 
     private val everything = listOf(
         "stopWriters",
+        "stopTransfers",
         "joinSync",
         "awaitOAuthCallbacks",
         "releaseFolderGrants",
@@ -63,6 +65,10 @@ class ClearAllWipeOrderTest {
     private suspend fun wipe(steps: Steps, run: Run = Run()): Pair<ClearAllWipeOutcome, Run> {
         val calls = run.calls
         val targets = ClearAllWipeTargets(
+            stopTransfers = {
+                calls += "stopTransfers"
+                steps.stopTransfers()
+            },
             joinSync = {
                 calls += "joinSync"
                 steps.joinSync()
@@ -153,7 +159,7 @@ class ClearAllWipeOrderTest {
 
         assertEquals(
             "neither the sign-out nor the credential wipe is reached",
-            everything.take(6),
+            everything.take(7),
             run.calls
         )
         assertEquals("ACCOUNT-A", prefs.zoteroUserId)
@@ -213,15 +219,31 @@ class ClearAllWipeOrderTest {
     }
 
     @Test
+    fun writersStopBeforeTransfers_andTransfersStopBeforeSyncAndAnyWipeWork() = runTest {
+        val (outcome, run) = wipe(Steps())
+        assertEquals(everything, run.calls)
+        assertTrue(outcome.isComplete)
+    }
+
+    @Test
+    fun transfersThatCannotBeStoppedAbortTheWipeBeforeAnySyncOrDataIsTouched() = runTest {
+        val (outcome, run) = wipe(Steps(stopTransfers = { throw IllegalStateException("transfer join failed") }))
+        assertEquals(listOf("stopWriters", "stopTransfers"), run.calls)
+        assertEquals(ClearAllAbort.TRANSFERS, outcome.aborted)
+        assertFalse(outcome.isComplete)
+        assertEquals(listOf("clear_all_stop_transfers"), run.nonFatals)
+    }
+
+    @Test
     fun aSyncOrACallbackThatCannotBeStoppedAbortsTheWipeToo() = runTest {
         val (sync, syncRun) = wipe(Steps(joinSync = { throw IllegalStateException("sync join failed") }))
-        assertEquals(listOf("stopWriters", "joinSync"), syncRun.calls)
+        assertEquals(listOf("stopWriters", "stopTransfers", "joinSync"), syncRun.calls)
         assertEquals(ClearAllAbort.SYNC, sync.aborted)
 
         val (oauth, oauthRun) = wipe(
             Steps(awaitOAuthCallbacks = { throw IllegalStateException("still exchanging") })
         )
-        assertEquals(listOf("stopWriters", "joinSync", "awaitOAuthCallbacks"), oauthRun.calls)
+        assertEquals(listOf("stopWriters", "stopTransfers", "joinSync", "awaitOAuthCallbacks"), oauthRun.calls)
         assertEquals(ClearAllAbort.OAUTH_CALLBACKS, oauth.aborted)
     }
 
@@ -239,7 +261,7 @@ class ClearAllWipeOrderTest {
         assertSame(killed, thrown)
         assertEquals(
             "nothing runs after the wipe is cancelled",
-            everything.take(5),
+            everything.take(6),
             run.calls
         )
         assertTrue("a cancelled wipe is not a failed one", run.nonFatals.isEmpty())

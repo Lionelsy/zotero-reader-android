@@ -55,13 +55,17 @@ internal data class SyncNotificationModel(
 /** What [SyncForegroundService] should do with an incoming intent. */
 internal enum class SyncServiceCommand {
     START,
-    CANCEL
+    CANCEL,
+    CANCEL_TRANSFERS,
+    CANCEL_ALL
 }
 
-/** Routes the service intent action; only the notification's cancel action cancels the run. */
-internal fun resolveSyncServiceCommand(action: String?): SyncServiceCommand =
-    if (action == SyncNotificationModel.ACTION_CANCEL_SYNC) {
-        SyncServiceCommand.CANCEL
-    } else {
-        SyncServiceCommand.START
-    }
+/** Routes the service intent action; only a notification cancel action cancels work. */
+internal fun resolveSyncServiceCommand(action: String?): SyncServiceCommand = when (action) {
+    SyncNotificationModel.ACTION_CANCEL_SYNC -> SyncServiceCommand.CANCEL
+    io.github.lionelsy.zoteroreader.sync.transfer.TransferNotificationModel.ACTION_CANCEL_TRANSFERS ->
+        SyncServiceCommand.CANCEL_TRANSFERS
+    io.github.lionelsy.zoteroreader.sync.transfer.TransferNotificationModel.ACTION_CANCEL_ALL ->
+        SyncServiceCommand.CANCEL_ALL
+    else -> SyncServiceCommand.START
+}

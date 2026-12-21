@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ===== Ongoing work notification (sync + PDF downloads) ===== -->
+    <string name="transfer_notification_title_pdf">Downloading PDFs</string>
+    <string name="transfer_notification_pdf_progress">%1$s / %2$s done · %3$s active · %4$s queued</string>
+    <string name="transfer_notification_pdf_progress_no_active">%1$s / %2$s done · %3$s queued</string>
+    <string name="transfer_notification_action_cancel_download">Cancel downloads</string>
+    <string name="transfer_notification_title_sync_and_pdf">Syncing and downloading</string>
+    <string name="transfer_notification_sync_preparing">Sync: preparing…</string>
+    <string name="transfer_notification_sync_line">Sync: %1$s / %2$s processed</string>
+    <string name="transfer_notification_pdf_line">PDF: %1$s / %2$s done, %3$s queued</string>
+    <string name="transfer_notification_action_cancel_all">Cancel all</string>
+    <string name="transfer_notification_completed_title">Downloads complete</string>
+    <string name="transfer_notification_completed_text">%1$s saved offline, %2$s failed, %3$s skipped</string>
+    <string name="transfer_system_timeout_notice">System time limit reached; downloads stopped and completed progress was kept</string>
+
+    <string name="settings_translation_format_title">Translation PDF format priority</string>
+    <string name="settings_translation_format_mono_first">Single-column first (recommended)</string>
+    <string name="settings_translation_format_dual_first">Dual-language first</string>
+    <string name="settings_translation_format_both">Download both</string>
+
+    <!-- ===== In-app download queue ===== -->
+    <string name="transfer_queue_bar_summary">Downloading %1$s/%2$s · %3$s queued</string>
+    <string name="transfer_queue_bar_failed_summary">%1$s failed · Tap to view or retry</string>
+    <string name="transfer_queue_bar_action_cancel_all">Cancel all</string>
+    <string name="transfer_queue_bar_action_open">Show download queue</string>
+    <string name="transfer_queue_title">Download queue</string>
+    <string name="transfer_queue_empty">No downloads</string>
+    <string name="transfer_queue_action_clear_finished">Clear finished</string>
+    <string name="transfer_queue_action_retry">Retry</string>
+    <string name="transfer_queue_action_cancel">Cancel</string>
+    <string name="transfer_queue_action_close">Close</string>
+    <string name="transfer_item_state_queued">Queued #%1$s</string>
+    <string name="transfer_item_state_running">Downloading</string>
+    <string name="transfer_item_state_succeeded">Done</string>
+    <string name="transfer_item_state_failed">Failed</string>
+    <string name="transfer_item_state_cancelled">Cancelled</string>
+    <string name="transfer_item_state_skipped">Skipped</string>
+    <string name="transfer_batch_label_selected">%1$s selected</string>
+    <string name="transfer_batch_label_collection">Collection: %1$s</string>
+
+    <!-- ===== Settings: optional foreground auto incremental sync ===== -->
+    <string name="settings_auto_sync_title">Incremental sync on return</string>
+    <string name="settings_notification_settings_entry">System notification settings</string>
+    <string name="settings_notification_settings_hint">On Android 13+ if notification permission is off, sync and downloads still continue in the background but show no progress notification</string>
+    <string name="settings_auto_sync_description">Tries only when you open or return to the app and more than 6 hours have passed since the last sync; incremental only, and the first sync still needs a manual run. Failures back off progressively. No scheduled background runs or boot start; on Android 13+ the foreground service still runs with notifications denied, it just doesn\'t show one</string>
+    <string name="settings_download_sync_card_title">Downloads and auto sync</string>
+    <string name="settings_download_sync_card_subtitle">PDF download queue, translation format preference, and incremental sync on return</string>
+    <!-- ===== List batch selection ===== -->
+    <string name="list_batch_action_enter">Batch download translations</string>
+    <string name="list_batch_action_download">Download translations</string>
+    <string name="list_batch_selection_count">%1$s selected</string>
+    <string name="list_batch_action_select_all">Select all visible</string>
+    <string name="list_batch_action_deselect_all">Deselect all</string>
+    <string name="list_batch_action_exit_selection">Exit selection</string>
+    <string name="list_batch_item_long_click">Long press to select</string>
+
+    <!-- ===== Shared batch download confirm card ===== -->
+    <string name="batch_confirm_title">Batch download translated PDFs</string>
+    <string name="batch_confirm_selected_summary">%1$s selected · %2$s papers (%3$s files) to queue</string>
+    <string name="batch_confirm_skipped_summary">%1$s without translation skipped · %2$s ambiguous skipped · %3$s already offline skipped</string>
+    <string name="batch_confirm_summary_no_files">Nothing to download</string>
+    <string name="batch_confirm_updating">Updating download plan…</string>
+    <string name="batch_confirm_scope_title">Download scope</string>
+    <string name="batch_confirm_scope_translations_only">Translations only</string>
+    <string name="batch_confirm_scope_fallback_original">Original if untranslated</string>
+    <string name="batch_confirm_scope_all_pdfs">All PDFs</string>
+    <string name="batch_confirm_format_title">Format priority</string>
+    <string name="batch_confirm_format_mono_first">Single-column first</string>
+    <string name="batch_confirm_format_dual_first">Dual-language first</string>
+    <string name="batch_confirm_format_both">Download both</string>
+    <string name="batch_confirm_format_both_hint">Up to 2 files per paper (single-column + dual-language)</string>
+    <string name="batch_confirm_budget">Estimated new %1$s · cache %2$s / limit %3$s</string>
+    <string name="batch_confirm_budget_unlimited">Estimated new %1$s · cache %2$s · no cache limit</string>
+    <string name="batch_confirm_budget_exceeded">Exceeds available cache space of %1$s; after confirmation only files that fit will be downloaded and the rest skipped</string>
+    <string name="batch_confirm_local_unavailable">%1$s files are not in the local folder and cannot be downloaded offline</string>
+    <string name="batch_confirm_action_cancel">Cancel</string>
+    <string name="batch_confirm_action_start">Start download</string>
+    <string name="batch_confirm_plan_failed">Failed to build download plan: %1$s</string>
+
+    <!-- ===== Translation batch completion summary ===== -->
+    <string name="translation_batch_summary_header">Translation download \"%1$s\": %2$s</string>
+    <string name="translation_batch_summary_success">%1$s papers offline (%2$s files)</string>
+    <string name="translation_batch_summary_evicted">%1$s files evicted by cache limit</string>
+    <string name="translation_batch_summary_failed">%1$s files failed</string>
+    <string name="translation_batch_summary_skipped_no_translation">%1$s papers without translation skipped</string>
+    <string name="translation_batch_summary_skipped_ambiguous">%1$s ambiguous papers skipped</string>
+    <string name="translation_batch_summary_skipped_offline">%1$s already offline papers skipped</string>
+    <string name="translation_batch_summary_skipped_limit">%1$s files skipped over cache limit</string>
+    <string name="translation_batch_summary_skipped_unavailable">%1$s files skipped as unavailable locally</string>
+    <string name="translation_batch_summary_cancelled">%1$s files cancelled</string>
+    <string name="translation_batch_summary_nothing">Nothing to download</string>
+    <string name="translation_batch_summary_separator">"; "</string>
+    <string name="translation_batch_failed_prefix">Translation download failed</string>
+    <string name="translation_batch_cancelled">Translation download canceled</string>
+
+    <!-- ===== Queue sheet ===== -->
+    <string name="transfer_queue_batches_title">Batch downloads</string>
+    <string name="transfer_queue_singles_title">Single downloads</string>
+    <string name="transfer_queue_batch_cancel">Cancel batch</string>
+    <string name="transfer_item_state_running_bytes">Downloading %1$s / %2$s</string>
+    <string name="transfer_item_waiting">Waiting: %1$s</string>
+</resources>

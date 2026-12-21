@@ -160,6 +160,7 @@ import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import io.github.lionelsy.zoteroreader.ui.UpdateCheckUiState
 import io.github.lionelsy.zoteroreader.ui.ZoteroKeyValidationUiState
@@ -419,8 +420,10 @@ fun SettingsScreen(
     // that the action survived, so this is what keeps its buttons from starting a second one.
     configBackupBusy: Boolean = false,
     modifier: Modifier = Modifier,
+    onToggleAutoSync: ((Boolean) -> Unit)? = null,
     onToggleSecureScreen: ((Boolean) -> Unit)? = null,
     onSelectThemeMode: (ThemeMode) -> Unit = {},
+    onSelectTranslationFormatPreference: (TranslationFormatPreference) -> Unit = {},
     initialFocus: SettingsFocus = SettingsFocus.NONE,
     // Called after the requested focus has been applied once. A rebuilt screen receives the same
     // request from the ViewModel and would otherwise scroll and steal focus a second time.
@@ -535,6 +538,7 @@ fun SettingsScreen(
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showClearCredentialsDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
+    var showTranslationFormatDialog by remember { mutableStateOf(false) }
     var pendingSettingsConfirmation by rememberSaveable {
         mutableStateOf<SettingsConfirmationAction?>(null)
     }
@@ -2420,6 +2424,72 @@ fun SettingsScreen(
                 }
 
                 // =============================================================
+                // Section 3.6: Download queue and automatic incremental sync
+                // =============================================================
+                item(key = "section_download_sync") {
+                    SettingsCard(
+                        icon = Icons.Rounded.Sync,
+                        title = stringResource(R.string.settings_download_sync_card_title),
+                        subtitle = stringResource(R.string.settings_download_sync_card_subtitle)
+                    ) {
+                        SettingsSwitchRow(
+                            title = stringResource(R.string.settings_auto_sync_title),
+                            subtitle = stringResource(R.string.settings_auto_sync_description),
+                            checked = settings.autoSyncEnabled,
+                            onCheckedChange = { enabled ->
+                                onToggleAutoSync?.invoke(enabled)
+                            },
+                            enabled = !busy
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        SettingsChoiceRow(
+                            title = stringResource(R.string.settings_translation_format_title),
+                            subtitle = stringResource(
+                                when (settings.translationPdfFormatPreference) {
+                                    TranslationFormatPreference.MONO_FIRST ->
+                                        R.string.settings_translation_format_mono_first
+                                    TranslationFormatPreference.DUAL_FIRST ->
+                                        R.string.settings_translation_format_dual_first
+                                    TranslationFormatPreference.BOTH ->
+                                        R.string.settings_translation_format_both
+                                }
+                            ),
+                            enabled = !busy,
+                            onClick = { showTranslationFormatDialog = true }
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = stringResource(R.string.settings_notification_settings_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant
+                            )
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                TextButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                                    .putExtra(
+                                                        android.provider.Settings.EXTRA_APP_PACKAGE,
+                                                        context.packageName
+                                                    )
+                                            )
+                                        }
+                                    }
+                                ) {
+                                    Text(text = stringResource(R.string.settings_notification_settings_entry))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // =============================================================
                 // Section 4: Privacy policy & unofficial-client disclosure
                 // =============================================================
                 item(key = "section_privacy") {
@@ -2638,6 +2708,56 @@ fun SettingsScreen(
 
     // The system stores the per-app language and recreates the Activity, so each option applies
     // on tap: the dialog closes first and there is nothing left to confirm.
+    if (showTranslationFormatDialog) {
+        AlertDialog(
+            onDismissRequest = { showTranslationFormatDialog = false },
+            title = { Text(stringResource(R.string.settings_translation_format_title)) },
+            text = {
+                Column {
+                    TranslationFormatPreference.entries.forEach { preference ->
+                        val label = when (preference) {
+                            TranslationFormatPreference.MONO_FIRST ->
+                                stringResource(R.string.settings_translation_format_mono_first)
+                            TranslationFormatPreference.DUAL_FIRST ->
+                                stringResource(R.string.settings_translation_format_dual_first)
+                            TranslationFormatPreference.BOTH ->
+                                stringResource(R.string.settings_translation_format_both)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .selectable(
+                                    selected = settings.translationPdfFormatPreference == preference,
+                                    enabled = !busy,
+                                    role = Role.RadioButton,
+                                    onClick = {
+                                        onSelectTranslationFormatPreference(preference)
+                                        showTranslationFormatDialog = false
+                                    }
+                                )
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.translationPdfFormatPreference == preference,
+                                onClick = null,
+                                enabled = !busy
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(text = label, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTranslationFormatDialog = false }) {
+                    Text(text = stringResource(R.string.settings_language_cancel))
+                }
+            }
+        )
+    }
+
     if (showLanguageDialog) {
         AppLanguageDialog(
             selected = selectedAppLanguage,

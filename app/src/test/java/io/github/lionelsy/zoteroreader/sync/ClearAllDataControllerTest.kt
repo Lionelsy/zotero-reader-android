@@ -258,6 +258,41 @@ class ClearAllDataControllerTest {
     }
 
     @Test
+    fun maintenanceBusyRefusesBeforeTheNoteOrWipeAndReleasesNoLease() = runTest {
+        val marker = FakeMarker()
+        var wipes = 0
+        var releaseCalls = 0
+        val controller = ClearAllDataController(
+            scope = this,
+            pending = marker,
+            wipe = {
+                wipes++
+                ClearAllWipeOutcome()
+            },
+            acquireStartLease = { null }
+        )
+        assertEquals(ClearAllStart.BUSY_MAINTENANCE, controller.start())
+        runCurrent()
+        assertEquals(0, wipes)
+        assertTrue("no note is written before the lease is admitted", marker.writes.isEmpty())
+        assertFalse(controller.isRunning.value)
+        assertNull(controller.takeUnreportedOutcome())
+
+        val secondController = ClearAllDataController(
+            scope = this,
+            pending = FakeMarker(),
+            wipe = { ClearAllWipeOutcome() },
+            acquireStartLease = {
+                releaseCalls++
+                { releaseCalls++ }
+            }
+        )
+        assertEquals(ClearAllStart.STARTED, secondController.start())
+        runCurrent()
+        assertEquals("the lease release runs after a completed wipe", 2, releaseCalls)
+    }
+
+    @Test
     fun aNoteThatCannotBeWrittenRefusesTheWipe() = runTest {
         val marker = FakeMarker().apply { writable = false }
         var wipes = 0

@@ -28,4 +28,5 @@
 -keep class io.github.lionelsy.zoteroreader.data.prefs.LegacyMigrationResult { *; }
 -keep class io.github.lionelsy.zoteroreader.data.prefs.LegacySecretMigration { *; }
 -keep class io.github.lionelsy.zoteroreader.data.prefs.SecretWipeResult { *; }
+-keep class io.github.lionelsy.zoteroreader.ui.MainViewModel { *; }
 -keep class io.github.lionelsy.zoteroreader.ui.UiSnackbar { *; }

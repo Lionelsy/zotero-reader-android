@@ -83,6 +83,14 @@ internal class SortOrderState(
         persist(order)
     }
 
+    /**
+     * Applies the value read from preferences once the runtime binding lands, without writing it
+     * back: hydration is not a user choice and must not echo a write during startup.
+     */
+    fun hydrate(order: ItemSortOrder) {
+        _state.value = order
+    }
+
     fun resetForClearAll() {
         _state.value = ItemSortOrder.DATE_ADDED_DESC
     }
