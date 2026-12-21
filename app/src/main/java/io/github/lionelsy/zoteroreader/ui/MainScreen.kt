@@ -57,6 +57,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,8 +72,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.liveRegion
@@ -88,6 +92,7 @@ import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitNotice
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferQueueSnapshot
 import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteLoading
 import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteReader
 import io.github.lionelsy.zoteroreader.ui.detail.ItemDetailPane
@@ -97,6 +102,8 @@ import io.github.lionelsy.zoteroreader.ui.list.labelRes
 import io.github.lionelsy.zoteroreader.ui.list.toDismissal
 import io.github.lionelsy.zoteroreader.ui.list.toUiState
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfOverlayPalettePolicy
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
 import io.github.lionelsy.zoteroreader.ui.reader.EmbeddedPdfReaderScreen
 import io.github.lionelsy.zoteroreader.ui.settings.LocalFolderPickerResult
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
@@ -104,6 +111,9 @@ import io.github.lionelsy.zoteroreader.ui.settings.SettingsScreen
 import io.github.lionelsy.zoteroreader.ui.settings.resolveLocalFolderPickerResult
 import io.github.lionelsy.zoteroreader.ui.sidebar.LibrarySidebar
 import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmCard
+import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmState
+import io.github.lionelsy.zoteroreader.ui.transfer.DockedBottomBarPolicy
+import io.github.lionelsy.zoteroreader.ui.transfer.DockedBarSlot
 import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueBar
 import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueSheet
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
@@ -496,6 +506,14 @@ fun MainScreen(
         ?.toUiState(continueReadingEditionLabel)
         ?.takeIf { ContinueReadingPolicy.isVisible(it, continueReadingDismissal?.toDismissal()) }
     var showQueueSheet by remember { mutableStateOf(false) }
+    // Height of the docked bottom stack (queue bar, confirm card, snackbar), measured on its
+    // inner content column and converted to the list's bottom content inset so the last row can
+    // scroll fully above the bars instead of being covered by them.
+    var dockedBarsHeightPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val listBottomInset = with(density) {
+        DockedBottomBarPolicy.listBottomInsetDp(dockedBarsHeightPx, density.density).dp
+    }
 
     val itemListState = rememberLazyListState()
     val noteListState = rememberLazyListState()
@@ -958,6 +976,7 @@ fun MainScreen(
                 continueReading = if (selectionMode) null else continueReadingUi,
                 onContinueReading = viewModel::openContinueReading,
                 onDismissContinueReading = viewModel::dismissContinueReading,
+                bottomContentInset = listBottomInset,
                 modifier = paneModifier
                     .focusRequester(listPaneFocusRequester)
                     // Focus the pane container itself, not its first focusable child. In the
@@ -1495,34 +1514,18 @@ fun MainScreen(
                 .horizontalSafeDrawingPadding(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            TransferQueueBar(
-                snapshot = transferQueue,
-                onOpen = { showQueueSheet = true },
-                onCancelAll = viewModel::cancelAllTransfers
+            DockedBottomBarsHost(
+                queue = transferQueue,
+                confirmState = batchConfirmState,
+                snackbarHostState = snackbarHostState,
+                onOpenQueue = { showQueueSheet = true },
+                onSelectScope = viewModel::updateBatchConfirmScope,
+                onSelectFormatPreference = viewModel::updateBatchConfirmFormatPreference,
+                onDismissConfirm = viewModel::dismissBatchConfirm,
+                onConfirm = viewModel::confirmBatchDownload,
+                onBarsHeightChanged = { dockedBarsHeightPx = it },
+                modifier = Modifier.fillMaxWidth()
             )
-            batchConfirmState?.let { confirmState ->
-                BatchDownloadConfirmCard(
-                    state = confirmState,
-                    onSelectScope = viewModel::updateBatchConfirmScope,
-                    onSelectFormatPreference = viewModel::updateBatchConfirmFormatPreference,
-                    onDismiss = viewModel::dismissBatchConfirm,
-                    onConfirm = viewModel::confirmBatchDownload,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                )
-            }
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-            ) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    shape = RoundedCornerShape(10.dp),
-                    containerColor = colors.onBackground,
-                    contentColor = colors.background
-                )
-            }
         }
 
         if (showQueueSheet) {
@@ -1545,6 +1548,77 @@ fun MainScreen(
             onRedownload = viewModel::redownloadLocalCopyMismatch,
             onDismiss = viewModel::dismissLocalCopyMismatch
         )
+    }
+}
+
+/**
+ * Docked bottom stack host: queue bar, batch confirm card and snackbar share one column in a
+ * fixed order (queue bar -> confirm card -> snackbar), fill the width with no side margin or
+ * floating shadow, and report their combined measured height so the list can reserve bottom
+ * content padding and never have its last row hidden under the bars.
+ */
+@Composable
+internal fun DockedBottomBarsHost(
+    queue: TransferQueueSnapshot,
+    confirmState: BatchDownloadConfirmState?,
+    snackbarHostState: SnackbarHostState,
+    onOpenQueue: () -> Unit,
+    onSelectScope: (TranslationDownloadScope) -> Unit,
+    onSelectFormatPreference: (TranslationFormatPreference) -> Unit,
+    onDismissConfirm: () -> Unit,
+    onConfirm: () -> Unit,
+    onBarsHeightChanged: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    val snackbarVisible = snackbarHostState.currentSnackbarData != null
+    val slots = DockedBottomBarPolicy.orderedSlots(
+        queueVisible = DockedBottomBarPolicy.queueBarVisible(queue),
+        confirmVisible = DockedBottomBarPolicy.confirmCardVisible(confirmState),
+        snackbarVisible = snackbarVisible
+    )
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .onSizeChanged { onBarsHeightChanged(it.height) }
+        ) {
+            slots.forEach { slot ->
+                when (slot) {
+                    DockedBarSlot.QUEUE_BAR -> TransferQueueBar(
+                        snapshot = queue,
+                        onOpen = onOpenQueue
+                    )
+                    DockedBarSlot.CONFIRM_CARD -> confirmState?.let { confirm ->
+                        BatchDownloadConfirmCard(
+                            state = confirm,
+                            onSelectScope = onSelectScope,
+                            onSelectFormatPreference = onSelectFormatPreference,
+                            onDismiss = onDismissConfirm,
+                            onConfirm = onConfirm,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    DockedBarSlot.SNACKBAR -> SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) { data ->
+                        Snackbar(
+                            snackbarData = data,
+                            shape = RoundedCornerShape(10.dp),
+                            containerColor = colors.onBackground,
+                            contentColor = colors.background,
+                            modifier = Modifier.testTag("docked_snackbar")
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

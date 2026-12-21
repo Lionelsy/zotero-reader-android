@@ -1,6 +1,5 @@
 package io.github.lionelsy.zoteroreader.ui.transfer
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -13,12 +12,12 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -31,6 +30,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -50,10 +50,6 @@ import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 
-/**
- * Slim bottom queue bar shown while PDF transfers are queued or running. "Cancel all" cancels
- * only PDF transfers; it never touches an in-progress sync.
- */
 internal fun localizedTransferWaitReason(
     reason: String?,
     remainingMillis: Long,
@@ -68,11 +64,14 @@ internal fun localizedTransferWaitReason(
     }
 }
 
+/**
+ * Slim docked bottom queue bar shown while PDF transfers are queued or running. The bar only
+ * summarises progress and opens the queue sheet; cancelling every transfer remains in the sheet.
+ */
 @Composable
 fun TransferQueueBar(
     snapshot: TransferQueueSnapshot,
     onOpen: () -> Unit,
-    onCancelAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (!snapshot.hasVisibleEntry) return
@@ -84,13 +83,15 @@ fun TransferQueueBar(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(12.dp),
+            .testTag("transfer_queue_bar"),
         color = colors.surface,
-        border = BorderStroke(1.dp, extended.hairlineDivider),
-        shadowElevation = 4.dp
+        tonalElevation = 0.dp
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(
+                thickness = DockedBottomBarPolicy.TOP_DIVIDER_DP.dp,
+                color = extended.hairlineDivider
+            )
             LinearProgressIndicator(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -101,7 +102,7 @@ fun TransferQueueBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, end = 4.dp),
+                    .padding(start = 16.dp, end = 16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -131,14 +132,6 @@ fun TransferQueueBar(
                         )
                         .padding(vertical = 12.dp)
                 )
-                if (snapshot.hasActiveWork) {
-                    TextButton(
-                        onClick = onCancelAll,
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Text(stringResource(R.string.transfer_queue_bar_action_cancel_all))
-                    }
-                }
             }
         }
     }
@@ -160,10 +153,13 @@ fun TransferQueueSheet(
     onCancelAll: () -> Unit,
     onClearFinished: () -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState
+        sheetState = sheetState,
+        containerColor = colors.surfaceContainerLow,
+        shape = MaterialTheme.shapes.extraLarge
     ) {
         Column(
             modifier = Modifier
@@ -171,6 +167,7 @@ fun TransferQueueSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .verticalScroll(rememberScrollState())
+                .testTag("transfer_queue_sheet")
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -248,7 +245,9 @@ fun TransferQueueSheet(
                 Button(
                     onClick = onCancelAll,
                     enabled = snapshot.hasActiveWork,
-                    modifier = Modifier.heightIn(min = 48.dp)
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("transfer_queue_sheet_cancel_all")
                 ) {
                     Text(stringResource(R.string.transfer_queue_bar_action_cancel_all))
                 }
@@ -276,14 +275,12 @@ private fun BatchQueueHeader(
     onCancel: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp),
-        shape = RoundedCornerShape(10.dp),
-        color = colors.surfaceVariant,
-        border = BorderStroke(1.dp, extended.hairlineDivider)
+        shape = MaterialTheme.shapes.medium,
+        color = colors.surfaceVariant
     ) {
         Row(
             modifier = Modifier
@@ -326,7 +323,6 @@ private fun QueueItemRow(
     onRetry: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -334,9 +330,8 @@ private fun QueueItemRow(
             .padding(start = 8.dp)
     ) {
         Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = colors.surface,
-            border = BorderStroke(1.dp, extended.hairlineDivider)
+            shape = MaterialTheme.shapes.medium,
+            color = colors.surface
         ) {
             Row(
                 modifier = Modifier

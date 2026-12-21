@@ -101,6 +101,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
@@ -206,7 +207,10 @@ fun ItemListPane(
     // on the old layout; the host hides it in multi-select mode by passing null.
     continueReading: ContinueReadingUiState? = null,
     onContinueReading: () -> Unit = {},
-    onDismissContinueReading: () -> Unit = {}
+    onDismissContinueReading: () -> Unit = {},
+    // Bottom inset reserved for the docked transfer bars so the last list row can scroll clear
+    // of them. Only scrollable content padding grows; the viewport itself is not squeezed.
+    bottomContentInset: Dp = 0.dp
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
@@ -352,7 +356,7 @@ fun ItemListPane(
                             .fillMaxWidth()
                             .navigationBarsPadding()
                             .testTag("note_list"),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 10.dp + bottomContentInset),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(
@@ -389,7 +393,7 @@ fun ItemListPane(
                         .fillMaxWidth()
                         .navigationBarsPadding()
                         .testTag("item_list"),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 10.dp + bottomContentInset),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (continueReading != null && !selectionMode) {
