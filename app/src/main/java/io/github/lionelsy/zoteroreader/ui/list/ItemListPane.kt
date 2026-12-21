@@ -82,9 +82,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -92,6 +89,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -352,7 +350,8 @@ fun ItemListPane(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .navigationBarsPadding(),
+                            .navigationBarsPadding()
+                            .testTag("note_list"),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -388,7 +387,8 @@ fun ItemListPane(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .navigationBarsPadding(),
+                        .navigationBarsPadding()
+                        .testTag("item_list"),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -462,7 +462,6 @@ private fun ListTopBar(
     onDownloadSelected: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
     if (selectionMode) {
         SelectionTopBar(
@@ -553,9 +552,8 @@ private fun ListTopBar(
                     .pointerInput(searchFocusRequester) {
                         detectTapGestures { searchFocusRequester.requestFocus() }
                     },
-                shape = RoundedCornerShape(24.dp),
-                color = colors.surfaceVariant.copy(alpha = 0.72f),
-                border = BorderStroke(1.dp, extended.hairlineDivider)
+                shape = CircleShape,
+                color = colors.surfaceVariant
             ) {
                 Row(
                     modifier = Modifier
@@ -1255,7 +1253,7 @@ private fun PaperListCard(
     val isOpen = selected == true && batchSelected == null
     val isSelectedVisual = isOpen || batchSelected == true
     val cardBg = if (isSelectedVisual) extended.selectedCardBackground else colors.surface
-    val cardBorder = if (isSelectedVisual) extended.selectedCardBorder else extended.hairlineDivider
+    val cardShape = MaterialTheme.shapes.large
 
     val interactionModifier = when {
         batchSelected != null -> Modifier.selectable(
@@ -1280,27 +1278,16 @@ private fun PaperListCard(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .testTag("item_card_${item.key}")
+            .clip(cardShape)
             .then(interactionModifier),
-        shape = RoundedCornerShape(12.dp),
+        shape = cardShape,
         color = cardBg,
-        border = BorderStroke(1.dp, cardBorder),
         shadowElevation = 0.dp
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .drawWithContent {
-                    drawContent()
-                    if (isSelectedVisual) {
-                        // Left 3dp Academic Navy indicator bar for selected state (zero Intrinsic measurement)
-                        drawRect(
-                            color = colors.primary,
-                            topLeft = Offset.Zero,
-                            size = Size(3.dp.toPx(), size.height)
-                        )
-                    }
-                }
                 .padding(
                     start = 14.dp,
                     end = 14.dp,
@@ -1405,9 +1392,8 @@ private fun PaperListCard(
                     ) {
                         if (item.hasBilingualDualPdf) {
                             Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = extended.bilingualBadgeBg,
-                                border = BorderStroke(1.dp, extended.bilingualBadgeBorder)
+                                shape = CircleShape,
+                                color = extended.bilingualBadgeBg
                             ) {
                                 Text(
                                     text = stringResource(R.string.sidebar_list_badge_bilingual),
@@ -1457,7 +1443,7 @@ private fun PaperListCard(
                                     Icon(
                                         imageVector = Icons.Rounded.CloudDone,
                                         contentDescription = null,
-                                        tint = extended.cachedBadgeText,
+                                        tint = extended.cachedBadgeIcon,
                                         modifier = Modifier.size(11.dp)
                                     )
                                     Text(
@@ -1495,7 +1481,6 @@ private fun BoundedTagChipRow(
     modifier: Modifier = Modifier
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
     val displayedTags = manualTags.take(3)
     if (displayedTags.isEmpty()) return
 
@@ -1509,9 +1494,8 @@ private fun BoundedTagChipRow(
         content = {
             displayedTags.forEach { tag ->
                 Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = colors.surfaceVariant.copy(alpha = 0.65f),
-                    border = BorderStroke(1.dp, extended.hairlineDivider)
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = colors.surfaceVariant
                 ) {
                     Text(
                         text = tag,

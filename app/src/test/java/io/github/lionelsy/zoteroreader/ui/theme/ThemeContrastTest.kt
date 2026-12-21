@@ -343,6 +343,144 @@ class ThemeContrastTest {
         }
     }
 
+    /**
+     * B+ list cards: status chips keep neutral text on their tinted capsule, the hue only on the
+     * chip background and icon, and the unread dot must read on both card surfaces.
+     */
+    @Test
+    fun bPlusListStatusChipsAndUnreadDotMeetContrastInLightAndDark() {
+        for (theme in themes()) {
+            val scheme = theme.scheme
+            val extended = theme.extended
+            val textPairs = listOf(
+                ContrastPair(
+                    "cachedBadgeText/cachedBadgeBg",
+                    extended.cachedBadgeText.toArgb(),
+                    extended.cachedBadgeBg.toArgb()
+                ),
+                ContrastPair(
+                    "bilingualBadgeText/bilingualBadgeBg",
+                    extended.bilingualBadgeText.toArgb(),
+                    extended.bilingualBadgeBg.toArgb()
+                ),
+                ContrastPair(
+                    "cachedBadgeText/selectedCardBackground",
+                    extended.cachedBadgeText.toArgb(),
+                    extended.selectedCardBackground.toArgb()
+                ),
+                ContrastPair(
+                    "bilingualBadgeText/selectedCardBackground",
+                    extended.bilingualBadgeText.toArgb(),
+                    extended.selectedCardBackground.toArgb()
+                ),
+                ContrastPair(
+                    "queuedBadgeText/queuedBadgeBg",
+                    extended.queuedBadgeText.toArgb(),
+                    extended.queuedBadgeBg.toArgb()
+                ),
+                ContrastPair("onSurface/surfaceVariant", scheme.onSurface.toArgb(), scheme.surfaceVariant.toArgb()),
+                ContrastPair(
+                    "onSurfaceVariant/surfaceVariant",
+                    scheme.onSurfaceVariant.toArgb(),
+                    scheme.surfaceVariant.toArgb()
+                )
+            )
+            for (pair in textPairs) {
+                val ratio = PdfReaderAccessibility.contrastRatio(pair.foregroundArgb, pair.backgroundArgb)
+                assertTrue(
+                    "${theme.name} ${pair.name} must be >= " +
+                        "${PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO}:1, " +
+                        "measured ${"%.2f".format(ratio)}:1",
+                    ratio >= PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO
+                )
+            }
+            val nonTextPairs = listOf(
+                ContrastPair("unreadDot/surface", extended.unreadDot.toArgb(), scheme.surface.toArgb()),
+                ContrastPair(
+                    "unreadDot/selectedCardBackground",
+                    extended.unreadDot.toArgb(),
+                    extended.selectedCardBackground.toArgb()
+                ),
+                ContrastPair(
+                    "cachedBadgeIcon/cachedBadgeBg",
+                    extended.cachedBadgeIcon.toArgb(),
+                    extended.cachedBadgeBg.toArgb()
+                ),
+                ContrastPair(
+                    "bilingualBadgeIcon/bilingualBadgeBg",
+                    extended.bilingualBadgeIcon.toArgb(),
+                    extended.bilingualBadgeBg.toArgb()
+                )
+            )
+            for (pair in nonTextPairs) {
+                val ratio = PdfReaderAccessibility.contrastRatio(pair.foregroundArgb, pair.backgroundArgb)
+                assertTrue(
+                    "${theme.name} ${pair.name} must be >= $MIN_NON_TEXT_CONTRAST_RATIO:1, " +
+                        "measured ${"%.2f".format(ratio)}:1",
+                    ratio >= MIN_NON_TEXT_CONTRAST_RATIO
+                )
+            }
+        }
+    }
+
+    /**
+     * B+ sidebar: selected rows sit on the warm selected tint with primary text/icon, the oat
+     * drawer background carries neutral text, and the tag search field keeps a visible border.
+     */
+    @Test
+    fun bPlusSidebarSelectedRowsAndSearchCapsuleMeetContrastInLightAndDark() {
+        for (theme in themes()) {
+            val scheme = theme.scheme
+            val extended = theme.extended
+            val textPairs = listOf(
+                ContrastPair(
+                    "primary/selectedCardBackground",
+                    scheme.primary.toArgb(),
+                    extended.selectedCardBackground.toArgb()
+                ),
+                ContrastPair("onSurface/background", scheme.onSurface.toArgb(), scheme.background.toArgb()),
+                ContrastPair(
+                    "onSurfaceVariant/background",
+                    scheme.onSurfaceVariant.toArgb(),
+                    scheme.background.toArgb()
+                ),
+                ContrastPair("primary/surface", scheme.primary.toArgb(), scheme.surface.toArgb()),
+                ContrastPair("onSurface/surface", scheme.onSurface.toArgb(), scheme.surface.toArgb()),
+                ContrastPair(
+                    "onSurfaceVariant/surfaceVariant",
+                    scheme.onSurfaceVariant.toArgb(),
+                    scheme.surfaceVariant.toArgb()
+                )
+            )
+            for (pair in textPairs) {
+                val ratio = PdfReaderAccessibility.contrastRatio(pair.foregroundArgb, pair.backgroundArgb)
+                assertTrue(
+                    "${theme.name} ${pair.name} must be >= " +
+                        "${PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO}:1, " +
+                        "measured ${"%.2f".format(ratio)}:1",
+                    ratio >= PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO
+                )
+            }
+            val nonTextPairs = listOf(
+                ContrastPair("unreadDot/background", extended.unreadDot.toArgb(), scheme.background.toArgb()),
+                ContrastPair("inputBorder/surface", extended.inputBorder.toArgb(), scheme.surface.toArgb()),
+                ContrastPair(
+                    "inputBorder/surfaceContainerLow",
+                    extended.inputBorder.toArgb(),
+                    scheme.surfaceContainerLow.toArgb()
+                )
+            )
+            for (pair in nonTextPairs) {
+                val ratio = PdfReaderAccessibility.contrastRatio(pair.foregroundArgb, pair.backgroundArgb)
+                assertTrue(
+                    "${theme.name} ${pair.name} must be >= $MIN_NON_TEXT_CONTRAST_RATIO:1, " +
+                        "measured ${"%.2f".format(ratio)}:1",
+                    ratio >= MIN_NON_TEXT_CONTRAST_RATIO
+                )
+            }
+        }
+    }
+
     private companion object {
         /** WCAG 1.4.11 non-text contrast for control boundaries and focus indicators. */
         const val MIN_NON_TEXT_CONTRAST_RATIO = 3.0

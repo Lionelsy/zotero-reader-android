@@ -901,6 +901,7 @@ private fun DetailTopBar(
             modifier = Modifier
                 .clip(CircleShape)
                 .heightIn(min = 48.dp)
+                .testTag("detail_read_toggle")
                 .clickable(onClick = onToggleReadStatus)
         ) {
             Row(
@@ -942,6 +943,7 @@ private fun DetailTopBar(
                     modifier = Modifier
                         .clip(CircleShape)
                         .heightIn(min = 48.dp)
+                        .testTag("detail_pdf_action")
                         .clickable { onQuickReadPdf(onlyPdf) }
                 ) {
                     Row(
@@ -1027,6 +1029,7 @@ private fun DetailTopBar(
                         modifier = Modifier
                             .clip(CircleShape)
                             .heightIn(min = 48.dp)
+                            .testTag("detail_pdf_action")
                             .clickable { pdfPickerExpanded = true }
                     ) {
                         Row(

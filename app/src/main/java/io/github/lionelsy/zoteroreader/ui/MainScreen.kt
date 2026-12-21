@@ -1184,7 +1184,7 @@ fun MainScreen(
                         drawerContent = {
                             ModalDrawerSheet(
                                 drawerShape = RectangleShape,
-                                drawerContainerColor = colors.surfaceContainerLow,
+                                drawerContainerColor = colors.background,
                                 modifier = Modifier.width(
                                     drawerWidthDp(maxWidth.value.roundToInt()).dp
                                 )
@@ -1230,7 +1230,7 @@ fun MainScreen(
                         drawerContent = {
                             ModalDrawerSheet(
                                 drawerShape = RectangleShape,
-                                drawerContainerColor = colors.surfaceContainerLow,
+                                drawerContainerColor = colors.background,
                                 modifier = Modifier.width(
                                     drawerWidthDp(maxWidth.value.roundToInt()).dp
                                 )

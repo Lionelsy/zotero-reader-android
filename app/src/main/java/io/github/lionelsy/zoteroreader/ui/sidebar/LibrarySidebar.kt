@@ -32,7 +32,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
@@ -142,7 +141,7 @@ fun LibrarySidebar(
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .background(colors.surfaceContainerLow)
+            .background(colors.background)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
@@ -210,7 +209,6 @@ fun LibrarySidebar(
                     label = stringResource(R.string.sidebar_library_nav_cached_offline),
                     count = counts.cached,
                     selected = activeFilter == NavigationFilter.CachedOffline,
-                    accentColor = colors.secondary,
                     onClick = { onSelectFilter(NavigationFilter.CachedOffline) }
                 )
             }
@@ -387,7 +385,7 @@ private fun StickySectionHeader(content: @Composable ColumnScope.() -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceContainerLow),
+            .background(MaterialTheme.colorScheme.background),
         content = content
     )
 }
@@ -415,9 +413,8 @@ private fun SidebarHeader(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Surface(
-            shape = RoundedCornerShape(10.dp),
+            shape = MaterialTheme.shapes.medium,
             color = colors.primaryContainer,
-            border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.18f)),
             modifier = Modifier.size(34.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
@@ -486,7 +483,7 @@ private fun SidebarSectionLabel(
 ) {
     Text(
         text = title,
-        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         // Section labels are the sidebar's navigation headings: TalkBack can jump between them.
         modifier = modifier.semantics { heading() }
@@ -499,20 +496,20 @@ private fun QuickViewRow(
     label: String,
     count: Int,
     selected: Boolean,
-    accentColor: Color = MaterialTheme.colorScheme.primary,
     onClick: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val containerColor = if (selected) colors.primaryContainer.copy(alpha = 0.85f) else Color.Transparent
+    val extended = ZoteroStudyTheme.extendedColors
+    val containerColor = if (selected) extended.selectedCardBackground else Color.Transparent
     val contentColor = if (selected) colors.primary else colors.onSurface
-    val iconColor = if (selected) colors.primary else accentColor.takeIf { it != colors.primary } ?: colors.onSurfaceVariant
+    val iconColor = if (selected) colors.primary else colors.onSurfaceVariant
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             // 48dp minimum height keeps the row at the minimum touch target at 100% text.
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(MaterialTheme.shapes.medium)
             .background(containerColor)
             // A tab, not a button: the row is one of several mutually exclusive views and TalkBack
             // must read "selected" for the active one.
@@ -567,13 +564,13 @@ private fun CollectionTreeRow(
         label = "collection_arrow"
     )
 
-    val containerColor = if (selected) colors.primaryContainer.copy(alpha = 0.82f) else Color.Transparent
+    val containerColor = if (selected) extended.selectedCardBackground else Color.Transparent
     val clampedDepth = node.depth.coerceAtMost(5)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(MaterialTheme.shapes.medium)
             .background(containerColor)
             // The row is the collection's tab; the chevron and the prefetch button inside it stay
             // separately clickable and keep their own nodes.
@@ -605,7 +602,7 @@ private fun CollectionTreeRow(
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(MaterialTheme.shapes.medium)
                     .clickable(onClick = onToggleExpand),
                 contentAlignment = Alignment.Center
             ) {
@@ -670,7 +667,7 @@ private fun CollectionTreeRow(
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(MaterialTheme.shapes.medium)
                 .clickable(onClick = onPrefetchClick),
             contentAlignment = Alignment.Center
         ) {
@@ -701,7 +698,7 @@ private fun TagModeSegmentedPill(
     val extended = ZoteroStudyTheme.extendedColors
 
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = MaterialTheme.shapes.medium,
         color = colors.surfaceVariant,
         border = BorderStroke(1.dp, extended.hairlineDivider)
     ) {
@@ -737,7 +734,7 @@ private fun TagModeSegment(
             // TalkBack.
             .heightIn(min = 48.dp)
             .widthIn(min = 48.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(MaterialTheme.shapes.medium)
             .background(if (selected) colors.surface else Color.Transparent)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 5.dp),
@@ -764,7 +761,7 @@ private fun TagFilterInput(
 
     Surface(
         modifier = modifier.heightIn(min = 48.dp),
-        shape = RoundedCornerShape(9.dp),
+        shape = MaterialTheme.shapes.medium,
         color = colors.surface,
         border = BorderStroke(1.dp, extended.hairlineDivider)
     ) {
@@ -830,13 +827,14 @@ private fun TagBrowserRow(
     onClick: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val containerColor = if (selected) colors.primaryContainer.copy(alpha = 0.82f) else Color.Transparent
+    val extended = ZoteroStudyTheme.extendedColors
+    val containerColor = if (selected) extended.selectedCardBackground else Color.Transparent
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(MaterialTheme.shapes.medium)
             .background(containerColor)
             // One tag view at a time, so the active tag is a selected tab; the name and the count
             // stay merged into this row's single announcement.
@@ -847,11 +845,7 @@ private fun TagBrowserRow(
         Icon(
             imageVector = Icons.Rounded.Tag,
             contentDescription = null,
-            tint = when {
-                selected -> colors.primary
-                tagItem.isAutomatic -> colors.onSurfaceVariant
-                else -> colors.primary.copy(alpha = 0.85f)
-            },
+            tint = if (selected) colors.primary else colors.onSurfaceVariant,
             modifier = Modifier.size(14.dp)
         )
         Spacer(modifier = Modifier.width(7.dp))
@@ -860,13 +854,7 @@ private fun TagBrowserRow(
             style = MaterialTheme.typography.bodySmall.copy(
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
             ),
-            color = if (selected) {
-                colors.primary
-            } else if (tagItem.isAutomatic) {
-                colors.onSurfaceVariant
-            } else {
-                colors.onSurface
-            },
+            color = if (selected) colors.primary else colors.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
