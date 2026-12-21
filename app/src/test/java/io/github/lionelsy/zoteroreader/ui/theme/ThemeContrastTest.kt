@@ -256,6 +256,9 @@ class ThemeContrastTest {
                     extended.queuedBadgeBg.toArgb()
                 ),
                 ContrastPair("onPrimaryContainer/primaryContainer", scheme.onPrimaryContainer.toArgb(), scheme.primaryContainer.toArgb()),
+                // The continue-reading card: its label and meta line sit on the primary container.
+                ContrastPair("primary/primaryContainer", scheme.primary.toArgb(), scheme.primaryContainer.toArgb()),
+                ContrastPair("onSurfaceVariant/primaryContainer", scheme.onSurfaceVariant.toArgb(), scheme.primaryContainer.toArgb()),
                 ContrastPair(
                     "onSecondaryContainer/secondaryContainer",
                     scheme.onSecondaryContainer.toArgb(),

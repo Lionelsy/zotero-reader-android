@@ -1,7 +1,6 @@
 package io.github.lionelsy.zoteroreader.ui.detail
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -394,8 +393,8 @@ fun ItemDetailPane(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = colors.primaryContainer.copy(alpha = 0.72f)
+                                shape = CircleShape,
+                                color = colors.primaryContainer
                             ) {
                                 Text(
                                     text = formatItemTypeLabel(
@@ -403,15 +402,14 @@ fun ItemDetailPane(
                                         rememberAppStrings()
                                     ),
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.primary,
+                                    color = colors.onPrimaryContainer,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
                             if (item.citationKey.isNotBlank()) {
                                 Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = colors.surfaceVariant,
-                                    border = BorderStroke(1.dp, extended.hairlineDivider)
+                                    shape = CircleShape,
+                                    color = colors.surfaceContainerHigh
                                 ) {
                                     Text(
                                         text = "@${item.citationKey}",
@@ -429,7 +427,7 @@ fun ItemDetailPane(
                             text = item.title.ifBlank {
                                 stringResource(R.string.reader_item_detail_untitled_item)
                             },
-                            style = MaterialTheme.typography.headlineMedium,
+                            style = MaterialTheme.typography.headlineLarge,
                             color = colors.onBackground
                         )
 
@@ -462,7 +460,7 @@ fun ItemDetailPane(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = colors.primary,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(MaterialTheme.shapes.small)
                                         .heightIn(min = 48.dp)
                                         .clickable { authorsExpanded = !authorsExpanded }
                                         .padding(vertical = 2.dp)
@@ -489,11 +487,10 @@ fun ItemDetailPane(
                                 ) {
                                     collections.forEach { collection ->
                                         Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = colors.surface,
-                                            border = BorderStroke(1.dp, extended.hairlineDivider),
+                                            shape = CircleShape,
+                                            color = colors.primaryContainer,
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
+                                                .clip(CircleShape)
                                                 .heightIn(min = 48.dp)
                                                 .clickable { onSelectCollection(collection) }
                                         ) {
@@ -511,7 +508,7 @@ fun ItemDetailPane(
                                                 Text(
                                                     text = collection.name,
                                                     style = MaterialTheme.typography.labelMedium,
-                                                    color = colors.onSurface
+                                                    color = colors.onPrimaryContainer
                                                 )
                                             }
                                         }
@@ -543,10 +540,10 @@ fun ItemDetailPane(
                                     }
                                     if (autoTags.isNotEmpty()) {
                                         Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = colors.surfaceVariant.copy(alpha = 0.65f),
+                                            shape = CircleShape,
+                                            color = colors.surfaceContainerHigh,
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
+                                                .clip(CircleShape)
                                                 .heightIn(min = 48.dp)
                                                 .clickable { autoTagsExpanded = !autoTagsExpanded }
                                         ) {
@@ -899,14 +896,10 @@ private fun DetailTopBar(
     // Read / Unread Toggle Pill
     val readToggle: @Composable () -> Unit = {
         Surface(
-            shape = RoundedCornerShape(9.dp),
-            color = if (item.isRead) colors.surfaceVariant else colors.primaryContainer.copy(alpha = 0.72f),
-            border = BorderStroke(
-                1.dp,
-                if (item.isRead) extended.hairlineDivider else colors.primary.copy(alpha = 0.25f)
-            ),
+            shape = CircleShape,
+            color = if (item.isRead) colors.surfaceContainerHigh else colors.primaryContainer,
             modifier = Modifier
-                .clip(RoundedCornerShape(9.dp))
+                .clip(CircleShape)
                 .heightIn(min = 48.dp)
                 .clickable(onClick = onToggleReadStatus)
         ) {
@@ -918,7 +911,7 @@ private fun DetailTopBar(
                 Icon(
                     imageVector = if (item.isRead) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                     contentDescription = null,
-                    tint = if (item.isRead) colors.onSurfaceVariant else colors.primary,
+                    tint = if (item.isRead) colors.onSurfaceVariant else colors.onPrimaryContainer,
                     modifier = Modifier.size(15.dp)
                 )
                 Text(
@@ -928,7 +921,7 @@ private fun DetailTopBar(
                         stringResource(R.string.reader_item_detail_mark_read)
                     },
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (item.isRead) colors.onSurfaceVariant else colors.primary
+                    color = if (item.isRead) colors.onSurfaceVariant else colors.onPrimaryContainer
                 )
             }
         }
@@ -944,10 +937,10 @@ private fun DetailTopBar(
                 // is reading another paper by then, it stays a cached copy until asked for).
                 val onlyDownload = downloadStates[onlyPdf.key] as? DownloadState.Downloading
                 Surface(
-                    shape = RoundedCornerShape(9.dp),
+                    shape = CircleShape,
                     color = colors.primary,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(CircleShape)
                         .heightIn(min = 48.dp)
                         .clickable { onQuickReadPdf(onlyPdf) }
                 ) {
@@ -1029,10 +1022,10 @@ private fun DetailTopBar(
                 // of every real filename with current/downloading/failed/last-page state.
                 Box {
                     Surface(
-                        shape = RoundedCornerShape(9.dp),
+                        shape = CircleShape,
                         color = colors.primary,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(CircleShape)
                             .heightIn(min = 48.dp)
                             .clickable { pdfPickerExpanded = true }
                     ) {
@@ -1199,7 +1192,6 @@ private fun MetadataSummaryCard(
     onOpenUrl: (String) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
 
     val year = item.year.ifBlank { Regex("""\b(19|20)\d{2}\b""").find(item.date)?.value.orEmpty() }
     val issueDetail = buildString {
@@ -1224,15 +1216,14 @@ private fun MetadataSummaryCard(
     if (!hasAnyMeta) return
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = colors.surface,
-        border = BorderStroke(1.dp, extended.hairlineDivider)
+        shape = MaterialTheme.shapes.large,
+        color = colors.surface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (item.publicationTitle.isNotBlank() || year.isNotBlank()) {
                 val venueText = listOfNotNull(
@@ -1319,7 +1310,7 @@ private fun MetaLinkRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(6.dp))
+            .clip(MaterialTheme.shapes.small)
             .heightIn(min = 48.dp)
             .clickable(onClick = onClick),
         verticalAlignment = Alignment.CenterVertically
@@ -1362,14 +1353,12 @@ private fun TagChip(
     onClick: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
 
     Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = if (isAutomatic) colors.surfaceVariant.copy(alpha = 0.5f) else colors.surface,
-        border = BorderStroke(1.dp, extended.hairlineDivider),
+        shape = CircleShape,
+        color = if (isAutomatic) colors.surfaceContainerHighest else colors.surfaceContainerLow,
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(CircleShape)
             .heightIn(min = 48.dp)
             .clickable(onClick = onClick)
     ) {
@@ -1381,7 +1370,7 @@ private fun TagChip(
             Icon(
                 imageVector = Icons.Rounded.Tag,
                 contentDescription = null,
-                tint = if (isAutomatic) colors.onSurfaceVariant.copy(alpha = 0.6f) else colors.primary.copy(alpha = 0.8f),
+                tint = if (isAutomatic) colors.onSurfaceVariant else colors.primary,
                 modifier = Modifier.size(12.dp)
             )
             Text(
@@ -1415,7 +1404,6 @@ private fun PdfAttachmentsSection(
     returnFocusAttachmentRequester: FocusRequester? = null
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
     val displayNames = remember(pdfAttachments, strings) {
         pdfDisplayNames(pdfAttachments, strings)
@@ -1444,9 +1432,8 @@ private fun PdfAttachmentsSection(
 
         if (!isOneDriveReady && hasUncachedPdf) {
             Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = MaterialTheme.shapes.medium,
                 color = colors.surfaceContainerLow,
-                border = BorderStroke(1.dp, extended.hairlineDivider),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -1470,17 +1457,17 @@ private fun PdfAttachmentsSection(
                     )
                     if (onOpenSettings != null) {
                         Surface(
-                            shape = RoundedCornerShape(7.dp),
-                            color = colors.primaryContainer.copy(alpha = 0.85f),
+                            shape = CircleShape,
+                            color = colors.primaryContainer,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(7.dp))
+                                .clip(CircleShape)
                                 .heightIn(min = 48.dp)
                                 .clickable(onClick = onOpenSettings)
                         ) {
                             Text(
                                 text = stringResource(R.string.reader_item_detail_pdf_go_to_settings),
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.primary,
+                                color = colors.onPrimaryContainer,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }
@@ -1491,9 +1478,8 @@ private fun PdfAttachmentsSection(
 
         if (pdfAttachments.isEmpty()) {
             Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = colors.surfaceContainerLow,
-                border = BorderStroke(1.dp, extended.hairlineDivider)
+                shape = MaterialTheme.shapes.medium,
+                color = colors.surfaceContainerLow
             ) {
                 Text(
                     text = stringResource(R.string.reader_item_detail_no_pdf),
@@ -1584,22 +1570,14 @@ private fun PdfAttachmentCard(
     val isTranslationSide = bilingualPair?.bilingualAttachmentKey == attachment.key
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.large,
         color = colors.surface,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isBilingualPdf(attachment)) {
-                extended.bilingualBadgeBorder
-            } else {
-                extended.hairlineDivider
-            }
-        ),
         modifier = Modifier
             .fillMaxWidth()
             .then(
                 if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier
             )
-            .clip(RoundedCornerShape(12.dp))
+            .clip(MaterialTheme.shapes.large)
             // Tapping a card whose PDF is downloading moves the open intent to that download
             // instead of restarting it; the cancel button in the progress row is the only way to
             // stop it.
@@ -1616,7 +1594,7 @@ private fun PdfAttachmentCard(
             ) {
                 // Leading Edition Icon
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = MaterialTheme.shapes.small,
                     color = if (isBilingualPdf(attachment)) extended.bilingualBadgeBg else colors.primaryContainer,
                     modifier = Modifier.size(40.dp)
                 ) {
@@ -1624,7 +1602,8 @@ private fun PdfAttachmentCard(
                         Icon(
                             imageVector = if (isBilingualPdf(attachment)) Icons.Rounded.Translate else Icons.Rounded.PictureAsPdf,
                             contentDescription = null,
-                            tint = if (isBilingualPdf(attachment)) extended.bilingualBadgeText else colors.primary,
+                            // The edition hue lives on the icon and the chip; text stays neutral.
+                            tint = if (isBilingualPdf(attachment)) extended.bilingualBadgeIcon else colors.onPrimaryContainer,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -1638,8 +1617,8 @@ private fun PdfAttachmentCard(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = if (isBilingualPdf(attachment)) extended.bilingualBadgeBg else colors.primaryContainer.copy(alpha = 0.72f)
+                            shape = CircleShape,
+                            color = if (isBilingualPdf(attachment)) extended.bilingualBadgeBg else colors.primaryContainer
                         ) {
                             Text(
                                 text = if (isBilingualPdf(attachment)) {
@@ -1648,7 +1627,7 @@ private fun PdfAttachmentCard(
                                     UiTerms.PDF_NEUTRAL
                                 },
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (isBilingualPdf(attachment)) extended.bilingualBadgeText else colors.primary,
+                                color = if (isBilingualPdf(attachment)) extended.bilingualBadgeText else colors.onPrimaryContainer,
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
@@ -1661,7 +1640,7 @@ private fun PdfAttachmentCard(
                         // between.
                         if (pairSide != null) {
                             Surface(
-                                shape = RoundedCornerShape(6.dp),
+                                shape = CircleShape,
                                 color = when (pairSide) {
                                     PdfPairSide.TRANSLATION -> extended.bilingualBadgeBg
                                     PdfPairSide.ORIGINAL -> colors.surfaceVariant
@@ -1698,7 +1677,7 @@ private fun PdfAttachmentCard(
                                 Icon(
                                     imageVector = Icons.Rounded.CloudDone,
                                     contentDescription = null,
-                                    tint = extended.cachedBadgeText,
+                                    tint = extended.cachedBadgeIcon,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Text(
@@ -2012,7 +1991,7 @@ private fun PdfAttachmentCard(
                                     // the cancel action is also the only way out of a slow/failed
                                     // download, so it must stay easy to hit.
                                     .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-                                    .clip(RoundedCornerShape(6.dp))
+                                    .clip(MaterialTheme.shapes.extraSmall)
                                     .clickable(onClick = onCancelDownload)
                                     .semantics {
                                         contentDescription = cancelDownloadDescription
@@ -2044,8 +2023,8 @@ private fun PdfAttachmentCard(
                 val failed = downloadState as? DownloadState.Failed
                 if (failed != null) {
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = colors.errorContainer.copy(alpha = 0.6f),
+                        shape = MaterialTheme.shapes.small,
+                        color = colors.errorContainer,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 10.dp)
@@ -2069,7 +2048,7 @@ private fun PdfAttachmentCard(
                                     failed.message
                                 ),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = colors.onErrorContainer.copy(alpha = 0.8f)
+                                color = colors.onErrorContainer
                                 // Deliberately uncapped: the longest English failure
                                 // (data_onedrive_auth_scope_too_broad, 310 characters) puts its
                                 // recovery advice in the last sentence, and a two-line cap dropped
@@ -2102,9 +2081,8 @@ private fun AbstractSectionCard(
     val extended = ZoteroStudyTheme.extendedColors
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = colors.surface,
-        border = BorderStroke(1.dp, extended.hairlineDivider)
+        shape = MaterialTheme.shapes.large,
+        color = colors.surface
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -2183,9 +2161,8 @@ private fun EmbeddedNoteCard(
     }
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.large,
         color = colors.surface,
-        border = BorderStroke(1.dp, extended.hairlineDivider),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -2231,12 +2208,12 @@ private fun EmbeddedNoteCard(
                 ) {
                     // Expand / Collapse inline WebView toggle
                     Surface(
-                        shape = RoundedCornerShape(7.dp),
-                        color = colors.surfaceVariant.copy(alpha = 0.7f),
+                        shape = CircleShape,
+                        color = colors.surfaceContainerHigh,
                         modifier = Modifier
                             // 40dp measured under the 48dp accessibility layout target.
                             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(CircleShape)
                             .clickable(onClick = onToggleExpanded)
                             .semantics { role = Role.Button }
                     ) {
@@ -2258,8 +2235,8 @@ private fun EmbeddedNoteCard(
 
                     // Full-screen Book Reading Button
                     Surface(
-                        shape = RoundedCornerShape(7.dp),
-                        color = colors.primaryContainer.copy(alpha = 0.8f),
+                        shape = CircleShape,
+                        color = colors.primaryContainer,
                         modifier = Modifier
                             .then(
                                 if (focusRequester != null) {
@@ -2270,7 +2247,7 @@ private fun EmbeddedNoteCard(
                             )
                             // 40dp measured under the 48dp accessibility layout target.
                             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(CircleShape)
                             .clickable(onClick = onOpenFullScreen)
                             .semantics { role = Role.Button }
                     ) {
@@ -2418,15 +2395,14 @@ private fun AnnotationCard(
     }
 
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = MaterialTheme.shapes.medium,
         color = extended.quoteTint,
-        border = BorderStroke(1.dp, extended.hairlineDivider),
         modifier = Modifier
             .fillMaxWidth()
             .then(
                 if (onOpenAtPage != null) {
                     Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(MaterialTheme.shapes.medium)
                         .clickable(onClick = onOpenAtPage)
                 } else {
                     Modifier
@@ -2459,9 +2435,8 @@ private fun AnnotationCard(
                 )
                 if (pageHint != null) {
                     Surface(
-                        shape = RoundedCornerShape(5.dp),
-                        color = colors.surface,
-                        border = BorderStroke(1.dp, extended.hairlineDivider)
+                        shape = CircleShape,
+                        color = colors.surface
                     ) {
                         Text(
                             text = pageHint,
@@ -2721,26 +2696,24 @@ private fun DetailJumpChip(
     onClick: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
     Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = colors.surface,
-        border = BorderStroke(1.dp, extended.hairlineDivider),
+        shape = CircleShape,
+        color = colors.surfaceContainerHigh,
         modifier = Modifier
             // Section-anchor chips include "笔记 N"; 40dp was below the accessibility target.
             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(CircleShape)
             .clickable(onClick = onClick)
             .semantics { role = Role.Button }
     ) {
         Box(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = colors.primary
+                color = colors.onSurface
             )
         }
     }
@@ -2809,9 +2782,8 @@ fun EmptyDetailPane(
             verticalArrangement = Arrangement.Center
         ) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = MaterialTheme.shapes.large,
                 color = colors.surfaceContainerLow,
-                border = BorderStroke(1.dp, ZoteroStudyTheme.extendedColors.hairlineDivider),
                 modifier = Modifier
                     .size(56.dp)
                     .testTag(DETAIL_EMPTY_PANE_CONTENT_TEST_TAG)

@@ -138,6 +138,12 @@
     <string name="reader_pdf_viewer_annotation_owner">From %1$s</string>
 
 
+    <!-- The list-top continue-reading card -->
+    <string name="reader_continue_reading_label">Continue reading</string>
+    <string name="reader_continue_reading_dismiss">Dismiss continue reading</string>
+    <string name="reader_continue_reading_page_of_total">Page %1$s of %2$s</string>
+    <string name="reader_continue_reading_page">Page %1$s</string>
+
 
     <!-- Reading comfort: paper tint, keep screen on, double-tap smart fit -->
     <string name="reader_pdf_viewer_paper_tint">Paper tint</string>

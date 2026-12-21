@@ -135,6 +135,12 @@
     <string name="reader_pdf_viewer_annotation_owner">来自 %1$s</string>
 
 
+    <!-- 列表顶部“继续阅读”卡片 -->
+    <string name="reader_continue_reading_label">继续阅读</string>
+    <string name="reader_continue_reading_dismiss">收起继续阅读</string>
+    <string name="reader_continue_reading_page_of_total">第 %1$s / %2$s 页</string>
+    <string name="reader_continue_reading_page">第 %1$s 页</string>
+
 
     <!-- 阅读舒适度：纸色、屏幕常亮、双击智能适宽 -->
     <string name="reader_pdf_viewer_paper_tint">纸色</string>
