@@ -7,7 +7,10 @@ import android.util.DisplayMetrics
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.runtime.Composable
@@ -1099,6 +1102,13 @@ private fun SettingsContent(
                 modifier = Modifier
                     .requiredWidth(width)
                     .requiredHeight(1000.dp)
+                    // The host is sized in pixels at the composition's density, so the soft
+                    // keyboard's raw pixel inset would reach the settings list through its
+                    // imePadding() and shrink the viewport to a sliver while text is typed,
+                    // on platform frames the test clock does not control. The keyboard is not
+                    // what this file measures, so the host consumes that inset and the list
+                    // keeps the host's own height for every test.
+                    .consumeWindowInsets(WindowInsets.ime)
             ) {
                 SettingsScreen(
                     settings = settings,
