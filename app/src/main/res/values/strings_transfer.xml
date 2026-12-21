@@ -44,6 +44,8 @@
     <string name="settings_notification_settings_entry">系统通知设置</string>
     <string name="settings_notification_settings_hint">Android 13 及以上若关闭通知权限，同步与下载仍会在后台继续，但不会显示进度通知</string>
     <string name="settings_auto_sync_description">仅在你打开或回到应用、且距上次同步已超过 6 小时时尝试；只做增量，首次同步仍需手动完成。失败会逐步退避；不会定时后台运行或开机自启；Android 13 及以上关闭通知权限时前台服务仍可运行，只是不显示通知</string>
+    <string name="settings_download_sync_card_title">下载与自动同步</string>
+    <string name="settings_download_sync_card_subtitle">PDF 下载队列、翻译版格式偏好与回前台增量同步</string>
     <!-- ===== List batch selection ===== -->
     <string name="list_batch_action_enter">批量下载译文</string>
     <string name="list_batch_action_download">下载译文</string>

@@ -44,6 +44,8 @@
     <string name="settings_notification_settings_entry">System notification settings</string>
     <string name="settings_notification_settings_hint">On Android 13+ if notification permission is off, sync and downloads still continue in the background but show no progress notification</string>
     <string name="settings_auto_sync_description">Tries only when you open or return to the app and more than 6 hours have passed since the last sync; incremental only, and the first sync still needs a manual run. Failures back off progressively. No scheduled background runs or boot start; on Android 13+ the foreground service still runs with notifications denied, it just doesn\'t show one</string>
+    <string name="settings_download_sync_card_title">Downloads and auto sync</string>
+    <string name="settings_download_sync_card_subtitle">PDF download queue, translation format preference, and incremental sync on return</string>
     <!-- ===== List batch selection ===== -->
     <string name="list_batch_action_enter">Batch download translations</string>
     <string name="list_batch_action_download">Download translations</string>

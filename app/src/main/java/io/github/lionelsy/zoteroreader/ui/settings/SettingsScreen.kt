@@ -1979,45 +1979,6 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(6.dp))
 
                         SettingsSwitchRow(
-                            title = stringResource(R.string.settings_auto_sync_title),
-                            subtitle = stringResource(R.string.settings_auto_sync_description),
-                            checked = settings.autoSyncEnabled,
-                            onCheckedChange = { enabled ->
-                                onToggleAutoSync?.invoke(enabled)
-                            },
-                            enabled = !busy
-                        )
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = stringResource(R.string.settings_notification_settings_hint),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant
-                            )
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                TextButton(
-                                    onClick = {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                                                    .putExtra(
-                                                        android.provider.Settings.EXTRA_APP_PACKAGE,
-                                                        context.packageName
-                                                    )
-                                            )
-                                        }
-                                    }
-                                ) {
-                                    Text(text = stringResource(R.string.settings_notification_settings_entry))
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        SettingsSwitchRow(
                             title = stringResource(R.string.settings_pref_secure_screen_title),
                             subtitle = stringResource(R.string.settings_pref_secure_screen_subtitle),
                             checked = settings.secureScreenEnabled,
@@ -2052,24 +2013,6 @@ fun SettingsScreen(
                         SettingsThemeRow(
                             selected = settings.themeMode,
                             onSelect = onSelectThemeMode
-                        )
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        SettingsChoiceRow(
-                            title = stringResource(R.string.settings_translation_format_title),
-                            subtitle = stringResource(
-                                when (settings.translationPdfFormatPreference) {
-                                    TranslationFormatPreference.MONO_FIRST ->
-                                        R.string.settings_translation_format_mono_first
-                                    TranslationFormatPreference.DUAL_FIRST ->
-                                        R.string.settings_translation_format_dual_first
-                                    TranslationFormatPreference.BOTH ->
-                                        R.string.settings_translation_format_both
-                                }
-                            ),
-                            enabled = !busy,
-                            onClick = { showTranslationFormatDialog = true }
                         )
 
                         Spacer(modifier = Modifier.height(14.dp))
@@ -2477,6 +2420,72 @@ fun SettingsScreen(
                             onFeedback = onCopyFeedback,
                             launchAction = onRunConfigBackupAction
                         )
+                    }
+                }
+
+                // =============================================================
+                // Section 3.6: Download queue and automatic incremental sync
+                // =============================================================
+                item(key = "section_download_sync") {
+                    SettingsCard(
+                        icon = Icons.Rounded.Sync,
+                        title = stringResource(R.string.settings_download_sync_card_title),
+                        subtitle = stringResource(R.string.settings_download_sync_card_subtitle)
+                    ) {
+                        SettingsSwitchRow(
+                            title = stringResource(R.string.settings_auto_sync_title),
+                            subtitle = stringResource(R.string.settings_auto_sync_description),
+                            checked = settings.autoSyncEnabled,
+                            onCheckedChange = { enabled ->
+                                onToggleAutoSync?.invoke(enabled)
+                            },
+                            enabled = !busy
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        SettingsChoiceRow(
+                            title = stringResource(R.string.settings_translation_format_title),
+                            subtitle = stringResource(
+                                when (settings.translationPdfFormatPreference) {
+                                    TranslationFormatPreference.MONO_FIRST ->
+                                        R.string.settings_translation_format_mono_first
+                                    TranslationFormatPreference.DUAL_FIRST ->
+                                        R.string.settings_translation_format_dual_first
+                                    TranslationFormatPreference.BOTH ->
+                                        R.string.settings_translation_format_both
+                                }
+                            ),
+                            enabled = !busy,
+                            onClick = { showTranslationFormatDialog = true }
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = stringResource(R.string.settings_notification_settings_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant
+                            )
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                TextButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                                    .putExtra(
+                                                        android.provider.Settings.EXTRA_APP_PACKAGE,
+                                                        context.packageName
+                                                    )
+                                            )
+                                        }
+                                    }
+                                ) {
+                                    Text(text = stringResource(R.string.settings_notification_settings_entry))
+                                }
+                            }
+                        }
                     }
                 }
 
