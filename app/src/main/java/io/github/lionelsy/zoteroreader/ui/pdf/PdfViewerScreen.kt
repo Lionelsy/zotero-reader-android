@@ -498,6 +498,8 @@ fun PdfViewerScreen(
     /** Double-tap smart fit; null falls back to the reader's own switch (on by default). */
     smartFitEnabled: Boolean? = null,
     onSmartFitEnabledChange: ((Boolean) -> Unit)? = null,
+    /** Last light paper remembered for the night toggle; null falls back to the theme default. */
+    lastLightPaperTint: PdfPaperTint? = null,
     modifier: Modifier = Modifier
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -518,7 +520,10 @@ fun PdfViewerScreen(
     var localPaperTint by rememberSaveable { mutableStateOf<PdfPaperTint?>(null) }
     var lastNonNightTint by rememberSaveable {
         mutableStateOf(
-            PdfReadingComfort.lastLightPaperTintFor(paperTint ?: localPaperTint)
+            PdfReadingComfort.lastLightPaperTintFor(
+                selectedTint = paperTint ?: localPaperTint,
+                rememberedLightTint = lastLightPaperTint
+            )
         )
     }
     val effectivePaperTint = PdfReadingComfort.resolvePaperTint(
@@ -526,12 +531,15 @@ fun PdfViewerScreen(
         legacyNightInvert = effectiveNightInvert,
         appDarkTheme = appDarkTheme
     )
-    // Keep the night button's return paper in step with the host's persisted light choice, so
-    // night on/off returns to the paper chosen in Settings and does not overwrite the remembered
-    // light paper with the theme default.
-    LaunchedEffect(paperTint) {
-        val hostLightTint = paperTint?.takeIf { !it.isNight } ?: return@LaunchedEffect
-        lastNonNightTint = hostLightTint
+    // Keep the night button's return paper in step with the host's persisted light choice and
+    // remembered last light paper, so night on/off returns to the same paper as the Settings
+    // night switch and never overwrites the remembered light paper with the theme default.
+    LaunchedEffect(paperTint, lastLightPaperTint) {
+        if (paperTint == null && lastLightPaperTint == null) return@LaunchedEffect
+        lastNonNightTint = PdfReadingComfort.lastLightPaperTintFor(
+            selectedTint = paperTint,
+            rememberedLightTint = lastLightPaperTint
+        )
     }
     // The reader's chrome is dark for the night page and in a dark-themed app, whatever the
     // paper: light text never sits on the light chrome and dark text never on the dark one.

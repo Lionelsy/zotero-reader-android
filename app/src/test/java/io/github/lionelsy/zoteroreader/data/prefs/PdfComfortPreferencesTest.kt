@@ -91,6 +91,11 @@ class PdfComfortPreferencesTest {
             "SOFT_GRAY",
             store.getString(AppPreferences.KEY_PDF_LAST_LIGHT_PAPER_TINT)
         )
+        assertEquals(
+            "the snapshot carries the remembered light paper to the reader",
+            PdfPaperTint.SOFT_GRAY,
+            prefs.settingsFlow.value.pdfLastLightPaperTint
+        )
 
         prefs.pdfPaperTint = PdfPaperTint.ORIGINAL_WHITE
         assertEquals(PdfPaperTint.ORIGINAL_WHITE, prefs.pdfPaperTint)
@@ -163,6 +168,38 @@ class PdfComfortPreferencesTest {
             "SOFT_GRAY",
             store.getString(AppPreferences.KEY_PDF_LAST_LIGHT_PAPER_TINT)
         )
+    }
+
+    @Test
+    fun readerNightOffUsesTheRememberedLightPaperWhenTheStoredTintIsNight() {
+        val store = InMemoryGeneralPrefsStore()
+        val prefs = newPrefs(store)
+        prefs.pdfPaperTint = PdfPaperTint.SOFT_GRAY
+
+        // Settings night switch on: stored tint is NIGHT while soft gray stays remembered.
+        prefs.pdfNightInvert = true
+        assertEquals(PdfPaperTint.NIGHT, prefs.pdfPaperTint)
+        val snapshot = prefs.settingsFlow.value
+        assertEquals(PdfPaperTint.NIGHT, snapshot.pdfPaperTint)
+        assertEquals(PdfPaperTint.SOFT_GRAY, snapshot.pdfLastLightPaperTint)
+
+        // The reader opens on night and seeds its return paper from the snapshot's last light.
+        val lastNonNightTint = PdfReadingComfort.lastLightPaperTintFor(
+            selectedTint = snapshot.pdfPaperTint,
+            rememberedLightTint = snapshot.pdfLastLightPaperTint
+        )
+        assertEquals(PdfPaperTint.SOFT_GRAY, lastNonNightTint)
+
+        // Turning night off in the reader returns to the same paper as the Settings switch.
+        val back = PdfReadingComfort.toggledPaperTint(PdfPaperTint.NIGHT, lastNonNightTint)
+        assertEquals(PdfPaperTint.SOFT_GRAY, back)
+        prefs.pdfPaperTint = back
+        prefs.pdfNightInvert = PdfReadingComfort.legacyNightInvertValue(back)
+
+        assertEquals(PdfPaperTint.SOFT_GRAY, prefs.pdfPaperTint)
+        assertFalse(prefs.pdfNightInvert)
+        assertEquals("SOFT_GRAY", store.getString(AppPreferences.KEY_PDF_PAPER_TINT))
+        assertEquals("SOFT_GRAY", store.getString(AppPreferences.KEY_PDF_LAST_LIGHT_PAPER_TINT))
     }
 
     @Test

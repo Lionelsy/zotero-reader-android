@@ -73,7 +73,12 @@ data class AppSettingsSnapshot(
     /** Keep the screen awake while the built-in reader shows a PDF. */
     val pdfKeepScreenOn: Boolean = PdfReadingComfort.DEFAULT_KEEP_SCREEN_ON,
     /** Double-tap smart fit in the built-in reader. */
-    val pdfSmartFitEnabled: Boolean = PdfReadingComfort.DEFAULT_SMART_FIT_ENABLED
+    val pdfSmartFitEnabled: Boolean = PdfReadingComfort.DEFAULT_SMART_FIT_ENABLED,
+    /**
+     * Last light paper remembered for the legacy night-invert switch, or null when none was
+     * remembered. The reader's night toggle returns to it so it agrees with the Settings switch.
+     */
+    val pdfLastLightPaperTint: PdfPaperTint? = null
 ) {
     /** Alias for callers referencing [screenProtectionEnabled] as `secureScreenEnabled`. */
     val secureScreenEnabled: Boolean
@@ -2242,7 +2247,8 @@ class AppPreferences internal constructor(
             translationPdfFormatPreference = translationPdfFormatPreference,
             pdfPaperTint = pdfPaperTint,
             pdfKeepScreenOn = pdfKeepScreenOn,
-            pdfSmartFitEnabled = pdfSmartFitEnabled
+            pdfSmartFitEnabled = pdfSmartFitEnabled,
+            pdfLastLightPaperTint = rememberedLastLightPaperTint()
         )
     }
 

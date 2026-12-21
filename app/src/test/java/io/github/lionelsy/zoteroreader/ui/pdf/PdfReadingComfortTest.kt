@@ -82,6 +82,37 @@ class PdfReadingComfortTest {
         assertEquals(PdfPaperTint.ORIGINAL_WHITE, PdfReadingComfort.lastLightPaperTintFor(PdfPaperTint.ORIGINAL_WHITE))
         assertEquals(PdfPaperTint.WARM_PAPER, PdfReadingComfort.lastLightPaperTintFor(PdfPaperTint.NIGHT))
         assertEquals(PdfPaperTint.WARM_PAPER, PdfReadingComfort.lastLightPaperTintFor(null))
+        assertEquals(
+            "a stored light paper wins over the remembered light paper",
+            PdfPaperTint.SOFT_GRAY,
+            PdfReadingComfort.lastLightPaperTintFor(
+                selectedTint = PdfPaperTint.SOFT_GRAY,
+                rememberedLightTint = PdfPaperTint.ORIGINAL_WHITE
+            )
+        )
+        assertEquals(
+            "no stored light paper falls back to the remembered light paper",
+            PdfPaperTint.SOFT_GRAY,
+            PdfReadingComfort.lastLightPaperTintFor(
+                selectedTint = PdfPaperTint.NIGHT,
+                rememberedLightTint = PdfPaperTint.SOFT_GRAY
+            )
+        )
+        assertEquals(
+            PdfPaperTint.SOFT_GRAY,
+            PdfReadingComfort.lastLightPaperTintFor(
+                selectedTint = null,
+                rememberedLightTint = PdfPaperTint.SOFT_GRAY
+            )
+        )
+        assertEquals(
+            "a night value is never a remembered light paper",
+            PdfPaperTint.WARM_PAPER,
+            PdfReadingComfort.lastLightPaperTintFor(
+                selectedTint = null,
+                rememberedLightTint = PdfPaperTint.NIGHT
+            )
+        )
     }
 
     @Test

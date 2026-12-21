@@ -49,10 +49,16 @@ object PdfReadingComfort {
 
     /**
      * The light paper the night button returns to for [selectedTint]: a selected light paper
-     * itself, otherwise warm paper (the light-theme default). Never a night tint.
+     * itself, otherwise the host's [rememberedLightTint] when it is light, otherwise warm paper
+     * (the light-theme default). Never a night tint.
      */
-    fun lastLightPaperTintFor(selectedTint: PdfPaperTint?): PdfPaperTint =
-        selectedTint?.takeIf { !it.isNight } ?: PdfPaperTint.WARM_PAPER
+    fun lastLightPaperTintFor(
+        selectedTint: PdfPaperTint?,
+        rememberedLightTint: PdfPaperTint? = null
+    ): PdfPaperTint =
+        selectedTint?.takeIf { !it.isNight }
+            ?: rememberedLightTint?.takeIf { !it.isNight }
+            ?: PdfPaperTint.WARM_PAPER
 
     /**
      * What the night button does: night swaps back to the last light paper the reader showed

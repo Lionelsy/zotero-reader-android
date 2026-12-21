@@ -1463,6 +1463,7 @@ fun MainScreen(
                         onKeepScreenOnChange = viewModel::setPdfKeepScreenOn,
                         smartFitEnabled = settings.pdfSmartFitEnabled,
                         onSmartFitEnabledChange = viewModel::setPdfSmartFitEnabled,
+                        lastLightPaperTint = settings.pdfLastLightPaperTint,
                         modifier = Modifier.fillMaxSize()
                     )
 

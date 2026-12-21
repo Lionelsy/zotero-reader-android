@@ -49,7 +49,9 @@ fun EmbeddedPdfReaderScreen(
     onKeepScreenOnChange: ((Boolean) -> Unit)? = null,
     /** Double-tap smart fit; null falls back to the reader's own switch. */
     smartFitEnabled: Boolean? = null,
-    onSmartFitEnabledChange: ((Boolean) -> Unit)? = null
+    onSmartFitEnabledChange: ((Boolean) -> Unit)? = null,
+    /** Last light paper remembered for the night toggle; null falls back to the theme default. */
+    lastLightPaperTint: PdfPaperTint? = null
 ) {
     val pdfFile = remember(session.filePath) { File(session.filePath) }
     val siblingAttachments = remember(session.activeAttachment, session.alternateAttachments) {
@@ -98,6 +100,7 @@ fun EmbeddedPdfReaderScreen(
         onKeepScreenOnChange = onKeepScreenOnChange,
         smartFitEnabled = smartFitEnabled,
         onSmartFitEnabledChange = onSmartFitEnabledChange,
+        lastLightPaperTint = lastLightPaperTint,
         modifier = modifier
     )
 }
