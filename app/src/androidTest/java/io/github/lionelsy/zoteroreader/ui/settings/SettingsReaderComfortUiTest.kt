@@ -4,6 +4,7 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
@@ -98,6 +99,24 @@ class SettingsReaderComfortUiTest {
     private fun newPrefs(store: InMemoryGeneralPrefsStore): AppPreferences =
         AppPreferences.createForTesting(generalStore = store, strings = strings)
 
+    /**
+     * Material3's Switch draws a 52x32dp track, so the tagged node's layout bounds are 32dp high
+     * even though the Switch reserves the 48dp minimum interactive target. Assert the touch target
+     * that users and accessibility services get rather than the track's layout bounds.
+     */
+    private fun SemanticsNodeInteraction.assertTouchTargetAtLeast48Dp(): SemanticsNodeInteraction {
+        val node = fetchSemanticsNode("Failed to read the touch target of $this")
+        val density = node.layoutInfo.density
+        val bounds = node.touchBoundsInRoot
+        val widthDp = with(density) { (bounds.right - bounds.left).toDp().value }
+        val heightDp = with(density) { (bounds.bottom - bounds.top).toDp().value }
+        assertTrue(
+            "Touch target must be at least 48dp x 48dp but was ${widthDp}dp x ${heightDp}dp",
+            widthDp >= 47.5f && heightDp >= 47.5f
+        )
+        return this
+    }
+
     @Test
     fun paperTintTilesExposeRadioSelection48DpTargetsAndPersistThroughMainScreen() {
         val store = InMemoryGeneralPrefsStore()
@@ -176,7 +195,7 @@ class SettingsReaderComfortUiTest {
             composeRule.onNodeWithTag("settings_night_invert")
                 .assertIsDisplayed()
                 .assertIsOn()
-                .assertHeightIsAtLeast(48.dp)
+                .assertTouchTargetAtLeast48Dp()
             composeRule.runOnIdle {
                 assertFalse(prefs.pdfNightInvert)
                 assertFalse(viewModel.settings.value.pdfNightInvert)
@@ -210,7 +229,7 @@ class SettingsReaderComfortUiTest {
             reveal("settings_night_invert")
             composeRule.onNodeWithTag("settings_night_invert")
                 .assertIsOn()
-                .assertHeightIsAtLeast(48.dp)
+                .assertTouchTargetAtLeast48Dp()
         } finally {
             viewModel.viewModelScope.cancel()
         }
@@ -230,15 +249,13 @@ class SettingsReaderComfortUiTest {
             composeRule.onNodeWithTag("settings_keep_screen_on")
                 .assertIsDisplayed()
                 .assertIsOff()
-                .assertHeightIsAtLeast(48.dp)
-                .assertWidthIsAtLeast(48.dp)
+                .assertTouchTargetAtLeast48Dp()
 
             reveal("settings_smart_fit")
             composeRule.onNodeWithTag("settings_smart_fit")
                 .assertIsDisplayed()
                 .assertIsOn()
-                .assertHeightIsAtLeast(48.dp)
-                .assertWidthIsAtLeast(48.dp)
+                .assertTouchTargetAtLeast48Dp()
 
             reveal("settings_smart_fit")
             composeRule.onNodeWithTag("settings_smart_fit").performClick()
