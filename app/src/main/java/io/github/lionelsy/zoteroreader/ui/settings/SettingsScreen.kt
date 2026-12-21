@@ -82,6 +82,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -901,9 +902,8 @@ fun SettingsScreen(
                         // Masked Saved Key Banner (NEVER shows plaintext)
                         if (settings.hasZoteroApiKey) {
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
+                                shape = MaterialTheme.shapes.medium,
                                 color = colors.surfaceContainerLow,
-                                border = BorderStroke(1.dp, extended.hairlineDivider),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(
@@ -939,7 +939,7 @@ fun SettingsScreen(
                                             StatusPillBadge(
                                                 label = stringResource(R.string.settings_zotero_badge_read_only_verified),
                                                 icon = Icons.Rounded.Shield,
-                                                textColor = extended.cachedBadgeText,
+                                                iconTint = extended.cachedBadgeIcon,
                                                 bgColor = extended.cachedBadgeBg
                                             )
                                         }
@@ -952,9 +952,8 @@ fun SettingsScreen(
 
                                     if (keyHasWriteWarning) {
                                         Surface(
-                                            shape = RoundedCornerShape(8.dp),
+                                            shape = MaterialTheme.shapes.medium,
                                             color = extended.warningBg,
-                                            border = BorderStroke(1.dp, extended.warningBorder),
                                             modifier = Modifier.fillMaxWidth()
                                         ) {
                                             Row(
@@ -1027,13 +1026,12 @@ fun SettingsScreen(
 
                         // Direct link to where a read-only Key is created (first-run guide target).
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = MaterialTheme.shapes.medium,
                             color = colors.surfaceContainerLow,
-                            border = BorderStroke(1.dp, extended.hairlineDivider),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(MaterialTheme.shapes.medium)
                                 .clickable { openExternalUrl(UiTerms.ZOTERO_KEYS_URL) }
                         ) {
                             Row(
@@ -1089,9 +1087,8 @@ fun SettingsScreen(
                         if (missingNotesScope) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Surface(
-                                shape = RoundedCornerShape(8.dp),
+                                shape = MaterialTheme.shapes.medium,
                                 color = extended.warningBg,
-                                border = BorderStroke(1.dp, extended.warningBorder),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
@@ -1333,9 +1330,8 @@ fun SettingsScreen(
                         // Account Status Box
                         if (isSignedIn) {
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
+                                shape = MaterialTheme.shapes.medium,
                                 color = colors.surfaceContainerLow,
-                                border = BorderStroke(1.dp, extended.hairlineDivider),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 // The badge and "Sign out" shared one row, so the badge only got
@@ -1391,7 +1387,7 @@ fun SettingsScreen(
                                                 StatusPillBadge(
                                                     label = stringResource(R.string.settings_onedrive_badge_read_only_verified),
                                                     icon = Icons.Rounded.CheckCircle,
-                                                    textColor = extended.cachedBadgeText,
+                                                    iconTint = extended.cachedBadgeIcon,
                                                     bgColor = extended.cachedBadgeBg
                                                 )
                                             }
@@ -1399,7 +1395,7 @@ fun SettingsScreen(
                                                 StatusPillBadge(
                                                     label = stringResource(R.string.settings_onedrive_badge_write_detected),
                                                     icon = Icons.Rounded.WarningAmber,
-                                                    textColor = extended.warningText,
+                                                    iconTint = extended.warningText,
                                                     bgColor = extended.warningBg
                                                 )
                                             }
@@ -1407,7 +1403,7 @@ fun SettingsScreen(
                                                 StatusPillBadge(
                                                     label = stringResource(R.string.settings_onedrive_badge_unverified),
                                                     icon = Icons.Rounded.Shield,
-                                                    textColor = colors.onSurfaceVariant,
+                                                    iconTint = colors.onSurfaceVariant,
                                                     bgColor = colors.surfaceVariant
                                                 )
                                             }
@@ -1560,8 +1556,8 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.surfaceVariant.copy(alpha = 0.55f))
+                                .clip(MaterialTheme.shapes.medium)
+                                .background(colors.surfaceContainerLow)
                                 .clickable {
                                     clipboard.setText(AnnotatedString(OAuthConstants.REDIRECT_URI))
                                     onCopyFeedback(
@@ -1659,8 +1655,8 @@ fun SettingsScreen(
                         if (oneDriveSignInPending) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = colors.primaryContainer.copy(alpha = 0.55f)
+                                shape = MaterialTheme.shapes.medium,
+                                color = colors.surfaceContainerLow
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -1879,12 +1875,8 @@ fun SettingsScreen(
                                             when (banner.tone) {
                                                 LocalMirrorBannerTone.SUCCESS -> {
                                                     Surface(
-                                                        shape = RoundedCornerShape(8.dp),
-                                                        color = extended.cachedBadgeBg.copy(alpha = 0.65f),
-                                                        border = BorderStroke(
-                                                            1.dp,
-                                                            extended.cachedBadgeText.copy(alpha = 0.25f)
-                                                        ),
+                                                        shape = MaterialTheme.shapes.medium,
+                                                        color = extended.cachedBadgeBg,
                                                         modifier = Modifier.fillMaxWidth()
                                                     ) {
                                                         Row(
@@ -1911,9 +1903,8 @@ fun SettingsScreen(
                                                 }
                                                 LocalMirrorBannerTone.WARNING -> {
                                                     Surface(
-                                                        shape = RoundedCornerShape(8.dp),
+                                                        shape = MaterialTheme.shapes.medium,
                                                         color = extended.warningBg,
-                                                        border = BorderStroke(1.dp, extended.warningBorder),
                                                         modifier = Modifier.fillMaxWidth()
                                                     ) {
                                                         Row(
@@ -2137,9 +2128,8 @@ fun SettingsScreen(
                         // now comes from the measured widest label and the options flow into as
                         // many equal-width rows as that needs.
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = MaterialTheme.shapes.medium,
                             color = colors.surfaceVariant,
-                            border = BorderStroke(1.dp, extended.hairlineDivider),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             BoxWithConstraints(
@@ -2214,20 +2204,12 @@ fun SettingsScreen(
 
                         // Security Overview & Keystore Encryption Status Box
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = MaterialTheme.shapes.medium,
                             color = if (settings.isSecureStorageAvailable) {
-                                extended.cachedBadgeBg.copy(alpha = 0.6f)
+                                extended.cachedBadgeBg
                             } else {
                                 extended.warningBg
                             },
-                            border = BorderStroke(
-                                1.dp,
-                                if (settings.isSecureStorageAvailable) {
-                                    extended.cachedBadgeText.copy(alpha = 0.25f)
-                                } else {
-                                    extended.warningBorder
-                                }
-                            ),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
@@ -2369,9 +2351,8 @@ fun SettingsScreen(
                                         )
                                         if (displayNonFatals.isNotEmpty()) {
                                             Surface(
-                                                shape = RoundedCornerShape(8.dp),
-                                                color = colors.surface,
-                                                border = BorderStroke(1.dp, extended.hairlineDivider),
+                                                shape = MaterialTheme.shapes.medium,
+                                                color = colors.surfaceContainerLow,
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 SelectionContainer {
@@ -3425,12 +3406,11 @@ internal fun SettingsCard(
     content: @Composable () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = MaterialTheme.shapes.large,
         color = colors.surface,
-        border = BorderStroke(1.dp, extended.hairlineDivider),
+        border = null,
         modifier = modifier.fillMaxWidth()
     ) {
         Column(
@@ -3440,8 +3420,8 @@ internal fun SettingsCard(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Surface(
-                    shape = RoundedCornerShape(9.dp),
-                    color = colors.primaryContainer.copy(alpha = 0.72f),
+                    shape = MaterialTheme.shapes.medium,
+                    color = colors.primaryContainer,
                     modifier = Modifier.size(34.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -3561,7 +3541,8 @@ private fun SettingsSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .heightIn(min = 48.dp)
+            .clip(MaterialTheme.shapes.medium)
             .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -3630,7 +3611,7 @@ private fun SettingsChoiceRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(MaterialTheme.shapes.medium)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -3822,11 +3803,12 @@ private fun ThemeModeDialog(
 private fun StatusPillBadge(
     label: String,
     icon: ImageVector,
-    textColor: Color,
+    iconTint: Color,
     bgColor: Color
 ) {
+    val colors = MaterialTheme.colorScheme
     Surface(
-        shape = RoundedCornerShape(7.dp),
+        shape = CircleShape,
         color = bgColor
     ) {
         Row(
@@ -3837,13 +3819,13 @@ private fun StatusPillBadge(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = textColor,
+                tint = iconTint,
                 modifier = Modifier.size(13.dp)
             )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = textColor
+                color = colors.onSurface
             )
         }
     }
@@ -4003,11 +3985,9 @@ private fun SecurityNoticeBadge(
     text: String
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = MaterialTheme.shapes.medium,
         color = colors.surfaceContainerLow,
-        border = BorderStroke(1.dp, extended.hairlineDivider),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -4783,17 +4763,20 @@ private fun BackupActionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val extended = ZoteroStudyTheme.extendedColors
-    OutlinedButton(
+    val colors = MaterialTheme.colorScheme
+    FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, extended.inputBorder),
+        shape = MaterialTheme.shapes.medium,
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = colors.primaryContainer,
+            contentColor = colors.onPrimaryContainer
+        ),
         contentPadding = PaddingValues(
             horizontal = BACKUP_ACTION_HORIZONTAL_PADDING_DP.dp,
             vertical = 8.dp
         ),
-        modifier = modifier
+        modifier = modifier.heightIn(min = 48.dp)
     ) {
         Icon(
             imageVector = icon,

@@ -481,6 +481,75 @@ class ThemeContrastTest {
         }
     }
 
+    /**
+     * B+ settings: status pill badges carry neutral on-surface text on their tinted capsule, the
+     * backup buttons keep on-primary-container text on the primary container, and the
+     * OutlinedTextField border stays >= 3:1 on every container it can sit on.
+     */
+    @Test
+    fun settingsStatusBadgesAndInputBordersMeetContrastInLightAndDark() {
+        for (theme in themes()) {
+            val scheme = theme.scheme
+            val extended = theme.extended
+            val textPairs = listOf(
+                ContrastPair(
+                    "onSurface/cachedBadgeBg",
+                    scheme.onSurface.toArgb(),
+                    extended.cachedBadgeBg.toArgb()
+                ),
+                ContrastPair(
+                    "onSurface/warningBg",
+                    scheme.onSurface.toArgb(),
+                    extended.warningBg.toArgb()
+                ),
+                ContrastPair("onSurface/surfaceVariant", scheme.onSurface.toArgb(), scheme.surfaceVariant.toArgb()),
+                ContrastPair("onSurface/surface", scheme.onSurface.toArgb(), scheme.surface.toArgb()),
+                ContrastPair(
+                    "onSurface/surfaceContainerLow",
+                    scheme.onSurface.toArgb(),
+                    scheme.surfaceContainerLow.toArgb()
+                ),
+                ContrastPair(
+                    "onPrimaryContainer/primaryContainer",
+                    scheme.onPrimaryContainer.toArgb(),
+                    scheme.primaryContainer.toArgb()
+                )
+            )
+            for (pair in textPairs) {
+                val ratio = PdfReaderAccessibility.contrastRatio(pair.foregroundArgb, pair.backgroundArgb)
+                assertTrue(
+                    "${theme.name} ${pair.name} must be >= " +
+                        "${PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO}:1, " +
+                        "measured ${"%.2f".format(ratio)}:1",
+                    ratio >= PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO
+                )
+            }
+            val nonTextPairs = listOf(
+                ContrastPair("inputBorder/surface", extended.inputBorder.toArgb(), scheme.surface.toArgb()),
+                ContrastPair(
+                    "inputBorder/surfaceContainerLow",
+                    extended.inputBorder.toArgb(),
+                    scheme.surfaceContainerLow.toArgb()
+                ),
+                ContrastPair(
+                    "inputBorder/surfaceVariant",
+                    extended.inputBorder.toArgb(),
+                    scheme.surfaceVariant.toArgb()
+                ),
+                ContrastPair("outline/surface", scheme.outline.toArgb(), scheme.surface.toArgb()),
+                ContrastPair("primary/surface", scheme.primary.toArgb(), scheme.surface.toArgb())
+            )
+            for (pair in nonTextPairs) {
+                val ratio = PdfReaderAccessibility.contrastRatio(pair.foregroundArgb, pair.backgroundArgb)
+                assertTrue(
+                    "${theme.name} ${pair.name} must be >= $MIN_NON_TEXT_CONTRAST_RATIO:1, " +
+                        "measured ${"%.2f".format(ratio)}:1",
+                    ratio >= MIN_NON_TEXT_CONTRAST_RATIO
+                )
+            }
+        }
+    }
+
     private companion object {
         /** WCAG 1.4.11 non-text contrast for control boundaries and focus indicators. */
         const val MIN_NON_TEXT_CONTRAST_RATIO = 3.0
