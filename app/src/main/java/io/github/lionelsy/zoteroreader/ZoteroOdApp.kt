@@ -1,8 +1,10 @@
 package io.github.lionelsy.zoteroreader
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.os.Bundle
 import android.webkit.WebView
 import io.github.lionelsy.zoteroreader.data.backup.LibraryDaoReadingProgressStore
 import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressGroups
@@ -16,6 +18,8 @@ import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
 import io.github.lionelsy.zoteroreader.data.onedrive.PdfCacheManager
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.StartupGeneralPrefsReader
+import io.github.lionelsy.zoteroreader.data.prefs.StartupUiSeed
 import io.github.lionelsy.zoteroreader.data.updates.AppUpdateChecker
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroSyncRepository
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
@@ -31,10 +35,21 @@ import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
 import io.github.lionelsy.zoteroreader.domain.ZoteroSyncService
+import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
 import io.github.lionelsy.zoteroreader.sync.ClearAllDataController
+import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeTargets
+import io.github.lionelsy.zoteroreader.sync.MaintenanceGate
 import io.github.lionelsy.zoteroreader.sync.SharedPrefsClearAllPendingMarker
 import io.github.lionelsy.zoteroreader.sync.SyncController
+import io.github.lionelsy.zoteroreader.sync.SyncForegroundService
+import io.github.lionelsy.zoteroreader.sync.transfer.AutoSyncCoordinator
+import io.github.lionelsy.zoteroreader.sync.transfer.ForegroundWorkTracker
+import io.github.lionelsy.zoteroreader.sync.transfer.PdfTransferCoordinator
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferBatchState
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferKind
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferMaintenanceReason
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferMaintenanceToken
 import io.github.lionelsy.zoteroreader.sync.clearAllLocalLibraryData
 import io.github.lionelsy.zoteroreader.sync.releaseAllPersistedSafPermissions
 import io.github.lionelsy.zoteroreader.sync.runClearAllWipe
@@ -113,10 +128,102 @@ class ZoteroOdApplication : Application(), AppDependencies {
             // Touching the property is the point: a clear all that an earlier process did not finish
             // is resumed here, before any screen exists that could start something the wipe must stop.
             clearAllData
+            registerActivityLifecycleCallbacks(autoSyncLifecycleCallbacks)
+            observeTransferBatchCompletions()
         }
     }
 
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    /** Application-level read/write maintenance gate shared by sync and PDF transfers. */
+    internal val maintenanceGate = MaintenanceGate()
+
+    /**
+     * Shared foreground-work leases for sync and PDF transfers. The service starts on the first
+     * no-work -> work transition and stops only after both have ended (or on a system timeout).
+     */
+    internal val foregroundWorkTracker: ForegroundWorkTracker by lazy {
+        ForegroundWorkTracker(
+            startService = { SyncForegroundService.start(this) },
+            stopService = { SyncForegroundService.stop(this) }
+        )
+    }
+
+    /** Application-scoped owner of the PDF transfer queue and its lifecycle. */
+    internal val transferCoordinator: PdfTransferCoordinator by lazy {
+        PdfTransferCoordinator(
+            scope = applicationScope,
+            fileServiceProvider = { oneDriveFileManager },
+            maintenanceGate = maintenanceGate,
+            workTracker = foregroundWorkTracker,
+            ioDispatcher = Dispatchers.IO
+        )
+    }
+
+    /** A-tier silent incremental sync driver; never triggers from onCreate or the background. */
+    internal val autoSyncCoordinator: AutoSyncCoordinator by lazy {
+        AutoSyncCoordinator(
+            scope = applicationScope,
+            prefs = prefs,
+            syncController = syncController,
+            maintenanceGate = maintenanceGate,
+            clearAllRunning = { clearAllData.isRunning.value },
+            loadSyncState = { database.libraryDao().getSyncState() },
+            now = { System.currentTimeMillis() },
+            debounceMillis = 750L,
+            ioDispatcher = Dispatchers.IO
+        )
+    }
+
+    private var startedActivityCount = 0
+    private var appInBackground = true
+    private var autoSyncArmed = false
+    private var pendingForegroundTrigger = false
+
+    private val autoSyncLifecycleCallbacks = object : ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+        override fun onActivityStarted(activity: Activity) {
+            startedActivityCount++
+            if (startedActivityCount == 1 && appInBackground && !activity.isChangingConfigurations) {
+                appInBackground = false
+                triggerAutoSyncOnForeground()
+            }
+        }
+
+        override fun onActivityResumed(activity: Activity) = Unit
+        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivityStopped(activity: Activity) {
+            if (startedActivityCount > 0) startedActivityCount--
+            if (startedActivityCount == 0 && !appInBackground && !activity.isChangingConfigurations) {
+                appInBackground = true
+                pendingForegroundTrigger = false
+                autoSyncCoordinator.cancelPending()
+            }
+        }
+
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+        override fun onActivityDestroyed(activity: Activity) = Unit
+    }
+
+    private fun triggerAutoSyncOnForeground() {
+        if (!autoSyncArmed) {
+            pendingForegroundTrigger = true
+            return
+        }
+        autoSyncCoordinator.onAppForegrounded()
+    }
+
+    /**
+     * Called once the startup runtime and settings snapshot are ready; releases a deferred
+     * first-foreground auto-sync trigger without ever touching Keystore on the constructor thread.
+     */
+    internal fun onAppStartupReadyForAutoSync() {
+        autoSyncArmed = true
+        if (pendingForegroundTrigger && !appInBackground) {
+            pendingForegroundTrigger = false
+            autoSyncCoordinator.onAppForegrounded()
+        }
+    }
 
     /**
      * Application-scoped owner of the "clear all data" wipe (`sync/ClearAllDataController.kt`).
@@ -133,35 +240,62 @@ class ZoteroOdApplication : Application(), AppDependencies {
                 getSharedPreferences(SharedPrefsClearAllPendingMarker.FILE, Context.MODE_PRIVATE)
             ),
             wipe = { stopWriters ->
-                runClearAllWipe(
-                    targets = ClearAllWipeTargets(
-                        joinSync = { syncController.cancelAndJoin() },
-                        awaitOAuthCallbacks = { awaitOAuthCallbacksIdle() },
-                        releaseFolderGrants = {
-                            withContext(Dispatchers.IO) {
-                                val savedMirrorUri = prefs.localStorageMirrorPath.trim()
-                                releaseAllPersistedSafPermissions(contentResolver, savedMirrorUri)
-                            }
-                        },
-                        clearPdfCache = { pdfCache.clearAllCache() },
-                        clearLibrary = {
-                            clearAllLocalLibraryData(
-                                clearLibraryRows = {
-                                    database.libraryDao().clearAllLibraryData()
+                // Acquire the exclusive maintenance lease before stopping any writer, sync or
+                // transfer. Everything else takes a shared lease and is refused from here on; the
+                // lease is released in finally on every exit path (success, abort, failure).
+                val exclusiveLease = maintenanceGate.tryAcquireExclusive()
+                if (exclusiveLease == null) {
+                    ClearAllWipeOutcome(aborted = ClearAllAbort.MAINTENANCE)
+                } else {
+                    var transferToken: TransferMaintenanceToken? = null
+                    try {
+                        runClearAllWipe(
+                            targets = ClearAllWipeTargets(
+                                joinSync = { syncController.cancelAndJoin() },
+                                awaitOAuthCallbacks = { awaitOAuthCallbacksIdle() },
+                                releaseFolderGrants = {
+                                    withContext(Dispatchers.IO) {
+                                        val savedMirrorUri = prefs.localStorageMirrorPath.trim()
+                                        releaseAllPersistedSafPermissions(contentResolver, savedMirrorUri)
+                                    }
                                 },
-                                // The staged progress belongs to the library that just went.
-                                discardStagedProgress = { readingProgressRestore.discardPending() },
-                                checkpoint = { database.walCheckpointTruncate() },
-                                vacuum = { database.vacuum() }
-                            )
-                        },
-                        signOutOneDrive = { oneDriveAuth.signOut() },
-                        clearCredentials = { withContext(Dispatchers.IO) { prefs.clearAllSecrets() } }
-                    ),
-                    stopWriters = stopWriters,
-                    strings = strings,
-                    recordNonFatal = SafeCrashRecorder::recordNonFatal
-                )
+                                clearPdfCache = { pdfCache.clearAllCache() },
+                                clearLibrary = {
+                                    clearAllLocalLibraryData(
+                                        clearLibraryRows = {
+                                            database.libraryDao().clearAllLibraryData()
+                                        },
+                                        // The staged progress belongs to the library that just went.
+                                        discardStagedProgress = { readingProgressRestore.discardPending() },
+                                        checkpoint = { database.walCheckpointTruncate() },
+                                        vacuum = { database.vacuum() }
+                                    )
+                                },
+                                signOutOneDrive = { oneDriveAuth.signOut() },
+                                clearCredentials = { withContext(Dispatchers.IO) { prefs.clearAllSecrets() } },
+                                stopTransfers = {
+                                    // Normal cancellation preserves committed files; the cache wipe
+                                    // immediately after is the only path that discards them.
+                                    transferToken = transferCoordinator.beginMaintenance(
+                                        TransferMaintenanceReason.CLEAR_ALL
+                                    )
+                                    if (!transferCoordinator.cancelAllAndAwait()) {
+                                        SafeCrashRecorder.recordNonFatal(
+                                            "clear_all_stop_transfers_timeout",
+                                            IllegalStateException("PDF transfers did not become idle")
+                                        )
+                                    }
+                                }
+                            ),
+                            stopWriters = stopWriters,
+                            strings = strings,
+                            recordNonFatal = SafeCrashRecorder::recordNonFatal
+                        )
+                    } finally {
+                        transferToken?.close()
+                        exclusiveLease.close()
+                    }
+                }
             },
             onUnexpectedFailure = { SafeCrashRecorder.recordNonFatal("clear_all_unexpected", it) }
         )
@@ -185,6 +319,38 @@ class ZoteroOdApplication : Application(), AppDependencies {
         runCatching { WebView.setWebContentsDebuggingEnabled(false) }
             .onSuccess { webViewHardeningDone.set(true) }
             .onFailure { SafeCrashRecorder.recordNonFatal("webview_hardening", it) }
+    }
+
+    private val observedBatchStates = HashMap<String, TransferBatchState>()
+
+    /**
+     * Posts one low-priority completion notification only when a translation/collection batch
+     * finishes while the app is in the background. In-app completion still uses the ViewModel's
+     * summary snackbar; the observer never touches sync or interactive single-file transfers.
+     */
+    private fun observeTransferBatchCompletions() {
+        applicationScope.launch {
+            transferCoordinator.queue.collect { snapshot ->
+                val relevant = snapshot.batches.filter {
+                    it.kind == TransferKind.TRANSLATION_BATCH ||
+                        it.kind == TransferKind.COLLECTION_PREFETCH
+                }
+                val currentIds = relevant.map { it.id }.toSet()
+                observedBatchStates.keys.retainAll(currentIds)
+                relevant.forEach { batch ->
+                    val previous = observedBatchStates[batch.id]
+                    observedBatchStates[batch.id] = batch.state
+                    val newlyTerminal = batch.isTerminal && previous != batch.state
+                    if (newlyTerminal && appInBackground) {
+                        SyncForegroundService.notifyBatchCompleted(
+                            context = this@ZoteroOdApplication,
+                            completed = batch.completedCount,
+                            failed = batch.failedCount
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -305,6 +471,15 @@ class ZoteroOdApplication : Application(), AppDependencies {
 
     override val prefs: AppPreferences by prefsDelegate
 
+    /**
+     * General (non-secret) preferences read directly for the first UI frame. This never opens
+     * the encrypted container or waits on the prefs lazy, so the Activity can paint the right
+     * theme and first-run skeleton before Keystore initialization finishes.
+     */
+    internal val startupUiSeed: StartupUiSeed by lazy {
+        StartupGeneralPrefsReader.read(this)
+    }
+
     // Lazy like the other dependencies: the base Context is only attached after construction.
     // A bare wrapper over Resources, so it reads whatever app language applies at each call.
     override val strings: AppStrings by lazy {
@@ -360,14 +535,21 @@ class ZoteroOdApplication : Application(), AppDependencies {
 
     /** Application-scoped owner of the long-running sync job and its foreground service. */
     val syncController: SyncController by lazy {
-        SyncController(this, zoteroSync, applicationScope)
+        SyncController(
+            context = this,
+            sync = zoteroSync,
+            scope = applicationScope,
+            maintenanceGate = maintenanceGate,
+            foregroundTracker = foregroundWorkTracker
+        )
     }
 
     override val oneDriveAuth: OneDriveAuthService by lazy {
         OneDriveAuthManager(
             prefs,
             oauthOkHttpClient,
-            strings = strings
+            strings = strings,
+            startupSeed = prefs.oneDriveStartupSeedIfCurrent()
         )
     }
 
@@ -401,7 +583,8 @@ class ZoteroOdApplication : Application(), AppDependencies {
             database,
             prefs,
             oneDriveFiles,
-            strings = strings
+            strings = strings,
+            transferCoordinator = transferCoordinator
         )
     }
 

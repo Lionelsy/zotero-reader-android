@@ -114,20 +114,30 @@ fun LibrarySidebar(
     // Retries the FAILED sync with its original type (a full pull stays full); null hides the
     // footer action. The host must not wire this to a plain incremental sync.
     onRetrySync: (() -> Unit)? = null,
-    listState: LazyListState = rememberLazyListState()
+    listState: LazyListState = rememberLazyListState(),
+    settingsLoaded: Boolean = true
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
     // One resolved status object drives both the header dot/caption and the footer, so the two
-    // can never disagree about whether a sync is running or failed.
-    val syncStatus = SyncCopy.resolve(
-        progress = syncProgress,
-        lastError = syncState?.lastError,
-        hasZoteroConfigured = hasZoteroConfigured,
-        lastSyncTimestamp = syncState?.lastSyncTimestamp ?: 0L,
-        strings = strings
-    )
+    // can never disagree about whether a sync is running or failed. Before the runtime binding
+    // lands, a neutral placeholder replaces every credential-derived conclusion.
+    val syncStatus = if (!settingsLoaded) {
+        SyncStatusPresentation(
+            isRunning = syncProgress.isRunning,
+            role = if (syncProgress.isRunning) SyncDotRole.RUNNING else SyncDotRole.READY,
+            headline = strings[R.string.startup_ui_preparing]
+        )
+    } else {
+        SyncCopy.resolve(
+            progress = syncProgress,
+            lastError = syncState?.lastError,
+            hasZoteroConfigured = hasZoteroConfigured,
+            lastSyncTimestamp = syncState?.lastSyncTimestamp ?: 0L,
+            strings = strings
+        )
+    }
 
     Column(
         modifier = modifier
@@ -232,10 +242,10 @@ fun LibrarySidebar(
             if (uniqueCollections.isEmpty()) {
                 item(key = "static_collections_empty") {
                     Text(
-                        text = if (hasZoteroConfigured) {
-                            stringResource(R.string.sidebar_library_collections_empty_configured)
-                        } else {
-                            stringResource(R.string.sidebar_library_collections_empty_unconfigured)
+                        text = when {
+                            !settingsLoaded -> stringResource(R.string.startup_ui_preparing)
+                            hasZoteroConfigured -> stringResource(R.string.sidebar_library_collections_empty_configured)
+                            else -> stringResource(R.string.sidebar_library_collections_empty_unconfigured)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
@@ -362,7 +372,8 @@ fun LibrarySidebar(
             syncState = syncState,
             syncStatus = syncStatus,
             onOpenSettings = onOpenSettings,
-            onRetrySync = onRetrySync
+            onRetrySync = onRetrySync,
+            settingsLoaded = settingsLoaded
         )
     }
 }
@@ -873,11 +884,13 @@ private fun SidebarFooter(
     syncState: SyncStateEntity?,
     syncStatus: SyncStatusPresentation,
     onOpenSettings: () -> Unit,
-    onRetrySync: (() -> Unit)? = null
+    onRetrySync: (() -> Unit)? = null,
+    settingsLoaded: Boolean = true
 ) {
     val colors = MaterialTheme.colorScheme
     val strings = rememberAppStrings()
     val lastSyncLabel = when {
+        !settingsLoaded -> strings[R.string.startup_ui_preparing]
         syncStatus.isRunning -> syncStatus.headline
         (syncState?.lastSyncTimestamp ?: 0L) > 0L ->
             strings.format(

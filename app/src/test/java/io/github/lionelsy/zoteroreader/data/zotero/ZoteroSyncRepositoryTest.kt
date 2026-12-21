@@ -6329,6 +6329,20 @@ class ZoteroSyncRepositoryTest {
         override suspend fun getAttachmentsForItem(itemKey: String): List<AttachmentEntity> =
             attachments.values.filter { it.parentItemKey == itemKey && !it.isDeleted }
 
+        override suspend fun getAttachmentsForItemsChunk(itemKeys: List<String>): List<AttachmentEntity> {
+            require(itemKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${itemKeys.size}" }
+            val wanted = itemKeys.toSet()
+            return attachments.values
+                .filter { it.parentItemKey in wanted }
+                .sortedWith(compareBy<AttachmentEntity> { it.parentItemKey.orEmpty() }.thenBy { it.key })
+        }
+
+        override suspend fun getBilingualPairsForItemsChunk(itemKeys: List<String>): List<BilingualPairEntity> {
+            require(itemKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${itemKeys.size}" }
+            val wanted = itemKeys.toSet()
+            return bilingualPairs.values.filter { it.itemKey in wanted }
+        }
+
         override suspend fun getItemsWithReadTimestamps(): List<ReadingProgressItemRow> =
             items.values
                 .filter { it.lastReadAt > 0 }

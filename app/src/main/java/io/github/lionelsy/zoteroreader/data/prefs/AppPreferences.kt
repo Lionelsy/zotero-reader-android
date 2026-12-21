@@ -6,12 +6,15 @@ import android.util.Log
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
+import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Observed Microsoft Graph OAuth scope posture for the active OneDrive token.
@@ -53,12 +56,31 @@ data class AppSettingsSnapshot(
     val oneDriveScopeStatus: OneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED,
     val screenProtectionEnabled: Boolean = false,
     val isStrongBoxBackedKeystore: Boolean = false,
-    val themeMode: ThemeMode = ThemeMode.SYSTEM
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    /** Optional foreground-only incremental sync; default off and not part of config backup. */
+    val autoSyncEnabled: Boolean = false,
+    /** Preferred translation format for batch downloads; UI preference, not part of config backup. */
+    val translationPdfFormatPreference: TranslationFormatPreference =
+        TranslationFormatPreference.MONO_FIRST
 ) {
     /** Alias for callers referencing [screenProtectionEnabled] as `secureScreenEnabled`. */
     val secureScreenEnabled: Boolean
         get() = screenProtectionEnabled
 }
+
+/**
+ * Derived, non-secret startup view of the OneDrive session. It carries only booleans and the
+ * fields already exposed by [OneDriveAccountInfo]; it never keeps an access token, refresh token,
+ * API key or PKCE value. [credentialRevision] must match the current secret revision before a
+ * consumer may trust it.
+ */
+data class OneDriveStartupSeed(
+    val credentialRevision: Long,
+    val hasAccessToken: Boolean,
+    val hasRefreshToken: Boolean,
+    val hasAnySessionMaterial: Boolean,
+    val account: OneDriveAccountInfo
+)
 
 /**
  * Outcome of a destructive credential wipe.
@@ -293,12 +315,39 @@ interface SecretStore {
 }
 
 /**
+ * One short-lived request to read several secret keys from the same snapshot. Callers use this
+ * instead of a sequence of per-key getters so a single container decryption can serve a whole
+ * startup snapshot without keeping plaintext values alive afterwards.
+ */
+data class SecretBatchRequest(
+    val stringKeys: Set<String> = emptySet(),
+    val longKeys: Set<String> = emptySet(),
+    val longDefaults: Map<String, Long> = emptyMap()
+)
+
+sealed interface SecretBatchValue {
+    data class Text(val value: String?) : SecretBatchValue
+    data class Number(val value: Long) : SecretBatchValue
+}
+
+data class SecretBatchResult(val values: Map<String, SecretBatchValue>)
+
+/**
+ * Optional capability implemented by stores that can serve several keys from one critical
+ * section. Callers fall back to per-key reads when a store does not implement it, so existing
+ * test doubles keep compiling unchanged.
+ */
+interface BatchSecretReader {
+    fun readBatch(request: SecretBatchRequest): SecretBatchResult
+}
+
+/**
  * Memory-only secret store for Keystore-unavailable fallback or JVM unit tests.
  * Secrets kept here never touch disk and vanish when the process terminates.
  */
 class InMemorySecretStore(
     override val strings: AppStrings
-) : SecretStore {
+) : SecretStore, BatchSecretReader {
     override val isHardwareBackedPersistent: Boolean = false
     override val isInsideSecureHardware: Boolean = false
     override val isStrongBoxBacked: Boolean = false
@@ -322,6 +371,19 @@ class InMemorySecretStore(
             values.remove(it)
             longs.remove(it)
         }
+    }
+
+    override fun readBatch(request: SecretBatchRequest): SecretBatchResult {
+        val result = LinkedHashMap<String, SecretBatchValue>(
+            request.stringKeys.size + request.longKeys.size
+        )
+        request.stringKeys.forEach { key ->
+            result[key] = SecretBatchValue.Text(values[key])
+        }
+        request.longKeys.forEach { key ->
+            result[key] = SecretBatchValue.Number(longs[key] ?: request.longDefaults[key] ?: 0L)
+        }
+        return SecretBatchResult(result)
     }
 
     override fun clearAll() {
@@ -371,7 +433,7 @@ internal class ResilientSecretStore(
      * still be on disk and readable; a record the disk refused means no launch retries by itself.
      */
     private val unfinishedDestruction: ContainerDestruction? = null
-) : SecretStore {
+) : SecretStore, BatchSecretReader {
 
     private val memoryFallback = InMemorySecretStore(delegate.strings)
 
@@ -567,6 +629,83 @@ internal class ResilientSecretStore(
         }
         keys.forEach { pending[it] = PendingOp.Remove }
         replayPending()
+    }
+
+    override fun readBatch(request: SecretBatchRequest): SecretBatchResult {
+        return synchronized(lock) {
+            replayPending()
+            if (fallbackActive) return@synchronized memoryFallback.readBatch(request)
+
+            val values = LinkedHashMap<String, SecretBatchValue>(
+                request.stringKeys.size + request.longKeys.size
+            )
+            val unresolvedStrings = ArrayList<String>(request.stringKeys.size)
+            val unresolvedLongs = ArrayList<String>(request.longKeys.size)
+
+            request.stringKeys.forEach { key ->
+                when (val op = pending[key]) {
+                    is PendingOp.PutString -> values[key] = SecretBatchValue.Text(op.value)
+                    PendingOp.Remove -> values[key] = SecretBatchValue.Text(null)
+                    null -> unresolvedStrings += key
+                    is PendingOp.PutLong -> values[key] = SecretBatchValue.Text(null)
+                }
+            }
+            request.longKeys.forEach { key ->
+                when (val op = pending[key]) {
+                    is PendingOp.PutLong -> values[key] = SecretBatchValue.Number(op.value)
+                    PendingOp.Remove -> values[key] = SecretBatchValue.Number(request.longDefaults[key] ?: 0L)
+                    null -> unresolvedLongs += key
+                    is PendingOp.PutString -> values[key] = SecretBatchValue.Number(request.longDefaults[key] ?: 0L)
+                }
+            }
+            if (unresolvedStrings.isEmpty() && unresolvedLongs.isEmpty()) {
+                return@synchronized SecretBatchResult(values)
+            }
+
+            val delegated = SecretBatchRequest(
+                stringKeys = unresolvedStrings.toSet(),
+                longKeys = unresolvedLongs.toSet(),
+                longDefaults = request.longDefaults
+            )
+            fun readFrom(target: SecretStore, batch: SecretBatchRequest): SecretBatchResult {
+                val reader = target as? BatchSecretReader
+                if (reader != null) return reader.readBatch(batch)
+                val copied = LinkedHashMap<String, SecretBatchValue>(
+                    batch.stringKeys.size + batch.longKeys.size
+                )
+                batch.stringKeys.forEach { key ->
+                    copied[key] = SecretBatchValue.Text(target.getString(key))
+                }
+                batch.longKeys.forEach { key ->
+                    copied[key] = SecretBatchValue.Number(
+                        target.getLong(key, batch.longDefaults[key] ?: 0L)
+                    )
+                }
+                return SecretBatchResult(copied)
+            }
+
+            when (val attempt = attempt { readFrom(delegate, delegated) }) {
+                is Attempt.Ok -> values.putAll(attempt.value.values)
+                is Attempt.Transient -> fillBatchDefaults(values, request)
+                Attempt.Degraded -> values.putAll(memoryFallback.readBatch(request).values)
+            }
+            fillBatchDefaults(values, request)
+            SecretBatchResult(values)
+        }
+    }
+
+    private fun fillBatchDefaults(
+        values: MutableMap<String, SecretBatchValue>,
+        request: SecretBatchRequest
+    ) {
+        request.stringKeys.forEach { key ->
+            if (key !in values) values[key] = SecretBatchValue.Text(null)
+        }
+        request.longKeys.forEach { key ->
+            if (key !in values) {
+                values[key] = SecretBatchValue.Number(request.longDefaults[key] ?: 0L)
+            }
+        }
     }
 
     override fun removeCredentials(vararg keys: String): CredentialRemoval {
@@ -1108,6 +1247,13 @@ class AppPreferences internal constructor(
 
     private val initialSecureStorageError: String? = secureStorageError
 
+    /** Serialises secret mutations with startup snapshot/seed reads so a revision is atomic. */
+    private val secretStateLock = Any()
+    private val secretRevisionCounter = AtomicLong(0L)
+
+    internal val secretRevision: Long
+        get() = secretRevisionCounter.get()
+
     private val activeSecretStore: SecretStore = when (secretStore) {
         is InMemorySecretStore -> secretStore
         is ResilientSecretStore -> secretStore
@@ -1121,6 +1267,14 @@ class AppPreferences internal constructor(
         migrateLegacyAccountEmail()
         migrateLegacyAccountDisplayName()
     }
+
+    private val initialSecretBatch: Pair<Long, SecretBatchResult> = synchronized(secretStateLock) {
+        secretRevisionCounter.get() to readSecretBatchLocked(STARTUP_SECRET_BATCH)
+    }
+
+    @Volatile
+    private var cachedStartupSeed: OneDriveStartupSeed =
+        buildOneDriveStartupSeed(initialSecretBatch.first, initialSecretBatch.second)
 
     constructor(context: Context, strings: AppStrings) : this(
         initStores(context.applicationContext, strings)
@@ -1186,7 +1340,7 @@ class AppPreferences internal constructor(
     val isStrongBoxBackedKeystore: Boolean
         get() = activeSecretStore.isStrongBoxBacked
 
-    private val _settingsFlow = MutableStateFlow(readSnapshot())
+    private val _settingsFlow = MutableStateFlow(readSnapshot(initialSecretBatch.second))
     val settingsFlow: StateFlow<AppSettingsSnapshot> = _settingsFlow.asStateFlow()
 
     init {
@@ -1204,28 +1358,30 @@ class AppPreferences internal constructor(
     var zoteroApiKey: String?
         get() = activeSecretStore.getString(SECRET_ZOTERO_API_KEY)
         set(value) {
-            activeSecretStore.putString(SECRET_ZOTERO_API_KEY, value?.trim()?.ifEmpty { null })
+            mutateSecrets {
+                activeSecretStore.putString(SECRET_ZOTERO_API_KEY, value?.trim()?.ifEmpty { null })
+            }
             emitSnapshot()
         }
 
     var oneDriveAccessToken: String?
         get() = activeSecretStore.getString(SECRET_ONEDRIVE_ACCESS_TOKEN)
         set(value) {
-            activeSecretStore.putString(SECRET_ONEDRIVE_ACCESS_TOKEN, value?.ifBlank { null })
+            mutateSecrets { activeSecretStore.putString(SECRET_ONEDRIVE_ACCESS_TOKEN, value?.ifBlank { null }) }
             emitSnapshot()
         }
 
     var oneDriveRefreshToken: String?
         get() = activeSecretStore.getString(SECRET_ONEDRIVE_REFRESH_TOKEN)
         set(value) {
-            activeSecretStore.putString(SECRET_ONEDRIVE_REFRESH_TOKEN, value?.ifBlank { null })
+            mutateSecrets { activeSecretStore.putString(SECRET_ONEDRIVE_REFRESH_TOKEN, value?.ifBlank { null }) }
             emitSnapshot()
         }
 
     var oneDriveTokenExpiresAt: Long
         get() = activeSecretStore.getLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, 0L)
         set(value) {
-            activeSecretStore.putLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, value)
+            mutateSecrets { activeSecretStore.putLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, value) }
             emitSnapshot()
         }
 
@@ -1239,32 +1395,40 @@ class AppPreferences internal constructor(
     var oneDriveSignInAttemptAt: Long
         get() = activeSecretStore.getLong(SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT, 0L)
         set(value) {
-            if (value <= 0L) {
-                activeSecretStore.removeKeys(SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT)
-            } else {
-                activeSecretStore.putLong(SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT, value)
+            mutateSecrets {
+                if (value <= 0L) {
+                    activeSecretStore.removeKeys(SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT)
+                } else {
+                    activeSecretStore.putLong(SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT, value)
+                }
             }
         }
 
     var oneDrivePkceCodeVerifier: String?
         get() = activeSecretStore.getString(SECRET_ONEDRIVE_PKCE_VERIFIER)
         set(value) {
-            activeSecretStore.putString(SECRET_ONEDRIVE_PKCE_VERIFIER, value?.ifBlank { null })
+            mutateSecrets {
+                activeSecretStore.putString(SECRET_ONEDRIVE_PKCE_VERIFIER, value?.ifBlank { null })
+            }
         }
 
     var oneDriveOAuthState: String?
         get() = activeSecretStore.getString(SECRET_ONEDRIVE_OAUTH_STATE)
         set(value) {
-            activeSecretStore.putString(SECRET_ONEDRIVE_OAUTH_STATE, value?.ifBlank { null })
+            mutateSecrets {
+                activeSecretStore.putString(SECRET_ONEDRIVE_OAUTH_STATE, value?.ifBlank { null })
+            }
         }
 
     var oneDriveOAuthStateCreatedAt: Long
         get() = activeSecretStore.getLong(SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT, 0L)
         set(value) {
-            if (value <= 0L) {
-                activeSecretStore.removeKeys(SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT)
-            } else {
-                activeSecretStore.putLong(SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT, value)
+            mutateSecrets {
+                if (value <= 0L) {
+                    activeSecretStore.removeKeys(SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT)
+                } else {
+                    activeSecretStore.putLong(SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT, value)
+                }
             }
         }
 
@@ -1273,15 +1437,18 @@ class AppPreferences internal constructor(
      * to [io.github.lionelsy.zoteroreader.util.SafeCrashRecorder] so recorded and displayed
      * diagnostics strip the exact values, including access tokens and pending OAuth material.
      */
-    internal fun diagnosticsSecretValues(): List<String> = listOfNotNull(
-        zoteroApiKey,
-        oneDriveAccessToken,
-        oneDriveRefreshToken,
-        oneDrivePkceCodeVerifier,
-        oneDriveOAuthState,
-        oneDriveAccountEmail,
-        oneDriveAccountDisplayName
-    ).filter { value -> value.isNotBlank() }
+    internal fun diagnosticsSecretValues(): List<String> {
+        val batch = readSecretBatch(DIAGNOSTICS_SECRET_BATCH)
+        return listOf(
+            SECRET_ZOTERO_API_KEY,
+            SECRET_ONEDRIVE_ACCESS_TOKEN,
+            SECRET_ONEDRIVE_REFRESH_TOKEN,
+            SECRET_ONEDRIVE_PKCE_VERIFIER,
+            SECRET_ONEDRIVE_OAUTH_STATE,
+            SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+        ).mapNotNull { key -> batch.text(key)?.takeIf { it.isNotBlank() } }
+    }
 
     // -------------------------------------------------------------------------
     // Non-Sensitive User Preferences (Standard SharedPreferences)
@@ -1345,7 +1512,9 @@ class AppPreferences internal constructor(
     var oneDriveAccountEmail: String?
         get() = activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_EMAIL)
         set(value) {
-            activeSecretStore.putString(SECRET_ONEDRIVE_ACCOUNT_EMAIL, value?.trim()?.ifEmpty { null })
+            mutateSecrets {
+                activeSecretStore.putString(SECRET_ONEDRIVE_ACCOUNT_EMAIL, value?.trim()?.ifEmpty { null })
+            }
             // Scrub any value written by an older build even if the setter is never called again.
             generalStore.removeKeys(KEY_ONEDRIVE_ACCOUNT_EMAIL)
             emitSnapshot()
@@ -1358,10 +1527,12 @@ class AppPreferences internal constructor(
     var oneDriveAccountDisplayName: String?
         get() = activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
         set(value) {
-            activeSecretStore.putString(
-                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
-                value?.trim()?.ifEmpty { null }
-            )
+            mutateSecrets {
+                activeSecretStore.putString(
+                    SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                    value?.trim()?.ifEmpty { null }
+                )
+            }
             generalStore.removeKeys(KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
             emitSnapshot()
         }
@@ -1493,6 +1664,54 @@ class AppPreferences internal constructor(
         }
 
     /**
+     * Optional A-tier foreground-only incremental sync. Kept as a general UI preference across
+     * credential wipes (default off) and never triggers a full sync.
+     */
+    var autoSyncEnabled: Boolean
+        get() = generalStore.getBoolean(KEY_AUTO_SYNC_ENABLED, false)
+        set(value) {
+            generalStore.putBoolean(KEY_AUTO_SYNC_ENABLED, value)
+            emitSnapshot()
+        }
+
+    /**
+     * Preferred translation PDF layout for batch downloads. Stored by enum name in general
+     * preferences; an unknown value reads as mono-first (the product default).
+     */
+    var translationPdfFormatPreference: TranslationFormatPreference
+        get() {
+            val raw = generalStore.getString(KEY_TRANSLATION_PDF_FORMAT_PREFERENCE)
+            return TranslationFormatPreference.entries.firstOrNull { it.name == raw }
+                ?: TranslationFormatPreference.MONO_FIRST
+        }
+        set(value) {
+            generalStore.putString(KEY_TRANSLATION_PDF_FORMAT_PREFERENCE, value.name)
+            emitSnapshot()
+        }
+
+    /** General-state bookkeeping for auto-sync backoff; reset with the library on clear-all. */
+    internal var autoSyncLastAttemptAt: Long
+        get() = generalStore.getLong(KEY_AUTO_SYNC_LAST_ATTEMPT_AT, 0L)
+        set(value) {
+            if (value <= 0L) {
+                generalStore.removeKeys(KEY_AUTO_SYNC_LAST_ATTEMPT_AT)
+            } else {
+                generalStore.putLong(KEY_AUTO_SYNC_LAST_ATTEMPT_AT, value)
+            }
+        }
+
+    internal var autoSyncFailureStreak: Int
+        get() = generalStore.getLong(KEY_AUTO_SYNC_FAILURE_STREAK, 0L)
+            .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        set(value) {
+            if (value <= 0) {
+                generalStore.removeKeys(KEY_AUTO_SYNC_FAILURE_STREAK)
+            } else {
+                generalStore.putLong(KEY_AUTO_SYNC_FAILURE_STREAK, value.toLong())
+            }
+        }
+
+    /**
      * Optional privacy toggle controlling `WindowManager.LayoutParams.FLAG_SECURE` to block
      * screenshots, screen recording, and Recents thumbnails. Defaults to `false` so academic
      * screenshot workflows remain unaffected unless explicitly enabled.
@@ -1526,15 +1745,17 @@ class AppPreferences internal constructor(
     }
 
     fun clearTransientPkceState() {
-        activeSecretStore.removeKeys(
-            SECRET_ONEDRIVE_PKCE_VERIFIER,
-            SECRET_ONEDRIVE_OAUTH_STATE,
-            SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT
-        )
+        mutateSecrets {
+            activeSecretStore.removeKeys(
+                SECRET_ONEDRIVE_PKCE_VERIFIER,
+                SECRET_ONEDRIVE_OAUTH_STATE,
+                SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT
+            )
+        }
     }
 
     fun clearZoteroCredentials() {
-        activeSecretStore.removeKeys(SECRET_ZOTERO_API_KEY)
+        mutateSecrets { activeSecretStore.removeKeys(SECRET_ZOTERO_API_KEY) }
         generalStore.removeKeys(
             KEY_ZOTERO_USER_ID,
             KEY_ZOTERO_USERNAME,
@@ -1545,17 +1766,19 @@ class AppPreferences internal constructor(
 
     /** Ends the session the way the app itself does; see [signOutOneDriveSession] for the user's way. */
     fun clearOneDriveSession() {
-        activeSecretStore.removeKeys(
-            SECRET_ONEDRIVE_ACCESS_TOKEN,
-            SECRET_ONEDRIVE_REFRESH_TOKEN,
-            SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
-            SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
-            SECRET_ONEDRIVE_PKCE_VERIFIER,
-            SECRET_ONEDRIVE_OAUTH_STATE,
-            SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
-            SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
-        )
+        mutateSecrets {
+            activeSecretStore.removeKeys(
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+                SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
+                SECRET_ONEDRIVE_PKCE_VERIFIER,
+                SECRET_ONEDRIVE_OAUTH_STATE,
+                SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+            )
+        }
         try {
             generalStore.removeKeys(
                 // Legacy plaintext location from before the encrypted-email migration.
@@ -1577,20 +1800,24 @@ class AppPreferences internal constructor(
      * losing them with the process costs nothing.
      */
     fun signOutOneDriveSession(): CredentialRemoval {
-        val removal = activeSecretStore.removeCredentials(
-            SECRET_ONEDRIVE_ACCESS_TOKEN,
-            SECRET_ONEDRIVE_REFRESH_TOKEN,
-            SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
-        )
-        try {
-            activeSecretStore.removeKeys(
-                SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
-                SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
-                SECRET_ONEDRIVE_PKCE_VERIFIER,
-                SECRET_ONEDRIVE_OAUTH_STATE,
-                SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT
+        val removal = mutateSecrets {
+            activeSecretStore.removeCredentials(
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
             )
+        }
+        try {
+            mutateSecrets {
+                activeSecretStore.removeKeys(
+                    SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+                    SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
+                    SECRET_ONEDRIVE_PKCE_VERIFIER,
+                    SECRET_ONEDRIVE_OAUTH_STATE,
+                    SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT
+                )
+            }
             generalStore.removeKeys(
                 // Legacy plaintext location from before the encrypted-email migration.
                 KEY_ONEDRIVE_ACCOUNT_EMAIL,
@@ -1627,8 +1854,10 @@ class AppPreferences internal constructor(
      * this off the main thread.
      */
     fun clearAllSecrets(): SecretWipeResult {
-        activeSecretStore.removeKeys(*ALL_SECRET_KEYS)
-        val wipeResult = activeSecretStore.wipeAllSecrets()
+        val wipeResult = mutateSecrets {
+            activeSecretStore.removeKeys(*ALL_SECRET_KEYS)
+            activeSecretStore.wipeAllSecrets()
+        }
         generalStore.removeKeys(
             KEY_ZOTERO_USER_ID,
             KEY_ZOTERO_USERNAME,
@@ -1648,7 +1877,10 @@ class AppPreferences internal constructor(
             KEY_LOCAL_STORAGE_MIRROR_PATH,
             KEY_ONEDRIVE_ACCOUNT_EMAIL,
             KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
-            KEY_ONEDRIVE_SCOPE_STATUS
+            KEY_ONEDRIVE_SCOPE_STATUS,
+            // Auto-sync backoff belongs to the deleted library; the on/off UI preference stays.
+            KEY_AUTO_SYNC_LAST_ATTEMPT_AT,
+            KEY_AUTO_SYNC_FAILURE_STREAK
         )
         lastSecretWipeResult = wipeResult
         emitSnapshot()
@@ -1675,10 +1907,12 @@ class AppPreferences internal constructor(
     private fun migrateLegacyAccountEmail() {
         val legacy = generalStore.getString(KEY_ONEDRIVE_ACCOUNT_EMAIL) ?: return
         if (activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_EMAIL).isNullOrBlank()) {
-            activeSecretStore.putString(
-                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-                legacy.trim().ifEmpty { null }
-            )
+            mutateSecrets {
+                activeSecretStore.putString(
+                    SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                    legacy.trim().ifEmpty { null }
+                )
+            }
         }
         generalStore.removeKeys(KEY_ONEDRIVE_ACCOUNT_EMAIL)
     }
@@ -1686,10 +1920,12 @@ class AppPreferences internal constructor(
     private fun migrateLegacyAccountDisplayName() {
         val legacy = generalStore.getString(KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME) ?: return
         if (activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME).isNullOrBlank()) {
-            activeSecretStore.putString(
-                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
-                legacy.trim().ifEmpty { null }
-            )
+            mutateSecrets {
+                activeSecretStore.putString(
+                    SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                    legacy.trim().ifEmpty { null }
+                )
+            }
         }
         generalStore.removeKeys(KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
     }
@@ -1729,16 +1965,102 @@ class AppPreferences internal constructor(
             .joinToString("\n") { (key, count) -> "$key=$count" }
             .ifEmpty { null }
 
-    private fun readSnapshot(): AppSettingsSnapshot {
-        // Probe encrypted fields first so any runtime Keystore fallback updates status flags
-        // reflected in the very same snapshot.
-        val apiKey = zoteroApiKey
+    private inline fun <T> mutateSecrets(block: () -> T): T = synchronized(secretStateLock) {
+        try {
+            block()
+        } finally {
+            secretRevisionCounter.incrementAndGet()
+        }
+    }
+
+    private fun readSecretBatchLocked(request: SecretBatchRequest): SecretBatchResult {
+        val reader = activeSecretStore as? BatchSecretReader
+        if (reader != null) return reader.readBatch(request)
+        val values = LinkedHashMap<String, SecretBatchValue>(
+            request.stringKeys.size + request.longKeys.size
+        )
+        request.stringKeys.forEach { key ->
+            values[key] = SecretBatchValue.Text(activeSecretStore.getString(key))
+        }
+        request.longKeys.forEach { key ->
+            values[key] = SecretBatchValue.Number(
+                activeSecretStore.getLong(key, request.longDefaults[key] ?: 0L)
+            )
+        }
+        return SecretBatchResult(values)
+    }
+
+    internal fun readSecretBatch(request: SecretBatchRequest): SecretBatchResult =
+        synchronized(secretStateLock) { readSecretBatchLocked(request) }
+
+    private fun SecretBatchResult.text(key: String): String? =
+        (values[key] as? SecretBatchValue.Text)?.value
+
+    private fun SecretBatchResult.number(key: String): Long =
+        (values[key] as? SecretBatchValue.Number)?.value ?: 0L
+
+    /**
+     * Derived startup seed for [OneDriveAuthManager]. Reuses the startup snapshot while no
+     * secret changed; after any secret mutation the revision moved and one fresh batch read
+     * rebuilds it. The return value contains no raw credential material.
+     */
+    internal fun oneDriveStartupSeedIfCurrent(): OneDriveStartupSeed {
+        return synchronized(secretStateLock) {
+            val revision = secretRevisionCounter.get()
+            cachedStartupSeed.takeIf { it.credentialRevision == revision }?.let { return@synchronized it }
+            val batch = readSecretBatchLocked(STARTUP_SECRET_BATCH)
+            buildOneDriveStartupSeed(revision, batch).also { cachedStartupSeed = it }
+        }
+    }
+
+    private fun buildOneDriveStartupSeed(
+        revision: Long,
+        batch: SecretBatchResult
+    ): OneDriveStartupSeed {
+        val access = batch.text(SECRET_ONEDRIVE_ACCESS_TOKEN)
+        val refresh = batch.text(SECRET_ONEDRIVE_REFRESH_TOKEN)
+        val email = batch.text(SECRET_ONEDRIVE_ACCOUNT_EMAIL)
+        val displayName = batch.text(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
+        val pkce = batch.text(SECRET_ONEDRIVE_PKCE_VERIFIER)
+        val oauthState = batch.text(SECRET_ONEDRIVE_OAUTH_STATE)
+        val oauthStateCreatedAt = batch.number(SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT)
+        val hasAccess = !access.isNullOrBlank()
+        val hasRefresh = !refresh.isNullOrBlank()
+        val hasTokens = hasAccess || hasRefresh
+        return OneDriveStartupSeed(
+            credentialRevision = revision,
+            hasAccessToken = hasAccess,
+            hasRefreshToken = hasRefresh,
+            hasAnySessionMaterial = hasTokens ||
+                !displayName.isNullOrBlank() ||
+                !email.isNullOrBlank() ||
+                !pkce.isNullOrBlank() ||
+                !oauthState.isNullOrBlank() ||
+                oauthStateCreatedAt > 0L,
+            account = OneDriveAccountInfo(
+                isSignedIn = hasTokens,
+                displayName = if (hasTokens) displayName else null,
+                email = if (hasTokens) email else null,
+                expiresAtMillis = if (hasTokens) batch.number(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT) else 0L
+            )
+        )
+    }
+
+    private fun readSnapshot(): AppSettingsSnapshot =
+        readSnapshot(synchronized(secretStateLock) { readSecretBatchLocked(STARTUP_SECRET_BATCH) })
+
+    private fun readSnapshot(batch: SecretBatchResult): AppSettingsSnapshot {
+        // The batch is the one encrypted container read for this snapshot; probing the encrypted
+        // store first lets a runtime Keystore fallback update status flags reflected below.
+        val apiKey = batch.text(SECRET_ZOTERO_API_KEY)
         val maskedKey = when {
             apiKey.isNullOrEmpty() -> ""
             apiKey.length <= 4 -> "••••"
             else -> "••••••${apiKey.takeLast(4)}"
         }
-        val hasToken = !oneDriveAccessToken.isNullOrBlank() || !oneDriveRefreshToken.isNullOrBlank()
+        val access = batch.text(SECRET_ONEDRIVE_ACCESS_TOKEN)
+        val refresh = batch.text(SECRET_ONEDRIVE_REFRESH_TOKEN)
+        val hasToken = !access.isNullOrBlank() || !refresh.isNullOrBlank()
 
         return AppSettingsSnapshot(
             zoteroUserId = zoteroUserId,
@@ -1749,8 +2071,8 @@ class AppPreferences internal constructor(
             oneDriveClientId = oneDriveClientId,
             oneDriveBasePath = oneDriveBasePath,
             localStorageMirrorPath = localStorageMirrorPath,
-            oneDriveAccountEmail = oneDriveAccountEmail,
-            oneDriveAccountDisplayName = oneDriveAccountDisplayName,
+            oneDriveAccountEmail = batch.text(SECRET_ONEDRIVE_ACCOUNT_EMAIL),
+            oneDriveAccountDisplayName = batch.text(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME),
             hasOneDriveToken = hasToken,
             cacheLimitBytes = cacheLimitBytes,
             showAutoTags = showAutoTags,
@@ -1761,7 +2083,9 @@ class AppPreferences internal constructor(
             oneDriveScopeStatus = oneDriveScopeStatus,
             screenProtectionEnabled = screenProtectionEnabled,
             isStrongBoxBackedKeystore = isStrongBoxBackedKeystore,
-            themeMode = themeMode
+            themeMode = themeMode,
+            autoSyncEnabled = autoSyncEnabled,
+            translationPdfFormatPreference = translationPdfFormatPreference
         )
     }
 
@@ -1848,28 +2172,60 @@ class AppPreferences internal constructor(
             SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
         )
 
-        private const val KEY_ZOTERO_USER_ID = "zotero_user_id"
-        private const val KEY_ZOTERO_USERNAME = "zotero_username"
-        private const val KEY_ZOTERO_READ_ONLY_VERIFIED = "zotero_read_only_verified"
-        private const val KEY_PARSE_FAILURE_COUNTS = "zotero_parse_failure_counts"
-        private const val KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION =
+        internal val STARTUP_SECRET_BATCH = SecretBatchRequest(
+            stringKeys = setOf(
+                SECRET_ZOTERO_API_KEY,
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_PKCE_VERIFIER,
+                SECRET_ONEDRIVE_OAUTH_STATE,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+            ),
+            longKeys = setOf(
+                SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+                SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT
+            )
+        )
+
+        internal val DIAGNOSTICS_SECRET_BATCH = SecretBatchRequest(
+            stringKeys = setOf(
+                SECRET_ZOTERO_API_KEY,
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_PKCE_VERIFIER,
+                SECRET_ONEDRIVE_OAUTH_STATE,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+            )
+        )
+
+        internal const val KEY_ZOTERO_USER_ID = "zotero_user_id"
+        internal const val KEY_ZOTERO_USERNAME = "zotero_username"
+        internal const val KEY_ZOTERO_READ_ONLY_VERIFIED = "zotero_read_only_verified"
+        internal const val KEY_PARSE_FAILURE_COUNTS = "zotero_parse_failure_counts"
+        internal const val KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION =
             "zotero_parse_failure_applied_through_version"
-        private const val KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH = "zotero_last_sync_failure_was_full_refetch"
-        private const val KEY_ONEDRIVE_CLIENT_ID = "onedrive_client_id"
-        private const val KEY_ONEDRIVE_BASE_PATH = "onedrive_base_path"
-        private const val KEY_LOCAL_STORAGE_MIRROR_PATH = "local_storage_mirror_path"
-        private const val KEY_ONEDRIVE_ACCOUNT_EMAIL = "onedrive_account_email"
-        private const val KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME = "onedrive_account_display_name"
-        private const val KEY_ONEDRIVE_SCOPE_STATUS = "onedrive_scope_status"
-        private const val KEY_CACHE_LIMIT_BYTES = "cache_limit_bytes"
-        private const val KEY_SHOW_AUTO_TAGS = "show_auto_tags"
-        private const val KEY_ITEM_SORT_ORDER = "item_sort_order"
-        private const val KEY_THEME_MODE = "theme_mode"
-        private const val KEY_FTS_CREATORS_REBUILT_V4 = "fts_creators_rebuilt_v4"
-        private const val KEY_PDF_NIGHT_INVERT = "pdf_night_invert"
-        private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
-        private const val KEY_COLLAPSED_COLLECTION_KEYS = "collapsed_collection_keys"
-        private const val KEY_PINNED_COLLECTION_KEYS = "pinned_collection_keys"
+        internal const val KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH = "zotero_last_sync_failure_was_full_refetch"
+        internal const val KEY_ONEDRIVE_CLIENT_ID = "onedrive_client_id"
+        internal const val KEY_ONEDRIVE_BASE_PATH = "onedrive_base_path"
+        internal const val KEY_LOCAL_STORAGE_MIRROR_PATH = "local_storage_mirror_path"
+        internal const val KEY_ONEDRIVE_ACCOUNT_EMAIL = "onedrive_account_email"
+        internal const val KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME = "onedrive_account_display_name"
+        internal const val KEY_ONEDRIVE_SCOPE_STATUS = "onedrive_scope_status"
+        internal const val KEY_CACHE_LIMIT_BYTES = "cache_limit_bytes"
+        internal const val KEY_SHOW_AUTO_TAGS = "show_auto_tags"
+        internal const val KEY_ITEM_SORT_ORDER = "item_sort_order"
+        internal const val KEY_THEME_MODE = "theme_mode"
+        internal const val KEY_FTS_CREATORS_REBUILT_V4 = "fts_creators_rebuilt_v4"
+        internal const val KEY_PDF_NIGHT_INVERT = "pdf_night_invert"
+        internal const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
+        internal const val KEY_COLLAPSED_COLLECTION_KEYS = "collapsed_collection_keys"
+        internal const val KEY_PINNED_COLLECTION_KEYS = "pinned_collection_keys"
+        internal const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
+        internal const val KEY_AUTO_SYNC_LAST_ATTEMPT_AT = "auto_sync_last_attempt_at"
+        internal const val KEY_AUTO_SYNC_FAILURE_STREAK = "auto_sync_failure_streak"
+        internal const val KEY_TRANSLATION_PDF_FORMAT_PREFERENCE = "translation_pdf_format_preference"
 
         /**
          * Factory for JVM unit tests using isolated in-memory stores.

@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ===== Ongoing work notification (sync + PDF downloads) ===== -->
+    <string name="transfer_notification_title_pdf">正在下载 PDF</string>
+    <string name="transfer_notification_pdf_progress">已完成 %1$s / %2$s · 下载中 %3$s 项 · 排队 %4$s 项</string>
+    <string name="transfer_notification_pdf_progress_no_active">已完成 %1$s / %2$s · 排队 %3$s 项</string>
+    <string name="transfer_notification_action_cancel_download">取消下载</string>
+    <string name="transfer_notification_title_sync_and_pdf">正在同步与下载</string>
+    <string name="transfer_notification_sync_preparing">同步：正在准备…</string>
+    <string name="transfer_notification_sync_line">同步：已处理 %1$s / %2$s 条</string>
+    <string name="transfer_notification_pdf_line">PDF：已完成 %1$s / %2$s，排队 %3$s</string>
+    <string name="transfer_notification_action_cancel_all">全部取消</string>
+    <string name="transfer_notification_completed_title">下载完成</string>
+    <string name="transfer_notification_completed_text">%1$s 个已离线，%2$s 个失败</string>
+    <string name="transfer_system_timeout_notice">系统时限已到，下载已停止；已完成的进度会保留</string>
+
+    <string name="settings_translation_format_title">翻译版 PDF 下载优先级</string>
+    <string name="settings_translation_format_subtitle">批量下载翻译版时的格式偏好；确认卡中可临时切换</string>
+    <string name="settings_translation_format_mono_first">单栏优先（推荐）</string>
+    <string name="settings_translation_format_dual_first">双语对照优先</string>
+    <string name="settings_translation_format_both">两者都下载</string>
+
+    <!-- ===== In-app download queue ===== -->
+    <string name="transfer_queue_bar_summary">下载中 %1$s/%2$s · %3$s 排队</string>
+    <string name="transfer_queue_bar_action_cancel_all">取消全部</string>
+    <string name="transfer_queue_bar_action_open">查看下载队列</string>
+    <string name="transfer_queue_title">下载队列</string>
+    <string name="transfer_queue_empty">没有下载任务</string>
+    <string name="transfer_queue_action_clear_finished">清除已完成</string>
+    <string name="transfer_queue_action_retry">重试</string>
+    <string name="transfer_queue_action_cancel">取消</string>
+    <string name="transfer_queue_action_close">关闭</string>
+    <string name="transfer_item_state_queued">排队第 %1$s 位</string>
+    <string name="transfer_item_state_running">下载中</string>
+    <string name="transfer_item_state_succeeded">已完成</string>
+    <string name="transfer_item_state_failed">失败</string>
+    <string name="transfer_item_state_cancelled">已取消</string>
+    <string name="transfer_item_state_skipped">已跳过</string>
+    <string name="transfer_batch_label_selected">已选 %1$s 篇</string>
+    <string name="transfer_batch_label_collection">分组：%1$s</string>
+
+    <!-- ===== Settings: optional foreground auto incremental sync ===== -->
+    <string name="settings_auto_sync_title">回到应用时自动增量同步</string>
+    <string name="settings_notification_settings_entry">系统通知设置</string>
+    <string name="settings_notification_settings_hint">Android 13 及以上若关闭通知权限，同步与下载仍会在后台继续，但不会显示进度通知</string>
+    <string name="settings_auto_sync_description">仅在你打开或回到应用、且距上次同步已超过 6 小时时尝试；只做增量，首次同步仍需手动完成。失败会逐步退避；不会定时后台运行或开机自启；Android 13 及以上关闭通知权限时前台服务仍可运行，只是不显示通知</string>
+    <!-- ===== List batch selection ===== -->
+    <string name="list_batch_action_enter">批量下载译文</string>
+    <string name="list_batch_action_download">下载译文</string>
+    <string name="list_batch_selection_count">已选 %1$s 项</string>
+    <string name="list_batch_action_select_all">全选当前列表</string>
+    <string name="list_batch_action_deselect_all">取消全选</string>
+    <string name="list_batch_action_exit_selection">退出选择</string>
+    <string name="list_batch_item_long_click">长按进入批量选择</string>
+
+    <!-- ===== Shared batch download confirm card ===== -->
+    <string name="batch_confirm_title">批量下载翻译版 PDF</string>
+    <string name="batch_confirm_selected_summary">已选 %1$s 篇 · 将入队 %2$s 篇（%3$s 个文件）</string>
+    <string name="batch_confirm_skipped_summary">无译版跳过 %1$s 篇 · 歧义跳过 %2$s 篇 · 已离线跳过 %3$s 篇</string>
+    <string name="batch_confirm_summary_no_files">没有可下载项</string>
+    <string name="batch_confirm_updating">正在更新下载计划…</string>
+    <string name="batch_confirm_scope_title">下载范围</string>
+    <string name="batch_confirm_scope_translations_only">仅译版</string>
+    <string name="batch_confirm_scope_fallback_original">无译版下原文</string>
+    <string name="batch_confirm_scope_all_pdfs">全部 PDF</string>
+    <string name="batch_confirm_format_title">格式偏好</string>
+    <string name="batch_confirm_format_mono_first">单栏优先</string>
+    <string name="batch_confirm_format_dual_first">双语优先</string>
+    <string name="batch_confirm_format_both">两者都下</string>
+    <string name="batch_confirm_format_both_hint">每篇最多下载 2 个文件（单栏 + 双语）</string>
+    <string name="batch_confirm_budget">预估新增 %1$s · 当前缓存 %2$s / 上限 %3$s</string>
+    <string name="batch_confirm_budget_unlimited">预估新增 %1$s · 当前缓存 %2$s · 缓存上限不限</string>
+    <string name="batch_confirm_budget_exceeded">超过当前缓存可用空间 %1$s；确认后将只下载能放下的文件，其余会跳过</string>
+    <string name="batch_confirm_local_unavailable">%1$s 个文件不在本地文件夹，无法离线下载</string>
+    <string name="batch_confirm_action_cancel">取消</string>
+    <string name="batch_confirm_action_start">开始下载</string>
+    <string name="batch_confirm_plan_failed">生成下载计划失败：%1$s</string>
+
+    <!-- ===== Translation batch completion summary ===== -->
+    <string name="translation_batch_summary_header">翻译版下载「%1$s」：%2$s</string>
+    <string name="translation_batch_summary_success">已离线 %1$s 篇（%2$s 个文件）</string>
+    <string name="translation_batch_summary_evicted">已按缓存上限淘汰 %1$s 个文件</string>
+    <string name="translation_batch_summary_failed">失败 %1$s 个文件</string>
+    <string name="translation_batch_summary_skipped_no_translation">无译版跳过 %1$s 篇</string>
+    <string name="translation_batch_summary_skipped_ambiguous">歧义跳过 %1$s 篇</string>
+    <string name="translation_batch_summary_skipped_offline">已离线跳过 %1$s 篇</string>
+    <string name="translation_batch_summary_skipped_limit">超预算跳过 %1$s 个文件</string>
+    <string name="translation_batch_summary_skipped_unavailable">本地缺失跳过 %1$s 个文件</string>
+    <string name="translation_batch_summary_cancelled">已取消 %1$s 个文件</string>
+    <string name="translation_batch_summary_nothing">没有可下载项</string>
+    <string name="translation_batch_summary_separator">；</string>
+    <string name="translation_batch_failed_prefix">翻译版下载失败</string>
+    <string name="translation_batch_cancelled">已取消翻译版下载</string>
+
+    <!-- ===== Queue sheet ===== -->
+    <string name="transfer_queue_batches_title">批量下载</string>
+    <string name="transfer_queue_singles_title">单篇下载</string>
+    <string name="transfer_queue_batch_cancel">取消批次</string>
+    <string name="transfer_item_state_running_bytes">下载中 %1$s / %2$s</string>
+    <string name="transfer_item_waiting">等待：%1$s</string>
+</resources>

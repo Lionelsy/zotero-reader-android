@@ -263,7 +263,7 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
     private val cipher: GcmCipher = AndroidGcmCipher,
     private val lock: Any = Any(),
     private val rollbackGuard: SecretRollbackGuard = defaultSecretRollbackGuard(storage)
-) : SecretStore {
+) : SecretStore, BatchSecretReader {
 
     private val generationProvider: GenerationSecretKeyProvider? =
         keyProvider as? GenerationSecretKeyProvider
@@ -287,6 +287,14 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
     private val legacyHardwareStatus: SecretKeyHardwareStatus by lazy(LazyThreadSafetyMode.NONE) {
         keyProvider.hardwareStatus()
     }
+
+    private data class HardwareStatusCache(
+        val generation: Int,
+        val status: SecretKeyHardwareStatus
+    )
+
+    @Volatile
+    private var hardwareStatusCache: HardwareStatusCache? = null
 
     init {
         val provider = generationProvider
@@ -381,7 +389,34 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
 
     private fun currentHardwareStatus(): SecretKeyHardwareStatus {
         val provider = generationProvider ?: return legacyHardwareStatus
-        return provider.hardwareStatusForGeneration(activeGeneration)
+        val generation = activeGeneration
+        hardwareStatusCache?.takeIf { it.generation == generation }?.let { return it.status }
+        val status = provider.hardwareStatusForGeneration(generation)
+        if (activeGeneration == generation) {
+            hardwareStatusCache = HardwareStatusCache(generation, status)
+        }
+        return status
+    }
+
+    override fun readBatch(request: SecretBatchRequest): SecretBatchResult {
+        return synchronized(lock) {
+            cleanupPendingGenerationKey()
+            val entries = loadEntries()
+            val values = LinkedHashMap<String, SecretBatchValue>(
+                request.stringKeys.size + request.longKeys.size
+            )
+            request.stringKeys.forEach { key ->
+                val value = (entries[key] as? SecretEntry.Text)?.value
+                values[key] = SecretBatchValue.Text(value)
+            }
+            request.longKeys.forEach { key ->
+                val value = (entries[key] as? SecretEntry.Number)?.value
+                    ?: request.longDefaults[key]
+                    ?: 0L
+                values[key] = SecretBatchValue.Number(value)
+            }
+            SecretBatchResult(values)
+        }
     }
 
     override fun getString(key: String): String? = synchronized(lock) {

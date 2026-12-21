@@ -25,6 +25,7 @@ import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.db.ItemListMetaRow
 import io.github.lionelsy.zoteroreader.data.db.ItemSearchListRow
 import io.github.lionelsy.zoteroreader.data.db.LastReadAtWriteCoalescer
+import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
@@ -55,11 +56,17 @@ import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReport
 import io.github.lionelsy.zoteroreader.data.onedrive.PrefetchReportService
 import io.github.lionelsy.zoteroreader.data.onedrive.SafeDownloadException
 import io.github.lionelsy.zoteroreader.data.onedrive.ScopedDownloadCanceller
+import io.github.lionelsy.zoteroreader.data.onedrive.TranslationBatchExecutionRequest
+import io.github.lionelsy.zoteroreader.data.onedrive.TranslationBatchPrefetchService
+import io.github.lionelsy.zoteroreader.data.onedrive.TranslationBatchRequest
+import io.github.lionelsy.zoteroreader.data.onedrive.TranslationPaperInput
 import io.github.lionelsy.zoteroreader.data.onedrive.isOfflineTruth
 import io.github.lionelsy.zoteroreader.data.onedrive.localMirrorGrantToTake
 import io.github.lionelsy.zoteroreader.data.onedrive.planLocalMirrorClear
 import io.github.lionelsy.zoteroreader.data.onedrive.probeLocalMirrorUpdate
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.AppSettingsSnapshot
+import io.github.lionelsy.zoteroreader.data.prefs.StartupUiSeed
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -73,8 +80,10 @@ import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
+import io.github.lionelsy.zoteroreader.domain.PdfCacheService
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.domain.ZoteroSyncService
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
@@ -91,6 +100,9 @@ import io.github.lionelsy.zoteroreader.ui.list.resolveListSource
 import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfSwitchPagePlan
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationSelectionPolicy
 import io.github.lionelsy.zoteroreader.ui.pdf.openedPdfSession
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfNoteSummariesFlow
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfSessionAfterPageReport
@@ -104,8 +116,22 @@ import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionRunner
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
 import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
+import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmState
+import io.github.lionelsy.zoteroreader.ui.transfer.translationBatchSummary
 import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
+import io.github.lionelsy.zoteroreader.sync.MaintenanceGate
+import io.github.lionelsy.zoteroreader.sync.ClearAllDataOwner
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
+import io.github.lionelsy.zoteroreader.sync.SyncController
+import io.github.lionelsy.zoteroreader.sync.transfer.PdfTransferCoordinator
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferCancelReason
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferHandle
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemSnapshot
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferKind
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferMaintenanceReason
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferMaintenanceToken
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferPriority
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferQueueSnapshot
 import io.github.lionelsy.zoteroreader.sync.asClearAllDataOwner
 import io.github.lionelsy.zoteroreader.sync.releasePersistedSafGrant
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
@@ -128,6 +154,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -962,6 +989,7 @@ private const val OAUTH_PROCESSING_TOPIC = "oauth-processing"
 
 /** Topic of the over-limit prefetch prompt, withdrawn when a library reset or new prefetch starts. */
 private const val PREFETCH_LIMIT_PROMPT_TOPIC = "prefetch-limit-prompt"
+internal const val BATCH_CONFIRM_DEBOUNCE_MS = 1_000L
 
 /** Longer than this is not read within the short snackbar duration, in any language. */
 const val SNACKBAR_LONG_MESSAGE_CHARACTERS = 120
@@ -1064,11 +1092,12 @@ internal class ClearAllWriters {
      */
     suspend fun stopAll(
         joinTimeoutMillis: Long = DEFAULT_JOIN_TIMEOUT_MS,
+        except: Job? = null,
         cancelAttachmentDownload: (String) -> Unit
     ): List<String> {
         val pending = synchronized(this) {
             entries
-                .filterKeys { !it.isCompleted }
+                .filterKeys { !it.isCompleted && it !== except }
                 .map { (job, entry) -> ClearableWriter(entry.name, job, entry.attachmentKey) }
         }
         // A cooperative download loop checks its handle at the next chunk. Signal it before
@@ -1356,6 +1385,14 @@ internal class OpenLandingPage(initialPage: Int?) {
     }
 }
 
+internal fun transferCancelNoticeMessage(
+    notice: io.github.lionelsy.zoteroreader.sync.transfer.TransferNotice,
+    strings: AppStrings
+): String = when (notice.reason) {
+    TransferCancelReason.SYSTEM_TIMEOUT -> strings[R.string.transfer_system_timeout_notice]
+    else -> strings[R.string.viewmodel_prefetch_cancelled]
+}
+
 /** User-facing summary of a completed prefetch; testable without Android/Room. */
 internal fun prefetchSummary(collectionName: String, report: PrefetchReport, strings: AppStrings): String {
     val parts = buildList {
@@ -1489,10 +1526,175 @@ internal fun resolveExternalUrlOpenPlan(raw: String): ExternalUrlOpenPlan {
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class MainViewModel(
     private val deps: AppDependencies,
-    private val application: ZoteroOdApplication
+    private val application: ZoteroOdApplication,
+    private val startupSeed: StartupUiSeed? = null,
+    private val deferredRuntime: Boolean = false
 ) : ViewModel() {
 
-    private val libraryDao = deps.database.libraryDao()
+    init {
+        require(!deferredRuntime || startupSeed != null) {
+            "deferred startup requires a general-preferences seed"
+        }
+    }
+
+    @Volatile
+    private var boundPrefs: AppPreferences? = null
+
+    @Volatile
+    private var boundZoteroSync: ZoteroSyncService? = null
+
+    @Volatile
+    private var boundOneDriveAuth: OneDriveAuthService? = null
+
+    @Volatile
+    private var boundOneDriveFiles: OneDriveFileService? = null
+
+    @Volatile
+    private var boundPdfCache: PdfCacheService? = null
+
+    @Volatile
+    private var boundClearAllOwner: ClearAllDataOwner? = null
+
+    @Volatile
+    private var boundSyncController: SyncController? = null
+
+    @Volatile
+    private var boundTransferCoordinator: PdfTransferCoordinator? = null
+
+    @Volatile
+    private var boundMaintenanceGate: MaintenanceGate? = null
+
+    private val libraryDaoSlot = MutableStateFlow<LibraryDao?>(
+        if (deferredRuntime) null else deps.database.libraryDao()
+    )
+
+    private val libraryDao: LibraryDao
+        get() = libraryDaoSlot.value ?: error("Library database is not bound yet")
+
+    private val prefs: AppPreferences
+        get() = boundPrefs ?: if (deferredRuntime) {
+            error("Preferences are not bound yet")
+        } else {
+            deps.prefs
+        }
+
+    private val zoteroSync: ZoteroSyncService
+        get() = boundZoteroSync ?: if (deferredRuntime) {
+            error("Zotero sync is not bound yet")
+        } else {
+            deps.zoteroSync
+        }
+
+    private val oneDriveAuth: OneDriveAuthService
+        get() = boundOneDriveAuth ?: if (deferredRuntime) {
+            error("OneDrive auth is not bound yet")
+        } else {
+            deps.oneDriveAuth
+        }
+
+    private val oneDriveFiles: OneDriveFileService
+        get() = boundOneDriveFiles ?: if (deferredRuntime) {
+            error("OneDrive files are not bound yet")
+        } else {
+            deps.oneDriveFiles
+        }
+
+    private val pdfCache: PdfCacheService
+        get() = boundPdfCache ?: if (deferredRuntime) {
+            error("PDF cache is not bound yet")
+        } else {
+            deps.pdfCache
+        }
+
+    private val syncController: SyncController
+        get() = boundSyncController ?: if (deferredRuntime) {
+            error("Sync controller is not bound yet")
+        } else {
+            application.syncController
+        }
+
+    private val transferCoordinator: PdfTransferCoordinator?
+        get() = boundTransferCoordinator ?: if (deferredRuntime) null else application.transferCoordinator
+
+    private val maintenanceGate: MaintenanceGate?
+        get() = boundMaintenanceGate ?: if (deferredRuntime) null else application.maintenanceGate
+
+    /**
+     * Runs one interactive transfer through the application coordinator when the production
+     * runtime is bound. Cancelling the caller's waiter coroutine never cancels the physical
+     * transfer; only an explicit [TransferHandle.cancelItem] or maintenance cancellation does.
+     * Legacy direct-construction tests keep the synchronous file-service path.
+     */
+    private suspend fun resolveViaCoordinator(
+        attachment: AttachmentEntity,
+        kind: TransferKind,
+        redownload: Boolean = false,
+        resolver: suspend () -> Result<File>
+    ): Result<File> {
+        val coordinator = (if (deferredRuntime) boundTransferCoordinator else null)
+            ?: return resolver()
+        val handle = coordinator.enqueue(
+            attachment = attachment,
+            kind = kind,
+            priority = when (kind) {
+                TransferKind.READER_OPEN,
+                TransferKind.REDOWNLOAD,
+                TransferKind.EXTERNAL_OPEN -> TransferPriority.INTERACTIVE
+                TransferKind.TRANSLATION_BATCH -> TransferPriority.USER_BATCH
+                TransferKind.COLLECTION_PREFETCH -> TransferPriority.PREFETCH
+            },
+            redownload = redownload,
+            resolver = resolver
+        )
+        return try {
+            handle.result.await()
+        } catch (ce: CancellationException) {
+            // Dropping a waiter only withdraws this caller's interest; the queue item continues.
+            throw ce
+        }
+    }
+
+    private val _runtimeReady = MutableStateFlow(!deferredRuntime)
+    private val _settingsLoaded = MutableStateFlow(!deferredRuntime)
+    val settingsLoaded: StateFlow<Boolean> = _settingsLoaded.asStateFlow()
+
+    private val transferQueueSlot: MutableStateFlow<TransferQueueSnapshot> =
+        MutableStateFlow(TransferQueueSnapshot())
+    val transferQueue: StateFlow<TransferQueueSnapshot> = transferQueueSlot.asStateFlow()
+    val transferNotices: StateFlow<List<io.github.lionelsy.zoteroreader.sync.transfer.TransferNotice>> =
+        if (deferredRuntime) {
+            MutableStateFlow(emptyList())
+        } else {
+            application.transferCoordinator.notices
+        }
+
+    private val _batchConfirmState = MutableStateFlow<BatchDownloadConfirmState?>(null)
+    val batchConfirmState: StateFlow<BatchDownloadConfirmState?> = _batchConfirmState.asStateFlow()
+
+    private var batchConfirmRequest: TranslationBatchRequest? = null
+    private var batchConfirmToken = 0L
+    private var batchConfirmDebounceJob: Job? = null
+    private var activeTranslationBatchJob: Job? = null
+    private var activeTranslationBatchId: String? = null
+    private var activeCollectionBatchId: String? = null
+    private val collectionBatchIds = HashMap<String, String>()
+
+    private var startupSettingsArrived = !deferredRuntime
+    private var startupOwnerBound = !deferredRuntime
+    private var startupAccountArrived = !deferredRuntime
+
+    private data class BoundRuntime(
+        val prefs: AppPreferences,
+        val libraryDao: LibraryDao,
+        val zoteroSync: ZoteroSyncService,
+        val oneDriveAuth: OneDriveAuthService,
+        val oneDriveFiles: OneDriveFileService,
+        val pdfCache: PdfCacheService,
+        val clearAllOwner: ClearAllDataOwner,
+        val syncController: SyncController,
+        val transferCoordinator: PdfTransferCoordinator,
+        val maintenanceGate: MaintenanceGate
+    )
 
     private val safeCoroutineHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable !is CancellationException) {
@@ -1532,9 +1734,13 @@ class MainViewModel(
     private val pointers = LibraryUiPointers(
         readerCoordinator = readerCoordinator,
         cancelLastReadAtWrites = readTimestampOwner::cancel,
-        cancelAttachmentDownload = { attachmentKey -> deps.oneDriveFiles.cancelDownload(attachmentKey) },
-        initialSortOrder = deps.prefs.itemSortOrder,
-        persistSortOrder = { order -> deps.prefs.itemSortOrder = order }
+        cancelAttachmentDownload = { attachmentKey -> oneDriveFiles.cancelDownload(attachmentKey) },
+        initialSortOrder = if (deferredRuntime) {
+            requireNotNull(startupSeed).itemSortOrder
+        } else {
+            prefs.itemSortOrder
+        },
+        persistSortOrder = { order -> prefs.itemSortOrder = order }
     )
 
     // -------------------------------------------------------------------------
@@ -1558,13 +1764,19 @@ class MainViewModel(
     // Effective expansion is derived from the persisted collapsed/pinned sets plus the tree's
     // default top-level expansion, so the sidebar survives process death and newly synced
     // top-level collections start visible.
-    private val _collapsedCollectionKeys = MutableStateFlow(deps.prefs.collapsedCollectionKeys)
-    private val _pinnedCollectionKeys = MutableStateFlow(deps.prefs.pinnedCollectionKeys)
+    private val _collapsedCollectionKeys = MutableStateFlow(
+        if (deferredRuntime) requireNotNull(startupSeed).collapsedCollectionKeys else prefs.collapsedCollectionKeys
+    )
+    private val _pinnedCollectionKeys = MutableStateFlow(
+        if (deferredRuntime) requireNotNull(startupSeed).pinnedCollectionKeys else prefs.pinnedCollectionKeys
+    )
     private val _expandedCollectionKeys = MutableStateFlow<Set<String>>(emptySet())
     val expandedCollectionKeys: StateFlow<Set<String>> = _expandedCollectionKeys.asStateFlow()
 
     private val _selectedItemKey: MutableStateFlow<String?> get() = pointers.selectedItemKey
     val selectedItemKey: StateFlow<String?> = pointers.selectedItemKey.asStateFlow()
+    val selectionMode: StateFlow<Boolean> = pointers.listSelection.selectionMode
+    val selectedItemKeys: StateFlow<Set<String>> = pointers.listSelection.selectedItemKeys
 
     private val _showSettings = MutableStateFlow(false)
     val showSettings: StateFlow<Boolean> = _showSettings.asStateFlow()
@@ -1689,7 +1901,17 @@ class MainViewModel(
      * escaped cancellation (blocking network/SAF call) still cannot repopulate the reader, a
      * success badge or a cached credential snapshot afterwards.
      */
-    private val clearEpoch = AtomicLong(0L)
+    private val clearAllEpoch = AtomicLong(0L)
+    private val zoteroAccountEpoch = AtomicLong(0L)
+    private val oneDriveOAuthEpoch = AtomicLong(0L)
+
+    /**
+     * Composite library generation for asynchronous UI/cache callbacks. It advances on clear-all
+     * and on a confirmed Zotero account switch/config-import switch (never in the shared pointer
+     * reset), so a switch operation has to capture it after advancing its own account epoch.
+     */
+    private fun libraryEpoch(): Long =
+        (clearAllEpoch.get() shl 32) or (zoteroAccountEpoch.get() and 0xffffffffL)
 
     /** Monotonic id for local-folder probes so an older IO result cannot overwrite a newer one. */
     private val localFolderProbe = LocalMirrorProbeGate()
@@ -1729,7 +1951,7 @@ class MainViewModel(
     private val pdfTasks = PdfFileTaskCoordinator(
         readerCoordinator = readerCoordinator,
         host = pdfFileTaskHost(),
-        clearEpoch = { clearEpoch.get() },
+        clearEpoch = { libraryEpoch() },
         isStaleEpoch = { epoch -> isStaleClearEpoch(epoch) },
         launch = { name, attachmentKey, block -> launchClearableWriter(name, attachmentKey, block) },
         taskJobs = activeOpenAttachmentJobs,
@@ -1741,9 +1963,16 @@ class MainViewModel(
     )
 
     private val clearAllHandoff = ClearAllHandoff(
-        owner = application.clearAllData.asClearAllDataOwner(),
+        owner = if (deferredRuntime) null else application.clearAllData.asClearAllDataOwner(),
         clearableWriters = clearableWriters,
-        cancelDownload = { attachmentKey -> deps.oneDriveFiles.cancelDownload(attachmentKey) },
+        cancelDownload = { attachmentKey ->
+            val coordinator = if (deferredRuntime) boundTransferCoordinator else null
+            if (coordinator != null) {
+                coordinator.cancelActiveForKey(attachmentKey, TransferCancelReason.USER)
+            } else {
+                oneDriveFiles.cancelDownload(attachmentKey)
+            }
+        },
         onWritersStopped = { stoppedWriters ->
             runCatching {
                 SafeCrashRecorder.leaveBreadcrumb("clear_all_stopped=${stoppedWriters.size}")
@@ -1752,19 +1981,28 @@ class MainViewModel(
         forgetStoppedWriters = { pointers.forgetStoppedWriters() },
         refusedMessage = { deps.strings[R.string.viewmodel_clear_start_refused] },
         inProgressMessage = { deps.strings[R.string.viewmodel_clearing_in_progress] },
-        bumpClearEpoch = { clearEpoch.incrementAndGet() },
+        bumpClearEpoch = {
+            clearAllEpoch.incrementAndGet()
+            // Clear-all also ends any in-flight OneDrive sign-in callback generation.
+            oneDriveOAuthEpoch.incrementAndGet()
+        },
         endOneDriveSignIn = { endOneDriveSignInPending() },
         cancelOAuthCallbacks = { application.cancelOAuthCallbacks() },
         resetLibraryPointers = { resetLibraryPointersForClearAll() },
-        emitSnackbar = { message -> emitSnackbar(message) }
+        emitSnackbar = { message -> emitSnackbar(message) },
+        ownerProvider = if (deferredRuntime) {
+            { application.clearAllData.asClearAllDataOwner() }
+        } else {
+            null
+        }
     )
 
     private val keyChange = ZoteroKeyChangeController(
         state = { _zoteroKeyValidation.value },
         setState = { _zoteroKeyValidation.value = it },
-        verifyApiKey = { key -> deps.zoteroSync.verifyApiKey(key) },
+        verifyApiKey = { key -> zoteroSync.verifyApiKey(key) },
         saveVerifiedApiKey = { info, confirmedSwitchFromUserId ->
-            deps.zoteroSync.saveVerifiedApiKey(info, confirmedSwitchFromUserId)
+            zoteroSync.saveVerifiedApiKey(info, confirmedSwitchFromUserId)
         },
         resetSelectionAndReaderSession = { resetSelectionAndReaderSession() },
         isStaleEpoch = { startedEpoch -> isStaleClearEpoch(startedEpoch) },
@@ -1792,7 +2030,7 @@ class MainViewModel(
     private val noteOpenSession = NoteOpenSession(
         launch = { block -> viewModelScope.launch(safeCoroutineHandler) { block() } },
         loadNote = ::loadNoteSafely,
-        currentEpoch = { clearEpoch.get() },
+        currentEpoch = { libraryEpoch() },
         isStaleEpoch = ::isStaleClearEpoch,
         isBlocked = { isClearingAllData.value },
         publishLoading = { _openNoteLoading.value = it },
@@ -1804,22 +2042,60 @@ class MainViewModel(
     // Reactive Flows from Preferences, Services & Room
     // -------------------------------------------------------------------------
 
-    val settings: StateFlow<AppSettingsSnapshot> = deps.prefs.settingsFlow
-    val syncProgress: StateFlow<SyncProgress> = deps.zoteroSync.syncProgress
-    val oneDriveAccount: StateFlow<OneDriveAccountInfo> = deps.oneDriveAuth.accountState
-    val downloadStates: StateFlow<Map<String, DownloadState>> = deps.oneDriveFiles.downloadStates
+    private val settingsSlot: MutableStateFlow<AppSettingsSnapshot>? = if (deferredRuntime) {
+        MutableStateFlow(requireNotNull(startupSeed).toPlaceholderSettings())
+    } else {
+        null
+    }
+    val settings: StateFlow<AppSettingsSnapshot> = settingsSlot ?: prefs.settingsFlow
+
+    private val syncProgressSlot: MutableStateFlow<SyncProgress>? = if (deferredRuntime) {
+        MutableStateFlow(SyncProgress())
+    } else {
+        null
+    }
+    val syncProgress: StateFlow<SyncProgress> = syncProgressSlot ?: zoteroSync.syncProgress
+
+    private val oneDriveAccountSlot: MutableStateFlow<OneDriveAccountInfo>? = if (deferredRuntime) {
+        MutableStateFlow(requireNotNull(startupSeed).toPlaceholderAccount())
+    } else {
+        null
+    }
+    val oneDriveAccount: StateFlow<OneDriveAccountInfo> =
+        oneDriveAccountSlot ?: oneDriveAuth.accountState
+
+    private val downloadStatesSlot: MutableStateFlow<Map<String, DownloadState>>? = if (deferredRuntime) {
+        MutableStateFlow(emptyMap())
+    } else {
+        null
+    }
+    val downloadStates: StateFlow<Map<String, DownloadState>> =
+        downloadStatesSlot ?: oneDriveFiles.downloadStates
+
+    private val downloadWaitNoticesSlot: MutableStateFlow<Map<String, DownloadWaitNotice>>? = if (deferredRuntime) {
+        MutableStateFlow(emptyMap())
+    } else {
+        null
+    }
     val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>> =
-        downloadWaitNoticesOf(deps.oneDriveFiles)
+        downloadWaitNoticesSlot ?: downloadWaitNoticesOf(oneDriveFiles)
 
     /**
      * Boolean sync gate used to `sample` the list projections only while a sync is running, so a
      * long sync does not rebuild the 10k-row tag map / 1.2k-row note-count map on every batch.
      */
-    private val syncRunning: Flow<Boolean> = deps.zoteroSync.syncProgress
+    private val syncRunning: Flow<Boolean> = syncProgress
         .map { it.isRunning }
         .distinctUntilChanged()
 
-    private val syncStateUpdates: Flow<SyncStateEntity?> = libraryDao.observeSyncState()
+    /**
+     * Emits nothing until the deferred runtime publishes the DAO, then switches to each query.
+     * Legacy/tests already start with the slot filled, so their flows behave as before.
+     */
+    private fun <T> daoFlow(block: (LibraryDao) -> Flow<T>): Flow<T> =
+        libraryDaoSlot.filterNotNull().flatMapLatest(block)
+
+    private val syncStateUpdates: Flow<SyncStateEntity?> = daoFlow { it.observeSyncState() }
         .catch { e ->
             SafeCrashRecorder.recordNonFatal("flow_sync_state", e)
             emit(null)
@@ -1852,7 +2128,7 @@ class MainViewModel(
     val fullRefetchPending: StateFlow<Boolean> = fullRefetchPendingFlow(
         syncStateUpdates = syncStateUpdates,
         syncRunning = syncRunning,
-        persistedFailureIsFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch }
+        persistedFailureIsFullRefetch = { prefs.lastSyncFailureWasFullRefetch }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     // One SQL snapshot instead of five independent COUNT flows: one items/attachments/notes
@@ -1860,14 +2136,14 @@ class MainViewModel(
     // The projection is coalesced during sync bursts like the list projections, so a batch that
     // rewrites items does not republish the same five counters into Compose for every write.
     val sidebarCounts: StateFlow<SidebarCounts> = projectSidebarCounts(
-        source = libraryDao.observeSidebarCounts(limit = 50),
+        source = daoFlow { it.observeSidebarCounts(limit = 50) },
         syncRunning = syncRunning,
         onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SidebarCounts())
 
     val collectionTreeNodes: StateFlow<List<CollectionTreeNode>> = projectCollectionTree(
-        collectionsSource = libraryDao.observeCollectionsWithCount(),
-        membershipsSource = libraryDao.observeActiveCollectionItemMemberships(),
+        collectionsSource = daoFlow { it.observeCollectionsWithCount() },
+        membershipsSource = daoFlow { it.observeActiveCollectionItemMemberships() },
         collapsed = _collapsedCollectionKeys,
         pinned = _pinnedCollectionKeys,
         syncRunning = syncRunning,
@@ -1877,7 +2153,7 @@ class MainViewModel(
 
     val visibleTags: StateFlow<List<TagWithCount>> = projectVisibleTags(
         showAutoTags = settings.map { it.showAutoTags },
-        tagSource = { includeAuto -> libraryDao.observeTags(includeAutomatic = includeAuto) },
+        tagSource = { includeAuto -> daoFlow { it.observeTags(includeAutomatic = includeAuto) } },
         filterQuery = _tagFilterQuery,
         syncRunning = syncRunning,
         onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
@@ -1887,7 +2163,7 @@ class MainViewModel(
     // manual-tag map each ran their own full-table scan, so a sync batch invalidated both and the
     // two projections could briefly disagree within a frame.
     private val itemListMeta: StateFlow<List<ItemListMetaRow>> = projectItemListMeta(
-        source = libraryDao.observeListItemMeta(),
+        source = daoFlow { it.observeListItemMeta() },
         syncRunning = syncRunning,
         onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -1995,32 +2271,34 @@ class MainViewModel(
         source: ListSource,
         filter: NavigationFilter,
         query: String
-    ): Flow<RowsSnapshot> = when (source) {
-        ListSource.NOTES -> flowOf(RowsSnapshot(emptyList(), Preordered.NONE))
-        ListSource.SEARCH -> scopedSearchRowsFlow(
-            filter = filter,
-            query = query,
-            searchItems = { searchTerm -> searchItemsCombined(searchTerm) },
-            viewRows = { viewFilter, viewQuery ->
-                listRowsFor(resolveListSource(viewFilter, viewQuery), viewFilter, viewQuery)
-            }
-        )
-        ListSource.ALL ->
-            libraryDao.observeAllItemListRows().asSnapshot(source, syncRunning)
-        ListSource.UNREAD ->
-            libraryDao.observeUnreadItemListRows().asSnapshot(source, syncRunning)
-        ListSource.RECENTLY_READ ->
-            libraryDao.observeRecentlyReadItemListRows(limit = 50).asSnapshot(source, syncRunning)
-        ListSource.CACHED_OFFLINE ->
-            libraryDao.observeCachedItemListRows().asSnapshot(source, syncRunning)
-        ListSource.COLLECTION ->
-            libraryDao.observeItemListRowsByCollectionRecursive(
-                (filter as NavigationFilter.Collection).collectionKey
-            ).asSnapshot(source, syncRunning)
-        ListSource.TAG ->
-            libraryDao.observeItemListRowsByTag(
-                (filter as NavigationFilter.Tag).tag
-            ).asSnapshot(source, syncRunning)
+    ): Flow<RowsSnapshot> = daoFlow { dao ->
+        when (source) {
+            ListSource.NOTES -> flowOf(RowsSnapshot(emptyList(), Preordered.NONE))
+            ListSource.SEARCH -> scopedSearchRowsFlow(
+                filter = filter,
+                query = query,
+                searchItems = { searchTerm -> searchItemsCombined(dao, searchTerm) },
+                viewRows = { viewFilter, viewQuery ->
+                    listRowsFor(resolveListSource(viewFilter, viewQuery), viewFilter, viewQuery)
+                }
+            )
+            ListSource.ALL ->
+                dao.observeAllItemListRows().asSnapshot(source, syncRunning)
+            ListSource.UNREAD ->
+                dao.observeUnreadItemListRows().asSnapshot(source, syncRunning)
+            ListSource.RECENTLY_READ ->
+                dao.observeRecentlyReadItemListRows(limit = 50).asSnapshot(source, syncRunning)
+            ListSource.CACHED_OFFLINE ->
+                dao.observeCachedItemListRows().asSnapshot(source, syncRunning)
+            ListSource.COLLECTION ->
+                dao.observeItemListRowsByCollectionRecursive(
+                    (filter as NavigationFilter.Collection).collectionKey
+                ).asSnapshot(source, syncRunning)
+            ListSource.TAG ->
+                dao.observeItemListRowsByTag(
+                    (filter as NavigationFilter.Tag).tag
+                ).asSnapshot(source, syncRunning)
+        }
     }
 
     /**
@@ -2071,14 +2349,16 @@ class MainViewModel(
      * not truncated and does not run one scan per word.
      */
     private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> =
-        noteSummariesForQueryFlow(
-            query = query,
-            allNotes = { libraryDao.observeAllNoteSummaries() },
-            searchNotes = { pattern ->
-                libraryDao.searchNoteSummaries(pattern).perfTraceFirstEmission("vm.search.notes")
-            },
-            onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
-        )
+        daoFlow { dao ->
+            noteSummariesForQueryFlow(
+                query = query,
+                allNotes = { dao.observeAllNoteSummaries() },
+                searchNotes = { pattern ->
+                    dao.searchNoteSummaries(pattern).perfTraceFirstEmission("vm.search.notes")
+                },
+                onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
+            )
+        }
 
     /**
      * Cold-start gate for the list area: false until the projection backing the *current* view has
@@ -2102,8 +2382,8 @@ class MainViewModel(
     private val detailLookupController =
         SelectedDetailLookupController<ItemCoreDetails, List<NoteSummaryRow>>(
             selectedItemKey = _selectedItemKey,
-            core = { key -> libraryDao.observeItemCoreDetails(key) },
-            notes = { key -> libraryDao.observeNoteSummariesForItem(key) },
+            core = { key -> daoFlow { it.observeItemCoreDetails(key) } },
+            notes = { key -> daoFlow { it.observeNoteSummariesForItem(key) } },
             emptyNotes = { emptyList() },
             onCoreFailure = { e ->
                 SafeCrashRecorder.recordNonFatal("flow_item_details", e)
@@ -2148,7 +2428,7 @@ class MainViewModel(
     // and only a bounded SUBSTR preview; bodies are fetched one at a time in the split pane.
     private val activePdfNoteSummaries: Flow<List<NoteSummaryRow>> = pdfNoteSummariesFlow(
         pdfSession = _pdfSession,
-        observeSummaries = libraryDao::observeNoteSummariesForItem,
+        observeSummaries = { key -> daoFlow { it.observeNoteSummariesForItem(key) } },
         onError = { e -> SafeCrashRecorder.recordNonFatal("flow_pdf_note_summaries", e) }
     )
 
@@ -2159,7 +2439,7 @@ class MainViewModel(
             if (itemKey == null) {
                 flowOf(emptyList())
             } else {
-                libraryDao.observeAnnotationsForItem(itemKey).catch { e ->
+                daoFlow { it.observeAnnotationsForItem(itemKey) }.catch { e ->
                     SafeCrashRecorder.recordNonFatal("flow_pdf_annotations", e)
                     emit(emptyList())
                 }
@@ -2173,7 +2453,7 @@ class MainViewModel(
      */
     private val activePdfBilingualPair: Flow<BilingualPairEntity?> = bilingualPairForItemKeys(
         itemKeys = _pdfSession.map { it?.itemKey },
-        observe = { itemKey -> libraryDao.observeBilingualPair(itemKey) },
+        observe = { itemKey -> daoFlow { it.observeBilingualPair(itemKey) } },
         onError = { _, e -> SafeCrashRecorder.recordNonFatal("flow_pdf_bilingual_pair", e) }
     )
 
@@ -2184,7 +2464,7 @@ class MainViewModel(
      */
     val selectedBilingualPair: StateFlow<BilingualPairEntity?> = bilingualPairForItemKeys(
         itemKeys = _selectedItemKey,
-        observe = { itemKey -> libraryDao.observeBilingualPair(itemKey) },
+        observe = { itemKey -> daoFlow { it.observeBilingualPair(itemKey) } },
         onError = { _, e -> SafeCrashRecorder.recordNonFatal("flow_selected_bilingual_pair", e) }
     )
         .flowOn(Dispatchers.Default)
@@ -2212,7 +2492,120 @@ class MainViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    private val runtimeBinder = StartupRuntimeBinder<BoundRuntime>(
+        scope = viewModelScope,
+        load = {
+            BoundRuntime(
+                prefs = deps.prefs,
+                libraryDao = deps.database.libraryDao(),
+                zoteroSync = deps.zoteroSync,
+                oneDriveAuth = deps.oneDriveAuth,
+                oneDriveFiles = deps.oneDriveFiles,
+                pdfCache = deps.pdfCache,
+                clearAllOwner = application.clearAllData.asClearAllDataOwner(),
+                syncController = application.syncController,
+                transferCoordinator = application.transferCoordinator,
+                maintenanceGate = application.maintenanceGate
+            )
+        },
+        onLoaded = { result ->
+            result.fold(
+                onSuccess = ::bindStartupRuntime,
+                onFailure = { error ->
+                    SafeCrashRecorder.recordNonFatal("viewmodel_startup_runtime", error)
+                    emitSnackbar(deps.strings[R.string.viewmodel_coroutine_recovered])
+                }
+            )
+        }
+    )
+
     init {
+        if (deferredRuntime) {
+            // Nothing heavy is read on the constructor thread; the binder resolves preferences,
+            // Room, auth and file services on IO and switches the slots on the main dispatcher.
+            runtimeBinder.start()
+        } else {
+            observeCacheNotices()
+            observeSyncCancellationNotices()
+            observeOAuthCallbackResults()
+            observeClearAllWipe()
+            restoreOneDriveSignInPendingState()
+            refreshLocalFolderStatus()
+            refreshOfflineTruth()
+            observeMirrorPathChanges(prefs)
+        }
+    }
+
+    private fun bindStartupRuntime(bound: BoundRuntime) {
+        boundPrefs = bound.prefs
+        boundZoteroSync = bound.zoteroSync
+        boundOneDriveAuth = bound.oneDriveAuth
+        boundOneDriveFiles = bound.oneDriveFiles
+        boundPdfCache = bound.pdfCache
+        boundClearAllOwner = bound.clearAllOwner
+        boundSyncController = bound.syncController
+        boundTransferCoordinator = bound.transferCoordinator
+        boundMaintenanceGate = bound.maintenanceGate
+        clearAllHandoff.bindOwner(bound.clearAllOwner, viewModelScope)
+        startupOwnerBound = true
+
+        // Publish the DAO last so DAO-backed projections observe a fully bound prefs/auth graph
+        // when their first query runs.
+        libraryDaoSlot.value = bound.libraryDao
+        _runtimeReady.value = true
+
+        viewModelScope.launch(safeCoroutineHandler) {
+            bound.prefs.settingsFlow.collect { snapshot ->
+                settingsSlot?.value = snapshot
+                if (!startupSettingsArrived) {
+                    startupSettingsArrived = true
+                    hydrateStartupPreferences(bound.prefs)
+                }
+                maybeFinishStartup()
+            }
+        }
+        viewModelScope.launch(safeCoroutineHandler) {
+            bound.zoteroSync.syncProgress.collect { progress ->
+                syncProgressSlot?.value = progress
+            }
+        }
+        viewModelScope.launch(safeCoroutineHandler) {
+            bound.oneDriveAuth.accountState.collect { account ->
+                oneDriveAccountSlot?.value = account
+                if (!startupAccountArrived) {
+                    startupAccountArrived = true
+                    maybeFinishStartup()
+                }
+            }
+        }
+        viewModelScope.launch(safeCoroutineHandler) {
+            bound.oneDriveFiles.downloadStates.collect { states ->
+                downloadStatesSlot?.value = states
+            }
+        }
+        viewModelScope.launch(safeCoroutineHandler) {
+            downloadWaitNoticesOf(bound.oneDriveFiles).collect { notices ->
+                downloadWaitNoticesSlot?.value = notices
+            }
+        }
+        viewModelScope.launch(safeCoroutineHandler) {
+            bound.transferCoordinator.queue.collect { snapshot ->
+                transferQueueSlot.value = snapshot
+            }
+        }
+        viewModelScope.launch(safeCoroutineHandler) {
+            bound.transferCoordinator.notices.collect { notices ->
+                if (notices.isNotEmpty()) {
+                    notices.forEach { notice ->
+                        if (bound.transferCoordinator.consumeNotice(notice.id)) {
+                            emitSnackbar(transferCancelNoticeMessage(notice, deps.strings))
+                        }
+                    }
+                }
+            }
+        }
+        application.onAppStartupReadyForAutoSync()
+
         observeCacheNotices()
         observeSyncCancellationNotices()
         observeOAuthCallbackResults()
@@ -2220,10 +2613,28 @@ class MainViewModel(
         restoreOneDriveSignInPendingState()
         refreshLocalFolderStatus()
         refreshOfflineTruth()
+        observeMirrorPathChanges(bound.prefs)
+        maybeFinishStartup()
+    }
+
+    private fun hydrateStartupPreferences(prefs: AppPreferences) {
+        pointers.hydrateSortOrder(prefs.itemSortOrder)
+        _collapsedCollectionKeys.value = prefs.collapsedCollectionKeys
+        _pinnedCollectionKeys.value = prefs.pinnedCollectionKeys
+    }
+
+    private fun maybeFinishStartup() {
+        if (!deferredRuntime) return
+        if (!startupSettingsArrived || !startupOwnerBound || !startupAccountArrived) return
+        if (isClearingAllData.value) return
+        _settingsLoaded.value = true
+    }
+
+    private fun observeMirrorPathChanges(prefs: AppPreferences) {
         // A folder change (picker, config import, clear-all) must re-probe the real permission and
         // recompute which attachments are actually offline, instead of trusting the stored path.
         viewModelScope.launch(safeCoroutineHandler) {
-            deps.prefs.settingsFlow
+            prefs.settingsFlow
                 .map { it.localStorageMirrorPath }
                 .distinctUntilChanged()
                 .collect {
@@ -2234,14 +2645,14 @@ class MainViewModel(
     }
 
     private fun observeCacheNotices() {
-        val source = deps.oneDriveFiles as? CacheNoticeSource ?: return
+        val source = oneDriveFiles as? CacheNoticeSource ?: return
         viewModelScope.launch(safeCoroutineHandler) {
             relayCacheNotices(source, snackbarQueue)
         }
     }
 
     private fun observeSyncCancellationNotices() {
-        val source = application.syncController
+        val source = syncController
         viewModelScope.launch(safeCoroutineHandler) {
             relaySyncCancellationNotices(
                 source = source,
@@ -2262,7 +2673,7 @@ class MainViewModel(
                         // handle this ViewModel can reach. Remember which clear generation it
                         // belongs to so a late Success can be recognized and discarded instead of
                         // resurrecting a signed-in UI after the wipe.
-                        oauthCallbackEpoch = clearEpoch.get()
+                        oauthCallbackEpoch = oneDriveOAuthEpoch.get()
                         oauthCallbackStartedWhileClearing = isClearingAllData.value
                         snackbarQueue.enqueue(
                             UiSnackbar(
@@ -2281,7 +2692,7 @@ class MainViewModel(
                             // "connected" over an empty credential store.
                             viewModelScope.launch(safeCoroutineHandler) {
                                 try {
-                                    deps.oneDriveAuth.signOut()
+                                    oneDriveAuth.signOut()
                                 } catch (c: CancellationException) {
                                     throw c
                                 } catch (t: Throwable) {
@@ -2334,7 +2745,7 @@ class MainViewModel(
         }
         return isStaleClearResult(
             resultEpoch = startedEpoch,
-            currentEpoch = clearEpoch.get(),
+            currentEpoch = oneDriveOAuthEpoch.get(),
             startedWhileClearing = startedWhileClearing,
             clearingNow = isClearingAllData.value
         )
@@ -2347,7 +2758,7 @@ class MainViewModel(
     private fun restoreOneDriveSignInPendingState() {
         viewModelScope.launch(safeCoroutineHandler) {
             val active = withContext(Dispatchers.IO) {
-                runCatching { deps.oneDriveAuth.hasActiveOAuthSession() }.getOrDefault(false)
+                runCatching { oneDriveAuth.hasActiveOAuthSession() }.getOrDefault(false)
             }
             if (active) {
                 startOneDriveSignInExpiryPolling()
@@ -2364,7 +2775,7 @@ class MainViewModel(
         _oneDriveAuthBrowserLabel.value = browserLabel?.takeIf { it.isNotBlank() }
         // Lets the exported redirect activity distinguish a genuine late/expired callback from a
         // forged custom-scheme intent launched by another app while no sign-in was attempted.
-        deps.prefs.oneDriveSignInAttemptAt = System.currentTimeMillis()
+        prefs.oneDriveSignInAttemptAt = System.currentTimeMillis()
         startOneDriveSignInExpiryPolling()
     }
 
@@ -2375,14 +2786,14 @@ class MainViewModel(
             while (isActive) {
                 delay(ONE_DRIVE_SIGN_IN_POLL_INTERVAL_MS)
                 val active = withContext(Dispatchers.IO) {
-                    runCatching { deps.oneDriveAuth.hasActiveOAuthSession() }.getOrDefault(false)
+                    runCatching { oneDriveAuth.hasActiveOAuthSession() }.getOrDefault(false)
                 }
                 if (!active) {
                     _oneDriveSignInPending.value = false
                     // The PKCE session expired naturally; close the exported-callback window
                     // too, otherwise a forged/late redirect can toast for the rest of the
                     // 15-minute attempt window after the 10-minute PKCE TTL.
-                    deps.prefs.oneDriveSignInAttemptAt = 0L
+                    prefs.oneDriveSignInAttemptAt = 0L
                     signInExpiryPollJob = null
                     break
                 }
@@ -2394,14 +2805,14 @@ class MainViewModel(
         signInExpiryPollJob?.cancel()
         signInExpiryPollJob = null
         _oneDriveSignInPending.value = false
-        deps.prefs.oneDriveSignInAttemptAt = 0L
+        prefs.oneDriveSignInAttemptAt = 0L
     }
 
     /** User-initiated cancel; keeps tokens of an already signed-in account. */
     fun cancelOneDriveSignIn() {
         endOneDriveSignInPending()
         viewModelScope.launch(safeCoroutineHandler) {
-            withContext(Dispatchers.IO) { deps.oneDriveAuth.cancelPendingOAuthSession() }
+            withContext(Dispatchers.IO) { oneDriveAuth.cancelPendingOAuthSession() }
             emitSnackbar(deps.strings[R.string.viewmodel_onedrive_sign_in_cancelled])
         }
     }
@@ -2443,6 +2854,7 @@ class MainViewModel(
     )
 
     private fun applyListSelection(selection: ListSelection) {
+        val previous = listSelection()
         // The term goes first: no list may be loaded for the new view with the previous search
         // term still applied. For a chip jump this is what makes the tapped collection or tag
         // show its whole list instead of the search results on screen before.
@@ -2452,6 +2864,10 @@ class MainViewModel(
             updateFilter = { _navigationFilter.value = it },
             updateSelectedItemKey = { _selectedItemKey.value = it }
         )
+        if (previous.filter != selection.filter || previous.searchQuery != selection.searchQuery) {
+            pointers.listSelection.clear()
+            dismissBatchConfirm()
+        }
     }
 
     fun selectFilter(filter: NavigationFilter) {
@@ -2463,6 +2879,8 @@ class MainViewModel(
         _searchQuery.value = ""
         _navigationFilter.value = NavigationFilter.AllItems
         _selectedItemKey.value = null
+        pointers.listSelection.clear()
+        dismissBatchConfirm()
     }
 
     /**
@@ -2546,11 +2964,15 @@ class MainViewModel(
     private fun applyExpansionChange(change: CollectionExpansion.Change) {
         _collapsedCollectionKeys.value = change.collapsed
         _pinnedCollectionKeys.value = change.pinned
-        deps.prefs.collapsedCollectionKeys = change.collapsed
-        deps.prefs.pinnedCollectionKeys = change.pinned
+        prefs.collapsedCollectionKeys = change.collapsed
+        prefs.pinnedCollectionKeys = change.pinned
     }
 
     fun updateSearchQuery(query: String) {
+        if (_searchQuery.value != query) {
+            pointers.listSelection.clear()
+            dismissBatchConfirm()
+        }
         _searchQuery.value = query
     }
 
@@ -2559,11 +2981,42 @@ class MainViewModel(
     }
 
     fun updateSortOrder(order: ItemSortOrder) {
+        if (deferredRuntime && !_runtimeReady.value) return
         pointers.sortOrderState.update(order)
     }
 
     fun selectItem(itemKey: String?) {
+        dismissBatchConfirm()
         _selectedItemKey.value = itemKey
+    }
+
+    fun enterSelectionMode(initialItemKey: String? = null) {
+        if (deferredRuntime && !settingsLoaded.value) return
+        dismissBatchConfirm()
+        pointers.listSelection.enterSelection(initialItemKey)
+    }
+
+    fun toggleItemSelection(itemKey: String) {
+        if (_batchConfirmState.value != null) dismissBatchConfirm()
+        pointers.listSelection.toggle(itemKey)
+    }
+
+    fun exitSelectionMode() {
+        dismissBatchConfirm()
+        pointers.listSelection.exit()
+    }
+
+    fun toggleSelectAllVisible(visibleItemKeys: Collection<String>) {
+        if (_batchConfirmState.value != null) dismissBatchConfirm()
+        pointers.listSelection.toggleAllVisible(visibleItemKeys)
+    }
+
+    fun dismissBatchConfirm() {
+        batchConfirmToken++
+        batchConfirmDebounceJob?.cancel()
+        batchConfirmDebounceJob = null
+        batchConfirmRequest = null
+        _batchConfirmState.value = null
     }
 
     fun toggleExpandedSidebar() {
@@ -2576,8 +3029,10 @@ class MainViewModel(
 
     /** Opens Settings and asks it to reveal the relevant card/field (key guide, OneDrive, …). */
     fun openSettingsFor(focus: SettingsFocus) {
+        if (deferredRuntime && !settingsLoaded.value) return
         // Settings is drawn below the full-screen PDF overlay; close the reader first so a
         // "go to settings" action from an attachment error is actually visible.
+        dismissBatchConfirm()
         closePdfReader()
         refreshCacheStats()
         settingsFocusState.openSettingsFor(focus)
@@ -2735,6 +3190,7 @@ class MainViewModel(
         initialPageOverride: Int?
     ) {
         if (rejectWhileBusy()) return
+        dismissBatchConfirm()
         if (!isAttachmentReallyOffline(attachment) && !isAnyPdfSourceUsable()) {
             return
         }
@@ -2814,7 +3270,7 @@ class MainViewModel(
             entry: AttachmentResolutionEntry
         ): Result<File> = resolveAttachmentFile(attachment, entry)
 
-        override fun currentEpoch(): Long = clearEpoch.get()
+        override fun currentEpoch(): Long = libraryEpoch()
 
         override fun isStaleEpoch(startedEpoch: Long): Boolean = isStaleClearEpoch(startedEpoch)
 
@@ -2871,7 +3327,7 @@ class MainViewModel(
             }
 
         override suspend fun reusableCachedFile(attachment: AttachmentEntity): File? =
-            resolveSwitchReusableCache(files = deps.oneDriveFiles, target = attachment)
+            resolveSwitchReusableCache(files = oneDriveFiles, target = attachment)
 
         override suspend fun commitSwitch(
             request: ReaderRequestCoordinator.Request,
@@ -2935,18 +3391,27 @@ class MainViewModel(
             // The transfer already published `Failed` for its own failures; a local copy that
             // contradicts Zotero's checksum is the exception (a focused open turns it into a
             // dialog), so that one is put on the card here.
-            if (deps.oneDriveFiles.downloadStates.value[attachmentKey] !is DownloadState.Failed) {
-                (deps.oneDriveFiles as? DetachedDownloadFailurePublisher)
+            if (oneDriveFiles.downloadStates.value[attachmentKey] !is DownloadState.Failed) {
+                (oneDriveFiles as? DetachedDownloadFailurePublisher)
                     ?.publishDetachedFailure(attachmentKey, error)
             }
         }
 
         override fun cancelTask(job: Job?, attachmentKey: String) {
+            val coordinator = if (deferredRuntime) boundTransferCoordinator else null
+            if (coordinator != null) {
+                // The physical transfer lives in the application scope, not in the waiter job.
+                coordinator.cancelActiveForKey(attachmentKey, TransferCancelReason.USER)
+                job?.cancel()
+                // Wait on the underlying file operation rather than the cancelled waiter coroutine.
+                scheduleOfflineTruthRefresh(null, attachmentKey)
+                return
+            }
             job?.cancel()
             // Only this task's owned operation (or, with no task, the transfer currently on the
             // wire) stops; another operation queued for the same attachment keeps running.
             cancelOwnedDownloadOperation(
-                files = deps.oneDriveFiles,
+                files = oneDriveFiles,
                 attachmentKey = attachmentKey,
                 ownerJob = job
             )
@@ -2965,7 +3430,7 @@ class MainViewModel(
     fun openUnverifiedLocalCopyAnyway() {
         val prompt = consumeLocalCopyMismatchPrompt(_localCopyMismatchPrompt) ?: return
         if (rejectWhileBusy()) return
-        val manager = deps.oneDriveFiles as? OneDriveFileManager
+        val manager = oneDriveFiles as? OneDriveFileManager
         if (manager == null) {
             showAttachmentFailure(
                 prefix = null,
@@ -2985,7 +3450,11 @@ class MainViewModel(
                 // These bytes were read on purpose, despite the checksum; a failure is a message.
                 surfaceLocalCopyMismatch = false
             ),
-            resolver = { target, _ -> manager.openUnverifiedLocalCopy(target) }
+            resolver = { target, _ ->
+                resolveViaCoordinator(target, TransferKind.READER_OPEN) {
+                    manager.openUnverifiedLocalCopy(target)
+                }
+            }
         )
     }
 
@@ -3028,16 +3497,18 @@ class MainViewModel(
                 }
             ),
             resolver = { target, _ ->
-                redownloadAttachmentFromConfiguredSources(
-                    attachment = target,
-                    oneDriveSource = oneDriveSource,
-                    localSource = localSource,
-                    redownloadFromOneDrive = { deps.oneDriveFiles.redownloadAttachment(it) },
-                    ensureLocalMirror = { ensureLocalMirrorForRedownload(it) },
-                    strings = deps.strings
-                ).let { outcome ->
-                    triedSource = outcome.sourceLabel
-                    outcome.result
+                resolveViaCoordinator(target, TransferKind.REDOWNLOAD, redownload = true) {
+                    redownloadAttachmentFromConfiguredSources(
+                        attachment = target,
+                        oneDriveSource = oneDriveSource,
+                        localSource = localSource,
+                        redownloadFromOneDrive = { oneDriveFiles.redownloadAttachment(it) },
+                        ensureLocalMirror = { ensureLocalMirrorForRedownload(it) },
+                        strings = deps.strings
+                    ).let { outcome ->
+                        triedSource = outcome.sourceLabel
+                        outcome.result
+                    }
                 }
             }
         )
@@ -3076,7 +3547,7 @@ class MainViewModel(
         viewModelScope.launch(safeCoroutineHandler) {
             refreshOfflineTruthAfterDownloadStops(
                 ownerJob = ownerJob,
-                quiescer = deps.oneDriveFiles as? DownloadQuiescer,
+                quiescer = oneDriveFiles as? DownloadQuiescer,
                 attachmentKey = attachmentKey
             ) {
                 refreshCacheStats()
@@ -3119,15 +3590,26 @@ class MainViewModel(
     private suspend fun resolveAttachmentFile(
         attachment: AttachmentEntity,
         entry: AttachmentResolutionEntry = AttachmentResolutionEntry.EXTERNAL
-    ): Result<File> = resolveAttachmentForEntry(
-        entry = entry,
-        files = deps.oneDriveFiles,
-        localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
-        attachment = attachment,
-        localOnlyFailure = {
-            LocalMirrorUnavailableException(settings.value.localStorageMirrorPath, deps.strings)
+    ): Result<File> {
+        val localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
+        val resolver: suspend () -> Result<File> = {
+            resolveAttachmentForEntry(
+                entry = entry,
+                files = oneDriveFiles,
+                localOnly = localOnly,
+                attachment = attachment,
+                localOnlyFailure = {
+                    LocalMirrorUnavailableException(settings.value.localStorageMirrorPath, deps.strings)
+                }
+            )
         }
-    )
+        val kind = when (entry) {
+            AttachmentResolutionEntry.PRIMARY_READER_OPEN,
+            AttachmentResolutionEntry.IN_READER_SWITCH -> TransferKind.READER_OPEN
+            AttachmentResolutionEntry.EXTERNAL -> TransferKind.EXTERNAL_OPEN
+        }
+        return resolveViaCoordinator(attachment, kind, resolver = resolver)
+    }
 
     /** Local-source failure copy: always points at the folder, never at OneDrive sign-in. */
     private fun showLocalFolderUnavailable(status: LocalMirrorStatus) {
@@ -3177,7 +3659,7 @@ class MainViewModel(
         val request = checkNotNull(readerCoordinator.currentRequest()) {
             "requestSwitch always begins the switch request"
         }
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         val sourcePageWrite = planSwitchSourcePageWrite(
             sourceAttachmentKey = prevAttachment.key,
             sourceLastReadPage = sourcePageIndex,
@@ -3299,7 +3781,7 @@ class MainViewModel(
             readTimestampOwner.onPageSettled(liveItemKey)
         }
         val write = plan.progressWrite ?: return
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         viewModelScope.launch(Dispatchers.IO + safeCoroutineHandler) {
             if (isStaleClearEpoch(startedEpoch)) return@launch
             val now = System.currentTimeMillis()
@@ -3314,7 +3796,7 @@ class MainViewModel(
 
     fun togglePdfNightInvert(enabled: Boolean) {
         if (rejectWhileBusy()) return
-        deps.prefs.pdfNightInvert = enabled
+        prefs.pdfNightInvert = enabled
     }
 
     fun togglePdfSplitNotes(enabled: Boolean) {
@@ -3367,7 +3849,7 @@ class MainViewModel(
         if (!isAttachmentReallyOffline(attachment) && !isAnyPdfSourceUsable()) {
             return
         }
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         launchClearableWriter(
             name = "pdf-external:${attachment.key}",
             attachmentKey = attachment.key
@@ -3396,7 +3878,7 @@ class MainViewModel(
         useChooser: Boolean = false
     ) {
         if (rejectWhileBusy()) return
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         launchClearableWriter(name = "external-preview") {
             // Stage external mirror files inside files/pdf_cache/external_preview/ on Dispatchers.IO
             // so main-thread startActivity never blocks on large PDF file copies.
@@ -3451,23 +3933,34 @@ class MainViewModel(
         // reach the OneDrive copy even if the local folder holds a readable-but-corrupt/incomplete
         // file (a local re-read would just re-open the same broken bytes). A folder-only setup
         // still re-reads the folder and never calls Graph.
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         launchClearableWriter(
             name = "pdf-redownload:${attachment.key}",
             attachmentKey = attachment.key
         ) {
-            val outcome = redownloadAttachmentFromConfiguredSources(
-                attachment = attachment,
-                oneDriveSource = oneDriveSource,
-                localSource = localSource,
-                redownloadFromOneDrive = { target ->
-                    deps.oneDriveFiles.redownloadAttachment(target)
-                },
-                ensureLocalMirror = { target -> ensureLocalMirrorForRedownload(target) },
-                strings = deps.strings
-            )
-            val sourceLabel = outcome.sourceLabel
-            outcome.result.onSuccess { file ->
+            var sourceLabel: String? = null
+            val result = resolveViaCoordinator(attachment, TransferKind.REDOWNLOAD, redownload = true) {
+                redownloadAttachmentFromConfiguredSources(
+                    attachment = attachment,
+                    oneDriveSource = oneDriveSource,
+                    localSource = localSource,
+                    redownloadFromOneDrive = { target ->
+                        oneDriveFiles.redownloadAttachment(target)
+                    },
+                    ensureLocalMirror = { target -> ensureLocalMirrorForRedownload(target) },
+                    strings = deps.strings
+                ).let { outcome ->
+                    sourceLabel = outcome.sourceLabel
+                    outcome.result
+                }
+            }
+            val fallbackLabel = if (oneDriveSource) {
+                "OneDrive"
+            } else {
+                deps.strings[R.string.viewmodel_attachment_source_local_folder_mirror]
+            }
+            val resolvedSourceLabel = sourceLabel ?: fallbackLabel
+            result.onSuccess { file ->
                 if (isStaleClearEpoch(startedEpoch)) return@onSuccess
                 // Re-open the document in the active reader. The returned File is authoritative:
                 // a redownload may land under a different name/path, so the session must follow
@@ -3483,7 +3976,7 @@ class MainViewModel(
                 emitSnackbar(
                     deps.strings.format(
                         R.string.viewmodel_attachment_reloaded,
-                        sourceLabel,
+                        resolvedSourceLabel,
                         attachment.filename.ifBlank { attachment.title }
                     )
                 )
@@ -3492,7 +3985,7 @@ class MainViewModel(
             }.onFailure { error ->
                 if (error !is CancellationException && !isStaleClearEpoch(startedEpoch)) {
                     showAttachmentFailure(
-                        prefix = deps.strings.format(R.string.viewmodel_attachment_reload_failed, sourceLabel),
+                        prefix = deps.strings.format(R.string.viewmodel_attachment_reload_failed, resolvedSourceLabel),
                         error = error
                     )
                 }
@@ -3501,7 +3994,7 @@ class MainViewModel(
     }
 
     private suspend fun ensureLocalMirrorForRedownload(target: AttachmentEntity): Result<File> {
-        val manager = deps.oneDriveFiles as? OneDriveFileManager
+        val manager = oneDriveFiles as? OneDriveFileManager
         return manager?.ensureLocalMirrorAttachment(target)
             ?: Result.failure(
                 LocalMirrorUnavailableException(
@@ -3514,14 +4007,19 @@ class MainViewModel(
     fun removeAttachmentCache(attachment: AttachmentEntity) {
         if (rejectWhileBusy()) return
         viewModelScope.launch(safeCoroutineHandler) {
-            // Removing the cache is deliberately a whole-key cancel boundary: the file and cache
-            // pointer must not be re-created by another queued operation for the same attachment
-            // while the deletion runs, so PdfCacheManager cancels and quiesces the whole key first.
-            val removed = deps.pdfCache.removeAttachmentCache(attachment.key)
-            if (removed) {
-                emitSnackbar(deps.strings[R.string.viewmodel_pdf_cache_removed])
-            } else {
-                emitSnackbar(deps.strings[R.string.viewmodel_pdf_cache_absent])
+            // Key-level maintenance rejects and cancels this attachment's queued/running transfers
+            // and closes the file-service per-key gate before PdfCacheManager deletes anything.
+            val coordinator = if (deferredRuntime) boundTransferCoordinator else null
+            val token = coordinator?.beginKeyMaintenance(attachment.key)
+            try {
+                val removed = pdfCache.removeAttachmentCache(attachment.key)
+                if (removed) {
+                    emitSnackbar(deps.strings[R.string.viewmodel_pdf_cache_removed])
+                } else {
+                    emitSnackbar(deps.strings[R.string.viewmodel_pdf_cache_absent])
+                }
+            } finally {
+                token?.close()
             }
             refreshCacheStats()
             refreshOfflineTruth()
@@ -3541,7 +4039,7 @@ class MainViewModel(
     ) {
         if (rejectWhileBusy()) return
         if (attachment.isDeleted || !attachment.isPdf() || attachment.parentItemKey != item.key) return
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         // A pairing write can repopulate the library after a wipe, so it goes through the same
         // clear-aware registry as every other database writer (clear-all stops and joins it before
         // deleting anything) and re-checks the generation before it stores.
@@ -3569,7 +4067,7 @@ class MainViewModel(
     /** Removes the item's manual pair so the filename-based automatic rule applies again. */
     fun clearBilingualPair(item: ItemEntity) {
         if (rejectWhileBusy()) return
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         launchClearableWriter(name = "bilingual-pair-clear:${item.key}") {
             val hadPair = withContext(Dispatchers.IO) {
                 clearStoredBilingualPair(
@@ -3657,11 +4155,393 @@ class MainViewModel(
             showPrefetchSourceUnavailable()
             return
         }
+        val service = pdfCache as? TranslationBatchPrefetchService
+        if (service == null) {
+            legacyPrefetchCollection(collectionKey, collectionName)
+            return
+        }
+        if (isTranslationBatchRunning()) {
+            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
+            return
+        }
+        openTranslationBatchForCollection(service, collectionKey, collectionName)
+    }
+
+    /** Opens the shared translation-batch confirm card for the current list selection. */
+    fun openTranslationBatchForSelection() {
+        if (rejectWhileBusy()) return
+        val keys = selectedItemKeys.value.toList()
+        if (keys.isEmpty()) return
+        if (!isOneDriveOrMirrorConfigured()) {
+            showPrefetchSourceUnavailable()
+            return
+        }
+        val service = pdfCache as? TranslationBatchPrefetchService
+        if (service == null) {
+            emitSnackbar(deps.strings[R.string.translation_batch_failed_prefix])
+            return
+        }
+        if (isTranslationBatchRunning()) {
+            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
+            return
+        }
+        val requestId = ++batchConfirmToken
+        batchConfirmDebounceJob?.cancel()
+        val startedEpoch = libraryEpoch()
+        val sourceLabel = deps.strings.format(R.string.transfer_batch_label_selected, keys.size.toString())
+        startBatchPlanning(
+            requestId = requestId,
+            startedEpoch = startedEpoch,
+            sourceLabel = sourceLabel,
+            originCollectionKey = null,
+            originCollectionName = null,
+            service = service,
+            loadRequest = { loadSelectedBatchRequest(keys) }
+        )
+    }
+
+    private fun openTranslationBatchForCollection(
+        service: TranslationBatchPrefetchService,
+        collectionKey: String,
+        collectionName: String
+    ) {
+        val requestId = ++batchConfirmToken
+        batchConfirmDebounceJob?.cancel()
+        val startedEpoch = libraryEpoch()
+        startBatchPlanning(
+            requestId = requestId,
+            startedEpoch = startedEpoch,
+            sourceLabel = collectionName,
+            originCollectionKey = collectionKey,
+            originCollectionName = collectionName,
+            service = service,
+            loadRequest = { loadCollectionBatchRequest(collectionKey) }
+        )
+    }
+
+    private fun startBatchPlanning(
+        requestId: Long,
+        startedEpoch: Long,
+        sourceLabel: String,
+        originCollectionKey: String?,
+        originCollectionName: String?,
+        service: TranslationBatchPrefetchService,
+        loadRequest: suspend () -> TranslationBatchRequest
+    ) {
+        val localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
+        viewModelScope.launch(safeCoroutineHandler) {
+            try {
+                val request = withContext(Dispatchers.IO) { loadRequest() }
+                if (isStaleClearEpoch(startedEpoch) || requestId != batchConfirmToken) return@launch
+                val planResult = withContext(Dispatchers.IO) {
+                    service.planTranslationBatch(request, localOnly)
+                }
+                if (isStaleClearEpoch(startedEpoch) || requestId != batchConfirmToken) return@launch
+                planResult.fold(
+                    onSuccess = { plan ->
+                        batchConfirmRequest = request
+                        _batchConfirmState.value = BatchDownloadConfirmState(
+                            requestId = requestId,
+                            sourceLabel = sourceLabel,
+                            plan = plan,
+                            scope = request.policy.scope,
+                            formatPreference = request.policy.formatPreference,
+                            originCollectionKey = originCollectionKey,
+                            originCollectionName = originCollectionName
+                        )
+                    },
+                    onFailure = { error ->
+                        batchConfirmRequest = null
+                        _batchConfirmState.value = null
+                        emitSnackbar(
+                            deps.strings.format(
+                                R.string.batch_confirm_plan_failed,
+                                formatAttachmentError(error)
+                            )
+                        )
+                    }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (!isStaleClearEpoch(startedEpoch) && requestId == batchConfirmToken) {
+                    batchConfirmRequest = null
+                    _batchConfirmState.value = null
+                    emitSnackbar(
+                        deps.strings.format(
+                            R.string.batch_confirm_plan_failed,
+                            formatAttachmentError(t)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun loadSelectedBatchRequest(keys: List<String>): TranslationBatchRequest {
+        val itemsByKey = libraryDao.getItemsByKeysChunked(keys).associateBy { it.key }
+        val orderedItems = keys.map { key ->
+            itemsByKey[key] ?: ItemEntity(
+                key = key,
+                itemType = "",
+                title = "",
+                deleted = true
+            )
+        }
+        val attachmentsByItem = libraryDao
+            .getAttachmentsForItemsChunked(keys)
+            .groupBy { it.parentItemKey.orEmpty() }
+        val pairsByItem = libraryDao
+            .getBilingualPairsForItemsChunked(keys)
+            .associateBy { it.itemKey }
+        val preference = prefs.translationPdfFormatPreference
+        return TranslationBatchRequest(
+            papers = orderedItems.map { item ->
+                TranslationPaperInput(
+                    item = item,
+                    attachments = attachmentsByItem[item.key].orEmpty(),
+                    manualPair = pairsByItem[item.key]
+                )
+            },
+            policy = TranslationSelectionPolicy(
+                formatPreference = preference,
+                scope = TranslationDownloadScope.TRANSLATIONS_ONLY
+            )
+        )
+    }
+
+    private suspend fun loadCollectionBatchRequest(collectionKey: String): TranslationBatchRequest {
+        val collectionKeys = libraryDao.getCollectionTreeKeys(collectionKey)
+            .ifEmpty { listOf(collectionKey) }
+        val attachmentsByItem = libraryDao
+            .getPdfAttachmentsInCollections(collectionKeys)
+            .filter { !it.isDeleted && it.isPdf() && !it.parentItemKey.isNullOrBlank() }
+            .groupBy { it.parentItemKey.orEmpty() }
+        val orderedKeys = attachmentsByItem.keys.toList()
+        val itemsByKey = libraryDao.getItemsByKeysChunked(orderedKeys).associateBy { it.key }
+        val pairsByItem = libraryDao
+            .getBilingualPairsForItemsChunked(orderedKeys)
+            .associateBy { it.itemKey }
+        val preference = prefs.translationPdfFormatPreference
+        return TranslationBatchRequest(
+            papers = orderedKeys.mapNotNull { key ->
+                val item = itemsByKey[key] ?: return@mapNotNull null
+                TranslationPaperInput(
+                    item = item,
+                    attachments = attachmentsByItem[key].orEmpty(),
+                    manualPair = pairsByItem[key]
+                )
+            },
+            policy = TranslationSelectionPolicy(
+                formatPreference = preference,
+                scope = TranslationDownloadScope.TRANSLATIONS_ONLY
+            )
+        )
+    }
+
+    /** Temporary scope pill on the confirm card; debounced recomputation never auto-starts. */
+    fun updateBatchConfirmScope(scope: TranslationDownloadScope) {
+        val state = _batchConfirmState.value ?: return
+        updateBatchConfirmPolicy(scope = scope, formatPreference = state.formatPreference)
+    }
+
+    /** Temporary format-priority pill on the confirm card; does not write back to Settings. */
+    fun updateBatchConfirmFormatPreference(preference: TranslationFormatPreference) {
+        val state = _batchConfirmState.value ?: return
+        updateBatchConfirmPolicy(scope = state.scope, formatPreference = preference)
+    }
+
+    private fun updateBatchConfirmPolicy(
+        scope: TranslationDownloadScope,
+        formatPreference: TranslationFormatPreference
+    ) {
+        val current = _batchConfirmState.value ?: return
+        if (current.scope == scope && current.formatPreference == formatPreference) return
+        val request = batchConfirmRequest ?: return
+        val service = pdfCache as? TranslationBatchPrefetchService ?: return
+        val updatedRequest = request.copy(
+            policy = TranslationSelectionPolicy(
+                formatPreference = formatPreference,
+                scope = scope
+            )
+        )
+        val requestId = ++batchConfirmToken
+        batchConfirmDebounceJob?.cancel()
+        val startedEpoch = libraryEpoch()
+        val localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
+        _batchConfirmState.value = current.copy(
+            requestId = requestId,
+            scope = scope,
+            formatPreference = formatPreference,
+            updating = true,
+            errorMessage = null
+        )
+        batchConfirmDebounceJob = viewModelScope.launch(safeCoroutineHandler) {
+            delay(BATCH_CONFIRM_DEBOUNCE_MS)
+            if (isStaleClearEpoch(startedEpoch) || requestId != batchConfirmToken) return@launch
+            val planResult = try {
+                withContext(Dispatchers.IO) {
+                    service.planTranslationBatch(updatedRequest, localOnly)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            if (isStaleClearEpoch(startedEpoch) || requestId != batchConfirmToken) return@launch
+            planResult.fold(
+                onSuccess = { plan ->
+                    batchConfirmRequest = updatedRequest
+                    _batchConfirmState.value = _batchConfirmState.value
+                        ?.takeIf { it.requestId == requestId }
+                        ?.copy(plan = plan, updating = false, errorMessage = null)
+                },
+                onFailure = { error ->
+                    _batchConfirmState.value = _batchConfirmState.value
+                        ?.takeIf { it.requestId == requestId }
+                        ?.copy(
+                            updating = false,
+                            errorMessage = deps.strings.format(
+                                R.string.batch_confirm_plan_failed,
+                                formatAttachmentError(error)
+                            )
+                        )
+                }
+            )
+        }
+    }
+
+    /** Explicit user confirmation only: no policy change or timer ever starts a batch. */
+    fun confirmBatchDownload() {
+        if (rejectWhileBusy()) return
+        val state = _batchConfirmState.value ?: return
+        if (!state.canStart) return
+        val request = batchConfirmRequest ?: return
+        val service = pdfCache as? TranslationBatchPrefetchService ?: return
+        if (isTranslationBatchRunning()) {
+            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
+            return
+        }
+        val startedEpoch = libraryEpoch()
+        val batchId = "translation-batch-${state.requestId}-$startedEpoch"
+        val execution = TranslationBatchExecutionRequest(
+            targets = state.plan.downloadTargets,
+            policy = TranslationSelectionPolicy(
+                formatPreference = state.formatPreference,
+                scope = state.scope
+            ),
+            batchId = batchId,
+            batchLabel = state.sourceLabel,
+            localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
+            protectedAttachmentKey = _pdfSession.value?.activeAttachment?.key,
+            maxNewCacheBytes = state.plan.downloadBudgetBytes,
+            selectedPaperCount = state.plan.selectedPaperCount,
+            noTranslationPapers = state.plan.papersWithoutTranslation,
+            ambiguousPapers = state.plan.papersAmbiguous,
+            alreadyOfflineFiles = state.plan.alreadyOfflineFiles,
+            alreadyOfflinePapers = state.plan.papersAlreadyOffline
+        )
+        val originCollectionKey = state.originCollectionKey
+        val originCollectionName = state.originCollectionName
+        val sourceLabel = state.sourceLabel
+        dismissBatchConfirm()
+        if (originCollectionKey == null) {
+            pointers.listSelection.exit()
+        }
+        startTranslationBatchExecution(
+            service = service,
+            execution = execution,
+            sourceLabel = sourceLabel,
+            originCollectionKey = originCollectionKey,
+            originCollectionName = originCollectionName,
+            startedEpoch = startedEpoch
+        )
+    }
+
+    private fun startTranslationBatchExecution(
+        service: TranslationBatchPrefetchService,
+        execution: TranslationBatchExecutionRequest,
+        sourceLabel: String,
+        originCollectionKey: String?,
+        originCollectionName: String?,
+        startedEpoch: Long
+    ) {
+        val batchId = execution.batchId.orEmpty()
+        val job = launchClearableWriter(name = "translation-batch:$batchId") {
+            if (originCollectionKey != null) {
+                _prefetchState.value = CollectionPrefetchState(
+                    collectionKey = originCollectionKey,
+                    collectionName = originCollectionName ?: sourceLabel,
+                    completed = 0,
+                    total = 0
+                )
+            }
+            val result = service.prefetchTranslationBatch(
+                request = execution,
+                onProgress = { completed, total, _ ->
+                    if (!isStaleClearEpoch(startedEpoch) && originCollectionKey != null) {
+                        _prefetchState.value = CollectionPrefetchState(
+                            collectionKey = originCollectionKey,
+                            collectionName = originCollectionName ?: sourceLabel,
+                            completed = completed,
+                            total = total
+                        )
+                    }
+                },
+                onItemState = {}
+            )
+            if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
+            if (originCollectionKey != null) _prefetchState.value = null
+            result.onSuccess { report ->
+                emitSnackbar(translationBatchSummary(sourceLabel, report, deps.strings))
+                refreshCacheStats()
+                refreshOfflineTruth()
+            }.onFailure { error ->
+                if (error !is CancellationException) {
+                    showAttachmentFailure(
+                        prefix = deps.strings[R.string.translation_batch_failed_prefix],
+                        error = error
+                    )
+                }
+            }
+        }
+        activeTranslationBatchJob = job
+        activeTranslationBatchId = batchId
+        if (originCollectionKey != null) {
+            collectionBatchIds[originCollectionKey] = batchId
+            activeCollectionBatchId = batchId
+        }
+        activePrefetchJob = job
+        job.invokeOnCompletion {
+            if (activeTranslationBatchJob === job) {
+                activeTranslationBatchJob = null
+                activeTranslationBatchId = null
+            }
+            if (originCollectionKey != null && collectionBatchIds[originCollectionKey] == batchId) {
+                collectionBatchIds.remove(originCollectionKey)
+                if (activeCollectionBatchId == batchId) activeCollectionBatchId = null
+            }
+            if (activePrefetchJob === job) activePrefetchJob = null
+        }
+    }
+
+    private fun isTranslationBatchRunning(): Boolean {
+        if (activeTranslationBatchJob?.isActive == true) return true
+        if (!deferredRuntime) return false
+        return transferQueueSlot.value.items.any { item ->
+            (item.kind == TransferKind.TRANSLATION_BATCH ||
+                item.kind == TransferKind.COLLECTION_PREFETCH) &&
+                (item.state == io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState.QUEUED ||
+                    item.state == io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState.RUNNING)
+        }
+    }
+
+    private fun legacyPrefetchCollection(collectionKey: String, collectionName: String) {
         if (isPrefetchBusy()) {
             emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
             return
         }
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         // A newly requested prefetch supersedes an unanswered over-limit prompt.
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         val job = launchClearableWriter(name = "pdf-prefetch:$collectionKey") {
@@ -3701,7 +4581,9 @@ class MainViewModel(
     }
 
     private fun isPrefetchBusy(): Boolean =
-        _prefetchState.value != null || activePrefetchJob?.isActive == true
+        _prefetchState.value != null ||
+            activePrefetchJob?.isActive == true ||
+            activeTranslationBatchJob?.isActive == true
 
     private fun showPrefetchSourceUnavailable() {
         if (settings.value.localStorageMirrorPath.isNotBlank()) {
@@ -3712,7 +4594,7 @@ class MainViewModel(
     }
 
     private suspend fun planPrefetchOrNull(collectionKey: String): PrefetchPlan? {
-        val preflight = deps.pdfCache as? PrefetchPreflightService ?: return null
+        val preflight = pdfCache as? PrefetchPreflightService ?: return null
         return try {
             preflight.planPrefetch(
                 collectionKey = collectionKey,
@@ -3792,7 +4674,7 @@ class MainViewModel(
                 )
             }
         }
-        val reportService = deps.pdfCache as? PrefetchReportService
+        val reportService = pdfCache as? PrefetchReportService
         val result: Result<PrefetchReport> = if (reportService != null) {
             reportService.prefetchCollectionWithReport(
                 collectionKey = collectionKey,
@@ -3805,7 +4687,7 @@ class MainViewModel(
                 onProgress = onProgress
             )
         } else {
-            deps.pdfCache.prefetchCollection(
+            pdfCache.prefetchCollection(
                 collectionKey = collectionKey,
                 includeSubcollections = true,
                 onProgress = onProgress
@@ -3841,18 +4723,27 @@ class MainViewModel(
 
     fun cancelCollectionPrefetch() {
         val job = activePrefetchJob
-        if (job != null) {
+        val collectionBatchId = activeCollectionBatchId
+        val coordinator = transferCoordinator
+        if (collectionBatchId != null && coordinator != null) {
+            coordinator.cancelBatch(collectionBatchId)
+        } else if (job != null) {
             // Stop only the operations owned by this prefetch job; a reader open queued behind one
             // of its downloads for the same attachment stays alive.
-            (deps.oneDriveFiles as? ScopedDownloadCanceller)?.cancelOperationsOwnedBy(job)
+            (oneDriveFiles as? ScopedDownloadCanceller)?.cancelOperationsOwnedBy(job)
         }
         job?.cancel()
-        activePrefetchJob = null
+        if (job != null && activePrefetchJob === job) activePrefetchJob = null
+        if (collectionBatchId != null) activeCollectionBatchId = null
         _prefetchState.value = null
         refreshCacheStats()
         refreshOfflineTruth()
         scheduleOfflineTruthRefresh(job, null)
         emitSnackbar(deps.strings[R.string.viewmodel_prefetch_cancelled])
+    }
+
+    fun cancelTransferBatch(batchId: String) {
+        transferCoordinator?.cancelBatch(batchId)
     }
 
     // -------------------------------------------------------------------------
@@ -3871,7 +4762,7 @@ class MainViewModel(
                 ZoteroKeyValidationUiState.Error(deps.strings[R.string.viewmodel_zotero_key_paste_hint])
             return
         }
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         launchClearableWriter(name = "zotero-key-validation") {
             // Step 1 only asks Zotero whose Key this is; it writes nothing. The repository persists
             // a Key inside the save call (a clear joins this writer before wiping, so the Key
@@ -3948,9 +4839,45 @@ class MainViewModel(
                 ZoteroKeyValidationUiState.Error(deps.strings[R.string.viewmodel_zotero_key_switch_blocked_sync])
             return
         }
-        val startedEpoch = clearEpoch.get()
+        // A confirmed account switch begins a new Zotero library generation before the operation
+        // captures its own token, so old-account callbacks become stale while this save stays valid.
+        zoteroAccountEpoch.incrementAndGet()
+        val startedEpoch = libraryEpoch()
         launchClearableWriter(name = "zotero-key-save") {
-            keyChange.confirmSwitch(pending, startedEpoch)
+            val coordinator = if (deferredRuntime) boundTransferCoordinator else null
+            val gate = if (deferredRuntime) boundMaintenanceGate else null
+            val lease = if (gate != null) gate.tryAcquireExclusive() else null
+            if (gate != null && lease == null) {
+                _zoteroKeyValidation.value = ZoteroKeyValidationUiState.Error(
+                    deps.strings[R.string.viewmodel_maintenance_in_progress]
+                )
+                return@launchClearableWriter
+            }
+            var token: TransferMaintenanceToken? = null
+            val currentJob = coroutineContext[Job]
+            try {
+                // Stop ViewModel writers other than this key-save coroutine, then the app queue.
+                clearableWriters.stopAll(except = currentJob) { attachmentKey ->
+                    cancelOwnedDownloadOperation(
+                        files = oneDriveFiles,
+                        attachmentKey = attachmentKey,
+                        ownerJob = null
+                    )
+                }
+                if (coordinator != null) {
+                    token = coordinator.beginMaintenance(TransferMaintenanceReason.ACCOUNT_SWITCH)
+                    if (!coordinator.cancelAllAndAwait()) {
+                        SafeCrashRecorder.recordNonFatal(
+                            "account_switch_transfer_timeout",
+                            IllegalStateException("PDF transfers did not become idle")
+                        )
+                    }
+                }
+                keyChange.confirmSwitch(pending, startedEpoch)
+            } finally {
+                token?.close()
+                lease?.close()
+            }
         }
     }
 
@@ -3976,16 +4903,16 @@ class MainViewModel(
         // Capture the pre-run timestamp: `syncState` is a Room flow and may not have re-emitted
         // the completed row by the time the success snackbar is built.
         val hasSyncedBefore = (syncState.value?.lastSyncTimestamp ?: 0L) > 0L
-        val deferred = application.syncController.start(forceFullSync = forceFullSync) ?: return
+        val deferred = syncController.start(forceFullSync = forceFullSync) ?: return
         // Record the requested mode only once the controller accepted the run: a blocked or
         // duplicate attempt never becomes the "failed operation" a retry should replay.
         lastRequestedFullSync = forceFullSync
-        val startedEpoch = clearEpoch.get()
+        val startedEpoch = libraryEpoch()
         // Built before the wait (without reading prefs): the record is read only when a failure
         // arrives, and the action captures the mode read at that moment.
         val failureFeedback = SyncFailureFeedback(
             forceFullSync = forceFullSync,
-            readPersistedFailureIsFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch },
+            readPersistedFailureIsFullRefetch = { prefs.lastSyncFailureWasFullRefetch },
             fallbackMessage = { deps.strings[R.string.viewmodel_zotero_sync_failed] },
             retryLabel = { deps.strings[R.string.viewmodel_action_retry] }
         )
@@ -4006,7 +4933,7 @@ class MainViewModel(
                 onSuccess = {
                     emitSnackbar(
                         SyncCopy.completionMessage(
-                            progress = deps.zoteroSync.syncProgress.value,
+                            progress = zoteroSync.syncProgress.value,
                             forceFullSync = forceFullSync,
                             hasSyncedBefore = hasSyncedBefore,
                             strings = deps.strings
@@ -4036,7 +4963,7 @@ class MainViewModel(
      */
     fun cancelSync() {
         if (isClearingAllData.value) return
-        application.syncController.cancel()
+        syncController.cancel()
     }
 
     /**
@@ -4055,7 +4982,7 @@ class MainViewModel(
             forceFullSync = resolveSyncRetryMode(
                 lastRequestedFullSync = lastRequestedFullSync,
                 progress = syncProgress.value,
-                persistedFailureIsFullRefetch = deps.prefs.lastSyncFailureWasFullRefetch
+                persistedFailureIsFullRefetch = prefs.lastSyncFailureWasFullRefetch
             )
         )
     }
@@ -4075,11 +5002,11 @@ class MainViewModel(
             rejectWhileBusy = ::rejectWhileBusy,
             // The strip is not on screen while a sync runs; this also covers a tap that raced one.
             isSyncRunning = { syncProgress.value.isRunning },
-            currentEpoch = clearEpoch::get,
+            currentEpoch = { libraryEpoch() },
             // A writer like any other: clear-all stops and waits for it before wiping, so no sync
             // state can be written after the wipe.
             launchWriter = { name, block -> launchClearableWriter(name = name) { block() } },
-            abandonPendingFullRefetch = { deps.zoteroSync.abandonPendingFullRefetch() },
+            abandonPendingFullRefetch = { zoteroSync.abandonPendingFullRefetch() },
             isStaleEpoch = ::isStaleClearEpoch,
             strings = deps.strings,
             emitSnackbar = { message -> emitSnackbar(message) }
@@ -4088,12 +5015,12 @@ class MainViewModel(
 
     fun saveOneDriveConfig(clientId: String, basePath: String, localMirrorPath: String) {
         if (rejectWhileBusy()) return
-        deps.prefs.oneDriveClientId = clientId.trim().ifEmpty { null }
-        deps.prefs.oneDriveBasePath = basePath
+        prefs.oneDriveClientId = clientId.trim().ifEmpty { null }
+        prefs.oneDriveBasePath = basePath
         val plan = planOneDriveConfigSave(
             clientId = clientId,
             localMirrorPath = localMirrorPath,
-            previousPath = deps.prefs.localStorageMirrorPath
+            previousPath = prefs.localStorageMirrorPath
         )
         plan.folderHandOff?.let { updateLocalMirrorPath(it) }
         // The save's own line, always after the folder hand-off. A changed folder also reports its
@@ -4114,13 +5041,13 @@ class MainViewModel(
     fun updateLocalMirrorPath(mirrorPathOrTreeUri: String) {
         if (rejectWhileBusy()) return
         val trimmed = mirrorPathOrTreeUri.trim()
-        val previous = deps.prefs.localStorageMirrorPath
+        val previous = prefs.localStorageMirrorPath
         val updateId = localFolderProbe.begin()
 
         if (trimmed.isEmpty()) {
             val clear = planLocalMirrorClear(previous)
             clear.releaseSafPath?.let { releasePersistedSafPermission(it) }
-            deps.prefs.localStorageMirrorPath = clear.persistedPath
+            prefs.localStorageMirrorPath = clear.persistedPath
             emitSnackbar(deps.strings[clear.snackbarRes])
             refreshLocalFolderStatus()
             return
@@ -4162,7 +5089,7 @@ class MainViewModel(
                 LocalMirrorProbeOutcome.AbortedForClear -> return@launch
                 is LocalMirrorProbeOutcome.Decided -> {
                     val plan = result.plan
-                    plan.persistedPath?.let { deps.prefs.localStorageMirrorPath = it }
+                    plan.persistedPath?.let { prefs.localStorageMirrorPath = it }
                     plan.releasePreviousPath?.let { path ->
                         withContext(Dispatchers.IO) { releasePersistedSafPermission(path) }
                     }
@@ -4199,15 +5126,15 @@ class MainViewModel(
                 IllegalArgumentException(deps.strings[R.string.viewmodel_onedrive_client_id_required])
             )
         }
-        deps.prefs.oneDriveClientId = trimmed
+        prefs.oneDriveClientId = trimmed
         // First sign-in: no `prompt` so the sole signed-in Microsoft account is reused without
         // an extra account picker. Re-authorization keeps `prompt=select_account` so switching
         // accounts is explicit instead of silently reusing the browser's current session.
         val reauthorizing = oneDriveAccount.value.isSignedIn || settings.value.hasOneDriveToken
         return if (reauthorizing) {
-            deps.oneDriveAuth.buildReauthorizeIntent(trimmed)
+            oneDriveAuth.buildReauthorizeIntent(trimmed)
         } else {
-            deps.oneDriveAuth.buildAuthorizeIntent(trimmed)
+            oneDriveAuth.buildAuthorizeIntent(trimmed)
         }
     }
 
@@ -4215,7 +5142,7 @@ class MainViewModel(
         if (rejectWhileBusy()) return
         endOneDriveSignInPending()
         viewModelScope.launch(safeCoroutineHandler) {
-            enqueueOneDriveSignOutNotice(deps.oneDriveAuth, deps.strings, snackbarQueue)
+            enqueueOneDriveSignOutNotice(oneDriveAuth, deps.strings, snackbarQueue)
         }
     }
 
@@ -4237,7 +5164,7 @@ class MainViewModel(
         }
         val export = ConfigBackupExport(
             capture = { progress ->
-                ConfigBackupManager.capture(deps.prefs, progress = progress)
+                ConfigBackupManager.capture(prefs, progress = progress)
             },
             encode = { payload ->
                 ConfigBackupManager.encode(payload, passphrase, deps.strings)
@@ -4246,8 +5173,8 @@ class MainViewModel(
                 ConfigBackupManager.readingProgress(
                     items = libraryDao.getItemsWithReadTimestamps(),
                     attachments = libraryDao.getAttachmentsWithReadingPosition(),
-                    collapsedCollectionKeys = deps.prefs.collapsedCollectionKeys,
-                    pinnedCollectionKeys = deps.prefs.pinnedCollectionKeys
+                    collapsedCollectionKeys = prefs.collapsedCollectionKeys,
+                    pinnedCollectionKeys = prefs.pinnedCollectionKeys
                 )
             },
             strings = deps.strings
@@ -4276,10 +5203,10 @@ class MainViewModel(
 
     /** The ViewModel's listener/effect wiring for an import, bound to this instance's state. */
     private fun configBackupImportFlow(): ConfigBackupImportFlow = ConfigBackupImportFlow(
-        currentUserId = { deps.prefs.zoteroUserId },
-        currentUsername = { deps.prefs.zoteroUsername },
-        prefs = deps.prefs,
-        oneDriveAuth = deps.oneDriveAuth,
+        currentUserId = { prefs.zoteroUserId },
+        currentUsername = { prefs.zoteroUsername },
+        prefs = this.prefs,
+        oneDriveAuth = this.oneDriveAuth,
         readingProgressRestore = application.readingProgressRestore,
         onGroupsApplied = { collapsed, pinned ->
             // The preferences are already written; the sidebar must show the union without
@@ -4289,7 +5216,7 @@ class MainViewModel(
         },
         signOutOneDrive = {
             endOneDriveSignInPending()
-            deps.oneDriveAuth.signOut()
+            oneDriveAuth.signOut()
         },
         clearPreviousAccountData = { dropPreviousAccountLocalData() },
         strings = deps.strings
@@ -4307,14 +5234,34 @@ class MainViewModel(
         confirmedAccountSwitch: Boolean
     ): Result<String> {
         configImportBlockReason()?.let { return Result.failure(IllegalStateException(it)) }
-        val startedEpoch = clearEpoch.get()
+        val switchingAccount = plan.switchesZoteroAccount
+        val coordinator = if (deferredRuntime) boundTransferCoordinator else null
+        val gate = if (deferredRuntime) boundMaintenanceGate else null
+        val lease = if (switchingAccount && gate != null) gate.tryAcquireExclusive() else null
+        if (switchingAccount && gate != null && lease == null) {
+            return Result.failure(IllegalStateException(deps.strings[R.string.viewmodel_maintenance_in_progress]))
+        }
+        if (switchingAccount) zoteroAccountEpoch.incrementAndGet()
+        val startedEpoch = libraryEpoch()
         // Clearing the previous account's library and deleting its PDFs can take a while; a
         // clear-all started meanwhile must either wait for this write or prevent it. Registering
         // the caller's job makes `clearAllCredentials` cancel-and-join the import before it wipes,
         // instead of letting the import write credentials back afterwards.
         val callerJob = coroutineContext[Job]
         if (callerJob != null) clearableWriters.track("config-backup-import", callerJob)
+        var token: TransferMaintenanceToken? = null
         try {
+            if (switchingAccount && coordinator != null) {
+                // No withSyncLock/syncMutex is held here: the maintenance lease is acquired first
+                // so lock order stays MaintenanceGate -> writers -> sync lock.
+                token = coordinator.beginMaintenance(TransferMaintenanceReason.ACCOUNT_SWITCH)
+                if (!coordinator.cancelAllAndAwait()) {
+                    SafeCrashRecorder.recordNonFatal(
+                        "config_import_transfer_timeout",
+                        IllegalStateException("PDF transfers did not become idle")
+                    )
+                }
+            }
             return withContext(Dispatchers.Default) {
                 runCatching {
                     val outcome = configBackupImportFlow().apply(plan, confirmedAccountSwitch)
@@ -4334,7 +5281,7 @@ class MainViewModel(
                         _oneDriveAuthBrowserLabel.value = null
                     }
                     if (report.restoredCacheLimit) {
-                        deps.pdfCache.evictIfNeeded()
+                        pdfCache.evictIfNeeded()
                     }
                     // The cache was either wiped (account switch) or re-limited: do not leave the
                     // previous numbers on screen.
@@ -4343,6 +5290,8 @@ class MainViewModel(
                 }
             }
         } finally {
+            token?.close()
+            lease?.close()
             if (callerJob != null) clearableWriters.untrack(callerJob)
         }
     }
@@ -4365,7 +5314,7 @@ class MainViewModel(
         // Hold the sync repository's mutex for the whole wipe: a sync already in flight finishes
         // first, so its watermark and rows cannot land after the clear, and no sync can start from
         // this ViewModel while the config-backup action is busy.
-        deps.zoteroSync.withSyncLock {
+        zoteroSync.withSyncLock {
             // The user has agreed to the wipe: drop every pointer into the old library before its rows
             // go, on the main dispatcher the reader coordinator is documented for, so no frame shows a
             // selection whose item is gone and no late reader request republishes a deleted file.
@@ -4377,12 +5326,12 @@ class MainViewModel(
                 // check before every use is the real guard, this only keeps the file from lingering.
                 discardStagedProgress = { application.readingProgressRestore.discardPending() },
                 clearParseFailureCounts = {
-                    deps.prefs.parseFailureCounts = emptyMap()
-                    deps.prefs.parseFailureAppliedThroughVersion = 0L
+                    prefs.parseFailureCounts = emptyMap()
+                    prefs.parseFailureAppliedThroughVersion = 0L
                 },
                 // The sync state row is gone, and with it the error this record described.
-                clearPendingFullRefetch = { deps.prefs.lastSyncFailureWasFullRefetch = false },
-                clearPdfCache = { deps.pdfCache.clearAllCache() }
+                clearPendingFullRefetch = { prefs.lastSyncFailureWasFullRefetch = false },
+                clearPdfCache = { pdfCache.clearAllCache() }
             )
         }
     }
@@ -4404,34 +5353,66 @@ class MainViewModel(
     private fun resetSelectionAndReaderSession() {
         noteOpenSession.reset()
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
+        dismissBatchConfirm()
         pointers.resetSelectionAndReaderSession()
     }
 
     private fun resetLibraryPointersForClearAll() {
         noteOpenSession.reset()
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
+        dismissBatchConfirm()
         pointers.resetForClearAll()
     }
 
     fun setShowAutoTags(enabled: Boolean) {
         if (rejectWhileBusy()) return
-        deps.prefs.showAutoTags = enabled
+        prefs.showAutoTags = enabled
     }
 
     fun setSecureScreenEnabled(enabled: Boolean) {
         if (rejectWhileBusy()) return
-        deps.prefs.secureScreenEnabled = enabled
+        prefs.secureScreenEnabled = enabled
     }
 
+    /** Optional A-tier silent incremental sync switch; default off. */
+    fun setAutoSyncEnabled(enabled: Boolean) {
+        if (rejectWhileBusy()) return
+        prefs.autoSyncEnabled = enabled
+    }
+
+    fun cancelAllTransfers() {
+        transferCoordinator?.cancelAll(TransferCancelReason.USER)
+    }
+
+    fun cancelTransferItem(transferId: String) {
+        transferCoordinator?.cancelItem(transferId, TransferCancelReason.USER)
+    }
+
+    fun retryTransferItem(transferId: String) {
+        transferCoordinator?.retryItem(transferId)
+    }
+
+    fun clearFinishedTransfers() {
+        transferCoordinator?.clearFinished()
+    }
+
+    fun consumeTransferNotice(id: Long): Boolean =
+        (if (deferredRuntime) boundTransferCoordinator else null)?.consumeNotice(id) ?: false
+
     fun setThemeMode(mode: ThemeMode) {
-        deps.prefs.themeMode = mode
+        prefs.themeMode = mode
+    }
+
+    fun setTranslationPdfFormatPreference(preference: io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference) {
+        if (rejectWhileBusy()) return
+        prefs.translationPdfFormatPreference = preference
     }
 
     fun setCacheLimitBytes(limitBytes: Long) {
         if (rejectWhileBusy()) return
         viewModelScope.launch(safeCoroutineHandler) {
-            deps.prefs.cacheLimitBytes = limitBytes
-            val evicted = deps.pdfCache.evictIfNeeded()
+            prefs.cacheLimitBytes = limitBytes
+            val evicted = pdfCache.evictIfNeeded()
             refreshCacheStats()
             if (evicted > 0) {
                 emitSnackbar(
@@ -4448,11 +5429,33 @@ class MainViewModel(
     fun clearAllPdfCache() {
         if (rejectWhileBusy()) return
         viewModelScope.launch(safeCoroutineHandler) {
-            val deleted = deps.pdfCache.clearAllCache()
-            refreshCacheStats()
-            emitSnackbar(
-                deps.strings.plural(R.plurals.viewmodel_pdf_cache_cleared, deleted, deleted)
-            )
+            val coordinator = if (deferredRuntime) boundTransferCoordinator else null
+            val gate = if (deferredRuntime) boundMaintenanceGate else null
+            val lease = if (gate != null) gate.tryAcquireExclusive() else null
+            if (gate != null && lease == null) {
+                emitSnackbar(deps.strings[R.string.viewmodel_maintenance_in_progress])
+                return@launch
+            }
+            var token: TransferMaintenanceToken? = null
+            try {
+                if (coordinator != null) {
+                    token = coordinator.beginMaintenance(TransferMaintenanceReason.CLEAR_PDF_CACHE)
+                    if (!coordinator.cancelAllAndAwait()) {
+                        SafeCrashRecorder.recordNonFatal(
+                            "clear_pdf_cache_transfer_timeout",
+                            IllegalStateException("PDF transfers did not become idle")
+                        )
+                    }
+                }
+                val deleted = pdfCache.clearAllCache()
+                refreshCacheStats()
+                emitSnackbar(
+                    deps.strings.plural(R.plurals.viewmodel_pdf_cache_cleared, deleted, deleted)
+                )
+            } finally {
+                token?.close()
+                lease?.close()
+            }
         }
     }
 
@@ -4479,6 +5482,7 @@ class MainViewModel(
      * finds the generation already bumped.
      */
     fun clearAllCredentials() {
+        if (rejectWhileBusy()) return
         // An import/export is writing credentials and configuration; let it finish before a wipe
         // can start. A wipe already in progress keeps the handoff's own silent return below.
         if (configBackupBusy.value) {
@@ -4506,8 +5510,10 @@ class MainViewModel(
             outcome.aborted != null -> emitSnackbar(
                 when (outcome.aborted) {
                     ClearAllAbort.WRITERS -> deps.strings[R.string.viewmodel_clear_aborted_writers]
+                    ClearAllAbort.TRANSFERS -> deps.strings[R.string.viewmodel_clear_aborted_transfers]
                     ClearAllAbort.SYNC -> deps.strings[R.string.viewmodel_clear_aborted_sync]
                     ClearAllAbort.OAUTH_CALLBACKS -> deps.strings[R.string.viewmodel_clear_aborted_oauth]
+                    ClearAllAbort.MAINTENANCE -> deps.strings[R.string.viewmodel_clear_aborted_maintenance]
                 }
             )
 
@@ -4574,11 +5580,13 @@ class MainViewModel(
             // The queue keeps what is reported before the UI observes it, so there is nothing to wait for.
             clearAllHandoff.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
             var wasRunning = clearAllHandoff.isClearingAllData.value
+            maybeFinishStartup()
             clearAllHandoff.isClearingAllData.collect { running ->
                 if (wasRunning && !running) {
                     clearAllHandoff.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
                 }
                 wasRunning = running
+                maybeFinishStartup()
             }
         }
     }
@@ -4592,11 +5600,16 @@ class MainViewModel(
      * Entry-point gate for every action that can start a writer: explains why the action must wait
      * while a clear-all or a config-backup action is running, or returns null when it may proceed.
      */
-    private fun writeBlockReason(): String? = WriteOperationGate.blockReason(
-        isClearing = isClearingAllData.value,
-        configBackupBusy = configBackupBusy.value,
-        strings = deps.strings
-    )
+    private fun writeBlockReason(): String? {
+        if (deferredRuntime && !settingsLoaded.value) {
+            return deps.strings[R.string.viewmodel_clearing_in_progress]
+        }
+        return WriteOperationGate.blockReason(
+            isClearing = isClearingAllData.value,
+            configBackupBusy = configBackupBusy.value,
+            strings = deps.strings
+        )
+    }
 
     private fun rejectWhileBusy(): Boolean {
         val reason = writeBlockReason() ?: return false
@@ -4622,11 +5635,12 @@ class MainViewModel(
 
     /** True when the clear generation changed after [startedEpoch] was captured. */
     private fun isStaleClearEpoch(startedEpoch: Long): Boolean =
-        isStaleClearResult(resultEpoch = startedEpoch, currentEpoch = clearEpoch.get())
+        isStaleClearResult(resultEpoch = startedEpoch, currentEpoch = libraryEpoch())
 
     fun refreshCacheStats() {
+        if (deferredRuntime && !_runtimeReady.value) return
         viewModelScope.launch(safeCoroutineHandler) {
-            runCatching { deps.pdfCache.getCacheStats() }
+            runCatching { pdfCache.getCacheStats() }
                 .onSuccess { _cacheStats.value = it }
         }
         // Every cache mutation (download, eviction, removal, clear, limit change) must also
@@ -4670,12 +5684,13 @@ class MainViewModel(
      * The latest probe id wins: older results may not publish or clear anything.
      */
     private fun refreshOfflineTruth() {
+        if (deferredRuntime && !_runtimeReady.value) return
         val probeId = offlineTruthProbe.incrementAndGet()
         viewModelScope.launch(safeCoroutineHandler) {
             val (attachmentKeys, itemKeys) = withContext(Dispatchers.IO) {
                 val rows = runCatching { libraryDao.getCachedAttachmentsOrderByLru() }
                     .getOrDefault(emptyList())
-                val cacheProbe = deps.pdfCache as? OfflineCacheProbe
+                val cacheProbe = pdfCache as? OfflineCacheProbe
                 fun rowIsOffline(row: AttachmentEntity): Boolean =
                     cacheProbe?.isCachedFileUsable(row) ?: isOfflineTruth(row.localCachePath)
                 val readableRows = if (cacheProbe != null) {
@@ -4707,7 +5722,7 @@ class MainViewModel(
                         }
                     }
                 }
-                val cachedStates = deps.oneDriveFiles.downloadStates.value.values
+                val cachedStates = oneDriveFiles.downloadStates.value.values
                     .filterIsInstance<DownloadState.Cached>()
                 val keys = offlineTruthKeySets(
                     rows = rows,
@@ -4730,7 +5745,7 @@ class MainViewModel(
             _offlineAttachmentKeys.value = attachmentKeys
             _offlineItemKeys.value = itemKeys
             withContext(Dispatchers.IO) {
-                (deps.oneDriveFiles as? DownloadStateSynchronizer)?.dropUnreadableCachedStates()
+                (oneDriveFiles as? DownloadStateSynchronizer)?.dropUnreadableCachedStates()
             }
         }
     }
@@ -4793,14 +5808,17 @@ class MainViewModel(
      * unless the query needs more tokens than one MATCH may carry: then the per-word LIKE
      * intersection is the whole search. The word cap is checked once, before either side runs.
      */
-    private fun searchItemsCombined(query: String): Flow<List<ItemListRow>> =
+    private fun searchItemsCombined(
+        dao: LibraryDao,
+        query: String
+    ): Flow<List<ItemListRow>> =
         searchItemsCombinedFlow(
             query = query,
             searchFts = { ftsQuery ->
-                libraryDao.searchItemListRowsFts(ftsQuery).perfTraceFirstEmission("vm.search.fts")
+                dao.searchItemListRowsFts(ftsQuery).perfTraceFirstEmission("vm.search.fts")
             },
             searchLike = { pattern ->
-                libraryDao.searchItemListRowsLike(pattern).perfTraceFirstEmission("vm.search.like")
+                dao.searchItemListRowsLike(pattern).perfTraceFirstEmission("vm.search.like")
             },
             onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) },
             onAuthorHits = { safeQuery, matchedAuthors ->
@@ -4866,7 +5884,12 @@ class MainViewModel(
             require(modelClass.isAssignableFrom(MainViewModel::class.java)) {
                 "Unsupported ViewModel class: ${modelClass.name}"
             }
-            return MainViewModel(deps = application, application = application) as T
+            return MainViewModel(
+                deps = application,
+                application = application,
+                startupSeed = application.startupUiSeed,
+                deferredRuntime = true
+            ) as T
         }
     }
 

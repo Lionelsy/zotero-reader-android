@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /** Why a wipe stopped before it touched anything that persists. */
-enum class ClearAllAbort { WRITERS, SYNC, OAUTH_CALLBACKS }
+enum class ClearAllAbort { WRITERS, TRANSFERS, SYNC, OAUTH_CALLBACKS, MAINTENANCE }
 
 /** How a request to start the wipe was answered: it is running, one was already running, or the note could not be written. */
 enum class ClearAllStart { STARTED, ALREADY_RUNNING, PENDING_FLAG_NOT_SAVED }
@@ -66,13 +66,15 @@ class ClearAllWipeTargets(
     val clearPdfCache: suspend () -> Int,
     val clearLibrary: suspend () -> Unit,
     val signOutOneDrive: suspend () -> Unit,
-    val clearCredentials: suspend () -> SecretWipeResult
+    val clearCredentials: suspend () -> SecretWipeResult,
+    val stopTransfers: suspend () -> Unit = {}
 )
 
 /**
  * One run of the wipe, in an order that is safe to repeat from the start.
  *
- *  1. [stopWriters] (the caller's own coroutines), then [ClearAllWipeTargets.joinSync] and
+ *  1. [stopWriters] (the caller's own coroutines), then [ClearAllWipeTargets.stopTransfers] (the
+ *     application PDF queue, with normal-cancel semantics), then [ClearAllWipeTargets.joinSync] and
  *     [ClearAllWipeTargets.awaitOAuthCallbacks]: nothing may still be able to write while the wipe
  *     runs. A failure here aborts the wipe before it touches anything.
  *  2. Folder access, the PDF cache, then the library.
@@ -105,6 +107,14 @@ internal suspend fun runClearAllWipe(
     } catch (t: Throwable) {
         recordNonFatal("clear_all_stop_writers", t)
         return ClearAllWipeOutcome(aborted = ClearAllAbort.WRITERS)
+    }
+    try {
+        targets.stopTransfers()
+    } catch (c: CancellationException) {
+        throw c
+    } catch (t: Throwable) {
+        recordNonFatal("clear_all_stop_transfers", t)
+        return ClearAllWipeOutcome(aborted = ClearAllAbort.TRANSFERS)
     }
     try {
         targets.joinSync()

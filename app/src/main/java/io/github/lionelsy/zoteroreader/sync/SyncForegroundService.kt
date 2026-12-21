@@ -19,23 +19,27 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceAppStrings
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.sync.transfer.AppWorkSnapshot
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferCancelReason
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferNotificationAction
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferNotificationModel
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferQueueSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Keeps the process alive and shows a single ongoing notification while a Zotero sync is
- * running. The sync itself is owned by [SyncController] in the application scope, so the
- * worker is not tied to an Activity/ViewModel lifecycle.
+ * Single foreground service shared by Zotero sync and application-level PDF transfers.
  *
- * The service is deliberately a thin observer: it never calls the network or the database.
- * If the process is killed, Android stops the service and the repository's persisted
- * watermark makes the next run resumable.
+ * The service is deliberately a thin observer: it never calls the network or the database. It
+ * observes [io.github.lionelsy.zoteroreader.sync.transfer.ForegroundWorkTracker] and stops only
+ * when the tracker has no active lease left; a sync ending never stops a PDF queue notification
+ * and vice versa. If the process is killed, Android stops the service and persisted watermarks /
+ * cache files make the next run resumable.
  */
 class SyncForegroundService : Service() {
 
@@ -49,34 +53,47 @@ class SyncForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as ZoteroOdApplication
-        if (resolveSyncServiceCommand(intent?.action) == SyncServiceCommand.CANCEL) {
-            app.syncController.cancel()
-            stopSelf(startId)
-            return START_NOT_STICKY
+        when (resolveSyncServiceCommand(intent?.action)) {
+            SyncServiceCommand.CANCEL -> {
+                app.syncController.cancel()
+                if (!app.foregroundWorkTracker.snapshot.value.hasActiveWork) stopSelf(startId)
+                return START_NOT_STICKY
+            }
+
+            SyncServiceCommand.CANCEL_TRANSFERS -> {
+                app.transferCoordinator.cancelAll()
+                if (!app.foregroundWorkTracker.snapshot.value.hasActiveWork) stopSelf(startId)
+                return START_NOT_STICKY
+            }
+
+            SyncServiceCommand.CANCEL_ALL -> {
+                app.syncController.cancel()
+                app.transferCoordinator.cancelAll()
+                if (!app.foregroundWorkTracker.snapshot.value.hasActiveWork) stopSelf(startId)
+                return START_NOT_STICKY
+            }
+
+            SyncServiceCommand.START -> Unit
         }
         // Re-register the channel on every start. Creating an existing channel id updates its
         // stored name and description, so after a language change (system or per-app) the
         // notification settings page stops showing the previous language from onCreate time.
         createChannel()
-        startForegroundCompat(buildNotification(app.zoteroSync.syncProgress.value))
+        startForegroundCompat(buildCurrentNotification(app))
         observerJob?.cancel()
         observerJob = serviceScope.launch {
-            // A sync is normally already starting when the service is launched. Give it a
-            // short grace period; if it never enters RUNNING, this service has nothing to
-            // keep alive and must not leave an orphan notification behind.
-            val running = withTimeoutOrNull(5_000L) {
-                app.zoteroSync.syncProgress.first { it.isRunning }
-            }
-            if (running == null) {
-                stopSelf()
-                return@launch
-            }
-            app.zoteroSync.syncProgress.collect { progress ->
-                if (!progress.isRunning) {
+            combine(
+                app.foregroundWorkTracker.snapshot,
+                app.zoteroSync.syncProgress,
+                app.transferCoordinator.queue
+            ) { work, syncProgress, queue ->
+                Triple(work, syncProgress, queue)
+            }.collect { (work, syncProgress, queue) ->
+                if (!work.hasActiveWork) {
                     stopSelf()
                     return@collect
                 }
-                updateNotification(app)
+                updateNotification(work, syncProgress, queue)
             }
         }
         return START_NOT_STICKY
@@ -91,14 +108,20 @@ class SyncForegroundService : Service() {
     }
 
     /**
-     * Android 15 limits dataSync foreground services to six hours per 24-hour window. A
-     * pathological first sync can hit that ceiling; stop cleanly and let the persisted
-     * watermark resume on the next user-initiated run instead of being killed mid-write.
+     * Android 15 limits dataSync foreground services to six hours per 24-hour window. A long
+     * sync or PDF transfer can hit that ceiling; stop cleanly with normal-cancel semantics so
+     * committed cache files survive and the persisted watermark resumes on the next run.
      */
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
     override fun onTimeout(startId: Int, fgsType: Int) {
-        (application as? ZoteroOdApplication)?.syncController
-            ?.requestCancel(SyncCancelReason.SYSTEM_TIMEOUT)
+        val app = application as? ZoteroOdApplication ?: run {
+            stopSelf(startId)
+            return
+        }
+        app.foregroundWorkTracker.onSystemTimeout()
+        app.syncController.requestCancel(SyncCancelReason.SYSTEM_TIMEOUT)
+        // Normal cancellation preserves already committed files; never use the cache-wipe path.
+        app.transferCoordinator.cancelAll(TransferCancelReason.SYSTEM_TIMEOUT)
         stopSelf(startId)
     }
 
@@ -111,7 +134,17 @@ class SyncForegroundService : Service() {
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
-    private fun buildNotification(progress: SyncProgress): android.app.Notification {
+    private fun buildCurrentNotification(app: ZoteroOdApplication): android.app.Notification {
+        val model = TransferNotificationModel.from(
+            work = app.foregroundWorkTracker.snapshot.value,
+            syncProgress = app.zoteroSync.syncProgress.value,
+            queue = app.transferCoordinator.queue.value,
+            strings = ResourceAppStrings(resources)
+        )
+        return buildNotification(model)
+    }
+
+    private fun buildNotification(model: TransferNotificationModel): android.app.Notification {
         val openApp = PendingIntent.getActivity(
             this,
             0,
@@ -122,27 +155,30 @@ class SyncForegroundService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val cancelSync = PendingIntent.getService(
+        val cancelAction = when (model.action) {
+            TransferNotificationAction.CANCEL_SYNC -> SyncNotificationModel.ACTION_CANCEL_SYNC
+            TransferNotificationAction.CANCEL_TRANSFERS -> TransferNotificationModel.ACTION_CANCEL_TRANSFERS
+            TransferNotificationAction.CANCEL_ALL -> TransferNotificationModel.ACTION_CANCEL_ALL
+        }
+        val cancelIntent = PendingIntent.getService(
             this,
             1,
-            Intent(this, SyncForegroundService::class.java)
-                .setAction(SyncNotificationModel.ACTION_CANCEL_SYNC),
+            Intent(this, SyncForegroundService::class.java).setAction(cancelAction),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val model = SyncNotificationModel.from(progress, ResourceAppStrings(resources))
         return NotificationCompat.Builder(this, SyncNotificationChannelRegistrar.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_sync)
             .setContentTitle(model.title)
             .setContentText(model.text)
-            // The collapsed row truncates the processed counts at 200% text and on the lock
-            // screen; BigTextStyle lets the shade expand the same text instead.
+            // BigTextStyle lets the shade expand the counts instead of truncating them at 200%
+            // text or on the lock screen.
             .apply {
                 if (model.expandable) {
                     setStyle(NotificationCompat.BigTextStyle().bigText(model.bigText))
                 }
             }
             .setContentIntent(openApp)
-            .addAction(0, model.cancelActionLabel, cancelSync)
+            .addAction(0, model.cancelActionLabel, cancelIntent)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
@@ -156,23 +192,33 @@ class SyncForegroundService : Service() {
     }
 
     @android.annotation.SuppressLint("MissingPermission")
-    private fun updateNotification(app: ZoteroOdApplication) {
+    private fun updateNotification(
+        work: AppWorkSnapshot,
+        syncProgress: SyncProgress,
+        queue: TransferQueueSnapshot
+    ) {
         // The foreground service can run even when the user denied the Android 13 notification
         // permission; in that case the system still shows the FGS in its task manager, but an
         // updateNotification() call must not be treated as an error.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (!canPostNotifications()) return
+        val model = TransferNotificationModel.from(
+            work = work,
+            syncProgress = syncProgress,
+            queue = queue,
+            strings = ResourceAppStrings(resources)
+        )
+        NotificationManagerCompat.from(this).notify(
+            NOTIFICATION_ID,
+            buildNotification(model)
+        )
+    }
+
+    private fun canPostNotifications(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(
                 this,
                 android.Manifest.permission.POST_NOTIFICATIONS
-            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        NotificationManagerCompat.from(this).notify(
-            NOTIFICATION_ID,
-            buildNotification(app.zoteroSync.syncProgress.value)
-        )
-    }
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -196,6 +242,7 @@ class SyncForegroundService : Service() {
 
     companion object {
         private const val NOTIFICATION_ID = 4101
+        private const val COMPLETION_NOTIFICATION_ID = 4102
 
         fun start(context: Context) {
             runCatching {
@@ -208,6 +255,58 @@ class SyncForegroundService : Service() {
 
         fun stop(context: Context) {
             runCatching { context.stopService(Intent(context, SyncForegroundService::class.java)) }
+        }
+
+        /**
+         * One low-priority auto-cancelling notice for a finished background batch. It is only
+         * called when the app is in the background and the notification permission is granted;
+         * in the foreground the app shows its own summary instead.
+         */
+        @android.annotation.SuppressLint("MissingPermission")
+        fun notifyBatchCompleted(context: Context, completed: Int, failed: Int) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    android.Manifest.permission.POST_NOTIFICATIONS
+                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val strings = ResourceAppStrings(context.resources)
+            val notification = NotificationCompat.Builder(
+                context,
+                SyncNotificationChannelRegistrar.CHANNEL_ID
+            )
+                .setSmallIcon(R.drawable.ic_notification_sync)
+                .setContentTitle(strings[R.string.transfer_notification_completed_title])
+                .setContentText(
+                    strings.format(
+                        R.string.transfer_notification_completed_text,
+                        completed.toString(),
+                        failed.toString()
+                    )
+                )
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setAutoCancel(true)
+                .setContentIntent(
+                    PendingIntent.getActivity(
+                        context,
+                        0,
+                        Intent(context, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        },
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                )
+                .build()
+            runCatching {
+                NotificationManagerCompat.from(context).notify(
+                    COMPLETION_NOTIFICATION_ID,
+                    notification
+                )
+            }
         }
     }
 }

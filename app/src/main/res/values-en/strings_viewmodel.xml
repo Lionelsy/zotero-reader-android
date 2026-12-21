@@ -138,6 +138,9 @@
 
     <!-- Clear all data -->
     <string name="viewmodel_clear_aborted_writers">Clearing was aborted: background tasks couldn\'t be stopped. Try again, or restart the app and clear again.</string>
+    <string name="viewmodel_maintenance_in_progress">Another cleanup is in progress. Try again shortly.</string>
+    <string name="viewmodel_clear_aborted_maintenance">Clear was aborted: another cleanup is in progress. Try again shortly.</string>
+    <string name="viewmodel_clear_aborted_transfers">Clearing was aborted: downloads couldn\'t be stopped. Try again, or restart the app and clear again.</string>
     <string name="viewmodel_clear_aborted_sync">Clearing was aborted: the sync couldn\'t be stopped. Try again, or restart the app and clear again.</string>
     <string name="viewmodel_clear_aborted_oauth">Clearing was aborted: a sign-in callback is still being processed. Try again later.</string>
     <string name="viewmodel_clear_start_refused">Clear all did not start: the clear-all progress could not be saved. Check the device storage and try again.</string>
