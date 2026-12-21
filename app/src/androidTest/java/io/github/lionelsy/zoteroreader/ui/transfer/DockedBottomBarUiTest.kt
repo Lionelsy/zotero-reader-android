@@ -15,6 +15,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -242,7 +243,7 @@ class DockedBottomBarUiTest {
             itemType = "journalArticle",
             title = "Last paper",
             // The default list order is dateAdded DESC, so the oldest date makes this item the
-            // last row: performScrollToNode has to scroll to reach it and the bounds assertion
+            // last row: the test has to scroll the list to its end and the bounds assertion
             // actually guards the list's bottom content inset.
             dateAdded = "2025-12-01 00:00:00",
             dateModified = "2025-12-01 00:00:00"
@@ -327,6 +328,22 @@ class DockedBottomBarUiTest {
 
             composeRule.onNodeWithTag("item_list")
                 .performScrollToNode(hasTestTag("item_card_$LAST_ITEM_KEY"))
+            composeRule.waitForIdle()
+            // performScrollToNode stops as soon as the row is inside the LazyColumn's own
+            // viewport, and that viewport extends underneath the docked card. Scroll the list to
+            // its end so the bottom content inset (the measured docked-bars height) is what
+            // holds the last row clear of the card, where a user reaches by scrolling down.
+            val itemList = composeRule.onNodeWithTag("item_list").fetchSemanticsNode()
+            val scrollBy = requireNotNull(itemList.config[SemanticsActions.ScrollBy].action) {
+                "the item list must expose ScrollBy so the test can reach the end of the list"
+            }
+            composeRule.runOnIdle { scrollBy(0f, 100_000f) }
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                val range = composeRule.onNodeWithTag("item_list").fetchSemanticsNode()
+                    .config[SemanticsProperties.VerticalScrollAxisRange]
+                // A lazy list reports maxValue == value only once it cannot scroll forward.
+                range.value() >= range.maxValue() - 1f
+            }
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("item_card_$LAST_ITEM_KEY").assertIsDisplayed()
             val rowBounds = composeRule.onNodeWithTag("item_card_$LAST_ITEM_KEY")
