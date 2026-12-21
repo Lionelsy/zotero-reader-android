@@ -287,7 +287,13 @@ class DockedBottomBarUiTest {
                         Box(
                             modifier = Modifier
                                 .requiredWidth(360.dp)
-                                .requiredHeight(640.dp)
+                                // The docked confirm card's measured height becomes the list's
+                                // bottom content inset. English wraps both pill rows, and at a
+                                // 640dp host the card ends up taller than the list viewport, so
+                                // the inset would scroll the last row out of the viewport at the
+                                // list's end. 900dp leaves the row visible above the card in both
+                                // locales while a missing inset still fails the bounds assertion.
+                                .requiredHeight(900.dp)
                         ) {
                             MainScreen(
                                 viewModel = viewModel,
