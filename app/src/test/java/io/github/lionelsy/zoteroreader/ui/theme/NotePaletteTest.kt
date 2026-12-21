@@ -10,8 +10,9 @@ import org.junit.Test
 /**
  * Contract for the note WebView document palette.
  *
- * Plain JVM tests pin the exact light/dark token table, resolver selection, paper background
- * switching, CSS formatting, theme-token alignment and WCAG contrast without a Compose runtime.
+ * Plain JVM tests pin the exact light/dark token table (the v1.3.0 warm paper / cocoa palette),
+ * resolver selection, paper background switching, CSS formatting, theme-token alignment and WCAG
+ * contrast without a Compose runtime.
  */
 class NotePaletteTest {
 
@@ -48,40 +49,40 @@ class NotePaletteTest {
     }
 
     @Test
-    fun lightPaletteMatchesLegacyNoteColors() {
+    fun lightPaletteMatchesTheWarmPaperNoteColors() {
         assertToneTokens(
             paletteName = "light",
             palette = LightNotePalette,
-            documentBackground = 0xFFFFFFFF.toInt(),
-            paperBackground = 0xFFFFFEFB.toInt(),
-            textPrimary = 0xFF181A1F.toInt(),
-            textSecondary = 0xFF5D6470.toInt(),
-            accent = 0xFF1E40AF.toInt(),
-            border = 0xFFE6E2D8.toInt(),
-            quoteBackground = 0xFFF6F4EE.toInt(),
-            codeBackground = 0xFFF3F1EC.toInt(),
-            tableHeaderBackground = 0xFFF4F2EC.toInt(),
-            markBackground = 0xFFFEF3C7.toInt(),
-            markText = 0xFF78350F.toInt()
+            documentBackground = 0xFFFDF8F0.toInt(),
+            paperBackground = 0xFFF8F0E2.toInt(),
+            textPrimary = 0xFF2F2721.toInt(),
+            textSecondary = 0xFF6A5C4E.toInt(),
+            accent = 0xFF974B29.toInt(),
+            border = 0xFFE4D9C9.toInt(),
+            quoteBackground = 0xFFECE3D5.toInt(),
+            codeBackground = 0xFFF3EBDD.toInt(),
+            tableHeaderBackground = 0xFFF1E9DC.toInt(),
+            markBackground = 0xFFF7E3A8.toInt(),
+            markText = 0xFF5A3A08.toInt()
         )
     }
 
     @Test
-    fun darkPaletteMatchesLegacyNoteColors() {
+    fun darkPaletteMatchesTheCocoaNoteColors() {
         assertToneTokens(
             paletteName = "dark",
             palette = DarkNotePalette,
-            documentBackground = 0xFF171A20.toInt(),
-            paperBackground = 0xFF15181E.toInt(),
-            textPrimary = 0xFFE7EAF0.toInt(),
-            textSecondary = 0xFF949CA9.toInt(),
-            accent = 0xFF6B9BFF.toInt(),
-            border = 0xFF2B303B.toInt(),
-            quoteBackground = 0xFF1C2028.toInt(),
-            codeBackground = 0xFF20242C.toInt(),
-            tableHeaderBackground = 0xFF1F242E.toInt(),
-            markBackground = 0xFF423415.toInt(),
-            markText = 0xFFFDE68A.toInt()
+            documentBackground = 0xFF211B17.toInt(),
+            paperBackground = 0xFF27201B.toInt(),
+            textPrimary = 0xFFF3EADF.toInt(),
+            textSecondary = 0xFFC3B3A1.toInt(),
+            accent = 0xFFEBA986.toInt(),
+            border = 0xFF332A24.toInt(),
+            quoteBackground = 0xFF2E2620.toInt(),
+            codeBackground = 0xFF2E2620.toInt(),
+            tableHeaderBackground = 0xFF2E2620.toInt(),
+            markBackground = 0xFF4A3B1A.toInt(),
+            markText = 0xFFF5DFA6.toInt()
         )
     }
 
@@ -99,7 +100,7 @@ class NotePaletteTest {
             PaperOnSurfaceVariant.toArgb(),
             LightNotePalette.textSecondaryArgb
         )
-        assertEquals("light accent", AcademicNavyLight.toArgb(), LightNotePalette.accentArgb)
+        assertEquals("light accent", TerracottaLight.toArgb(), LightNotePalette.accentArgb)
         assertEquals("light border", PaperOutlineVariant.toArgb(), LightNotePalette.borderArgb)
         assertEquals(
             "light border matches the hairline divider",
@@ -111,27 +112,32 @@ class NotePaletteTest {
             LightStudyExtendedColors.quoteTint.toArgb(),
             LightNotePalette.quoteBackgroundArgb
         )
-        assertEquals("light code background", PaperSurfaceVariant.toArgb(), LightNotePalette.codeBackgroundArgb)
+        assertEquals("light table header background", PaperSurfaceContainer.toArgb(), LightNotePalette.tableHeaderBackgroundArgb)
         assertEquals(
             "light mark text",
-            BilingualOnAmberContainerLight.toArgb(),
+            OnHoneyContainerLight.toArgb(),
             LightNotePalette.markTextArgb
         )
+        // The note paper is warmer than the document so the reading surface reads as paper.
+        assertTrue(
+            "the light reading paper is not the document surface",
+            LightNotePalette.paperBackgroundArgb != LightNotePalette.documentBackgroundArgb
+        )
 
-        assertEquals("dark document background", GraphiteSurface.toArgb(), DarkNotePalette.documentBackgroundArgb)
+        assertEquals("dark document background", CocoaSurface.toArgb(), DarkNotePalette.documentBackgroundArgb)
         assertEquals(
             "dark paper background",
             DarkStudyExtendedColors.notePaperSurface.toArgb(),
             DarkNotePalette.paperBackgroundArgb
         )
-        assertEquals("dark primary text", GraphiteOnBackground.toArgb(), DarkNotePalette.textPrimaryArgb)
+        assertEquals("dark primary text", CocoaOnBackground.toArgb(), DarkNotePalette.textPrimaryArgb)
         assertEquals(
             "dark secondary text",
-            GraphiteOnSurfaceVariant.toArgb(),
+            CocoaOnSurfaceVariant.toArgb(),
             DarkNotePalette.textSecondaryArgb
         )
-        assertEquals("dark accent", AcademicNavyDark.toArgb(), DarkNotePalette.accentArgb)
-        assertEquals("dark border", GraphiteOutlineVariant.toArgb(), DarkNotePalette.borderArgb)
+        assertEquals("dark accent", TerracottaDark.toArgb(), DarkNotePalette.accentArgb)
+        assertEquals("dark border", CocoaOutlineVariant.toArgb(), DarkNotePalette.borderArgb)
         assertEquals(
             "dark border matches the hairline divider",
             DarkStudyExtendedColors.hairlineDivider.toArgb(),
@@ -142,7 +148,7 @@ class NotePaletteTest {
             DarkStudyExtendedColors.quoteTint.toArgb(),
             DarkNotePalette.quoteBackgroundArgb
         )
-        assertEquals("dark code background", GraphiteSurfaceVariant.toArgb(), DarkNotePalette.codeBackgroundArgb)
+        assertEquals("dark code background", CocoaSurfaceVariant.toArgb(), DarkNotePalette.codeBackgroundArgb)
     }
 
     @Test
@@ -192,37 +198,37 @@ class NotePaletteTest {
                 palette.backgroundColorArgb(usePaperBackground = true)
             )
         }
-        assertEquals("#FFFFFF", LightNotePalette.backgroundColorCss(usePaperBackground = false))
-        assertEquals("#FFFEFB", LightNotePalette.backgroundColorCss(usePaperBackground = true))
-        assertEquals("#171A20", DarkNotePalette.backgroundColorCss(usePaperBackground = false))
-        assertEquals("#15181E", DarkNotePalette.backgroundColorCss(usePaperBackground = true))
+        assertEquals("#FDF8F0", LightNotePalette.backgroundColorCss(usePaperBackground = false))
+        assertEquals("#F8F0E2", LightNotePalette.backgroundColorCss(usePaperBackground = true))
+        assertEquals("#211B17", DarkNotePalette.backgroundColorCss(usePaperBackground = false))
+        assertEquals("#27201B", DarkNotePalette.backgroundColorCss(usePaperBackground = true))
     }
 
     @Test
     fun cssPropertiesAreUppercaseSixDigitHexColors() {
         assertEquals(
             "light text primary css",
-            "#181A1F",
+            "#2F2721",
             LightNotePalette.textPrimaryCss
         )
-        assertEquals("#5D6470", LightNotePalette.textSecondaryCss)
-        assertEquals("#1E40AF", LightNotePalette.accentCss)
-        assertEquals("#E6E2D8", LightNotePalette.borderCss)
-        assertEquals("#F6F4EE", LightNotePalette.quoteBackgroundCss)
-        assertEquals("#F3F1EC", LightNotePalette.codeBackgroundCss)
-        assertEquals("#F4F2EC", LightNotePalette.tableHeaderBackgroundCss)
-        assertEquals("#FEF3C7", LightNotePalette.markBackgroundCss)
-        assertEquals("#78350F", LightNotePalette.markTextCss)
+        assertEquals("#6A5C4E", LightNotePalette.textSecondaryCss)
+        assertEquals("#974B29", LightNotePalette.accentCss)
+        assertEquals("#E4D9C9", LightNotePalette.borderCss)
+        assertEquals("#ECE3D5", LightNotePalette.quoteBackgroundCss)
+        assertEquals("#F3EBDD", LightNotePalette.codeBackgroundCss)
+        assertEquals("#F1E9DC", LightNotePalette.tableHeaderBackgroundCss)
+        assertEquals("#F7E3A8", LightNotePalette.markBackgroundCss)
+        assertEquals("#5A3A08", LightNotePalette.markTextCss)
 
-        assertEquals("#E7EAF0", DarkNotePalette.textPrimaryCss)
-        assertEquals("#949CA9", DarkNotePalette.textSecondaryCss)
-        assertEquals("#6B9BFF", DarkNotePalette.accentCss)
-        assertEquals("#2B303B", DarkNotePalette.borderCss)
-        assertEquals("#1C2028", DarkNotePalette.quoteBackgroundCss)
-        assertEquals("#20242C", DarkNotePalette.codeBackgroundCss)
-        assertEquals("#1F242E", DarkNotePalette.tableHeaderBackgroundCss)
-        assertEquals("#423415", DarkNotePalette.markBackgroundCss)
-        assertEquals("#FDE68A", DarkNotePalette.markTextCss)
+        assertEquals("#F3EADF", DarkNotePalette.textPrimaryCss)
+        assertEquals("#C3B3A1", DarkNotePalette.textSecondaryCss)
+        assertEquals("#EBA986", DarkNotePalette.accentCss)
+        assertEquals("#332A24", DarkNotePalette.borderCss)
+        assertEquals("#2E2620", DarkNotePalette.quoteBackgroundCss)
+        assertEquals("#2E2620", DarkNotePalette.codeBackgroundCss)
+        assertEquals("#2E2620", DarkNotePalette.tableHeaderBackgroundCss)
+        assertEquals("#4A3B1A", DarkNotePalette.markBackgroundCss)
+        assertEquals("#F5DFA6", DarkNotePalette.markTextCss)
     }
 
     @Test

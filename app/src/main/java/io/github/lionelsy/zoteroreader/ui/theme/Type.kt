@@ -12,17 +12,42 @@ val EditorialMono = FontFamily.Monospace
 
 /**
  * Editorial Academic Typography:
- * - Tight, high-contrast display & paper titles
+ * - Serif display & paper titles, sans-serif everything else (the list stays sans so CJK
+ *   titles never fall back mid-line: Android's serif family only covers Latin)
  * - Calm secondary metadata with tabular numerals (`tnum`)
  * - Comfortable long-form reading line heights
+ * - The former 11.5sp label step is merged into 11sp (labelMedium and labelSmall are one
+ *   style now), and `displayLarge` / `displayMedium` / `headlineLarge` are defined instead of
+ *   inheriting the Material baseline; `headlineLarge` is the 26sp serif item title.
  */
 val ZoteroStudyTypography = Typography(
+    displayLarge = TextStyle(
+        fontFamily = EditorialSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 34.sp,
+        lineHeight = 42.sp,
+        letterSpacing = (-0.5).sp
+    ),
+    displayMedium = TextStyle(
+        fontFamily = EditorialSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 30.sp,
+        lineHeight = 38.sp,
+        letterSpacing = (-0.4).sp
+    ),
     displaySmall = TextStyle(
         fontFamily = EditorialSerif,
         fontWeight = FontWeight.SemiBold,
         fontSize = 26.sp,
         lineHeight = 34.sp,
         letterSpacing = (-0.25).sp
+    ),
+    headlineLarge = TextStyle(
+        fontFamily = EditorialSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 26.sp,
+        lineHeight = 33.sp,
+        letterSpacing = (-0.3).sp
     ),
     headlineMedium = TextStyle(
         fontFamily = EditorialSerif,
@@ -92,8 +117,8 @@ val ZoteroStudyTypography = Typography(
     labelMedium = TextStyle(
         fontFamily = EditorialSans,
         fontWeight = FontWeight.Medium,
-        fontSize = 11.5.sp,
-        lineHeight = 16.sp,
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
         letterSpacing = 0.2.sp,
         fontFeatureSettings = "tnum"
     ),

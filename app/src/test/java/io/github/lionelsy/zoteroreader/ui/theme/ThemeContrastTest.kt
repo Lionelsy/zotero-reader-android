@@ -1,7 +1,10 @@
 package io.github.lionelsy.zoteroreader.ui.theme
 
 import androidx.compose.material3.ColorScheme
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -165,7 +168,147 @@ class ThemeContrastTest {
             inputBorder,
             scheme.surfaceContainerLow.toArgb()
         )
+        // v1.3.0: the accent doubles as an icon tint (unread dot, links, selected marks) and the
+        // status chip icons must read against their own chip background (WCAG 1.4.11).
+        for ((surfaceName, surfaceArgb) in surfaces(scheme)) {
+            pairs += ContrastPair("primary/$surfaceName", scheme.primary.toArgb(), surfaceArgb)
+            pairs += ContrastPair("unreadDot/$surfaceName", theme.extended.unreadDot.toArgb(), surfaceArgb)
+        }
+        val extended = theme.extended
+        pairs += ContrastPair(
+            "selectedCardBorder/selectedCardBackground",
+            extended.selectedCardBorder.toArgb(),
+            extended.selectedCardBackground.toArgb()
+        )
+        pairs += ContrastPair("cachedBadgeIcon/cachedBadgeBg", extended.cachedBadgeIcon.toArgb(), extended.cachedBadgeBg.toArgb())
+        pairs += ContrastPair(
+            "bilingualBadgeIcon/bilingualBadgeBg",
+            extended.bilingualBadgeIcon.toArgb(),
+            extended.bilingualBadgeBg.toArgb()
+        )
+        pairs += ContrastPair("queuedBadgeIcon/queuedBadgeBg", extended.queuedBadgeIcon.toArgb(), extended.queuedBadgeBg.toArgb())
         return pairs
+    }
+
+    /**
+     * The v1.3.0 cross product: ten text-like foregrounds on ten surfaces, the way the theme is
+     * actually consumed (a status label can sit on a container tone, a chip or the selected card).
+     * A token that only clears AA on its "own" background fails here.
+     */
+    private fun textForegrounds(theme: ThemeUnderTest): List<Pair<String, Int>> {
+        val scheme = theme.scheme
+        val extended = theme.extended
+        return listOf(
+            "onBackground" to scheme.onBackground.toArgb(),
+            "onSurfaceVariant" to scheme.onSurfaceVariant.toArgb(),
+            "primary" to scheme.primary.toArgb(),
+            "onPrimaryContainer" to scheme.onPrimaryContainer.toArgb(),
+            "secondary" to scheme.secondary.toArgb(),
+            "tertiary" to scheme.tertiary.toArgb(),
+            "error" to scheme.error.toArgb(),
+            "cachedBadgeText" to extended.cachedBadgeText.toArgb(),
+            "bilingualBadgeText" to extended.bilingualBadgeText.toArgb(),
+            "queuedBadgeText" to extended.queuedBadgeText.toArgb()
+        )
+    }
+
+    private fun textSurfaces(theme: ThemeUnderTest): List<Pair<String, Int>> {
+        val extended = theme.extended
+        return surfaces(theme.scheme) + listOf(
+            "selectedCardBackground" to extended.selectedCardBackground.toArgb(),
+            "notePaperSurface" to extended.notePaperSurface.toArgb()
+        )
+    }
+
+    @Test
+    fun tenTextTokensOnTenSurfacesMeetWcagAaInLightAndDark() {
+        for (theme in themes()) {
+            val foregrounds = textForegrounds(theme)
+            val backgrounds = textSurfaces(theme)
+            assertEquals("ten text-like foregrounds", 10, foregrounds.size)
+            assertEquals("ten surfaces", 10, backgrounds.size)
+            for ((foregroundName, foregroundArgb) in foregrounds) {
+                for ((surfaceName, surfaceArgb) in backgrounds) {
+                    val ratio = PdfReaderAccessibility.contrastRatio(foregroundArgb, surfaceArgb)
+                    assertTrue(
+                        "${theme.name} $foregroundName/$surfaceName must be >= " +
+                            "${PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO}:1, " +
+                            "measured ${"%.2f".format(ratio)}:1",
+                        ratio >= PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO
+                    )
+                }
+            }
+        }
+    }
+
+    /** Text that sits on a tinted chip or container: checked against that tint, both themes. */
+    @Test
+    fun statusChipAndWarningTextMeetWcagAaOnTheirOwnTint() {
+        for (theme in themes()) {
+            val extended = theme.extended
+            val scheme = theme.scheme
+            val pairs = listOf(
+                ContrastPair("queuedBadgeText/queuedBadgeBg", extended.queuedBadgeText.toArgb(), extended.queuedBadgeBg.toArgb()),
+                ContrastPair("cachedBadgeText/queuedBadgeBg", extended.cachedBadgeText.toArgb(), extended.queuedBadgeBg.toArgb()),
+                ContrastPair(
+                    "onSurfaceVariant/queuedBadgeBg",
+                    scheme.onSurfaceVariant.toArgb(),
+                    extended.queuedBadgeBg.toArgb()
+                ),
+                ContrastPair("onPrimaryContainer/primaryContainer", scheme.onPrimaryContainer.toArgb(), scheme.primaryContainer.toArgb()),
+                ContrastPair(
+                    "onSecondaryContainer/secondaryContainer",
+                    scheme.onSecondaryContainer.toArgb(),
+                    scheme.secondaryContainer.toArgb()
+                ),
+                ContrastPair(
+                    "onTertiaryContainer/tertiaryContainer",
+                    scheme.onTertiaryContainer.toArgb(),
+                    scheme.tertiaryContainer.toArgb()
+                ),
+                ContrastPair("onErrorContainer/errorContainer", scheme.onErrorContainer.toArgb(), scheme.errorContainer.toArgb()),
+                ContrastPair("onBackground/primaryContainer", scheme.onBackground.toArgb(), scheme.primaryContainer.toArgb()),
+                ContrastPair("onBackground/secondaryContainer", scheme.onBackground.toArgb(), scheme.secondaryContainer.toArgb()),
+                ContrastPair("onBackground/tertiaryContainer", scheme.onBackground.toArgb(), scheme.tertiaryContainer.toArgb()),
+                ContrastPair("onBackground/warningBg", scheme.onBackground.toArgb(), extended.warningBg.toArgb())
+            )
+            for (pair in pairs) {
+                val ratio = PdfReaderAccessibility.contrastRatio(pair.foregroundArgb, pair.backgroundArgb)
+                assertTrue(
+                    "${theme.name} ${pair.name} must be >= " +
+                        "${PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO}:1, " +
+                        "measured ${"%.2f".format(ratio)}:1",
+                    ratio >= PdfReaderAccessibility.MIN_TEXT_CONTRAST_RATIO
+                )
+            }
+        }
+    }
+
+    /**
+     * The "B+" rule the maintainer approved: status chips carry a neutral text colour; the hue
+     * lives only in the chip background and the icon. A tinted chip text would read as noise in a
+     * list and sits closest to the contrast floor of the whole palette.
+     */
+    @Test
+    fun statusChipTextIsNeutralWhileOnlyTheChipAndIconCarryTheHue() {
+        val light = LightStudyExtendedColors
+        val dark = DarkStudyExtendedColors
+        for ((name, colors) in listOf("light" to light, "dark" to dark)) {
+            assertEquals("$name offline chip text is the neutral secondary text", colors.cachedBadgeText, colors.queuedBadgeText)
+            assertNotEquals("$name the offline chip background is tinted", colors.cachedBadgeBg, colors.queuedBadgeBg)
+            assertNotEquals("$name the translated chip background is tinted", colors.bilingualBadgeBg, colors.queuedBadgeBg)
+        }
+        assertEquals("light offline chip text is the neutral secondary text", Color(0xFF4A3F36), light.cachedBadgeText)
+        assertEquals("light queued chip text is the neutral secondary text", Color(0xFF4A3F36), light.queuedBadgeText)
+        assertEquals("light translated chip text is the neutral primary text", PaperOnSurface, light.bilingualBadgeText)
+        assertEquals("dark offline chip text is the neutral secondary text", Color(0xFFD9CCC0), dark.cachedBadgeText)
+        assertEquals("dark queued chip text is the neutral secondary text", Color(0xFFD9CCC0), dark.queuedBadgeText)
+        assertEquals("dark translated chip text is the neutral primary text", CocoaOnSurface, dark.bilingualBadgeText)
+        // The hue is on the icon and the chip, never on the text.
+        assertEquals(SageLight, light.cachedBadgeIcon)
+        assertEquals(HoneyLight, light.bilingualBadgeIcon)
+        assertEquals(SageDark, dark.cachedBadgeIcon)
+        assertEquals(HoneyDark, dark.bilingualBadgeIcon)
     }
 
     @Test

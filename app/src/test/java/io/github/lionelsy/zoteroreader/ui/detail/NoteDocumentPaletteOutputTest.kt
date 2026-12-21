@@ -35,31 +35,31 @@ class NoteDocumentPaletteOutputTest {
     }
 
     private val lightColors = ExpectedNoteColors(
-        documentBackground = "#FFFFFF",
-        paperBackground = "#FFFEFB",
-        textPrimary = "#181A1F",
-        textSecondary = "#5D6470",
-        accent = "#1E40AF",
-        border = "#E6E2D8",
-        quoteBackground = "#F6F4EE",
-        codeBackground = "#F3F1EC",
-        tableHeaderBackground = "#F4F2EC",
-        markBackground = "#FEF3C7",
-        markText = "#78350F"
+        documentBackground = "#FDF8F0",
+        paperBackground = "#F8F0E2",
+        textPrimary = "#2F2721",
+        textSecondary = "#6A5C4E",
+        accent = "#974B29",
+        border = "#E4D9C9",
+        quoteBackground = "#ECE3D5",
+        codeBackground = "#F3EBDD",
+        tableHeaderBackground = "#F1E9DC",
+        markBackground = "#F7E3A8",
+        markText = "#5A3A08"
     )
 
     private val darkColors = ExpectedNoteColors(
-        documentBackground = "#171A20",
-        paperBackground = "#15181E",
-        textPrimary = "#E7EAF0",
-        textSecondary = "#949CA9",
-        accent = "#6B9BFF",
-        border = "#2B303B",
-        quoteBackground = "#1C2028",
-        codeBackground = "#20242C",
-        tableHeaderBackground = "#1F242E",
-        markBackground = "#423415",
-        markText = "#FDE68A"
+        documentBackground = "#211B17",
+        paperBackground = "#27201B",
+        textPrimary = "#F3EADF",
+        textSecondary = "#C3B3A1",
+        accent = "#EBA986",
+        border = "#332A24",
+        quoteBackground = "#2E2620",
+        codeBackground = "#2E2620",
+        tableHeaderBackground = "#2E2620",
+        markBackground = "#4A3B1A",
+        markText = "#F5DFA6"
     )
 
     private fun colorsFor(isDarkTheme: Boolean): ExpectedNoteColors =
@@ -190,12 +190,14 @@ class NoteDocumentPaletteOutputTest {
         val lightCss = extractCssRules(
             buildDocument("<p><a href=\"https://example.com\">link</a></p>", false, true)
         )
-        assertEquals("1px solid #1E40AF55", declaration(lightCss, "a", "border-bottom"))
+        // The link underline is the note accent (terracotta) at the same one-third alpha the
+        // legacy blue used; the link text itself is the full-strength accent.
+        assertEquals("1px solid #974B2955", declaration(lightCss, "a", "border-bottom"))
 
         val darkCss = extractCssRules(
             buildDocument("<p><a href=\"https://example.com\">link</a></p>", true, false)
         )
-        assertEquals("1px solid #6B9BFF55", declaration(darkCss, "a", "border-bottom"))
+        assertEquals("1px solid #EBA98655", declaration(darkCss, "a", "border-bottom"))
     }
 
     @Test
