@@ -11,6 +11,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.InMemorySecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.prefs.SecretStore
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.ui.pdf.PdfReadingComfort
 import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -659,6 +660,10 @@ class ConfigBackupTest {
         val untouched = AppPreferences.createForTesting(strings = strings)
         val untouchedCaptured = ConfigBackupManager.capture(untouched)
         assertNull("an unset tint stays null so the restore keeps resolving defaults", untouchedCaptured.preferences?.pdfPaperTint)
+        assertNull(
+            "an unchosen tint must not emit the legacy night flag's default",
+            untouchedCaptured.preferences?.pdfNightInvert
+        )
         assertEquals(false, untouchedCaptured.preferences?.pdfKeepScreenOn)
         assertEquals(true, untouchedCaptured.preferences?.pdfSmartFitEnabled)
 
@@ -735,7 +740,73 @@ class ConfigBackupTest {
         assertEquals(PdfPaperTint.NIGHT, fresh.pdfPaperTint)
         ConfigBackupManager.apply(fresh, legacyOff, strings)
         assertFalse(fresh.pdfNightInvert)
-        assertEquals(PdfPaperTint.WARM_PAPER, fresh.pdfPaperTint)
+        assertNull(
+            "night off without a remembered light paper keeps the theme default instead of storing warm paper",
+            fresh.pdfPaperTint
+        )
+        assertEquals(
+            PdfPaperTint.WARM_PAPER,
+            PdfReadingComfort.resolvePaperTint(
+                storedTint = fresh.pdfPaperTint,
+                legacyNightInvert = fresh.pdfNightInvert,
+                appDarkTheme = false
+            )
+        )
+        assertEquals(
+            PdfPaperTint.NIGHT,
+            PdfReadingComfort.resolvePaperTint(
+                storedTint = fresh.pdfPaperTint,
+                legacyNightInvert = fresh.pdfNightInvert,
+                appDarkTheme = true
+            )
+        )
+    }
+
+    @Test
+    fun aNullTintLegacyNightOffBackupKeepsTheDarkThemeDefaultAcrossRestoreAndReExport() {
+        val legacyOff = ConfigBackupPayload(
+            preferences = PreferencesConfigBackup(pdfNightInvert = false)
+        )
+        val restored = AppPreferences.createForTesting(strings = strings)
+        ConfigBackupManager.apply(restored, legacyOff, strings)
+
+        assertNull("the unchosen tint must stay unset, not become warm paper", restored.pdfPaperTint)
+        assertFalse(restored.pdfNightInvert)
+        assertEquals(
+            "a dark-theme device keeps its night default after the restore",
+            PdfPaperTint.NIGHT,
+            PdfReadingComfort.resolvePaperTint(
+                storedTint = restored.pdfPaperTint,
+                legacyNightInvert = restored.pdfNightInvert,
+                appDarkTheme = true
+            )
+        )
+        assertEquals(
+            PdfPaperTint.WARM_PAPER,
+            PdfReadingComfort.resolvePaperTint(
+                storedTint = restored.pdfPaperTint,
+                legacyNightInvert = restored.pdfNightInvert,
+                appDarkTheme = false
+            )
+        )
+
+        val reExported = ConfigBackupManager.capture(restored)
+        assertNull("re-exporting must not solidify a default tint", reExported.preferences?.pdfPaperTint)
+        assertNull("re-exporting must not solidify the legacy flag either", reExported.preferences?.pdfNightInvert)
+
+        val captured = ConfigBackupManager.capture(AppPreferences.createForTesting(strings = strings))
+        val roundTripped = AppPreferences.createForTesting(strings = strings)
+        ConfigBackupManager.apply(roundTripped, captured, strings)
+        assertNull(roundTripped.pdfPaperTint)
+        assertFalse(roundTripped.pdfNightInvert)
+        assertEquals(
+            PdfPaperTint.NIGHT,
+            PdfReadingComfort.resolvePaperTint(
+                storedTint = roundTripped.pdfPaperTint,
+                legacyNightInvert = roundTripped.pdfNightInvert,
+                appDarkTheme = true
+            )
+        )
     }
 
     @Test

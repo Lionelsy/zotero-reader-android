@@ -77,6 +77,14 @@ class PdfReadingComfortTest {
     }
 
     @Test
+    fun theNightButtonReturnsToThePersistedLightPaperNotTheThemeDefault() {
+        assertEquals(PdfPaperTint.SOFT_GRAY, PdfReadingComfort.lastLightPaperTintFor(PdfPaperTint.SOFT_GRAY))
+        assertEquals(PdfPaperTint.ORIGINAL_WHITE, PdfReadingComfort.lastLightPaperTintFor(PdfPaperTint.ORIGINAL_WHITE))
+        assertEquals(PdfPaperTint.WARM_PAPER, PdfReadingComfort.lastLightPaperTintFor(PdfPaperTint.NIGHT))
+        assertEquals(PdfPaperTint.WARM_PAPER, PdfReadingComfort.lastLightPaperTintFor(null))
+    }
+
+    @Test
     fun theNightButtonNeverLandsOnTheTintThatWasAlreadyShowing() {
         for (current in PdfPaperTint.entries) {
             for (last in PdfPaperTint.entries) {

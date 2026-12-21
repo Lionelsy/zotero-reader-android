@@ -127,6 +127,45 @@ class PdfComfortPreferencesTest {
     }
 
     @Test
+    fun readerNightOnOffAfterChoosingSoftGrayInSettingsKeepsSoftGray() {
+        val store = InMemoryGeneralPrefsStore()
+        val prefs = newPrefs(store)
+        prefs.pdfPaperTint = PdfPaperTint.SOFT_GRAY
+        assertEquals(
+            "the reader starts from the persisted light paper, not the theme default",
+            PdfPaperTint.SOFT_GRAY,
+            PdfReadingComfort.lastLightPaperTintFor(prefs.pdfPaperTint)
+        )
+
+        var lastNonNightTint = PdfReadingComfort.lastLightPaperTintFor(prefs.pdfPaperTint)
+
+        // First reader night tap: SOFT_GRAY -> NIGHT, both callbacks the reader fires.
+        val night = PdfReadingComfort.toggledPaperTint(prefs.pdfPaperTint!!, lastNonNightTint)
+        assertEquals(PdfPaperTint.NIGHT, night)
+        if (!night.isNight) lastNonNightTint = night
+        prefs.pdfPaperTint = night
+        prefs.pdfNightInvert = PdfReadingComfort.legacyNightInvertValue(night)
+        assertEquals(PdfPaperTint.NIGHT, prefs.pdfPaperTint)
+        assertEquals("SOFT_GRAY", store.getString(AppPreferences.KEY_PDF_LAST_LIGHT_PAPER_TINT))
+
+        // Second reader night tap: NIGHT -> SOFT_GRAY, never WARM_PAPER.
+        val back = PdfReadingComfort.toggledPaperTint(prefs.pdfPaperTint!!, lastNonNightTint)
+        assertEquals(PdfPaperTint.SOFT_GRAY, back)
+        if (!back.isNight) lastNonNightTint = back
+        prefs.pdfPaperTint = back
+        prefs.pdfNightInvert = PdfReadingComfort.legacyNightInvertValue(back)
+
+        assertEquals(PdfPaperTint.SOFT_GRAY, prefs.pdfPaperTint)
+        assertFalse(prefs.pdfNightInvert)
+        assertEquals("SOFT_GRAY", store.getString(AppPreferences.KEY_PDF_PAPER_TINT))
+        assertEquals(
+            "the remembered light paper must not be overwritten with warm paper",
+            "SOFT_GRAY",
+            store.getString(AppPreferences.KEY_PDF_LAST_LIGHT_PAPER_TINT)
+        )
+    }
+
+    @Test
     fun comfortSwitchesDefaultToKeepScreenOffAndSmartFitOnAndPersistTheirValues() {
         val store = InMemoryGeneralPrefsStore()
         val prefs = newPrefs(store)

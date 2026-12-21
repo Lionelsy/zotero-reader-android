@@ -29,9 +29,11 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -588,6 +590,7 @@ fun SettingsScreen(
         mutableStateOf(localMirrorRowStartsExpanded(settings.localStorageMirrorPath))
     }
     var showClearCacheDialog by remember { mutableStateOf(false) }
+    val configBackupDialogController = remember { ConfigBackupDialogController() }
     var showClearCredentialsDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showTranslationFormatDialog by remember { mutableStateOf(false) }
@@ -2506,11 +2509,7 @@ fun SettingsScreen(
                     item(key = "section_config_backup") {
                         ConfigBackupCard(
                             enabled = !busy,
-                            onExport = onExportConfigBackup,
-                            onInspect = onInspectConfigBackup,
-                            onApply = onApplyConfigBackup,
-                            onFeedback = onCopyFeedback,
-                            launchAction = onRunConfigBackupAction
+                            actions = configBackupDialogController
                         )
                     }
                 }
@@ -2706,6 +2705,22 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    // The backup card is a lazy item that the soft keyboard's viewport can dispose; its dialog
+    // state and dialogs live here, outside the list, so an open dialog and its passphrase stay.
+    if (onExportConfigBackup != null && onInspectConfigBackup != null &&
+        onApplyConfigBackup != null
+    ) {
+        ConfigBackupDialogHost(
+            enabled = !busy,
+            onExport = onExportConfigBackup,
+            onInspect = onInspectConfigBackup,
+            onApply = onApplyConfigBackup,
+            onFeedback = onCopyFeedback,
+            launchAction = onRunConfigBackupAction,
+            controller = configBackupDialogController
+        )
     }
 
     // Confirmation Dialog: Clear PDF Cache
@@ -3468,6 +3483,8 @@ private fun SettingsPaperTintTiles(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            // Equal tile heights even when one label wraps to two lines at 360dp English.
+            .height(IntrinsicSize.Min)
             .selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(
             SettingsReaderComfortPolicy.PAPER_TINT_TILE_GAP_DP.dp
@@ -3478,6 +3495,7 @@ private fun SettingsPaperTintTiles(
             Column(
                 modifier = Modifier
                     .weight(1f)
+                    .fillMaxHeight()
                     // Four tiles must stay real touch targets (>= 48dp) on the narrowest phones.
                     .heightIn(min = 48.dp)
                     .widthIn(min = 48.dp)
@@ -3488,7 +3506,7 @@ private fun SettingsPaperTintTiles(
                     )
                     .border(
                         width = if (isSelected) 2.dp else 1.dp,
-                        color = if (isSelected) colors.primary else colors.outlineVariant,
+                        color = if (isSelected) colors.primary else colors.outline,
                         shape = tileShape
                     )
                     .selectable(
@@ -3507,7 +3525,7 @@ private fun SettingsPaperTintTiles(
                         .size(24.dp)
                         .clip(CircleShape)
                         .background(Color(tint.pageSheetSurfaceArgb))
-                        .border(1.dp, colors.outlineVariant, CircleShape),
+                        .border(1.dp, colors.outline, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
@@ -4169,6 +4187,16 @@ private fun editorialTextFieldColors() = OutlinedTextFieldDefaults.colors(
 )
 
 /**
+ * Bridge between the config-backup card (a lazy list item that can leave composition) and its
+ * dialog host (composed outside the list), so an open export/import dialog and its passphrase
+ * survive the card's item being disposed while the soft keyboard shrinks the list viewport.
+ */
+private class ConfigBackupDialogController {
+    var openExport: () -> Unit = {}
+    var openImport: () -> Unit = {}
+}
+
+/**
  * Portable encrypted backup for the credentials that a normal app update preserves but an
  * uninstall, a signature change or "clear all data" destroys. The library is not included: it is
  * re-synced from Zotero, and PDFs are re-downloaded.
@@ -4178,15 +4206,122 @@ private fun editorialTextFieldColors() = OutlinedTextFieldDefaults.colors(
  * account first shows the confirmation carried by `ConfigBackupImportPlan.accountSwitchConfirmation`,
  * because applying it clears the previous account's local library, read marks, reading positions and
  * PDFs. Only the agreeing tap calls `onApply` with `confirmedAccountSwitch = true`.
+ *
+ * The card itself only renders the card and its two buttons; the dialog state, passphrase and file
+ * launchers live in [ConfigBackupDialogHost] outside the lazy list, because a list item can be
+ * disposed (for example when the IME shrinks the viewport) and would otherwise take an open dialog
+ * and the text typed into it with it.
  */
 @Composable
 private fun ConfigBackupCard(
+    enabled: Boolean,
+    actions: ConfigBackupDialogController
+) {
+    val colors = MaterialTheme.colorScheme
+    SettingsCard(
+        icon = Icons.Rounded.Save,
+        title = stringResource(R.string.settings_backup_card_title),
+        subtitle = stringResource(R.string.settings_backup_card_subtitle)
+    ) {
+        Text(
+            text = stringResource(R.string.settings_backup_card_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Two half-width buttons leave ~95dp for a label. "Export encrypted backup" needs ~144dp
+        // in values-en, which split it into a very tall multi-line block at 360dp; measure the
+        // labels and stack the buttons when the row cannot show them on one line.
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val density = LocalDensity.current
+            val textMeasurer = rememberTextMeasurer()
+            val actionStyle = MaterialTheme.typography.labelMedium
+            val exportLabel = stringResource(R.string.settings_backup_export_action)
+            val importLabel = stringResource(R.string.settings_backup_import_action)
+            val longestLabelWidthDp = with(density) {
+                listOf(exportLabel, importLabel).maxOf { label ->
+                    textMeasurer.measure(
+                        text = AnnotatedString(label),
+                        style = actionStyle,
+                        softWrap = false,
+                        maxLines = 1
+                    ).size.width.toDp().value
+                }
+            }
+            val stack = backupActionsStack(maxWidth.value, longestLabelWidthDp)
+
+            if (stack) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(BACKUP_ACTION_GAP_DP.dp)
+                ) {
+                    BackupActionButton(
+                        icon = Icons.Rounded.Save,
+                        label = exportLabel,
+                        enabled = enabled,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { actions.openExport() }
+                    )
+                    BackupActionButton(
+                        icon = Icons.Rounded.UploadFile,
+                        label = importLabel,
+                        enabled = enabled,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { actions.openImport() }
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(BACKUP_ACTION_GAP_DP.dp)
+                ) {
+                    BackupActionButton(
+                        icon = Icons.Rounded.Save,
+                        label = exportLabel,
+                        enabled = enabled,
+                        modifier = Modifier.weight(1f),
+                        onClick = { actions.openExport() }
+                    )
+                    BackupActionButton(
+                        icon = Icons.Rounded.UploadFile,
+                        label = importLabel,
+                        enabled = enabled,
+                        modifier = Modifier.weight(1f),
+                        onClick = { actions.openImport() }
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = stringResource(
+                R.string.settings_backup_passphrase_hint,
+                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
+            ),
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.onSurfaceVariant
+        )
+    }
+}
+
+/**
+ * State and dialogs of the config-backup card. Composed once by SettingsScreen outside the
+ * LazyColumn so the export/import dialog and the passphrases typed into it outlive the card's
+ * list item.
+ */
+@Composable
+private fun ConfigBackupDialogHost(
     enabled: Boolean,
     onExport: suspend (CharArray, Boolean) -> Result<ByteArray>,
     onInspect: suspend (ByteArray, CharArray) -> Result<ConfigBackupImportPlan>,
     onApply: suspend (ConfigBackupImportPlan, confirmedAccountSwitch: Boolean) -> Result<String>,
     onFeedback: (String) -> Unit,
-    launchAction: ((suspend () -> Unit) -> Unit)? = null
+    launchAction: ((suspend () -> Unit) -> Unit)? = null,
+    controller: ConfigBackupDialogController
 ) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
@@ -4336,106 +4471,14 @@ private fun ConfigBackupCard(
         }
     }
 
-    SettingsCard(
-        icon = Icons.Rounded.Save,
-        title = stringResource(R.string.settings_backup_card_title),
-        subtitle = stringResource(R.string.settings_backup_card_subtitle)
-    ) {
-        Text(
-            text = stringResource(R.string.settings_backup_card_hint),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onSurfaceVariant
-        )
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Two half-width buttons leave ~95dp for a label. "Export encrypted backup" needs ~144dp
-        // in values-en, which split it into a very tall multi-line block at 360dp; measure the
-        // labels and stack the buttons when the row cannot show them on one line.
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val density = LocalDensity.current
-            val textMeasurer = rememberTextMeasurer()
-            val actionStyle = MaterialTheme.typography.labelMedium
-            val exportLabel = stringResource(R.string.settings_backup_export_action)
-            val importLabel = stringResource(R.string.settings_backup_import_action)
-            val longestLabelWidthDp = with(density) {
-                listOf(exportLabel, importLabel).maxOf { label ->
-                    textMeasurer.measure(
-                        text = AnnotatedString(label),
-                        style = actionStyle,
-                        softWrap = false,
-                        maxLines = 1
-                    ).size.width.toDp().value
-                }
-            }
-            val stack = backupActionsStack(maxWidth.value, longestLabelWidthDp)
-
-            if (stack) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(BACKUP_ACTION_GAP_DP.dp)
-                ) {
-                    BackupActionButton(
-                        icon = Icons.Rounded.Save,
-                        label = exportLabel,
-                        enabled = enabled,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            passphrase = ""
-                            confirmPassphrase = ""
-                            exportChoice.resetOnOpen()
-                            backupError = null
-                            backupUiState = backupUiState.openMode(ConfigBackupMode.EXPORT)
-                        }
-                    )
-                    BackupActionButton(
-                        icon = Icons.Rounded.UploadFile,
-                        label = importLabel,
-                        enabled = enabled,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { openDocument.launch(arrayOf("*/*")) }
-                    )
-                }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(BACKUP_ACTION_GAP_DP.dp)
-                ) {
-                    BackupActionButton(
-                        icon = Icons.Rounded.Save,
-                        label = exportLabel,
-                        enabled = enabled,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            passphrase = ""
-                            confirmPassphrase = ""
-                            exportChoice.resetOnOpen()
-                            backupError = null
-                            backupUiState = backupUiState.openMode(ConfigBackupMode.EXPORT)
-                        }
-                    )
-                    BackupActionButton(
-                        icon = Icons.Rounded.UploadFile,
-                        label = importLabel,
-                        enabled = enabled,
-                        modifier = Modifier.weight(1f),
-                        onClick = { openDocument.launch(arrayOf("*/*")) }
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Text(
-            text = stringResource(
-                R.string.settings_backup_passphrase_hint,
-                ConfigBackupManager.EXPORT_MIN_PASSPHRASE_LENGTH
-            ),
-            style = MaterialTheme.typography.labelSmall,
-            color = colors.onSurfaceVariant
-        )
+    controller.openExport = {
+        passphrase = ""
+        confirmPassphrase = ""
+        exportChoice.resetOnOpen()
+        backupError = null
+        backupUiState = backupUiState.openMode(ConfigBackupMode.EXPORT)
     }
+    controller.openImport = { openDocument.launch(arrayOf("*/*")) }
 
     // A backup from another Zotero account takes the place of the import dialog until the user
     // decides. Nothing has been written at this point, so cancelling really changes nothing.

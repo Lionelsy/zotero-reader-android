@@ -241,8 +241,11 @@ class DockedBottomBarUiTest {
             key = LAST_ITEM_KEY,
             itemType = "journalArticle",
             title = "Last paper",
-            dateAdded = "2026-01-12 00:00:00",
-            dateModified = "2026-01-12 00:00:00"
+            // The default list order is dateAdded DESC, so the oldest date makes this item the
+            // last row: performScrollToNode has to scroll to reach it and the bounds assertion
+            // actually guards the list's bottom content inset.
+            dateAdded = "2025-12-01 00:00:00",
+            dateModified = "2025-12-01 00:00:00"
         )
         val lastAttachment = AttachmentEntity(
             key = LAST_ATTACHMENT_KEY,

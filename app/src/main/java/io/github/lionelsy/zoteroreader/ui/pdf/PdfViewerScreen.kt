@@ -517,13 +517,22 @@ fun PdfViewerScreen(
     val appDarkTheme = LocalDarkTheme.current
     var localPaperTint by rememberSaveable { mutableStateOf<PdfPaperTint?>(null) }
     var lastNonNightTint by rememberSaveable {
-        mutableStateOf(PdfReadingComfort.defaultPaperTint(appDarkTheme))
+        mutableStateOf(
+            PdfReadingComfort.lastLightPaperTintFor(paperTint ?: localPaperTint)
+        )
     }
     val effectivePaperTint = PdfReadingComfort.resolvePaperTint(
         storedTint = paperTint ?: localPaperTint,
         legacyNightInvert = effectiveNightInvert,
         appDarkTheme = appDarkTheme
     )
+    // Keep the night button's return paper in step with the host's persisted light choice, so
+    // night on/off returns to the paper chosen in Settings and does not overwrite the remembered
+    // light paper with the theme default.
+    LaunchedEffect(paperTint) {
+        val hostLightTint = paperTint?.takeIf { !it.isNight } ?: return@LaunchedEffect
+        lastNonNightTint = hostLightTint
+    }
     // The reader's chrome is dark for the night page and in a dark-themed app, whatever the
     // paper: light text never sits on the light chrome and dark text never on the dark one.
     val chromeDark = effectivePaperTint.isNight || appDarkTheme

@@ -349,7 +349,7 @@
     <string name="settings_reader_comfort_card_title">Reader comfort</string>
     <string name="settings_reader_comfort_card_subtitle">Paper tint, screen stays on and double-tap fit</string>
     <string name="settings_reader_comfort_paper_tint_title">Paper tint</string>
-    <string name="settings_reader_comfort_paper_tint_subtitle">Paper colour in the built-in reader; stays in sync with the night-inversion switch</string>
+    <string name="settings_reader_comfort_paper_tint_subtitle">Paper color in the built-in reader; stays in sync with the night-inversion switch</string>
     <string name="settings_reader_comfort_tint_original_white">Original white</string>
     <string name="settings_reader_comfort_tint_warm_paper">Warm paper</string>
     <string name="settings_reader_comfort_tint_soft_gray">Soft gray</string>

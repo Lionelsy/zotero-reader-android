@@ -1668,17 +1668,43 @@ class AppPreferences internal constructor(
             generalStore.putBooleanDurable(KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH, value)
         }
 
+    /** The last light paper the user chose, or null when none was remembered. */
+    private fun rememberedLastLightPaperTint(): PdfPaperTint? {
+        val stored = generalStore.getString(KEY_PDF_LAST_LIGHT_PAPER_TINT)
+        return PdfPaperTint.entries.firstOrNull { it.name == stored && !it.isNight }
+    }
+
     /**
      * The last light paper the user chose, remembered so turning the legacy night-invert switch
      * back off restores it instead of jumping to a theme default. A missing or night value falls
      * back to the light-theme default (warm paper).
      */
     private val lastLightPaperTint: PdfPaperTint
-        get() {
-            val stored = generalStore.getString(KEY_PDF_LAST_LIGHT_PAPER_TINT)
-            return PdfPaperTint.entries.firstOrNull { it.name == stored && !it.isNight }
-                ?: PdfReadingComfort.defaultPaperTint(appDarkTheme = false)
+        get() = rememberedLastLightPaperTint()
+            ?: PdfReadingComfort.defaultPaperTint(appDarkTheme = false)
+
+    /**
+     * Applies the legacy `pdfNightInvert` field of a config backup that carries no chosen tint.
+     * Night on migrates to [PdfPaperTint.NIGHT]. Night off restores the remembered light paper,
+     * or clears the stored tint when none was remembered, so the restoring device keeps resolving
+     * the paper from its theme default (warm paper in a light app, night in a dark one) instead
+     * of pinning warm paper onto it.
+     */
+    internal fun restoreLegacyNightInvert(legacyNightInvert: Boolean) {
+        if (legacyNightInvert) {
+            generalStore.putBoolean(KEY_PDF_NIGHT_INVERT, true)
+            generalStore.putString(KEY_PDF_PAPER_TINT, PdfPaperTint.NIGHT.name)
+        } else {
+            val rememberedLight = rememberedLastLightPaperTint()
+            generalStore.putBoolean(KEY_PDF_NIGHT_INVERT, false)
+            if (rememberedLight != null) {
+                generalStore.putString(KEY_PDF_PAPER_TINT, rememberedLight.name)
+            } else {
+                generalStore.removeKeys(KEY_PDF_PAPER_TINT)
+            }
         }
+        emitSnapshot()
+    }
 
     /**
      * Paper tint of the built-in reader, stored by enum name in general preferences. A missing or

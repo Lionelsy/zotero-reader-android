@@ -537,12 +537,28 @@ class ThemeContrastTest {
                     scheme.surfaceVariant.toArgb()
                 ),
                 ContrastPair("outline/surface", scheme.outline.toArgb(), scheme.surface.toArgb()),
+                ContrastPair("outline/surfaceVariant", scheme.outline.toArgb(), scheme.surfaceVariant.toArgb()),
+                ContrastPair(
+                    "outline/primaryContainer",
+                    scheme.outline.toArgb(),
+                    scheme.primaryContainer.toArgb()
+                ),
                 ContrastPair("primary/surface", scheme.primary.toArgb(), scheme.surface.toArgb())
             )
             for (pair in nonTextPairs) {
                 val ratio = PdfReaderAccessibility.contrastRatio(pair.foregroundArgb, pair.backgroundArgb)
                 assertTrue(
                     "${theme.name} ${pair.name} must be >= $MIN_NON_TEXT_CONTRAST_RATIO:1, " +
+                        "measured ${"%.2f".format(ratio)}:1",
+                    ratio >= MIN_NON_TEXT_CONTRAST_RATIO
+                )
+            }
+            // Settings paper-tint swatches: the ink dot inside each paper disc must stay
+            // readable in both themes for every paper.
+            for (tint in PdfPaperTint.entries) {
+                val ratio = PdfReaderAccessibility.contrastRatio(tint.inkArgb, tint.pageSheetSurfaceArgb)
+                assertTrue(
+                    "${theme.name} ${tint.name} ink/paper must be >= $MIN_NON_TEXT_CONTRAST_RATIO:1, " +
                         "measured ${"%.2f".format(ratio)}:1",
                     ratio >= MIN_NON_TEXT_CONTRAST_RATIO
                 )
