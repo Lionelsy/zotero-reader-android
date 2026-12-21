@@ -140,6 +140,8 @@
     <string name="reader_continue_reading_dismiss">收起继续阅读</string>
     <string name="reader_continue_reading_page_of_total">第 %1$s / %2$s 页</string>
     <string name="reader_continue_reading_page">第 %1$s 页</string>
+    <string name="reader_continue_reading_edition_single_column">单栏译版</string>
+    <string name="reader_continue_reading_edition_bilingual">双语对照</string>
 
 
     <!-- 阅读舒适度：纸色、屏幕常亮、双击智能适宽 -->

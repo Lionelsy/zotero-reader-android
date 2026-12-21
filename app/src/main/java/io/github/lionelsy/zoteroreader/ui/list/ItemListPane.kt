@@ -203,7 +203,12 @@ fun ItemListPane(
     onToggleItemSelection: (String) -> Unit = {},
     onExitSelectionMode: () -> Unit = {},
     onToggleSelectAllVisible: () -> Unit = {},
-    onDownloadSelected: () -> Unit = {}
+    onDownloadSelected: () -> Unit = {},
+    // List-top continue-reading card (v1.3.0). Defaults keep previews/tests without the record
+    // on the old layout; the host hides it in multi-select mode by passing null.
+    continueReading: ContinueReadingUiState? = null,
+    onContinueReading: () -> Unit = {},
+    onDismissContinueReading: () -> Unit = {}
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
@@ -387,6 +392,16 @@ fun ItemListPane(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (continueReading != null && !selectionMode) {
+                        item(key = "continue_reading_card") {
+                            ContinueReadingCard(
+                                state = continueReading,
+                                onContinue = onContinueReading,
+                                onDismiss = onDismissContinueReading,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
                     items(
                         items = uniqueItems,
                         key = { "item_${it.key}" }

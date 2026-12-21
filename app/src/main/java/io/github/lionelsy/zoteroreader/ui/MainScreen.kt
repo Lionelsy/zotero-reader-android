@@ -91,7 +91,11 @@ import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
 import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteLoading
 import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteReader
 import io.github.lionelsy.zoteroreader.ui.detail.ItemDetailPane
+import io.github.lionelsy.zoteroreader.ui.list.ContinueReadingPolicy
 import io.github.lionelsy.zoteroreader.ui.list.ItemListPane
+import io.github.lionelsy.zoteroreader.ui.list.labelRes
+import io.github.lionelsy.zoteroreader.ui.list.toDismissal
+import io.github.lionelsy.zoteroreader.ui.list.toUiState
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfOverlayPalettePolicy
 import io.github.lionelsy.zoteroreader.ui.reader.EmbeddedPdfReaderScreen
 import io.github.lionelsy.zoteroreader.ui.settings.LocalFolderPickerResult
@@ -485,6 +489,12 @@ fun MainScreen(
     val selectedItemKeys by viewModel.selectedItemKeys.collectAsStateWithLifecycle()
     val batchConfirmState by viewModel.batchConfirmState.collectAsStateWithLifecycle()
     val transferQueue by viewModel.transferQueue.collectAsStateWithLifecycle()
+    val continueReadingSession by viewModel.continueReadingSession.collectAsStateWithLifecycle()
+    val continueReadingDismissal by viewModel.continueReadingDismissal.collectAsStateWithLifecycle()
+    val continueReadingEditionLabel = continueReadingSession?.edition?.labelRes()?.let { strings[it] }
+    val continueReadingUi = continueReadingSession
+        ?.toUiState(continueReadingEditionLabel)
+        ?.takeIf { ContinueReadingPolicy.isVisible(it, continueReadingDismissal?.toDismissal()) }
     var showQueueSheet by remember { mutableStateOf(false) }
 
     val itemListState = rememberLazyListState()
@@ -945,6 +955,9 @@ fun MainScreen(
                     viewModel.toggleSelectAllVisible(visibleItems.map { it.key })
                 },
                 onDownloadSelected = viewModel::openTranslationBatchForSelection,
+                continueReading = if (selectionMode) null else continueReadingUi,
+                onContinueReading = viewModel::openContinueReading,
+                onDismissContinueReading = viewModel::dismissContinueReading,
                 modifier = paneModifier
                     .focusRequester(listPaneFocusRequester)
                     // Focus the pane container itself, not its first focusable child. In the

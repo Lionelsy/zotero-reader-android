@@ -1733,6 +1733,47 @@ class AppPreferences internal constructor(
         }
 
     /**
+     * Last reading session remembered for the list-top "continue reading" card, stored as JSON in
+     * the ordinary preferences. Contains the item title, so it is library data: it is never part
+     * of [AppSettingsSnapshot] and goes with [clearAllSecrets] and library/account resets.
+     * Reading and writing never emit a settings snapshot, so a page flip does not re-read the
+     * whole settings snapshot.
+     */
+    fun readContinueReadingSession(): ContinueReadingSession? =
+        ContinueReadingSessionCodec.decodeSession(generalStore.getString(KEY_CONTINUE_READING_SESSION))
+
+    fun writeContinueReadingSession(session: ContinueReadingSession?) {
+        if (session == null) {
+            generalStore.removeKeys(KEY_CONTINUE_READING_SESSION)
+        } else {
+            generalStore.putString(
+                KEY_CONTINUE_READING_SESSION,
+                ContinueReadingSessionCodec.encodeSession(session)
+            )
+        }
+    }
+
+    /** The closed continue-reading card record; see [readContinueReadingSession]. */
+    fun readContinueReadingDismissal(): StoredContinueReadingDismissal? =
+        ContinueReadingSessionCodec.decodeDismissal(generalStore.getString(KEY_CONTINUE_READING_DISMISSAL))
+
+    fun writeContinueReadingDismissal(dismissal: StoredContinueReadingDismissal?) {
+        if (dismissal == null) {
+            generalStore.removeKeys(KEY_CONTINUE_READING_DISMISSAL)
+        } else {
+            generalStore.putString(
+                KEY_CONTINUE_READING_DISMISSAL,
+                ContinueReadingSessionCodec.encodeDismissal(dismissal)
+            )
+        }
+    }
+
+    /** Drops both continue-reading records; called on clear-all, account switch and invalid records. */
+    fun clearContinueReading() {
+        generalStore.removeKeys(KEY_CONTINUE_READING_SESSION, KEY_CONTINUE_READING_DISMISSAL)
+    }
+
+    /**
      * Optional A-tier foreground-only incremental sync. Kept as a general UI preference across
      * credential wipes (default off) and never triggers a full sync.
      */
@@ -1914,7 +1955,8 @@ class AppPreferences internal constructor(
      * PKCE/CSRF transient state, account profile PII), cloud/mirror path pointers, and associated
      * account identifiers. Local UI preferences (theme mode, cache limit, auto tags, night
      * invert, screen protection, and the reader comfort preferences: paper tint, keep screen on,
-     * smart fit) are preserved.
+     * smart fit) are preserved. The continue-reading record carries an item title and a page
+     * position of the deleted library, so it is removed with the library data.
      *
      * Every sensitive key is deleted explicitly first, then the whole secret store is wiped. When
      * the store has degraded to memory-only the on-disk encrypted container is destroyed as well;
@@ -1950,7 +1992,11 @@ class AppPreferences internal constructor(
             KEY_ONEDRIVE_SCOPE_STATUS,
             // Auto-sync backoff belongs to the deleted library; the on/off UI preference stays.
             KEY_AUTO_SYNC_LAST_ATTEMPT_AT,
-            KEY_AUTO_SYNC_FAILURE_STREAK
+            KEY_AUTO_SYNC_FAILURE_STREAK,
+            // The continue-reading record carries an item title and a page position of the
+            // deleted library; it must not outlive it.
+            KEY_CONTINUE_READING_SESSION,
+            KEY_CONTINUE_READING_DISMISSAL
         )
         lastSecretWipeResult = wipeResult
         emitSnapshot()
@@ -2314,6 +2360,8 @@ class AppPreferences internal constructor(
         internal const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
         internal const val KEY_AUTO_SYNC_LAST_ATTEMPT_AT = "auto_sync_last_attempt_at"
         internal const val KEY_AUTO_SYNC_FAILURE_STREAK = "auto_sync_failure_streak"
+        internal const val KEY_CONTINUE_READING_SESSION = "continue_reading_session"
+        internal const val KEY_CONTINUE_READING_DISMISSAL = "continue_reading_dismissal"
         internal const val KEY_TRANSLATION_PDF_FORMAT_PREFERENCE = "translation_pdf_format_preference"
 
         /**

@@ -143,6 +143,8 @@
     <string name="reader_continue_reading_dismiss">Dismiss continue reading</string>
     <string name="reader_continue_reading_page_of_total">Page %1$s of %2$s</string>
     <string name="reader_continue_reading_page">Page %1$s</string>
+    <string name="reader_continue_reading_edition_single_column">Single-column translation</string>
+    <string name="reader_continue_reading_edition_bilingual">Bilingual</string>
 
 
     <!-- Reading comfort: paper tint, keep screen on, double-tap smart fit -->
