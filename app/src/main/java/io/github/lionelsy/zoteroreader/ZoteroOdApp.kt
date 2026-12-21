@@ -74,6 +74,7 @@ import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface OAuthCallbackStatus {
     data object Idle : OAuthCallbackStatus
@@ -138,6 +139,19 @@ class ZoteroOdApplication : Application(), AppDependencies {
     /** Application-level read/write maintenance gate shared by sync and PDF transfers. */
     internal val maintenanceGate = MaintenanceGate()
 
+    /** Non-transfer configuration work (Zotero key validation/save) excluded from auto-sync. */
+    private val auxiliaryMaintenanceDepth = AtomicInteger(0)
+
+    internal fun beginAuxiliaryMaintenance(): () -> Unit {
+        auxiliaryMaintenanceDepth.incrementAndGet()
+        val released = AtomicBoolean(false)
+        return {
+            if (released.compareAndSet(false, true)) {
+                auxiliaryMaintenanceDepth.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+            }
+        }
+    }
+
     /**
      * Shared foreground-work leases for sync and PDF transfers. The service starts on the first
      * no-work -> work transition and stops only after both have ended (or on a system timeout).
@@ -168,6 +182,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
             syncController = syncController,
             maintenanceGate = maintenanceGate,
             clearAllRunning = { clearAllData.isRunning.value },
+            otherMaintenanceActive = { auxiliaryMaintenanceDepth.get() > 0 },
             loadSyncState = { database.libraryDao().getSyncState() },
             now = { System.currentTimeMillis() },
             debounceMillis = 750L,
@@ -240,64 +255,61 @@ class ZoteroOdApplication : Application(), AppDependencies {
                 getSharedPreferences(SharedPrefsClearAllPendingMarker.FILE, Context.MODE_PRIVATE)
             ),
             wipe = { stopWriters ->
-                // Acquire the exclusive maintenance lease before stopping any writer, sync or
-                // transfer. Everything else takes a shared lease and is refused from here on; the
-                // lease is released in finally on every exit path (success, abort, failure).
-                val exclusiveLease = maintenanceGate.tryAcquireExclusive()
-                if (exclusiveLease == null) {
-                    ClearAllWipeOutcome(aborted = ClearAllAbort.MAINTENANCE)
-                } else {
-                    var transferToken: TransferMaintenanceToken? = null
-                    try {
-                        runClearAllWipe(
-                            targets = ClearAllWipeTargets(
-                                joinSync = { syncController.cancelAndJoin() },
-                                awaitOAuthCallbacks = { awaitOAuthCallbacksIdle() },
-                                releaseFolderGrants = {
-                                    withContext(Dispatchers.IO) {
-                                        val savedMirrorUri = prefs.localStorageMirrorPath.trim()
-                                        releaseAllPersistedSafPermissions(contentResolver, savedMirrorUri)
-                                    }
-                                },
-                                clearPdfCache = { pdfCache.clearAllCache() },
-                                clearLibrary = {
-                                    clearAllLocalLibraryData(
-                                        clearLibraryRows = {
-                                            database.libraryDao().clearAllLibraryData()
-                                        },
-                                        // The staged progress belongs to the library that just went.
-                                        discardStagedProgress = { readingProgressRestore.discardPending() },
-                                        checkpoint = { database.walCheckpointTruncate() },
-                                        vacuum = { database.vacuum() }
-                                    )
-                                },
-                                signOutOneDrive = { oneDriveAuth.signOut() },
-                                clearCredentials = { withContext(Dispatchers.IO) { prefs.clearAllSecrets() } },
-                                stopTransfers = {
-                                    // Normal cancellation preserves committed files; the cache wipe
-                                    // immediately after is the only path that discards them.
-                                    transferToken = transferCoordinator.beginMaintenance(
-                                        TransferMaintenanceReason.CLEAR_ALL
-                                    )
-                                    if (!transferCoordinator.cancelAllAndAwait()) {
-                                        SafeCrashRecorder.recordNonFatal(
-                                            "clear_all_stop_transfers_timeout",
-                                            IllegalStateException("PDF transfers did not become idle")
-                                        )
-                                    }
+                // The controller acquired the exclusive maintenance lease before the note or any
+                // hand-off side effect; everything else takes a shared lease and is refused from
+                // here on. The lease is released by the controller on every exit path.
+                var transferToken: TransferMaintenanceToken? = null
+                try {
+                    runClearAllWipe(
+                        targets = ClearAllWipeTargets(
+                            joinSync = { syncController.cancelAndJoin() },
+                            awaitOAuthCallbacks = { awaitOAuthCallbacksIdle() },
+                            releaseFolderGrants = {
+                                withContext(Dispatchers.IO) {
+                                    val savedMirrorUri = prefs.localStorageMirrorPath.trim()
+                                    releaseAllPersistedSafPermissions(contentResolver, savedMirrorUri)
                                 }
-                            ),
-                            stopWriters = stopWriters,
-                            strings = strings,
-                            recordNonFatal = SafeCrashRecorder::recordNonFatal
-                        )
-                    } finally {
-                        transferToken?.close()
-                        exclusiveLease.close()
-                    }
+                            },
+                            clearPdfCache = { pdfCache.clearAllCache() },
+                            clearLibrary = {
+                                clearAllLocalLibraryData(
+                                    clearLibraryRows = {
+                                        database.libraryDao().clearAllLibraryData()
+                                    },
+                                    // The staged progress belongs to the library that just went.
+                                    discardStagedProgress = { readingProgressRestore.discardPending() },
+                                    checkpoint = { database.walCheckpointTruncate() },
+                                    vacuum = { database.vacuum() }
+                                )
+                            },
+                            signOutOneDrive = { oneDriveAuth.signOut() },
+                            clearCredentials = { withContext(Dispatchers.IO) { prefs.clearAllSecrets() } },
+                            stopTransfers = {
+                                // Normal cancellation preserves committed files; the cache wipe
+                                // immediately after is the only path that discards them.
+                                transferToken = transferCoordinator.beginMaintenance(
+                                    TransferMaintenanceReason.CLEAR_ALL
+                                )
+                                if (!transferCoordinator.cancelAllAndAwait()) {
+                                    SafeCrashRecorder.recordNonFatal(
+                                        "clear_all_stop_transfers_timeout",
+                                        IllegalStateException("PDF transfers did not become idle")
+                                    )
+                                }
+                            }
+                        ),
+                        stopWriters = stopWriters,
+                        strings = strings,
+                        recordNonFatal = SafeCrashRecorder::recordNonFatal
+                    )
+                } finally {
+                    transferToken?.close()
                 }
             },
-            onUnexpectedFailure = { SafeCrashRecorder.recordNonFatal("clear_all_unexpected", it) }
+            onUnexpectedFailure = { SafeCrashRecorder.recordNonFatal("clear_all_unexpected", it) },
+            acquireStartLease = {
+                maintenanceGate.tryAcquireExclusive()?.let { lease -> { lease.close() } }
+            }
         )
     }
 
@@ -341,11 +353,12 @@ class ZoteroOdApplication : Application(), AppDependencies {
                     val previous = observedBatchStates[batch.id]
                     observedBatchStates[batch.id] = batch.state
                     val newlyTerminal = batch.isTerminal && previous != batch.state
-                    if (newlyTerminal && appInBackground) {
+                    if (newlyTerminal && batch.shouldNotifyCompletion && appInBackground) {
                         SyncForegroundService.notifyBatchCompleted(
                             context = this@ZoteroOdApplication,
                             completed = batch.completedCount,
-                            failed = batch.failedCount
+                            failed = batch.failedCount,
+                            skipped = batch.skippedCount
                         )
                     }
                 }

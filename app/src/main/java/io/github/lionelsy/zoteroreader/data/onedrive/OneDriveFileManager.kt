@@ -576,6 +576,14 @@ interface PrefetchFileResolver {
 }
 
 /**
+ * Optional read-only availability probe for folder-only translation planning. Direct folders are
+ * probed on disk and SAF trees use document metadata selection without staging any bytes.
+ */
+interface LocalMirrorAvailabilityProbe {
+    suspend fun hasLocalMirrorCopyForPrefetch(attachment: AttachmentEntity): Boolean
+}
+
+/**
  * Thread-safe byte budget for one collection prefetch. Only bytes newly written into the app
  * cache consume it; cache hits and directly read local-mirror files cost nothing. Once the
  * remaining budget cannot fit a file, that file is skipped before any request or staging copy
@@ -1608,10 +1616,10 @@ class OneDriveFileManager internal constructor(
     unverifiedCopyDirOverride: File? = null,
     maxConcurrentDownloads: Int = DEFAULT_MAX_CONCURRENT_DOWNLOADS
 ) : OneDriveFileService, DownloadQuiescer, ScopedDownloadCanceller, AttachmentResolutionProvenance,
-    BudgetedPrefetchFileResolver, DownloadStateSynchronizer, CachedDigestMemoInvalidator,
-    UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource, DownloadWaitNoticeSource,
-    NoteImageLocalFileSource, NoteImageInvalidationSource, DetachedDownloadFailurePublisher,
-    KeyDownloadQuiescer {
+    BudgetedPrefetchFileResolver, LocalMirrorAvailabilityProbe, DownloadStateSynchronizer,
+    CachedDigestMemoInvalidator, UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource,
+    DownloadWaitNoticeSource, NoteImageLocalFileSource, NoteImageInvalidationSource,
+    DetachedDownloadFailurePublisher, KeyDownloadQuiescer {
 
     constructor(
         context: Context,
@@ -2093,6 +2101,35 @@ class OneDriveFileManager internal constructor(
         protectedAttachmentKeys = protectedAttachmentKeys,
         prefetchBudget = prefetchBudget
     )
+
+    override suspend fun hasLocalMirrorCopyForPrefetch(attachment: AttachmentEntity): Boolean {
+        val safeKey = runCatching {
+            OneDrivePathEncoder.validateAttachmentKey(attachment.key)
+        }.getOrNull() ?: return false
+        if (!attachment.isPdf()) return false
+        val mirrorPath = prefs.localStorageMirrorPath.trim()
+        if (mirrorPath.isEmpty()) return false
+        if (!mirrorPath.startsWith("content://", ignoreCase = true)) {
+            val root = File(mirrorPath)
+            if (!root.exists() || !root.isDirectory || !root.canRead()) {
+                throw LocalMirrorUnavailableException(mirrorPath, strings)
+            }
+            return locateDirectMirrorFile(root, safeKey, attachment) != null
+        }
+        if (!safDocumentAccess.isAvailable) return false
+        return try {
+            safDocumentAccess.selectDocument(
+                safeKey = safeKey,
+                attachment = attachment,
+                treeUriString = mirrorPath,
+                operation = null
+            ) != null
+        } catch (_: LocalMirrorPermissionRevokedException) {
+            false
+        } catch (_: LocalMirrorUnavailableException) {
+            false
+        }
+    }
 
     /**
      * Resolves [attachment] from the configured local folder only. Never contacts Graph.

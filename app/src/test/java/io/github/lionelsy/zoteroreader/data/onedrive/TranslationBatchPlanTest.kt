@@ -276,11 +276,13 @@ class TranslationBatchPlanTest {
         val request = TranslationBatchRequest(listOf(TranslationPaperInput(item(), listOf(attachment))))
 
         val missing = manager.planTranslationBatch(request, localOnly = true).getOrThrow()
-        assertEquals(1, missing.filesToDownload)
+        assertEquals("known unavailable files are warned, not counted as queued downloads", 0, missing.filesToDownload)
         assertEquals(1, missing.unavailableInLocalFolder)
         assertEquals("folder-only missing files must not consume a download budget estimate", 0L, missing.estimatedDownloadBytes)
         assertTrue(missing.exceedsCacheLimit.not())
-        assertEquals(1, missing.downloadTargets.size)
+        assertEquals(1, missing.targetFileCount)
+        assertTrue(missing.downloadTargets.isEmpty())
+        assertEquals(0, missing.papersToDownload)
 
         val mirrorFile = File(File(mirrorDir, "TRAN0061").apply { mkdirs() }, "Paper_zh-CN_mono.pdf")
         mirrorFile.writeBytes(ByteArray(500) { 0x25 })
@@ -290,6 +292,38 @@ class TranslationBatchPlanTest {
         assertEquals(1, offline.alreadyOfflineFiles)
         assertEquals(1, offline.papersAlreadyOffline)
         assertTrue(offline.downloadTargets.isEmpty())
+    }
+
+    @Test
+    fun safLocalOnlyProbeUsesTheSameUnavailableSemanticsAsExecution() = runBlocking {
+        val cacheDir = tempFolder.newFolder("pdf_cache")
+        val prefs = AppPreferences.createForTesting(strings = strings).apply {
+            localStorageMirrorPath = "content://tree/test"
+        }
+        val probe = object : OneDriveFileService, LocalMirrorAvailabilityProbe {
+            override val downloadStates: StateFlow<Map<String, DownloadState>> = MutableStateFlow(emptyMap())
+            override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> = error("unused")
+            override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> = error("unused")
+            override fun cancelDownload(attachmentKey: String) = Unit
+            override suspend fun hasLocalMirrorCopyForPrefetch(attachment: AttachmentEntity): Boolean = false
+        }
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = FakeAttachmentCacheMetadataStore(),
+            prefs = prefs,
+            fileService = probe,
+            strings = strings
+        )
+        val plan = manager.planTranslationBatch(
+            TranslationBatchRequest(
+                listOf(TranslationPaperInput(item(), listOf(attachment("TRAN0091", "Paper_zh-CN_mono.pdf", size = 500L))))
+            ),
+            localOnly = true
+        ).getOrThrow()
+        assertEquals(1, plan.unavailableInLocalFolder)
+        assertEquals(0, plan.filesToDownload)
+        assertTrue(plan.downloadTargets.isEmpty())
+        assertEquals(0L, plan.estimatedDownloadBytes)
     }
 
     @Test

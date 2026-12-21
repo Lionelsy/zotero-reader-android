@@ -137,6 +137,7 @@ internal class ClearAllHandoff(
     private val forgetStoppedWriters: () -> Unit,
     private val refusedMessage: () -> String,
     private val inProgressMessage: () -> String,
+    private val maintenanceBusyMessage: () -> String,
     private val bumpClearEpoch: () -> Unit,
     private val endOneDriveSignIn: () -> Unit,
     private val cancelOAuthCallbacks: () -> Unit,
@@ -185,6 +186,10 @@ internal class ClearAllHandoff(
         // queue another.
         if (owner.isRunning.value) return
         val started = owner.start(stopWriters = ::stopViewModelWritersForWipe)
+        if (started == ClearAllStart.BUSY_MAINTENANCE) {
+            emitSnackbar(maintenanceBusyMessage())
+            return
+        }
         if (started == ClearAllStart.PENDING_FLAG_NOT_SAVED) {
             emitSnackbar(refusedMessage())
             return

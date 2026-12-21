@@ -7,6 +7,13 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -88,6 +95,55 @@ class SyncControllerMaintenanceTest {
         tracker.endTransfers()
         assertEquals(1, stops)
         assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+    }
+
+    @Test
+    fun concurrentStartAndExclusiveMaintenanceLeaseOnlyOneWins() {
+        repeat(20) {
+            val gate = MaintenanceGate()
+            val running = CompletableDeferred<Result<Unit>>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val controller = SyncController(
+                syncLibrary = { running.await() },
+                scope = scope,
+                maintenanceGate = gate
+            )
+            val barrier = CyclicBarrier(2)
+            val leaseRef = AtomicReference<MaintenanceGate.Lease?>()
+            val startRef = AtomicReference<SyncStartResult?>()
+            val leaseThread = Thread {
+                barrier.await()
+                leaseRef.set(gate.tryAcquireExclusive())
+            }
+            val startThread = Thread {
+                barrier.await()
+                startRef.set(controller.start(false, SyncTrigger.MANUAL))
+            }
+            leaseThread.start()
+            startThread.start()
+            leaseThread.join(5_000)
+            startThread.join(5_000)
+            assertFalse(leaseThread.isAlive)
+            assertFalse(startThread.isAlive)
+            val startResult = startRef.get()
+            when (startResult) {
+                SyncStartResult.Maintenance -> {
+                    assertTrue("refused start must not hold a shared lease", leaseRef.get() != null)
+                    assertEquals(0, gate.activeSharedCount)
+                }
+                is SyncStartResult.Started -> {
+                    assertEquals("admitted sync holds one shared lease", 1, gate.activeSharedCount)
+                    // Maintenance is allowed to overlap an already-admitted shared owner; it must
+                    // be able to stop and join that run before wiping.
+                    runBlocking { controller.cancelAndJoin() }
+                }
+                else -> error("unexpected start result: $startResult")
+            }
+            leaseRef.get()?.close()
+            assertEquals(0, gate.activeSharedCount)
+            running.complete(Result.success(Unit))
+            scope.cancel()
+        }
     }
 
     @Test

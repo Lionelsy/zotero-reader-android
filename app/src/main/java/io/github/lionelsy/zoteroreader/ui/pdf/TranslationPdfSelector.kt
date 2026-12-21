@@ -338,8 +338,9 @@ object TranslationPdfSelector {
      */
     private fun findShortMarker(strippedName: String, marker: String): String? {
         val lower = strippedName.lowercase()
-        val suffixRegex = Regex("^[_\\-\\s]*(?:(?:v\\d+|copy|副本|\\(\\d+\\))[_\\-\\s]*)*$", RegexOption.IGNORE_CASE) // not-ui-text: filename marker token
-        val siblingRegex = Regex("^[_\\-\\s]+(?:dual|mono)$", RegexOption.IGNORE_CASE)
+        val suffixPattern = "(?:(?:v\\d+|copy|副本|\\(\\d+\\))[_\\-\\s]*)*" // not-ui-text: filename marker token
+        val suffixRegex = Regex("^[_\\-\\s]*$suffixPattern$", RegexOption.IGNORE_CASE) // not-ui-text: filename marker token
+        val siblingRegex = Regex("^[_\\-\\s]+(?:dual|mono)[_\\-\\s]*$suffixPattern$", RegexOption.IGNORE_CASE)
         var index = lower.indexOf(marker)
         while (index >= 0) {
             val before = lower.substring(0, index)

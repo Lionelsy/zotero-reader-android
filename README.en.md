@@ -118,7 +118,7 @@ See [PRIVACY.md](PRIVACY.md) for details; the document is currently in Chinese.
 | How do I keep my configuration when reinstalling or changing phones? | Export a configuration backup first (select **Include local reading progress** to carry reading progress too), then import it in the new installation with the same Zotero account; the library and PDFs must be synced and downloaded again. Collapsed and pinned group state is merged with the local state immediately after import, read marks and pages fill only items and attachments that have no local progress, and rows the library has not synced yet are filled in after a successful sync. |
 | Can I change the UI language? | Yes. On Android 13 and later, choose Follow system, Simplified Chinese, or English under **Settings → Reading, cache, and security → App language**. On Android 12 and earlier the row is unavailable and the UI follows the system language. |
 
-For how sync, cache, backup, and uninstall affect your data, see the [user guide](docs/guide.en.md).
+For how sync, cache, batch downloads, backup, and uninstall affect your data, see the [user guide](docs/guide.en.md).
 
 ## Build from source
 

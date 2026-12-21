@@ -254,6 +254,17 @@ class TranslationPdfSelectorTest {
         assertTrue(both.hasMono)
         assertEquals(TranslationFormat.DUAL, TranslationPdfSelector.classifyFilename("Paper-dual-mono.pdf").format)
         assertEquals(TranslationFormat.DUAL, TranslationPdfSelector.classifyFilename("Paper_zh-CN_mono_dual.pdf").format)
+        listOf(
+            "Paper-dual-mono_v2.pdf",
+            "Paper_dual_mono_copy.pdf",
+            "Paper-dual-mono (1).pdf"
+        ).forEach { name ->
+            assertEquals(
+                "a dual+mono sibling with a trailing suffix must stay DUAL: $name",
+                TranslationFormat.DUAL,
+                TranslationPdfSelector.classifyFilename(name).format
+            )
+        }
         val tagged = att("T", "Paper_zh-CN_dual_mono.pdf", tags = """["BabelDOC_translated"]""")
         val result = selected(listOf(tagged))
         assertEquals(TranslationFormat.DUAL, result.formats.single())

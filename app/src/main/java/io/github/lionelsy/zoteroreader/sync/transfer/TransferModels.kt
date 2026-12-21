@@ -56,9 +56,16 @@ data class TransferItemSnapshot(
     val failureMessage: String? = null,
     val retryable: Boolean = true,
     val batchId: String? = null,
+    /** Every batch this physical transfer also satisfies (a joined reader/batch item can be in several). */
+    val batchIds: Set<String> = emptySet(),
     /** Backoff/wait reason from the file manager, when one is published for this key. */
-    val waitReason: String? = null
-)
+    val waitReason: String? = null,
+    /** Remaining backoff/wait time for [waitReason], when one is published for this key. */
+    val waitRemainingMillis: Long = 0L
+) {
+    fun belongsToBatch(batchId: String): Boolean =
+        batchId in batchIds || this.batchId == batchId
+}
 
 data class TransferBatchSnapshot(
     val id: String,
@@ -77,6 +84,11 @@ data class TransferBatchSnapshot(
         get() = state == TransferBatchState.COMPLETED ||
             state == TransferBatchState.COMPLETED_WITH_FAILURES ||
             state == TransferBatchState.CANCELLED
+
+    /** User-visible completion notices are never posted for cancelled/maintenance batches. */
+    val shouldNotifyCompletion: Boolean
+        get() = state == TransferBatchState.COMPLETED ||
+            state == TransferBatchState.COMPLETED_WITH_FAILURES
 }
 
 data class TransferQueueSnapshot(
@@ -90,6 +102,10 @@ data class TransferQueueSnapshot(
 ) {
     val hasActiveWork: Boolean
         get() = activeCount > 0 || queuedCount > 0
+
+    /** Failed-only terminal work still needs an entry point to the queue for retry/clear. */
+    val hasVisibleEntry: Boolean
+        get() = hasActiveWork || failedCount > 0
     val totalCount: Int
         get() = items.count { it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING } +
             items.count {

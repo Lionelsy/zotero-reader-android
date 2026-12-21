@@ -94,7 +94,7 @@ class PdfTransferCoordinatorTest {
         )
         val second = coordinator.enqueue(
             attachment("A"),
-            kind = TransferKind.READER_OPEN,
+            kind = TransferKind.COLLECTION_PREFETCH,
             priority = TransferPriority.INTERACTIVE,
             resolver = { resolverCalls++; Result.success(File("/tmp/never.pdf")) }
         )
@@ -166,19 +166,23 @@ class PdfTransferCoordinatorTest {
         runCurrent()
         assertEquals(listOf("B0", "B1"), started)
 
+        val promotedGate = CompletableDeferred<Result<File>>()
+        var promotedResolverRan = false
         val promoted = coordinator.enqueue(
             attachment("B2"),
             TransferKind.READER_OPEN,
             priority = TransferPriority.INTERACTIVE,
-            resolver = { error("must reuse resolver") }
+            resolver = { promotedResolverRan = true; started += "B2"; promotedGate.await() }
         )
         assertEquals(queued.transferId, promoted.transferId)
         runCurrent()
+        assertTrue("promotion must replace the queued batch resolver", promotedResolverRan)
         assertEquals("promotion must pump the scheduler", listOf("B0", "B1", "B2"), started)
         val snapshot = coordinator.queue.value.items.first { it.attachmentKey == "B2" }
         assertEquals(TransferPriority.INTERACTIVE, snapshot.priority)
         assertEquals(TransferItemState.RUNNING, snapshot.state)
-        gates.forEach { it.complete(Result.success(File("/tmp/x.pdf"))) }
+        promotedGate.complete(Result.success(File("/tmp/b2.pdf")))
+        gates.take(2).forEach { it.complete(Result.success(File("/tmp/x.pdf"))) }
         runCurrent()
     }
 
@@ -249,29 +253,32 @@ class PdfTransferCoordinatorTest {
     }
 
     @Test
-    fun cancelAllAndAwaitCancelsQueuedAndRunningWithoutClearingFinishedHistoryUntilMaintenanceClears() = runTest {
-        val runningGate = CompletableDeferred<Result<File>>()
+    fun cancelAllAndAwaitCancelsQueuedAndRunningThenMaintenanceClearsHistory() = runTest {
         val coordinator = PdfTransferCoordinator(scope = backgroundScope)
-        val token = coordinator.beginMaintenance(TransferMaintenanceReason.CLEAR_ALL)
-        val first = coordinator.enqueue(attachment("A"), TransferKind.READER_OPEN, resolver = { runningGate.await() })
-        // Admission is refused while maintenance is active; enqueue before maintenance in this scenario.
-        assertTrue(first.result.isCompleted)
-        token.close()
-
-        val secondToken = coordinator.beginMaintenance(TransferMaintenanceReason.CLEAR_ALL)
-        val running = coordinator.enqueue(attachment("R"), TransferKind.TRANSLATION_BATCH, resolver = { CompletableDeferred<Result<File>>().await() })
-        // Enqueue was refused because maintenance was already active.
-        assertTrue(running.result.getCompleted().exceptionOrNull() is TransferMaintenanceException)
-        secondToken.close()
-
-        val done = coordinator.enqueue(attachment("D"), TransferKind.READER_OPEN, resolver = { Result.success(File("/tmp/d.pdf")) })
+        coordinator.createBatch("B", "Batch", TransferKind.TRANSLATION_BATCH)
+        val gates = List(3) { CompletableDeferred<Result<File>>() }
+        val handles = gates.mapIndexed { index, gate ->
+            coordinator.enqueue(
+                attachment("A$index"),
+                TransferKind.TRANSLATION_BATCH,
+                batchId = "B",
+                resolver = { gate.await() }
+            )
+        }
         runCurrent()
-        assertEquals(TransferItemState.SUCCEEDED, coordinator.queue.value.items.single().state)
+        assertEquals(2, coordinator.queue.value.activeCount)
+        assertEquals(1, coordinator.queue.value.queuedCount)
+
         val maintain = coordinator.beginMaintenance(TransferMaintenanceReason.CLEAR_ALL)
-        assertTrue(coordinator.cancelAllAndAwait())
+        val await = async { coordinator.cancelAllAndAwait(5_000L) }
+        runCurrent()
+        assertTrue(await.await())
+        handles.forEach {
+            assertTrue(it.result.getCompleted().exceptionOrNull() is DownloadCancelledException)
+        }
         maintain.close()
         assertTrue("maintenance clear removes queue entries", coordinator.queue.value.items.isEmpty())
-        assertTrue(done.result.isCompleted)
+        assertTrue(coordinator.queue.value.batches.isEmpty())
     }
 
     @Test
@@ -367,23 +374,199 @@ class PdfTransferCoordinatorTest {
     @Test
     fun failedRetryableItemCanBeRetriedAndClearFinishedRemovesTerminalRows() = runTest {
         val coordinator = PdfTransferCoordinator(scope = backgroundScope)
+        var shouldFail = true
         val handle = coordinator.enqueue(
             attachment("A"),
             TransferKind.TRANSLATION_BATCH,
             batchId = "B",
-            resolver = { Result.failure(IllegalStateException("temporary")) }
+            resolver = {
+                if (shouldFail) {
+                    Result.failure(IllegalStateException("temporary"))
+                } else {
+                    Result.success(File("/tmp/a.pdf"))
+                }
+            }
         )
         runCurrent()
         val failed = coordinator.queue.value.items.single()
         assertEquals(TransferItemState.FAILED, failed.state)
         assertTrue(failed.retryable)
+        shouldFail = false
         val retried = coordinator.retryItem(handle.transferId)!!
         assertEquals("A", retried.attachmentKey)
+        assertEquals("retry reuses the same logical row", handle.transferId, retried.transferId)
         runCurrent()
-        assertEquals(2, coordinator.queue.value.items.size)
+        assertEquals(1, coordinator.queue.value.items.size)
+        val batch = coordinator.queue.value.batches.single()
+        assertEquals(1, batch.totalCount)
+        assertEquals(1, batch.completedCount)
+        assertEquals(TransferBatchState.COMPLETED, batch.state)
         coordinator.clearFinished()
         assertTrue(coordinator.queue.value.items.isEmpty())
         assertTrue(coordinator.queue.value.batches.isEmpty())
+    }
+
+    @Test
+    fun cancelThenImmediateOpenStartsANewTransferInsteadOfJoiningTheCancelledOne() = runTest {
+        val firstGate = CompletableDeferred<Result<File>>()
+        val coordinator = PdfTransferCoordinator(scope = backgroundScope)
+        val first = coordinator.enqueue(attachment("A"), TransferKind.READER_OPEN, resolver = { firstGate.await() })
+        runCurrent()
+        assertTrue(coordinator.cancelItem(first.transferId))
+        val second = coordinator.enqueue(
+            attachment("A"),
+            TransferKind.READER_OPEN,
+            resolver = { Result.success(File("/tmp/fresh.pdf")) }
+        )
+        assertTrue("a new tap after cancel must not join the cancelled transfer", first.transferId != second.transferId)
+        runCurrent()
+        assertTrue(second.result.getCompleted().isSuccess)
+        assertTrue(first.result.getCompleted().exceptionOrNull() is DownloadCancelledException)
+    }
+
+    @Test
+    fun joinedReaderEntryCountsInTranslationBatchAndCompletesBatch() = runTest {
+        val readerGate = CompletableDeferred<Result<File>>()
+        val coordinator = PdfTransferCoordinator(scope = backgroundScope)
+        coordinator.createBatch("TR", "Translation", TransferKind.TRANSLATION_BATCH)
+        val reader = coordinator.enqueue(
+            attachment("A"),
+            TransferKind.READER_OPEN,
+            resolver = { readerGate.await() }
+        )
+        runCurrent()
+        var batchResolverRan = false
+        val joined = coordinator.enqueue(
+            attachment("A"),
+            TransferKind.TRANSLATION_BATCH,
+            priority = TransferPriority.USER_BATCH,
+            batchId = "TR",
+            resolver = { batchResolverRan = true; Result.success(File("/tmp/batch.pdf")) }
+        )
+        assertEquals(reader.transferId, joined.transferId)
+        assertFalse("the in-flight reader resolver keeps ownership", batchResolverRan)
+        val batchBefore = coordinator.queue.value.batches.single()
+        assertEquals(1, batchBefore.totalCount)
+        assertTrue(coordinator.queue.value.items.single().belongsToBatch("TR"))
+        readerGate.complete(Result.success(File("/tmp/reader.pdf")))
+        runCurrent()
+        assertEquals(joined.result.getCompleted().getOrNull()?.path, "/tmp/reader.pdf")
+        val batch = coordinator.queue.value.batches.single()
+        assertEquals(TransferBatchState.COMPLETED, batch.state)
+        assertEquals(1, batch.completedCount)
+    }
+
+    @Test
+    fun queuedBatchEntryUpgradesToInteractiveRedownloadSemantics() = runTest {
+        val coordinator = PdfTransferCoordinator(scope = backgroundScope)
+        // Fill both batch slots so the third batch item stays queued.
+        val gates = List(2) { CompletableDeferred<Result<File>>() }
+        gates.forEachIndexed { index, gate ->
+            coordinator.enqueue(
+                attachment("B$index"),
+                TransferKind.TRANSLATION_BATCH,
+                batchId = "B",
+                resolver = { gate.await() }
+            )
+        }
+        var prefetchRan = false
+        val queued = coordinator.enqueue(
+            attachment("K"),
+            TransferKind.TRANSLATION_BATCH,
+            batchId = "B",
+            resolver = { prefetchRan = true; Result.success(File("/tmp/stale.pdf")) }
+        )
+        runCurrent()
+        var redownloadRan = false
+        val redownload = coordinator.enqueue(
+            attachment("K"),
+            TransferKind.REDOWNLOAD,
+            priority = TransferPriority.INTERACTIVE,
+            redownload = true,
+            resolver = { redownloadRan = true; Result.success(File("/tmp/redownload.pdf")) }
+        )
+        assertEquals(queued.transferId, redownload.transferId)
+        gates.forEach { it.complete(Result.success(File("/tmp/other.pdf"))) }
+        runCurrent()
+        assertTrue("interactive semantics must replace the queued batch resolver", redownloadRan)
+        assertFalse(prefetchRan)
+        assertEquals("/tmp/redownload.pdf", redownload.result.getCompleted().getOrNull()?.path)
+    }
+
+    @Test
+    fun clearFinishedKeepsRowsOfAnActiveBatch() = runTest {
+        val coordinator = PdfTransferCoordinator(scope = backgroundScope)
+        coordinator.createBatch("B", "Batch", TransferKind.TRANSLATION_BATCH)
+        val gate = CompletableDeferred<Result<File>>()
+        coordinator.enqueue(
+            attachment("A"),
+            TransferKind.TRANSLATION_BATCH,
+            batchId = "B",
+            resolver = { Result.success(File("/tmp/a.pdf")) }
+        )
+        coordinator.enqueue(
+            attachment("B"),
+            TransferKind.TRANSLATION_BATCH,
+            batchId = "B",
+            resolver = { gate.await() }
+        )
+        runCurrent()
+        assertEquals(2, coordinator.queue.value.items.size)
+        assertTrue(coordinator.queue.value.items.any { it.state == TransferItemState.SUCCEEDED })
+        coordinator.clearFinished()
+        assertEquals("completed row of an active batch is not removed", 2, coordinator.queue.value.items.size)
+        assertEquals("completed row of an active batch stays countable", 2, coordinator.queue.value.batches.single().totalCount)
+        assertEquals(1, coordinator.queue.value.batches.single().completedCount)
+        gate.complete(Result.success(File("/tmp/b.pdf")))
+        runCurrent()
+        assertEquals(TransferBatchState.COMPLETED, coordinator.queue.value.batches.single().state)
+        coordinator.clearFinished()
+        assertTrue(coordinator.queue.value.items.isEmpty())
+        assertTrue(coordinator.queue.value.batches.isEmpty())
+    }
+
+    @Test
+    fun deferFinalizationReconcilesEvictedEntriesBeforePublishingTerminalState() = runTest {
+        val coordinator = PdfTransferCoordinator(scope = backgroundScope)
+        coordinator.createBatch(
+            batchId = "B",
+            label = "Batch",
+            kind = TransferKind.TRANSLATION_BATCH,
+            deferFinalization = true
+        )
+        coordinator.enqueue(
+            attachment("A"),
+            TransferKind.TRANSLATION_BATCH,
+            batchId = "B",
+            resolver = { Result.success(File("/tmp/a.pdf")) }
+        )
+        runCurrent()
+        assertEquals(TransferBatchState.RUNNING, coordinator.queue.value.batches.single().state)
+        coordinator.finalizeBatch("B", setOf("A"))
+        val item = coordinator.queue.value.items.single()
+        assertEquals(TransferItemState.SKIPPED, item.state)
+        assertFalse(item.retryable)
+        val batch = coordinator.queue.value.batches.single()
+        assertEquals(TransferBatchState.COMPLETED_WITH_FAILURES, batch.state)
+        assertEquals(1, batch.skippedCount)
+        assertEquals(0, batch.completedCount)
+    }
+
+    @Test
+    fun outOfOrderMaintenanceTokenCloseKeepsTheRemainingReasonsQueuePolicy() = runTest {
+        val coordinator = PdfTransferCoordinator(scope = backgroundScope)
+        coordinator.enqueue(
+            attachment("D"),
+            TransferKind.READER_OPEN,
+            resolver = { Result.success(File("/tmp/d.pdf")) }
+        )
+        runCurrent()
+        val clearAll = coordinator.beginMaintenance(TransferMaintenanceReason.CLEAR_ALL)
+        val remove = coordinator.beginMaintenance(TransferMaintenanceReason.REMOVE_ATTACHMENT)
+        clearAll.close()
+        coordinator.cancelAllAndAwait()
+        assertTrue("remaining REMOVE_ATTACHMENT token must not clear finished history", coordinator.queue.value.items.isNotEmpty())
+        remove.close()
     }
 
     @Test

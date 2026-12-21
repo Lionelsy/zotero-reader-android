@@ -103,6 +103,13 @@ class SyncController internal constructor(
         val sharedLease = maintenanceGate.tryAcquireShared()
             ?: return SyncStartResult.Maintenance
         synchronized(lock) {
+            // Maintenance may have taken the exclusive lease after tryAcquireShared but before this
+            // admission was registered. Refuse here so a wipe that already looked for `current`
+            // (and found none) cannot proceed while this run starts behind its back.
+            if (maintenanceGate.isExclusiveHeld) {
+                sharedLease.close()
+                return SyncStartResult.Maintenance
+            }
             // A cancelled job that has not completed yet still owns the database mutex; letting
             // a new run replace it would release the clear-all barrier before it truly stopped.
             if (current?.isCompleted == false) {
@@ -132,8 +139,11 @@ class SyncController internal constructor(
                     }
                 }
                 sharedLease.close()
-                foregroundTracker.endSync()
+                // Only the run that still owns `current` releases the shared foreground sync
+                // lease; an older completed run whose handler runs after a newer start must not
+                // clear the newer run's active state.
                 if (stillCurrent) {
+                    foregroundTracker.endSync()
                     val result = if (deferred.isCancelled) {
                         Result.failure(CancellationException("sync cancelled"))
                     } else {

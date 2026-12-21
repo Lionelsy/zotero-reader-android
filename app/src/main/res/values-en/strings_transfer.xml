@@ -11,17 +11,17 @@
     <string name="transfer_notification_pdf_line">PDF: %1$s / %2$s done, %3$s queued</string>
     <string name="transfer_notification_action_cancel_all">Cancel all</string>
     <string name="transfer_notification_completed_title">Downloads complete</string>
-    <string name="transfer_notification_completed_text">%1$s saved offline, %2$s failed</string>
+    <string name="transfer_notification_completed_text">%1$s saved offline, %2$s failed, %3$s skipped</string>
     <string name="transfer_system_timeout_notice">System time limit reached; downloads stopped and completed progress was kept</string>
 
     <string name="settings_translation_format_title">Translation PDF format priority</string>
-    <string name="settings_translation_format_subtitle">Format preference for translation batch downloads; can be changed temporarily in the confirm card</string>
     <string name="settings_translation_format_mono_first">Single-column first (recommended)</string>
     <string name="settings_translation_format_dual_first">Dual-language first</string>
     <string name="settings_translation_format_both">Download both</string>
 
     <!-- ===== In-app download queue ===== -->
     <string name="transfer_queue_bar_summary">Downloading %1$s/%2$s · %3$s queued</string>
+    <string name="transfer_queue_bar_failed_summary">%1$s failed · Tap to view or retry</string>
     <string name="transfer_queue_bar_action_cancel_all">Cancel all</string>
     <string name="transfer_queue_bar_action_open">Show download queue</string>
     <string name="transfer_queue_title">Download queue</string>

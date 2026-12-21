@@ -123,6 +123,8 @@ import io.github.lionelsy.zoteroreader.sync.MaintenanceGate
 import io.github.lionelsy.zoteroreader.sync.ClearAllDataOwner
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
 import io.github.lionelsy.zoteroreader.sync.SyncController
+import io.github.lionelsy.zoteroreader.sync.SyncStartResult
+import io.github.lionelsy.zoteroreader.sync.SyncTrigger
 import io.github.lionelsy.zoteroreader.sync.transfer.PdfTransferCoordinator
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferCancelReason
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferHandle
@@ -1981,6 +1983,7 @@ class MainViewModel(
         forgetStoppedWriters = { pointers.forgetStoppedWriters() },
         refusedMessage = { deps.strings[R.string.viewmodel_clear_start_refused] },
         inProgressMessage = { deps.strings[R.string.viewmodel_clearing_in_progress] },
+        maintenanceBusyMessage = { deps.strings[R.string.viewmodel_clear_aborted_maintenance] },
         bumpClearEpoch = {
             clearAllEpoch.incrementAndGet()
             // Clear-all also ends any in-flight OneDrive sign-in callback generation.
@@ -2997,7 +3000,7 @@ class MainViewModel(
     }
 
     fun toggleItemSelection(itemKey: String) {
-        if (_batchConfirmState.value != null) dismissBatchConfirm()
+        dismissBatchConfirm()
         pointers.listSelection.toggle(itemKey)
     }
 
@@ -3007,7 +3010,7 @@ class MainViewModel(
     }
 
     fun toggleSelectAllVisible(visibleItemKeys: Collection<String>) {
-        if (_batchConfirmState.value != null) dismissBatchConfirm()
+        dismissBatchConfirm()
         pointers.listSelection.toggleAllVisible(visibleItemKeys)
     }
 
@@ -3068,6 +3071,7 @@ class MainViewModel(
     fun launchConfigBackupAction(action: suspend () -> Unit) = configBackupActions.launch(action)
 
     fun openNote(note: NoteEntity, parentItemTitle: String?) {
+        dismissBatchConfirm()
         noteOpenSession.showDirect(note, parentItemTitle)
     }
 
@@ -3077,6 +3081,7 @@ class MainViewModel(
      * the previous load and discards its result, so rapid taps only open the last requested note.
      */
     fun openNoteByKey(noteKey: String, parentItemTitle: String?) {
+        dismissBatchConfirm()
         noteOpenSession.open(noteKey, parentItemTitle)
     }
 
@@ -4006,13 +4011,18 @@ class MainViewModel(
 
     fun removeAttachmentCache(attachment: AttachmentEntity) {
         if (rejectWhileBusy()) return
-        viewModelScope.launch(safeCoroutineHandler) {
+        val startedEpoch = libraryEpoch()
+        launchClearableWriter(
+            name = "remove-attachment-cache:${attachment.key}",
+            attachmentKey = attachment.key
+        ) {
             // Key-level maintenance rejects and cancels this attachment's queued/running transfers
             // and closes the file-service per-key gate before PdfCacheManager deletes anything.
             val coordinator = if (deferredRuntime) boundTransferCoordinator else null
             val token = coordinator?.beginKeyMaintenance(attachment.key)
             try {
                 val removed = pdfCache.removeAttachmentCache(attachment.key)
+                if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
                 if (removed) {
                     emitSnackbar(deps.strings[R.string.viewmodel_pdf_cache_removed])
                 } else {
@@ -4021,8 +4031,10 @@ class MainViewModel(
             } finally {
                 token?.close()
             }
-            refreshCacheStats()
-            refreshOfflineTruth()
+            if (!isStaleClearEpoch(startedEpoch)) {
+                refreshCacheStats()
+                refreshOfflineTruth()
+            }
         }
     }
 
@@ -4185,8 +4197,8 @@ class MainViewModel(
             emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
             return
         }
+        dismissBatchConfirm()
         val requestId = ++batchConfirmToken
-        batchConfirmDebounceJob?.cancel()
         val startedEpoch = libraryEpoch()
         val sourceLabel = deps.strings.format(R.string.transfer_batch_label_selected, keys.size.toString())
         startBatchPlanning(
@@ -4205,8 +4217,8 @@ class MainViewModel(
         collectionKey: String,
         collectionName: String
     ) {
+        dismissBatchConfirm()
         val requestId = ++batchConfirmToken
-        batchConfirmDebounceJob?.cancel()
         val startedEpoch = libraryEpoch()
         startBatchPlanning(
             requestId = requestId,
@@ -4415,6 +4427,7 @@ class MainViewModel(
     fun confirmBatchDownload() {
         if (rejectWhileBusy()) return
         val state = _batchConfirmState.value ?: return
+        if (state.requestId != batchConfirmToken) return
         if (!state.canStart) return
         val request = batchConfirmRequest ?: return
         val service = pdfCache as? TranslationBatchPrefetchService ?: return
@@ -4434,6 +4447,7 @@ class MainViewModel(
             batchLabel = state.sourceLabel,
             localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
             protectedAttachmentKey = _pdfSession.value?.activeAttachment?.key,
+            protectedAttachmentKeyProvider = { _pdfSession.value?.activeAttachment?.key },
             maxNewCacheBytes = state.plan.downloadBudgetBytes,
             selectedPaperCount = state.plan.selectedPaperCount,
             noTranslationPapers = state.plan.papersWithoutTranslation,
@@ -4766,8 +4780,14 @@ class MainViewModel(
         launchClearableWriter(name = "zotero-key-validation") {
             // Step 1 only asks Zotero whose Key this is; it writes nothing. The repository persists
             // a Key inside the save call (a clear joins this writer before wiping, so the Key
-            // is deleted even if a result is discarded), never during the check.
-            keyChange.verifyAndSave(key, startedEpoch)
+            // is deleted even if a result is discarded), never during the check. Auto-sync must
+            // not start while the account key is being validated/saved.
+            val releaseKeyMaintenance = application.beginAuxiliaryMaintenance()
+            try {
+                keyChange.verifyAndSave(key, startedEpoch)
+            } finally {
+                releaseKeyMaintenance()
+            }
         }
     }
 
@@ -4839,10 +4859,6 @@ class MainViewModel(
                 ZoteroKeyValidationUiState.Error(deps.strings[R.string.viewmodel_zotero_key_switch_blocked_sync])
             return
         }
-        // A confirmed account switch begins a new Zotero library generation before the operation
-        // captures its own token, so old-account callbacks become stale while this save stays valid.
-        zoteroAccountEpoch.incrementAndGet()
-        val startedEpoch = libraryEpoch()
         launchClearableWriter(name = "zotero-key-save") {
             val coordinator = if (deferredRuntime) boundTransferCoordinator else null
             val gate = if (deferredRuntime) boundMaintenanceGate else null
@@ -4853,6 +4869,10 @@ class MainViewModel(
                 )
                 return@launchClearableWriter
             }
+            // A confirmed account switch begins a new Zotero library generation only once the
+            // maintenance lease is actually held, so a refused switch leaves old callbacks intact.
+            zoteroAccountEpoch.incrementAndGet()
+            val startedEpoch = libraryEpoch()
             var token: TransferMaintenanceToken? = null
             val currentJob = coroutineContext[Job]
             try {
@@ -4903,7 +4923,17 @@ class MainViewModel(
         // Capture the pre-run timestamp: `syncState` is a Room flow and may not have re-emitted
         // the completed row by the time the success snackbar is built.
         val hasSyncedBefore = (syncState.value?.lastSyncTimestamp ?: 0L) > 0L
-        val deferred = syncController.start(forceFullSync = forceFullSync) ?: return
+        val deferred = when (
+            val started = syncController.start(forceFullSync, SyncTrigger.MANUAL)
+        ) {
+            is SyncStartResult.Started -> started.job
+            SyncStartResult.Maintenance -> {
+                emitSnackbar(deps.strings[R.string.viewmodel_maintenance_in_progress])
+                return
+            }
+            SyncStartResult.AlreadyRunning,
+            SyncStartResult.AutoFullSyncNotAllowed -> return
+        }
         // Record the requested mode only once the controller accepted the run: a blocked or
         // duplicate attempt never becomes the "failed operation" a retry should replay.
         lastRequestedFullSync = forceFullSync
@@ -5237,8 +5267,8 @@ class MainViewModel(
         val switchingAccount = plan.switchesZoteroAccount
         val coordinator = if (deferredRuntime) boundTransferCoordinator else null
         val gate = if (deferredRuntime) boundMaintenanceGate else null
-        val lease = if (switchingAccount && gate != null) gate.tryAcquireExclusive() else null
-        if (switchingAccount && gate != null && lease == null) {
+        val lease = if (gate != null) gate.tryAcquireExclusive() else null
+        if (gate != null && lease == null) {
             return Result.failure(IllegalStateException(deps.strings[R.string.viewmodel_maintenance_in_progress]))
         }
         if (switchingAccount) zoteroAccountEpoch.incrementAndGet()
@@ -5251,10 +5281,15 @@ class MainViewModel(
         if (callerJob != null) clearableWriters.track("config-backup-import", callerJob)
         var token: TransferMaintenanceToken? = null
         try {
-            if (switchingAccount && coordinator != null) {
+            if (coordinator != null) {
                 // No withSyncLock/syncMutex is held here: the maintenance lease is acquired first
-                // so lock order stays MaintenanceGate -> writers -> sync lock.
-                token = coordinator.beginMaintenance(TransferMaintenanceReason.ACCOUNT_SWITCH)
+                // so lock order stays MaintenanceGate -> writers -> sync lock. Every import can
+                // restore OneDrive credentials and cache limits, so even a non-switch import stops
+                // and excludes concurrent sync/PDF transfers for its whole window.
+                token = coordinator.beginMaintenance(
+                    if (switchingAccount) TransferMaintenanceReason.ACCOUNT_SWITCH
+                    else TransferMaintenanceReason.CONFIG_BACKUP
+                )
                 if (!coordinator.cancelAllAndAwait()) {
                     SafeCrashRecorder.recordNonFatal(
                         "config_import_transfer_timeout",

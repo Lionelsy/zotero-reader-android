@@ -11,17 +11,17 @@
     <string name="transfer_notification_pdf_line">PDF：已完成 %1$s / %2$s，排队 %3$s</string>
     <string name="transfer_notification_action_cancel_all">全部取消</string>
     <string name="transfer_notification_completed_title">下载完成</string>
-    <string name="transfer_notification_completed_text">%1$s 个已离线，%2$s 个失败</string>
+    <string name="transfer_notification_completed_text">%1$s 个已离线，%2$s 个失败，%3$s 个已跳过</string>
     <string name="transfer_system_timeout_notice">系统时限已到，下载已停止；已完成的进度会保留</string>
 
     <string name="settings_translation_format_title">翻译版 PDF 下载优先级</string>
-    <string name="settings_translation_format_subtitle">批量下载翻译版时的格式偏好；确认卡中可临时切换</string>
     <string name="settings_translation_format_mono_first">单栏优先（推荐）</string>
     <string name="settings_translation_format_dual_first">双语对照优先</string>
     <string name="settings_translation_format_both">两者都下载</string>
 
     <!-- ===== In-app download queue ===== -->
     <string name="transfer_queue_bar_summary">下载中 %1$s/%2$s · %3$s 排队</string>
+    <string name="transfer_queue_bar_failed_summary">%1$s 个下载失败 · 点按查看或重试</string>
     <string name="transfer_queue_bar_action_cancel_all">取消全部</string>
     <string name="transfer_queue_bar_action_open">查看下载队列</string>
     <string name="transfer_queue_title">下载队列</string>

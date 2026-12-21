@@ -35,10 +35,12 @@ internal fun startClearAllOnProcessStart(
     scope: CoroutineScope,
     pending: ClearAllPendingMarker,
     wipe: suspend (stopWriters: suspend () -> Unit) -> ClearAllWipeOutcome,
-    onUnexpectedFailure: (Throwable) -> Unit = {}
+    onUnexpectedFailure: (Throwable) -> Unit = {},
+    acquireStartLease: () -> (() -> Unit)? = { {} }
 ): ClearAllDataController = ClearAllDataController(
     scope = scope,
     pending = pending,
     wipe = wipe,
-    onUnexpectedFailure = onUnexpectedFailure
+    onUnexpectedFailure = onUnexpectedFailure,
+    acquireStartLease = acquireStartLease
 )

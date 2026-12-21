@@ -96,6 +96,8 @@ data class TranslationBatchExecutionRequest(
     val batchLabel: String? = null,
     val localOnly: Boolean = false,
     val protectedAttachmentKey: String? = null,
+    /** Resolves the reader's current attachment key again at final eviction time. */
+    val protectedAttachmentKeyProvider: (() -> String?)? = null,
     val maxNewCacheBytes: Long? = null,
     val selectedPaperCount: Int = targets.map { it.itemKey }.distinct().size,
     val noTranslationPapers: Int = 0,

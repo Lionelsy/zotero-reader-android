@@ -1983,13 +1983,7 @@ fun SettingsScreen(
                             subtitle = stringResource(R.string.settings_auto_sync_description),
                             checked = settings.autoSyncEnabled,
                             onCheckedChange = { enabled ->
-                                if (onToggleAutoSync != null) {
-                                    onToggleAutoSync(enabled)
-                                } else {
-                                    runCatching {
-                                        (context.applicationContext as? ZoteroOdApplication)?.prefs?.autoSyncEnabled = enabled
-                                    }
-                                }
+                                onToggleAutoSync?.invoke(enabled)
                             },
                             enabled = !busy
                         )

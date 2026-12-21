@@ -263,7 +263,7 @@ class SyncForegroundService : Service() {
          * in the foreground the app shows its own summary instead.
          */
         @android.annotation.SuppressLint("MissingPermission")
-        fun notifyBatchCompleted(context: Context, completed: Int, failed: Int) {
+        fun notifyBatchCompleted(context: Context, completed: Int, failed: Int, skipped: Int = 0) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(
                     context,
@@ -283,7 +283,8 @@ class SyncForegroundService : Service() {
                     strings.format(
                         R.string.transfer_notification_completed_text,
                         completed.toString(),
-                        failed.toString()
+                        failed.toString(),
+                        skipped.toString()
                     )
                 )
                 .setPriority(NotificationCompat.PRIORITY_LOW)

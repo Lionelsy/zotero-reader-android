@@ -203,6 +203,25 @@ class StartupBatchSeedTest {
     }
 
     @Test
+    fun clearTransientSignOutAndZoteroCredentialClearAllBumpTheStartupSeedRevision() {
+        val store = seededStore()
+        val prefs = AppPreferences.createForTesting(secretStore = store, strings = strings)
+        val initial = prefs.oneDriveStartupSeedIfCurrent()
+        prefs.clearTransientPkceState()
+        val afterTransient = prefs.oneDriveStartupSeedIfCurrent()
+        assertTrue(afterTransient.credentialRevision > initial.credentialRevision)
+        prefs.signOutOneDriveSession()
+        val afterSignOut = prefs.oneDriveStartupSeedIfCurrent()
+        assertTrue(afterSignOut.credentialRevision > afterTransient.credentialRevision)
+        assertFalse(afterSignOut.account.isSignedIn)
+        prefs.zoteroApiKey = "another-key"
+        val beforeRemoval = prefs.oneDriveStartupSeedIfCurrent()
+        prefs.clearZoteroCredentials()
+        val afterRemoval = prefs.oneDriveStartupSeedIfCurrent()
+        assertTrue(afterRemoval.credentialRevision > beforeRemoval.credentialRevision)
+    }
+
+    @Test
     fun resilientBatchKeepsPendingWritesAndFallsBackForNonBatchDelegates() {
         val delegate = object : SecretStore {
             override val strings = this@StartupBatchSeedTest.strings

@@ -1348,7 +1348,7 @@ class AppPreferences internal constructor(
         // without this Settings would keep showing the encrypted store as in use. Registered only
         // after [_settingsFlow] exists: a downgrade while the first snapshot is being read is
         // already reflected in that snapshot, which is built after the reads.
-        (activeSecretStore as? ResilientSecretStore)?.onDowngradedToMemory = ::emitSnapshot
+        (activeSecretStore as? ResilientSecretStore)?.onDowngradedToMemory = ::onSecretStoreDowngraded
     }
 
     // -------------------------------------------------------------------------
@@ -1902,6 +1902,18 @@ class AppPreferences internal constructor(
 
     private fun emitSnapshot() {
         _settingsFlow.value = readSnapshot()
+    }
+
+    /**
+     * A runtime downgrade happens while [ResilientSecretStore] still holds its own monitor. Taking
+     * [secretStateLock] here would invert the normal secretStateLock -> resilient-lock order and
+     * can deadlock with a concurrent secret mutation. Publish the downgraded snapshot by re-entering
+     * the same monitor on this thread instead; also move the revision so cached startup/auth seeds
+     * cannot keep describing the pre-downgrade session.
+     */
+    private fun onSecretStoreDowngraded() {
+        secretRevisionCounter.incrementAndGet()
+        _settingsFlow.value = readSnapshot(readSecretBatchLocked(STARTUP_SECRET_BATCH))
     }
 
     private fun migrateLegacyAccountEmail() {

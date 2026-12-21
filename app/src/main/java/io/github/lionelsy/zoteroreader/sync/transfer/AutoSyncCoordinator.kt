@@ -25,6 +25,7 @@ class AutoSyncCoordinator(
     private val syncController: SyncController,
     private val maintenanceGate: MaintenanceGate,
     private val clearAllRunning: () -> Boolean,
+    private val otherMaintenanceActive: () -> Boolean = { false },
     private val loadSyncState: suspend () -> SyncStateEntity?,
     private val now: () -> Long = { System.currentTimeMillis() },
     private val debounceMillis: Long = 750L,
@@ -70,7 +71,9 @@ class AutoSyncCoordinator(
                 lastAttemptAt = prefs.autoSyncLastAttemptAt,
                 failureStreak = prefs.autoSyncFailureStreak,
                 nowMillis = now(),
-                maintenanceActive = maintenanceGate.isExclusiveHeld || clearAllRunning(),
+                maintenanceActive = maintenanceGate.isExclusiveHeld ||
+                    clearAllRunning() ||
+                    otherMaintenanceActive(),
                 syncRunning = syncController.isRunning
             )
         }

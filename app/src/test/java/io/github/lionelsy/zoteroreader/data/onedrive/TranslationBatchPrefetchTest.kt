@@ -561,6 +561,249 @@ class TranslationBatchPrefetchTest {
     }
 
     @Test
+    fun coordinatorBatchReusesRunningReaderTransferAndCountsItInReportAndQueue() = runTest {
+        val cacheDir = tempFolder.newFolder("cache")
+        val mirrorDir = tempFolder.newFolder("mirror")
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val metadata = FakeAttachmentCacheMetadataStore()
+        val service = FakeTranslationService(cacheDir, mirrorDir, metadata)
+        val coordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            fileServiceProvider = { service }
+        )
+        val manager = manager(
+            cacheDir, mirrorDir, prefs, metadata, service,
+            StandardTestDispatcher(testScheduler), coordinator
+        )
+        val a = attachment("TRAN0251", "A_zh-CN_mono.pdf")
+        val readerGate = CompletableDeferred<Unit>()
+        service.gates["TRAN0251"] = readerGate
+        val reader = coordinator.enqueue(
+            a,
+            io.github.lionelsy.zoteroreader.sync.transfer.TransferKind.READER_OPEN,
+            resolver = { readerGate.await(); service.ensureCachedAttachment(a) }
+        )
+        runCurrent()
+        val deferred = async {
+            manager.prefetchTranslationBatch(
+                TranslationBatchExecutionRequest(
+                    targets = listOf(target(a)),
+                    batchId = "batch-joined"
+                ),
+                onProgress = { _, _, _ -> }
+            )
+        }
+        runCurrent()
+        readerGate.complete(Unit)
+        runCurrent()
+        val report = deferred.await().getOrThrow()
+        assertEquals(1, report.plannedFileCount)
+        assertEquals(1, report.retainedCache)
+        assertEquals(0, report.failed)
+        assertEquals(1, report.succeededPapers)
+        val item = coordinator.queue.value.items.single()
+        assertEquals(reader.transferId, item.id)
+        assertTrue(item.belongsToBatch("batch-joined"))
+        val batch = coordinator.queue.value.batches.single()
+        assertEquals(TransferBatchState.COMPLETED, batch.state)
+        assertEquals(1, batch.completedCount)
+        assertEquals(1, batch.totalCount)
+    }
+
+    @Test
+    fun coordinatorBatchEvictionIsReconciledIntoQueueStateAndNotificationCounts() = runTest {
+        val cacheDir = tempFolder.newFolder("cache")
+        val mirrorDir = tempFolder.newFolder("mirror")
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val metadata = FakeAttachmentCacheMetadataStore()
+        val service = FakeTranslationService(cacheDir, mirrorDir, metadata)
+        val coordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            fileServiceProvider = { service }
+        )
+        val manager = manager(
+            cacheDir, mirrorDir, prefs, metadata, service,
+            StandardTestDispatcher(testScheduler), coordinator
+        ).apply { cacheLimitProvider = { 10L } }
+        val a = attachment("TRAN0261", "A_zh-CN_mono.pdf", size = 100L)
+        val deferred = async {
+            manager.prefetchTranslationBatch(
+                TranslationBatchExecutionRequest(
+                    targets = listOf(target(a)),
+                    batchId = "batch-evict"
+                ),
+                onProgress = { _, _, _ -> }
+            )
+        }
+        runCurrent()
+        val report = deferred.await().getOrThrow()
+        assertEquals(1, report.evicted)
+        assertEquals(0, report.retainedCache)
+        val item = coordinator.queue.value.items.single()
+        assertEquals("an evicted file must not stay SUCCEEDED in the queue", TransferItemState.SKIPPED, item.state)
+        val batch = coordinator.queue.value.batches.single()
+        assertEquals(TransferBatchState.COMPLETED_WITH_FAILURES, batch.state)
+        assertEquals(1, batch.skippedCount)
+        assertEquals(0, batch.completedCount)
+        assertTrue(batch.shouldNotifyCompletion)
+    }
+
+    @Test
+    fun coordinatorAllFailedBatchPreservesAuthFailureOverLaterSourceSkips() = runTest {
+        val cacheDir = tempFolder.newFolder("cache")
+        val mirrorDir = tempFolder.newFolder("mirror")
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val metadata = FakeAttachmentCacheMetadataStore()
+        val service = FakeTranslationService(cacheDir, mirrorDir, metadata)
+        service.failures["TRAN0271"] = OneDriveAuthException("expired")
+        service.failures["TRAN0272"] = IllegalStateException("other")
+        val coordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            fileServiceProvider = { service }
+        )
+        val manager = manager(
+            cacheDir, mirrorDir, prefs, metadata, service,
+            StandardTestDispatcher(testScheduler), coordinator
+        )
+        val a = attachment("TRAN0271", "A_zh-CN_mono.pdf")
+        val b = attachment("TRAN0272", "B_zh-CN_mono.pdf")
+        val c = attachment("TRAN0273", "C_zh-CN_mono.pdf")
+        val deferred = async {
+            manager.prefetchTranslationBatch(
+                TranslationBatchExecutionRequest(
+                    targets = listOf(target(a), target(b), target(c)),
+                    batchId = "batch-auth"
+                ),
+                onProgress = { _, _, _ -> }
+            )
+        }
+        runCurrent()
+        val result = deferred.await()
+        assertTrue(result.isFailure)
+        assertTrue(
+            "the auth error must drive the settings action instead of a generic wrapper",
+            result.exceptionOrNull() is OneDriveAuthException
+        )
+    }
+
+    @Test
+    fun directLocalOnlyMissingMirrorIsSkippedUnavailableNotFailed() = runTest {
+        val cacheDir = tempFolder.newFolder("cache")
+        val mirrorDir = tempFolder.newFolder("mirror")
+        val prefs = AppPreferences.createForTesting(strings = strings).apply {
+            localStorageMirrorPath = "content://tree/test"
+        }
+        val metadata = FakeAttachmentCacheMetadataStore()
+        val service = FakeTranslationService(cacheDir, mirrorDir, metadata)
+        val a = attachment("TRAN0281", "A_zh-CN_mono.pdf")
+        service.failures["TRAN0281"] = LocalMirrorAttachmentMissingException("content://tree/test", strings)
+        val manager = manager(
+            cacheDir, mirrorDir, prefs, metadata, service,
+            StandardTestDispatcher(testScheduler)
+        )
+        val report = manager.prefetchTranslationBatch(
+            TranslationBatchExecutionRequest(
+                targets = listOf(target(a)),
+                localOnly = true
+            ),
+            onProgress = { _, _, _ -> }
+        ).getOrThrow()
+        assertEquals(1, report.skippedUnavailable)
+        assertEquals(0, report.failed)
+    }
+
+    @Test
+    fun cancellingCoordinatorBackedPrefetchCancelsQueueBatchAndBecomesIdle() = runTest {
+        val cacheDir = tempFolder.newFolder("cache")
+        val mirrorDir = tempFolder.newFolder("mirror")
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val metadata = FakeAttachmentCacheMetadataStore()
+        val service = FakeTranslationService(cacheDir, mirrorDir, metadata)
+        val gate = CompletableDeferred<Unit>()
+        service.gates["TRAN0291"] = gate
+        val coordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            fileServiceProvider = { service }
+        )
+        val manager = manager(
+            cacheDir, mirrorDir, prefs, metadata, service,
+            StandardTestDispatcher(testScheduler), coordinator
+        )
+        val a = attachment("TRAN0291", "A_zh-CN_mono.pdf")
+        val deferred = async {
+            manager.prefetchTranslationBatch(
+                TranslationBatchExecutionRequest(
+                    targets = listOf(target(a)),
+                    batchId = "batch-job-cancel"
+                ),
+                onProgress = { _, _, _ -> }
+            )
+        }
+        runCurrent()
+        assertTrue(coordinator.queue.value.hasActiveWork)
+        val cancel = async { manager.cancelAllPrefetchesAndAwait(1_000L) }
+        runCurrent()
+        assertTrue(cancel.await())
+        assertTrue(deferred.isCancelled)
+        assertTrue(manager.awaitPrefetchIdle(50L))
+        assertTrue("cancelled prefetch must not leave coordinator work running", !coordinator.queue.value.hasActiveWork)
+        assertEquals(TransferBatchState.CANCELLED, coordinator.queue.value.batches.single().state)
+    }
+
+    @Test
+    fun directCacheRemovalCancelsQueuedCoordinatorRowsForKey() = runTest {
+        val cacheDir = tempFolder.newFolder("cache")
+        val mirrorDir = tempFolder.newFolder("mirror")
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val metadata = FakeAttachmentCacheMetadataStore()
+        val service = FakeTranslationService(cacheDir, mirrorDir, metadata)
+        val coordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            fileServiceProvider = { service }
+        )
+        val manager = manager(
+            cacheDir, mirrorDir, prefs, metadata, service,
+            StandardTestDispatcher(testScheduler), coordinator
+        )
+        coordinator.createBatch("B", "Batch", io.github.lionelsy.zoteroreader.sync.transfer.TransferKind.TRANSLATION_BATCH)
+        val gates = List(2) { CompletableDeferred<Unit>() }
+        gates.forEachIndexed { index, gate ->
+            coordinator.enqueue(
+                attachment("SLOT$index", "Slot$index.pdf"),
+                io.github.lionelsy.zoteroreader.sync.transfer.TransferKind.TRANSLATION_BATCH,
+                batchId = "B",
+                resolver = { gate.await(); Result.success(File(mirrorDir, "slot$index.pdf")) }
+            )
+        }
+        var queuedResolverCalls = 0
+        val target = attachment("TRAN0301", "Target_zh-CN_mono.pdf")
+        val queued = coordinator.enqueue(
+            target,
+            io.github.lionelsy.zoteroreader.sync.transfer.TransferKind.TRANSLATION_BATCH,
+            batchId = "B",
+            resolver = {
+                queuedResolverCalls++
+                Result.success(File(mirrorDir, target.filename))
+            }
+        )
+        runCurrent()
+        assertEquals(TransferItemState.QUEUED, coordinator.queue.value.items.first { it.attachmentKey == target.key }.state)
+        manager.removeAttachmentCache(target.key)
+        runCurrent()
+        assertTrue(
+            "direct manager removal must cancel the coordinator row for the key",
+            queued.result.getCompleted().exceptionOrNull() is DownloadCancelledException
+        )
+        assertEquals(
+            TransferItemState.CANCELLED,
+            coordinator.queue.value.items.first { it.attachmentKey == target.key }.state
+        )
+        gates.forEach { it.complete(Unit) }
+        runCurrent()
+        assertEquals("cancelled key must not be downloaded after key maintenance closes", 0, queuedResolverCalls)
+    }
+
+    @Test
     fun translationBatchIsRegisteredInActivePrefetchesAndCanBeCancelledByAWipe() = runTest {
         val cacheDir = tempFolder.newFolder("cache")
         val mirrorDir = tempFolder.newFolder("mirror")

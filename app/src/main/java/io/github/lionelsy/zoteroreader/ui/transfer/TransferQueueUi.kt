@@ -38,19 +38,36 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import io.github.lionelsy.zoteroreader.R
-import io.github.lionelsy.zoteroreader.domain.SyncProgress
+import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitReason
+import io.github.lionelsy.zoteroreader.data.onedrive.formatDownloadWaitLabel
+import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferBatchSnapshot
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemSnapshot
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferKind
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferQueueSnapshot
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
+import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 
 /**
  * Slim bottom queue bar shown while PDF transfers are queued or running. "Cancel all" cancels
  * only PDF transfers; it never touches an in-progress sync.
  */
+internal fun localizedTransferWaitReason(
+    reason: String?,
+    remainingMillis: Long,
+    strings: AppStrings
+): String? {
+    if (reason.isNullOrBlank()) return null
+    val parsed = DownloadWaitReason.entries.firstOrNull { it.name == reason } ?: return reason
+    return if (parsed == DownloadWaitReason.QUEUED) {
+        parsed.label(strings)
+    } else {
+        formatDownloadWaitLabel(parsed, remainingMillis, strings)
+    }
+}
+
 @Composable
 fun TransferQueueBar(
     snapshot: TransferQueueSnapshot,
@@ -58,7 +75,7 @@ fun TransferQueueBar(
     onCancelAll: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (!snapshot.hasActiveWork) return
+    if (!snapshot.hasVisibleEntry) return
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val running = snapshot.activeCount
@@ -88,12 +105,19 @@ fun TransferQueueBar(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = stringResource(
-                        R.string.transfer_queue_bar_summary,
-                        running,
-                        total,
-                        queued
-                    ),
+                    text = if (snapshot.hasActiveWork) {
+                        stringResource(
+                            R.string.transfer_queue_bar_summary,
+                            running,
+                            total,
+                            queued
+                        )
+                    } else {
+                        stringResource(
+                            R.string.transfer_queue_bar_failed_summary,
+                            snapshot.failedCount
+                        )
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurface,
                     maxLines = 2,
@@ -107,11 +131,13 @@ fun TransferQueueBar(
                         )
                         .padding(vertical = 12.dp)
                 )
-                TextButton(
-                    onClick = onCancelAll,
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Text(stringResource(R.string.transfer_queue_bar_action_cancel_all))
+                if (snapshot.hasActiveWork) {
+                    TextButton(
+                        onClick = onCancelAll,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text(stringResource(R.string.transfer_queue_bar_action_cancel_all))
+                    }
                 }
             }
         }
@@ -176,12 +202,12 @@ fun TransferQueueSheet(
                     modifier = Modifier.padding(vertical = 16.dp)
                 )
             }
-            val batchItems = snapshot.items.filter { it.batchId != null }
-            val singleItems = snapshot.items.filter { it.batchId == null }
+            val batchItems = snapshot.items.filter { it.batchIds.isNotEmpty() || it.batchId != null }
+            val singleItems = snapshot.items.filter { it.batchIds.isEmpty() && it.batchId == null }
             if (batchItems.isNotEmpty()) {
                 QueueSectionTitle(stringResource(R.string.transfer_queue_batches_title))
                 snapshot.batches.forEach { batch ->
-                    val items = batchItems.filter { it.batchId == batch.id }
+                    val items = batchItems.filter { it.belongsToBatch(batch.id) }
                     if (items.isNotEmpty()) {
                         BatchQueueHeader(
                             batch = batch,
@@ -336,9 +362,14 @@ private fun QueueItemRow(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    item.waitReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                    val strings = rememberAppStrings()
+                    localizedTransferWaitReason(
+                        reason = item.waitReason,
+                        remainingMillis = item.waitRemainingMillis,
+                        strings = strings
+                    )?.let { waitText ->
                         Text(
-                            text = stringResource(R.string.transfer_item_waiting, reason),
+                            text = stringResource(R.string.transfer_item_waiting, waitText),
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.onSurfaceVariant,
                             maxLines = 2,

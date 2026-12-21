@@ -75,17 +75,17 @@ class PdfTransferCoordinator(
         val id: String,
         val attachment: AttachmentEntity,
         val displayName: String,
-        val kind: TransferKind,
+        var kind: TransferKind,
         var priority: TransferPriority,
-        val batchId: String?,
-        val redownload: Boolean,
-        val resolver: (suspend () -> Result<File>)?,
-        val epoch: Long,
-        val lease: MaintenanceGate.Lease?
+        var batchId: String?,
+        val batchIds: MutableSet<String>,
+        var redownload: Boolean,
+        var resolver: (suspend () -> Result<File>)?,
+        var epoch: Long,
+        var lease: MaintenanceGate.Lease?
     ) {
-        val result = CompletableDeferred<Result<File>>()
+        var result = CompletableDeferred<Result<File>>()
         val completed = AtomicBoolean(false)
-        val leaseClosed = AtomicBoolean(false)
         var state: TransferItemState = TransferItemState.QUEUED
         var job: Job? = null
         var bytesDownloaded: Long = 0L
@@ -94,6 +94,9 @@ class PdfTransferCoordinator(
         var retryable: Boolean = true
         var cancelReason: TransferCancelReason? = null
         var waitReason: String? = null
+        var waitRemainingMillis: Long = 0L
+        /** When non-null this queued entry starts only after the referenced running entry settles. */
+        var dependsOn: String? = null
     }
 
     private data class BatchRecord(
@@ -101,7 +104,10 @@ class PdfTransferCoordinator(
         val label: String,
         val kind: TransferKind,
         val policySummary: String? = null,
-        var cancelRequested: Boolean = false
+        var cancelRequested: Boolean = false,
+        /** True while a batch owner will reconcile final eviction states before publication. */
+        val deferFinalization: Boolean = false,
+        var finalized: Boolean = true
     )
 
     private val lock = Any()
@@ -112,7 +118,8 @@ class PdfTransferCoordinator(
     private val noticeIds = AtomicLong(0L)
 
     private var maintenanceDepth = 0
-    private var maintenanceReasons = mutableListOf<TransferMaintenanceReason>()
+    private val maintenanceTokens = mutableListOf<Pair<Long, TransferMaintenanceReason>>()
+    private val maintenanceTokenIds = AtomicLong(0L)
     private var maintenanceEpoch = 0L
     private val keyMaintenanceDepth = HashMap<String, Int>()
     private var transferLeaseRegistered = false
@@ -132,11 +139,19 @@ class PdfTransferCoordinator(
         batchId: String,
         label: String,
         kind: TransferKind,
-        policySummary: String? = null
+        policySummary: String? = null,
+        deferFinalization: Boolean = false
     ) {
         synchronized(lock) {
             if (!batches.containsKey(batchId)) {
-                batches[batchId] = BatchRecord(batchId, label, kind, policySummary)
+                batches[batchId] = BatchRecord(
+                    id = batchId,
+                    label = label,
+                    kind = kind,
+                    policySummary = policySummary,
+                    deferFinalization = deferFinalization,
+                    finalized = !deferFinalization
+                )
                 publishLocked()
             }
         }
@@ -180,26 +195,95 @@ class PdfTransferCoordinator(
                 )
                 return@synchronized
             }
+            // A running entry whose cancellation has been requested is no longer joinable: a tap
+            // right after cancel must start a fresh transfer rather than inherit the cancelled one.
             val existing = entries.values.firstOrNull {
                 it.attachment.key == normalizedKey &&
-                    (it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING)
+                    (it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING) &&
+                    it.cancelReason == null
             }
             if (existing != null) {
                 leaseToClose = sharedLease
+                val interactiveConflict = when {
+                    // Redownload/reader-open semantics must not be swallowed by a batch/prefetch
+                    // resolver that may return a cached or non-primary copy.
+                    existing.redownload != redownload -> true
+                    kind == TransferKind.REDOWNLOAD || kind == TransferKind.READER_OPEN ||
+                        kind == TransferKind.EXTERNAL_OPEN -> {
+                        existing.kind == TransferKind.TRANSLATION_BATCH ||
+                            existing.kind == TransferKind.COLLECTION_PREFETCH ||
+                            existing.kind != kind
+                    }
+                    existing.kind == TransferKind.REDOWNLOAD ||
+                        existing.kind == TransferKind.READER_OPEN ||
+                        existing.kind == TransferKind.EXTERNAL_OPEN -> false
+                    else -> false
+                }
+                if (interactiveConflict && existing.state == TransferItemState.RUNNING) {
+                    // Cannot replace a resolver that already started; queue a dependent physical
+                    // transfer that reuses the requested semantics as soon as the first settles.
+                    val id = "transfer-${nextId.incrementAndGet()}"
+                    val followBatchIds = LinkedHashSet<String>().apply { batchId?.let(::add) }
+                    val follow = Entry(
+                        id = id,
+                        attachment = attachment,
+                        displayName = attachment.filename.ifBlank { attachment.key },
+                        kind = kind,
+                        priority = priority,
+                        batchId = batchId,
+                        batchIds = followBatchIds,
+                        redownload = redownload,
+                        resolver = resolver,
+                        epoch = maintenanceEpoch,
+                        lease = sharedLease
+                    )
+                    follow.dependsOn = existing.id
+                    entries[id] = follow
+                    ensureBatchLocked(batchId, attachment, kind)
+                    added = true
+                    publishLocked()
+                    syncWorkLeaseLocked()
+                    existingHandle = TransferHandle(id, normalizedKey, follow.result, this)
+                    return@synchronized
+                }
+                var changed = false
+                if (batchId != null && existing.batchIds.add(batchId)) {
+                    if (existing.batchId == null) existing.batchId = batchId
+                    changed = true
+                }
                 if (priority.ordinal < existing.priority.ordinal) {
                     existing.priority = priority
                     promotedExisting = true
+                    changed = true
+                }
+                if (interactiveConflict && existing.state == TransferItemState.QUEUED) {
+                    existing.kind = kind
+                    existing.redownload = redownload
+                    existing.resolver = resolver
+                    scheduler.removeQueued(existing.id)
                     scheduler.submit(
                         TransferScheduler.Request(
                             id = existing.id,
                             attachmentKey = existing.attachment.key,
-                            priority = priority,
+                            priority = existing.priority,
                             kind = existing.kind,
                             batchId = existing.batchId
                         )
                     )
-                    publishLocked()
+                    changed = true
+                } else if (changed && existing.state == TransferItemState.QUEUED) {
+                    scheduler.removeQueued(existing.id)
+                    scheduler.submit(
+                        TransferScheduler.Request(
+                            id = existing.id,
+                            attachmentKey = existing.attachment.key,
+                            priority = existing.priority,
+                            kind = existing.kind,
+                            batchId = existing.batchId
+                        )
+                    )
                 }
+                if (changed) publishLocked()
                 existingHandle = TransferHandle(existing.id, normalizedKey, existing.result, this)
                 return@synchronized
             }
@@ -211,6 +295,7 @@ class PdfTransferCoordinator(
                 kind = kind,
                 priority = priority,
                 batchId = batchId,
+                batchIds = LinkedHashSet<String>().apply { batchId?.let(::add) },
                 redownload = redownload,
                 resolver = resolver,
                 epoch = maintenanceEpoch,
@@ -226,14 +311,7 @@ class PdfTransferCoordinator(
                     batchId = batchId
                 )
             )
-            if (batchId != null && !batches.containsKey(batchId)) {
-                batches[batchId] = BatchRecord(
-                    id = batchId,
-                    label = attachment.title.ifBlank { attachment.filename.ifBlank { batchId } },
-                    kind = kind,
-                    policySummary = null
-                )
-            }
+            ensureBatchLocked(batchId, attachment, kind)
             added = true
             publishLocked()
             syncWorkLeaseLocked()
@@ -246,6 +324,16 @@ class PdfTransferCoordinator(
         return existingHandle!!
     }
 
+    private fun ensureBatchLocked(batchId: String?, attachment: AttachmentEntity, kind: TransferKind) {
+        if (batchId == null || batches.containsKey(batchId)) return
+        batches[batchId] = BatchRecord(
+            id = batchId,
+            label = attachment.title.ifBlank { attachment.filename.ifBlank { batchId } },
+            kind = kind,
+            policySummary = null
+        )
+    }
+
     fun cancelItem(transferId: String, reason: TransferCancelReason = TransferCancelReason.USER): Boolean {
         val jobs = mutableListOf<Pair<Job, String>>()
         val completions = mutableListOf<Pair<Entry, Result<File>>>()
@@ -256,6 +344,7 @@ class PdfTransferCoordinator(
             if (entry.state != TransferItemState.QUEUED && entry.state != TransferItemState.RUNNING) {
                 return false
             }
+            if (entry.cancelReason != null) return false
             changed = true
             entry.cancelReason = reason
             if (entry.state == TransferItemState.QUEUED) {
@@ -270,6 +359,9 @@ class PdfTransferCoordinator(
                 publishLocked()
                 syncWorkLeaseLocked()
             } else {
+                // Free the scheduler slot/key immediately so a new open does not join or wait on
+                // the cancelling item; the physical job still settles through completeItem.
+                scheduler.removeActive(transferId)
                 entry.job?.let { jobs += it to entry.attachment.key }
                 publishLocked()
             }
@@ -303,7 +395,11 @@ class PdfTransferCoordinator(
         val ids = synchronized(lock) {
             batches[batchId]?.cancelRequested = true
             entries.values
-                .filter { it.batchId == batchId && (it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING) }
+                .filter {
+                    batchId in it.batchIds &&
+                        (it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING) &&
+                        it.cancelReason == null
+                }
                 .map { it.id }
         }
         if (ids.isEmpty()) return false
@@ -328,6 +424,7 @@ class PdfTransferCoordinator(
                 if (entry.state != TransferItemState.QUEUED && entry.state != TransferItemState.RUNNING) {
                     return@forEach
                 }
+                if (entry.cancelReason != null) return@forEach
                 entry.cancelReason = reason
                 if (entry.state == TransferItemState.QUEUED) {
                     scheduler.removeQueued(entry.id)
@@ -339,6 +436,7 @@ class PdfTransferCoordinator(
                     entry.lease?.let { leases += it }
                     queuedCancelled = true
                 } else {
+                    scheduler.removeActive(entry.id)
                     entry.job?.let { jobs += it to entry.attachment.key }
                 }
             }
@@ -353,54 +451,99 @@ class PdfTransferCoordinator(
     }
 
     fun retryItem(transferId: String): TransferHandle? {
-        val copy = synchronized(lock) {
-            val entry = entries[transferId] ?: return null
-            if (entry.state != TransferItemState.FAILED || !entry.retryable) return null
-            RetryCopy(
-                attachment = entry.attachment,
-                kind = entry.kind,
-                priority = entry.priority,
-                batchId = entry.batchId,
-                redownload = entry.redownload,
-                resolver = entry.resolver
+        val sharedLease = maintenanceGate.tryAcquireShared() ?: return null
+        var handle: TransferHandle? = null
+        synchronized(lock) {
+            val entry = entries[transferId]
+            if (entry == null || entry.state != TransferItemState.FAILED || !entry.retryable ||
+                maintenanceDepth > 0 || maintenanceGate.isExclusiveHeld ||
+                (keyMaintenanceDepth[entry.attachment.key] ?: 0) > 0
+            ) {
+                sharedLease.close()
+                return null
+            }
+            // Reuse the failed slot instead of adding a second row for the same logical target.
+            entry.state = TransferItemState.QUEUED
+            entry.completed.set(false)
+            entry.result = CompletableDeferred()
+            entry.job = null
+            entry.bytesDownloaded = 0L
+            entry.bytesTotal = null
+            entry.failureMessage = null
+            entry.retryable = true
+            entry.cancelReason = null
+            entry.waitReason = null
+            entry.waitRemainingMillis = 0L
+            entry.dependsOn = null
+            entry.epoch = maintenanceEpoch
+            entry.lease = sharedLease
+            entry.batchIds.forEach { batches[it]?.cancelRequested = false }
+            scheduler.submit(
+                TransferScheduler.Request(
+                    id = entry.id,
+                    attachmentKey = entry.attachment.key,
+                    priority = entry.priority,
+                    kind = entry.kind,
+                    batchId = entry.batchId
+                )
             )
+            publishLocked()
+            syncWorkLeaseLocked()
+            ensureProgressCollector()
+            handle = TransferHandle(entry.id, entry.attachment.key, entry.result, this)
         }
-        return enqueue(
-            attachment = copy.attachment,
-            kind = copy.kind,
-            priority = copy.priority,
-            batchId = copy.batchId,
-            redownload = copy.redownload,
-            resolver = copy.resolver
-        )
+        if (handle != null) requestPump()
+        return handle
     }
-
-    private data class RetryCopy(
-        val attachment: AttachmentEntity,
-        val kind: TransferKind,
-        val priority: TransferPriority,
-        val batchId: String?,
-        val redownload: Boolean,
-        val resolver: (suspend () -> Result<File>)?
-    )
 
     fun clearFinished() {
         synchronized(lock) {
+            val activeBatches = batches.values.filter { batch ->
+                val members = entries.values.filter { batch.id in it.batchIds }
+                members.any { it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING } ||
+                    (batch.deferFinalization && !batch.finalized && members.isNotEmpty())
+            }.map { it.id }.toSet()
             val terminal = entries.values
-                .filter {
-                    it.state == TransferItemState.SUCCEEDED ||
-                        it.state == TransferItemState.FAILED ||
-                        it.state == TransferItemState.CANCELLED ||
-                        it.state == TransferItemState.SKIPPED
+                .filter { entry ->
+                    (entry.state == TransferItemState.SUCCEEDED ||
+                        entry.state == TransferItemState.FAILED ||
+                        entry.state == TransferItemState.CANCELLED ||
+                        entry.state == TransferItemState.SKIPPED) &&
+                        entry.batchIds.none { it in activeBatches }
                 }
                 .map { it.id }
             terminal.forEach { entries.remove(it) }
             val emptyBatches = batches.values
-                .filter { batch ->
-                    entries.values.none { it.batchId == batch.id }
-                }
+                .filter { batch -> entries.values.none { batch.id in it.batchIds } }
                 .map { it.id }
             emptyBatches.forEach { batches.remove(it) }
+            publishLocked()
+            syncWorkLeaseLocked()
+        }
+    }
+
+    /**
+     * Completes a coordinator batch whose owner deferred final publication until bounded LRU
+     * eviction was known. Files evicted by that pass are reconciled from SUCCEEDED to SKIPPED so
+     * queue rows and completion notices no longer claim they are offline.
+     */
+    fun finalizeBatch(batchId: String, evictedAttachmentKeys: Set<String>) {
+        synchronized(lock) {
+            val batch = batches[batchId] ?: return
+            if (evictedAttachmentKeys.isNotEmpty()) {
+                entries.values
+                    .filter {
+                        batchId in it.batchIds &&
+                            it.attachment.key in evictedAttachmentKeys &&
+                            it.state == TransferItemState.SUCCEEDED
+                    }
+                    .forEach {
+                        it.state = TransferItemState.SKIPPED
+                        it.failureMessage = null
+                        it.retryable = false
+                    }
+            }
+            batch.finalized = true
             publishLocked()
             syncWorkLeaseLocked()
         }
@@ -429,9 +572,10 @@ class PdfTransferCoordinator(
     // -------------------------------------------------------------------------
 
     override fun beginMaintenance(reason: TransferMaintenanceReason): TransferMaintenanceToken {
+        val tokenId = maintenanceTokenIds.incrementAndGet()
         synchronized(lock) {
             maintenanceDepth++
-            maintenanceReasons += reason
+            maintenanceTokens += tokenId to reason
             maintenanceEpoch++
             publishLocked()
         }
@@ -440,7 +584,8 @@ class PdfTransferCoordinator(
             override fun close() {
                 if (!closed.compareAndSet(false, true)) return
                 synchronized(lock) {
-                    if (maintenanceReasons.isNotEmpty()) maintenanceReasons.removeAt(maintenanceReasons.lastIndex)
+                    val index = maintenanceTokens.indexOfFirst { it.first == tokenId }
+                    if (index >= 0) maintenanceTokens.removeAt(index)
                     if (maintenanceDepth > 0) maintenanceDepth--
                     publishLocked()
                 }
@@ -474,6 +619,7 @@ class PdfTransferCoordinator(
                         }
                         entry.lease?.let { leases += it }
                     } else {
+                        scheduler.removeActive(entry.id)
                         entry.job?.let { jobs += it to attachmentKey }
                     }
                 }
@@ -527,8 +673,11 @@ class PdfTransferCoordinator(
             if (maintenanceDepth > 0 || maintenanceGate.isExclusiveHeld) return
             while (true) {
                 val next = scheduler.startNext() ?: break
-                val entry = entries[next.request.id] ?: continue
-                if (entry.state != TransferItemState.QUEUED) continue
+                val entry = entries[next.request.id]
+                if (entry == null || entry.state != TransferItemState.QUEUED) {
+                    scheduler.finish(next.request.id)
+                    continue
+                }
                 entry.state = TransferItemState.RUNNING
                 entry.waitReason = null
                 val job = scope.launch(start = CoroutineStart.LAZY) { runItem(entry.id) }
@@ -611,6 +760,7 @@ class PdfTransferCoordinator(
                 entry.retryable = false
                 completions += entry to Result.failure(DownloadCancelledException(entry.attachment.key))
                 entry.lease?.let { leases += it }
+                releaseDependentsLocked(id)
                 publishLocked()
                 syncWorkLeaseLocked()
                 return@synchronized
@@ -641,9 +791,12 @@ class PdfTransferCoordinator(
                     entry.retryable = if (skipped) false else isRetryable(actualError)
                     val failure = result
                     completions += entry to failure
-                    if (!skipped && isSourceStoppingFailure(actualError) && entry.batchId != null) {
+                    if (!skipped && isSourceStoppingFailure(actualError) && entry.batchIds.isNotEmpty()) {
                         entries.values
-                            .filter { it.batchId == entry.batchId && it.state == TransferItemState.QUEUED }
+                            .filter {
+                                it.state == TransferItemState.QUEUED &&
+                                    it.batchIds.any { batchId -> batchId in entry.batchIds }
+                            }
                             .forEach { queued ->
                                 scheduler.removeQueued(queued.id)
                                 queued.state = TransferItemState.SKIPPED
@@ -664,12 +817,31 @@ class PdfTransferCoordinator(
                 }
             }
             entry.lease?.let { leases += it }
+            releaseDependentsLocked(id)
             publishLocked()
             syncWorkLeaseLocked()
         }
         leases.forEach { it.close() }
         completions.forEach { (entry, result) -> entry.result.complete(result) }
         requestPump()
+    }
+
+    /** A semantic-conflict follower queued behind [settledId] becomes schedulable now. */
+    private fun releaseDependentsLocked(settledId: String) {
+        entries.values
+            .filter { it.dependsOn == settledId && it.state == TransferItemState.QUEUED }
+            .forEach { follower ->
+                follower.dependsOn = null
+                scheduler.submit(
+                    TransferScheduler.Request(
+                        id = follower.id,
+                        attachmentKey = follower.attachment.key,
+                        priority = follower.priority,
+                        kind = follower.kind,
+                        batchId = follower.batchId
+                    )
+                )
+            }
     }
 
     private fun cancelRunningJob(job: Job, attachmentKey: String) {
@@ -719,12 +891,14 @@ class PdfTransferCoordinator(
                 bytesTotal = entry.bytesTotal,
                 failureMessage = entry.failureMessage,
                 retryable = entry.retryable,
-                batchId = entry.batchId,
-                waitReason = entry.waitReason
+                batchId = entry.batchId ?: entry.batchIds.firstOrNull(),
+                batchIds = entry.batchIds.toSet(),
+                waitReason = entry.waitReason,
+                waitRemainingMillis = entry.waitRemainingMillis
             )
         }
         val batchSnapshots = batches.values.map { batch ->
-            val batchEntries = entries.values.filter { it.batchId == batch.id }
+            val batchEntries = entries.values.filter { batch.id in it.batchIds }
             val completed = batchEntries.count { it.state == TransferItemState.SUCCEEDED }
             val failed = batchEntries.count { it.state == TransferItemState.FAILED }
             val skipped = batchEntries.count { it.state == TransferItemState.SKIPPED }
@@ -736,10 +910,12 @@ class PdfTransferCoordinator(
                     it.state == TransferItemState.SKIPPED
             }
             val state = when {
+                batch.cancelRequested && (batchEntries.isEmpty() || allTerminal) ->
+                    TransferBatchState.CANCELLED
                 batchEntries.isEmpty() -> TransferBatchState.PLANNING
                 !allTerminal -> TransferBatchState.RUNNING
-                batch.cancelRequested || (cancelled > 0 && cancelled == batchEntries.size) ->
-                    TransferBatchState.CANCELLED
+                batch.deferFinalization && !batch.finalized -> TransferBatchState.RUNNING
+                cancelled > 0 && cancelled == batchEntries.size -> TransferBatchState.CANCELLED
                 failed + skipped > 0 -> TransferBatchState.COMPLETED_WITH_FAILURES
                 cancelled > 0 -> TransferBatchState.CANCELLED
                 else -> TransferBatchState.COMPLETED
@@ -780,7 +956,7 @@ class PdfTransferCoordinator(
     }
 
     private fun currentCancelReasonLocked(): TransferCancelReason {
-        val reason = maintenanceReasons.lastOrNull() ?: return TransferCancelReason.USER
+        val reason = maintenanceTokens.lastOrNull()?.second ?: return TransferCancelReason.USER
         return when (reason) {
             TransferMaintenanceReason.CLEAR_ALL -> TransferCancelReason.CLEAR_ALL
             TransferMaintenanceReason.ACCOUNT_SWITCH -> TransferCancelReason.ACCOUNT_SWITCH
@@ -791,11 +967,11 @@ class PdfTransferCoordinator(
     }
 
     private fun shouldClearQueueForMaintenanceLocked(): Boolean =
-        maintenanceDepth > 0 && maintenanceReasons.any {
-            it == TransferMaintenanceReason.CLEAR_ALL ||
-                it == TransferMaintenanceReason.ACCOUNT_SWITCH ||
-                it == TransferMaintenanceReason.CLEAR_PDF_CACHE ||
-                it == TransferMaintenanceReason.CONFIG_BACKUP
+        maintenanceDepth > 0 && maintenanceTokens.any { (_, reason) ->
+            reason == TransferMaintenanceReason.CLEAR_ALL ||
+                reason == TransferMaintenanceReason.ACCOUNT_SWITCH ||
+                reason == TransferMaintenanceReason.CLEAR_PDF_CACHE ||
+                reason == TransferMaintenanceReason.CONFIG_BACKUP
         }
 
     private fun ensureProgressCollector() {
@@ -846,9 +1022,12 @@ class PdfTransferCoordinator(
             var changed = false
             entries.values.forEach { entry ->
                 if (entry.state != TransferItemState.RUNNING) return@forEach
-                val reason = notices[entry.attachment.key]?.reason?.name
-                if (entry.waitReason != reason) {
+                val notice = notices[entry.attachment.key]
+                val reason = notice?.reason?.name
+                val remaining = notice?.remainingMillis ?: 0L
+                if (entry.waitReason != reason || entry.waitRemainingMillis != remaining) {
                     entry.waitReason = reason
+                    entry.waitRemainingMillis = remaining
                     changed = true
                 }
             }

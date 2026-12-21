@@ -36,6 +36,7 @@ class AutoSyncCoordinatorTest {
         autoSyncEnabled: Boolean = true,
         withKey: Boolean = true,
         initiallyRunningGate: CompletableDeferred<Result<Unit>>? = null,
+        otherMaintenanceActive: () -> Boolean = { false },
         scope: kotlinx.coroutines.CoroutineScope,
         scheduler: kotlinx.coroutines.test.TestCoroutineScheduler
     ): Harness {
@@ -67,12 +68,32 @@ class AutoSyncCoordinatorTest {
             syncController = controller,
             maintenanceGate = gate,
             clearAllRunning = { false },
+            otherMaintenanceActive = otherMaintenanceActive,
             loadSyncState = { SyncStateEntity(libraryVersion = 5L, lastSyncTimestamp = 994 * hour) },
             now = now,
             debounceMillis = 750L,
             ioDispatcher = StandardTestDispatcher(scheduler)
         )
         return Harness(prefs, controller, coordinator, gate, calls, pending, now)
+    }
+
+    @Test
+    fun auxiliaryKeyOrConfigMaintenanceSkipsAutoSyncBeforeStarting() = runTest {
+        var busy = true
+        val h = testHarness(
+            otherMaintenanceActive = { busy },
+            scope = backgroundScope,
+            scheduler = testScheduler
+        )
+        assertEquals(AutoSyncDecision.SKIP_MAINTENANCE, h.coordinator.evaluateAndStart())
+        assertTrue(h.calls.isEmpty())
+        busy = false
+        val decision = h.coordinator.evaluateAndStart()
+        assertEquals(AutoSyncDecision.RUN, decision)
+        runCurrent()
+        assertEquals(listOf(false), h.calls)
+        h.pending.removeFirst().complete(Result.success(Unit))
+        runCurrent()
     }
 
     @Test
