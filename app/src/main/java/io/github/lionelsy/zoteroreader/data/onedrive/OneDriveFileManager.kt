@@ -918,6 +918,19 @@ interface DownloadQuiescer {
 }
 
 /**
+ * Tells every download handle the registry holds to stop.
+ *
+ * Downloads remove themselves from the registry as they finish, and the caller has just told the
+ * running ones to stop, so an entry can disappear while the registry is being read: the registry
+ * is only ever iterated, never counted first. `toList()` is not safe here. For a one-element
+ * collection it reads `size` and then the first element, and the last download finishing between
+ * the two made "clear all data" throw `NoSuchElementException`.
+ */
+internal fun cancelRegisteredDownloads(handles: Collection<ActiveDownloadHandle>) {
+    handles.forEach { it.cancel() }
+}
+
+/**
  * Failure reporting for a download nobody is waiting for. A PDF that downloads in the background
  * (its open intent moved to another PDF, or the reader was closed) must not raise a dialog or a
  * snackbar over what the user is reading now; its outcome belongs on its own attachment card.
@@ -2545,7 +2558,7 @@ class OneDriveFileManager internal constructor(
 
     override fun cancelAllDownloads() {
         activeOperationsSnapshot().forEach { it.cancelForCacheWipe() }
-        activeDownloads.values.toList().forEach { it.cancel() }
+        cancelRegisteredDownloads(activeDownloads.values)
     }
 
     override suspend fun cancelAllDownloadsAndAwait(timeoutMillis: Long): Boolean {
