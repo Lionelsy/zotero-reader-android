@@ -344,4 +344,18 @@
     <string name="settings_sign_out_confirm_message">After signing out, you will need to sign in again to download PDFs from the cloud. Your local library, notes, and downloaded PDF cache will be kept.</string>
     <string name="settings_sign_out_confirm_action">Sign out</string>
     <string name="settings_confirmation_cancel">Cancel</string>
+
+    <!-- Settings screen "Reader comfort" card (paper tint, keep screen on, double-tap smart fit). -->
+    <string name="settings_reader_comfort_card_title">Reader comfort</string>
+    <string name="settings_reader_comfort_card_subtitle">Paper tint, screen stays on and double-tap fit</string>
+    <string name="settings_reader_comfort_paper_tint_title">Paper tint</string>
+    <string name="settings_reader_comfort_paper_tint_subtitle">Paper colour in the built-in reader; stays in sync with the night-inversion switch</string>
+    <string name="settings_reader_comfort_tint_original_white">Original white</string>
+    <string name="settings_reader_comfort_tint_warm_paper">Warm paper</string>
+    <string name="settings_reader_comfort_tint_soft_gray">Soft gray</string>
+    <string name="settings_reader_comfort_tint_night">Night</string>
+    <string name="settings_reader_comfort_keep_screen_on_title">Keep screen on</string>
+    <string name="settings_reader_comfort_keep_screen_on_subtitle">Keep the screen awake while reading a PDF</string>
+    <string name="settings_reader_comfort_smart_fit_title">Double-tap smart fit</string>
+    <string name="settings_reader_comfort_smart_fit_subtitle">Double-tap switches between the whole page and a trimmed fit</string>
 </resources>

@@ -1365,7 +1365,10 @@ fun MainScreen(
                     modifier = Modifier.fillMaxSize(),
                     updateCheck = updateCheck,
                     releasesPageUrl = viewModel.releasesPageUrl,
-                    onCheckForUpdates = viewModel::checkForUpdates
+                    onCheckForUpdates = viewModel::checkForUpdates,
+                    onSelectPaperTint = viewModel::setPdfPaperTint,
+                    onToggleKeepScreenOn = viewModel::setPdfKeepScreenOn,
+                    onToggleSmartFit = viewModel::setPdfSmartFitEnabled
                 )
             }
         }

@@ -343,4 +343,18 @@
     <string name="settings_sign_out_confirm_message">退出后需重新登录才能从云端下载 PDF；本地文库、笔记和已下载的 PDF 缓存不会删除。</string>
     <string name="settings_sign_out_confirm_action">退出登录</string>
     <string name="settings_confirmation_cancel">取消</string>
+
+    <!-- 设置页「阅读舒适度」卡片（纸色、屏幕常亮、双击智能适宽）。 -->
+    <string name="settings_reader_comfort_card_title">阅读舒适度</string>
+    <string name="settings_reader_comfort_card_subtitle">PDF 纸色、屏幕常亮与双击适宽</string>
+    <string name="settings_reader_comfort_paper_tint_title">纸色</string>
+    <string name="settings_reader_comfort_paper_tint_subtitle">内置阅读器打开 PDF 时的纸面颜色，与夜间护眼反色联动</string>
+    <string name="settings_reader_comfort_tint_original_white">原白</string>
+    <string name="settings_reader_comfort_tint_warm_paper">暖纸</string>
+    <string name="settings_reader_comfort_tint_soft_gray">柔灰</string>
+    <string name="settings_reader_comfort_tint_night">夜间</string>
+    <string name="settings_reader_comfort_keep_screen_on_title">屏幕常亮</string>
+    <string name="settings_reader_comfort_keep_screen_on_subtitle">阅读 PDF 时保持屏幕不自动熄灭</string>
+    <string name="settings_reader_comfort_smart_fit_title">双击智能适宽</string>
+    <string name="settings_reader_comfort_smart_fit_subtitle">双击在整页与去白边适宽之间切换</string>
 </resources>

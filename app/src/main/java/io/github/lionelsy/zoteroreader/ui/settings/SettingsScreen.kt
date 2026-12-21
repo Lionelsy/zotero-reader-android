@@ -16,10 +16,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +46,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -59,6 +62,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -117,6 +121,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -136,6 +141,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -160,6 +166,7 @@ import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
+import io.github.lionelsy.zoteroreader.ui.pdf.PdfReadingComfort
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import io.github.lionelsy.zoteroreader.ui.UpdateCheckUiState
@@ -171,6 +178,8 @@ import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiTerms
+import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
@@ -375,6 +384,43 @@ private val LICENSE_DOCUMENTS = listOf(
 internal val AZURE_CLIENT_ID_PATTERN =
     Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
+/**
+ * Pure Kotlin rules behind the "Reader comfort" card of the Settings screen: which of the four
+ * paper-tint tiles is selected, what the legacy night-invert switch shows beside them, and the
+ * fixed tile order, tags and labels. Both the tiles and the legacy switch read the same single
+ * resolved tint, so the two controls can never disagree. Kept free of Compose UI so JVM tests can
+ * drive it directly.
+ */
+internal object SettingsReaderComfortPolicy {
+    const val PAPER_TINT_TILE_COUNT = 4
+    const val PAPER_TINT_TILE_GAP_DP = 8f
+
+    fun effectiveTint(storedTint: PdfPaperTint?, legacyNightInvert: Boolean, appDarkTheme: Boolean): PdfPaperTint =
+        PdfReadingComfort.resolvePaperTint(storedTint, legacyNightInvert, appDarkTheme)
+
+    fun nightSwitchChecked(storedTint: PdfPaperTint?, legacyNightInvert: Boolean, appDarkTheme: Boolean): Boolean =
+        effectiveTint(storedTint, legacyNightInvert, appDarkTheme).isNight
+
+    fun paperTintTag(tint: PdfPaperTint): String = "settings_paper_tint_" + tint.name.lowercase()
+
+    fun paperTintLabelRes(tint: PdfPaperTint): Int = when (tint) {
+        PdfPaperTint.ORIGINAL_WHITE -> R.string.settings_reader_comfort_tint_original_white
+        PdfPaperTint.WARM_PAPER -> R.string.settings_reader_comfort_tint_warm_paper
+        PdfPaperTint.SOFT_GRAY -> R.string.settings_reader_comfort_tint_soft_gray
+        PdfPaperTint.NIGHT -> R.string.settings_reader_comfort_tint_night
+    }
+
+    fun paperTintTileWidthDp(availableWidthDp: Float, gapDp: Float = PAPER_TINT_TILE_GAP_DP): Float =
+        (availableWidthDp - gapDp * (PAPER_TINT_TILE_COUNT - 1)) / PAPER_TINT_TILE_COUNT
+
+    val PAPER_TINT_ORDER: List<PdfPaperTint> = listOf(
+        PdfPaperTint.ORIGINAL_WHITE,
+        PdfPaperTint.WARM_PAPER,
+        PdfPaperTint.SOFT_GRAY,
+        PdfPaperTint.NIGHT
+    )
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -447,7 +493,12 @@ fun SettingsScreen(
     // Nothing here can start a check by itself.
     updateCheck: UpdateCheckUiState = UpdateCheckUiState.Idle,
     releasesPageUrl: String? = null,
-    onCheckForUpdates: (() -> Unit)? = null
+    onCheckForUpdates: (() -> Unit)? = null,
+    // Reader comfort: paper tint, keep-screen-on and double-tap smart fit. Null keeps the
+    // corresponding control disabled for previews and hosts that do not wire it.
+    onSelectPaperTint: ((PdfPaperTint) -> Unit)? = null,
+    onToggleKeepScreenOn: ((Boolean) -> Unit)? = null,
+    onToggleSmartFit: ((Boolean) -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
@@ -1961,9 +2012,14 @@ fun SettingsScreen(
                         SettingsSwitchRow(
                             title = stringResource(R.string.settings_pref_night_invert_title),
                             subtitle = stringResource(R.string.settings_pref_night_invert_subtitle),
-                            checked = settings.pdfNightInvert,
+                            checked = SettingsReaderComfortPolicy.nightSwitchChecked(
+                                settings.pdfPaperTint,
+                                settings.pdfNightInvert,
+                                LocalDarkTheme.current
+                            ),
                             onCheckedChange = onTogglePdfNightInvert,
-                            enabled = !busy
+                            enabled = !busy,
+                            switchTag = "settings_night_invert"
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -2402,6 +2458,61 @@ fun SettingsScreen(
                                 )
                             }
                         }
+                    }
+                }
+
+                // =============================================================
+                // Section 3.4: Reader comfort (paper tint, keep screen on, smart fit)
+                // =============================================================
+                item(key = "section_reader_comfort") {
+                    val effectivePaperTint = SettingsReaderComfortPolicy.effectiveTint(
+                        storedTint = settings.pdfPaperTint,
+                        legacyNightInvert = settings.pdfNightInvert,
+                        appDarkTheme = LocalDarkTheme.current
+                    )
+                    SettingsCard(
+                        icon = Icons.Rounded.DarkMode,
+                        title = stringResource(R.string.settings_reader_comfort_card_title),
+                        subtitle = stringResource(R.string.settings_reader_comfort_card_subtitle)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.settings_reader_comfort_paper_tint_title),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = colors.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_reader_comfort_paper_tint_subtitle),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        SettingsPaperTintTiles(
+                            selected = effectivePaperTint,
+                            enabled = !busy && onSelectPaperTint != null,
+                            onSelect = { tint -> onSelectPaperTint?.invoke(tint) }
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        SettingsSwitchRow(
+                            title = stringResource(R.string.settings_reader_comfort_keep_screen_on_title),
+                            subtitle = stringResource(R.string.settings_reader_comfort_keep_screen_on_subtitle),
+                            checked = settings.pdfKeepScreenOn,
+                            onCheckedChange = { enabled -> onToggleKeepScreenOn?.invoke(enabled) },
+                            enabled = !busy && onToggleKeepScreenOn != null,
+                            switchTag = "settings_keep_screen_on"
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        SettingsSwitchRow(
+                            title = stringResource(R.string.settings_reader_comfort_smart_fit_title),
+                            subtitle = stringResource(R.string.settings_reader_comfort_smart_fit_subtitle),
+                            checked = settings.pdfSmartFitEnabled,
+                            onCheckedChange = { enabled -> onToggleSmartFit?.invoke(enabled) },
+                            enabled = !busy && onToggleSmartFit != null,
+                            switchTag = "settings_smart_fit"
+                        )
                     }
                 }
 
@@ -3367,12 +3478,84 @@ internal fun SettingsCard(
 }
 
 @Composable
+private fun SettingsPaperTintTiles(
+    selected: PdfPaperTint,
+    enabled: Boolean,
+    onSelect: (PdfPaperTint) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val tileShape = MaterialTheme.shapes.medium
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(
+            SettingsReaderComfortPolicy.PAPER_TINT_TILE_GAP_DP.dp
+        )
+    ) {
+        SettingsReaderComfortPolicy.PAPER_TINT_ORDER.forEach { tint ->
+            val isSelected = tint == selected
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    // Four tiles must stay real touch targets (>= 48dp) on the narrowest phones.
+                    .heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp)
+                    .clip(tileShape)
+                    .background(
+                        color = if (isSelected) colors.primaryContainer else colors.surfaceVariant,
+                        shape = tileShape
+                    )
+                    .border(
+                        width = if (isSelected) 2.dp else 1.dp,
+                        color = if (isSelected) colors.primary else colors.outlineVariant,
+                        shape = tileShape
+                    )
+                    .selectable(
+                        selected = isSelected,
+                        enabled = enabled,
+                        role = Role.RadioButton,
+                        onClick = { onSelect(tint) }
+                    )
+                    .testTag(SettingsReaderComfortPolicy.paperTintTag(tint))
+                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(Color(tint.pageSheetSurfaceArgb))
+                        .border(1.dp, colors.outlineVariant, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Color(tint.inkArgb))
+                    )
+                }
+                Text(
+                    text = stringResource(SettingsReaderComfortPolicy.paperTintLabelRes(tint)),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isSelected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    switchTag: String? = null
 ) {
     val colors = MaterialTheme.colorScheme
     Row(
@@ -3400,6 +3583,9 @@ private fun SettingsSwitchRow(
             checked = checked,
             onCheckedChange = onCheckedChange,
             enabled = enabled,
+            modifier = Modifier.then(
+                if (switchTag != null) Modifier.testTag(switchTag) else Modifier
+            ),
             colors = SwitchDefaults.colors(
                 checkedThumbColor = colors.onPrimary,
                 checkedTrackColor = colors.primary
