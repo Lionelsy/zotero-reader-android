@@ -92,6 +92,7 @@ import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteLoading
 import io.github.lionelsy.zoteroreader.ui.detail.FullScreenNoteReader
 import io.github.lionelsy.zoteroreader.ui.detail.ItemDetailPane
 import io.github.lionelsy.zoteroreader.ui.list.ItemListPane
+import io.github.lionelsy.zoteroreader.ui.pdf.PdfOverlayPalettePolicy
 import io.github.lionelsy.zoteroreader.ui.reader.EmbeddedPdfReaderScreen
 import io.github.lionelsy.zoteroreader.ui.settings.LocalFolderPickerResult
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
@@ -102,6 +103,8 @@ import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmCard
 import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueBar
 import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueSheet
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
+import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import kotlinx.coroutines.launch
@@ -1419,6 +1422,12 @@ fun MainScreen(
                         onRedownload = viewModel::redownloadAttachment,
                         onLoadNoteContent = viewModel::loadNoteSafely,
                         bilingualPair = pdfState.bilingualPair,
+                        paperTint = settings.pdfPaperTint,
+                        onPaperTintChange = viewModel::setPdfPaperTint,
+                        keepScreenOn = settings.pdfKeepScreenOn,
+                        onKeepScreenOnChange = viewModel::setPdfKeepScreenOn,
+                        smartFitEnabled = settings.pdfSmartFitEnabled,
+                        onSmartFitEnabledChange = viewModel::setPdfSmartFitEnabled,
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -1449,7 +1458,9 @@ fun MainScreen(
                                 .align(Alignment.TopCenter)
                                 .statusBarsPadding()
                                 .horizontalSafeDrawingPadding()
-                                .padding(top = overlayTopPadding, start = 16.dp, end = 16.dp)
+                                .padding(top = overlayTopPadding, start = 16.dp, end = 16.dp),
+                            paperTint = settings.pdfPaperTint,
+                            nightInvert = settings.pdfNightInvert
                         )
                     }
                 }
@@ -1654,17 +1665,22 @@ internal fun PdfSwitchDownloadOverlay(
     downloadWaitNotices: Map<String, DownloadWaitNotice>,
     fromLocalFolder: Boolean,
     onCancel: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    paperTint: PdfPaperTint? = null,
+    nightInvert: Boolean = false
 ) {
-    val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
+    val palette = PdfOverlayPalettePolicy.paletteFor(
+        storedTint = paperTint,
+        legacyNightInvert = nightInvert,
+        appDarkTheme = LocalDarkTheme.current
+    )
     val strings = rememberAppStrings()
 
     Surface(
         modifier = modifier.widthIn(max = 360.dp),
         shape = RoundedCornerShape(12.dp),
-        color = colors.surface.copy(alpha = 0.96f),
-        border = BorderStroke(1.dp, extended.hairlineDivider),
+        color = palette.glassSurface,
+        border = BorderStroke(1.dp, palette.border),
         shadowElevation = 3.dp
     ) {
         Column(
@@ -1688,7 +1704,7 @@ internal fun PdfSwitchDownloadOverlay(
                 Text(
                     text = statusText,
                     style = MaterialTheme.typography.labelMedium.tabular(),
-                    color = colors.onSurface,
+                    color = palette.textPrimary,
                     // The overlay appears over the reader without moving focus, so the transfer
                     // state/cancel recovery would otherwise never reach TalkBack. A polite live
                     // region announces the start, the progress bucket changes and cancellation.
@@ -1709,7 +1725,7 @@ internal fun PdfSwitchDownloadOverlay(
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = strings[R.string.viewmodel_pdf_switch_cancel],
-                        tint = colors.onSurfaceVariant,
+                        tint = palette.chromeSecondaryText,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -1725,8 +1741,8 @@ internal fun PdfSwitchDownloadOverlay(
                         .fillMaxWidth()
                         .height(3.dp)
                         .clip(RoundedCornerShape(2.dp)),
-                    color = colors.primary,
-                    trackColor = colors.primaryContainer
+                    color = palette.accent,
+                    trackColor = palette.capsuleTrack
                 )
             } else {
                 LinearProgressIndicator(
@@ -1734,8 +1750,8 @@ internal fun PdfSwitchDownloadOverlay(
                         .fillMaxWidth()
                         .height(3.dp)
                         .clip(RoundedCornerShape(2.dp)),
-                    color = colors.primary,
-                    trackColor = colors.primaryContainer
+                    color = palette.accent,
+                    trackColor = palette.capsuleTrack
                 )
             }
         }

@@ -8,6 +8,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchPolicy
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -103,7 +104,16 @@ data class PreferencesConfigBackup(
     val cacheLimitBytes: Long? = null,
     val showAutoTags: Boolean? = null,
     val pdfNightInvert: Boolean? = null,
-    val screenProtectionEnabled: Boolean? = null
+    val screenProtectionEnabled: Boolean? = null,
+    /**
+     * v1.3.0 reader comfort preferences. Optional appended fields: backups written before them
+     * decode them as null and leave the device's values untouched, and the backup format version
+     * does not change. [pdfPaperTint] is the [PdfPaperTint] enum name, null when the user never
+     * chose a tint so the restore side keeps resolving the theme default and legacy migration.
+     */
+    val pdfPaperTint: String? = null,
+    val pdfKeepScreenOn: Boolean? = null,
+    val pdfSmartFitEnabled: Boolean? = null
 )
 
 /**
@@ -361,7 +371,10 @@ object ConfigBackupManager {
             cacheLimitBytes = prefs.cacheLimitBytes,
             showAutoTags = prefs.showAutoTags,
             pdfNightInvert = prefs.pdfNightInvert,
-            screenProtectionEnabled = prefs.screenProtectionEnabled
+            screenProtectionEnabled = prefs.screenProtectionEnabled,
+            pdfPaperTint = prefs.pdfPaperTint?.name,
+            pdfKeepScreenOn = prefs.pdfKeepScreenOn,
+            pdfSmartFitEnabled = prefs.pdfSmartFitEnabled
         ),
         progress = progress
     )
@@ -506,6 +519,14 @@ object ConfigBackupManager {
             preferences.cacheLimitBytes?.let { prefs.cacheLimitBytes = it }
             preferences.showAutoTags?.let { prefs.showAutoTags = it }
             preferences.pdfNightInvert?.let { prefs.pdfNightInvert = it }
+            // The stored tint wins over a conflicting legacy flag and writes the legacy flag back
+            // through the setter, so both settings stay coherent. A legacy-only backup already
+            // went through the legacy setter above, which migrates it into the tint.
+            preferences.pdfPaperTint?.let { name ->
+                PdfPaperTint.entries.firstOrNull { it.name == name }?.let { prefs.pdfPaperTint = it }
+            }
+            preferences.pdfKeepScreenOn?.let { prefs.pdfKeepScreenOn = it }
+            preferences.pdfSmartFitEnabled?.let { prefs.pdfSmartFitEnabled = it }
             preferences.screenProtectionEnabled?.let { prefs.screenProtectionEnabled = it }
         }
 

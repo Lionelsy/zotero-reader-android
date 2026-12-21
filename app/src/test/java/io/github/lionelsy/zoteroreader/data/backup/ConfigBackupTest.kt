@@ -11,6 +11,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.InMemorySecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.prefs.SecretStore
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -629,6 +630,153 @@ class ConfigBackupTest {
         // configuration restore, exactly like a version 1 backup.
         assertEquals(without, with)
         assertEquals(deviceConfiguration(withoutProgress), deviceConfiguration(withProgress))
+    }
+
+    @Test
+    fun comfortPreferencesAreOptionalRoundTripAndKeepTheDocumentFormatVersion() {
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        prefs.pdfPaperTint = PdfPaperTint.SOFT_GRAY
+        prefs.pdfKeepScreenOn = true
+        prefs.pdfSmartFitEnabled = false
+
+        val captured = ConfigBackupManager.capture(prefs)
+        assertEquals("SOFT_GRAY", captured.preferences?.pdfPaperTint)
+        assertEquals(true, captured.preferences?.pdfKeepScreenOn)
+        assertEquals(false, captured.preferences?.pdfSmartFitEnabled)
+        assertEquals(false, captured.preferences?.pdfNightInvert)
+
+        val decoded = ConfigBackupManager.decode(
+            ConfigBackupManager.encode(captured, passphrase, strings),
+            passphrase,
+            strings
+        )
+        assertEquals(2, decoded.schemaVersion)
+        assertEquals("SOFT_GRAY", decoded.preferences?.pdfPaperTint)
+        assertEquals(true, decoded.preferences?.pdfKeepScreenOn)
+        assertEquals(false, decoded.preferences?.pdfSmartFitEnabled)
+        assertEquals(false, decoded.preferences?.pdfNightInvert)
+
+        val untouched = AppPreferences.createForTesting(strings = strings)
+        val untouchedCaptured = ConfigBackupManager.capture(untouched)
+        assertNull("an unset tint stays null so the restore keeps resolving defaults", untouchedCaptured.preferences?.pdfPaperTint)
+        assertEquals(false, untouchedCaptured.preferences?.pdfKeepScreenOn)
+        assertEquals(true, untouchedCaptured.preferences?.pdfSmartFitEnabled)
+
+        val defaults = PreferencesConfigBackup()
+        assertNull(defaults.pdfPaperTint)
+        assertNull(defaults.pdfKeepScreenOn)
+        assertNull(defaults.pdfSmartFitEnabled)
+    }
+
+    @Test
+    fun aBackupWithoutTheNewComfortFieldsLeavesTheDeviceComfortValuesUntouched() {
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        prefs.pdfPaperTint = PdfPaperTint.SOFT_GRAY
+        prefs.pdfKeepScreenOn = true
+        prefs.pdfSmartFitEnabled = false
+        prefs.cacheLimitBytes = 512L * 1024 * 1024
+        prefs.showAutoTags = false
+        prefs.screenProtectionEnabled = true
+
+        val payload = ConfigBackupPayload(
+            schemaVersion = ConfigBackupManager.SCHEMA_VERSION,
+            exportedAtEpochMillis = 1_700_000_000_000L,
+            appPackage = ConfigBackupManager.APP_PACKAGE,
+            preferences = PreferencesConfigBackup(
+                cacheLimitBytes = 256L * 1024 * 1024,
+                showAutoTags = true,
+                pdfNightInvert = null,
+                screenProtectionEnabled = false
+            )
+        )
+
+        val report = ConfigBackupManager.apply(prefs, payload, strings)
+
+        assertTrue(report.restoredPreferences)
+        assertTrue(report.restoredCacheLimit)
+        assertEquals(PdfPaperTint.SOFT_GRAY, prefs.pdfPaperTint)
+        assertTrue(prefs.pdfKeepScreenOn)
+        assertFalse(prefs.pdfSmartFitEnabled)
+        assertFalse(prefs.pdfNightInvert)
+        // The legacy fields were applied, proving the apply step really ran.
+        assertEquals(256L * 1024 * 1024, prefs.cacheLimitBytes)
+        assertTrue(prefs.showAutoTags)
+        assertFalse(prefs.screenProtectionEnabled)
+    }
+
+    @Test
+    fun aLegacyOnlyBackupMigratesTheLegacyNightInvertIntoThePaperTint() {
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        prefs.pdfPaperTint = PdfPaperTint.SOFT_GRAY
+        prefs.pdfKeepScreenOn = true
+        prefs.pdfSmartFitEnabled = false
+
+        val legacyOn = ConfigBackupPayload(
+            preferences = PreferencesConfigBackup(pdfNightInvert = true)
+        )
+        ConfigBackupManager.apply(prefs, legacyOn, strings)
+        assertTrue(prefs.pdfNightInvert)
+        assertEquals(PdfPaperTint.NIGHT, prefs.pdfPaperTint)
+        assertTrue(prefs.pdfKeepScreenOn)
+        assertFalse(prefs.pdfSmartFitEnabled)
+
+        val legacyOff = ConfigBackupPayload(
+            preferences = PreferencesConfigBackup(pdfNightInvert = false)
+        )
+        ConfigBackupManager.apply(prefs, legacyOff, strings)
+        assertFalse(prefs.pdfNightInvert)
+        assertEquals(PdfPaperTint.SOFT_GRAY, prefs.pdfPaperTint)
+        assertTrue(prefs.pdfKeepScreenOn)
+        assertFalse(prefs.pdfSmartFitEnabled)
+
+        val fresh = AppPreferences.createForTesting(strings = strings)
+        ConfigBackupManager.apply(fresh, legacyOn, strings)
+        assertTrue(fresh.pdfNightInvert)
+        assertEquals(PdfPaperTint.NIGHT, fresh.pdfPaperTint)
+        ConfigBackupManager.apply(fresh, legacyOff, strings)
+        assertFalse(fresh.pdfNightInvert)
+        assertEquals(PdfPaperTint.WARM_PAPER, fresh.pdfPaperTint)
+    }
+
+    @Test
+    fun aBackupTintWinsOverAConflictingLegacyNightFlag() {
+        val prefs = AppPreferences.createForTesting(strings = strings)
+
+        ConfigBackupManager.apply(
+            prefs,
+            ConfigBackupPayload(
+                preferences = PreferencesConfigBackup(
+                    pdfNightInvert = false,
+                    pdfPaperTint = "NIGHT"
+                )
+            ),
+            strings
+        )
+        assertTrue(prefs.pdfNightInvert)
+        assertEquals(PdfPaperTint.NIGHT, prefs.pdfPaperTint)
+
+        ConfigBackupManager.apply(
+            prefs,
+            ConfigBackupPayload(
+                preferences = PreferencesConfigBackup(
+                    pdfNightInvert = true,
+                    pdfPaperTint = "WARM_PAPER"
+                )
+            ),
+            strings
+        )
+        assertFalse(prefs.pdfNightInvert)
+        assertEquals(PdfPaperTint.WARM_PAPER, prefs.pdfPaperTint)
+
+        // An unknown tint name is ignored rather than clearing the device's choice.
+        ConfigBackupManager.apply(
+            prefs,
+            ConfigBackupPayload(
+                preferences = PreferencesConfigBackup(pdfPaperTint = "NOT_A_TINT")
+            ),
+            strings
+        )
+        assertEquals(PdfPaperTint.WARM_PAPER, prefs.pdfPaperTint)
     }
 
     private fun assertDecodeRejected(json: String, expectedMessage: String) {

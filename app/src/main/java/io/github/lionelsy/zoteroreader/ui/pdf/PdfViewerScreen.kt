@@ -2061,7 +2061,9 @@ internal fun PdfTopOverlayBar(
                     Box {
                         IconButton(
                             onClick = { overflowExpanded = true },
-                            modifier = Modifier.size(48.dp)
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("pdf_more_actions")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.MoreVert,

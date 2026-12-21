@@ -8,7 +8,9 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
+import io.github.lionelsy.zoteroreader.ui.pdf.PdfReadingComfort
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -61,7 +63,17 @@ data class AppSettingsSnapshot(
     val autoSyncEnabled: Boolean = false,
     /** Preferred translation format for batch downloads; UI preference, not part of config backup. */
     val translationPdfFormatPreference: TranslationFormatPreference =
-        TranslationFormatPreference.MONO_FIRST
+        TranslationFormatPreference.MONO_FIRST,
+    /**
+     * Stored paper tint of the built-in reader; null means the user never chose one, so it is
+     * derived from [pdfNightInvert] and the app theme by
+     * [PdfReadingComfort.resolvePaperTint].
+     */
+    val pdfPaperTint: PdfPaperTint? = null,
+    /** Keep the screen awake while the built-in reader shows a PDF. */
+    val pdfKeepScreenOn: Boolean = PdfReadingComfort.DEFAULT_KEEP_SCREEN_ON,
+    /** Double-tap smart fit in the built-in reader. */
+    val pdfSmartFitEnabled: Boolean = PdfReadingComfort.DEFAULT_SMART_FIT_ENABLED
 ) {
     /** Alias for callers referencing [screenProtectionEnabled] as `secureScreenEnabled`. */
     val secureScreenEnabled: Boolean
@@ -1656,10 +1668,67 @@ class AppPreferences internal constructor(
             generalStore.putBooleanDurable(KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH, value)
         }
 
+    /**
+     * The last light paper the user chose, remembered so turning the legacy night-invert switch
+     * back off restores it instead of jumping to a theme default. A missing or night value falls
+     * back to the light-theme default (warm paper).
+     */
+    private val lastLightPaperTint: PdfPaperTint
+        get() {
+            val stored = generalStore.getString(KEY_PDF_LAST_LIGHT_PAPER_TINT)
+            return PdfPaperTint.entries.firstOrNull { it.name == stored && !it.isNight }
+                ?: PdfReadingComfort.defaultPaperTint(appDarkTheme = false)
+        }
+
+    /**
+     * Paper tint of the built-in reader, stored by enum name in general preferences. A missing or
+     * unrecognized name reads as null, leaving the reader to derive the tint from
+     * [pdfNightInvert] and the app theme. Choosing a tint keeps the legacy night-invert
+     * preference in sync and remembers the last light paper; both survive [clearAllSecrets].
+     */
+    var pdfPaperTint: PdfPaperTint?
+        get() = generalStore.getString(KEY_PDF_PAPER_TINT)?.let { name ->
+            PdfPaperTint.entries.firstOrNull { it.name == name }
+        }
+        set(value) {
+            if (value == null) {
+                generalStore.removeKeys(KEY_PDF_PAPER_TINT)
+            } else {
+                generalStore.putString(KEY_PDF_PAPER_TINT, value.name)
+                generalStore.putBoolean(KEY_PDF_NIGHT_INVERT, PdfReadingComfort.legacyNightInvertValue(value))
+                if (!value.isNight) {
+                    generalStore.putString(KEY_PDF_LAST_LIGHT_PAPER_TINT, value.name)
+                }
+            }
+            emitSnapshot()
+        }
+
+    /**
+     * Legacy night-invert switch. Setting it keeps [pdfPaperTint] coherent: on selects the night
+     * paper, off restores the last light paper (or warm paper when none was remembered).
+     */
     var pdfNightInvert: Boolean
         get() = generalStore.getBoolean(KEY_PDF_NIGHT_INVERT, DEFAULT_PDF_NIGHT_INVERT)
         set(value) {
+            val tint = if (value) PdfPaperTint.NIGHT else lastLightPaperTint
             generalStore.putBoolean(KEY_PDF_NIGHT_INVERT, value)
+            generalStore.putString(KEY_PDF_PAPER_TINT, tint.name)
+            emitSnapshot()
+        }
+
+    /** Keep the screen awake while the built-in reader shows a PDF; a UI preference that survives clear-all. */
+    var pdfKeepScreenOn: Boolean
+        get() = generalStore.getBoolean(KEY_PDF_KEEP_SCREEN_ON, PdfReadingComfort.DEFAULT_KEEP_SCREEN_ON)
+        set(value) {
+            generalStore.putBoolean(KEY_PDF_KEEP_SCREEN_ON, value)
+            emitSnapshot()
+        }
+
+    /** Double-tap smart fit in the built-in reader; a UI preference that survives clear-all. */
+    var pdfSmartFitEnabled: Boolean
+        get() = generalStore.getBoolean(KEY_PDF_SMART_FIT_ENABLED, PdfReadingComfort.DEFAULT_SMART_FIT_ENABLED)
+        set(value) {
+            generalStore.putBoolean(KEY_PDF_SMART_FIT_ENABLED, value)
             emitSnapshot()
         }
 
@@ -1844,7 +1913,8 @@ class AppPreferences internal constructor(
      * Immediately wipes every sensitive credential (Zotero API Key, OneDrive OAuth tokens,
      * PKCE/CSRF transient state, account profile PII), cloud/mirror path pointers, and associated
      * account identifiers. Local UI preferences (theme mode, cache limit, auto tags, night
-     * invert, screen protection) are preserved.
+     * invert, screen protection, and the reader comfort preferences: paper tint, keep screen on,
+     * smart fit) are preserved.
      *
      * Every sensitive key is deleted explicitly first, then the whole secret store is wiped. When
      * the store has degraded to memory-only the on-disk encrypted container is destroyed as well;
@@ -2097,7 +2167,10 @@ class AppPreferences internal constructor(
             isStrongBoxBackedKeystore = isStrongBoxBackedKeystore,
             themeMode = themeMode,
             autoSyncEnabled = autoSyncEnabled,
-            translationPdfFormatPreference = translationPdfFormatPreference
+            translationPdfFormatPreference = translationPdfFormatPreference,
+            pdfPaperTint = pdfPaperTint,
+            pdfKeepScreenOn = pdfKeepScreenOn,
+            pdfSmartFitEnabled = pdfSmartFitEnabled
         )
     }
 
@@ -2231,6 +2304,10 @@ class AppPreferences internal constructor(
         internal const val KEY_THEME_MODE = "theme_mode"
         internal const val KEY_FTS_CREATORS_REBUILT_V4 = "fts_creators_rebuilt_v4"
         internal const val KEY_PDF_NIGHT_INVERT = "pdf_night_invert"
+        internal const val KEY_PDF_PAPER_TINT = "pdf_paper_tint"
+        internal const val KEY_PDF_LAST_LIGHT_PAPER_TINT = "pdf_last_light_paper_tint"
+        internal const val KEY_PDF_KEEP_SCREEN_ON = "pdf_keep_screen_on"
+        internal const val KEY_PDF_SMART_FIT_ENABLED = "pdf_smart_fit_enabled"
         internal const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
         internal const val KEY_COLLAPSED_COLLECTION_KEYS = "collapsed_collection_keys"
         internal const val KEY_PINNED_COLLECTION_KEYS = "pinned_collection_keys"

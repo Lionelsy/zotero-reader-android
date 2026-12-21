@@ -116,6 +116,7 @@ import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionRunner
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
 import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmState
 import io.github.lionelsy.zoteroreader.ui.transfer.translationBatchSummary
 import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
@@ -3802,6 +3803,21 @@ class MainViewModel(
     fun togglePdfNightInvert(enabled: Boolean) {
         if (rejectWhileBusy()) return
         prefs.pdfNightInvert = enabled
+    }
+
+    fun setPdfPaperTint(tint: PdfPaperTint) {
+        if (rejectWhileBusy()) return
+        prefs.pdfPaperTint = tint
+    }
+
+    fun setPdfKeepScreenOn(enabled: Boolean) {
+        if (rejectWhileBusy()) return
+        prefs.pdfKeepScreenOn = enabled
+    }
+
+    fun setPdfSmartFitEnabled(enabled: Boolean) {
+        if (rejectWhileBusy()) return
+        prefs.pdfSmartFitEnabled = enabled
     }
 
     fun togglePdfSplitNotes(enabled: Boolean) {
