@@ -72,3 +72,15 @@ PDF 页面以位图渲染，TalkBack 只能读到“第 N 页”或“第 N 页�
 Room 2.8.5 的 AAR 元数据仍允许 minSdk 23、compileSdk 34、AGP 8.1.1，是唯一可以不动 SDK/AGP 就升级的一项；Room 2.7 起要求 Kotlin 2.0 语言版本并推荐 KSP2，schema 1/2/3 必须保留，否则已安装用户的迁移链断裂。
 Kotlin 2.1.0 与 Gradle 8.11.1 是官方支持表之外的组合；推荐把 Kotlin 升到 2.1.21，并把 KSP 与 Compose 插件换成与 2.1.21 配对的版本。
 另一条路是 Gradle 降到 8.10.2，并同步改 Wrapper 与镜像；不能只改其中一个版本，改完要跑完整门。
+
+## 翻译版批量预取使用独立选择器，旧双语列保持不变
+
+翻译版批量下载（列表多选与分组预取共用）使用独立的纯 Kotlin `TranslationPdfSelector`，证据层级固定为有效手动 `bilingual_pairs` > `BabelDOC_translated` 标签 > 严格边界的文件名标记（`_zh-CN_mono`/`_zh-CN_dual` 与独立的 `-mono`/`-dual`）。默认范围为「仅译版」、默认格式偏好为单栏优先（`MONO_FIRST`）；同层同格式多个候选视为歧义跳过，绝不猜测；BOTH 只选同层唯一的 mono 与 dual。
+
+旧 `BilingualPdfDetector.isBilingualDual`、派生列 `isBilingualDual`/`hasBilingualDualPdf` 与阅读器自动配对保持原语义，不把新 mono 标记写回这些列；新选择器对中文标记要求分隔符/词边界，因此 `Paper_zh-CN_duality.pdf` 这类旧检测器命中的边缘文件名在新批量中不被识别，这是有意保留的差异。批量选择与计划只增加 DAO 批量查询，不升级数据库 schema（保持 v4）；确认卡中的策略胶囊只做约 1 秒 debounce 重算，永不自动开始下载，必须由用户显式点「开始下载」。
+
+## 应用级 PDF 下载队列、共享前台服务与可选回前台增量同步
+
+单篇/批量/翻译版 PDF 下载由应用级 `PdfTransferCoordinator` 统一排队；交互打开保留 1 路并发槽，批量/预取最多 2 路，同一附件 key 去重并可被交互请求提权；队列只保存在内存中，不持久化也不升 DB schema。同步与下载共用 `ForegroundWorkTracker` 的单一前台服务租约与一条合并通知；通知栏单一动作取消全部活跃后台工作，应用内队列的「取消全部」只取消 PDF 下载。清库/清缓存/切账号/配置恢复先拿 `MaintenanceGate` 独占租约，再按正常取消语义停止队列（保留已提交缓存），只有随后的显式缓存擦除才删除文件。
+
+可选的「回到应用时自动增量同步」默认关闭，阈值固定 6 小时，仅在用户打开或回到应用时触发一次仅增量同步；首次同步仍需手动完成，失败按 30 分钟起指数退避到 24 小时。它不增加 `ACCESS_NETWORK_STATE` 权限、不使用 WorkManager/AlarmManager/开机自启，也不在后台定时运行。系统权限仍为原有 4 项；Android 13+ 不在运行时申请通知权限，设置页提供系统通知设置入口；Android 15 dataSync 6 小时超时按普通取消语义停止同步与下载并保留已提交缓存。

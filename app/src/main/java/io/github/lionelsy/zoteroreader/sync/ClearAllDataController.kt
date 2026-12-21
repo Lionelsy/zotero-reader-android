@@ -13,12 +13,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Why a wipe stopped before it touched anything that persists. */
-enum class ClearAllAbort { WRITERS, SYNC, OAUTH_CALLBACKS }
+enum class ClearAllAbort { WRITERS, TRANSFERS, SYNC, OAUTH_CALLBACKS, MAINTENANCE }
 
 /** How a request to start the wipe was answered: it is running, one was already running, or the note could not be written. */
-enum class ClearAllStart { STARTED, ALREADY_RUNNING, PENDING_FLAG_NOT_SAVED }
+enum class ClearAllStart { STARTED, ALREADY_RUNNING, PENDING_FLAG_NOT_SAVED, BUSY_MAINTENANCE }
 
 /** How often the note is removed before the outcome reports that it stays. */
 internal const val CLEAR_ALL_NOTE_CLEAR_ATTEMPTS = 3
@@ -66,13 +67,15 @@ class ClearAllWipeTargets(
     val clearPdfCache: suspend () -> Int,
     val clearLibrary: suspend () -> Unit,
     val signOutOneDrive: suspend () -> Unit,
-    val clearCredentials: suspend () -> SecretWipeResult
+    val clearCredentials: suspend () -> SecretWipeResult,
+    val stopTransfers: suspend () -> Unit = {}
 )
 
 /**
  * One run of the wipe, in an order that is safe to repeat from the start.
  *
- *  1. [stopWriters] (the caller's own coroutines), then [ClearAllWipeTargets.joinSync] and
+ *  1. [stopWriters] (the caller's own coroutines), then [ClearAllWipeTargets.stopTransfers] (the
+ *     application PDF queue, with normal-cancel semantics), then [ClearAllWipeTargets.joinSync] and
  *     [ClearAllWipeTargets.awaitOAuthCallbacks]: nothing may still be able to write while the wipe
  *     runs. A failure here aborts the wipe before it touches anything.
  *  2. Folder access, the PDF cache, then the library.
@@ -105,6 +108,14 @@ internal suspend fun runClearAllWipe(
     } catch (t: Throwable) {
         recordNonFatal("clear_all_stop_writers", t)
         return ClearAllWipeOutcome(aborted = ClearAllAbort.WRITERS)
+    }
+    try {
+        targets.stopTransfers()
+    } catch (c: CancellationException) {
+        throw c
+    } catch (t: Throwable) {
+        recordNonFatal("clear_all_stop_transfers", t)
+        return ClearAllWipeOutcome(aborted = ClearAllAbort.TRANSFERS)
     }
     try {
         targets.joinSync()
@@ -254,7 +265,13 @@ class ClearAllDataController(
     private val scope: CoroutineScope,
     private val pending: ClearAllPendingMarker,
     private val wipe: suspend (stopWriters: suspend () -> Unit) -> ClearAllWipeOutcome,
-    private val onUnexpectedFailure: (Throwable) -> Unit = {}
+    private val onUnexpectedFailure: (Throwable) -> Unit = {},
+    /**
+     * Acquires the exclusive maintenance lease synchronously before the note or any hand-off side
+     * effect is touched. Returns the matching release action, or null when another maintenance
+     * operation holds the gate. Defaults to an always-succeeds no-op for JVM tests.
+     */
+    private val acquireStartLease: () -> (() -> Unit)? = { {} }
 ) {
     private val lock = Any()
     private var current: Job? = null
@@ -282,29 +299,47 @@ class ClearAllDataController(
         var launched: Job? = null
         synchronized(lock) {
             if (current?.isActive == true) return ClearAllStart.ALREADY_RUNNING
+            // Acquire maintenance before the note or any caller-visible hand-off side effect: an
+            // aborted wipe must leave the screen, sign-in and library pointers untouched and must
+            // not lose its outcome in a conflated false->true->false transition.
+            val releaseLease = acquireStartLease() ?: return ClearAllStart.BUSY_MAINTENANCE
             // Without the note an interrupted wipe would be lost again, so a note that cannot be
             // written refuses the wipe instead of running it unprotected.
-            if (!pending.mark()) return ClearAllStart.PENDING_FLAG_NOT_SAVED
+            if (!pending.mark()) {
+                releaseLease()
+                return ClearAllStart.PENDING_FLAG_NOT_SAVED
+            }
+            val released = AtomicBoolean(false)
+            fun releaseOnce() {
+                if (released.compareAndSet(false, true)) releaseLease()
+            }
             _isRunning.value = true
             // LAZY so the job is registered before its body can run or end: on Main.immediate a
             // coroutine started eagerly would run the wipe inside `launch` and could finish before
             // anything remembers it.
             val job = scope.launch(start = CoroutineStart.LAZY) {
-                val outcome = try {
-                    wipe(stopWriters)
-                } catch (c: CancellationException) {
-                    throw c
-                } catch (t: Throwable) {
-                    // The wipe reports every failure it knows as an outcome; anything else is a
-                    // fault in the wipe itself. Record it and let the ViewModel say that something
-                    // went wrong, instead of crashing the process.
-                    onUnexpectedFailure(t)
-                    ClearAllWipeOutcome(unexpectedFailure = true)
+                try {
+                    val outcome = try {
+                        wipe(stopWriters)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (t: Throwable) {
+                        // The wipe reports every failure it knows as an outcome; anything else is a
+                        // fault in the wipe itself. Record it and let the ViewModel say that something
+                        // went wrong, instead of crashing the process.
+                        onUnexpectedFailure(t)
+                        ClearAllWipeOutcome(unexpectedFailure = true)
+                    }
+                    finish(outcome.copy(resumed = resumed))
+                } finally {
+                    releaseOnce()
                 }
-                finish(outcome.copy(resumed = resumed))
             }
             current = job
-            job.invokeOnCompletion { cause -> if (cause != null) onInterrupted(cause) }
+            job.invokeOnCompletion { cause ->
+                releaseOnce()
+                if (cause != null) onInterrupted(cause)
+            }
             launched = job
         }
         launched?.start()

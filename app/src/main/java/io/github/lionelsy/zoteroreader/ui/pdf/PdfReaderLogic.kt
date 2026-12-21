@@ -301,7 +301,7 @@ private fun provenAutomaticBilingualTargets(
  * [livePdfs], so a pairing whose other file is gone simply stops applying. Filenames are never
  * consulted, so renaming either file cannot break the pairing.
  */
-private fun resolveManualBilingualPair(
+internal fun resolveManualBilingualPair(
     livePdfs: List<AttachmentEntity>,
     manualPair: BilingualPairEntity?
 ): PdfBilingualTargets? {

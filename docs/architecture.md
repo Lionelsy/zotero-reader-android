@@ -75,7 +75,9 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 ### 2.6 并发、生命周期与清除
 
-同步任务挂在应用级作用域，由 `syncMutex` 单飞；项目没有 WorkManager、AlarmManager 或开机自启，进程被杀后不会自动续跑，下次由用户触发的同步从已保存水位继续。下载侧每个附件一把 `Mutex`，清除开始时 `beginClear`/`DownloadQuiescer` 拒绝新操作并取消在途下载与 SAF 复制；UI 侧 `clearEpoch` 让晚到的协程结果作废，防止清除后旧结果把数据或阅读器状态写回来。
+同步任务挂在应用级作用域，由 `syncMutex` 单飞；项目没有 WorkManager、AlarmManager 或开机自启，进程被杀后不会自动续跑，下次由用户触发的同步从已保存水位继续。可选的「回到应用时自动增量同步」默认关闭、阈值固定 6 小时，只在应用回到前台时按纯策略 `AutoSyncPolicy` 决定是否发起一次仅增量同步，失败按 30 分钟起指数退避，不申请网络状态权限。同步与 PDF 下载共用一个 `ForegroundWorkTracker` / 升级后的 `SyncForegroundService` 租约与一条合并通知；通知动作单一取消全部活跃后台工作，应用内队列「取消全部」只取消 PDF。
+
+清库、清缓存、切账号和配置导入先获取 `MaintenanceGate` 独占租约，再按固定锁序停止 writer、PDF 队列与同步；`PdfTransferCoordinator` 负责内存队列、优先级（交互保留 1 路、批量/预取最多 2 路）、同附件去重、显式排队位置、取消/重试与维护代次，队列不持久化也不升 schema。清除开始时 `beginClear`/`DownloadQuiescer` 与按 key 的 `KeyDownloadQuiescer` 拒绝新操作并取消在途下载与 SAF 复制；普通取消/系统超时保留已提交缓存，只有清缓存/清库的 discard 路径才删除或回滚。UI 侧 `clearEpoch` 让晚到的协程结果作废，防止清除后旧结果把数据或阅读器状态写回来。
 
 多篇 PDF 可以同时下载。OneDrive 传输最多 `DEFAULT_MAX_CONCURRENT_DOWNLOADS`（3）路并行，这个上限可以在构造 `OneDriveFileManager` 时注入（测试用）；超出的下载在管理器内部排队等空位，期间保持 `Downloading` 状态并发布一条 `DownloadWaitReason.QUEUED` 等待提示（只有原因，没有倒计时），排队中同样可以随时取消，清库也会把排队中的一并停掉并等待。拿到名额后会确认操作仍在途：名额恰好在取消落地的那一刻释放时，等待者会被直接唤醒并取到名额，这时名额原样归还，不会为一次已经取消的下载去取访问令牌或发请求。每把 `perKeyLocks` 仍保证同一个附件不会重复下载。排队等待只通过不挂起的 `tryAcquire` 取名额，释放名额时唤醒等待者；不把挂起的 `acquire()` 包进超时，是因为放行与超时同时发生时可能丢掉一个名额，上限就会在进程余下的时间里变小。
 
@@ -124,7 +126,7 @@ SAF 镜像必须持有 tree URI 的持久读权限。它和 Graph 目录回退�
 
 缓存扫描不认 `.part`，所以进程在下载或 SAF 复制途中被结束时，残留的 `.part` 既不计入统计也不受上限约束。`OneDriveFileManager` 实现 `OrphanPartSweeper`：`ZoteroOdApplication` 在启动时、`PdfCacheManager.getCacheStats` 在测量缓存前调用 `sweepOrphanPartFiles`，删除 `pdf_cache` 下超过 `ORPHAN_PART_MIN_AGE_MS`（10 分钟）且所属附件没有在途操作的 `.part` 文件；`pdf_cache` 以外的目录不动。
 
-集合预取是随界面（`viewModelScope`）运行的前台协程，不是系统调度任务；只配置本地文件夹时走 `ensureLocalMirrorForPrefetch`，单篇失败只记录并继续，整批没有任何可用文件才返回失败。
+单篇、翻译版批量与分组预取都通过应用级 `PdfTransferCoordinator` 入队，队列只存内存；`PdfCacheManager.prefetchTranslationBatch` 同时在 `activePrefetches` 登记批次协程，清缓存时能看见并取消。翻译版批量由独立 `TranslationPdfSelector` 按手动配对 > `BabelDOC_translated` 标签 > 严格文件名标记选择，默认仅译版、单栏优先；计划与确认卡共享 `CacheBudgetEstimator` 的预算口径，确认卡策略胶囊约 1 秒 debounce 重算且不自动开始。旧 `BilingualPdfDetector`/`isBilingualDual` 语义保持不变。只配置本地文件夹时走 `ensureLocalMirrorForPrefetch`，缺失文件计为跳过/失败而不耗预算，单篇失败只记录并继续，整批没有任何可用文件才返回失败。
 
 **下载的生命周期与“打开哪一篇”是两件事。** 界面侧由 `PdfFileTaskCoordinator` 为每个附件保留至多一个取文件任务（解析、下载、提交缓存），任务的寿命只取决于文件何时到手；“打开哪一篇”是单独的意图，即 `ReaderRequestCoordinator` 的当前请求。打开另一篇 PDF、关闭阅读器、在阅读器里切换附件都只移动意图，不取消任何下载；只有用户点卡片或浮层上的「取消下载」才会停掉对应附件的任务，其余正在下载的 PDF 不受影响。文件到手时任务按当时的意图交付：意图仍指向这一篇就打开它，或提交阅读器内的切换；否则只刷新缓存统计与「已离线」状态，不抢屏，也不弹提示。已被取代的下载失败时同样安静：失败只反映在该附件自己的卡片上（`DownloadState.Failed`；本地副本校验不一致这种原本会弹对话框的失败，由 `DetachedDownloadFailurePublisher` 补发到卡片上），不弹对话框；而且只在该附件没有操作在途、状态也不是下载中或已缓存时才写上去，迟到的失败盖不住更新的状态。每个任务都按阅读器打开的方式取文件：本地副本与 Zotero 的校验和不一致时，这个不一致作为结果返回；阅读器内切换从不问这个问题，拿到它时改为直接取 OneDrive 的副本。因此同一路下载无论由卡片打开还是阅读器内切换发起，含义都一样，两类意图都可以接管它而不必重来。再次点击仍在下载的 PDF（包括批注的「定位」）不会重启下载，而是把意图重新绑回这路在途下载，落点以这一次点击为准；落点在阅读器会话写入前才读取，「定位」在打开途中到达也生效。在阅读器里切换到一篇此前已在后台下载的 PDF 时直接沿用那次下载。被明确取消或替换的任务，以及熬过一次清库的任务，结果直接丢弃：不打开、不提示、不刷新，也不把失败写到卡片上；清库之前留下、仍卡在阻塞读取里的任务不会被下一次打开沿用。切换的结果是取消时（例如清缓存），浮层随之消失。换账号、导入配置备份与「清除全部数据」会取消全部在途任务：「清除全部数据」先经 `ClearAllWriters` 逐个取消并等待每个任务结束；另外两条路径取消任务协程，再由 `PdfCacheManager.clearAllCache` 经 `DownloadQuiescer` 等待全部操作退出后才清缓存。下载提交之后、发布 `Cached` 之前如果文件已经不可读（例如被外部清理工具删掉），这次提交写入的缓存指针会被回滚，不留指向缺失文件的行。
 

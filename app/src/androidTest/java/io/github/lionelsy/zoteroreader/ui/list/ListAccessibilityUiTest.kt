@@ -112,6 +112,9 @@ class ListAccessibilityUiTest {
 
     @Test
     fun theSelectedPaperCardIsSelectedAndTheOtherIsNot() {
+        val selectionMode = mutableStateOf(false)
+        val selectedKeys = mutableStateOf<Set<String>>(emptySet())
+        val toggled = mutableListOf<String>()
         composeRule.setContent {
             ListPane(
                 items = listOf(
@@ -119,12 +122,36 @@ class ListAccessibilityUiTest {
                     item(key = "ITEM_2", title = "Deep residual learning")
                 ),
                 selectedItemKey = "ITEM_1",
-                showSelectionIndicator = true
+                showSelectionIndicator = true,
+                selectionMode = selectionMode.value,
+                selectedItemKeys = selectedKeys.value,
+                onToggleItemSelection = { key ->
+                    toggled += key
+                    selectedKeys.value = if (key in selectedKeys.value) {
+                        selectedKeys.value - key
+                    } else {
+                        selectedKeys.value + key
+                    }
+                }
             )
         }
 
         composeRule.onNodeWithText("Attention is all you need").assertIsSelected()
         composeRule.onNodeWithText("Deep residual learning").assertIsNotSelected()
+
+        composeRule.runOnIdle {
+            selectionMode.value = true
+            selectedKeys.value = setOf("ITEM_1")
+        }
+        composeRule.onNodeWithText("Attention is all you need").assertIsSelected()
+        composeRule.onNodeWithText("Deep residual learning").assertIsNotSelected()
+        composeRule.onNodeWithContentDescription(text(R.string.list_batch_action_exit_selection)).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription(text(R.string.list_batch_action_select_all)).assertIsDisplayed()
+        composeRule.onNodeWithText("Deep residual learning").performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf("ITEM_2"), toggled)
+            assertEquals(setOf("ITEM_1", "ITEM_2"), selectedKeys.value)
+        }
     }
 
     @Test
@@ -670,7 +697,10 @@ private fun ListPane(
     onRetrySync: () -> Unit = {},
     onAbandonSync: (() -> Unit)? = null,
     onItemClick: (ItemListRow) -> Unit = {},
-    onNoteClick: (NoteSummaryRow) -> Unit = {}
+    onNoteClick: (NoteSummaryRow) -> Unit = {},
+    selectionMode: Boolean = false,
+    selectedItemKeys: Set<String> = emptySet(),
+    onToggleItemSelection: (String) -> Unit = {}
 ) {
     ZoteroStudyTheme(darkTheme = false) {
         ItemListPane(
@@ -701,6 +731,9 @@ private fun ListPane(
             onSearchWholeLibrary = {},
             onItemClick = onItemClick,
             onNoteClick = onNoteClick,
+            selectionMode = selectionMode,
+            selectedItemKeys = selectedItemKeys,
+            onToggleItemSelection = onToggleItemSelection,
             onCancelPrefetch = {},
             appliedSearchQuery = "",
             searchMatchedAuthors = emptyMap(),

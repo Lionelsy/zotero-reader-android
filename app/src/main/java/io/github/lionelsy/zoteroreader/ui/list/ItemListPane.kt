@@ -8,8 +8,11 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +53,7 @@ import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
@@ -66,6 +70,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
@@ -89,7 +94,9 @@ import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -184,7 +191,19 @@ fun ItemListPane(
     // Closing a note reader returns input focus to the exact card that opened it. The host sets
     // the key while the reader is open; null keeps the pane-level fallback for previews/tests.
     returnFocusNoteKey: String? = null,
-    returnFocusNoteRequester: FocusRequester? = null
+    returnFocusNoteRequester: FocusRequester? = null,
+    // False until settings/account binding lands: keeps credential-derived guide and empty states
+    // off the first frames without changing the list projection's own contentLoaded contract.
+    settingsLoaded: Boolean = true,
+    // W3 list multi-select mode. Defaults keep previews and older hosts on the single-click path.
+    selectionMode: Boolean = false,
+    selectedItemKeys: Set<String> = emptySet(),
+    onOpenSelectionMode: (() -> Unit)? = null,
+    onEnterSelectionMode: ((String) -> Unit)? = null,
+    onToggleItemSelection: (String) -> Unit = {},
+    onExitSelectionMode: () -> Unit = {},
+    onToggleSelectAllVisible: () -> Unit = {},
+    onDownloadSelected: () -> Unit = {}
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
@@ -228,7 +247,15 @@ fun ItemListPane(
             onSearchQueryChange = onSearchQueryChange,
             onSortOrderChange = onSortOrderChange,
             onSyncClick = onSyncClick,
-            onOpenSettings = onOpenSettings
+            onOpenSettings = onOpenSettings,
+            selectionMode = selectionMode,
+            selectedCount = items.count { it.key in selectedItemKeys },
+            allVisibleSelected = items.isNotEmpty() &&
+                items.distinctBy { it.key }.all { it.key in selectedItemKeys },
+            onOpenSelectionMode = onOpenSelectionMode,
+            onExitSelectionMode = onExitSelectionMode,
+            onToggleSelectAllVisible = onToggleSelectAllVisible,
+            onDownloadSelected = onDownloadSelected
         )
 
         // Primary top-bar hairline aligned horizontally across all 3 panes on expanded screens.
@@ -259,8 +286,10 @@ fun ItemListPane(
         // Main Content Area
         when {
             // Cold start: show a static skeleton until the projection backing this view has
-            // emitted once, so the first frame never flashes "welcome"/"no items yet".
-            !contentLoaded -> {
+            // emitted once, so the first frame never flashes "welcome"/"no items yet". The same
+            // skeleton covers the short gap before settings/account binding lands, because the
+            // empty-state copy is credential-derived until then.
+            !contentLoaded || (!settingsLoaded && items.isEmpty() && notes.isEmpty()) -> {
                 ListSkeleton(
                     modifier = Modifier
                         .weight(1f)
@@ -272,7 +301,7 @@ fun ItemListPane(
             // sync lands. It also covers "configured but never synced", where step 2 (sync now)
             // is the actionable next move; once `hasEverSynced` turns true the caller falls
             // through to the normal (possibly empty) library view.
-            UiCopy.shouldShowFirstRunGuide(
+            settingsLoaded && UiCopy.shouldShowFirstRunGuide(
                 isLibraryEmpty = items.isEmpty() && notes.isEmpty(),
                 isSearching = appliedSearchQuery.isNotBlank(),
                 hasZoteroConfigured = hasZoteroConfigured,
@@ -378,8 +407,15 @@ fun ItemListPane(
                             manualTags = stableTags,
                             noteCount = noteCountsByItem[item.key] ?: 0,
                             matchedAuthor = matchedAuthors[item.key],
-                            selected = isSelected,
-                            onClick = { onItemClick(item) }
+                            selected = if (selectionMode) null else isSelected,
+                            batchSelected = if (selectionMode) item.key in selectedItemKeys else null,
+                            onClick = { onItemClick(item) },
+                            onToggleBatchSelection = { onToggleItemSelection(item.key) },
+                            onLongClick = if (!selectionMode && onEnterSelectionMode != null) {
+                                { onEnterSelectionMode(item.key) }
+                            } else {
+                                null
+                            }
                         )
                     }
                 }
@@ -401,11 +437,28 @@ private fun ListTopBar(
     onSearchQueryChange: (String) -> Unit,
     onSortOrderChange: (ItemSortOrder) -> Unit,
     onSyncClick: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    selectionMode: Boolean,
+    selectedCount: Int,
+    allVisibleSelected: Boolean,
+    onOpenSelectionMode: (() -> Unit)?,
+    onExitSelectionMode: () -> Unit,
+    onToggleSelectAllVisible: () -> Unit,
+    onDownloadSelected: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
+    if (selectionMode) {
+        SelectionTopBar(
+            selectedCount = selectedCount,
+            allVisibleSelected = allVisibleSelected,
+            onExitSelectionMode = onExitSelectionMode,
+            onToggleSelectAllVisible = onToggleSelectAllVisible,
+            onDownloadSelected = onDownloadSelected
+        )
+        return
+    }
     // Search applies as the user types (debounced); the IME action only needs to dismiss the
     // keyboard so the results are not covered.
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -642,6 +695,27 @@ private fun ListTopBar(
                             }
                             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                         }
+                        if (!isNotesView && onOpenSelectionMode != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.list_batch_action_enter),
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudDownload,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                onClick = {
+                                    compactOverflowExpanded = false
+                                    onOpenSelectionMode()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -733,6 +807,21 @@ private fun ListTopBar(
                     )
                 }
 
+                // Batch selection entry (also available through long press on any row)
+                if (!isNotesView && onOpenSelectionMode != null) {
+                    IconButton(
+                        onClick = onOpenSelectionMode,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudDownload,
+                            contentDescription = stringResource(R.string.list_batch_action_enter),
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
                 // Settings Button
                 IconButton(
                     onClick = onOpenSettings,
@@ -746,6 +835,68 @@ private fun ListTopBar(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SelectionTopBar(
+    selectedCount: Int,
+    allVisibleSelected: Boolean,
+    onExitSelectionMode: () -> Unit,
+    onToggleSelectAllVisible: () -> Unit,
+    onDownloadSelected: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .padding(start = 4.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = onExitSelectionMode,
+            modifier = Modifier.size(48.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = stringResource(R.string.list_batch_action_exit_selection),
+                tint = colors.onSurface,
+                modifier = Modifier.size(21.dp)
+            )
+        }
+        Text(
+            text = stringResource(R.string.list_batch_selection_count, selectedCount),
+            style = MaterialTheme.typography.titleSmall,
+            color = colors.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 4.dp)
+        )
+        IconButton(
+            onClick = onToggleSelectAllVisible,
+            modifier = Modifier.size(48.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = if (allVisibleSelected) {
+                    stringResource(R.string.list_batch_action_deselect_all)
+                } else {
+                    stringResource(R.string.list_batch_action_select_all)
+                },
+                tint = if (allVisibleSelected) colors.primary else colors.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        TextButton(
+            onClick = onDownloadSelected,
+            enabled = selectedCount > 0,
+            modifier = Modifier.heightIn(min = 48.dp)
+        ) {
+            Text(stringResource(R.string.list_batch_action_download))
         }
     }
 }
@@ -1058,6 +1209,7 @@ private fun PrefetchProgressRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PaperListCard(
     item: ItemListRow,
@@ -1067,11 +1219,17 @@ private fun PaperListCard(
     // Whether this card is the one open in the detail pane. Null in a host that highlights
     // nothing (the single-pane list), which is what keeps the card free of a selection state.
     selected: Boolean?,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    // Non-null only while batch multi-select mode is active; then the card is a Checkbox toggle
+    // and never opens the detail pane.
+    batchSelected: Boolean? = null,
+    onToggleBatchSelection: () -> Unit = onClick,
+    onLongClick: (() -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val untitledLabel = stringResource(R.string.sidebar_list_item_untitled)
+    val longClickLabel = stringResource(R.string.list_batch_item_long_click)
     // Hoisted: the semantics blocks below are not composable scopes.
     val unreadDescription = stringResource(R.string.sidebar_list_item_unread)
     val cachedPdfDescription = stringResource(R.string.sidebar_list_cached_pdf_accessibility)
@@ -1079,25 +1237,36 @@ private fun PaperListCard(
         stringResource(R.string.sidebar_list_search_matched_author, it)
     }
 
-    val isOpen = selected == true
-    val cardBg = if (isOpen) extended.selectedCardBackground else colors.surface
-    val cardBorder = if (isOpen) extended.selectedCardBorder else extended.hairlineDivider
+    val isOpen = selected == true && batchSelected == null
+    val isSelectedVisual = isOpen || batchSelected == true
+    val cardBg = if (isSelectedVisual) extended.selectedCardBackground else colors.surface
+    val cardBorder = if (isSelectedVisual) extended.selectedCardBorder else extended.hairlineDivider
+
+    val interactionModifier = when {
+        batchSelected != null -> Modifier.selectable(
+            selected = batchSelected,
+            role = Role.Checkbox,
+            onClick = onToggleBatchSelection
+        )
+        selected != null -> Modifier
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+                onLongClickLabel = if (onLongClick != null) longClickLabel else null
+            )
+            .semantics { this.selected = selected }
+        else -> Modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick,
+            onLongClickLabel = if (onLongClick != null) longClickLabel else null
+        )
+    }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            // A master-detail list item, not a tab: `selected` alone is what TalkBack needs to say
-            // "selected" for the card that is open in the detail pane. A host that highlights
-            // nothing gets a plain clickable instead: `selectable(selected = false)` would make
-            // TalkBack read "not selected" on every card of the phone list.
-            .then(
-                if (selected != null) {
-                    Modifier.selectable(selected = selected, onClick = onClick)
-                } else {
-                    Modifier.clickable(onClick = onClick)
-                }
-            ),
+            .then(interactionModifier),
         shape = RoundedCornerShape(12.dp),
         color = cardBg,
         border = BorderStroke(1.dp, cardBorder),
@@ -1108,7 +1277,7 @@ private fun PaperListCard(
                 .fillMaxWidth()
                 .drawWithContent {
                     drawContent()
-                    if (isOpen) {
+                    if (isSelectedVisual) {
                         // Left 3dp Academic Navy indicator bar for selected state (zero Intrinsic measurement)
                         drawRect(
                             color = colors.primary,
@@ -1147,6 +1316,33 @@ private fun PaperListCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (batchSelected != null) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (batchSelected) colors.primary else Color.Transparent
+                            )
+                            .border(
+                                width = 1.5.dp,
+                                color = if (batchSelected) colors.primary else colors.outline,
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (batchSelected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = colors.onPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             // Metadata Line: First Author · Year · Venue/Publication · matched author (search only)

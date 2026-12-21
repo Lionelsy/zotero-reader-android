@@ -8,6 +8,7 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.CredentialRemoval
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.prefs.OneDriveStartupSeed
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
@@ -98,7 +99,8 @@ class OneDriveAuthManager(
     okHttpClient: OkHttpClient = OkHttpClient(),
     private val tokenEndpoint: String = "${OAuthConstants.AUTHORITY_BASE}/token",
     private val graphMeEndpoint: String = DEFAULT_GRAPH_ME_ENDPOINT,
-    private val strings: AppStrings
+    private val strings: AppStrings,
+    private val startupSeed: OneDriveStartupSeed? = null
 ) : OneDriveAuthService {
 
     internal var authorizeEndpoint: String = "${OAuthConstants.AUTHORITY_BASE}/authorize"
@@ -166,17 +168,29 @@ class OneDriveAuthManager(
      */
     private var sessionGeneration: Long = 0L
 
-    private val _accountState = MutableStateFlow(readAccountStateFromPrefs())
+    /** The seed is usable only while no secret changed since it was derived. */
+    private fun currentStartupSeed(): OneDriveStartupSeed? =
+        startupSeed?.takeIf { it.credentialRevision == prefs.secretRevision }
+
+    private val _accountState = MutableStateFlow(
+        currentStartupSeed()?.account ?: readAccountStateFromPrefs()
+    )
     override val accountState: StateFlow<OneDriveAccountInfo> = _accountState.asStateFlow()
 
     init {
         synchronized(pkceLock) {
+            val seed = currentStartupSeed()
+            if (startupSeed != null && seed == null) {
+                // A credential write raced construction: refresh the account from storage before
+                // the binding/grant checks below decide anything.
+                _accountState.value = readAccountStateFromPrefs()
+            }
             // First, before the stored session can be used or refreshed: a grant wider than the
             // requested read-only scopes is dropped even when an earlier version kept it.
-            dropOverbroadStoredGrantLocked()
+            val dropped = dropOverbroadStoredGrantLocked(seed)
             // Bind credentials restored from a previous process to the Client ID configured at
             // startup. A later settings save then compares against this value and invalidates.
-            if (hasSessionMaterialLocked()) {
+            if (hasSessionMaterialLocked(if (dropped) null else seed)) {
                 boundClientId = effectiveClientIdLocked()
                 clientIdBindingKnown = true
             }
@@ -972,14 +986,16 @@ class OneDriveAuthManager(
     }
 
     /** Any persisted artifact whose lifetime is tied to one Azure application. */
-    private fun hasSessionMaterialLocked(): Boolean =
-        !prefs.oneDriveAccessToken.isNullOrBlank() ||
+    private fun hasSessionMaterialLocked(seed: OneDriveStartupSeed? = null): Boolean {
+        if (seed != null) return seed.hasAnySessionMaterial
+        return !prefs.oneDriveAccessToken.isNullOrBlank() ||
             !prefs.oneDriveRefreshToken.isNullOrBlank() ||
             !prefs.oneDriveAccountDisplayName.isNullOrBlank() ||
             !prefs.oneDriveAccountEmail.isNullOrBlank() ||
             !prefs.oneDrivePkceCodeVerifier.isNullOrBlank() ||
             !prefs.oneDriveOAuthState.isNullOrBlank() ||
             prefs.oneDriveOAuthStateCreatedAt > 0L
+    }
 
     /**
      * Ends the session the way the app does it on its own; [signOutLocked] is the user's way.
@@ -1020,9 +1036,13 @@ class OneDriveAuthManager(
      *
      * Caller must hold [pkceLock].
      */
-    private fun dropOverbroadStoredGrantLocked(): Boolean {
-        val hasTokens = !prefs.oneDriveAccessToken.isNullOrBlank() ||
-            !prefs.oneDriveRefreshToken.isNullOrBlank()
+    private fun dropOverbroadStoredGrantLocked(seed: OneDriveStartupSeed? = null): Boolean {
+        val hasTokens = if (seed != null) {
+            seed.hasAccessToken || seed.hasRefreshToken
+        } else {
+            !prefs.oneDriveAccessToken.isNullOrBlank() ||
+                !prefs.oneDriveRefreshToken.isNullOrBlank()
+        }
         if (!hasTokens || prefs.oneDriveScopeStatus != OneDriveScopeStatus.WRITE_DETECTED) {
             return false
         }

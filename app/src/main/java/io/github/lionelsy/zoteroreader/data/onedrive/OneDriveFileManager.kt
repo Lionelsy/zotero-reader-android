@@ -576,6 +576,14 @@ interface PrefetchFileResolver {
 }
 
 /**
+ * Optional read-only availability probe for folder-only translation planning. Direct folders are
+ * probed on disk and SAF trees use document metadata selection without staging any bytes.
+ */
+interface LocalMirrorAvailabilityProbe {
+    suspend fun hasLocalMirrorCopyForPrefetch(attachment: AttachmentEntity): Boolean
+}
+
+/**
  * Thread-safe byte budget for one collection prefetch. Only bytes newly written into the app
  * cache consume it; cache hits and directly read local-mirror files cost nothing. Once the
  * remaining budget cannot fit a file, that file is skipped before any request or staging copy
@@ -915,6 +923,22 @@ interface DownloadQuiescer {
 
     /** Keys with an operation still running, for the cache-wipe diagnostic log. */
     fun activeOperationKeys(): List<String>
+}
+
+/**
+ * Per-attachment cache-removal gate implemented by [OneDriveFileManager]. It is checked inside
+ * the same `operationLock` as operation registration, so a direct resolve/download call cannot
+ * slip in between "cancel this key" and the deletion of its cache directory.
+ */
+interface KeyDownloadQuiescer {
+    /** Rejects new work for [attachmentKey] and marks in-flight work as a cache-wipe cancel. */
+    fun beginKeyClear(attachmentKey: String)
+
+    /** Re-allows work for [attachmentKey] after a removal. Idempotent. */
+    fun endKeyClear(attachmentKey: String)
+
+    /** Marks in-flight work for [attachmentKey] as a cache-wipe cancel without closing the gate. */
+    fun cancelKeyDownloadsForCacheWipe(attachmentKey: String)
 }
 
 /**
@@ -1592,9 +1616,10 @@ class OneDriveFileManager internal constructor(
     unverifiedCopyDirOverride: File? = null,
     maxConcurrentDownloads: Int = DEFAULT_MAX_CONCURRENT_DOWNLOADS
 ) : OneDriveFileService, DownloadQuiescer, ScopedDownloadCanceller, AttachmentResolutionProvenance,
-    BudgetedPrefetchFileResolver, DownloadStateSynchronizer, CachedDigestMemoInvalidator,
-    UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource, DownloadWaitNoticeSource,
-    NoteImageLocalFileSource, NoteImageInvalidationSource, DetachedDownloadFailurePublisher {
+    BudgetedPrefetchFileResolver, LocalMirrorAvailabilityProbe, DownloadStateSynchronizer,
+    CachedDigestMemoInvalidator, UnverifiedLocalCopyWiper, OrphanPartSweeper, CacheNoticeSource,
+    DownloadWaitNoticeSource, NoteImageLocalFileSource, NoteImageInvalidationSource,
+    DetachedDownloadFailurePublisher, KeyDownloadQuiescer {
 
     constructor(
         context: Context,
@@ -1745,6 +1770,9 @@ class OneDriveFileManager internal constructor(
     private val operationLock = Any()
     private val activeOperations = LinkedHashSet<ActiveOperation>()
     private var clearingAll = false
+
+    /** Attachment keys currently withheld for per-key cache removal (nesting counts). */
+    private val clearingKeys = HashMap<String, Int>()
 
     /**
      * Registration generation per attachment key, guarded by [operationLock] and advanced inside
@@ -2073,6 +2101,35 @@ class OneDriveFileManager internal constructor(
         protectedAttachmentKeys = protectedAttachmentKeys,
         prefetchBudget = prefetchBudget
     )
+
+    override suspend fun hasLocalMirrorCopyForPrefetch(attachment: AttachmentEntity): Boolean {
+        val safeKey = runCatching {
+            OneDrivePathEncoder.validateAttachmentKey(attachment.key)
+        }.getOrNull() ?: return false
+        if (!attachment.isPdf()) return false
+        val mirrorPath = prefs.localStorageMirrorPath.trim()
+        if (mirrorPath.isEmpty()) return false
+        if (!mirrorPath.startsWith("content://", ignoreCase = true)) {
+            val root = File(mirrorPath)
+            if (!root.exists() || !root.isDirectory || !root.canRead()) {
+                throw LocalMirrorUnavailableException(mirrorPath, strings)
+            }
+            return locateDirectMirrorFile(root, safeKey, attachment) != null
+        }
+        if (!safDocumentAccess.isAvailable) return false
+        return try {
+            safDocumentAccess.selectDocument(
+                safeKey = safeKey,
+                attachment = attachment,
+                treeUriString = mirrorPath,
+                operation = null
+            ) != null
+        } catch (_: LocalMirrorPermissionRevokedException) {
+            false
+        } catch (_: LocalMirrorUnavailableException) {
+            false
+        }
+    }
 
     /**
      * Resolves [attachment] from the configured local folder only. Never contacts Graph.
@@ -2561,6 +2618,36 @@ class OneDriveFileManager internal constructor(
         cancelRegisteredDownloads(activeDownloads.values)
     }
 
+    override fun beginKeyClear(attachmentKey: String) {
+        val safeKey = normalizeCancelKey(attachmentKey)
+        synchronized(operationLock) {
+            clearingKeys[safeKey] = (clearingKeys[safeKey] ?: 0) + 1
+        }
+        cancelKeyDownloadsForCacheWipe(safeKey)
+    }
+
+    override fun endKeyClear(attachmentKey: String) {
+        val safeKey = normalizeCancelKey(attachmentKey)
+        synchronized(operationLock) {
+            val depth = (clearingKeys[safeKey] ?: 1) - 1
+            if (depth <= 0) clearingKeys.remove(safeKey) else clearingKeys[safeKey] = depth
+        }
+    }
+
+    override fun cancelKeyDownloadsForCacheWipe(attachmentKey: String) {
+        val safeKey = normalizeCancelKey(attachmentKey)
+        val operations = synchronized(operationLock) {
+            activeOperations.filter { it.attachmentKey == safeKey }
+        }
+        operations.forEach { it.cancelForCacheWipe() }
+        val handle = activeDownloads[safeKey]
+        handle?.cancel()
+        if (handle != null || operations.isNotEmpty()) {
+            updateState(safeKey, DownloadState.Idle)
+            Log.d(TAG, "Cancelled OneDrive download for cache removal")
+        }
+    }
+
     override suspend fun cancelAllDownloadsAndAwait(timeoutMillis: Long): Boolean {
         cancelAllDownloads()
         return awaitDownloadsIdle(timeoutMillis)
@@ -2613,7 +2700,7 @@ class OneDriveFileManager internal constructor(
      */
     private fun registerOperation(attachmentKey: String, job: Job?): ActiveOperation? =
         synchronized(operationLock) {
-            if (clearingAll) {
+            if (clearingAll || clearingKeys.containsKey(attachmentKey)) {
                 null
             } else {
                 ActiveOperation(attachmentKey, job).also { operation ->
@@ -3034,13 +3121,12 @@ class OneDriveFileManager internal constructor(
             }
             onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.CACHE_POINTER_WRITTEN)
             if (operation.isCancelled || !currentCoroutineContext().isActive) {
-                // A cancel raced this commit. Only a copy this call staged or replaced needs
-                // rolling back: remove its pointer and file, never leave a cache entry pointing
-                // at a file the wipe was supposed to delete. An already-fresh hit was valid
-                // before this call, so a cancel only skips the open and keeps that copy and its
-                // pointer. The rollback is non-cancellable so a suspended metadata write
-                // cannot drop it.
-                if (!alreadyFresh) {
+                // A cancel raced this commit. A cache wipe/clear-all discards the freshly staged
+                // copy and its pointer (non-cancellable so a suspended metadata write cannot drop
+                // the rollback); an ordinary user cancel or system timeout keeps the committed
+                // copy and pointer, matching the OneDrive Graph download path. An already-fresh
+                // hit was valid before this call, so a cancel only skips the open and keeps it.
+                if (!alreadyFresh && operation.discardsCommittedFileOnCancel) {
                     withContext(NonCancellable) {
                         rollbackCommittedCachePointer(
                             safeKey,

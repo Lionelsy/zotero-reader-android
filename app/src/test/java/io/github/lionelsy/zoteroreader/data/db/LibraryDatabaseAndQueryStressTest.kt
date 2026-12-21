@@ -1694,6 +1694,20 @@ class LibraryDatabaseAndQueryStressTest {
         override suspend fun getAttachmentsForItem(itemKey: String): List<AttachmentEntity> =
             attachments.values.filter { it.parentItemKey == itemKey && !it.isDeleted }
 
+        override suspend fun getAttachmentsForItemsChunk(itemKeys: List<String>): List<AttachmentEntity> {
+            checkBindLimit(itemKeys, "getAttachmentsForItemsChunk")
+            val wanted = itemKeys.toSet()
+            return attachments.values
+                .filter { it.parentItemKey in wanted }
+                .sortedWith(compareBy<AttachmentEntity> { it.parentItemKey.orEmpty() }.thenBy { it.key })
+        }
+
+        override suspend fun getBilingualPairsForItemsChunk(itemKeys: List<String>): List<BilingualPairEntity> {
+            checkBindLimit(itemKeys, "getBilingualPairsForItemsChunk")
+            val wanted = itemKeys.toSet()
+            return bilingualPairs.values.filter { it.itemKey in wanted }
+        }
+
         override suspend fun getItemsWithReadTimestamps(): List<ReadingProgressItemRow> =
             items.values
                 .filter { it.lastReadAt > 0 }

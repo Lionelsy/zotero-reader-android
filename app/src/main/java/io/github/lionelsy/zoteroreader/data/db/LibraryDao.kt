@@ -942,6 +942,42 @@ abstract class LibraryDao {
     // Local Read Status, FTS Projections & Item Attachment Flags
     // -------------------------------------------------------------------------
 
+    @Query(
+        """
+        SELECT * FROM attachments
+        WHERE parentItemKey IN (:itemKeys)
+        ORDER BY parentItemKey ASC, `key` ASC
+        """
+    )
+    abstract suspend fun getAttachmentsForItemsChunk(itemKeys: List<String>): List<AttachmentEntity>
+
+    open suspend fun getAttachmentsForItemsChunked(itemKeys: List<String>): List<AttachmentEntity> {
+        val uniqueKeys = itemKeys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) return getAttachmentsForItemsChunk(uniqueKeys)
+        val result = ArrayList<AttachmentEntity>()
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            result.addAll(getAttachmentsForItemsChunk(chunk))
+        }
+        return result
+    }
+
+    @Query("SELECT * FROM bilingual_pairs WHERE itemKey IN (:itemKeys)")
+    abstract suspend fun getBilingualPairsForItemsChunk(itemKeys: List<String>): List<BilingualPairEntity>
+
+    open suspend fun getBilingualPairsForItemsChunked(
+        itemKeys: List<String>
+    ): List<BilingualPairEntity> {
+        val uniqueKeys = itemKeys.filter { it.isNotBlank() }.distinct()
+        if (uniqueKeys.isEmpty()) return emptyList()
+        if (uniqueKeys.size <= SQLITE_BIND_CHUNK) return getBilingualPairsForItemsChunk(uniqueKeys)
+        val result = ArrayList<BilingualPairEntity>()
+        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
+            result.addAll(getBilingualPairsForItemsChunk(chunk))
+        }
+        return result
+    }
+
     @Query("SELECT * FROM items WHERE `key` IN (:keys)")
     abstract suspend fun getItemsByKeys(keys: List<String>): List<ItemEntity>
 

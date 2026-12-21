@@ -92,6 +92,7 @@ class ClearAllOwnershipContractTest {
             },
             refusedMessage = { ResourceFileAppStrings()[R.string.viewmodel_clear_start_refused] },
             inProgressMessage = { ResourceFileAppStrings()[R.string.viewmodel_clearing_in_progress] },
+            maintenanceBusyMessage = { ResourceFileAppStrings()[R.string.viewmodel_clear_aborted_maintenance] },
             bumpClearEpoch = { events += "bump-epoch" },
             endOneDriveSignIn = { events += "end-sign-in" },
             cancelOAuthCallbacks = { events += "cancel-oauth" },
@@ -180,6 +181,15 @@ class ClearAllOwnershipContractTest {
             listOf("bump-epoch", "end-sign-in", "cancel-oauth", "reset-pointers"),
             started.events
         )
+
+        // BUSY_MAINTENANCE refuses before any destructive UI/OAuth hand-off effect runs.
+        val maintenanceBusy = HandoffHarness(ClearAllStart.BUSY_MAINTENANCE)
+        maintenanceBusy.handoff.clearAllCredentials()
+        assertEquals(
+            listOf(ResourceFileAppStrings()[R.string.viewmodel_clear_aborted_maintenance]),
+            maintenanceBusy.messages
+        )
+        assertTrue("a maintenance-busy refusal must not reset UI/OAuth: ${maintenanceBusy.events}", maintenanceBusy.events.isEmpty())
 
         // ALREADY_RUNNING (the race past the entry check) sends no "in progress" line, but the
         // effects still run in the same order.

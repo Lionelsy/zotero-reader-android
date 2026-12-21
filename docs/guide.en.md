@@ -6,9 +6,11 @@ This guide is for people who have installed Zotero Reader and plan to read with 
 
 ### Day-to-day sync pulls only changes
 
-When you tap **Sync now**, the app fetches only collections, items, attachments, notes, and annotations that changed since the last successful sync; unchanged content is not fetched again. Sync itself does not download PDFs; a PDF is fetched only when you open an item or explicitly cache a collection for offline use.
+When you tap **Sync now**, the app fetches only collections, items, attachments, notes, and annotations that changed since the last successful sync; unchanged content is not fetched again. Sync itself does not download PDFs; a PDF is fetched only when you open an item, explicitly cache a collection for offline use, or batch download translations.
 
 The first sync is a full sync: N in the progress display is the total number of Zotero objects (papers, attachments, notes, and annotations), not the number of papers. A large library may take several minutes. Sync does not depend on the screen you have open, and a foreground service runs and shows progress during it. On Android 13 and later, if notifications are not allowed in system settings, the notification shade does not show progress, but sync continues normally. By design, the app can keep working when you switch to another app, but it is safest to stay in the foreground during the first sync of a large library.
+
+Settings offers an off-by-default **Incremental sync on return**. When enabled, it tries one incremental sync only when you open or return to the app and more than 6 hours have passed since the last successful sync; the first sync still needs a manual run, a pending full re-fetch is never started automatically, and failures back off starting at 30 minutes. There is no scheduled background sync, boot start, or system-scheduled job, and no network-state permission is requested.
 
 ### Failures do not lose progress
 
@@ -166,14 +168,17 @@ Notes can be read on the item detail page, in the PDF split view, and in **All n
 - Links in a note open only when you tap them: web links go to the system browser, and email links (`mailto:`) go to the system email app, where the app you choose handles them.
 - If the rich layout fails to load, the note first falls back to plain text; **Retry rich-text rendering** loads the rich layout again, at most twice, and the button is no longer shown after that.
 
-## Collection offline cache
+## Collection offline cache and batch translation downloads
 
 Here, "collection" refers to a collection in your personal library, not a group library.
 
-- In the menu of a collection in the sidebar, tap **Cache this collection's PDFs for offline use**; the app processes the attachments in that collection one by one and shows progress and a cancel button at the top of the list.
-- Offline caching also works when only a local folder is configured: attachments not present locally are recorded as failed and the rest are still processed, so the whole batch does not stop just because OneDrive is not signed in.
-- The cache is subject to the cache limit in Settings. PDFs cached for offline use that have never been opened are evicted first, and PDFs you have actually read are evicted after them; offline caching itself does not mark items as read or change the last page read.
-- When it finishes, a one-line summary reports how many are available offline, how many were evicted by the limit, and how many failed. Evicted files are fetched again when you open them.
+- In the menu of a collection in the sidebar, tap **Cache this collection's PDFs for offline use**; or long-press an item in the list / tap **Batch download translations** in the top bar to enter multi-select (with select-all-visible and exit). The app scans the chosen scope and opens the shared bottom confirmation card.
+- The card shows selected papers, papers/files to queue, skipped counts (no translation, ambiguous, already offline), estimated new bytes, and the cache limit. You can temporarily switch between "Translations only / Original if untranslated / All PDFs" and "Single-column first / Dual-language first / Both"; changes recalculate after about one second but **never start automatically**, so you must tap **Start download**. The card's initial choice comes from the translation format preference in Settings (single-column first by default) and the temporary switch is not saved back.
+- Translation evidence is checked in order: a manual bilingual pair, then the `BabelDOC_translated` tag, then strict file-name markers (for example `_zh-CN_mono`, `_zh-CN_dual`, `-mono`, `-dual`). Multiple candidates of the same format in one layer are ambiguous and skipped rather than guessed. Papers without a translation, ambiguous candidates, and already-offline files are not reported as failures.
+- Single, batch, translation, and collection downloads share one in-app queue, merged notification, and cancellation. The queue bar opens a sheet with per-item progress/wait reason/failure reason and per-item cancel or retry; the in-app "Cancel all" cancels only PDF downloads, not sync, while the notification's "Cancel all" stops both sync and downloads. The queue is in memory only and is discarded on clear-all, account switch, or process end.
+- Translation batch downloads and offline caching also work in a local-folder-only setup: translation files missing from the local folder are marked unavailable and the rest continue, so the batch does not stop for lack of OneDrive sign-in.
+- The cache is subject to the cache limit in Settings. PDFs cached for offline use that have never been opened are evicted first, and PDFs you have actually read are evicted after them; offline caching itself does not mark items as read or change the last page read. Execution clamps the confirmed budget to the space free at that moment and reports files that no longer fit as skipped over limit.
+- The final summary reports papers/files saved offline, files evicted by the limit, failures, over-limit/unavailable skips, and papers skipped as untranslated, ambiguous, or already offline. When Android 15's cumulative dataSync foreground-service time limit is reached, the app stops with normal-cancel semantics and keeps already committed cache files.
 
 ## Still have questions
 

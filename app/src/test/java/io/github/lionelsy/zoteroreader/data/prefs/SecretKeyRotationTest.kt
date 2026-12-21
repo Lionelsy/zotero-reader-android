@@ -111,6 +111,7 @@ class SecretKeyRotationTest {
         var deleteThrows: (Int) -> Boolean = { false }
         var createFailure: Throwable? = null
         val deletedGenerations = mutableListOf<Int>()
+        var hardwareStatusCalls = 0
 
         fun keyFor(generation: Int): SecretKey? = slots[generation % 2]
 
@@ -159,12 +160,14 @@ class SecretKeyRotationTest {
         override fun hardwareStatus(): SecretKeyHardwareStatus =
             hardwareStatusForGeneration(0)
 
-        override fun hardwareStatusForGeneration(generation: Int): SecretKeyHardwareStatus =
-            if (generation % 2 == 0) {
+        override fun hardwareStatusForGeneration(generation: Int): SecretKeyHardwareStatus {
+            hardwareStatusCalls++
+            return if (generation % 2 == 0) {
                 SecretKeyHardwareStatus(insideSecureHardware = true, strongBoxBacked = true)
             } else {
                 SecretKeyHardwareStatus(insideSecureHardware = true, strongBoxBacked = false)
             }
+        }
 
         private fun newAesKey(): SecretKey =
             KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
@@ -772,6 +775,28 @@ class SecretKeyRotationTest {
         assertTrue("the active generation alias must stay", provider.hasKey(limit))
         assertFalse("no wrapped generation alias may be created", provider.hasKey(limit + 1))
         assertEquals("limit-retained-value", store.getString("zotero_api_key"))
+    }
+
+    @Test
+    fun hardwareStatusIsCachedPerActiveGeneration() {
+        val file = newFile()
+        val provider = GenerationTestKeyProvider()
+        val store = newStore(file, provider)
+        store.putString("zotero_api_key", "cache-value")
+
+        assertTrue(store.isInsideSecureHardware)
+        assertTrue(store.isStrongBoxBacked)
+        assertEquals("both flags on one generation share one KeyInfo probe", 1, provider.hardwareStatusCalls)
+
+        assertTrue(store.isInsideSecureHardware)
+        assertTrue(store.isStrongBoxBacked)
+        assertEquals("later reads reuse the cached status", 1, provider.hardwareStatusCalls)
+
+        store.removeCredentials("some_other_key")
+        assertTrue("rotation moves the active generation", provider.hasKey(1))
+        assertTrue(store.isInsideSecureHardware)
+        assertFalse(store.isStrongBoxBacked)
+        assertEquals("a new generation must be probed again", 2, provider.hardwareStatusCalls)
     }
 
     @Test

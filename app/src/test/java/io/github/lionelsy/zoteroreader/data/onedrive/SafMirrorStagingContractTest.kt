@@ -254,7 +254,7 @@ class SafMirrorStagingContractTest {
     }
 
     @Test
-    fun cancellingTheCallerJobDuringTheSafMetadataCommitLeavesNoCachedStateForTheRolledBackFile() =
+    fun cancellingTheCallerJobDuringTheSafMetadataCommitKeepsTheCommittedCopy() =
         runBlocking {
             val key = "KEY00001"
             val attachment = pdfAttachment(key)
@@ -297,13 +297,18 @@ class SafMirrorStagingContractTest {
                 "a cancelled SAF open reports a cancellation: ${result.exceptionOrNull()}",
                 result.exceptionOrNull() is CancellationException
             )
-            assertFalse("the rolled-back copy must be deleted: $target", target.exists())
-            assertNull(
-                "the rolled-back cache pointer must be cleared",
+            assertTrue("an ordinary cancel must keep the committed copy: $target", target.exists())
+            assertTrue(
+                "the committed copy must keep its bytes",
+                target.readBytes().contentEquals(freshBytes)
+            )
+            assertEquals(
+                "the committed cache pointer must be kept",
+                target.absolutePath,
                 metadata.getAttachmentByKey(key)?.localCachePath
             )
             val state = manager.downloadStates.value[key]
-            assertNull("no Cached state may point at the deleted file, got $state", state)
+            assertNull("no Cached state may be published for a cancelled open, got $state", state)
         }
 
     /** Seeds an already-fresh SAF cache copy and its matching row, returning the cached file. */
@@ -443,7 +448,7 @@ class SafMirrorStagingContractTest {
     }
 
     @Test
-    fun cancellingAStagedSafCopyAfterTheMetadataCommitStillRollsBack() = runBlocking {
+    fun cancellingAStagedSafCopyAfterTheMetadataCommitKeepsTheCommittedCopy() = runBlocking {
         val key = "KEY00001"
         val attachment = pdfAttachment(key)
         metadata.putAttachment(attachment)
@@ -459,17 +464,55 @@ class SafMirrorStagingContractTest {
             result.exceptionOrNull() is CancellationException
         )
         assertEquals("the local document must have been staged before the commit", 1, opens)
-        assertFalse("the freshly staged copy must still be rolled back: $target", target.exists())
-        assertNull(
-            "the rolled-back cache pointer must be cleared",
+        assertTrue("an ordinary cancel must keep the committed copy: $target", target.exists())
+        assertTrue(
+            "the committed copy must keep its bytes",
+            target.readBytes().contentEquals(freshBytes)
+        )
+        assertEquals(
+            "the committed cache pointer must be kept",
+            target.absolutePath,
             metadata.getAttachmentByKey(key)?.localCachePath
         )
         assertNull(
-            "no Cached state may point at the rolled-back file",
+            "no Cached state may be published for a cancelled open",
+            manager.downloadStates.value[key]
+        )
+        assertEquals(
+            "the committed copy is the only cache file left",
+            listOf("$key/Paper.pdf"),
+            cachedFilesUnderCacheDir()
+        )
+    }
+
+    @Test
+    fun cacheWipeDuringTheSafMetadataCommitDiscardsTheCommittedCopyAndPointer() = runBlocking {
+        val key = "KEY00001"
+        val attachment = pdfAttachment(key)
+        metadata.putAttachment(attachment)
+        var opens = 0
+        manager.safDocumentAccess = fakeAccess(bytes = freshBytes, onOpen = { opens++ })
+
+        val result = cancelAtTheSafMetadataCommit(attachment) { _ -> manager.cancelAllDownloads() }
+
+        val target = File(File(cacheDir, key), "Paper.pdf").canonicalFile
+        assertTrue("a cache-wiped SAF open must fail instead of opening", result.isFailure)
+        assertTrue(
+            "a cache-wiped SAF open reports a cancellation: ${result.exceptionOrNull()}",
+            result.exceptionOrNull() is CancellationException
+        )
+        assertEquals("the local document must have been staged before the commit", 1, opens)
+        assertFalse("a cache wipe must discard the committed copy: $target", target.exists())
+        assertNull(
+            "a cache wipe must clear the committed cache pointer",
+            metadata.getAttachmentByKey(key)?.localCachePath
+        )
+        assertNull(
+            "no Cached state may survive a cache-wiped open",
             manager.downloadStates.value[key]
         )
         assertTrue(
-            "no staged file may remain in the cache: ${cachedFilesUnderCacheDir()}",
+            "no staged file may remain after a cache wipe: ${cachedFilesUnderCacheDir()}",
             cachedFilesUnderCacheDir().isEmpty()
         )
     }

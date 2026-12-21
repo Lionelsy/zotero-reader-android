@@ -98,6 +98,9 @@ import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsScreen
 import io.github.lionelsy.zoteroreader.ui.settings.resolveLocalFolderPickerResult
 import io.github.lionelsy.zoteroreader.ui.sidebar.LibrarySidebar
+import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmCard
+import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueBar
+import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueSheet
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
@@ -456,6 +459,7 @@ fun MainScreen(
     // pane's lambda, so sync/list/detail updates recompose the smallest possible subtree instead of
     // MainScreen plus all three pane lambdas.
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
     val activeFilter by viewModel.navigationFilter.collectAsStateWithLifecycle()
     val selectedItemKey by viewModel.selectedItemKey.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettings.collectAsStateWithLifecycle()
@@ -474,6 +478,11 @@ fun MainScreen(
     // A reader open whose local folder copy contradicts Zotero's checksum. The dialog lives here,
     // above the workspace and the reader overlay, because the open that failed has no reader yet.
     val localCopyMismatchPrompt by viewModel.localCopyMismatchPrompt.collectAsStateWithLifecycle()
+    val selectionMode by viewModel.selectionMode.collectAsStateWithLifecycle()
+    val selectedItemKeys by viewModel.selectedItemKeys.collectAsStateWithLifecycle()
+    val batchConfirmState by viewModel.batchConfirmState.collectAsStateWithLifecycle()
+    val transferQueue by viewModel.transferQueue.collectAsStateWithLifecycle()
+    var showQueueSheet by remember { mutableStateOf(false) }
 
     val itemListState = rememberLazyListState()
     val noteListState = rememberLazyListState()
@@ -767,7 +776,8 @@ fun MainScreen(
                     viewModel.openSettings()
                 },
                 listState = sidebarListState,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                settingsLoaded = settingsLoaded
             )
         }
 
@@ -895,7 +905,13 @@ fun MainScreen(
                 onOpenSettings = viewModel::openSettings,
                 onClearFilterToAll = viewModel::resetToAllItems,
                 onSearchWholeLibrary = viewModel::searchWholeLibrary,
-                onItemClick = { item -> viewModel.selectItem(item.key) },
+                onItemClick = { item ->
+                    if (selectionMode) {
+                        viewModel.toggleItemSelection(item.key)
+                    } else {
+                        viewModel.selectItem(item.key)
+                    }
+                },
                 onNoteClick = { noteSummary ->
                     // Remember which pane owned the trigger and which exact card, so closing the
                     // reader can return focus to it (All-Notes rows open the reader directly from
@@ -915,6 +931,17 @@ fun MainScreen(
                 contentLoaded = listContentLoaded,
                 syncState = syncState,
                 syncStateLoaded = syncStateLoaded,
+                settingsLoaded = settingsLoaded,
+                selectionMode = selectionMode,
+                selectedItemKeys = selectedItemKeys,
+                onOpenSelectionMode = { viewModel.enterSelectionMode() },
+                onEnterSelectionMode = { key -> viewModel.enterSelectionMode(key) },
+                onToggleItemSelection = viewModel::toggleItemSelection,
+                onExitSelectionMode = viewModel::exitSelectionMode,
+                onToggleSelectAllVisible = {
+                    viewModel.toggleSelectAllVisible(visibleItems.map { it.key })
+                },
+                onDownloadSelected = viewModel::openTranslationBatchForSelection,
                 modifier = paneModifier
                     .focusRequester(listPaneFocusRequester)
                     // Focus the pane container itself, not its first focusable child. In the
@@ -952,7 +979,7 @@ fun MainScreen(
             val guideSearchQuery by viewModel.appliedSearchQuery.collectAsStateWithLifecycle()
             val guideSyncState by viewModel.syncState.collectAsStateWithLifecycle()
             val guideSyncStateLoaded by viewModel.syncStateLoaded.collectAsStateWithLifecycle()
-            val firstRunGuideVisible = UiCopy.shouldShowFirstRunGuide(
+            val firstRunGuideVisible = settingsLoaded && UiCopy.shouldShowFirstRunGuide(
                 isLibraryEmpty = guideItems.isEmpty() && guideNotes.isEmpty(),
                 isSearching = guideSearchQuery.isNotBlank(),
                 hasZoteroConfigured = settings.hasZoteroApiKey,
@@ -1312,8 +1339,10 @@ fun MainScreen(
                     onCopyFeedback = viewModel::emitSnackbar,
                     onRunConfigBackupAction = viewModel::launchConfigBackupAction,
                     configBackupBusy = configBackupBusy,
+                    onToggleAutoSync = viewModel::setAutoSyncEnabled,
                     onToggleSecureScreen = viewModel::setSecureScreenEnabled,
                     onSelectThemeMode = viewModel::setThemeMode,
+                    onSelectTranslationFormatPreference = viewModel::setTranslationPdfFormatPreference,
                     onPasteOneDriveCallback = viewModel::completeOneDriveSignInFromPastedUrl,
                     oneDriveSignInPending = oneDriveSignInPending,
                     oneDriveAuthBrowserLabel = oneDriveAuthBrowserLabel,
@@ -1428,22 +1457,56 @@ fun MainScreen(
         }
 
         // =====================================================================
-        // Editorial Snackbar Host
+        // Bottom stack: queue bar, shared confirm card, snackbar (never overlapping)
         // =====================================================================
-        SnackbarHost(
-            hostState = snackbarHostState,
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
-                .horizontalSafeDrawingPadding()
-                .padding(horizontal = 16.dp, vertical = 20.dp)
-        ) { data ->
-            Snackbar(
-                snackbarData = data,
-                shape = RoundedCornerShape(10.dp),
-                containerColor = colors.onBackground,
-                contentColor = colors.background
+                .horizontalSafeDrawingPadding(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            TransferQueueBar(
+                snapshot = transferQueue,
+                onOpen = { showQueueSheet = true },
+                onCancelAll = viewModel::cancelAllTransfers
+            )
+            batchConfirmState?.let { confirmState ->
+                BatchDownloadConfirmCard(
+                    state = confirmState,
+                    onSelectScope = viewModel::updateBatchConfirmScope,
+                    onSelectFormatPreference = viewModel::updateBatchConfirmFormatPreference,
+                    onDismiss = viewModel::dismissBatchConfirm,
+                    onConfirm = viewModel::confirmBatchDownload,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    shape = RoundedCornerShape(10.dp),
+                    containerColor = colors.onBackground,
+                    contentColor = colors.background
+                )
+            }
+        }
+
+        if (showQueueSheet) {
+            TransferQueueSheet(
+                snapshot = transferQueue,
+                onDismiss = { showQueueSheet = false },
+                onCancelItem = viewModel::cancelTransferItem,
+                onRetryItem = viewModel::retryTransferItem,
+                onCancelBatch = viewModel::cancelTransferBatch,
+                onCancelAll = viewModel::cancelAllTransfers,
+                onClearFinished = viewModel::clearFinishedTransfers
             )
         }
     }
