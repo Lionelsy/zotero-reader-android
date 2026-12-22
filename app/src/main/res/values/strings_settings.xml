@@ -166,8 +166,6 @@
     <string name="settings_pref_night_invert_subtitle">深色环境下自动柔和反色 PDF 纸面，降低夜间眩光</string>
     <string name="settings_pref_auto_tags_title">侧边栏显示自动标签</string>
     <string name="settings_pref_auto_tags_subtitle">自动标签是 Zotero 从文献里抓取的关键词</string>
-    <string name="settings_pref_secure_screen_title">防截屏</string>
-    <string name="settings_pref_secure_screen_subtitle">开启后禁止截屏与录屏，最近任务里不显示内容</string>
 
     <string name="settings_language_title">应用语言</string>
     <string name="settings_language_follow_system">跟随系统</string>
@@ -206,9 +204,6 @@
     <string name="settings_posture_onedrive_write_detected">检测到写权限范围</string>
     <string name="settings_posture_onedrive_unverified">已连接（范围未核验）</string>
     <string name="settings_posture_onedrive_label">OneDrive 授权</string>
-    <string name="settings_posture_secure_screen_label">防截屏保护</string>
-    <string name="settings_posture_secure_screen_on">已开启</string>
-    <string name="settings_posture_secure_screen_off">已关闭</string>
     <string name="settings_posture_note_isolation_label">笔记渲染隔离</string>
     <string name="settings_posture_note_isolation_value">已禁用脚本与联网资源</string>
     <string name="settings_posture_network_label">网络传输</string>

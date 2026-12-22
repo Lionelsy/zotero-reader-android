@@ -158,8 +158,7 @@ class SecretStoreStartupPreferencesTest {
             preferences = PreferencesConfigBackup(
                 cacheLimitBytes = 123_456_789L,
                 showAutoTags = true,
-                pdfNightInvert = true,
-                screenProtectionEnabled = true
+                pdfNightInvert = true
             )
         )
 
@@ -193,7 +192,6 @@ class SecretStoreStartupPreferencesTest {
         assertEquals(123_456_789L, reopened.cacheLimitBytes)
         assertTrue(reopened.showAutoTags)
         assertTrue(reopened.pdfNightInvert)
-        assertTrue(reopened.screenProtectionEnabled)
 
         // Signing out ends the OneDrive session and keeps the Zotero Key on the new container.
         assertEquals(CredentialRemoval.PERSISTED, reopened.signOutOneDriveSession())
@@ -233,7 +231,6 @@ class SecretStoreStartupPreferencesTest {
         assertEquals(123_456_789L, afterClear.cacheLimitBytes)
         assertTrue(afterClear.showAutoTags)
         assertTrue(afterClear.pdfNightInvert)
-        assertTrue(afterClear.screenProtectionEnabled)
         assertNotNull(afterClear.settingsFlow.value)
         assertFalse(afterClear.settingsFlow.value.hasZoteroApiKey)
         assertFalse(afterClear.settingsFlow.value.hasOneDriveToken)

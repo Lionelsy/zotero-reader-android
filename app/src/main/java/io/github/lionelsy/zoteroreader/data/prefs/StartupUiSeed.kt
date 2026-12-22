@@ -12,7 +12,6 @@ import io.github.lionelsy.zoteroreader.domain.ThemeMode
  */
 data class StartupUiSeed(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val screenProtectionEnabled: Boolean = AppPreferences.DEFAULT_SCREEN_PROTECTION_ENABLED,
     val itemSortOrder: ItemSortOrder = ItemSortOrder.DATE_ADDED_DESC,
     val collapsedCollectionKeys: Set<String> = emptySet(),
     val pinnedCollectionKeys: Set<String> = emptySet(),
@@ -47,7 +46,6 @@ data class StartupUiSeed(
         isHardwareBackedKeystore = false,
         secureStorageError = null,
         oneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED,
-        screenProtectionEnabled = screenProtectionEnabled,
         isStrongBoxBackedKeystore = false,
         themeMode = themeMode
     )
@@ -90,10 +88,6 @@ internal object StartupGeneralPrefsReader {
         } ?: ItemSortOrder.DATE_ADDED_DESC
         return StartupUiSeed(
             themeMode = ThemeMode.fromPersisted(source.getString(AppPreferences.KEY_THEME_MODE)),
-            screenProtectionEnabled = source.getBoolean(
-                AppPreferences.KEY_SCREEN_PROTECTION_ENABLED,
-                AppPreferences.DEFAULT_SCREEN_PROTECTION_ENABLED
-            ),
             itemSortOrder = sortOrder,
             collapsedCollectionKeys = decodeKeySet(
                 source.getString(AppPreferences.KEY_COLLAPSED_COLLECTION_KEYS)

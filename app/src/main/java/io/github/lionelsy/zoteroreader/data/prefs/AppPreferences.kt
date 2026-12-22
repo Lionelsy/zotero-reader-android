@@ -57,7 +57,6 @@ data class AppSettingsSnapshot(
     val isHardwareBackedKeystore: Boolean = false,
     val secureStorageError: String?,
     val oneDriveScopeStatus: OneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED,
-    val screenProtectionEnabled: Boolean = false,
     val isStrongBoxBackedKeystore: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     /** Optional foreground-only incremental sync; default off and not part of config backup. */
@@ -80,11 +79,7 @@ data class AppSettingsSnapshot(
      * remembered. The reader's night toggle returns to it so it agrees with the Settings switch.
      */
     val pdfLastLightPaperTint: PdfPaperTint? = null
-) {
-    /** Alias for callers referencing [screenProtectionEnabled] as `secureScreenEnabled`. */
-    val secureScreenEnabled: Boolean
-        get() = screenProtectionEnabled
-}
+)
 
 /**
  * Derived, non-secret startup view of the OneDrive session. It carries only booleans and the
@@ -1292,8 +1287,8 @@ private class SharedPrefsGeneralStore(
  *   the disk has dropped the record.
  * - Non-sensitive preferences (`zoteroUserId`, `zoteroUsername`, `oneDriveClientId`,
  *   `oneDriveBasePath`, `localStorageMirrorPath`, `oneDriveScopeStatus`, `itemSortOrder`,
- *   `themeMode`, `cacheLimitBytes`, `showAutoTags`, `pdfNightInvert`,
- *   `screenProtectionEnabled`) live in a separate standard SharedPreferences file.
+ *   `themeMode`, `cacheLimitBytes`, `showAutoTags`, `pdfNightInvert`) live in a separate standard
+ *   SharedPreferences file.
  *
  * Snapshot reads and lock ordering:
  * - Non-sensitive preference writes build [AppSettingsSnapshot] from [generalStore] plus the
@@ -1967,25 +1962,6 @@ class AppPreferences internal constructor(
             }
         }
 
-    /**
-     * Optional privacy toggle controlling `WindowManager.LayoutParams.FLAG_SECURE` to block
-     * screenshots, screen recording, and Recents thumbnails. Defaults to `false` so academic
-     * screenshot workflows remain unaffected unless explicitly enabled.
-     */
-    var screenProtectionEnabled: Boolean
-        get() = generalStore.getBoolean(KEY_SCREEN_PROTECTION_ENABLED, DEFAULT_SCREEN_PROTECTION_ENABLED)
-        set(value) {
-            generalStore.putBoolean(KEY_SCREEN_PROTECTION_ENABLED, value)
-            emitSnapshot()
-        }
-
-    /** Alias for [screenProtectionEnabled]. */
-    var secureScreenEnabled: Boolean
-        get() = screenProtectionEnabled
-        set(value) {
-            screenProtectionEnabled = value
-        }
-
     // -------------------------------------------------------------------------
     // Security & Session Helpers
     // -------------------------------------------------------------------------
@@ -2100,7 +2076,7 @@ class AppPreferences internal constructor(
      * Immediately wipes every sensitive credential (Zotero API Key, OneDrive OAuth tokens,
      * PKCE/CSRF transient state, account profile PII), cloud/mirror path pointers, and associated
      * account identifiers. Local UI preferences (theme mode, cache limit, auto tags, night
-     * invert, screen protection, and the reader comfort preferences: paper tint, keep screen on,
+     * invert, and the reader comfort preferences: paper tint, keep screen on,
      * smart fit) are preserved. The continue-reading record carries an item title and a page
      * position of the deleted library, so it is removed with the library data.
      *
@@ -2142,7 +2118,9 @@ class AppPreferences internal constructor(
             // The continue-reading record carries an item title and a page position of the
             // deleted library; it must not outlive it.
             KEY_CONTINUE_READING_SESSION,
-            KEY_CONTINUE_READING_DISMISSAL
+            KEY_CONTINUE_READING_DISMISSAL,
+            // Leftover key of a removed feature; clear-all drops it as well.
+            LEGACY_KEY_SCREEN_PROTECTION_ENABLED
         )
         lastSecretWipeResult = wipeResult
         emitSnapshot()
@@ -2445,7 +2423,6 @@ class AppPreferences internal constructor(
             isHardwareBackedKeystore = summary.isHardwareBackedKeystore,
             secureStorageError = secureStorageError,
             oneDriveScopeStatus = oneDriveScopeStatus,
-            screenProtectionEnabled = screenProtectionEnabled,
             isStrongBoxBackedKeystore = summary.isStrongBoxBackedKeystore,
             themeMode = themeMode,
             autoSyncEnabled = autoSyncEnabled,
@@ -2509,7 +2486,6 @@ class AppPreferences internal constructor(
         const val MIN_CACHE_LIMIT_BYTES = 100L * 1024L * 1024L // 100 MB
         const val DEFAULT_SHOW_AUTO_TAGS = false
         const val DEFAULT_PDF_NIGHT_INVERT = false
-        const val DEFAULT_SCREEN_PROTECTION_ENABLED = false
 
         internal const val SECRET_ZOTERO_API_KEY = "zotero_api_key"
         internal const val SECRET_ONEDRIVE_ACCESS_TOKEN = "onedrive_access_token"
@@ -2591,7 +2567,8 @@ class AppPreferences internal constructor(
         internal const val KEY_PDF_LAST_LIGHT_PAPER_TINT = "pdf_last_light_paper_tint"
         internal const val KEY_PDF_KEEP_SCREEN_ON = "pdf_keep_screen_on"
         internal const val KEY_PDF_SMART_FIT_ENABLED = "pdf_smart_fit_enabled"
-        internal const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
+        /** Legacy key left by a removed feature; never read or written except by clear-all. */
+        internal const val LEGACY_KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
         internal const val KEY_COLLAPSED_COLLECTION_KEYS = "collapsed_collection_keys"
         internal const val KEY_PINNED_COLLECTION_KEYS = "pinned_collection_keys"
         internal const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"

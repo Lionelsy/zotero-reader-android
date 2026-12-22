@@ -204,7 +204,6 @@ class AppPreferencesThemeModeTest {
         prefs.cacheLimitBytes = 512L * 1024L * 1024L
         prefs.showAutoTags = true
         prefs.pdfNightInvert = true
-        prefs.screenProtectionEnabled = true
         prefs.itemSortOrder = ItemSortOrder.TITLE_ASC
         prefs.zoteroApiKey = "zotero-secret-key"
         prefs.oneDriveAccessToken = "onedrive-access-token"
@@ -223,7 +222,6 @@ class AppPreferencesThemeModeTest {
         assertEquals(512L * 1024L * 1024L, prefs.cacheLimitBytes)
         assertTrue(prefs.showAutoTags)
         assertTrue(prefs.pdfNightInvert)
-        assertTrue(prefs.screenProtectionEnabled)
         assertEquals(ItemSortOrder.TITLE_ASC, prefs.itemSortOrder)
 
         assertEquals("zotero-secret-key", prefs.zoteroApiKey)
@@ -241,7 +239,6 @@ class AppPreferencesThemeModeTest {
         assertEquals(512L * 1024L * 1024L, snapshot.cacheLimitBytes)
         assertTrue(snapshot.showAutoTags)
         assertTrue(snapshot.pdfNightInvert)
-        assertTrue(snapshot.screenProtectionEnabled)
         assertEquals(mode("DARK"), snapshotThemeMode(snapshot))
 
         assertEquals("DARK", store.getString(KEY))
@@ -259,7 +256,6 @@ class AppPreferencesThemeModeTest {
         setThemeMode(prefs, mode("DARK"))
         prefs.showAutoTags = true
         prefs.pdfNightInvert = true
-        prefs.screenProtectionEnabled = true
         prefs.zoteroApiKey = "zotero-secret-key"
         prefs.oneDriveAccessToken = "onedrive-access-token"
         prefs.oneDriveRefreshToken = "onedrive-refresh-token"
@@ -292,7 +288,6 @@ class AppPreferencesThemeModeTest {
         )
         assertTrue(prefs.showAutoTags)
         assertTrue(prefs.pdfNightInvert)
-        assertTrue(prefs.screenProtectionEnabled)
     }
 
     private companion object {

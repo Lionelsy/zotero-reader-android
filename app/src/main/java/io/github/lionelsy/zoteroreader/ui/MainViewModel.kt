@@ -5607,11 +5607,6 @@ class MainViewModel(
         prefs.showAutoTags = enabled
     }
 
-    fun setSecureScreenEnabled(enabled: Boolean) {
-        if (rejectWhileBusy()) return
-        prefs.secureScreenEnabled = enabled
-    }
-
     /** Optional A-tier silent incremental sync switch; default off. */
     fun setAutoSyncEnabled(enabled: Boolean) {
         if (rejectWhileBusy()) return

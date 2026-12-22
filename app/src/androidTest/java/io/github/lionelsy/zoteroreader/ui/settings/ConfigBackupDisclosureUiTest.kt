@@ -395,8 +395,7 @@ class ConfigBackupDisclosureUiTest {
                             },
                             onCopyFeedback = { feedback += it },
                             onRunConfigBackupAction = { block -> runBlocking { block() } },
-                            modifier = Modifier.fillMaxSize(),
-                            onToggleSecureScreen = {}
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }

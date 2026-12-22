@@ -2,14 +2,12 @@ package io.github.lionelsy.zoteroreader
 
 import android.content.Intent
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -47,20 +45,6 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(viewModel) {
                     viewModel.listContentLoaded.first { it }
                     reportFullyDrawn()
-                }
-
-                DisposableEffect(settings.secureScreenEnabled) {
-                    if (settings.secureScreenEnabled) {
-                        window.setFlags(
-                            WindowManager.LayoutParams.FLAG_SECURE,
-                            WindowManager.LayoutParams.FLAG_SECURE
-                        )
-                    } else {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    }
-                    onDispose {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    }
                 }
 
                 val windowSizeClass = calculateWindowSizeClass(this)

@@ -21,8 +21,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * The reading-preference switches are writable configuration: while a configuration backup action
- * (including an account-switching import) is busy they must not be clickable in Settings.
+ * The reading-preference and auto-sync switches are writable configuration: while a configuration
+ * backup action (including an account-switching import) is busy they must not be clickable in
+ * Settings.
  */
 @RunWith(AndroidJUnit4::class)
 class SettingsConfigBackupGateUiTest {
@@ -74,8 +75,7 @@ class SettingsConfigBackupGateUiTest {
                     onClearAllPdfCache = {},
                     onClearAllCredentials = {},
                     onCopyFeedback = {},
-                    configBackupBusy = true,
-                    onToggleSecureScreen = {}
+                    configBackupBusy = true
                 )
             }
         }
@@ -83,7 +83,7 @@ class SettingsConfigBackupGateUiTest {
         listOf(
             app.getString(R.string.settings_pref_night_invert_title),
             app.getString(R.string.settings_pref_auto_tags_title),
-            app.getString(R.string.settings_pref_secure_screen_title)
+            app.getString(R.string.settings_auto_sync_title)
         ).forEach { title ->
             val switch = hasText(title) and hasClickAction()
             composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(switch)

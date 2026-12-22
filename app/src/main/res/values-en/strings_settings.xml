@@ -165,8 +165,6 @@
     <string name="settings_pref_night_invert_subtitle">Softly inverts the PDF page in dark environments to reduce glare at night</string>
     <string name="settings_pref_auto_tags_title">Show automatic tags in the sidebar</string>
     <string name="settings_pref_auto_tags_subtitle">Automatic tags are keywords that Zotero extracts from items</string>
-    <string name="settings_pref_secure_screen_title">Screenshot protection</string>
-    <string name="settings_pref_secure_screen_subtitle">When on, screenshots and screen recording are blocked, and content isn\'t shown in the recent apps screen</string>
 
     <string name="settings_language_title">App language</string>
     <string name="settings_language_follow_system">Follow system</string>
@@ -206,9 +204,6 @@
     <string name="settings_posture_onedrive_write_detected">Write scope detected</string>
     <string name="settings_posture_onedrive_unverified">Connected (scope unverified)</string>
     <string name="settings_posture_onedrive_label">OneDrive authorization</string>
-    <string name="settings_posture_secure_screen_label">Screenshot protection</string>
-    <string name="settings_posture_secure_screen_on">On</string>
-    <string name="settings_posture_secure_screen_off">Off</string>
     <string name="settings_posture_note_isolation_label">Note rendering sandbox</string>
     <string name="settings_posture_note_isolation_value">Scripts and network resources disabled</string>
     <string name="settings_posture_network_label">Network traffic</string>

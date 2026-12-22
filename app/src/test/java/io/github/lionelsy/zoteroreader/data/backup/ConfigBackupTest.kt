@@ -88,7 +88,6 @@ class ConfigBackupTest {
         assertEquals(123_456_789L, prefs.cacheLimitBytes)
         assertTrue(prefs.showAutoTags)
         assertTrue(prefs.pdfNightInvert)
-        assertTrue(prefs.screenProtectionEnabled)
     }
 
     @Test
@@ -681,7 +680,6 @@ class ConfigBackupTest {
         prefs.pdfSmartFitEnabled = false
         prefs.cacheLimitBytes = 512L * 1024 * 1024
         prefs.showAutoTags = false
-        prefs.screenProtectionEnabled = true
 
         val payload = ConfigBackupPayload(
             schemaVersion = ConfigBackupManager.SCHEMA_VERSION,
@@ -690,8 +688,7 @@ class ConfigBackupTest {
             preferences = PreferencesConfigBackup(
                 cacheLimitBytes = 256L * 1024 * 1024,
                 showAutoTags = true,
-                pdfNightInvert = null,
-                screenProtectionEnabled = false
+                pdfNightInvert = null
             )
         )
 
@@ -706,7 +703,6 @@ class ConfigBackupTest {
         // The legacy fields were applied, proving the apply step really ran.
         assertEquals(256L * 1024 * 1024, prefs.cacheLimitBytes)
         assertTrue(prefs.showAutoTags)
-        assertFalse(prefs.screenProtectionEnabled)
     }
 
     @Test
@@ -894,8 +890,7 @@ class ConfigBackupTest {
         prefs.oneDriveAccountDisplayName,
         prefs.cacheLimitBytes,
         prefs.showAutoTags,
-        prefs.pdfNightInvert,
-        prefs.screenProtectionEnabled
+        prefs.pdfNightInvert
     )
 
     private fun zoteroBackup(
@@ -1052,8 +1047,7 @@ class ConfigBackupTest {
         preferences = PreferencesConfigBackup(
             cacheLimitBytes = 123_456_789L,
             showAutoTags = true,
-            pdfNightInvert = true,
-            screenProtectionEnabled = true
+            pdfNightInvert = true
         )
     )
 }

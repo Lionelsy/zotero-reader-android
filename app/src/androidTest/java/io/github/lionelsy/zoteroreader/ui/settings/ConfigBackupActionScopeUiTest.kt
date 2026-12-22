@@ -200,8 +200,7 @@ class ConfigBackupActionScopeUiTest {
                                 launcherCalls++
                                 runBlocking { block() }
                             },
-                            modifier = Modifier.fillMaxSize(),
-                            onToggleSecureScreen = {}
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }

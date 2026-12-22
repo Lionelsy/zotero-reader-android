@@ -1375,7 +1375,6 @@ fun MainScreen(
                     onRunConfigBackupAction = viewModel::launchConfigBackupAction,
                     configBackupBusy = configBackupBusy,
                     onToggleAutoSync = viewModel::setAutoSyncEnabled,
-                    onToggleSecureScreen = viewModel::setSecureScreenEnabled,
                     onSelectThemeMode = viewModel::setThemeMode,
                     onSelectTranslationFormatPreference = viewModel::setTranslationPdfFormatPreference,
                     onPasteOneDriveCallback = viewModel::completeOneDriveSignInFromPastedUrl,

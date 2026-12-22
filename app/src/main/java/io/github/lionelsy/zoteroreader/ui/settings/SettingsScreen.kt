@@ -1,15 +1,12 @@
 package io.github.lionelsy.zoteroreader.ui.settings
 
-import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.view.View
-import android.view.WindowManager
 import androidx.annotation.StringRes
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -150,7 +147,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.lionelsy.zoteroreader.BuildConfig
-import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.backup.BackupPassphraseStrength
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupDocumentWriter
@@ -470,7 +466,6 @@ fun SettingsScreen(
     configBackupBusy: Boolean = false,
     modifier: Modifier = Modifier,
     onToggleAutoSync: ((Boolean) -> Unit)? = null,
-    onToggleSecureScreen: ((Boolean) -> Unit)? = null,
     onSelectThemeMode: (ThemeMode) -> Unit = {},
     onSelectTranslationFormatPreference: (TranslationFormatPreference) -> Unit = {},
     initialFocus: SettingsFocus = SettingsFocus.NONE,
@@ -2028,25 +2023,6 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        SettingsSwitchRow(
-                            title = stringResource(R.string.settings_pref_secure_screen_title),
-                            subtitle = stringResource(R.string.settings_pref_secure_screen_subtitle),
-                            checked = settings.secureScreenEnabled,
-                            onCheckedChange = { enabled ->
-                                if (onToggleSecureScreen != null) {
-                                    onToggleSecureScreen(enabled)
-                                } else {
-                                    runCatching {
-                                        (context.applicationContext as? ZoteroOdApplication)?.prefs?.secureScreenEnabled = enabled
-                                    }
-                                    applyWindowSecureFlag(context, enabled)
-                                }
-                            },
-                            enabled = !busy
-                        )
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
                         SettingsLanguageRow(
                             title = stringResource(R.string.settings_language_title),
                             subtitle = if (appLanguageSupported) {
@@ -2286,14 +2262,6 @@ fun SettingsScreen(
                                 SecurityPostureRow(
                                     label = stringResource(R.string.settings_posture_onedrive_label),
                                     value = oneDrivePosture
-                                )
-                                SecurityPostureRow(
-                                    label = stringResource(R.string.settings_posture_secure_screen_label),
-                                    value = if (settings.secureScreenEnabled) {
-                                        stringResource(R.string.settings_posture_secure_screen_on)
-                                    } else {
-                                        stringResource(R.string.settings_posture_secure_screen_off)
-                                    }
                                 )
                                 SecurityPostureRow(
                                     label = stringResource(R.string.settings_posture_note_isolation_label),
@@ -4910,29 +4878,6 @@ private fun clearClipboardIfMatches(context: Context, submittedSecret: String) {
             }
         }
     }
-}
-
-private fun applyWindowSecureFlag(context: Context, enabled: Boolean) {
-    runCatching {
-        val window = context.findActivity()?.window ?: return
-        if (enabled) {
-            window.setFlags(
-                WindowManager.LayoutParams.FLAG_SECURE,
-                WindowManager.LayoutParams.FLAG_SECURE
-            )
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-    }
-}
-
-private fun Context.findActivity(): Activity? {
-    var current: Context? = this
-    while (current is ContextWrapper) {
-        if (current is Activity) return current
-        current = current.baseContext
-    }
-    return current as? Activity
 }
 
 private fun isCacheLimitOptionSelected(currentBytes: Long, option: CacheLimitOption): Boolean {
