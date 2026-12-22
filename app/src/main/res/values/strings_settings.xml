@@ -159,8 +159,12 @@
     <string name="settings_local_folder_reselect">重新选择文件夹</string>
     <string name="settings_local_folder_clear">取消使用本地文件夹</string>
 
-    <string name="settings_cache_section_title">阅读、缓存与安全</string>
-    <string name="settings_cache_section_subtitle">缓存满了会自动清理最久未读的 PDF；Key 与登录信息加密保存在本机</string>
+    <string name="settings_reading_appearance_title">阅读与外观</string>
+    <string name="settings_reading_appearance_subtitle">夜间反色、自动标签、语言与主题</string>
+    <string name="settings_local_cache_title">本地缓存</string>
+    <string name="settings_local_cache_subtitle">缓存满了会自动清理最久未读的 PDF</string>
+    <string name="settings_security_status_title">安全状态</string>
+    <string name="settings_security_status_subtitle">Key 与登录信息加密保存在本机</string>
 
     <string name="settings_pref_night_invert_title">内置 PDF 夜间护眼反色</string>
     <string name="settings_pref_night_invert_subtitle">深色环境下自动柔和反色 PDF 纸面，降低夜间眩光</string>

@@ -1989,13 +1989,13 @@ fun SettingsScreen(
                 }
 
                 // =============================================================
-                // Section 3: Reading Preferences, Cache & Security Management
+                // Section 3.1: Reading preferences & appearance
                 // =============================================================
-                item(key = "section_cache_security") {
+                item(key = "section_reading_appearance") {
                     SettingsCard(
-                        icon = Icons.Rounded.Storage,
-                        title = stringResource(R.string.settings_cache_section_title),
-                        subtitle = stringResource(R.string.settings_cache_section_subtitle)
+                        icon = Icons.Rounded.DarkMode,
+                        title = stringResource(R.string.settings_reading_appearance_title),
+                        subtitle = stringResource(R.string.settings_reading_appearance_subtitle)
                     ) {
                         // Reading Preference Toggles
                         SettingsSwitchRow(
@@ -2040,11 +2040,18 @@ fun SettingsScreen(
                             selected = settings.themeMode,
                             onSelect = onSelectThemeMode
                         )
+                    }
+                }
 
-                        Spacer(modifier = Modifier.height(14.dp))
-                        HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
-                        Spacer(modifier = Modifier.height(14.dp))
-
+                // =============================================================
+                // Section 3.2: Local cache usage & limit
+                // =============================================================
+                item(key = "section_local_cache") {
+                    SettingsCard(
+                        icon = Icons.Rounded.Storage,
+                        title = stringResource(R.string.settings_local_cache_title),
+                        subtitle = stringResource(R.string.settings_local_cache_subtitle)
+                    ) {
                         // Cache Usage Visualization
                         val isUnlimited = settings.cacheLimitBytes >= MainViewModel.UNLIMITED_CACHE_BYTES
                         val usedFraction = if (isUnlimited || settings.cacheLimitBytes <= 0L) {
@@ -2181,6 +2188,36 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
+                        OutlinedButton(
+                            onClick = { showClearCacheDialog = true },
+                            enabled = !busy,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, extended.hairlineDivider),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                stringResource(R.string.settings_clear_cache_action),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+
+                // =============================================================
+                // Section 3.3: Security status & maintenance actions
+                // =============================================================
+                item(key = "section_security_status") {
+                    SettingsCard(
+                        icon = Icons.Rounded.Shield,
+                        title = stringResource(R.string.settings_security_status_title),
+                        subtitle = stringResource(R.string.settings_security_status_subtitle)
+                    ) {
                         // Security Overview & Keystore Encryption Status Box
                         Surface(
                             shape = MaterialTheme.shapes.medium,
@@ -2366,49 +2403,24 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // Danger / Maintenance Actions
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        OutlinedButton(
+                            onClick = { showClearCredentialsDialog = true },
+                            enabled = !busy,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            OutlinedButton(
-                                onClick = { showClearCacheDialog = true },
-                                enabled = !busy,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, extended.hairlineDivider),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    stringResource(R.string.settings_clear_cache_action),
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-
-                            OutlinedButton(
-                                onClick = { showClearCredentialsDialog = true },
-                                enabled = !busy,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Lock,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    stringResource(R.string.settings_clear_all_action),
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                stringResource(R.string.settings_clear_all_action),
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                     }
                 }

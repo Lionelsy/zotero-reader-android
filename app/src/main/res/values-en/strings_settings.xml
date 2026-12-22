@@ -158,8 +158,12 @@
     <string name="settings_local_folder_reselect">Re-select folder</string>
     <string name="settings_local_folder_clear">Stop using local folder</string>
 
-    <string name="settings_cache_section_title">Reading, cache, and security</string>
-    <string name="settings_cache_section_subtitle">When the cache is full, the least recently read PDFs are evicted automatically; your API key and sign-in info are stored encrypted on this device.</string>
+    <string name="settings_reading_appearance_title">Reading and appearance</string>
+    <string name="settings_reading_appearance_subtitle">Night inversion, automatic tags, language and theme</string>
+    <string name="settings_local_cache_title">Local cache</string>
+    <string name="settings_local_cache_subtitle">When the cache is full, the least recently read PDFs are evicted automatically</string>
+    <string name="settings_security_status_title">Security status</string>
+    <string name="settings_security_status_subtitle">Your API key and sign-in info are stored encrypted on this device</string>
 
     <string name="settings_pref_night_invert_title">Night inversion in the built-in PDF reader</string>
     <string name="settings_pref_night_invert_subtitle">Softly inverts the PDF page in dark environments to reduce glare at night</string>
