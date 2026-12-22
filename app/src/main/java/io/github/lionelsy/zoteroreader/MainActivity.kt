@@ -10,9 +10,12 @@ import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSiz
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.lionelsy.zoteroreader.data.prefs.AppSettingsSnapshot
 import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
+import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import io.github.lionelsy.zoteroreader.ui.MainScreen
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
 import io.github.lionelsy.zoteroreader.ui.theme.AppSystemBarAppearanceEffect
@@ -21,7 +24,10 @@ import io.github.lionelsy.zoteroreader.util.PerfFrameMetricsMonitor
 import io.github.lionelsy.zoteroreader.util.PerfFrameMetricsSession
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.perfTrace
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
 
@@ -38,7 +44,11 @@ class MainActivity : ComponentActivity() {
             enableEdgeToEdge()
 
             setContent {
-                val settings by viewModel.settings.collectAsStateWithLifecycle()
+                val themeMode by remember(viewModel) {
+                    settingsThemeModeFlow(viewModel.settings)
+                }.collectAsStateWithLifecycle(
+                    initialValue = viewModel.settings.value.themeMode
+                )
 
                 // Startup metric only: report "fully drawn" once the list projection has loaded, so
                 // `am start -W` / logcat measure the app with real content rather than the skeleton.
@@ -49,7 +59,7 @@ class MainActivity : ComponentActivity() {
 
                 val windowSizeClass = calculateWindowSizeClass(this)
 
-                ZoteroStudyTheme(themeMode = settings.themeMode) {
+                ZoteroStudyTheme(themeMode = themeMode) {
                     AppSystemBarAppearanceEffect()
 
                     MainScreen(
@@ -84,6 +94,15 @@ class MainActivity : ComponentActivity() {
         PerfFrameMetricsMonitor.detach(session)
     }
 }
+
+/**
+ * The only settings value MainActivity needs: the app theme. Mapping first and dropping repeats
+ * keeps unrelated settings writes (sync flags, cache limit, account fields) from recomposing the
+ * Activity's root content while still emitting whenever the theme changes.
+ */
+internal fun settingsThemeModeFlow(
+    settings: Flow<AppSettingsSnapshot>
+): Flow<ThemeMode> = settings.map { it.themeMode }.distinctUntilChanged()
 
 internal fun isAcceptableOAuthCallbackIntent(
     action: String?,

@@ -119,6 +119,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -1342,20 +1343,9 @@ fun SettingsScreen(
                                         .fillMaxWidth()
                                         .padding(12.dp)
                                 ) {
-                                    val density = LocalDensity.current
-                                    val textMeasurer = rememberTextMeasurer()
                                     val badgeStyle = MaterialTheme.typography.labelSmall
                                         .copy(fontWeight = FontWeight.SemiBold)
                                     val signOutStyle = MaterialTheme.typography.labelMedium
-                                    fun measuredWidthDp(text: String, style: TextStyle): Float =
-                                        with(density) {
-                                            textMeasurer.measure(
-                                                text = AnnotatedString(text),
-                                                style = style,
-                                                softWrap = false,
-                                                maxLines = 1
-                                            ).size.width.toDp().value
-                                        }
                                     val scopeBadgeLabel = when (settings.oneDriveScopeStatus) {
                                         OneDriveScopeStatus.VERIFIED_READ_ONLY ->
                                             stringResource(R.string.settings_onedrive_badge_read_only_verified)
@@ -1366,9 +1356,9 @@ fun SettingsScreen(
                                     }
                                     val signOutLabel = stringResource(R.string.settings_onedrive_sign_out)
                                     val badgeWidthDp =
-                                        measuredWidthDp(scopeBadgeLabel, badgeStyle) + STATUS_PILL_FIXED_WIDTH_DP
+                                        rememberedTextWidthDp(scopeBadgeLabel, badgeStyle) + STATUS_PILL_FIXED_WIDTH_DP
                                     val signOutWidthDp =
-                                        signOutButtonWidthDp(measuredWidthDp(signOutLabel, signOutStyle))
+                                        signOutButtonWidthDp(rememberedTextWidthDp(signOutLabel, signOutStyle))
                                     val badgeOwnRow = oneDriveBadgeNeedsOwnRow(
                                         availableWidthDp = maxWidth.value,
                                         badgeWidthDp = badgeWidthDp,
@@ -2123,8 +2113,6 @@ fun SettingsScreen(
                                     .fillMaxWidth()
                                     .padding(3.dp)
                             ) {
-                                val density = LocalDensity.current
-                                val textMeasurer = rememberTextMeasurer()
                                 val optionStyle = MaterialTheme.typography.labelSmall.tabular()
                                 val optionLabels = CACHE_LIMIT_OPTIONS.map { option ->
                                     if (option.labelRes != null) {
@@ -2136,16 +2124,9 @@ fun SettingsScreen(
                                 // Measured in SemiBold, the weight the selected option is painted
                                 // in: it is a little wider than the Normal weight of the others, and
                                 // a column count taken from the narrower one could still wrap.
-                                val widestLabelWidthDp = with(density) {
-                                    optionLabels.maxOf { label ->
-                                        textMeasurer.measure(
-                                            text = AnnotatedString(label),
-                                            style = optionStyle.copy(fontWeight = FontWeight.SemiBold),
-                                            softWrap = false,
-                                            maxLines = 1
-                                        ).size.width.toDp().value
-                                    }
-                                }
+                                val measureStyle = optionStyle.copy(fontWeight = FontWeight.SemiBold)
+                                val widestLabelWidthDp =
+                                    rememberedWidestTextWidthDp(optionLabels, measureStyle)
                                 val columns = cacheLimitColumnCount(maxWidth.value, widestLabelWidthDp)
                                 val optionWidth = cacheLimitOptionWidthDp(maxWidth.value, columns).dp
                                 FlowRow(
@@ -4093,6 +4074,51 @@ private fun ZoteroRefetchBlock(
     }
 }
 
+/**
+ * Measures [text] as a single unwrapped line and remembers the result until the text, its style,
+ * the density/font scale, the layout direction or the measurer changes. Callers still decide how
+ * to lay out the label from the live available width.
+ */
+@Composable
+private fun rememberedTextWidthDp(text: String, style: TextStyle): Float {
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val textMeasurer = rememberTextMeasurer()
+    return remember(text, style, density, layoutDirection, textMeasurer) {
+        with(density) {
+            textMeasurer.measure(
+                text = AnnotatedString(text),
+                style = style,
+                softWrap = false,
+                maxLines = 1
+            ).size.width.toDp().value
+        }
+    }
+}
+
+/**
+ * Widest single-line label among [labels], measured together inside one [remember] block so a
+ * recomposition with unchanged inputs reuses the result.
+ */
+@Composable
+private fun rememberedWidestTextWidthDp(labels: List<String>, style: TextStyle): Float {
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val textMeasurer = rememberTextMeasurer()
+    return remember(labels, style, density, layoutDirection, textMeasurer) {
+        with(density) {
+            labels.maxOf { label ->
+                textMeasurer.measure(
+                    text = AnnotatedString(label),
+                    style = style,
+                    softWrap = false,
+                    maxLines = 1
+                ).size.width.toDp().value
+            }
+        }
+    }
+}
+
 @Composable
 private fun SecurityPostureRow(
     label: String,
@@ -4102,23 +4128,13 @@ private fun SecurityPostureRow(
     val labelStyle = MaterialTheme.typography.labelSmall
     val valueStyle = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium)
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val density = LocalDensity.current
-        val textMeasurer = rememberTextMeasurer()
-        fun measuredWidthDp(text: String, style: TextStyle): Float = with(density) {
-            textMeasurer.measure(
-                text = AnnotatedString(text),
-                style = style,
-                softWrap = false,
-                maxLines = 1
-            ).size.width.toDp().value
-        }
         // The English write-scope value needs ~270dp and used to be capped to one line inside the
         // ~200dp that "Sign out" and the sharing row left for it, so the recommendation was
         // ellipsized away. Give the value its own line when it cannot share one with the label.
         val stack = securityPostureValueStacks(
             availableWidthDp = maxWidth.value,
-            labelWidthDp = measuredWidthDp(label, labelStyle),
-            valueWidthDp = measuredWidthDp(value, valueStyle)
+            labelWidthDp = rememberedTextWidthDp(label, labelStyle),
+            valueWidthDp = rememberedTextWidthDp(value, valueStyle)
         )
         if (stack) {
             Column(
@@ -4215,21 +4231,11 @@ private fun ConfigBackupCard(
         // in values-en, which split it into a very tall multi-line block at 360dp; measure the
         // labels and stack the buttons when the row cannot show them on one line.
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val density = LocalDensity.current
-            val textMeasurer = rememberTextMeasurer()
             val actionStyle = MaterialTheme.typography.labelMedium
             val exportLabel = stringResource(R.string.settings_backup_export_action)
             val importLabel = stringResource(R.string.settings_backup_import_action)
-            val longestLabelWidthDp = with(density) {
-                listOf(exportLabel, importLabel).maxOf { label ->
-                    textMeasurer.measure(
-                        text = AnnotatedString(label),
-                        style = actionStyle,
-                        softWrap = false,
-                        maxLines = 1
-                    ).size.width.toDp().value
-                }
-            }
+            val longestLabelWidthDp =
+                rememberedWidestTextWidthDp(listOf(exportLabel, importLabel), actionStyle)
             val stack = backupActionsStack(maxWidth.value, longestLabelWidthDp)
 
             if (stack) {
