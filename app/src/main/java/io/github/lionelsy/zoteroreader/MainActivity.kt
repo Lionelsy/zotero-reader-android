@@ -46,11 +46,14 @@ class MainActivity : ComponentActivity() {
         perfTrace("mainActivityCreate") {
             enableEdgeToEdge()
 
+            // Read the first-frame theme outside composition: StateFlow.value must not be read
+            // from a composable, and the lifecycle-aware collector takes over once STARTED.
+            val initialThemeMode = viewModel.settings.value.themeMode
             setContent {
                 val themeMode by remember(viewModel) {
                     settingsThemeModeFlow(viewModel.settings)
                 }.collectAsStateWithLifecycle(
-                    initialValue = viewModel.settings.value.themeMode
+                    initialValue = initialThemeMode
                 )
 
                 // Startup metric only: report "fully drawn" once the list projection has loaded, so
