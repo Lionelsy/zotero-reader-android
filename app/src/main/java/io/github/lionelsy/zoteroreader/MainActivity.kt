@@ -12,7 +12,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
 import io.github.lionelsy.zoteroreader.data.prefs.AppSettingsSnapshot
 import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
@@ -31,7 +30,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
@@ -197,7 +195,10 @@ class OAuthRedirectActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState != null) {
+        if (savedInstanceState != null && zoteroApplication().isOAuthRedirectWorkActive()) {
+            // A configuration change recreated the Activity while the application scope is still
+            // evaluating the callback: that job owns the outcome and brings MainActivity forward,
+            // so this shell finishes instead of cancelling or re-submitting the callback.
             finish()
             return
         }
@@ -226,7 +227,10 @@ class OAuthRedirectActivity : ComponentActivity() {
         // and constant-time CSRF state match BEFORE bringing MainActivity to the foreground
         // or transitioning callback UI status to Processing. These checks read (and on expiry
         // clear) the encrypted credential container, so they run off the main thread.
-        processJob = lifecycleScope.launch {
+        // The work runs in the application scope, not the Activity's own lifecycle scope: this
+        // noHistory Activity can be destroyed by rotation or leaving the task while Keystore work
+        // is still running, and that must neither cancel the callback nor drop its hand-back.
+        processJob = app.launchOAuthRedirectWork {
             val outcome = withContext(Dispatchers.IO) {
                 val rejection = app.oneDriveAuth.oauthCallbackRejection(uri)
                 val hasActiveSession =
@@ -262,16 +266,18 @@ class OAuthRedirectActivity : ComponentActivity() {
                     )
                 }
             }
-            finish()
+            if (!isDestroyed) finish()
         }
     }
 
     private fun returnToMainActivity() {
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
+        // The job outlives this Activity, so use the application context once it is gone.
+        val context = if (isDestroyed) applicationContext else this
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
-        startActivity(launchIntent)
+        context.startActivity(launchIntent)
     }
 }

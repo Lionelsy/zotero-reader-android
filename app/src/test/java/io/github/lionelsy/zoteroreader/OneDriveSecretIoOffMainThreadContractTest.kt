@@ -8,13 +8,16 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 /**
- * Wiring guard for keeping the OAuth secret-store work off the Android main thread.
+ * Wiring guard for keeping the OAuth secret-store work off the Android main thread and inside the
+ * writer/lifecycle boundary.
  *
- * Whether a click handler or a redirect activity actually blocks the main looper can only be
- * observed on a real device; this source scan guards the wiring that the Settings sign-in launch,
- * the sign-in attempt marker writes, the pasted-callback hand-off and the exported redirect
- * activity's encrypted-store pre-checks all run through `Dispatchers.IO`. The on-device
- * counterpart is the instrumentation suite.
+ * Whether a click handler or a redirect activity actually blocks the main looper, whether a
+ * clear-all joins an in-flight authorize build before wiping, and whether destroying the transient
+ * redirect Activity cancels a callback can only be observed on a real device; these source scans
+ * guard the wiring that the Settings sign-in launch, the sign-in intent build's writer/gate
+ * registration, the sign-in attempt marker writes, the pasted-callback hand-off and the exported
+ * redirect activity's application-scoped encrypted-store checks rely on. The on-device counterpart
+ * is the instrumentation suite.
  */
 class OneDriveSecretIoOffMainThreadContractTest {
 
@@ -82,14 +85,56 @@ class OneDriveSecretIoOffMainThreadContractTest {
         )
         val asyncBuilder = functionBlock(viewModel, "fun buildOneDriveSignInIntentAsync(")
         assertTrue(
+            "building the authorize intent must be registered as a clearable writer",
+            asyncBuilder.contains("launchClearableWriter(")
+        )
+        assertTrue(
+            "the clear generation must be captured before the write starts",
+            asyncBuilder.contains("val startedEpoch = libraryEpoch()")
+        )
+        assertTrue(
             "building the authorize intent must dispatch to Dispatchers.IO",
             asyncBuilder.contains("withContext(Dispatchers.IO)")
         )
+        listOf(
+            "buildOneDriveSignInIntent(clientId, startedEpoch)",
+            "signInIntentBlockedFailure(startedEpoch)"
+        ).forEach { token ->
+            assertOccursAfter(asyncBuilder, "withContext(Dispatchers.IO)", token)
+        }
+
+        val syncBuilder = functionBlock(viewModel, "private fun buildOneDriveSignInIntent(")
+        val firstGateCheck = syncBuilder.indexOf("signInIntentBlockedFailure(startedEpoch)")
+        val clientIdWrite = syncBuilder.indexOf("prefs.oneDriveClientId = trimmed")
+        val authWrite = syncBuilder.indexOf("oneDriveAuth.")
+        val lastGateCheck = syncBuilder.lastIndexOf("signInIntentBlockedFailure(startedEpoch)")
         assertTrue(
-            "the IO block must build the intent",
-            asyncBuilder.contains("buildOneDriveSignInIntent(clientId)")
+            "the authorize builder must check the gate before rewriting credentials",
+            firstGateCheck in 0 until clientIdWrite
         )
-        assertOccursAfter(asyncBuilder, "withContext(Dispatchers.IO)", "buildOneDriveSignInIntent(clientId)")
+        assertTrue(
+            "the authorize builder must write credentials through the auth manager",
+            authWrite > clientIdWrite
+        )
+        assertTrue(
+            "the authorize builder must re-check the gate after rewriting credentials",
+            lastGateCheck > authWrite
+        )
+        val blockedFailure = functionBlock(viewModel, "private fun signInIntentBlockedFailure(")
+        assertTrue(
+            "the post-write check must ask the shared write gate",
+            blockedFailure.contains("writeBlockReason()")
+        )
+        assertTrue(
+            "the post-write check must reject a stale clear/account generation",
+            blockedFailure.contains("isStaleClearEpoch(startedEpoch)")
+        )
+        assertTrue(
+            "the config-import gate must treat a sign-in intent build in flight as pending",
+            Regex(
+                """oneDriveSignInBuilding\s*=\s*oneDriveSignInIntentInFlight\.get\(\)"""
+            ).containsMatchIn(viewModel)
+        )
 
         assertEquals(
             "the sign-in attempt marker must be written in exactly one place",
@@ -133,9 +178,50 @@ class OneDriveSecretIoOffMainThreadContractTest {
     fun oauthRedirectActivityEvaluatesEncryptedStoreChecksOnIo() {
         val mainActivity = sourceAt("java/io/github/lionelsy/zoteroreader/MainActivity.kt")
         val processIntent = functionBlock(mainActivity, "fun processIntent(")
+        assertFalse(
+            "the redirect work must not be bound to the Activity lifecycle, which is destroyed on rotation or noHistory",
+            mainActivity.contains("lifecycleScope")
+        )
         assertTrue(
-            "the redirect activity must evaluate the intent in a lifecycle coroutine",
-            processIntent.contains("lifecycleScope.launch")
+            "the redirect work must run in the application scope so Activity destruction cannot cancel it",
+            processIntent.contains("app.launchOAuthRedirectWork")
+        )
+        val app = sourceAt("java/io/github/lionelsy/zoteroreader/ZoteroOdApp.kt")
+        val redirectLauncher = functionBlock(app, "fun launchOAuthRedirectWork(")
+        assertTrue(
+            "the redirect work runner must launch in the application scope",
+            redirectLauncher.contains("applicationScope.launch")
+        )
+        assertTrue(
+            "a recreated redirect Activity must detect still-running application-scope work",
+            mainActivity.contains("isOAuthRedirectWorkActive()")
+        )
+        assertTrue(
+            "the application must report the redirect job's active state",
+            app.contains("oauthRedirectJob?.isActive == true")
+        )
+        assertTrue(
+            "the redirect Activity must only finish while it is still alive",
+            mainActivity.contains("if (!isDestroyed) finish()")
+        )
+        val returnToMainActivity = functionBlock(mainActivity, "fun returnToMainActivity(")
+        assertTrue(
+            "returning to MainActivity must not depend on a live Activity context",
+            returnToMainActivity.contains("applicationContext")
+        )
+        assertTrue(
+            "the MainActivity intent must be started with the chosen context",
+            returnToMainActivity.contains("context.startActivity(launchIntent)")
+        )
+        val manifest = sourceAt("AndroidManifest.xml")
+        val redirectActivity = Regex(
+            """<activity\s+android:name="\.OAuthRedirectActivity"[\s\S]*?>"""
+        ).find(manifest)?.value
+        assertTrue(
+            "orientation/size changes must not destroy the redirect Activity mid-callback",
+            redirectActivity?.contains(
+                """android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden""""
+            ) == true
         )
         assertTrue(
             "the encrypted-store checks must dispatch to Dispatchers.IO",

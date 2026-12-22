@@ -5415,37 +5415,46 @@ class MainViewModel(
      * Builds the authorize intent off the main thread and delivers the result on the main thread.
      * Building it reads and rewrites the encrypted credential container (client binding and
      * pending PKCE state), so UI callers must not invoke [buildOneDriveSignInIntent] directly.
+     *
+     * Registered as a clearable writer so a clear-all cancels and joins it before wiping, and the
+     * write gate is checked again after the write: a clear-all or config-backup action that starts
+     * while the container is being rewritten must never receive a usable browser intent.
      */
     fun buildOneDriveSignInIntentAsync(clientId: String, onResult: (Result<Intent>) -> Unit) {
         if (!oneDriveSignInIntentInFlight.compareAndSet(false, true)) return
-        viewModelScope.launch(safeCoroutineHandler) {
-            val result = try {
-                withContext(Dispatchers.IO) {
-                    try {
-                        buildOneDriveSignInIntent(clientId)
-                    } catch (c: CancellationException) {
-                        throw c
-                    } catch (t: Throwable) {
-                        Result.failure(t)
-                    }
+        val startedEpoch = libraryEpoch()
+        val job = launchClearableWriter(name = "onedrive-sign-in-intent") {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    buildOneDriveSignInIntent(clientId, startedEpoch)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
-            } finally {
-                oneDriveSignInIntentInFlight.set(false)
             }
-            onResult(result)
+            // Re-check on the main thread after the IO write too: a clear-all or backup action
+            // can start between the IO gate check and the callback below.
+            onResult(signInIntentBlockedFailure(startedEpoch) ?: result)
         }
+        // Also covers a job cancelled before its body ever starts.
+        job.invokeOnCompletion { oneDriveSignInIntentInFlight.set(false) }
     }
 
     /**
      * Reads and rewrites the encrypted credential container; production callers go through
      * [buildOneDriveSignInIntentAsync] so this never runs on the main thread.
      */
-    fun buildOneDriveSignInIntent(clientId: String): Result<Intent> {
+    fun buildOneDriveSignInIntent(clientId: String): Result<Intent> =
+        buildOneDriveSignInIntent(clientId, libraryEpoch())
+
+    private fun buildOneDriveSignInIntent(
+        clientId: String,
+        startedEpoch: Long
+    ): Result<Intent> {
         // Return the reason instead of also emitting a snackbar: the caller already surfaces
         // `Result.failure` messages, and a double snackbar would be noise.
-        writeBlockReason()?.let { reason ->
-            return Result.failure(IllegalStateException(reason))
-        }
+        signInIntentBlockedFailure(startedEpoch)?.let { return it }
         val trimmed = clientId.trim()
         if (trimmed.isEmpty()) {
             return Result.failure(
@@ -5457,11 +5466,32 @@ class MainViewModel(
         // an extra account picker. Re-authorization keeps `prompt=select_account` so switching
         // accounts is explicit instead of silently reusing the browser's current session.
         val reauthorizing = oneDriveAccount.value.isSignedIn || settings.value.hasOneDriveToken
-        return if (reauthorizing) {
+        val result = if (reauthorizing) {
             oneDriveAuth.buildReauthorizeIntent(trimmed)
         } else {
             oneDriveAuth.buildAuthorizeIntent(trimmed)
         }
+        if (result.isFailure) return result
+        // The client-id and PKCE writes above are only useful for a sign-in that may still run:
+        // a clear-all or config-backup action that started meanwhile must not get this intent.
+        return signInIntentBlockedFailure(startedEpoch) ?: result
+    }
+
+    /**
+     * Why an authorize intent must not be handed to the browser any more, or null. The write gate
+     * covers a clear-all/config-backup action running right now; the epoch catches one that
+     * started and ended (or switched the Zotero account) while the container was rewritten.
+     */
+    private fun signInIntentBlockedFailure(startedEpoch: Long): Result<Intent>? {
+        writeBlockReason()?.let { reason ->
+            return Result.failure(IllegalStateException(reason))
+        }
+        if (isStaleClearEpoch(startedEpoch)) {
+            return Result.failure(
+                IllegalStateException(deps.strings[R.string.viewmodel_clearing_in_progress])
+            )
+        }
+        return null
     }
 
     fun signOutOneDrive() {
@@ -5635,7 +5665,10 @@ class MainViewModel(
         syncRunning = syncProgress.value.isRunning,
         keyValidation = _zoteroKeyValidation.value,
         oneDriveSignInPending = _oneDriveSignInPending.value,
-        strings = deps.strings
+        strings = deps.strings,
+        // A sign-in whose authorize intent is being built off the main thread is still pending:
+        // it is rewriting the client id and PKCE state and will hand the browser intent to the UI.
+        oneDriveSignInBuilding = oneDriveSignInIntentInFlight.get()
     )
 
     /**
