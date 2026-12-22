@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Observed Microsoft Graph OAuth scope posture for the active OneDrive token.
@@ -97,6 +98,32 @@ data class OneDriveStartupSeed(
     val hasRefreshToken: Boolean,
     val hasAnySessionMaterial: Boolean,
     val account: OneDriveAccountInfo
+)
+
+/**
+ * Immutable non-sensitive digest of the secret store used to build settings snapshots without
+ * decrypting the container. It carries only a masked key, booleans, the same account display
+ * fields the settings snapshot exposes, and cached hardware placement flags; it never holds a raw
+ * API key, access/refresh token, PKCE verifier or OAuth state, nor a [SecretBatchResult].
+ */
+internal data class SecretSnapshotSummary(
+    val credentialRevision: Long,
+    val hasZoteroApiKey: Boolean,
+    val maskedZoteroApiKey: String,
+    val hasOneDriveToken: Boolean,
+    val oneDriveAccountEmail: String?,
+    val oneDriveAccountDisplayName: String?,
+    val isHardwareBackedKeystore: Boolean,
+    val isStrongBoxBackedKeystore: Boolean
+)
+
+/**
+ * Outcome of one snapshot batch read; [complete] is false when a transient failure filled the
+ * missing keys with defaults, so the derived [SecretSnapshotSummary] must not be cached.
+ */
+internal data class SnapshotBatchRead(
+    val result: SecretBatchResult,
+    val complete: Boolean
 )
 
 /**
@@ -648,67 +675,80 @@ internal class ResilientSecretStore(
         replayPending()
     }
 
-    override fun readBatch(request: SecretBatchRequest): SecretBatchResult {
-        return synchronized(lock) {
-            replayPending()
-            if (fallbackActive) return@synchronized memoryFallback.readBatch(request)
+    internal fun readBatchForSnapshot(request: SecretBatchRequest): SnapshotBatchRead =
+        synchronized(lock) { readBatchLocked(request) }
 
-            val values = LinkedHashMap<String, SecretBatchValue>(
-                request.stringKeys.size + request.longKeys.size
-            )
-            val unresolvedStrings = ArrayList<String>(request.stringKeys.size)
-            val unresolvedLongs = ArrayList<String>(request.longKeys.size)
+    override fun readBatch(request: SecretBatchRequest): SecretBatchResult =
+        synchronized(lock) { readBatchLocked(request).result }
 
-            request.stringKeys.forEach { key ->
-                when (val op = pending[key]) {
-                    is PendingOp.PutString -> values[key] = SecretBatchValue.Text(op.value)
-                    PendingOp.Remove -> values[key] = SecretBatchValue.Text(null)
-                    null -> unresolvedStrings += key
-                    is PendingOp.PutLong -> values[key] = SecretBatchValue.Text(null)
-                }
-            }
-            request.longKeys.forEach { key ->
-                when (val op = pending[key]) {
-                    is PendingOp.PutLong -> values[key] = SecretBatchValue.Number(op.value)
-                    PendingOp.Remove -> values[key] = SecretBatchValue.Number(request.longDefaults[key] ?: 0L)
-                    null -> unresolvedLongs += key
-                    is PendingOp.PutString -> values[key] = SecretBatchValue.Number(request.longDefaults[key] ?: 0L)
-                }
-            }
-            if (unresolvedStrings.isEmpty() && unresolvedLongs.isEmpty()) {
-                return@synchronized SecretBatchResult(values)
-            }
-
-            val delegated = SecretBatchRequest(
-                stringKeys = unresolvedStrings.toSet(),
-                longKeys = unresolvedLongs.toSet(),
-                longDefaults = request.longDefaults
-            )
-            fun readFrom(target: SecretStore, batch: SecretBatchRequest): SecretBatchResult {
-                val reader = target as? BatchSecretReader
-                if (reader != null) return reader.readBatch(batch)
-                val copied = LinkedHashMap<String, SecretBatchValue>(
-                    batch.stringKeys.size + batch.longKeys.size
-                )
-                batch.stringKeys.forEach { key ->
-                    copied[key] = SecretBatchValue.Text(target.getString(key))
-                }
-                batch.longKeys.forEach { key ->
-                    copied[key] = SecretBatchValue.Number(
-                        target.getLong(key, batch.longDefaults[key] ?: 0L)
-                    )
-                }
-                return SecretBatchResult(copied)
-            }
-
-            when (val attempt = attempt { readFrom(delegate, delegated) }) {
-                is Attempt.Ok -> values.putAll(attempt.value.values)
-                is Attempt.Transient -> fillBatchDefaults(values, request)
-                Attempt.Degraded -> values.putAll(memoryFallback.readBatch(request).values)
-            }
-            fillBatchDefaults(values, request)
-            SecretBatchResult(values)
+    private fun readBatchLocked(request: SecretBatchRequest): SnapshotBatchRead {
+        val replayFailed = replayPending() != null
+        if (fallbackActive) {
+            return SnapshotBatchRead(memoryFallback.readBatch(request), complete = true)
         }
+
+        val values = LinkedHashMap<String, SecretBatchValue>(
+            request.stringKeys.size + request.longKeys.size
+        )
+        val unresolvedStrings = ArrayList<String>(request.stringKeys.size)
+        val unresolvedLongs = ArrayList<String>(request.longKeys.size)
+
+        request.stringKeys.forEach { key ->
+            when (val op = pending[key]) {
+                is PendingOp.PutString -> values[key] = SecretBatchValue.Text(op.value)
+                PendingOp.Remove -> values[key] = SecretBatchValue.Text(null)
+                null -> unresolvedStrings += key
+                is PendingOp.PutLong -> values[key] = SecretBatchValue.Text(null)
+            }
+        }
+        request.longKeys.forEach { key ->
+            when (val op = pending[key]) {
+                is PendingOp.PutLong -> values[key] = SecretBatchValue.Number(op.value)
+                PendingOp.Remove -> values[key] = SecretBatchValue.Number(request.longDefaults[key] ?: 0L)
+                null -> unresolvedLongs += key
+                is PendingOp.PutString -> values[key] = SecretBatchValue.Number(request.longDefaults[key] ?: 0L)
+            }
+        }
+        if (unresolvedStrings.isEmpty() && unresolvedLongs.isEmpty()) {
+            return SnapshotBatchRead(SecretBatchResult(values), complete = !replayFailed)
+        }
+
+        val delegated = SecretBatchRequest(
+            stringKeys = unresolvedStrings.toSet(),
+            longKeys = unresolvedLongs.toSet(),
+            longDefaults = request.longDefaults
+        )
+        fun readFrom(target: SecretStore, batch: SecretBatchRequest): SecretBatchResult {
+            val reader = target as? BatchSecretReader
+            if (reader != null) return reader.readBatch(batch)
+            val copied = LinkedHashMap<String, SecretBatchValue>(
+                batch.stringKeys.size + batch.longKeys.size
+            )
+            batch.stringKeys.forEach { key ->
+                copied[key] = SecretBatchValue.Text(target.getString(key))
+            }
+            batch.longKeys.forEach { key ->
+                copied[key] = SecretBatchValue.Number(
+                    target.getLong(key, batch.longDefaults[key] ?: 0L)
+                )
+            }
+            return SecretBatchResult(copied)
+        }
+
+        var complete = !replayFailed
+        when (val attempt = attempt { readFrom(delegate, delegated) }) {
+            is Attempt.Ok -> values.putAll(attempt.value.values)
+            is Attempt.Transient -> {
+                complete = false
+                fillBatchDefaults(values, request)
+            }
+            Attempt.Degraded -> {
+                values.putAll(memoryFallback.readBatch(request).values)
+                complete = true // the memory fallback is authoritative, not a partial read
+            }
+        }
+        fillBatchDefaults(values, request)
+        return SnapshotBatchRead(SecretBatchResult(values), complete)
     }
 
     private fun fillBatchDefaults(
@@ -1254,6 +1294,34 @@ private class SharedPrefsGeneralStore(
  *   `oneDriveBasePath`, `localStorageMirrorPath`, `oneDriveScopeStatus`, `itemSortOrder`,
  *   `themeMode`, `cacheLimitBytes`, `showAutoTags`, `pdfNightInvert`,
  *   `screenProtectionEnabled`) live in a separate standard SharedPreferences file.
+ *
+ * Snapshot reads and lock ordering:
+ * - Non-sensitive preference writes build [AppSettingsSnapshot] from [generalStore] plus the
+ *   cached [SecretSnapshotSummary] when its `credentialRevision` matches the current secret
+ *   revision. This fast path does not acquire `secretStateLock`, does not enter the resilient
+ *   store monitor, and performs no Keystore IPC or container decryption (`readBatch`, `getString`
+ *   and `getLong` are not called).
+ * - The summary is rebuilt only when the secret revision moves (a secret mutation or a runtime
+ *   downgrade) or from the downgrade callback. It never contains a raw API key, access/refresh
+ *   token, PKCE verifier or OAuth state, and a summary derived from an incomplete (transient
+ *   failure) batch is never cached.
+ * - `isSecureStorageAvailable` and `secureStorageError` stay live reads (lock-free/volatile), so
+ *   availability and transient error text follow the current state on the next snapshot without
+ *   another ciphertext read. The hardware placement flags are cached with the summary because
+ *   the Keystore getters are lazily cached per key generation.
+ * - Summary replacement is monotonic: a summary replaces the cached one only when
+ *   `new.credentialRevision >= cached.credentialRevision`.
+ * - Every publisher (non-sensitive writes and `onSecretStoreDowngraded`) builds the snapshot
+ *   outside `snapshotPublishLock` and atomically checks the summary revision against the current
+ *   revision plus the general-store epoch before assigning `_settingsFlow`. The leaf lock is held
+ *   only for those scalar checks and the assignment; no storage, secret-store or
+ *   `secretStateLock` call is made while it is held. Lock order is therefore only
+ *   `secretStateLock` / resilient monitor -> `snapshotPublishLock`.
+ * - `onSecretStoreDowngraded` runs while [ResilientSecretStore] holds its own monitor, so it must
+ *   never acquire `secretStateLock`: that would ABBA-deadlock with a secret mutation waiting for
+ *   the resilient lock. It increments the revision, re-enters the resilient monitor on the same
+ *   thread to read the memory fallback, stores the new summary and publishes through the same
+ *   atomic check; a failed check drops that publish instead of waiting while the monitor is held.
  */
 class AppPreferences internal constructor(
     secretStore: SecretStore,
@@ -1285,13 +1353,60 @@ class AppPreferences internal constructor(
         migrateLegacyAccountDisplayName()
     }
 
-    private val initialSecretBatch: Pair<Long, SecretBatchResult> = synchronized(secretStateLock) {
-        secretRevisionCounter.get() to readSecretBatchLocked(STARTUP_SECRET_BATCH)
+    private data class InitialSecretRead(
+        val seed: OneDriveStartupSeed,
+        val summary: SecretSnapshotSummary,
+        val complete: Boolean
+    )
+
+    private val initialSecretRead: InitialSecretRead = synchronized(secretStateLock) {
+        val revision = secretRevisionCounter.get()
+        val read = readSnapshotBatchLocked()
+        InitialSecretRead(
+            seed = buildOneDriveStartupSeed(revision, read.result),
+            summary = buildSecretSnapshotSummary(revision, read.result),
+            complete = read.complete
+        )
     }
 
     @Volatile
-    private var cachedStartupSeed: OneDriveStartupSeed =
-        buildOneDriveStartupSeed(initialSecretBatch.first, initialSecretBatch.second)
+    private var cachedStartupSeed: OneDriveStartupSeed = initialSecretRead.seed
+
+    private val cachedSecretSummary =
+        AtomicReference<SecretSnapshotSummary?>(null).apply {
+            if (initialSecretRead.complete) set(initialSecretRead.summary)
+        }
+
+    /** Serialises only the final scalar check and publication; no storage calls while held. */
+    private val snapshotPublishLock = Any()
+    private var publishedSecretRevision: Long =
+        initialSecretRead.summary.credentialRevision
+
+    /** Sequence for all snapshot publishers (non-sensitive writes and runtime downgrade). */
+    private val generalSnapshotEpoch = AtomicLong(0L)
+    private var publishedGeneralEpoch: Long = generalSnapshotEpoch.get()
+
+    private fun readSnapshotBatchLocked(): SnapshotBatchRead {
+        val reader = activeSecretStore as? BatchSecretReader
+        if (reader is ResilientSecretStore) {
+            return reader.readBatchForSnapshot(STARTUP_SECRET_BATCH)
+        }
+        if (reader != null) {
+            return SnapshotBatchRead(reader.readBatch(STARTUP_SECRET_BATCH), complete = true)
+        }
+        val values = LinkedHashMap<String, SecretBatchValue>(
+            STARTUP_SECRET_BATCH.stringKeys.size + STARTUP_SECRET_BATCH.longKeys.size
+        )
+        STARTUP_SECRET_BATCH.stringKeys.forEach { key ->
+            values[key] = SecretBatchValue.Text(activeSecretStore.getString(key))
+        }
+        STARTUP_SECRET_BATCH.longKeys.forEach { key ->
+            values[key] = SecretBatchValue.Number(
+                activeSecretStore.getLong(key, STARTUP_SECRET_BATCH.longDefaults[key] ?: 0L)
+            )
+        }
+        return SnapshotBatchRead(SecretBatchResult(values), complete = true)
+    }
 
     constructor(context: Context, strings: AppStrings) : this(
         initStores(context.applicationContext, strings)
@@ -1357,7 +1472,7 @@ class AppPreferences internal constructor(
     val isStrongBoxBackedKeystore: Boolean
         get() = activeSecretStore.isStrongBoxBacked
 
-    private val _settingsFlow = MutableStateFlow(readSnapshot(initialSecretBatch.second))
+    private val _settingsFlow = MutableStateFlow(readSnapshot(initialSecretRead.summary))
     val settingsFlow: StateFlow<AppSettingsSnapshot> = _settingsFlow.asStateFlow()
 
     init {
@@ -2047,8 +2162,71 @@ class AppPreferences internal constructor(
     val lastSecretWipeFailure: String?
         get() = lastSecretWipeResult?.failure ?: lastSecretWipeResult?.diagnostic
 
+    private fun storeSecretSummary(summary: SecretSnapshotSummary) {
+        while (true) {
+            val current = cachedSecretSummary.get()
+            if (current != null &&
+                summary.credentialRevision < current.credentialRevision
+            ) {
+                return
+            }
+            if (cachedSecretSummary.compareAndSet(current, summary)) return
+        }
+    }
+
+    private fun currentSecretSummary(): SecretSnapshotSummary {
+        val revision = secretRevisionCounter.get()
+        val cached = cachedSecretSummary.get()
+        if (cached != null && cached.credentialRevision == revision) return cached
+        return synchronized(secretStateLock) {
+            val lockedRevision = secretRevisionCounter.get()
+            val lockedCached = cachedSecretSummary.get()
+            if (lockedCached != null && lockedCached.credentialRevision == lockedRevision) {
+                lockedCached
+            } else {
+                val read = readSnapshotBatchLocked()
+                val summary = buildSecretSnapshotSummary(lockedRevision, read.result)
+                // A transient batch read (ResilientSecretStore fills missing keys with defaults)
+                // is shown for this publish but never cached: after recovery the next emit takes
+                // the slow path again and replaces it with the complete summary.
+                if (read.complete) storeSecretSummary(summary)
+                summary
+            }
+        }
+    }
+
+    /**
+     * Builds the snapshot outside the leaf lock, then atomically re-checks the secret revision,
+     * the general-store epoch (both current and >= published) and the published secret revision
+     * before assigning [_settingsFlow]. No storage call is made while holding the leaf lock.
+     */
+    private fun publishSnapshotIfCurrent(
+        summary: SecretSnapshotSummary,
+        generalEpoch: Long
+    ): Boolean {
+        val snapshot = readSnapshot(summary)
+        synchronized(snapshotPublishLock) {
+            if (summary.credentialRevision != secretRevisionCounter.get()) return false
+            if (generalEpoch != generalSnapshotEpoch.get()) return false
+            if (summary.credentialRevision < publishedSecretRevision) return false
+            if (generalEpoch < publishedGeneralEpoch) return false
+            publishedSecretRevision = summary.credentialRevision
+            publishedGeneralEpoch = generalEpoch
+            _settingsFlow.value = snapshot
+            return true
+        }
+    }
+
     private fun emitSnapshot() {
-        _settingsFlow.value = readSnapshot()
+        val epoch = generalSnapshotEpoch.incrementAndGet()
+        while (true) {
+            val summary = currentSecretSummary()
+            if (publishSnapshotIfCurrent(summary, epoch)) return
+            // A newer non-sensitive write started after this one; it reads generalStore after this
+            // write, so let it (or its retry) publish instead of overwriting with this older state.
+            if (generalSnapshotEpoch.get() != epoch) return
+            // Secret revision moved: fetch the newer summary and retry.
+        }
     }
 
     /**
@@ -2056,11 +2234,25 @@ class AppPreferences internal constructor(
      * [secretStateLock] here would invert the normal secretStateLock -> resilient-lock order and
      * can deadlock with a concurrent secret mutation. Publish the downgraded snapshot by re-entering
      * the same monitor on this thread instead; also move the revision so cached startup/auth seeds
-     * cannot keep describing the pre-downgrade session.
+     * and the cached summary cannot keep describing the pre-downgrade session.
      */
     private fun onSecretStoreDowngraded() {
-        secretRevisionCounter.incrementAndGet()
-        _settingsFlow.value = readSnapshot(readSecretBatchLocked(STARTUP_SECRET_BATCH))
+        val revision = secretRevisionCounter.incrementAndGet()
+        // Capture before building the snapshot (readSnapshot below reads generalStore): a
+        // concurrent non-sensitive write advances this epoch, and its snapshot must win.
+        val generalEpoch = generalSnapshotEpoch.get()
+        // The caller holds ResilientSecretStore.lock; taking secretStateLock here would invert the
+        // lock order and ABBA-deadlock with a concurrent secret mutation. Re-entering the same
+        // resilient monitor on this thread reads the memory-only fallback safely.
+        val summary = buildSecretSnapshotSummary(
+            revision,
+            readSecretBatchLocked(STARTUP_SECRET_BATCH)
+        )
+        storeSecretSummary(summary)
+        // Same atomic publication as emitSnapshot (including the epoch checks). If false, a newer
+        // epoch or secret revision owns the next snapshot and publishes it; this callback holds the
+        // resilient monitor, so it must not wait or retry for another writer.
+        publishSnapshotIfCurrent(summary, generalEpoch)
     }
 
     private fun migrateLegacyAccountEmail() {
@@ -2205,12 +2397,10 @@ class AppPreferences internal constructor(
         )
     }
 
-    private fun readSnapshot(): AppSettingsSnapshot =
-        readSnapshot(synchronized(secretStateLock) { readSecretBatchLocked(STARTUP_SECRET_BATCH) })
-
-    private fun readSnapshot(batch: SecretBatchResult): AppSettingsSnapshot {
-        // The batch is the one encrypted container read for this snapshot; probing the encrypted
-        // store first lets a runtime Keystore fallback update status flags reflected below.
+    private fun buildSecretSnapshotSummary(
+        revision: Long,
+        batch: SecretBatchResult
+    ): SecretSnapshotSummary {
         val apiKey = batch.text(SECRET_ZOTERO_API_KEY)
         val maskedKey = when {
             apiKey.isNullOrEmpty() -> ""
@@ -2219,29 +2409,44 @@ class AppPreferences internal constructor(
         }
         val access = batch.text(SECRET_ONEDRIVE_ACCESS_TOKEN)
         val refresh = batch.text(SECRET_ONEDRIVE_REFRESH_TOKEN)
-        val hasToken = !access.isNullOrBlank() || !refresh.isNullOrBlank()
+        return SecretSnapshotSummary(
+            credentialRevision = revision,
+            hasZoteroApiKey = !apiKey.isNullOrBlank(),
+            maskedZoteroApiKey = maskedKey,
+            hasOneDriveToken = !access.isNullOrBlank() || !refresh.isNullOrBlank(),
+            oneDriveAccountEmail = batch.text(SECRET_ONEDRIVE_ACCOUNT_EMAIL),
+            oneDriveAccountDisplayName = batch.text(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME),
+            // Read activeSecretStore directly to avoid a forward property-initializer reference.
+            isHardwareBackedKeystore = activeSecretStore.isInsideSecureHardware,
+            isStrongBoxBackedKeystore = activeSecretStore.isStrongBoxBacked
+        )
+    }
 
+    private fun readSnapshot(summary: SecretSnapshotSummary): AppSettingsSnapshot {
+        // The summary carries the secret-derived fields and cached hardware placement. Storage
+        // availability and error text are read live: they are lock-free/volatile and must follow
+        // transient failures and container notes without another container read.
         return AppSettingsSnapshot(
             zoteroUserId = zoteroUserId,
             zoteroUsername = zoteroUsername,
-            hasZoteroApiKey = !apiKey.isNullOrBlank(),
-            maskedZoteroApiKey = maskedKey,
+            hasZoteroApiKey = summary.hasZoteroApiKey,
+            maskedZoteroApiKey = summary.maskedZoteroApiKey,
             zoteroReadOnlyVerified = zoteroReadOnlyVerified,
             oneDriveClientId = oneDriveClientId,
             oneDriveBasePath = oneDriveBasePath,
             localStorageMirrorPath = localStorageMirrorPath,
-            oneDriveAccountEmail = batch.text(SECRET_ONEDRIVE_ACCOUNT_EMAIL),
-            oneDriveAccountDisplayName = batch.text(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME),
-            hasOneDriveToken = hasToken,
+            oneDriveAccountEmail = summary.oneDriveAccountEmail,
+            oneDriveAccountDisplayName = summary.oneDriveAccountDisplayName,
+            hasOneDriveToken = summary.hasOneDriveToken,
             cacheLimitBytes = cacheLimitBytes,
             showAutoTags = showAutoTags,
             pdfNightInvert = pdfNightInvert,
             isSecureStorageAvailable = isSecureStorageAvailable,
-            isHardwareBackedKeystore = isHardwareBackedKeystore,
+            isHardwareBackedKeystore = summary.isHardwareBackedKeystore,
             secureStorageError = secureStorageError,
             oneDriveScopeStatus = oneDriveScopeStatus,
             screenProtectionEnabled = screenProtectionEnabled,
-            isStrongBoxBackedKeystore = isStrongBoxBackedKeystore,
+            isStrongBoxBackedKeystore = summary.isStrongBoxBackedKeystore,
             themeMode = themeMode,
             autoSyncEnabled = autoSyncEnabled,
             translationPdfFormatPreference = translationPdfFormatPreference,
