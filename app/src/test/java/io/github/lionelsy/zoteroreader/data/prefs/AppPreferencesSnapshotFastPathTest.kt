@@ -17,6 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.AEADBadTagException
 
@@ -202,6 +203,17 @@ class AppPreferencesSnapshotFastPathTest {
         @Suppress("UNCHECKED_CAST")
         val reference = field.get(prefs) as AtomicReference<SecretSnapshotSummary?>
         return reference.get()
+    }
+
+    /**
+     * Reproduces the late revision bump of a secret mutation that finished its store operation
+     * before a runtime downgrade but executed the `mutateSecrets` bump afterwards. No publishing
+     * setter follows such a mutation (for example PKCE/OAuth bookkeeping).
+     */
+    private fun bumpSecretRevision(prefs: AppPreferences) {
+        val field = AppPreferences::class.java.getDeclaredField("secretRevisionCounter")
+        field.isAccessible = true
+        (field.get(prefs) as AtomicLong).incrementAndGet()
     }
 
     private fun assertNoSecretReads(store: CountingSecretStore) {
@@ -738,6 +750,86 @@ class AppPreferencesSnapshotFastPathTest {
         assertNull(finalSnapshot.oneDriveAccountDisplayName)
         assertEquals(ThemeMode.DARK, finalSnapshot.themeMode)
         assertTrue(finalSnapshot.showAutoTags)
+    }
+
+    @Test
+    fun downgradeSnapshotIsPublishedWhenALateSecretRevisionBumpHasNoPublisher() {
+        val store = CountingSecretStore(strings).apply {
+            seed(
+                apiKey = "zotero-key-1234",
+                accessToken = "access-token",
+                refreshToken = "refresh-token",
+                email = "user@example.test",
+                displayName = "Test User"
+            )
+            secureHardware = true
+            strongBoxBacked = true
+        }
+        val blockingStore = BlockingGeneralPrefsStore()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        blockingStore.blockKey = AppPreferences.KEY_PDF_KEEP_SCREEN_ON
+        blockingStore.blockEntered = entered
+        blockingStore.blockRelease = release
+        val prefs = AppPreferences.createForTesting(
+            secretStore = store,
+            generalStore = blockingStore,
+            strings = strings
+        )
+        val before = prefs.settingsFlow.value
+        assertTrue(before.isSecureStorageAvailable)
+        assertTrue(before.hasZoteroApiKey)
+        assertTrue(before.hasOneDriveToken)
+        store.resetCounts()
+        store.corruptKey = AppPreferences.SECRET_ONEDRIVE_PKCE_VERIFIER
+
+        val downgradeThread = Thread { prefs.oneDrivePkceCodeVerifier }
+        blockingStore.blockTargetThread = downgradeThread
+        downgradeThread.start()
+        try {
+            assertTrue(
+                "downgrade snapshot build must block in readSnapshot",
+                entered.await(5, TimeUnit.SECONDS)
+            )
+            // The downgrade already incremented to revision 1 and stored its summary. The late
+            // mutation bump moves the revision to 2 without an epoch change and without a
+            // publisher, which made the single publication attempt fail before the fix.
+            bumpSecretRevision(prefs)
+        } finally {
+            release.countDown()
+        }
+        downgradeThread.join(5_000)
+        assertFalse("downgrade thread must finish", downgradeThread.isAlive)
+
+        val degraded = prefs.settingsFlow.value
+        assertFalse("the downgraded snapshot must be published", degraded.isSecureStorageAvailable)
+        assertFalse("stale pre-downgrade API key must not stay visible", degraded.hasZoteroApiKey)
+        assertEquals("", degraded.maskedZoteroApiKey)
+        assertFalse(degraded.hasOneDriveToken)
+        assertNull(degraded.oneDriveAccountEmail)
+        assertNull(degraded.oneDriveAccountDisplayName)
+        assertFalse(degraded.isHardwareBackedKeystore)
+        assertFalse(degraded.isStrongBoxBackedKeystore)
+        assertTrue(
+            "runtime fallback error must be visible: ${degraded.secureStorageError}",
+            degraded.secureStorageError.orEmpty().contains(
+                strings.format(
+                    R.string.settings_secret_runtime_fallback,
+                    AEADBadTagException::class.java.simpleName
+                )
+            )
+        )
+
+        val cached = cachedSummary(prefs)
+        assertNotNull("the downgrade summary must be cached", cached)
+        assertEquals(2L, cached!!.credentialRevision)
+        assertFalse(cached.hasZoteroApiKey)
+
+        store.resetCounts()
+        prefs.themeMode = ThemeMode.DARK
+        assertEquals(ThemeMode.DARK, prefs.settingsFlow.value.themeMode)
+        assertFalse(prefs.settingsFlow.value.isSecureStorageAvailable)
+        assertNoSecretReads(store)
     }
 
     // ---------------------------------------------------------------------------------------

@@ -1316,7 +1316,10 @@ private class SharedPrefsGeneralStore(
  *   never acquire `secretStateLock`: that would ABBA-deadlock with a secret mutation waiting for
  *   the resilient lock. It increments the revision, re-enters the resilient monitor on the same
  *   thread to read the memory fallback, stores the new summary and publishes through the same
- *   atomic check; a failed check drops that publish instead of waiting while the monitor is held.
+ *   atomic check. If only the secret revision moved (a concurrent mutation that finished its
+ *   store call before the downgrade but bumped the revision afterwards, and whose setter never
+ *   publishes), it rebuilds the summary from the stable fallback at the current revision and
+ *   retries the publish once; a newer general-store epoch is left to the writer that owns it.
  */
 class AppPreferences internal constructor(
     secretStore: SecretStore,
@@ -2222,14 +2225,30 @@ class AppPreferences internal constructor(
         // The caller holds ResilientSecretStore.lock; taking secretStateLock here would invert the
         // lock order and ABBA-deadlock with a concurrent secret mutation. Re-entering the same
         // resilient monitor on this thread reads the memory-only fallback safely.
-        val summary = buildSecretSnapshotSummary(
+        var summary = buildSecretSnapshotSummary(
             revision,
             readSecretBatchLocked(STARTUP_SECRET_BATCH)
         )
         storeSecretSummary(summary)
         // Same atomic publication as emitSnapshot (including the epoch checks). If false, a newer
-        // epoch or secret revision owns the next snapshot and publishes it; this callback holds the
-        // resilient monitor, so it must not wait or retry for another writer.
+        // epoch owns the next snapshot, so this callback must not wait or retry for that writer
+        // while holding the resilient monitor.
+        if (publishSnapshotIfCurrent(summary, generalEpoch)) return
+        if (generalSnapshotEpoch.get() != generalEpoch) return
+        // A secret mutation that returned from its store call before the downgrade but bumped the
+        // revision afterwards leaves this summary stale. When that setter does not call
+        // emitSnapshot (PKCE/OAuth bookkeeping), nothing else would ever publish the downgraded
+        // state: rebuild from the authoritative fallback, still stable under the monitor, at the
+        // current revision and retry once. Only one mutation can sit between its store call and
+        // its revision bump (mutateSecrets holds secretStateLock across both), and any mutation
+        // still inside its block is waiting for this monitor, so the revision cannot move again.
+        val currentRevision = secretRevisionCounter.get()
+        if (currentRevision == summary.credentialRevision) return
+        summary = buildSecretSnapshotSummary(
+            currentRevision,
+            readSecretBatchLocked(STARTUP_SECRET_BATCH)
+        )
+        storeSecretSummary(summary)
         publishSnapshotIfCurrent(summary, generalEpoch)
     }
 
