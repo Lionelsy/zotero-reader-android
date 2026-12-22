@@ -53,6 +53,7 @@
 
         <activity
             android:name=".OAuthRedirectActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:excludeFromRecents="true"
             android:exported="true"
             android:launchMode="singleTop"

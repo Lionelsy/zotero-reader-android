@@ -1,15 +1,12 @@
 package io.github.lionelsy.zoteroreader.ui.settings
 
-import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.view.View
-import android.view.WindowManager
 import androidx.annotation.StringRes
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -122,6 +119,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -150,7 +148,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.lionelsy.zoteroreader.BuildConfig
-import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.backup.BackupPassphraseStrength
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupDocumentWriter
@@ -470,7 +467,6 @@ fun SettingsScreen(
     configBackupBusy: Boolean = false,
     modifier: Modifier = Modifier,
     onToggleAutoSync: ((Boolean) -> Unit)? = null,
-    onToggleSecureScreen: ((Boolean) -> Unit)? = null,
     onSelectThemeMode: (ThemeMode) -> Unit = {},
     onSelectTranslationFormatPreference: (TranslationFormatPreference) -> Unit = {},
     initialFocus: SettingsFocus = SettingsFocus.NONE,
@@ -1347,20 +1343,9 @@ fun SettingsScreen(
                                         .fillMaxWidth()
                                         .padding(12.dp)
                                 ) {
-                                    val density = LocalDensity.current
-                                    val textMeasurer = rememberTextMeasurer()
                                     val badgeStyle = MaterialTheme.typography.labelSmall
                                         .copy(fontWeight = FontWeight.SemiBold)
                                     val signOutStyle = MaterialTheme.typography.labelMedium
-                                    fun measuredWidthDp(text: String, style: TextStyle): Float =
-                                        with(density) {
-                                            textMeasurer.measure(
-                                                text = AnnotatedString(text),
-                                                style = style,
-                                                softWrap = false,
-                                                maxLines = 1
-                                            ).size.width.toDp().value
-                                        }
                                     val scopeBadgeLabel = when (settings.oneDriveScopeStatus) {
                                         OneDriveScopeStatus.VERIFIED_READ_ONLY ->
                                             stringResource(R.string.settings_onedrive_badge_read_only_verified)
@@ -1371,9 +1356,9 @@ fun SettingsScreen(
                                     }
                                     val signOutLabel = stringResource(R.string.settings_onedrive_sign_out)
                                     val badgeWidthDp =
-                                        measuredWidthDp(scopeBadgeLabel, badgeStyle) + STATUS_PILL_FIXED_WIDTH_DP
+                                        rememberedTextWidthDp(scopeBadgeLabel, badgeStyle) + STATUS_PILL_FIXED_WIDTH_DP
                                     val signOutWidthDp =
-                                        signOutButtonWidthDp(measuredWidthDp(signOutLabel, signOutStyle))
+                                        signOutButtonWidthDp(rememberedTextWidthDp(signOutLabel, signOutStyle))
                                     val badgeOwnRow = oneDriveBadgeNeedsOwnRow(
                                         availableWidthDp = maxWidth.value,
                                         badgeWidthDp = badgeWidthDp,
@@ -1994,13 +1979,13 @@ fun SettingsScreen(
                 }
 
                 // =============================================================
-                // Section 3: Reading Preferences, Cache & Security Management
+                // Section 3.1: Reading preferences & appearance
                 // =============================================================
-                item(key = "section_cache_security") {
+                item(key = "section_reading_appearance") {
                     SettingsCard(
-                        icon = Icons.Rounded.Storage,
-                        title = stringResource(R.string.settings_cache_section_title),
-                        subtitle = stringResource(R.string.settings_cache_section_subtitle)
+                        icon = Icons.Rounded.DarkMode,
+                        title = stringResource(R.string.settings_reading_appearance_title),
+                        subtitle = stringResource(R.string.settings_reading_appearance_subtitle)
                     ) {
                         // Reading Preference Toggles
                         SettingsSwitchRow(
@@ -2028,25 +2013,6 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        SettingsSwitchRow(
-                            title = stringResource(R.string.settings_pref_secure_screen_title),
-                            subtitle = stringResource(R.string.settings_pref_secure_screen_subtitle),
-                            checked = settings.secureScreenEnabled,
-                            onCheckedChange = { enabled ->
-                                if (onToggleSecureScreen != null) {
-                                    onToggleSecureScreen(enabled)
-                                } else {
-                                    runCatching {
-                                        (context.applicationContext as? ZoteroOdApplication)?.prefs?.secureScreenEnabled = enabled
-                                    }
-                                    applyWindowSecureFlag(context, enabled)
-                                }
-                            },
-                            enabled = !busy
-                        )
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
                         SettingsLanguageRow(
                             title = stringResource(R.string.settings_language_title),
                             subtitle = if (appLanguageSupported) {
@@ -2064,11 +2030,18 @@ fun SettingsScreen(
                             selected = settings.themeMode,
                             onSelect = onSelectThemeMode
                         )
+                    }
+                }
 
-                        Spacer(modifier = Modifier.height(14.dp))
-                        HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
-                        Spacer(modifier = Modifier.height(14.dp))
-
+                // =============================================================
+                // Section 3.2: Local cache usage & limit
+                // =============================================================
+                item(key = "section_local_cache") {
+                    SettingsCard(
+                        icon = Icons.Rounded.Storage,
+                        title = stringResource(R.string.settings_local_cache_title),
+                        subtitle = stringResource(R.string.settings_local_cache_subtitle)
+                    ) {
                         // Cache Usage Visualization
                         val isUnlimited = settings.cacheLimitBytes >= MainViewModel.UNLIMITED_CACHE_BYTES
                         val usedFraction = if (isUnlimited || settings.cacheLimitBytes <= 0L) {
@@ -2140,8 +2113,6 @@ fun SettingsScreen(
                                     .fillMaxWidth()
                                     .padding(3.dp)
                             ) {
-                                val density = LocalDensity.current
-                                val textMeasurer = rememberTextMeasurer()
                                 val optionStyle = MaterialTheme.typography.labelSmall.tabular()
                                 val optionLabels = CACHE_LIMIT_OPTIONS.map { option ->
                                     if (option.labelRes != null) {
@@ -2153,16 +2124,9 @@ fun SettingsScreen(
                                 // Measured in SemiBold, the weight the selected option is painted
                                 // in: it is a little wider than the Normal weight of the others, and
                                 // a column count taken from the narrower one could still wrap.
-                                val widestLabelWidthDp = with(density) {
-                                    optionLabels.maxOf { label ->
-                                        textMeasurer.measure(
-                                            text = AnnotatedString(label),
-                                            style = optionStyle.copy(fontWeight = FontWeight.SemiBold),
-                                            softWrap = false,
-                                            maxLines = 1
-                                        ).size.width.toDp().value
-                                    }
-                                }
+                                val measureStyle = optionStyle.copy(fontWeight = FontWeight.SemiBold)
+                                val widestLabelWidthDp =
+                                    rememberedWidestTextWidthDp(optionLabels, measureStyle)
                                 val columns = cacheLimitColumnCount(maxWidth.value, widestLabelWidthDp)
                                 val optionWidth = cacheLimitOptionWidthDp(maxWidth.value, columns).dp
                                 FlowRow(
@@ -2205,6 +2169,36 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
+                        OutlinedButton(
+                            onClick = { showClearCacheDialog = true },
+                            enabled = !busy,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, extended.hairlineDivider),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                stringResource(R.string.settings_clear_cache_action),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+
+                // =============================================================
+                // Section 3.3: Security status & maintenance actions
+                // =============================================================
+                item(key = "section_security_status") {
+                    SettingsCard(
+                        icon = Icons.Rounded.Shield,
+                        title = stringResource(R.string.settings_security_status_title),
+                        subtitle = stringResource(R.string.settings_security_status_subtitle)
+                    ) {
                         // Security Overview & Keystore Encryption Status Box
                         Surface(
                             shape = MaterialTheme.shapes.medium,
@@ -2286,14 +2280,6 @@ fun SettingsScreen(
                                 SecurityPostureRow(
                                     label = stringResource(R.string.settings_posture_onedrive_label),
                                     value = oneDrivePosture
-                                )
-                                SecurityPostureRow(
-                                    label = stringResource(R.string.settings_posture_secure_screen_label),
-                                    value = if (settings.secureScreenEnabled) {
-                                        stringResource(R.string.settings_posture_secure_screen_on)
-                                    } else {
-                                        stringResource(R.string.settings_posture_secure_screen_off)
-                                    }
                                 )
                                 SecurityPostureRow(
                                     label = stringResource(R.string.settings_posture_note_isolation_label),
@@ -2398,49 +2384,24 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // Danger / Maintenance Actions
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        OutlinedButton(
+                            onClick = { showClearCredentialsDialog = true },
+                            enabled = !busy,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            OutlinedButton(
-                                onClick = { showClearCacheDialog = true },
-                                enabled = !busy,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, extended.hairlineDivider),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    stringResource(R.string.settings_clear_cache_action),
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-
-                            OutlinedButton(
-                                onClick = { showClearCredentialsDialog = true },
-                                enabled = !busy,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Lock,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    stringResource(R.string.settings_clear_all_action),
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                stringResource(R.string.settings_clear_all_action),
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                     }
                 }
@@ -4113,6 +4074,51 @@ private fun ZoteroRefetchBlock(
     }
 }
 
+/**
+ * Measures [text] as a single unwrapped line and remembers the result until the text, its style,
+ * the density/font scale, the layout direction or the measurer changes. Callers still decide how
+ * to lay out the label from the live available width.
+ */
+@Composable
+private fun rememberedTextWidthDp(text: String, style: TextStyle): Float {
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val textMeasurer = rememberTextMeasurer()
+    return remember(text, style, density, layoutDirection, textMeasurer) {
+        with(density) {
+            textMeasurer.measure(
+                text = AnnotatedString(text),
+                style = style,
+                softWrap = false,
+                maxLines = 1
+            ).size.width.toDp().value
+        }
+    }
+}
+
+/**
+ * Widest single-line label among [labels], measured together inside one [remember] block so a
+ * recomposition with unchanged inputs reuses the result.
+ */
+@Composable
+private fun rememberedWidestTextWidthDp(labels: List<String>, style: TextStyle): Float {
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val textMeasurer = rememberTextMeasurer()
+    return remember(labels, style, density, layoutDirection, textMeasurer) {
+        with(density) {
+            labels.maxOf { label ->
+                textMeasurer.measure(
+                    text = AnnotatedString(label),
+                    style = style,
+                    softWrap = false,
+                    maxLines = 1
+                ).size.width.toDp().value
+            }
+        }
+    }
+}
+
 @Composable
 private fun SecurityPostureRow(
     label: String,
@@ -4122,23 +4128,13 @@ private fun SecurityPostureRow(
     val labelStyle = MaterialTheme.typography.labelSmall
     val valueStyle = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium)
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val density = LocalDensity.current
-        val textMeasurer = rememberTextMeasurer()
-        fun measuredWidthDp(text: String, style: TextStyle): Float = with(density) {
-            textMeasurer.measure(
-                text = AnnotatedString(text),
-                style = style,
-                softWrap = false,
-                maxLines = 1
-            ).size.width.toDp().value
-        }
         // The English write-scope value needs ~270dp and used to be capped to one line inside the
         // ~200dp that "Sign out" and the sharing row left for it, so the recommendation was
         // ellipsized away. Give the value its own line when it cannot share one with the label.
         val stack = securityPostureValueStacks(
             availableWidthDp = maxWidth.value,
-            labelWidthDp = measuredWidthDp(label, labelStyle),
-            valueWidthDp = measuredWidthDp(value, valueStyle)
+            labelWidthDp = rememberedTextWidthDp(label, labelStyle),
+            valueWidthDp = rememberedTextWidthDp(value, valueStyle)
         )
         if (stack) {
             Column(
@@ -4235,21 +4231,11 @@ private fun ConfigBackupCard(
         // in values-en, which split it into a very tall multi-line block at 360dp; measure the
         // labels and stack the buttons when the row cannot show them on one line.
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val density = LocalDensity.current
-            val textMeasurer = rememberTextMeasurer()
             val actionStyle = MaterialTheme.typography.labelMedium
             val exportLabel = stringResource(R.string.settings_backup_export_action)
             val importLabel = stringResource(R.string.settings_backup_import_action)
-            val longestLabelWidthDp = with(density) {
-                listOf(exportLabel, importLabel).maxOf { label ->
-                    textMeasurer.measure(
-                        text = AnnotatedString(label),
-                        style = actionStyle,
-                        softWrap = false,
-                        maxLines = 1
-                    ).size.width.toDp().value
-                }
-            }
+            val longestLabelWidthDp =
+                rememberedWidestTextWidthDp(listOf(exportLabel, importLabel), actionStyle)
             val stack = backupActionsStack(maxWidth.value, longestLabelWidthDp)
 
             if (stack) {
@@ -4910,29 +4896,6 @@ private fun clearClipboardIfMatches(context: Context, submittedSecret: String) {
             }
         }
     }
-}
-
-private fun applyWindowSecureFlag(context: Context, enabled: Boolean) {
-    runCatching {
-        val window = context.findActivity()?.window ?: return
-        if (enabled) {
-            window.setFlags(
-                WindowManager.LayoutParams.FLAG_SECURE,
-                WindowManager.LayoutParams.FLAG_SECURE
-            )
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-    }
-}
-
-private fun Context.findActivity(): Activity? {
-    var current: Context? = this
-    while (current is ContextWrapper) {
-        if (current is Activity) return current
-        current = current.baseContext
-    }
-    return current as? Activity
 }
 
 private fun isCacheLimitOptionSelected(currentBytes: Long, option: CacheLimitOption): Boolean {

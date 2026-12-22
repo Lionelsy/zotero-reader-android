@@ -158,15 +158,17 @@
     <string name="settings_local_folder_reselect">Re-select folder</string>
     <string name="settings_local_folder_clear">Stop using local folder</string>
 
-    <string name="settings_cache_section_title">Reading, cache, and security</string>
-    <string name="settings_cache_section_subtitle">When the cache is full, the least recently read PDFs are evicted automatically; your API key and sign-in info are stored encrypted on this device.</string>
+    <string name="settings_reading_appearance_title">Reading and appearance</string>
+    <string name="settings_reading_appearance_subtitle">Night inversion, automatic tags, language and theme</string>
+    <string name="settings_local_cache_title">Local cache</string>
+    <string name="settings_local_cache_subtitle">When the cache is full, the least recently read PDFs are evicted automatically</string>
+    <string name="settings_security_status_title">Security status</string>
+    <string name="settings_security_status_subtitle">Your API key and sign-in info are stored encrypted on this device</string>
 
     <string name="settings_pref_night_invert_title">Night inversion in the built-in PDF reader</string>
     <string name="settings_pref_night_invert_subtitle">Softly inverts the PDF page in dark environments to reduce glare at night</string>
     <string name="settings_pref_auto_tags_title">Show automatic tags in the sidebar</string>
     <string name="settings_pref_auto_tags_subtitle">Automatic tags are keywords that Zotero extracts from items</string>
-    <string name="settings_pref_secure_screen_title">Screenshot protection</string>
-    <string name="settings_pref_secure_screen_subtitle">When on, screenshots and screen recording are blocked, and content isn\'t shown in the recent apps screen</string>
 
     <string name="settings_language_title">App language</string>
     <string name="settings_language_follow_system">Follow system</string>
@@ -206,9 +208,6 @@
     <string name="settings_posture_onedrive_write_detected">Write scope detected</string>
     <string name="settings_posture_onedrive_unverified">Connected (scope unverified)</string>
     <string name="settings_posture_onedrive_label">OneDrive authorization</string>
-    <string name="settings_posture_secure_screen_label">Screenshot protection</string>
-    <string name="settings_posture_secure_screen_on">On</string>
-    <string name="settings_posture_secure_screen_off">Off</string>
     <string name="settings_posture_note_isolation_label">Note rendering sandbox</string>
     <string name="settings_posture_note_isolation_value">Scripts and network resources disabled</string>
     <string name="settings_posture_network_label">Network traffic</string>

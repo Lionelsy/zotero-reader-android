@@ -1195,17 +1195,8 @@ class OAuthSessionLifecycleTest {
     }
 
     @Test
-    fun appPreferences_screenProtectionDefaultsFalse_andClearAllSecretsWipesCloudConfig() {
+    fun appPreferences_clearAllSecretsWipesCloudConfigAndKeepsUiPreferences() {
         val testPrefs = AppPreferences.createForTesting(strings = strings)
-        assertFalse(testPrefs.screenProtectionEnabled)
-        assertFalse(testPrefs.secureScreenEnabled)
-        assertFalse(testPrefs.settingsFlow.value.screenProtectionEnabled)
-
-        testPrefs.screenProtectionEnabled = true
-        assertTrue(testPrefs.screenProtectionEnabled)
-        assertTrue(testPrefs.secureScreenEnabled)
-        assertTrue(testPrefs.settingsFlow.value.screenProtectionEnabled)
-        assertTrue(testPrefs.settingsFlow.value.secureScreenEnabled)
 
         testPrefs.zoteroApiKey = "KEY_123456"
         testPrefs.oneDriveClientId = "cid-123"
@@ -1224,8 +1215,6 @@ class OAuthSessionLifecycleTest {
         assertEquals(OneDriveScopeStatus.UNVERIFIED, testPrefs.oneDriveScopeStatus)
         assertEquals(0L, testPrefs.oneDriveOAuthStateCreatedAt)
         assertFalse(testPrefs.settingsFlow.value.hasOneDriveToken)
-        // User privacy preference survives credential wipe.
-        assertTrue(testPrefs.screenProtectionEnabled)
     }
 
     @Test

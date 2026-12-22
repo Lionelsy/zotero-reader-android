@@ -99,12 +99,16 @@ data class OneDriveConfigBackup(
             "hasAccount=${!(accountEmail.isNullOrBlank() && accountDisplayName.isNullOrBlank())})"
 }
 
+/**
+ * Preferences carried by a configuration backup. Backups written by 1.2.0/1.3.0 may contain the
+ * removed `screenProtectionEnabled` key; `Json` decodes with `ignoreUnknownKeys = true`, so that
+ * key is dropped silently on import and new exports never write it.
+ */
 @Serializable
 data class PreferencesConfigBackup(
     val cacheLimitBytes: Long? = null,
     val showAutoTags: Boolean? = null,
     val pdfNightInvert: Boolean? = null,
-    val screenProtectionEnabled: Boolean? = null,
     /**
      * v1.3.0 reader comfort preferences. Optional appended fields: backups written before them
      * decode them as null and leave the device's values untouched, and the backup format version
@@ -377,7 +381,6 @@ object ConfigBackupManager {
             } else {
                 prefs.pdfNightInvert
             },
-            screenProtectionEnabled = prefs.screenProtectionEnabled,
             pdfPaperTint = prefs.pdfPaperTint?.name,
             pdfKeepScreenOn = prefs.pdfKeepScreenOn,
             pdfSmartFitEnabled = prefs.pdfSmartFitEnabled
@@ -540,7 +543,6 @@ object ConfigBackupManager {
             }
             preferences.pdfKeepScreenOn?.let { prefs.pdfKeepScreenOn = it }
             preferences.pdfSmartFitEnabled?.let { prefs.pdfSmartFitEnabled = it }
-            preferences.screenProtectionEnabled?.let { prefs.screenProtectionEnabled = it }
         }
 
         return ConfigBackupApplyReport(

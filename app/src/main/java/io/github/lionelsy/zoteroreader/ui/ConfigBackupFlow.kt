@@ -22,6 +22,9 @@ import kotlinx.coroutines.withContext
  * Why a backup import cannot start right now, or null. Both steps ask, so a confirmation is never
  * requested for an import that is then refused. A pending Key confirmation names the account it
  * would replace: an import must not change the configured account under that dialog.
+ *
+ * A sign-in whose authorize intent is still being built off the main thread counts as pending: it
+ * is rewriting the client id and PKCE secrets and will hand the browser intent to the UI next.
  */
 internal object ConfigImportGate {
     fun blockReason(
@@ -29,7 +32,8 @@ internal object ConfigImportGate {
         syncRunning: Boolean,
         keyValidation: ZoteroKeyValidationUiState,
         oneDriveSignInPending: Boolean,
-        strings: AppStrings
+        strings: AppStrings,
+        oneDriveSignInBuilding: Boolean = false
     ): String? = when {
         isClearing -> strings[R.string.viewmodel_clearing_in_progress]
         syncRunning -> strings[R.string.viewmodel_config_import_blocked_sync]
@@ -37,7 +41,8 @@ internal object ConfigImportGate {
             strings[R.string.viewmodel_config_import_blocked_key_validation]
         keyValidation is ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation ->
             strings[R.string.viewmodel_config_import_blocked_pending_switch]
-        oneDriveSignInPending -> strings[R.string.viewmodel_config_import_blocked_sign_in]
+        oneDriveSignInPending || oneDriveSignInBuilding ->
+            strings[R.string.viewmodel_config_import_blocked_sign_in]
         else -> null
     }
 }

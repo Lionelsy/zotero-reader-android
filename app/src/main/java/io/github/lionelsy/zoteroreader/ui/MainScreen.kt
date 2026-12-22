@@ -1375,7 +1375,6 @@ fun MainScreen(
                     onRunConfigBackupAction = viewModel::launchConfigBackupAction,
                     configBackupBusy = configBackupBusy,
                     onToggleAutoSync = viewModel::setAutoSyncEnabled,
-                    onToggleSecureScreen = viewModel::setSecureScreenEnabled,
                     onSelectThemeMode = viewModel::setThemeMode,
                     onSelectTranslationFormatPreference = viewModel::setTranslationPdfFormatPreference,
                     onPasteOneDriveCallback = viewModel::completeOneDriveSignInFromPastedUrl,
@@ -1856,16 +1855,16 @@ private fun launchOneDriveSignIn(
     useChooser: Boolean,
     strings: AppStrings
 ) {
-    viewModel.buildOneDriveSignInIntent(clientId)
-        .onSuccess { authIntent ->
+    viewModel.buildOneDriveSignInIntentAsync(clientId) { prepared ->
+        prepared.onSuccess { authIntent ->
             when (val result = OAuthBrowserLauncher.launch(context, authIntent, useChooser)) {
                 is OAuthBrowserLauncher.LaunchResult.Launched ->
                     viewModel.onOneDriveAuthorizeLaunched(result.label)
                 OAuthBrowserLauncher.LaunchResult.NoBrowser ->
                     viewModel.emitSnackbar(strings[R.string.viewmodel_onedrive_no_browser])
             }
-        }
-        .onFailure { err ->
+        }.onFailure { err ->
             viewModel.emitSnackbar(err.message ?: strings[R.string.viewmodel_onedrive_launch_failed])
         }
+    }
 }

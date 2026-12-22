@@ -215,8 +215,7 @@ class ConfigBackupPassphrasePolicyTest {
         preferences = PreferencesConfigBackup(
             cacheLimitBytes = 123_456_789L,
             showAutoTags = true,
-            pdfNightInvert = true,
-            screenProtectionEnabled = true
+            pdfNightInvert = true
         )
     )
 }

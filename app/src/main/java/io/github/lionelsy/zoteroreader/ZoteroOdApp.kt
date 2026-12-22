@@ -639,6 +639,40 @@ class ZoteroOdApplication : Application(), AppDependencies {
     /** The one callback exchange in flight, across browser redirects and pasted links. */
     private var oauthCallbackTask: OAuthCallbackTask? = null
 
+    /** Guards [oauthRedirectJob] so a recreated redirect Activity can see the running work. */
+    private val oauthRedirectLock = Any()
+
+    /** The redirect Activity's encrypted-store check/submission, owned by the application scope. */
+    private var oauthRedirectJob: Job? = null
+
+    /**
+     * Runs [OAuthRedirectActivity]'s encrypted-store check/submission in the application scope
+     * instead of the Activity's lifecycleScope: the redirect Activity is `noHistory` and can be
+     * destroyed by rotation or leaving the task while Keystore work is still running, which must
+     * not cancel the callback before it is submitted. A replacement job supersedes the previous
+     * one.
+     */
+    internal fun launchOAuthRedirectWork(block: suspend () -> Unit): Job {
+        val job = synchronized(oauthRedirectLock) {
+            oauthRedirectJob?.cancel()
+            applicationScope.launch(start = CoroutineStart.LAZY) { block() }.also {
+                oauthRedirectJob = it
+            }
+        }
+        job.invokeOnCompletion {
+            synchronized(oauthRedirectLock) {
+                if (oauthRedirectJob === job) oauthRedirectJob = null
+            }
+        }
+        job.start()
+        return job
+    }
+
+    /** True while a redirect check/submission from the application scope is still running. */
+    internal fun isOAuthRedirectWorkActive(): Boolean = synchronized(oauthRedirectLock) {
+        oauthRedirectJob?.isActive == true
+    }
+
     /**
      * Bumped by [cancelOAuthCallbacks]. A task may only publish its terminal status while its
      * captured generation is still current, so an exchange that comes back after a clear-all

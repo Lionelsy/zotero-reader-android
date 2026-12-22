@@ -26,7 +26,6 @@ class StartupUiSeedTest {
         val seed = StartupGeneralPrefsReader.read(MapSource())
 
         assertEquals(ThemeMode.SYSTEM, seed.themeMode)
-        assertEquals(AppPreferences.DEFAULT_SCREEN_PROTECTION_ENABLED, seed.screenProtectionEnabled)
         assertEquals(ItemSortOrder.DATE_ADDED_DESC, seed.itemSortOrder)
         assertTrue(seed.collapsedCollectionKeys.isEmpty())
         assertTrue(seed.pinnedCollectionKeys.isEmpty())
@@ -60,7 +59,6 @@ class StartupUiSeedTest {
                 AppPreferences.KEY_ONEDRIVE_BASE_PATH to " //Custom/Path/ "
             ),
             booleans = mapOf(
-                AppPreferences.KEY_SCREEN_PROTECTION_ENABLED to false,
                 AppPreferences.KEY_SHOW_AUTO_TAGS to false,
                 AppPreferences.KEY_PDF_NIGHT_INVERT to true
             ),
@@ -77,7 +75,6 @@ class StartupUiSeedTest {
         assertEquals("/storage/mirror", seed.localStorageMirrorPath)
         assertEquals("client-id", seed.oneDriveClientId)
         assertEquals("Custom/Path", seed.oneDriveBasePath)
-        assertFalse(seed.screenProtectionEnabled)
         assertFalse(seed.showAutoTags)
         assertTrue(seed.pdfNightInvert)
         assertEquals(AppPreferences.MIN_CACHE_LIMIT_BYTES, seed.cacheLimitBytes)

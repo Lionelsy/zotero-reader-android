@@ -949,6 +949,18 @@ class AccountSwitchWiringContractTest {
             strings[R.string.viewmodel_config_import_blocked_sign_in],
             gate(false, false, ZoteroKeyValidationUiState.Idle, true)
         )
+        assertEquals(
+            "a sign-in whose authorize intent is still being built blocks the import too",
+            strings[R.string.viewmodel_config_import_blocked_sign_in],
+            ConfigImportGate.blockReason(
+                isClearing = false,
+                syncRunning = false,
+                keyValidation = ZoteroKeyValidationUiState.Idle,
+                oneDriveSignInPending = false,
+                strings = strings,
+                oneDriveSignInBuilding = true
+            )
+        )
         assertNull(gate(false, false, ZoteroKeyValidationUiState.Idle, false))
         assertNull(gate(false, false, ZoteroKeyValidationUiState.Error("bad"), false))
     }
