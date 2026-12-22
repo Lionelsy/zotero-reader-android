@@ -12,6 +12,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import io.github.lionelsy.zoteroreader.data.prefs.AppSettingsSnapshot
 import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
@@ -24,10 +25,14 @@ import io.github.lionelsy.zoteroreader.util.PerfFrameMetricsMonitor
 import io.github.lionelsy.zoteroreader.util.PerfFrameMetricsSession
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.perfTrace
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -142,6 +147,45 @@ internal fun hasRecentOneDriveSignInAttempt(
     nowMillis >= attemptAtMillis &&
     nowMillis - attemptAtMillis <= windowMillis
 
+/** Outcome of evaluating an incoming `zoterood://oauth/callback` intent. */
+internal sealed interface OAuthRedirectOutcome {
+    data object Accepted : OAuthRedirectOutcome
+    data object RefusedCallback : OAuthRedirectOutcome
+    data class Rejected(val rejection: OAuthCallbackRejection) : OAuthRedirectOutcome
+    data class Dropped(val rejection: OAuthCallbackRejection?) : OAuthRedirectOutcome
+}
+
+/**
+ * Combines the callback classification with the pure intent-shape and attempt-window rules.
+ * Kept free of Android types so the decision is JVM-testable; the activity evaluates the
+ * encrypted-store reads off the main thread and passes the results in.
+ */
+internal fun resolveOAuthRedirectOutcome(
+    rejection: OAuthCallbackRejection?,
+    action: String?,
+    scheme: String?,
+    host: String?,
+    path: String?,
+    hasActiveSession: Boolean,
+    attemptAtMillis: Long,
+    nowMillis: Long,
+    submitCallback: () -> Boolean
+): OAuthRedirectOutcome {
+    if (rejection == null && isAcceptableOAuthCallbackIntent(action, scheme, host, path, hasActiveSession)) {
+        return if (submitCallback()) {
+            OAuthRedirectOutcome.Accepted
+        } else {
+            OAuthRedirectOutcome.RefusedCallback
+        }
+    }
+    if (rejection != null && shouldReturnToAppOnRejectedCallback(rejection) &&
+        hasRecentOneDriveSignInAttempt(attemptAtMillis = attemptAtMillis, nowMillis = nowMillis)
+    ) {
+        return OAuthRedirectOutcome.Rejected(rejection)
+    }
+    return OAuthRedirectOutcome.Dropped(rejection)
+}
+
 /**
  * Receives Microsoft OAuth2 PKCE callback (`zoterood://oauth/callback`), hands the URI to
  * [ZoteroOdApplication.handleOAuthCallback] -> [io.github.lionelsy.zoteroreader.domain.OneDriveAuthService.handleAuthCallback],
@@ -149,58 +193,77 @@ internal fun hasRecentOneDriveSignInAttempt(
  */
 class OAuthRedirectActivity : ComponentActivity() {
 
+    private var processJob: Job? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
             finish()
             return
         }
-        if (processIntent(intent)) {
-            returnToMainActivity()
-        }
-        finish()
+        processIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (processIntent(intent)) {
-            returnToMainActivity()
-        }
-        finish()
+        processIntent(intent)
     }
 
-    private fun processIntent(callbackIntent: Intent?): Boolean {
-        if (callbackIntent?.action != Intent.ACTION_VIEW) return false
-        val uri = callbackIntent.data ?: return false
+    private fun processIntent(callbackIntent: Intent?) {
+        if (callbackIntent?.action != Intent.ACTION_VIEW) {
+            finish()
+            return
+        }
+        val uri = callbackIntent.data ?: run {
+            finish()
+            return
+        }
         val app = zoteroApplication()
+        val nowMillis = System.currentTimeMillis()
+        processJob?.cancel()
         // Pre-validate redirect structure, 10-minute PKCE TTL (purging expired stale state),
         // and constant-time CSRF state match BEFORE bringing MainActivity to the foreground
-        // or transitioning callback UI status to Processing.
-        val rejection = app.oneDriveAuth.oauthCallbackRejection(uri)
-        if (rejection == null && isAcceptableOAuthCallbackIntent(
-                action = callbackIntent.action,
-                scheme = uri.scheme,
-                host = uri.host,
-                path = uri.path,
-                // Do not hardcode `true`: re-check the session at the point of use so a session
-                // consumed between classification and acceptance cannot be replayed.
-                hasActiveSession = app.oneDriveAuth.hasActiveOAuthSession()
-            )
-        ) {
-            return app.handleOAuthCallback(uri)
+        // or transitioning callback UI status to Processing. These checks read (and on expiry
+        // clear) the encrypted credential container, so they run off the main thread.
+        processJob = lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                val rejection = app.oneDriveAuth.oauthCallbackRejection(uri)
+                val hasActiveSession =
+                    rejection == null && app.oneDriveAuth.hasActiveOAuthSession()
+                val attemptAtMillis =
+                    if (rejection != null && shouldReturnToAppOnRejectedCallback(rejection)) {
+                        app.prefs.oneDriveSignInAttemptAt
+                    } else {
+                        0L
+                    }
+                resolveOAuthRedirectOutcome(
+                    rejection = rejection,
+                    action = callbackIntent.action,
+                    scheme = uri.scheme,
+                    host = uri.host,
+                    path = uri.path,
+                    hasActiveSession = hasActiveSession,
+                    attemptAtMillis = attemptAtMillis,
+                    nowMillis = nowMillis,
+                    submitCallback = { app.handleOAuthCallback(uri) }
+                )
+            }
+            when (outcome) {
+                OAuthRedirectOutcome.Accepted -> returnToMainActivity()
+                OAuthRedirectOutcome.RefusedCallback -> Unit
+                is OAuthRedirectOutcome.Rejected -> {
+                    app.notifyOAuthCallbackRejected(outcome.rejection)
+                    returnToMainActivity()
+                }
+                is OAuthRedirectOutcome.Dropped -> {
+                    SafeCrashRecorder.leaveBreadcrumb(
+                        "oauth_cb_dropped:${outcome.rejection?.name ?: "shape"}"
+                    )
+                }
+            }
+            finish()
         }
-        if (rejection != null && shouldReturnToAppOnRejectedCallback(rejection) &&
-            hasRecentOneDriveSignInAttempt(
-                attemptAtMillis = app.prefs.oneDriveSignInAttemptAt,
-                nowMillis = System.currentTimeMillis()
-            )
-        ) {
-            app.notifyOAuthCallbackRejected(rejection)
-            return true
-        }
-        SafeCrashRecorder.leaveBreadcrumb("oauth_cb_dropped:${rejection?.name ?: "shape"}")
-        return false
     }
 
     private fun returnToMainActivity() {

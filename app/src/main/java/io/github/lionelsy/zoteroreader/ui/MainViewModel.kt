@@ -175,9 +175,12 @@ import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -1895,6 +1898,15 @@ class MainViewModel(
 
     private var signInExpiryPollJob: Job? = null
 
+    /** Serialises the encrypted sign-in-attempt marker writes off the main thread. */
+    private val oneDriveSignInAttemptWriteMutex = Mutex()
+
+    /** Supersedes earlier attempt-marker writes when a newer start/cancel/clear takes over. */
+    private val oneDriveSignInAttemptEpoch = AtomicLong(0L)
+
+    /** Prevents two taps while the authorize intent is being built off the main thread. */
+    private val oneDriveSignInIntentInFlight = AtomicBoolean(false)
+
     /**
      * Clear-generation captured when the app-level OAuth exchange reported `Processing`, and
      * whether that report arrived while a clear-all was already running. Both are read only on the
@@ -2008,7 +2020,7 @@ class MainViewModel(
             // Clear-all also ends any in-flight OneDrive sign-in callback generation.
             oneDriveOAuthEpoch.incrementAndGet()
         },
-        endOneDriveSignIn = { endOneDriveSignInPending() },
+        endOneDriveSignIn = { endOneDriveSignInPendingForClearAll() },
         cancelOAuthCallbacks = { application.cancelOAuthCallbacks() },
         resetLibraryPointers = { resetLibraryPointersForClearAll() },
         emitSnackbar = { message -> emitSnackbar(message) },
@@ -2869,7 +2881,7 @@ class MainViewModel(
                             }
                             emitSnackbar(deps.strings[R.string.viewmodel_onedrive_stale_result_cleared])
                         } else {
-                            endOneDriveSignInPending()
+                            endOneDriveSignInPendingNow()
                             val identity = status.account.email
                                 ?: status.account.displayName
                                 ?: deps.strings[R.string.viewmodel_microsoft_account]
@@ -2886,7 +2898,7 @@ class MainViewModel(
                             application.consumeOAuthCallbackStatus()
                             emitSnackbar(deps.strings[R.string.viewmodel_onedrive_stale_result_ignored])
                         } else {
-                            endOneDriveSignInPending()
+                            endOneDriveSignInPendingNow()
                             emitSnackbar(status.message)
                             application.consumeOAuthCallbackStatus()
                         }
@@ -2934,6 +2946,32 @@ class MainViewModel(
         }
     }
 
+    /** Clears the waiting-for-browser UI state; the encrypted marker is written off the main thread. */
+    private fun clearOneDriveSignInPendingUi() {
+        signInExpiryPollJob?.cancel()
+        signInExpiryPollJob = null
+        _oneDriveSignInPending.value = false
+    }
+
+    /** Supersedes any earlier attempt-marker write that has not reached the encrypted store yet. */
+    private fun nextOneDriveSignInAttemptEpoch(): Long =
+        oneDriveSignInAttemptEpoch.incrementAndGet()
+
+    /**
+     * Writes the sign-in attempt marker through the encrypted store off the main thread. The write
+     * is serialised so a late "attempt started" write can never overwrite a newer clear, and the
+     * snapshot summary is refreshed because this bookkeeping setter does not publish by itself.
+     */
+    private suspend fun writeOneDriveSignInAttemptAt(value: Long, expectedEpoch: Long) {
+        oneDriveSignInAttemptWriteMutex.withLock {
+            withContext(Dispatchers.IO) {
+                if (oneDriveSignInAttemptEpoch.get() != expectedEpoch) return@withContext
+                prefs.oneDriveSignInAttemptAt = value
+                prefs.publishSnapshotAfterBookkeeping()
+            }
+        }
+    }
+
     /** Called after the authorize intent was successfully handed to a browser. */
     fun onOneDriveAuthorizeLaunched(browserLabel: String?) {
         // The browser hand-off may race a clear-all or a config-backup action: do not re-arm the
@@ -2942,12 +2980,18 @@ class MainViewModel(
         if (writeBlockReason() != null) return
         _oneDriveAuthBrowserLabel.value = browserLabel?.takeIf { it.isNotBlank() }
         // Lets the exported redirect activity distinguish a genuine late/expired callback from a
-        // forged custom-scheme intent launched by another app while no sign-in was attempted.
-        prefs.oneDriveSignInAttemptAt = System.currentTimeMillis()
-        startOneDriveSignInExpiryPolling()
+        // forged custom-scheme intent launched by another app while no sign-in was attempted. The
+        // marker lives in the encrypted store, so the write runs off the main thread.
+        val attemptEpoch = nextOneDriveSignInAttemptEpoch()
+        viewModelScope.launch(safeCoroutineHandler) {
+            writeOneDriveSignInAttemptAt(System.currentTimeMillis(), attemptEpoch)
+        }
+        startOneDriveSignInExpiryPolling(attemptEpoch)
     }
 
-    private fun startOneDriveSignInExpiryPolling() {
+    private fun startOneDriveSignInExpiryPolling(
+        attemptEpoch: Long = oneDriveSignInAttemptEpoch.get()
+    ) {
         _oneDriveSignInPending.value = true
         signInExpiryPollJob?.cancel()
         signInExpiryPollJob = viewModelScope.launch(safeCoroutineHandler) {
@@ -2957,29 +3001,44 @@ class MainViewModel(
                     runCatching { oneDriveAuth.hasActiveOAuthSession() }.getOrDefault(false)
                 }
                 if (!active) {
-                    _oneDriveSignInPending.value = false
-                    // The PKCE session expired naturally; close the exported-callback window
-                    // too, otherwise a forged/late redirect can toast for the rest of the
-                    // 15-minute attempt window after the 10-minute PKCE TTL.
-                    prefs.oneDriveSignInAttemptAt = 0L
-                    signInExpiryPollJob = null
+                    // A newer sign-in or cancel superseded this poll; leave its state alone.
+                    if (attemptEpoch == oneDriveSignInAttemptEpoch.get()) {
+                        _oneDriveSignInPending.value = false
+                        // The PKCE session expired naturally; close the exported-callback window
+                        // too, otherwise a forged/late redirect can toast for the rest of the
+                        // 15-minute attempt window after the 10-minute PKCE TTL.
+                        writeOneDriveSignInAttemptAt(0L, attemptEpoch)
+                        signInExpiryPollJob = null
+                    }
                     break
                 }
             }
         }
     }
 
-    private fun endOneDriveSignInPending() {
-        signInExpiryPollJob?.cancel()
-        signInExpiryPollJob = null
-        _oneDriveSignInPending.value = false
-        prefs.oneDriveSignInAttemptAt = 0L
+    /** Coroutine callers: clears the UI state and waits for the marker clear off the main thread. */
+    private suspend fun endOneDriveSignInPendingNow() {
+        clearOneDriveSignInPendingUi()
+        val attemptEpoch = nextOneDriveSignInAttemptEpoch()
+        writeOneDriveSignInAttemptAt(0L, attemptEpoch)
+    }
+
+    /**
+     * Clear-all removes the marker as part of [AppPreferences.clearAllSecrets]'s secret wipe. A
+     * separate write here could race the container destruction, so only the UI state is cleared
+     * now and any in-flight attempt write is superseded.
+     */
+    private fun endOneDriveSignInPendingForClearAll() {
+        clearOneDriveSignInPendingUi()
+        nextOneDriveSignInAttemptEpoch()
     }
 
     /** User-initiated cancel; keeps tokens of an already signed-in account. */
     fun cancelOneDriveSignIn() {
-        endOneDriveSignInPending()
+        clearOneDriveSignInPendingUi()
+        val attemptEpoch = nextOneDriveSignInAttemptEpoch()
         viewModelScope.launch(safeCoroutineHandler) {
+            writeOneDriveSignInAttemptAt(0L, attemptEpoch)
             withContext(Dispatchers.IO) { oneDriveAuth.cancelPendingOAuthSession() }
             emitSnackbar(deps.strings[R.string.viewmodel_onedrive_sign_in_cancelled])
         }
@@ -2996,13 +3055,20 @@ class MainViewModel(
             emitSnackbar(deps.strings[R.string.viewmodel_onedrive_paste_link_hint])
             return
         }
-        when (val outcome = application.handlePastedOAuthCallback(raw)) {
-            OAuthPasteResult.Accepted -> Unit // Result arrives via oauthCallbackStatus.
-            OAuthPasteResult.Busy -> emitSnackbar(deps.strings[R.string.viewmodel_onedrive_busy])
-            is OAuthPasteResult.Rejected ->
-                emitSnackbar(userMessageForOAuthCallbackRejection(outcome.rejection, deps.strings))
-            OAuthPasteResult.NotCallbackLink ->
-                emitSnackbar(deps.strings[R.string.viewmodel_onedrive_not_callback_link])
+        viewModelScope.launch(safeCoroutineHandler) {
+            // Validation reads the pending OAuth state and may clear expired PKCE state in the
+            // encrypted container, so the application hand-off runs off the main thread.
+            val outcome = withContext(Dispatchers.IO) {
+                application.handlePastedOAuthCallback(raw)
+            }
+            when (outcome) {
+                OAuthPasteResult.Accepted -> Unit // Result arrives via oauthCallbackStatus.
+                OAuthPasteResult.Busy -> emitSnackbar(deps.strings[R.string.viewmodel_onedrive_busy])
+                is OAuthPasteResult.Rejected ->
+                    emitSnackbar(userMessageForOAuthCallbackRejection(outcome.rejection, deps.strings))
+                OAuthPasteResult.NotCallbackLink ->
+                    emitSnackbar(deps.strings[R.string.viewmodel_onedrive_not_callback_link])
+            }
         }
     }
 
@@ -5345,6 +5411,35 @@ class MainViewModel(
         }
     }
 
+    /**
+     * Builds the authorize intent off the main thread and delivers the result on the main thread.
+     * Building it reads and rewrites the encrypted credential container (client binding and
+     * pending PKCE state), so UI callers must not invoke [buildOneDriveSignInIntent] directly.
+     */
+    fun buildOneDriveSignInIntentAsync(clientId: String, onResult: (Result<Intent>) -> Unit) {
+        if (!oneDriveSignInIntentInFlight.compareAndSet(false, true)) return
+        viewModelScope.launch(safeCoroutineHandler) {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    try {
+                        buildOneDriveSignInIntent(clientId)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
+                }
+            } finally {
+                oneDriveSignInIntentInFlight.set(false)
+            }
+            onResult(result)
+        }
+    }
+
+    /**
+     * Reads and rewrites the encrypted credential container; production callers go through
+     * [buildOneDriveSignInIntentAsync] so this never runs on the main thread.
+     */
     fun buildOneDriveSignInIntent(clientId: String): Result<Intent> {
         // Return the reason instead of also emitting a snackbar: the caller already surfaces
         // `Result.failure` messages, and a double snackbar would be noise.
@@ -5371,8 +5466,10 @@ class MainViewModel(
 
     fun signOutOneDrive() {
         if (rejectWhileBusy()) return
-        endOneDriveSignInPending()
+        clearOneDriveSignInPendingUi()
+        val attemptEpoch = nextOneDriveSignInAttemptEpoch()
         viewModelScope.launch(safeCoroutineHandler) {
+            writeOneDriveSignInAttemptAt(0L, attemptEpoch)
             enqueueOneDriveSignOutNotice(oneDriveAuth, deps.strings, snackbarQueue)
         }
     }
@@ -5446,7 +5543,7 @@ class MainViewModel(
             _pinnedCollectionKeys.value = pinned
         },
         signOutOneDrive = {
-            endOneDriveSignInPending()
+            endOneDriveSignInPendingNow()
             oneDriveAuth.signOut()
         },
         clearPreviousAccountData = { dropPreviousAccountLocalData() },

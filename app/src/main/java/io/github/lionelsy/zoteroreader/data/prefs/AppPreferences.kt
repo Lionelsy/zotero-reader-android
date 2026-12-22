@@ -2211,6 +2211,16 @@ class AppPreferences internal constructor(
     }
 
     /**
+     * Rebuilds and publishes the snapshot after secret bookkeeping that intentionally does not
+     * emit by itself (pending PKCE/OAuth material, the OneDrive sign-in attempt marker). Keeps the
+     * cached non-secret summary aligned with the new secret revision so the next preference write
+     * stays on the cached fast path. Reads the encrypted store once: call it off the main thread.
+     */
+    internal fun publishSnapshotAfterBookkeeping() {
+        emitSnapshot()
+    }
+
+    /**
      * A runtime downgrade happens while [ResilientSecretStore] still holds its own monitor. Taking
      * [secretStateLock] here would invert the normal secretStateLock -> resilient-lock order and
      * can deadlock with a concurrent secret mutation. Publish the downgraded snapshot by re-entering

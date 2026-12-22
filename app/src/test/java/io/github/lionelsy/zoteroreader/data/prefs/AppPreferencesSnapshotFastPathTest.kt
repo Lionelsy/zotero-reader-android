@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.data.prefs
 
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
@@ -996,5 +997,60 @@ class AppPreferencesSnapshotFastPathTest {
         assertEquals("••••••" + apiKeySentinel.takeLast(4), snapshot.maskedZoteroApiKey)
         assertEquals(emailSentinel, snapshot.oneDriveAccountEmail)
         assertEquals(displayNameSentinel, snapshot.oneDriveAccountDisplayName)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // (f) OAuth bookkeeping refreshes the cached summary for later non-sensitive writes
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun oauthBookkeepingRefreshesSummarySoTheNextNonSensitiveWriteDoesNotReadSecrets() {
+        val store = CountingSecretStore(strings).apply {
+            seed(
+                apiKey = "zotero-key-1234",
+                accessToken = "access-token",
+                refreshToken = "refresh-token",
+                email = "user@example.test",
+                displayName = "Test User"
+            )
+        }
+        val prefs = AppPreferences.createForTesting(secretStore = store, strings = strings)
+        var now = 1_000_000L
+        val authManager = OneDriveAuthManager(
+            prefs = prefs,
+            strings = strings,
+            startupSeed = prefs.oneDriveStartupSeedIfCurrent()
+        ).apply { clock = { now } }
+        store.resetCounts()
+
+        // Building the authorize URL stores pending PKCE/CSRF material through non-publishing
+        // setters; the manager refreshes the summary so the next preference write stays fast.
+        assertTrue(authManager.buildAuthorizeUrl("client-fast-path").isSuccess)
+        assertEquals(prefs.secretRevision, cachedSummary(prefs)?.credentialRevision)
+        store.resetCounts()
+        prefs.showAutoTags = true
+        assertTrue(prefs.settingsFlow.value.showAutoTags)
+        assertTrue(prefs.settingsFlow.value.hasZoteroApiKey)
+        assertNoSecretReads(store)
+
+        // Cancel clears the pending state through the same bookkeeping path.
+        authManager.cancelPendingOAuthSession()
+        assertEquals(prefs.secretRevision, cachedSummary(prefs)?.credentialRevision)
+        store.resetCounts()
+        prefs.themeMode = ThemeMode.DARK
+        assertEquals(ThemeMode.DARK, prefs.settingsFlow.value.themeMode)
+        assertNoSecretReads(store)
+
+        // An expired callback clears stale PKCE state from the pre-validation path too.
+        assertTrue(authManager.buildAuthorizeUrl("client-expired").isSuccess)
+        now += 11L * 60L * 1_000L
+        assertFalse(
+            authManager.isValidPendingOAuthCallbackUrl("zoterood://oauth/callback?code=c&state=any")
+        )
+        assertEquals(prefs.secretRevision, cachedSummary(prefs)?.credentialRevision)
+        store.resetCounts()
+        prefs.cacheLimitBytes = 300L * 1024L * 1024L
+        assertEquals(300L * 1024L * 1024L, prefs.settingsFlow.value.cacheLimitBytes)
+        assertNoSecretReads(store)
     }
 }

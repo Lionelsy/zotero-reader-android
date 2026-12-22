@@ -342,6 +342,10 @@ class OneDriveAuthManager(
             // previous attempt (even for the same Client ID, e.g. switching accounts).
             sessionGeneration++
         }
+        // Pending PKCE material is bookkeeping that does not publish a snapshot by itself.
+        // Refresh the cached non-secret summary here (buildAuthorizeUrl runs off the main thread)
+        // so the next Settings write stays on the fast path without touching the container.
+        prefs.publishSnapshotAfterBookkeeping()
 
         val urlBuilder = authorizeEndpoint.toHttpUrl().newBuilder()
             .addQueryParameter("client_id", trimmedClientId)
@@ -396,7 +400,7 @@ class OneDriveAuthManager(
             syncClientBindingLocked()
             // Access/refresh tokens of a signed-in account survive a plain cancel; they are
             // discarded above only when their issuing Client ID is no longer configured.
-            prefs.clearTransientPkceState()
+            clearTransientPkceState()
             // Invalidates an exchange that already consumed the verifier and is waiting on the
             // token endpoint, so it cannot complete a sign-in the user just cancelled.
             sessionGeneration++
@@ -970,6 +974,9 @@ class OneDriveAuthManager(
 
     private fun clearTransientPkceState() {
         prefs.clearTransientPkceState()
+        // The removal is bookkeeping that does not emit a snapshot; refresh the cached summary so
+        // the next non-sensitive write does not rebuild it (and decrypt the container) on main.
+        prefs.publishSnapshotAfterBookkeeping()
     }
 
     /** Configured Azure application ID, normalized. Caller must hold [pkceLock]. */
