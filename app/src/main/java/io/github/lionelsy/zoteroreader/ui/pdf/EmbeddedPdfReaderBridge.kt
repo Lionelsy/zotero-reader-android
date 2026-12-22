@@ -12,6 +12,7 @@ import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfViewerScreen
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveSessionLandingPage
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import java.io.File
 
 /**
@@ -39,7 +40,18 @@ fun EmbeddedPdfReaderScreen(
     onRedownload: ((AttachmentEntity) -> Unit)? = null,
     onLoadNoteContent: suspend (noteKey: String) -> NoteEntity? = { null },
     /** Stored manual original <-> translation pair for this session's item; null = automatic. */
-    bilingualPair: BilingualPairEntity? = null
+    bilingualPair: BilingualPairEntity? = null,
+    /** Chosen paper tint, or null to derive it from [nightInvert] and the app theme. */
+    paperTint: PdfPaperTint? = null,
+    onPaperTintChange: ((PdfPaperTint) -> Unit)? = null,
+    /** Keep the screen on while the reader is open; null falls back to the reader's own switch. */
+    keepScreenOn: Boolean? = null,
+    onKeepScreenOnChange: ((Boolean) -> Unit)? = null,
+    /** Double-tap smart fit; null falls back to the reader's own switch. */
+    smartFitEnabled: Boolean? = null,
+    onSmartFitEnabledChange: ((Boolean) -> Unit)? = null,
+    /** Last light paper remembered for the night toggle; null falls back to the theme default. */
+    lastLightPaperTint: PdfPaperTint? = null
 ) {
     val pdfFile = remember(session.filePath) { File(session.filePath) }
     val siblingAttachments = remember(session.activeAttachment, session.alternateAttachments) {
@@ -82,6 +94,13 @@ fun EmbeddedPdfReaderScreen(
         onToggleTwoPageSpread = callbacks.onToggleTwoPageSpread,
         onLoadNoteContent = onLoadNoteContent,
         manualBilingualPair = bilingualPair,
+        paperTint = paperTint,
+        onPaperTintChange = onPaperTintChange,
+        keepScreenOn = keepScreenOn,
+        onKeepScreenOnChange = onKeepScreenOnChange,
+        smartFitEnabled = smartFitEnabled,
+        onSmartFitEnabledChange = onSmartFitEnabledChange,
+        lastLightPaperTint = lastLightPaperTint,
         modifier = modifier
     )
 }

@@ -148,7 +148,7 @@ class NoteRenderPipelineTest {
         )
         assertTrue(placeholder.contains("Content-Security-Policy"))
         assertTrue(placeholder.contains("default-src 'none'"))
-        assertTrue(placeholder.contains("#15181E"))
+        assertTrue(placeholder.contains("#27201B"))
         assertFalse(placeholder.contains("editorial-root"))
     }
 
@@ -164,7 +164,7 @@ class NoteRenderPipelineTest {
         assertTrue(placeholder.contains("default-src 'none'"))
         assertTrue(placeholder.contains("正在加载笔记… &lt;script&gt;"))
         assertFalse(placeholder.contains("<script>"))
-        assertTrue(placeholder.contains("#5D6470"))
+        assertTrue(placeholder.contains("#6A5C4E"))
         assertTrue(placeholder.contains("text-align:center"))
     }
 

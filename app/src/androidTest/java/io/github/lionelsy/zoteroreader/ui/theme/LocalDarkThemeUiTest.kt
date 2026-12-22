@@ -97,7 +97,7 @@ class LocalDarkThemeUiTest {
         }
         composeRule.waitForIdle()
         assertEquals(true, published.value)
-        assertEquals(GraphiteBackground, background.value)
+        assertEquals(CocoaBackground, background.value)
         assertEquals(DarkStudyExtendedColors, extended.value)
         assertFalse(controller.isAppearanceLightStatusBars)
         assertFalse(controller.isAppearanceLightNavigationBars)
@@ -114,7 +114,7 @@ class LocalDarkThemeUiTest {
         composeRule.runOnIdle { configuration.value = configurationWithNight(night = true) }
         composeRule.waitForIdle()
         assertEquals(true, published.value)
-        assertEquals(GraphiteBackground, background.value)
+        assertEquals(CocoaBackground, background.value)
         assertEquals(DarkStudyExtendedColors, extended.value)
         assertFalse(controller.isAppearanceLightStatusBars)
         assertFalse(controller.isAppearanceLightNavigationBars)

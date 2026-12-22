@@ -16,22 +16,22 @@ import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import kotlin.math.pow
 
 internal val EditorialLightColorScheme = lightColorScheme(
-    primary = AcademicNavyLight,
-    onPrimary = AcademicOnNavyLight,
-    primaryContainer = AcademicNavyContainerLight,
-    onPrimaryContainer = AcademicOnNavyContainerLight,
-    secondary = CachedTealLight,
-    onSecondary = CachedOnTealLight,
-    secondaryContainer = CachedTealContainerLight,
-    onSecondaryContainer = CachedOnTealContainerLight,
-    tertiary = BilingualAmberLight,
-    onTertiary = BilingualOnAmberLight,
-    tertiaryContainer = BilingualAmberContainerLight,
-    onTertiaryContainer = BilingualOnAmberContainerLight,
-    error = AcademicErrorLight,
-    onError = AcademicOnErrorLight,
-    errorContainer = AcademicErrorContainerLight,
-    onErrorContainer = AcademicOnErrorContainerLight,
+    primary = TerracottaLight,
+    onPrimary = OnTerracottaLight,
+    primaryContainer = TerracottaContainerLight,
+    onPrimaryContainer = OnTerracottaContainerLight,
+    secondary = SageLight,
+    onSecondary = OnSageLight,
+    secondaryContainer = SageContainerLight,
+    onSecondaryContainer = OnSageContainerLight,
+    tertiary = HoneyLight,
+    onTertiary = OnHoneyLight,
+    tertiaryContainer = HoneyContainerLight,
+    onTertiaryContainer = OnHoneyContainerLight,
+    error = BrickLight,
+    onError = OnBrickLight,
+    errorContainer = BrickContainerLight,
+    onErrorContainer = OnBrickContainerLight,
     background = PaperBackground,
     onBackground = PaperOnBackground,
     surface = PaperSurface,
@@ -45,54 +45,64 @@ internal val EditorialLightColorScheme = lightColorScheme(
     surfaceContainerHighest = PaperSurfaceContainerHighest,
     outline = PaperOutline,
     outlineVariant = PaperOutlineVariant,
+    surfaceDim = PaperSurfaceContainerHighest,
+    surfaceBright = PaperSurfaceContainerLowest,
     // Snackbar / inverse surfaces: without these Material3 falls back to baseline purple tokens.
-    inverseSurface = PaperOnBackground, // 16.5:1 with inverseOnSurface
+    inverseSurface = PaperOnBackground, // 13.9:1 with inverseOnSurface
     inverseOnSurface = PaperBackground,
-    inversePrimary = AcademicNavyDark, // 6.4:1 on inverseSurface
+    inversePrimary = TerracottaDark, // 5.3:1 on inverseSurface
 )
 
 internal val EditorialDarkColorScheme = darkColorScheme(
-    primary = AcademicNavyDark,
-    onPrimary = AcademicOnNavyDark,
-    primaryContainer = AcademicNavyContainerDark,
-    onPrimaryContainer = AcademicOnNavyContainerDark,
-    secondary = CachedTealDark,
-    onSecondary = CachedOnTealDark,
-    secondaryContainer = CachedTealContainerDark,
-    onSecondaryContainer = CachedOnTealContainerDark,
-    tertiary = BilingualAmberDark,
-    onTertiary = BilingualOnAmberDark,
-    tertiaryContainer = BilingualAmberContainerDark,
-    onTertiaryContainer = BilingualOnAmberContainerDark,
-    error = AcademicErrorDark,
-    onError = AcademicOnErrorDark,
-    errorContainer = AcademicErrorContainerDark,
-    onErrorContainer = AcademicOnErrorContainerDark,
-    background = GraphiteBackground,
-    onBackground = GraphiteOnBackground,
-    surface = GraphiteSurface,
-    onSurface = GraphiteOnSurface,
-    surfaceVariant = GraphiteSurfaceVariant,
-    onSurfaceVariant = GraphiteOnSurfaceVariant,
-    surfaceContainerLowest = GraphiteSurfaceContainerLowest,
-    surfaceContainerLow = GraphiteSurfaceContainerLow,
-    surfaceContainer = GraphiteSurfaceContainer,
-    surfaceContainerHigh = GraphiteSurfaceContainerHigh,
-    surfaceContainerHighest = GraphiteSurfaceContainerHighest,
-    outline = GraphiteOutline,
-    outlineVariant = GraphiteOutlineVariant,
+    primary = TerracottaDark,
+    onPrimary = OnTerracottaDark,
+    primaryContainer = TerracottaContainerDark,
+    onPrimaryContainer = OnTerracottaContainerDark,
+    secondary = SageDark,
+    onSecondary = OnSageDark,
+    secondaryContainer = SageContainerDark,
+    onSecondaryContainer = OnSageContainerDark,
+    tertiary = HoneyDark,
+    onTertiary = OnHoneyDark,
+    tertiaryContainer = HoneyContainerDark,
+    onTertiaryContainer = OnHoneyContainerDark,
+    error = BrickDark,
+    onError = OnBrickDark,
+    errorContainer = BrickContainerDark,
+    onErrorContainer = OnBrickContainerDark,
+    background = CocoaBackground,
+    onBackground = CocoaOnBackground,
+    surface = CocoaSurface,
+    onSurface = CocoaOnSurface,
+    surfaceVariant = CocoaSurfaceVariant,
+    onSurfaceVariant = CocoaOnSurfaceVariant,
+    surfaceContainerLowest = CocoaSurfaceContainerLowest,
+    surfaceContainerLow = CocoaSurfaceContainerLow,
+    surfaceContainer = CocoaSurfaceContainer,
+    surfaceContainerHigh = CocoaSurfaceContainerHigh,
+    surfaceContainerHighest = CocoaSurfaceContainerHighest,
+    outline = CocoaOutline,
+    outlineVariant = CocoaOutlineVariant,
+    surfaceDim = CocoaSurfaceContainerLowest,
+    surfaceBright = CocoaSurfaceContainerHighest,
     // Inverse of the dark scheme is the warm-paper light surface.
-    inverseSurface = PaperSurface, // 16.5:1 with inverseOnSurface
+    inverseSurface = PaperSurface, // 12.9:1 with inverseOnSurface
     inverseOnSurface = PaperOnBackground,
-    inversePrimary = AcademicNavyLight, // 8.7:1 on inverseSurface
+    inversePrimary = TerracottaLight, // 5.9:1 on inverseSurface
 )
 
+/**
+ * Four corner tiers, read through `MaterialTheme.shapes` by the B+ components:
+ * 8dp for small tiles and tags (extraSmall), 14dp for buttons and blocks inside a card
+ * (small / medium), 20dp for cards (large) and 28dp for sheets and dialogs (extraLarge).
+ * Pills use [androidx.compose.foundation.shape.CircleShape] directly.
+ */
 private val EditorialShapes = Shapes(
-    extraSmall = RoundedCornerShape(6.dp),
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(12.dp),
-    large = RoundedCornerShape(16.dp),
-    extraLarge = RoundedCornerShape(24.dp)
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp)
 )
 
 val LocalStudyColors = staticCompositionLocalOf { LightStudyExtendedColors }
@@ -124,7 +134,7 @@ object ZoteroStudyTheme {
 }
 
 /**
- * Editorial Academic theme — deliberately preserves our curated Warm Paper & Graphite
+ * Editorial Academic theme — deliberately preserves our curated Warm Paper & Cocoa
  * palette rather than overriding it with volatile wallpaper dynamic colors.
  *
  * [themeMode] selects the app appearance: [ThemeMode.SYSTEM] follows the device dark-theme
@@ -173,10 +183,10 @@ fun ZoteroStudyTheme(
 
 private fun ColorScheme.forContrast(highContrast: Boolean, dark: Boolean): ColorScheme {
     if (!highContrast) return this
-    val strongOutline = if (dark) GraphiteOutlineHighContrast else PaperOutlineHighContrast
+    val strongOutline = if (dark) CocoaOutlineHighContrast else PaperOutlineHighContrast
     return copy(
         onSurfaceVariant = if (dark) {
-            GraphiteOnSurfaceVariantHighContrast
+            CocoaOnSurfaceVariantHighContrast
         } else {
             PaperOnSurfaceVariantHighContrast
         },

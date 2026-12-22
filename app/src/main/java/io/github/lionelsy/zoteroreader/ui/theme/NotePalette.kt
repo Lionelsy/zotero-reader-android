@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui.theme
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import java.util.Locale
 
@@ -11,7 +12,8 @@ import java.util.Locale
  * does not follow the app high-contrast preference. ARGB integers are the single testable source
  * of truth so plain JVM tests can verify exact values and WCAG contrast without a Compose runtime.
  * Existing theme tokens are reused from Color.kt through `toArgb()`; only the note-only tokens
- * (table header and mark highlight) live here as literals.
+ * (code block, table header and mark highlight) live here as literals. The light paper is the
+ * warm reading paper of the v1.3.0 palette; every text pair is held to WCAG AA by NotePaletteTest.
  */
 @Immutable
 data class NotePalette(
@@ -54,28 +56,28 @@ val LightNotePalette: NotePalette = NotePalette(
     paperBackgroundArgb = LightStudyExtendedColors.notePaperSurface.toArgb(),
     textPrimaryArgb = PaperOnBackground.toArgb(),
     textSecondaryArgb = PaperOnSurfaceVariant.toArgb(),
-    accentArgb = AcademicNavyLight.toArgb(),
+    accentArgb = TerracottaLight.toArgb(),
     borderArgb = PaperOutlineVariant.toArgb(),
     quoteBackgroundArgb = LightStudyExtendedColors.quoteTint.toArgb(),
-    codeBackgroundArgb = PaperSurfaceVariant.toArgb(),
-    tableHeaderBackgroundArgb = 0xFFF4F2EC.toInt(),
-    markBackgroundArgb = 0xFFFEF3C7.toInt(),
-    markTextArgb = BilingualOnAmberContainerLight.toArgb()
+    codeBackgroundArgb = Color(0xFFF3EBDD).toArgb(),
+    tableHeaderBackgroundArgb = PaperSurfaceContainer.toArgb(),
+    markBackgroundArgb = Color(0xFFF7E3A8).toArgb(),
+    markTextArgb = OnHoneyContainerLight.toArgb()
 )
 
-/** Note palette for the dark document theme with and without the deep graphite paper background. */
+/** Note palette for the dark document theme with and without the deep cocoa paper background. */
 val DarkNotePalette: NotePalette = NotePalette(
-    documentBackgroundArgb = GraphiteSurface.toArgb(),
+    documentBackgroundArgb = CocoaSurface.toArgb(),
     paperBackgroundArgb = DarkStudyExtendedColors.notePaperSurface.toArgb(),
-    textPrimaryArgb = GraphiteOnBackground.toArgb(),
-    textSecondaryArgb = GraphiteOnSurfaceVariant.toArgb(),
-    accentArgb = AcademicNavyDark.toArgb(),
-    borderArgb = GraphiteOutlineVariant.toArgb(),
+    textPrimaryArgb = CocoaOnBackground.toArgb(),
+    textSecondaryArgb = CocoaOnSurfaceVariant.toArgb(),
+    accentArgb = TerracottaDark.toArgb(),
+    borderArgb = CocoaOutlineVariant.toArgb(),
     quoteBackgroundArgb = DarkStudyExtendedColors.quoteTint.toArgb(),
-    codeBackgroundArgb = GraphiteSurfaceVariant.toArgb(),
-    tableHeaderBackgroundArgb = 0xFF1F242E.toInt(),
-    markBackgroundArgb = 0xFF423415.toInt(),
-    markTextArgb = 0xFFFDE68A.toInt()
+    codeBackgroundArgb = CocoaSurfaceVariant.toArgb(),
+    tableHeaderBackgroundArgb = CocoaSurfaceVariant.toArgb(),
+    markBackgroundArgb = Color(0xFF4A3B1A).toArgb(),
+    markTextArgb = Color(0xFFF5DFA6).toArgb()
 )
 
 /** Selects the note palette solely from the note document's own light/dark theme state. */

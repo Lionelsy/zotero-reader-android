@@ -8,7 +8,9 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
+import io.github.lionelsy.zoteroreader.ui.pdf.PdfReadingComfort
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -61,7 +63,22 @@ data class AppSettingsSnapshot(
     val autoSyncEnabled: Boolean = false,
     /** Preferred translation format for batch downloads; UI preference, not part of config backup. */
     val translationPdfFormatPreference: TranslationFormatPreference =
-        TranslationFormatPreference.MONO_FIRST
+        TranslationFormatPreference.MONO_FIRST,
+    /**
+     * Stored paper tint of the built-in reader; null means the user never chose one, so it is
+     * derived from [pdfNightInvert] and the app theme by
+     * [PdfReadingComfort.resolvePaperTint].
+     */
+    val pdfPaperTint: PdfPaperTint? = null,
+    /** Keep the screen awake while the built-in reader shows a PDF. */
+    val pdfKeepScreenOn: Boolean = PdfReadingComfort.DEFAULT_KEEP_SCREEN_ON,
+    /** Double-tap smart fit in the built-in reader. */
+    val pdfSmartFitEnabled: Boolean = PdfReadingComfort.DEFAULT_SMART_FIT_ENABLED,
+    /**
+     * Last light paper remembered for the legacy night-invert switch, or null when none was
+     * remembered. The reader's night toggle returns to it so it agrees with the Settings switch.
+     */
+    val pdfLastLightPaperTint: PdfPaperTint? = null
 ) {
     /** Alias for callers referencing [screenProtectionEnabled] as `secureScreenEnabled`. */
     val secureScreenEnabled: Boolean
@@ -1656,12 +1673,136 @@ class AppPreferences internal constructor(
             generalStore.putBooleanDurable(KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH, value)
         }
 
+    /** The last light paper the user chose, or null when none was remembered. */
+    private fun rememberedLastLightPaperTint(): PdfPaperTint? {
+        val stored = generalStore.getString(KEY_PDF_LAST_LIGHT_PAPER_TINT)
+        return PdfPaperTint.entries.firstOrNull { it.name == stored && !it.isNight }
+    }
+
+    /**
+     * The last light paper the user chose, remembered so turning the legacy night-invert switch
+     * back off restores it instead of jumping to a theme default. A missing or night value falls
+     * back to the light-theme default (warm paper).
+     */
+    private val lastLightPaperTint: PdfPaperTint
+        get() = rememberedLastLightPaperTint()
+            ?: PdfReadingComfort.defaultPaperTint(appDarkTheme = false)
+
+    /**
+     * Applies the legacy `pdfNightInvert` field of a config backup that carries no chosen tint.
+     * Night on migrates to [PdfPaperTint.NIGHT]. Night off restores the remembered light paper,
+     * or clears the stored tint when none was remembered, so the restoring device keeps resolving
+     * the paper from its theme default (warm paper in a light app, night in a dark one) instead
+     * of pinning warm paper onto it.
+     */
+    internal fun restoreLegacyNightInvert(legacyNightInvert: Boolean) {
+        if (legacyNightInvert) {
+            generalStore.putBoolean(KEY_PDF_NIGHT_INVERT, true)
+            generalStore.putString(KEY_PDF_PAPER_TINT, PdfPaperTint.NIGHT.name)
+        } else {
+            val rememberedLight = rememberedLastLightPaperTint()
+            generalStore.putBoolean(KEY_PDF_NIGHT_INVERT, false)
+            if (rememberedLight != null) {
+                generalStore.putString(KEY_PDF_PAPER_TINT, rememberedLight.name)
+            } else {
+                generalStore.removeKeys(KEY_PDF_PAPER_TINT)
+            }
+        }
+        emitSnapshot()
+    }
+
+    /**
+     * Paper tint of the built-in reader, stored by enum name in general preferences. A missing or
+     * unrecognized name reads as null, leaving the reader to derive the tint from
+     * [pdfNightInvert] and the app theme. Choosing a tint keeps the legacy night-invert
+     * preference in sync and remembers the last light paper; both survive [clearAllSecrets].
+     */
+    var pdfPaperTint: PdfPaperTint?
+        get() = generalStore.getString(KEY_PDF_PAPER_TINT)?.let { name ->
+            PdfPaperTint.entries.firstOrNull { it.name == name }
+        }
+        set(value) {
+            if (value == null) {
+                generalStore.removeKeys(KEY_PDF_PAPER_TINT)
+            } else {
+                generalStore.putString(KEY_PDF_PAPER_TINT, value.name)
+                generalStore.putBoolean(KEY_PDF_NIGHT_INVERT, PdfReadingComfort.legacyNightInvertValue(value))
+                if (!value.isNight) {
+                    generalStore.putString(KEY_PDF_LAST_LIGHT_PAPER_TINT, value.name)
+                }
+            }
+            emitSnapshot()
+        }
+
+    /**
+     * Legacy night-invert switch. Setting it keeps [pdfPaperTint] coherent: on selects the night
+     * paper, off restores the last light paper (or warm paper when none was remembered).
+     */
     var pdfNightInvert: Boolean
         get() = generalStore.getBoolean(KEY_PDF_NIGHT_INVERT, DEFAULT_PDF_NIGHT_INVERT)
         set(value) {
+            val tint = if (value) PdfPaperTint.NIGHT else lastLightPaperTint
             generalStore.putBoolean(KEY_PDF_NIGHT_INVERT, value)
+            generalStore.putString(KEY_PDF_PAPER_TINT, tint.name)
             emitSnapshot()
         }
+
+    /** Keep the screen awake while the built-in reader shows a PDF; a UI preference that survives clear-all. */
+    var pdfKeepScreenOn: Boolean
+        get() = generalStore.getBoolean(KEY_PDF_KEEP_SCREEN_ON, PdfReadingComfort.DEFAULT_KEEP_SCREEN_ON)
+        set(value) {
+            generalStore.putBoolean(KEY_PDF_KEEP_SCREEN_ON, value)
+            emitSnapshot()
+        }
+
+    /** Double-tap smart fit in the built-in reader; a UI preference that survives clear-all. */
+    var pdfSmartFitEnabled: Boolean
+        get() = generalStore.getBoolean(KEY_PDF_SMART_FIT_ENABLED, PdfReadingComfort.DEFAULT_SMART_FIT_ENABLED)
+        set(value) {
+            generalStore.putBoolean(KEY_PDF_SMART_FIT_ENABLED, value)
+            emitSnapshot()
+        }
+
+    /**
+     * Last reading session remembered for the list-top "continue reading" card, stored as JSON in
+     * the ordinary preferences. Contains the item title, so it is library data: it is never part
+     * of [AppSettingsSnapshot] and goes with [clearAllSecrets] and library/account resets.
+     * Reading and writing never emit a settings snapshot, so a page flip does not re-read the
+     * whole settings snapshot.
+     */
+    fun readContinueReadingSession(): ContinueReadingSession? =
+        ContinueReadingSessionCodec.decodeSession(generalStore.getString(KEY_CONTINUE_READING_SESSION))
+
+    fun writeContinueReadingSession(session: ContinueReadingSession?) {
+        if (session == null) {
+            generalStore.removeKeys(KEY_CONTINUE_READING_SESSION)
+        } else {
+            generalStore.putString(
+                KEY_CONTINUE_READING_SESSION,
+                ContinueReadingSessionCodec.encodeSession(session)
+            )
+        }
+    }
+
+    /** The closed continue-reading card record; see [readContinueReadingSession]. */
+    fun readContinueReadingDismissal(): StoredContinueReadingDismissal? =
+        ContinueReadingSessionCodec.decodeDismissal(generalStore.getString(KEY_CONTINUE_READING_DISMISSAL))
+
+    fun writeContinueReadingDismissal(dismissal: StoredContinueReadingDismissal?) {
+        if (dismissal == null) {
+            generalStore.removeKeys(KEY_CONTINUE_READING_DISMISSAL)
+        } else {
+            generalStore.putString(
+                KEY_CONTINUE_READING_DISMISSAL,
+                ContinueReadingSessionCodec.encodeDismissal(dismissal)
+            )
+        }
+    }
+
+    /** Drops both continue-reading records; called on clear-all, account switch and invalid records. */
+    fun clearContinueReading() {
+        generalStore.removeKeys(KEY_CONTINUE_READING_SESSION, KEY_CONTINUE_READING_DISMISSAL)
+    }
 
     /**
      * Optional A-tier foreground-only incremental sync. Kept as a general UI preference across
@@ -1844,7 +1985,9 @@ class AppPreferences internal constructor(
      * Immediately wipes every sensitive credential (Zotero API Key, OneDrive OAuth tokens,
      * PKCE/CSRF transient state, account profile PII), cloud/mirror path pointers, and associated
      * account identifiers. Local UI preferences (theme mode, cache limit, auto tags, night
-     * invert, screen protection) are preserved.
+     * invert, screen protection, and the reader comfort preferences: paper tint, keep screen on,
+     * smart fit) are preserved. The continue-reading record carries an item title and a page
+     * position of the deleted library, so it is removed with the library data.
      *
      * Every sensitive key is deleted explicitly first, then the whole secret store is wiped. When
      * the store has degraded to memory-only the on-disk encrypted container is destroyed as well;
@@ -1880,7 +2023,11 @@ class AppPreferences internal constructor(
             KEY_ONEDRIVE_SCOPE_STATUS,
             // Auto-sync backoff belongs to the deleted library; the on/off UI preference stays.
             KEY_AUTO_SYNC_LAST_ATTEMPT_AT,
-            KEY_AUTO_SYNC_FAILURE_STREAK
+            KEY_AUTO_SYNC_FAILURE_STREAK,
+            // The continue-reading record carries an item title and a page position of the
+            // deleted library; it must not outlive it.
+            KEY_CONTINUE_READING_SESSION,
+            KEY_CONTINUE_READING_DISMISSAL
         )
         lastSecretWipeResult = wipeResult
         emitSnapshot()
@@ -2097,7 +2244,11 @@ class AppPreferences internal constructor(
             isStrongBoxBackedKeystore = isStrongBoxBackedKeystore,
             themeMode = themeMode,
             autoSyncEnabled = autoSyncEnabled,
-            translationPdfFormatPreference = translationPdfFormatPreference
+            translationPdfFormatPreference = translationPdfFormatPreference,
+            pdfPaperTint = pdfPaperTint,
+            pdfKeepScreenOn = pdfKeepScreenOn,
+            pdfSmartFitEnabled = pdfSmartFitEnabled,
+            pdfLastLightPaperTint = rememberedLastLightPaperTint()
         )
     }
 
@@ -2231,12 +2382,18 @@ class AppPreferences internal constructor(
         internal const val KEY_THEME_MODE = "theme_mode"
         internal const val KEY_FTS_CREATORS_REBUILT_V4 = "fts_creators_rebuilt_v4"
         internal const val KEY_PDF_NIGHT_INVERT = "pdf_night_invert"
+        internal const val KEY_PDF_PAPER_TINT = "pdf_paper_tint"
+        internal const val KEY_PDF_LAST_LIGHT_PAPER_TINT = "pdf_last_light_paper_tint"
+        internal const val KEY_PDF_KEEP_SCREEN_ON = "pdf_keep_screen_on"
+        internal const val KEY_PDF_SMART_FIT_ENABLED = "pdf_smart_fit_enabled"
         internal const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
         internal const val KEY_COLLAPSED_COLLECTION_KEYS = "collapsed_collection_keys"
         internal const val KEY_PINNED_COLLECTION_KEYS = "pinned_collection_keys"
         internal const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
         internal const val KEY_AUTO_SYNC_LAST_ATTEMPT_AT = "auto_sync_last_attempt_at"
         internal const val KEY_AUTO_SYNC_FAILURE_STREAK = "auto_sync_failure_streak"
+        internal const val KEY_CONTINUE_READING_SESSION = "continue_reading_session"
+        internal const val KEY_CONTINUE_READING_DISMISSAL = "continue_reading_dismissal"
         internal const val KEY_TRANSLATION_PDF_FORMAT_PREFERENCE = "translation_pdf_format_preference"
 
         /**

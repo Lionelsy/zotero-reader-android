@@ -66,7 +66,9 @@ import io.github.lionelsy.zoteroreader.data.onedrive.planLocalMirrorClear
 import io.github.lionelsy.zoteroreader.data.onedrive.probeLocalMirrorUpdate
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.AppSettingsSnapshot
+import io.github.lionelsy.zoteroreader.data.prefs.ContinueReadingSession
 import io.github.lionelsy.zoteroreader.data.prefs.StartupUiSeed
+import io.github.lionelsy.zoteroreader.data.prefs.StoredContinueReadingDismissal
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -88,6 +90,7 @@ import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
+import io.github.lionelsy.zoteroreader.ui.list.ContinueReadingPolicy
 import io.github.lionelsy.zoteroreader.ui.list.ListLoadGate
 import io.github.lionelsy.zoteroreader.ui.list.ListSource
 import io.github.lionelsy.zoteroreader.ui.list.Preordered
@@ -98,6 +101,8 @@ import io.github.lionelsy.zoteroreader.ui.list.intersectSearchWithView
 import io.github.lionelsy.zoteroreader.ui.list.isSearchScopedToView
 import io.github.lionelsy.zoteroreader.ui.list.resolveListSource
 import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
+import io.github.lionelsy.zoteroreader.ui.list.toDismissal
+import io.github.lionelsy.zoteroreader.ui.list.toUiState
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfSwitchPagePlan
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
@@ -109,6 +114,7 @@ import io.github.lionelsy.zoteroreader.ui.pdf.pdfSessionAfterPageReport
 import io.github.lionelsy.zoteroreader.ui.pdf.planPdfAttachmentSwitch
 import io.github.lionelsy.zoteroreader.ui.pdf.redownloadedPdfSession
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveAnnotationAttachment
+import io.github.lionelsy.zoteroreader.ui.pdf.resolveContinueReadingEdition
 import io.github.lionelsy.zoteroreader.ui.pdf.switchedPdfSession
 import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
@@ -116,6 +122,7 @@ import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionRunner
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
 import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmState
 import io.github.lionelsy.zoteroreader.ui.transfer.translationBatchSummary
 import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
@@ -1795,6 +1802,18 @@ class MainViewModel(
     private val _pdfSwitchProgress: MutableStateFlow<PdfSwitchProgress?> get() = pointers.pdfSwitchProgress
 
     /**
+     * The list-top "continue reading" record and the closed-card record, mirrored from general
+     * preferences. Never part of `AppSettingsSnapshot`: a page flip only updates these flows and
+     * one ordinary preference key, so it does not re-read or re-emit the settings snapshot.
+     */
+    private val _continueReadingSession = MutableStateFlow<ContinueReadingSession?>(null)
+    val continueReadingSession: StateFlow<ContinueReadingSession?> = _continueReadingSession.asStateFlow()
+    private val _continueReadingDismissal = MutableStateFlow<StoredContinueReadingDismissal?>(null)
+    val continueReadingDismissal: StateFlow<StoredContinueReadingDismissal?> =
+        _continueReadingDismissal.asStateFlow()
+    private var continueReadingValidityStarted = false
+
+    /**
      * The local-copy mismatch the reader's open is waiting on. Null unless a reader open just
      * failed with [LocalMirrorCopyMismatchException]; the dialog is the only thing that consumes
      * it, so prefetch and cache paths can never trigger the prompt.
@@ -2536,6 +2555,8 @@ class MainViewModel(
             refreshLocalFolderStatus()
             refreshOfflineTruth()
             observeMirrorPathChanges(prefs)
+            hydrateContinueReadingFromPrefs(prefs)
+            observeContinueReadingValidity()
         }
     }
 
@@ -2556,6 +2577,8 @@ class MainViewModel(
         // when their first query runs.
         libraryDaoSlot.value = bound.libraryDao
         _runtimeReady.value = true
+        hydrateContinueReadingFromPrefs(bound.prefs)
+        observeContinueReadingValidity()
 
         viewModelScope.launch(safeCoroutineHandler) {
             bound.prefs.settingsFlow.collect { snapshot ->
@@ -2624,6 +2647,148 @@ class MainViewModel(
         pointers.hydrateSortOrder(prefs.itemSortOrder)
         _collapsedCollectionKeys.value = prefs.collapsedCollectionKeys
         _pinnedCollectionKeys.value = prefs.pinnedCollectionKeys
+    }
+
+    /**
+     * Preferences for continue-reading writes without touching the throwing [prefs] getter before
+     * the deferred runtime is bound. Returns null while nothing is bound yet, so early calls just
+     * skip persistence.
+     */
+    private fun prefsForContinueReading(): AppPreferences? =
+        boundPrefs ?: if (!deferredRuntime) deps.prefs else null
+
+    private fun hydrateContinueReadingFromPrefs(prefs: AppPreferences) {
+        val session = prefs.readContinueReadingSession()
+        val dismissal = prefs.readContinueReadingDismissal()
+        _continueReadingSession.value = session
+        _continueReadingDismissal.value = dismissal
+        if (session != null && !session.isValid()) {
+            clearContinueReadingForLibraryReset()
+        }
+    }
+
+    /**
+     * Remembers where the reader is for the list-top "continue reading" card. Writes only the
+     * memory flows and one ordinary preference key, never `emitSnapshot()`, so a page flip does
+     * not re-read or re-emit the whole settings snapshot.
+     */
+    private fun rememberContinueReading(
+        session: PdfDocumentSession,
+        pageIndex: Int = session.initialPage,
+        totalPages: Int = session.activeAttachment.totalPages
+    ) {
+        val record = ContinueReadingSession(
+            itemKey = session.itemKey,
+            attachmentKey = session.activeAttachment.key,
+            title = session.itemTitle
+                .ifBlank { session.activeAttachment.title }
+                .ifBlank { session.activeAttachment.filename },
+            pageIndex = pageIndex,
+            totalPages = totalPages,
+            edition = resolveContinueReadingEdition(session.activeAttachment),
+            updatedAtEpochMillis = System.currentTimeMillis()
+        )
+        if (!record.isValid()) return
+        // Update the session flow before clearing a dismissal of the same item: a newer reading
+        // record brings the closed card back.
+        _continueReadingSession.value = record
+        prefsForContinueReading()?.writeContinueReadingSession(record)
+        val dismissal = _continueReadingDismissal.value
+        if (dismissal != null &&
+            dismissal.itemKey == record.itemKey &&
+            dismissal.lastReadAtEpochMillis <= record.updatedAtEpochMillis
+        ) {
+            _continueReadingDismissal.value = null
+            prefsForContinueReading()?.writeContinueReadingDismissal(null)
+        }
+    }
+
+    /** Drops the in-memory and persisted continue-reading records (clear-all, account switch, invalid record). */
+    private fun clearContinueReadingForLibraryReset() {
+        _continueReadingSession.value = null
+        _continueReadingDismissal.value = null
+        prefsForContinueReading()?.clearContinueReading()
+    }
+
+    /**
+     * Hides and clears the stored continue-reading record when its item disappears from the
+     * current library (deleted, trashed or removed by sync) or its recorded PDF attachment is gone.
+     * Starts after the DAO slot is filled, so the deferred runtime simply waits for the binding.
+     */
+    private fun observeContinueReadingValidity() {
+        if (continueReadingValidityStarted) return
+        continueReadingValidityStarted = true
+        viewModelScope.launch(safeCoroutineHandler) {
+            daoFlow { dao ->
+                _continueReadingSession.flatMapLatest { session ->
+                    if (session == null) {
+                        flowOf(true)
+                    } else {
+                        dao.observeItemCoreDetails(session.itemKey).map { core ->
+                            core != null && core.activeAttachments.any {
+                                it.attachment.key == session.attachmentKey &&
+                                    it.attachment.isPdf() &&
+                                    !it.attachment.isDeleted
+                            }
+                        }
+                    }
+                }
+            }.collect { valid ->
+                if (!valid) clearContinueReadingForLibraryReset()
+            }
+        }
+    }
+
+    /** Reopens the recorded PDF at its recorded page; missing items/attachments clear the record. */
+    fun openContinueReading() {
+        if (rejectWhileBusy()) return
+        val session = _continueReadingSession.value ?: return
+        if (!ContinueReadingPolicy.isVisible(
+                session.toUiState(null),
+                _continueReadingDismissal.value?.toDismissal()
+            )
+        ) {
+            return
+        }
+        val dao = libraryDaoSlot.value ?: return
+        viewModelScope.launch(safeCoroutineHandler) {
+            val core = withContext(Dispatchers.IO) {
+                runCatching { dao.getItemCoreDetails(session.itemKey) }.getOrNull()
+            }
+            withContext(Dispatchers.Main.immediate) {
+                if (_continueReadingSession.value?.itemKey != session.itemKey || isClearingAllData.value) {
+                    return@withContext
+                }
+                if (core == null) {
+                    clearContinueReadingForLibraryReset()
+                    return@withContext
+                }
+                selectItem(session.itemKey)
+                val pdfs = pdfAttachmentsForCore(core)
+                val attachment = pdfs.firstOrNull { it.key == session.attachmentKey }
+                if (attachment == null) {
+                    clearContinueReadingForLibraryReset()
+                    return@withContext
+                }
+                openAttachmentInReader(
+                    item = core.item,
+                    attachment = attachment,
+                    allPdfAttachments = pdfs,
+                    initialPageOverride = session.pageIndex
+                )
+            }
+        }
+    }
+
+    /** Closes the list-top continue-reading card until the same item is read again. */
+    fun dismissContinueReading() {
+        val session = _continueReadingSession.value ?: return
+        val dismissal = StoredContinueReadingDismissal(
+            itemKey = session.itemKey,
+            lastReadAtEpochMillis = session.updatedAtEpochMillis
+        )
+        _continueReadingDismissal.value = dismissal
+        prefsForContinueReading()?.writeContinueReadingDismissal(dismissal)
     }
 
     private fun maybeFinishStartup() {
@@ -3263,6 +3428,13 @@ class MainViewModel(
         // The open write above already set `items.lastReadAt`; this takes over the pause
         // timer and flushes a superseded item's session instead of letting it fire late.
         readTimestampOwner.onOpened(item.key)
+        _pdfSession.value?.let { session ->
+            rememberContinueReading(
+                session,
+                pageIndex = session.initialPage,
+                totalPages = session.activeAttachment.totalPages
+            )
+        }
         refreshCacheStats()
         refreshOfflineTruth()
         return true
@@ -3745,6 +3917,13 @@ class MainViewModel(
                     alternateAttachments = refreshedAlternates,
                     pagePlan = pagePlan
                 )
+                _pdfSession.value?.let { session ->
+                    rememberContinueReading(
+                        session,
+                        pageIndex = session.initialPage,
+                        totalPages = session.activeAttachment.totalPages
+                    )
+                }
             }
         )
     }
@@ -3785,6 +3964,13 @@ class MainViewModel(
         if (liveItemKey != null) {
             readTimestampOwner.onPageSettled(liveItemKey)
         }
+        updated?.let { session ->
+            rememberContinueReading(
+                session,
+                pageIndex = session.activeAttachment.lastReadPage,
+                totalPages = session.activeAttachment.totalPages
+            )
+        }
         val write = plan.progressWrite ?: return
         val startedEpoch = libraryEpoch()
         viewModelScope.launch(Dispatchers.IO + safeCoroutineHandler) {
@@ -3802,6 +3988,21 @@ class MainViewModel(
     fun togglePdfNightInvert(enabled: Boolean) {
         if (rejectWhileBusy()) return
         prefs.pdfNightInvert = enabled
+    }
+
+    fun setPdfPaperTint(tint: PdfPaperTint) {
+        if (rejectWhileBusy()) return
+        prefs.pdfPaperTint = tint
+    }
+
+    fun setPdfKeepScreenOn(enabled: Boolean) {
+        if (rejectWhileBusy()) return
+        prefs.pdfKeepScreenOn = enabled
+    }
+
+    fun setPdfSmartFitEnabled(enabled: Boolean) {
+        if (rejectWhileBusy()) return
+        prefs.pdfSmartFitEnabled = enabled
     }
 
     fun togglePdfSplitNotes(enabled: Boolean) {
@@ -5390,6 +5591,7 @@ class MainViewModel(
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         dismissBatchConfirm()
         pointers.resetSelectionAndReaderSession()
+        clearContinueReadingForLibraryReset()
     }
 
     private fun resetLibraryPointersForClearAll() {
@@ -5397,6 +5599,7 @@ class MainViewModel(
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         dismissBatchConfirm()
         pointers.resetForClearAll()
+        clearContinueReadingForLibraryReset()
     }
 
     fun setShowAutoTags(enabled: Boolean) {

@@ -137,6 +137,26 @@
     <string name="reader_pdf_viewer_annotation_pdf_unavailable">The PDF for this annotation is unavailable</string>
     <string name="reader_pdf_viewer_annotation_owner">From %1$s</string>
 
+
+    <!-- The list-top continue-reading card -->
+    <string name="reader_continue_reading_label">Continue reading</string>
+    <string name="reader_continue_reading_dismiss">Dismiss continue reading</string>
+    <string name="reader_continue_reading_page_of_total">Page %1$s of %2$s</string>
+    <string name="reader_continue_reading_page">Page %1$s</string>
+    <string name="reader_continue_reading_edition_single_column">Single-column translation</string>
+    <string name="reader_continue_reading_edition_bilingual">Bilingual</string>
+
+
+    <!-- Reading comfort: paper tint, keep screen on, double-tap smart fit -->
+    <string name="reader_pdf_viewer_paper_tint">Paper tint</string>
+    <string name="reader_pdf_viewer_paper_tint_original_white">Original white</string>
+    <string name="reader_pdf_viewer_paper_tint_warm_paper">Warm paper</string>
+    <string name="reader_pdf_viewer_paper_tint_soft_gray">Soft gray</string>
+    <string name="reader_pdf_viewer_paper_tint_night">Night</string>
+    <string name="reader_pdf_viewer_keep_screen_on">Keep screen on</string>
+    <string name="reader_pdf_viewer_smart_fit">Double-tap smart fit</string>
+    <string name="reader_pdf_viewer_smart_fit_hint">Double-tap switches between the whole page and a trimmed fit</string>
+
     <!-- ItemDetailPane: header, PDF attachment card, metadata, note card, annotation card, and empty states -->
     <string name="reader_item_detail_untitled_item">Untitled item</string>
     <string name="reader_item_detail_authors_et_al">" et al."</string>

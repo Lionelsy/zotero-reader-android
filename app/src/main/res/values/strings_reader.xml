@@ -134,6 +134,26 @@
     <string name="reader_pdf_viewer_annotation_pdf_unavailable">批注所属 PDF 不可用</string>
     <string name="reader_pdf_viewer_annotation_owner">来自 %1$s</string>
 
+
+    <!-- 列表顶部“继续阅读”卡片 -->
+    <string name="reader_continue_reading_label">继续阅读</string>
+    <string name="reader_continue_reading_dismiss">收起继续阅读</string>
+    <string name="reader_continue_reading_page_of_total">第 %1$s / %2$s 页</string>
+    <string name="reader_continue_reading_page">第 %1$s 页</string>
+    <string name="reader_continue_reading_edition_single_column">单栏译版</string>
+    <string name="reader_continue_reading_edition_bilingual">双语对照</string>
+
+
+    <!-- 阅读舒适度：纸色、屏幕常亮、双击智能适宽 -->
+    <string name="reader_pdf_viewer_paper_tint">纸色</string>
+    <string name="reader_pdf_viewer_paper_tint_original_white">原白</string>
+    <string name="reader_pdf_viewer_paper_tint_warm_paper">暖纸</string>
+    <string name="reader_pdf_viewer_paper_tint_soft_gray">柔灰</string>
+    <string name="reader_pdf_viewer_paper_tint_night">夜间</string>
+    <string name="reader_pdf_viewer_keep_screen_on">屏幕常亮</string>
+    <string name="reader_pdf_viewer_smart_fit">双击智能适宽</string>
+    <string name="reader_pdf_viewer_smart_fit_hint">双击在整页与去白边适宽之间切换</string>
+
     <!-- ItemDetailPane：头部、PDF 附件卡、元数据、笔记卡、批注卡与空态 -->
     <string name="reader_item_detail_untitled_item">未命名文献</string>
     <string name="reader_item_detail_authors_et_al">" 等"</string>

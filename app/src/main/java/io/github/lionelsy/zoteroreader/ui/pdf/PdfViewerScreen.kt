@@ -56,6 +56,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -76,9 +77,11 @@ import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.StayCurrentPortrait
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.VerticalSplit
 import androidx.compose.material.icons.rounded.ViewColumn
+import androidx.compose.material.icons.rounded.WidthFull
 import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -135,6 +138,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -173,9 +177,12 @@ import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.LightPdfReaderPalette
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
 import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfPickerStatusTextColor
 import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfReaderPalette
+import java.util.EnumMap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -184,6 +191,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.withContext
 
 private const val MIN_ZOOM = 1.0f
 private const val MAX_ZOOM = 3.5f
@@ -193,6 +201,9 @@ private const val ZOOM_RERENDER_DEBOUNCE_MS = 220L
 private const val PAGE_SAVE_DEBOUNCE_MS = 450L
 private const val PREFETCH_START_DELAY_MS = 120L
 private const val METRIC_PROBE_START_DELAY_MS = 120L
+
+// Horizontal gutter of the single-page column; the smart-fit plan must use the same page width.
+private val PdfPageGutterSingle = 10.dp
 
 // Geometry of the reader top bar, shared by the composables below and by the width budget handed
 // to resolvePdfTopBarLayout(paneWidthDp, isExpandedScreen, widths, controls, fontScale): changing
@@ -213,20 +224,27 @@ internal val PdfTopBarTwoPageToggleSpacer = 4.dp
 internal val PdfTopBarNotesToggleSpacer = 2.dp
 
 /**
- * Soft OLED-friendly eye-care inversion matrix:
- * - Pure white paper (#FFFFFF) maps to soft charcoal (#19191B) instead of harsh #000000
- * - Pure black ink (#000000) maps to warm off-white (#E5E0D8) instead of glaring #FFFFFF
+ * Colour filters that put the page bitmap on a paper tint, created once per tint. The untouched
+ * original page has none; the night page keeps the soft inversion the reader has always used
+ * (white becomes #19191B, black becomes #E5E0D8; see `PdfPaperTint.colorMatrixArgb`).
  */
-private val SoftNightInvertColorMatrix = ColorMatrix(
-    floatArrayOf(
-        -0.80f, 0f, 0f, 0f, 229f,
-        0f, -0.78f, 0f, 0f, 224f,
-        0f, 0f, -0.74f, 0f, 216f,
-        0f, 0f, 0f, 1f, 0f
-    )
-)
+private val paperTintColorFilters = EnumMap<PdfPaperTint, ColorFilter?>(PdfPaperTint::class.java)
 
-private val SoftNightInvertColorFilter = ColorFilter.colorMatrix(SoftNightInvertColorMatrix)
+private fun paperTintColorFilter(tint: PdfPaperTint): ColorFilter? {
+    if (paperTintColorFilters.containsKey(tint)) return paperTintColorFilters[tint]
+    val filter = tint.colorMatrixArgb()?.let { ColorFilter.colorMatrix(ColorMatrix(it)) }
+    paperTintColorFilters[tint] = filter
+    return filter
+}
+
+/** Spoken name of each paper tint in the overflow menu. */
+private val PdfPaperTint.labelRes: Int
+    get() = when (this) {
+        PdfPaperTint.ORIGINAL_WHITE -> R.string.reader_pdf_viewer_paper_tint_original_white
+        PdfPaperTint.WARM_PAPER -> R.string.reader_pdf_viewer_paper_tint_warm_paper
+        PdfPaperTint.SOFT_GRAY -> R.string.reader_pdf_viewer_paper_tint_soft_gray
+        PdfPaperTint.NIGHT -> R.string.reader_pdf_viewer_paper_tint_night
+    }
 
 private sealed interface PdfDocumentLoadState {
     data object Loading : PdfDocumentLoadState
@@ -421,7 +439,9 @@ internal object PdfSplitLayoutPolicy {
  * - One-tap proven original<->bilingual pair switcher with automatic page-progress continuity;
  *   every other PDF is picked explicitly from a filename list (no first-attachment guess)
  * - Vivo X Fold 6 expanded-screen optimizations: Two-Page Spread mode & 58%/42% PDF + Notes split pane
- * - Soft OLED-friendly night-invert ColorMatrix toggle
+ * - Four eye-comfort paper tints (original white / warm paper / soft gray / night) chosen from
+ *   swatches in the overflow menu; the night page is the soft OLED-friendly inversion
+ * - Optional keep-screen-on, and a double-tap smart fit that trims wide margins
  * - Smooth page scrubber with live monospace readout and debounced reading progress persistence
  * - Four-way open-failure diagnosis (missing / empty / password-protected / corrupted) with a
  *   "重新下载" recovery path when the host supplies one and an "外部打开" fallback that is
@@ -466,6 +486,20 @@ fun PdfViewerScreen(
      */
     manualBilingualPair: BilingualPairEntity? = null,
     noteContentSlot: (@Composable (notes: List<NoteSummaryRow>, annotations: List<AnnotationEntity>) -> Unit)? = null,
+    // v1.3.0 comfort controls. Every one of them falls back to state kept inside the reader, so a
+    // host that passes none of them compiles and behaves exactly as before; the host wires its
+    // persisted preferences through the callbacks later.
+    /** Chosen paper tint, or null to derive it from [nightInvert] and the app theme. */
+    paperTint: PdfPaperTint? = null,
+    onPaperTintChange: ((PdfPaperTint) -> Unit)? = null,
+    /** Keep the screen on while the reader is open; null falls back to the reader's own switch. */
+    keepScreenOn: Boolean? = null,
+    onKeepScreenOnChange: ((Boolean) -> Unit)? = null,
+    /** Double-tap smart fit; null falls back to the reader's own switch (on by default). */
+    smartFitEnabled: Boolean? = null,
+    onSmartFitEnabledChange: ((Boolean) -> Unit)? = null,
+    /** Last light paper remembered for the night toggle; null falls back to the theme default. */
+    lastLightPaperTint: PdfPaperTint? = null,
     modifier: Modifier = Modifier
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -480,9 +514,63 @@ fun PdfViewerScreen(
     }
     val effectiveNightInvert = if (onToggleNightInvert != null) nightInvert else localNightInvert
 
-    // Keep system status/navigation bar icons legible against the PDF reader's nightInvert surface,
-    // and restore the app theme's appearance cleanly when closing the reader.
-    PdfSystemBarAppearanceEffect(nightInvert = effectiveNightInvert)
+    // Paper tint (v1.3.0). The host's choice wins; otherwise the reader remembers its own, and a
+    // missing choice migrates the legacy night-invert switch instead of resetting it.
+    val appDarkTheme = LocalDarkTheme.current
+    var localPaperTint by rememberSaveable { mutableStateOf<PdfPaperTint?>(null) }
+    var lastNonNightTint by rememberSaveable {
+        mutableStateOf(
+            PdfReadingComfort.lastLightPaperTintFor(
+                selectedTint = paperTint ?: localPaperTint,
+                rememberedLightTint = lastLightPaperTint
+            )
+        )
+    }
+    val effectivePaperTint = PdfReadingComfort.resolvePaperTint(
+        storedTint = paperTint ?: localPaperTint,
+        legacyNightInvert = effectiveNightInvert,
+        appDarkTheme = appDarkTheme
+    )
+    // Keep the night button's return paper in step with the host's persisted light choice and
+    // remembered last light paper, so night on/off returns to the same paper as the Settings
+    // night switch and never overwrites the remembered light paper with the theme default.
+    LaunchedEffect(paperTint, lastLightPaperTint) {
+        if (paperTint == null && lastLightPaperTint == null) return@LaunchedEffect
+        lastNonNightTint = PdfReadingComfort.lastLightPaperTintFor(
+            selectedTint = paperTint,
+            rememberedLightTint = lastLightPaperTint
+        )
+    }
+    // The reader's chrome is dark for the night page and in a dark-themed app, whatever the
+    // paper: light text never sits on the light chrome and dark text never on the dark one.
+    val chromeDark = effectivePaperTint.isNight || appDarkTheme
+
+    // Keep screen on (v1.3.0): no permission; the window flag follows this composition only.
+    var localKeepScreenOn by rememberSaveable {
+        mutableStateOf(PdfReadingComfort.DEFAULT_KEEP_SCREEN_ON)
+    }
+    val effectiveKeepScreenOn = PdfReadingComfort.resolveKeepScreenOn(keepScreenOn ?: localKeepScreenOn)
+
+    // Double-tap smart fit (v1.3.0), on by default.
+    var localSmartFit by rememberSaveable {
+        mutableStateOf(PdfReadingComfort.DEFAULT_SMART_FIT_ENABLED)
+    }
+    val effectiveSmartFit = PdfReadingComfort.resolveSmartFitEnabled(smartFitEnabled ?: localSmartFit)
+
+    fun selectPaperTint(tint: PdfPaperTint) {
+        localPaperTint = tint
+        if (!tint.isNight) lastNonNightTint = tint
+        onPaperTintChange?.invoke(tint)
+        // The legacy night-invert preference stays coherent with the chosen paper.
+        val night = PdfReadingComfort.legacyNightInvertValue(tint)
+        localNightInvert = night
+        onToggleNightInvert?.invoke(night)
+    }
+
+    // Keep system status/navigation bar icons legible against the reader's canvas, and restore
+    // the app theme's appearance cleanly when closing the reader.
+    PdfSystemBarAppearanceEffect(nightInvert = chromeDark)
+    PdfKeepScreenOnEffect(enabled = effectiveKeepScreenOn)
 
     // Foldable expanded-screen modes: two-page spread & left-PDF/right-notes split pane.
     // isTwoPageSpread is the user's saved choice, not the rendered mode: a narrow window (folded
@@ -840,8 +928,9 @@ fun PdfViewerScreen(
         }
     }
 
-    // Helper: animated zoom helper for double-tap & reset.
-    fun animateZoomTo(targetScale: Float, tapPosition: Offset? = null) {
+    // Helper: animated zoom helper for double-tap & reset. [centreOffsetX], when given, replaces
+    // the tap-anchored horizontal pan (smart fit centres the content instead of the finger).
+    fun animateZoomTo(targetScale: Float, tapPosition: Offset? = null, centreOffsetX: Float? = null) {
         zoomAnimJob?.cancel()
         val startScale = scale
         val startOffsetX = offsetX
@@ -853,7 +942,7 @@ fun PdfViewerScreen(
             val maxX = (viewportSize.width * (clampedScale - 1f)) / 2f
             val maxY = (viewportSize.height * (clampedScale - 1f)) / 2f
             if (tapPosition != null) {
-                val dx = (viewportSize.width / 2f - tapPosition.x) * (clampedScale - 1f)
+                val dx = centreOffsetX ?: (viewportSize.width / 2f - tapPosition.x) * (clampedScale - 1f)
                 val dy = (viewportSize.height / 2f - tapPosition.y) * (clampedScale - 1f)
                 dx.coerceIn(-maxX, maxX) to dy.coerceIn(-maxY, maxY)
             } else {
@@ -878,6 +967,69 @@ fun PdfViewerScreen(
             // trailing debounce (a cancelled animation never reaches this line).
             settledZoom = clampedScale
         }
+    }
+
+    // Helper: the ordinary double-tap, back to the whole page when zoomed in and otherwise 2x at
+    // the tapped point. Smart fit falls back to it for every page it cannot vouch for.
+    fun legacyDoubleTap(tapPosition: Offset, zoomedBySmartFit: Boolean = false) {
+        if (scale > 1.15f || zoomedBySmartFit) {
+            animateZoomTo(MIN_ZOOM)
+        } else {
+            animateZoomTo(DOUBLE_TAP_ZOOM, tapPosition)
+        }
+    }
+
+    // Smart-fit plans are sampled once per page for the life of the document, and again after
+    // the viewport width changes (rotation, fold, split pane): a plan is in viewport pixels.
+    val smartFitPlans = remember(activeRenderer, viewportSize.width) { mutableMapOf<Int, SmartFitPlan>() }
+    // The page whose zoom came from smart fit, so the next double-tap returns to the whole page
+    // even when the trimmed zoom is below the ordinary "zoomed in" threshold. It is forgotten as
+    // soon as the reader is back on the whole page, so a later double-tap is the ordinary one.
+    var smartFitPage by remember(activeRenderer) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(scale) {
+        if (scale <= MIN_ZOOM + 0.001f) smartFitPage = null
+    }
+
+    // The smart-fit scan started by the last double-tap. A scan that is still running when the
+    // reader moves on (another page, another document, another viewport width) is cancelled, so
+    // it can never zoom into a plan computed for a page the reader has already left.
+    var smartFitJob by remember { mutableStateOf<Job?>(null) }
+    val latestRenderer by rememberUpdatedState(activeRenderer)
+    val latestSmartFit by rememberUpdatedState(effectiveSmartFit)
+    val latestTwoPageSpread by rememberUpdatedState(effectiveTwoPageSpread)
+    LaunchedEffect(activeRenderer, currentPageIndex, viewportSize.width) {
+        smartFitJob?.cancel()
+    }
+
+    // Helper: the smart-fit ("trim the margins") plan of a page, or null when the page must be
+    // left to the ordinary zoom (no bitmap yet, blank, dark, full-bleed, asymmetric, tiny).
+    // The bitmap is fetched on the main thread like every other renderer call; only the pixel
+    // scan runs on a background dispatcher, so a double-tap never blocks a frame for long.
+    suspend fun smartFitPlanFor(renderer: PdfPageRenderer, pageIndex: Int): SmartFitPlan? {
+        if (pageIndex < 0 || pageIndex >= renderer.pageCount) return null
+        smartFitPlans[pageIndex]?.let { return it }
+        val viewportWidth = viewportSize.width.toFloat()
+        val pageWidthPx = viewportWidth - with(density) { (PdfPageGutterSingle * 2).toPx() }
+        if (viewportWidth <= 0f || pageWidthPx <= 0f) return null
+        // The standard tier is the smallest cached render of the page and is plenty for a
+        // hundred-cell raster; a bigger tier is used only when it is the one at hand.
+        val bitmap = renderer.getBestAvailableCachedBitmap(
+            pageIndex,
+            pageWidthPx.roundToInt(),
+            PdfRenderTier.STANDARD
+        ) ?: return null
+        val raster = withContext(Dispatchers.Default) { samplePageLuminance(bitmap) } ?: return null
+        val bounds = (PdfPageMarginTrim.findContentBounds(raster) as? PageMarginResult.Content)?.bounds
+            ?: return null
+        val plan = PdfPageMarginTrim.smartFitPlan(
+            bounds = bounds,
+            viewportWidthPx = viewportWidth,
+            pageWidthPx = pageWidthPx,
+            maxScale = PdfReadingComfort.SMART_FIT_MAX_SCALE,
+            safeMarginFraction = PdfReadingComfort.SMART_FIT_SAFE_MARGIN_FRACTION
+        ) ?: return null
+        smartFitPlans[pageIndex] = plan
+        return plan
     }
 
     // Helper: jump immediately to a 0-based PDF page index.
@@ -945,7 +1097,7 @@ fun PdfViewerScreen(
         onSwitchAttachment(target)
     }
 
-    val palette = resolvePdfReaderPalette(effectiveNightInvert)
+    val palette = resolvePdfReaderPalette(effectivePaperTint, appDarkTheme)
     val canvasColor = palette.canvas
 
     // Resolve the remembered note against this frame's summary list; the pane itself only ever
@@ -991,7 +1143,7 @@ fun PdfViewerScreen(
                 PdfDocumentLoadState.Loading -> {
                     PdfLoadingOverlay(
                         filename = currentAttachment.filename.ifBlank { paperTitle },
-                        nightInvert = effectiveNightInvert
+                        nightInvert = chromeDark
                     )
                 }
 
@@ -1003,7 +1155,7 @@ fun PdfViewerScreen(
                             canRedownload = onRedownload != null,
                             strings = strings
                         ),
-                        nightInvert = effectiveNightInvert,
+                        nightInvert = chromeDark,
                         onRetryOpen = { retryNonce++ },
                         onRedownload = { onRedownload?.invoke(currentAttachment) },
                         onOpenExternal = { onOpenExternal(pdfFile) }
@@ -1016,7 +1168,8 @@ fun PdfViewerScreen(
                         listState = listState,
                         currentPageIndex = currentPageIndex,
                         isTwoPageSpread = effectiveTwoPageSpread,
-                        nightInvert = effectiveNightInvert,
+                        nightInvert = chromeDark,
+                        paperTint = effectivePaperTint,
                         scale = scale,
                         offsetX = offsetX,
                         offsetY = offsetY,
@@ -1041,10 +1194,36 @@ fun PdfViewerScreen(
                         onZoomInteractionChanged = { interacting -> isZoomInteracting = interacting },
                         onSingleTap = { controlsVisible = !controlsVisible },
                         onDoubleTap = { tapOffset ->
-                            if (scale > 1.15f) {
-                                animateZoomTo(MIN_ZOOM)
+                            // Smart fit only zooms in from the whole page (and only for one page per
+                            // row); any zoomed state, a spread, or a page the scan rejects keeps the
+                            // ordinary toggle. Pinch and fling never pass through here.
+                            val tappedPage = currentPageIndex
+                            val tappedWidth = viewportSize.width
+                            val tappedRenderer = state.renderer
+                            if (effectiveSmartFit && !effectiveTwoPageSpread && scale <= ZOOM_ACTIVE_EPSILON) {
+                                zoomAnimJob?.cancel()
+                                smartFitJob?.cancel()
+                                smartFitJob = coroutineScope.launch {
+                                    val plan = smartFitPlanFor(tappedRenderer, tappedPage)
+                                    if (plan != null && latestRenderer === tappedRenderer &&
+                                        currentPageIndex == tappedPage &&
+                                        viewportSize.width == tappedWidth &&
+                                        latestSmartFit && !latestTwoPageSpread &&
+                                        scale <= ZOOM_ACTIVE_EPSILON
+                                    ) {
+                                        // The scan yielded to whatever ran meanwhile; the plan is
+                                        // applied only while the reader is where the tap happened.
+                                        smartFitPage = tappedPage
+                                        animateZoomTo(plan.targetScale, tapOffset, plan.centreOffsetX)
+                                    } else if (currentPageIndex == tappedPage && scale <= ZOOM_ACTIVE_EPSILON) {
+                                        legacyDoubleTap(tapOffset)
+                                    }
+                                }
                             } else {
-                                animateZoomTo(DOUBLE_TAP_ZOOM, tapOffset)
+                                smartFitJob?.cancel()
+                                val zoomedBySmartFit = smartFitPage == tappedPage
+                                smartFitPage = null
+                                legacyDoubleTap(tapOffset, zoomedBySmartFit)
                             }
                         }
                     )
@@ -1086,7 +1265,19 @@ fun PdfViewerScreen(
                     isTwoPageSpread = effectiveTwoPageSpread,
                     showSplitNotes = showNotesPane,
                     notesAndAnnotationsCount = notes.size + annotations.size,
-                    nightInvert = effectiveNightInvert,
+                    nightInvert = chromeDark,
+                    paperTint = effectivePaperTint,
+                    keepScreenOn = effectiveKeepScreenOn,
+                    smartFitEnabled = effectiveSmartFit,
+                    onPaperTintChange = { tint -> selectPaperTint(tint) },
+                    onKeepScreenOnChange = { on ->
+                        localKeepScreenOn = on
+                        onKeepScreenOnChange?.invoke(on)
+                    },
+                    onSmartFitEnabledChange = { on ->
+                        localSmartFit = on
+                        onSmartFitEnabledChange?.invoke(on)
+                    },
                     isZoomed = scale > ZOOM_ACTIVE_EPSILON,
                     onBack = onBack,
                     onSwitchAttachment = ::handleSwitchAttachment,
@@ -1111,9 +1302,8 @@ fun PdfViewerScreen(
                         onToggleSplitNotes?.invoke(next)
                     },
                     onToggleNightInvert = {
-                        val next = !effectiveNightInvert
-                        localNightInvert = next
-                        onToggleNightInvert?.invoke(next)
+                        // The night button now means "night paper on / back to the last light paper".
+                        selectPaperTint(PdfReadingComfort.toggledPaperTint(effectivePaperTint, lastNonNightTint))
                     },
                     onResetZoom = { animateZoomTo(MIN_ZOOM) },
                     onOpenExternal = { onOpenExternal(pdfFile) },
@@ -1141,7 +1331,7 @@ fun PdfViewerScreen(
                     pageCount = pageCount,
                     isTwoPageSpread = effectiveTwoPageSpread,
                     scale = scale,
-                    nightInvert = effectiveNightInvert,
+                    nightInvert = chromeDark,
                     onJumpToPage = ::jumpToPage,
                     onResetZoom = { animateZoomTo(MIN_ZOOM) }
                 )
@@ -1176,7 +1366,7 @@ fun PdfViewerScreen(
                             )
                         },
                         siblingPdfAttachments = pdfCandidates,
-                        nightInvert = effectiveNightInvert,
+                        nightInvert = chromeDark,
                         onLoadNoteContent = onLoadNoteContent,
                         onJumpToPageIndex = ::jumpToPage,
                         onOpenAnnotationAttachment = ::openAnnotationAttachment,
@@ -1198,7 +1388,9 @@ private fun PdfDocumentCanvas(
     listState: LazyListState,
     currentPageIndex: Int,
     isTwoPageSpread: Boolean,
+    /** True when the chrome around the pages is dark (night paper or dark app theme). */
     nightInvert: Boolean,
+    paperTint: PdfPaperTint = if (nightInvert) PdfPaperTint.NIGHT else PdfPaperTint.ORIGINAL_WHITE,
     scale: Float,
     offsetX: Float,
     offsetY: Float,
@@ -1332,7 +1524,7 @@ private fun PdfDocumentCanvas(
                 )
             }
     ) {
-        val horizontalPadding = if (isTwoPageSpread) 14.dp else 10.dp
+        val horizontalPadding = if (isTwoPageSpread) 14.dp else PdfPageGutterSingle
         val spreadGap = 6.dp
         val availableWidthPx = with(density) {
             (maxWidth - horizontalPadding * 2).toPx().roundToInt().coerceAtLeast(128)
@@ -1434,7 +1626,8 @@ private fun PdfDocumentCanvas(
                                 pageIndex = leftPage,
                                 baseRenderWidthPx = singlePageWidthPx,
                                 targetRenderTier = targetRenderTier,
-                                nightInvert = nightInvert
+                                nightInvert = nightInvert,
+                                paperTint = paperTint
                             )
                         }
                         Box(modifier = Modifier.weight(1f)) {
@@ -1444,7 +1637,8 @@ private fun PdfDocumentCanvas(
                                     pageIndex = rightPage,
                                     baseRenderWidthPx = singlePageWidthPx,
                                     targetRenderTier = targetRenderTier,
-                                    nightInvert = nightInvert
+                                    nightInvert = nightInvert,
+                                    paperTint = paperTint
                                 )
                             } else {
                                 Spacer(modifier = Modifier.fillMaxWidth())
@@ -1457,7 +1651,8 @@ private fun PdfDocumentCanvas(
                         pageIndex = rowIndex,
                         baseRenderWidthPx = singlePageWidthPx,
                         targetRenderTier = targetRenderTier,
-                        nightInvert = nightInvert
+                        nightInvert = nightInvert,
+                        paperTint = paperTint
                     )
                 }
             }
@@ -1471,7 +1666,8 @@ private fun PdfPageSheet(
     pageIndex: Int,
     baseRenderWidthPx: Int,
     targetRenderTier: PdfRenderTier,
-    nightInvert: Boolean
+    nightInvert: Boolean,
+    paperTint: PdfPaperTint = if (nightInvert) PdfPaperTint.NIGHT else PdfPaperTint.ORIGINAL_WHITE
 ) {
     val renderSession = remember(renderer, pageIndex) {
         PdfPageRenderSession<PdfPageRenderer, Bitmap>().apply {
@@ -1550,10 +1746,13 @@ private fun PdfPageSheet(
     } else {
         PdfPageMetrics.DEFAULT_A4_ASPECT_RATIO
     }
-    val palette = resolvePdfReaderPalette(nightInvert)
-    val sheetShape = RoundedCornerShape(4.dp)
+    val palette = resolvePdfReaderPalette(paperTint, appDarkTheme = nightInvert)
+    val sheetShape = MaterialTheme.shapes.extraSmall
     val sheetBg = palette.pageSheetSurface
     val sheetBorder = palette.pageSheetBorder?.let { BorderStroke(0.5.dp, it) }
+    // The sheet takes the tint's own paper colour, so a loading or failed page already looks
+    // like the tinted bitmap that replaces it.
+    val paperFilter = remember(paperTint) { paperTintColorFilter(paperTint) }
 
     Surface(
         shape = sheetShape,
@@ -1579,7 +1778,7 @@ private fun PdfPageSheet(
                 ),
                 contentScale = ContentScale.FillBounds,
                 filterQuality = FilterQuality.High,
-                colorFilter = if (nightInvert) SoftNightInvertColorFilter else null,
+                colorFilter = paperFilter,
                 modifier = Modifier.fillMaxSize()
             )
         } else if (pageState.renderFailed) {
@@ -1673,12 +1872,24 @@ internal fun PdfTopOverlayBar(
     onToggleNightInvert: () -> Unit,
     onResetZoom: () -> Unit,
     onOpenExternal: () -> Unit,
-    onRedownload: (() -> Unit)?
+    onRedownload: (() -> Unit)?,
+    // v1.3.0 comfort controls. They live in the overflow menu, so the top bar row keeps its
+    // control order and width budget; a section is only offered when its callback is wired.
+    paperTint: PdfPaperTint = if (nightInvert) PdfPaperTint.NIGHT else PdfPaperTint.ORIGINAL_WHITE,
+    onPaperTintChange: ((PdfPaperTint) -> Unit)? = null,
+    keepScreenOn: Boolean = false,
+    onKeepScreenOnChange: ((Boolean) -> Unit)? = null,
+    smartFitEnabled: Boolean = true,
+    onSmartFitEnabledChange: ((Boolean) -> Unit)? = null
 ) {
     var overflowExpanded by remember { mutableStateOf(false) }
     val strings = rememberAppStrings()
 
     val palette = resolvePdfReaderPalette(nightInvert)
+    // The night button and its menu entry speak about the page, not about the chrome: in a
+    // dark-themed app the chrome is dark whatever the paper, and the button has to say whether
+    // the night paper itself is showing.
+    val nightPage = paperTint.isNight
     val glassSurface = palette.glassSurface
     val menuContainerColor = palette.menuContainer
     val contentColor = palette.textPrimary
@@ -1702,7 +1913,7 @@ internal fun PdfTopOverlayBar(
     Surface(
         color = glassSurface,
         contentColor = contentColor,
-        shadowElevation = 4.dp,
+        shadowElevation = 2.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -1853,13 +2064,13 @@ internal fun PdfTopOverlayBar(
                             modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
-                                imageVector = if (nightInvert) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                                contentDescription = if (nightInvert) {
+                                imageVector = if (nightPage) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                contentDescription = if (nightPage) {
                                     stringResource(R.string.reader_pdf_viewer_night_invert_off)
                                 } else {
                                     stringResource(R.string.reader_pdf_viewer_night_invert_on)
                                 },
-                                tint = if (nightInvert) accentColor else contentColor
+                                tint = if (nightPage) accentColor else contentColor
                             )
                         }
                     }
@@ -1867,7 +2078,9 @@ internal fun PdfTopOverlayBar(
                     Box {
                         IconButton(
                             onClick = { overflowExpanded = true },
-                            modifier = Modifier.size(48.dp)
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("pdf_more_actions")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.MoreVert,
@@ -1956,7 +2169,7 @@ internal fun PdfTopOverlayBar(
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            if (nightInvert) {
+                                            if (nightPage) {
                                                 stringResource(R.string.reader_pdf_viewer_night_invert_off_menu)
                                             } else {
                                                 stringResource(R.string.reader_pdf_viewer_night_invert_on_menu)
@@ -1965,7 +2178,7 @@ internal fun PdfTopOverlayBar(
                                     },
                                     leadingIcon = {
                                         Icon(
-                                            imageVector = if (nightInvert) {
+                                            imageVector = if (nightPage) {
                                                 Icons.Rounded.LightMode
                                             } else {
                                                 Icons.Rounded.DarkMode
@@ -1973,13 +2186,13 @@ internal fun PdfTopOverlayBar(
                                             contentDescription = null
                                         )
                                     },
-                                    trailingIcon = if (nightInvert) {
+                                    trailingIcon = if (nightPage) {
                                         { Icon(Icons.Rounded.Check, contentDescription = null) }
                                     } else {
                                         null
                                     },
                                     modifier = Modifier.semantics {
-                                        selected = nightInvert
+                                        selected = nightPage
                                     },
                                     colors = menuItemColors,
                                     onClick = {
@@ -2117,6 +2330,70 @@ internal fun PdfTopOverlayBar(
                                         }
                                     )
                                 }
+                            }
+                            // Reading comfort (paper tint, keep screen on, smart fit) comes after
+                            // the entries the menu has always had, so those keep their place.
+                            if (onPaperTintChange != null || onKeepScreenOnChange != null || onSmartFitEnabledChange != null) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                    color = borderColor
+                                )
+                            }
+                            val checkMark: @Composable () -> Unit = {
+                                Icon(Icons.Rounded.Check, contentDescription = null)
+                            }
+                            if (onPaperTintChange != null) {
+                                PaperTintMenuSection(
+                                    paperTint = paperTint,
+                                    textColor = contentColor,
+                                    mutedColor = mutedColor,
+                                    accentColor = accentColor,
+                                    onSelect = onPaperTintChange
+                                )
+                            }
+                            if (onKeepScreenOnChange != null) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(stringResource(R.string.reader_pdf_viewer_keep_screen_on))
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.StayCurrentPortrait, contentDescription = null)
+                                    },
+                                    trailingIcon = if (keepScreenOn) checkMark else null,
+                                    modifier = Modifier
+                                        .testTag("pdf_keep_screen_on")
+                                        .semantics {
+                                            selected = keepScreenOn
+                                        },
+                                    colors = menuItemColors,
+                                    // The menu stays open: the reader behind it reacts at once.
+                                    onClick = { onKeepScreenOnChange(!keepScreenOn) }
+                                )
+                            }
+                            if (onSmartFitEnabledChange != null) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(stringResource(R.string.reader_pdf_viewer_smart_fit))
+                                            Text(
+                                                text = stringResource(R.string.reader_pdf_viewer_smart_fit_hint),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = mutedColor
+                                            )
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.WidthFull, contentDescription = null)
+                                    },
+                                    trailingIcon = if (smartFitEnabled) checkMark else null,
+                                    modifier = Modifier
+                                        .testTag("pdf_smart_fit")
+                                        .semantics {
+                                            selected = smartFitEnabled
+                                        },
+                                    colors = menuItemColors,
+                                    onClick = { onSmartFitEnabledChange(!smartFitEnabled) }
+                                )
                             }
                         }
                     }
@@ -2320,13 +2597,13 @@ internal fun ToolbarModeToggleButton(
     }
 
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(14.dp),
         color = bg,
         border = if (active) BorderStroke(0.8.dp, accentColor.copy(alpha = 0.55f)) else null,
         modifier = Modifier
             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
             .widthIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(14.dp))
             // The toggle stays a button, but now reports "selected" so the active split mode is
             // announced instead of being conveyed only by the tinted background.
             .selectable(selected = active, role = Role.Button, onClick = onClick)
@@ -2415,7 +2692,6 @@ private fun PdfBottomScrubberBar(
     val mutedColor = palette.chromeSecondaryText
     val accentColor = palette.accent
     val onAccentColor = palette.onAccent
-    val borderColor = palette.border
 
     Column(
         modifier = Modifier
@@ -2448,10 +2724,9 @@ private fun PdfBottomScrubberBar(
         }
 
         Surface(
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(22.dp),
             color = glassBg,
-            border = BorderStroke(0.8.dp, borderColor),
-            shadowElevation = 6.dp,
+            shadowElevation = 3.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -2763,7 +3038,7 @@ internal fun PdfErrorOverlay(
         contentAlignment = Alignment.Center
     ) {
         Surface(
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(22.dp),
             color = cardBg,
             border = BorderStroke(1.dp, borderColor),
             shadowElevation = 4.dp,
@@ -3579,4 +3854,114 @@ private fun Context.findActivityWindow(): Window? {
 
 private fun parseAnnotationColor(hex: String, fallback: Color): Color {
     return parseSafeHexColor(hex, fallback = fallback)
+}
+
+/**
+ * Keeps the window on while [enabled]. Uses the view's own keep-screen-on flag (no permission,
+ * no wakelock) and restores whatever the flag was when the reader leaves the composition or the
+ * switch is turned off.
+ */
+@Composable
+private fun PdfKeepScreenOnEffect(enabled: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(view, enabled) {
+        val previous = view.keepScreenOn
+        if (enabled) {
+            view.keepScreenOn = true
+        }
+        onDispose {
+            if (enabled) {
+                view.keepScreenOn = previous
+            }
+        }
+    }
+}
+
+/**
+ * The four paper swatches of the overflow menu. Each swatch is a radio target of at least 48dp
+ * in both directions, shows the paper colour with a glyph in the tint's ink, and carries the
+ * tint's name for TalkBack. The menu stays open so the page behind it previews every choice.
+ */
+@Composable
+private fun PaperTintMenuSection(
+    paperTint: PdfPaperTint,
+    textColor: Color,
+    mutedColor: Color,
+    accentColor: Color,
+    onSelect: (PdfPaperTint) -> Unit
+) {
+    Column(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.reader_pdf_viewer_paper_tint),
+            style = MaterialTheme.typography.labelSmall,
+            color = mutedColor,
+            modifier = Modifier.padding(start = 16.dp, bottom = 4.dp)
+        )
+        // The four swatches share the menu's width equally (the menu is at most 280dp wide), so
+        // the row never overflows on a narrow pane or under a large font scale.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PdfPaperTint.entries.forEach { tint ->
+                val selected = tint == paperTint
+                val tintName = stringResource(tint.labelRes)
+                val ink = Color(tint.inkArgb)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp + 16.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .selectable(
+                            selected = selected,
+                            role = Role.RadioButton,
+                            onClick = { onSelect(tint) }
+                        )
+                        .testTag("pdf_paper_tint_" + tint.name.lowercase())
+                        .padding(vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color(tint.pageSheetSurfaceArgb),
+                        border = BorderStroke(
+                            width = if (selected) 2.dp else 1.dp,
+                            color = if (selected) accentColor else mutedColor
+                        ),
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (selected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = ink,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = "Aa",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ink
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = tintName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selected) accentColor else textColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+    }
 }
