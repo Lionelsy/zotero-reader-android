@@ -201,6 +201,86 @@ private const val ZOOM_RERENDER_DEBOUNCE_MS = 220L
 private const val PAGE_SAVE_DEBOUNCE_MS = 450L
 private const val PREFETCH_START_DELAY_MS = 120L
 private const val METRIC_PROBE_START_DELAY_MS = 120L
+private const val ZOOM_VERTICAL_OVERFLOW_EPSILON_PX = 0.25f
+
+/**
+ * One zoomed single-finger pan step produced by [computeZoomedPanStep].
+ *
+ * [offsetX] and [offsetY] are the clamped `graphicsLayer` translation offsets in screen pixels.
+ * [listScrollDelta] is the raw delta to pass to [LazyListState.dispatchRawDelta], expressed in
+ * unscaled list-layout pixels: positive scrolls towards later pages/rows (the list content moves
+ * up), negative towards earlier pages/rows.
+ */
+internal data class ZoomedPanStep(
+    val offsetX: Float,
+    val offsetY: Float,
+    val listScrollDelta: Float
+)
+
+/**
+ * Computes one zoomed single-finger pan step, including the vertical list-scroll forward.
+ *
+ * Coordinate and sign conventions:
+ * - Screen coordinates start at the viewport's top-left corner, with +x to the right and +y down.
+ * - [panX] and [panY] are this event's pointer delta in screen pixels: a finger moving up has
+ *   `panY < 0`, a finger moving right has `panX > 0`.
+ * - At `scale >= 1` the viewport is scaled about its centre, so the pan range is
+ *   `viewport * (scale - 1) / 2` on each axis. The offsets follow the finger (`offset + pan`)
+ *   and are clamped into `[-max, max]`.
+ * - Horizontal overflow is clamped away only and never turns into list scrolling.
+ * - Vertical overflow past the clamp means the finger is asking for content beyond the current
+ *   page row. [LazyListState.dispatchRawDelta] delegates internally to `onScroll(-delta)` (the
+ *   list's `scrollableState` applies the inverse of the raw delta), so a positive delta scrolls
+ *   the list forward/down to later items and a negative delta scrolls it backward/up. The list
+ *   is laid out in unscaled coordinates, hence `listScrollDelta = -overflowY / scale`, and it is
+ *   only emitted when `abs(overflowY) > 0.25f` screen pixels (the small threshold absorbs finger
+ *   noise at the clamp edge). A finger swiping up past the bottom boundary has `panY < 0`,
+ *   giving `overflowY < 0` and a positive `listScrollDelta`; swiping down past the top boundary
+ *   has `panY > 0`, giving `overflowY > 0` and a negative `listScrollDelta`.
+ * - Robustness: non-finite [offsetX]/[offsetY]/[panX]/[panY] values are treated as 0, a
+ *   non-finite or below-1 [scale] falls back to 1x, and a non-positive or non-finite viewport
+ *   dimension is invalid and returns an all-zero step. Intermediates are computed in Double and
+ *   every output is clamped to the finite Float range, so no input (including NaN, infinities and
+ *   `Float.MAX_VALUE` dimensions/offsets) can produce NaN, Infinity or an exception.
+ */
+internal fun computeZoomedPanStep(
+    scale: Float,
+    viewportWidthPx: Float,
+    viewportHeightPx: Float,
+    offsetX: Float,
+    offsetY: Float,
+    panX: Float,
+    panY: Float
+): ZoomedPanStep {
+    val vw = if (viewportWidthPx.isFinite() && viewportWidthPx > 0f) viewportWidthPx.toDouble() else 0.0
+    val vh = if (viewportHeightPx.isFinite() && viewportHeightPx > 0f) viewportHeightPx.toDouble() else 0.0
+    if (vw == 0.0 || vh == 0.0) return ZoomedPanStep(0f, 0f, 0f)
+    val safeScale = if (scale.isFinite() && scale >= 1f) scale.toDouble() else 1.0
+    val ox = if (offsetX.isFinite()) offsetX.toDouble() else 0.0
+    val oy = if (offsetY.isFinite()) offsetY.toDouble() else 0.0
+    val px = if (panX.isFinite()) panX.toDouble() else 0.0
+    val py = if (panY.isFinite()) panY.toDouble() else 0.0
+    val maxFinite = Float.MAX_VALUE.toDouble()
+
+    val maxX = (vw * (safeScale - 1.0) / 2.0).coerceIn(0.0, maxFinite)
+    val maxY = (vh * (safeScale - 1.0) / 2.0).coerceIn(0.0, maxFinite)
+
+    val desiredX = ox + px
+    val desiredY = oy + py
+    val nextX = desiredX.coerceIn(-maxX, maxX)
+    val nextY = desiredY.coerceIn(-maxY, maxY)
+    val overflowY = desiredY - nextY
+    val listScrollDelta = if (abs(overflowY) > ZOOM_VERTICAL_OVERFLOW_EPSILON_PX.toDouble()) {
+        (-overflowY / safeScale).coerceIn(-maxFinite, maxFinite)
+    } else {
+        0.0
+    }
+    return ZoomedPanStep(
+        offsetX = nextX.toFloat(),
+        offsetY = nextY.toFloat(),
+        listScrollDelta = listScrollDelta.toFloat()
+    )
+}
 
 // Horizontal gutter of the single-page column; the smart-fit plan must use the same page width.
 private val PdfPageGutterSingle = 10.dp
@@ -942,8 +1022,17 @@ fun PdfViewerScreen(
             val maxX = (viewportSize.width * (clampedScale - 1f)) / 2f
             val maxY = (viewportSize.height * (clampedScale - 1f)) / 2f
             if (tapPosition != null) {
-                val dx = centreOffsetX ?: (viewportSize.width / 2f - tapPosition.x) * (clampedScale - 1f)
-                val dy = (viewportSize.height / 2f - tapPosition.y) * (clampedScale - 1f)
+                // Keep the tapped point stationary across the whole animation. The transform is
+                // screen = centre + scale * (layout - centre) + offset, so zooming from
+                // [startScale]/[startOffsetX]/[startOffsetY] to [clampedScale] needs
+                // offset' = ratio * offset + (ratio - 1) * (centre - tap), which collapses to the
+                // familiar (centre - tap) * (targetScale - 1) when starting from 1x at offset 0.
+                val zoomRatio = if (startScale > 0f) clampedScale / startScale else 1f
+                val anchoredX = startOffsetX * zoomRatio +
+                    (viewportSize.width / 2f - tapPosition.x) * (zoomRatio - 1f)
+                val dx = centreOffsetX ?: anchoredX
+                val dy = startOffsetY * zoomRatio +
+                    (viewportSize.height / 2f - tapPosition.y) * (zoomRatio - 1f)
                 dx.coerceIn(-maxX, maxX) to dy.coerceIn(-maxY, maxY)
             } else {
                 startOffsetX.coerceIn(-maxX, maxX) to startOffsetY.coerceIn(-maxY, maxY)
@@ -1382,8 +1471,15 @@ fun PdfViewerScreen(
     }
 }
 
+/**
+ * The scrollable, zoomable PDF page canvas: a [LazyColumn] of page or spread rows transformed by
+ * a graphics layer, wrapped in the pinch/zoom and tap gesture layers.
+ *
+ * Internal so instrumented tests can drive the real gesture pipeline against the real
+ * [LazyListState] and renderer instead of a replica of the gesture maths.
+ */
 @Composable
-private fun PdfDocumentCanvas(
+internal fun PdfDocumentCanvas(
     renderer: PdfPageRenderer,
     listState: LazyListState,
     currentPageIndex: Int,
@@ -1424,18 +1520,50 @@ private fun PdfDocumentCanvas(
             // Pinch-to-zoom & zoomed-pan gesture layer (Initial pass only intercepts multi-touch or active zoom pan).
             .pointerInput(listState) {
                 val touchSlop = viewConfiguration.touchSlop
+                // Local mirror of the transform published to the parent. Several pointer events can
+                // be delivered before the next recomposition, so re-reading the composable's
+                // parameters would replay every event against a stale scale/offset (lagging drags
+                // and jumps). The mirror is refreshed only when the parent's published state
+                // changes to something we did not write ourselves (zoom animation, reset,
+                // viewport clamp); a stale parent value is simply ignored.
+                var mirroredScale = latestScale
+                var mirroredOffsetX = latestOffsetX
+                var mirroredOffsetY = latestOffsetY
+                var observedParentScale = mirroredScale
+                var observedParentOffsetX = mirroredOffsetX
+                var observedParentOffsetY = mirroredOffsetY
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     var panLocked = false
                     var accumulatedPan = Offset.Zero
                     var multiTouchActive = false
+                    // Set when a pinch ends at unit scale with one finger still down. The parent
+                    // layer has to drive that remaining finger's scroll itself: LazyColumn's
+                    // userScrollEnabled only flips back at the next recomposition, and its drag
+                    // detector waits for a fresh down that the already-pressed finger never gives.
+                    var pinchHandoffScroll = false
                     try {
                         while (true) {
                             val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                             val pressedChanges = event.changes.filter { it.pressed }
                             if (pressedChanges.isEmpty()) break
 
-                            val currentScale = latestScale
+                            val parentScale = latestScale
+                            val parentOffsetX = latestOffsetX
+                            val parentOffsetY = latestOffsetY
+                            if (parentScale != observedParentScale ||
+                                parentOffsetX != observedParentOffsetX ||
+                                parentOffsetY != observedParentOffsetY
+                            ) {
+                                observedParentScale = parentScale
+                                observedParentOffsetX = parentOffsetX
+                                observedParentOffsetY = parentOffsetY
+                                mirroredScale = parentScale
+                                mirroredOffsetX = parentOffsetX
+                                mirroredOffsetY = parentOffsetY
+                            }
+
+                            val currentScale = mirroredScale
                             if (pressedChanges.size >= 2) {
                                 if (!multiTouchActive) {
                                     multiTouchActive = true
@@ -1446,6 +1574,7 @@ private fun PdfDocumentCanvas(
                                 // zoomed page jump on its first few pixels of movement.
                                 panLocked = false
                                 accumulatedPan = Offset.Zero
+                                pinchHandoffScroll = false
 
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
@@ -1466,13 +1595,21 @@ private fun PdfDocumentCanvas(
                                     val centroidFromCenterX = centroid.x - vw / 2f
                                     val centroidFromCenterY = centroid.y - vh / 2f
 
-                                    val rawX = latestOffsetX * zoomRatio +
-                                        centroidFromCenterX * (1f - zoomRatio) + panChange.x
-                                    val rawY = latestOffsetY * zoomRatio +
-                                        centroidFromCenterY * (1f - zoomRatio) + panChange.y
+                                    // For screen = centre + scale * (layout - centre) + offset and the
+                                    // *current* centroid, keeping the content under the fingers fixed
+                                    // requires offset' = ratio * offset + (1 - ratio) * (centroid -
+                                    // centre) + ratio * pan; using the unscaled pan would drift by
+                                    // (1 - ratio) * pan whenever a pinch zooms and pans together.
+                                    val rawX = mirroredOffsetX * zoomRatio +
+                                        centroidFromCenterX * (1f - zoomRatio) + panChange.x * zoomRatio
+                                    val rawY = mirroredOffsetY * zoomRatio +
+                                        centroidFromCenterY * (1f - zoomRatio) + panChange.y * zoomRatio
 
                                     val nextX = if (nextScale <= MIN_ZOOM || !rawX.isFinite()) 0f else rawX.coerceIn(-maxX, maxX)
                                     val nextY = if (nextScale <= MIN_ZOOM || !rawY.isFinite()) 0f else rawY.coerceIn(-maxY, maxY)
+                                    mirroredScale = nextScale
+                                    mirroredOffsetX = nextX
+                                    mirroredOffsetY = nextY
                                     latestOnPinchOrPan(nextScale, nextX, nextY)
                                 }
                                 event.changes.forEach { it.consume() }
@@ -1480,8 +1617,21 @@ private fun PdfDocumentCanvas(
                                 if (multiTouchActive) {
                                     multiTouchActive = false
                                     latestOnZoomInteractionChanged(false)
+                                    // A pinch that ends at unit scale hands the remaining finger
+                                    // straight to list scrolling (see pinchHandoffScroll above).
+                                    pinchHandoffScroll = currentScale <= ZOOM_ACTIVE_EPSILON
                                 }
-                                if (currentScale > ZOOM_ACTIVE_EPSILON) {
+                                if (pinchHandoffScroll && currentScale <= ZOOM_ACTIVE_EPSILON) {
+                                    val panChange = event.calculatePan()
+                                    if (!panChange.x.isFinite() || !panChange.y.isFinite()) continue
+                                    // Same direction as the native LazyColumn drag: finger up
+                                    // (panY < 0) scrolls forward/down through dispatchRawDelta.
+                                    if (panChange.y != 0f) {
+                                        val scaleDivisor = if (currentScale > 0f) currentScale else 1f
+                                        listState.dispatchRawDelta(-panChange.y / scaleDivisor)
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                } else if (currentScale > ZOOM_ACTIVE_EPSILON) {
                                     val panChange = event.calculatePan()
                                     if (!panChange.x.isFinite() || !panChange.y.isFinite()) continue
                                     accumulatedPan += panChange
@@ -1489,20 +1639,24 @@ private fun PdfDocumentCanvas(
                                         panLocked = true
                                     }
                                     if (panLocked && panChange != Offset.Zero) {
-                                        val vw = viewportSize.width.toFloat().coerceAtLeast(1f)
-                                        val vh = viewportSize.height.toFloat().coerceAtLeast(1f)
-                                        val maxX = (vw * (currentScale - 1f)) / 2f
-                                        val maxY = (vh * (currentScale - 1f)) / 2f
-
-                                        val nextX = (latestOffsetX + panChange.x).coerceIn(-maxX, maxX)
-                                        val desiredY = latestOffsetY + panChange.y
-                                        val nextY = desiredY.coerceIn(-maxY, maxY)
-                                        val overflowY = desiredY - nextY
-
-                                        latestOnPinchOrPan(currentScale, nextX, nextY)
-                                        // Forward vertical pan overflow cleanly into LazyColumn scrolling.
-                                        if (abs(overflowY) > 0.25f) {
-                                            listState.dispatchRawDelta(overflowY / currentScale)
+                                        val step = computeZoomedPanStep(
+                                            scale = currentScale,
+                                            viewportWidthPx = viewportSize.width.toFloat(),
+                                            viewportHeightPx = viewportSize.height.toFloat(),
+                                            offsetX = mirroredOffsetX,
+                                            offsetY = mirroredOffsetY,
+                                            panX = panChange.x,
+                                            panY = panChange.y
+                                        )
+                                        mirroredScale = currentScale
+                                        mirroredOffsetX = step.offsetX
+                                        mirroredOffsetY = step.offsetY
+                                        latestOnPinchOrPan(currentScale, step.offsetX, step.offsetY)
+                                        // Positive delta scrolls the list forward/down to later
+                                        // pages; the helper already converts screen overflow with
+                                        // the correct sign and divides by the zoom scale.
+                                        if (step.listScrollDelta != 0f) {
+                                            listState.dispatchRawDelta(step.listScrollDelta)
                                         }
                                         event.changes.forEach { it.consume() }
                                     }
@@ -1589,6 +1743,12 @@ private fun PdfDocumentCanvas(
 
         LazyColumn(
             state = listState,
+            // While zoomed in, the zoomed-pan gesture layer owns single-finger drags and forwards
+            // vertical overflow via listState.dispatchRawDelta; keeping LazyColumn's own drag and
+            // fling enabled would let the two detectors compete for the same pointer stream.
+            // dispatchRawDelta does not consult userScrollEnabled, so the same listState still
+            // scrolls programmatically. At 1x the native list scroll stays enabled.
+            userScrollEnabled = scale <= ZOOM_ACTIVE_EPSILON,
             contentPadding = PaddingValues(
                 start = horizontalPadding,
                 end = horizontalPadding,
