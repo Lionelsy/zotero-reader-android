@@ -1,6 +1,6 @@
 # Zotero Reader 版本、签名与发布流程
 
-本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 7` / `versionName 1.3.1` 候选版本已准备（待冻结候选提交并完成 Docker 门禁与双语模拟器验证；尚未签名、未推 tag、未发 Release）。上一版 `1.3.0`（`versionCode 6`）：提交 `fee887d`，已通过 Docker 门禁（含 androidTest 编译）、许可证检查与文档检查，模拟器验收继承自 `e054d5d` 基线（debug 变体 164 条、`minifiedDebug` 非 Compose 冒烟 42 条，`zh-CN` 与 `en` 各一遍，未在纯文档/版本增量提交上重跑模拟器），使用正式 keystore 离线仅 v2/v3 签名并通过 `apksigner`/`aapt2`/`apkanalyzer`/`zipalign` 校验，tag `v1.3.0` 已推送、`release.yml` 通过，GitHub Release 已发布；发版前真机验收跳过，真机项留待发版后实测（§9 各项未验证）。此前的 `1.2.0`（`versionCode 5`）：提交 `27c7cb0`，已通过 Docker 门禁（含 androidTest 编译）与模拟器双语仪器测试（debug 变体 150 条、`minifiedDebug` 非 Compose 冒烟 42 条，`zh-CN` 与 `en` 各一遍），使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.2.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认本轮不做真机验收，§9 各项未验证。此前的 `1.1.0`（`versionCode 4`）：提交 `8c91666`，已通过 Docker 门禁与模拟器双语仪器测试，使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认该轮不做真机验收，§9 各项未验证。此前的 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。更早的 `1.0.1`（`versionCode 2`）：维护者已在真机上安装并确认 debug 包运行正常，候选包已用正式 keystore 签名，tag 已推送且 `release.yml` 通过，GitHub Release 已建为草稿并复核过资产，尚未发布；§9 清单中的单项设备证据仍未逐项归档。
+本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 7` / `versionName 1.3.1`：提交 `fc40a3a`，已通过本机 Docker 完整门禁（含 androidTest 编译）、许可证检查、文档检查与模拟器双语全量仪器测试（debug 变体 169 条、`minifiedDebug` 非 Compose 冒烟 43 条，`zh-CN` 与 `en` 各一遍），使用正式 keystore 离线仅 v2/v3 签名并通过 `apksigner`/`aapt2`/`apkanalyzer`/`zipalign` 校验，tag `v1.3.1` 已推送、`release.yml` 通过，GitHub Release 已发布；发版前真机验收跳过，真机项留待发版后实测（§9 各项未验证）。上一版 `1.3.0`（`versionCode 6`）：提交 `fee887d`，已通过 Docker 门禁（含 androidTest 编译）、许可证检查与文档检查，模拟器验收继承自 `e054d5d` 基线（debug 变体 164 条、`minifiedDebug` 非 Compose 冒烟 42 条，`zh-CN` 与 `en` 各一遍，未在纯文档/版本增量提交上重跑模拟器），使用正式 keystore 离线仅 v2/v3 签名并通过 `apksigner`/`aapt2`/`apkanalyzer`/`zipalign` 校验，tag `v1.3.0` 已推送、`release.yml` 通过，GitHub Release 已发布；发版前真机验收跳过，真机项留待发版后实测（§9 各项未验证）。此前的 `1.2.0`（`versionCode 5`）：提交 `27c7cb0`，已通过 Docker 门禁（含 androidTest 编译）与模拟器双语仪器测试（debug 变体 150 条、`minifiedDebug` 非 Compose 冒烟 42 条，`zh-CN` 与 `en` 各一遍），使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.2.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认本轮不做真机验收，§9 各项未验证。此前的 `1.1.0`（`versionCode 4`）：提交 `8c91666`，已通过 Docker 门禁与模拟器双语仪器测试，使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认该轮不做真机验收，§9 各项未验证。此前的 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。更早的 `1.0.1`（`versionCode 2`）：维护者已在真机上安装并确认 debug 包运行正常，候选包已用正式 keystore 签名，tag 已推送且 `release.yml` 通过，GitHub Release 已建为草稿并复核过资产，尚未发布；§9 清单中的单项设备证据仍未逐项归档。
 
 ## 1. 事实基线
 ### 1.1 当前状态
@@ -10,11 +10,11 @@
 |---|---|
 | 应用与包名 | 应用名 `Zotero Reader`，`applicationId` / namespace 为 `io.github.lionelsy.zoteroreader` |
 | SDK | `compileSdk 35`、`minSdk 26`、`targetSdk 35` |
-| 版本 | 唯一来源是根目录 `version.properties`，当前 `versionCode 7`、`versionName 1.3.1`（候选准备中，未发布；上一正式版为 `1.3.0` / `versionCode 6`） |
+| 版本 | 唯一来源是根目录 `version.properties`，当前 `versionCode 7`、`versionName 1.3.1`，已发布（GitHub Release `v1.3.1`） |
 | 签名 | 仓库没有 keystore 或 `keystore.properties`；只有该文件存在且四个键齐全时才启用 release 签名，否则产出未签名 APK |
 | 构建入口 | 发布候选只走 `docker-build.sh`，容器内执行 `./gradlew`（Gradle 8.11.1，Wrapper 校验和固定）；本地 `keystore.properties` 指向仓库外 keystore 时脚本只读挂载其所在目录（§5.3 第 6 条） |
 | 工具链 | 镜像与 CI 都是 JDK 17、platform 35；`app/build.gradle.kts` 已声明 `buildToolsVersion = "35.0.0"`，与镜像和 CI 安装的 Build Tools 35.0.0 一致，不再依赖 AGP 8.7 默认的 34.0.0 |
-| CI | `check.yml` 在每次 push/PR 跑测试与 `lintRelease`；`release.yml` 在 `v*` tag 或手动触发时跑同一套门禁，token 只读，不签名、不发布；两个工作流的 Actions 都按完整 commit SHA 固定并在行尾注释保留版本号；tag 触发有四次通过记录（`v1.0.1`、`v1.1.0`、`v1.2.0`、`v1.3.0`），手动触发还没有运行过 |
+| CI | `check.yml` 在每次 push/PR 跑测试与 `lintRelease`；`release.yml` 在 `v*` tag 或手动触发时跑同一套门禁，token 只读，不签名、不发布；两个工作流的 Actions 都按完整 commit SHA 固定并在行尾注释保留版本号；tag 触发有五次通过记录（`v1.0.1`、`v1.1.0`、`v1.2.0`、`v1.3.0`、`v1.3.1`），手动触发还没有运行过 |
 | 备份 | `allowBackup=false`、`fullBackupContent=false`，系统备份与换机迁移全部排除 |
 
 ### 1.2 临时默认
@@ -42,7 +42,7 @@
 | 1.1.0 | 4 | `8c916664acf3b8b813ede704f53916d3728f6322` | `v1.1.0` | GitHub Releases | 已签名，tag 已推送，GitHub Release 已发布；门禁与模拟器双语仪器测试通过，真机未验收（维护者确认不做） |
 | 1.2.0 | 5 | `27c7cb01dd54e58c1a7455eff88da790e0233a50` | `v1.2.0` | GitHub Releases | 已签名，tag 已推送，GitHub Release 已发布；Docker 门禁（含 androidTest 编译）与模拟器双语仪器测试通过，真机未验收（维护者确认跳过） |
 | 1.3.0 | 6 | `fee887d72f540efba5280ed7dec1996d436b9bf6` | `v1.3.0` | GitHub Releases | 已签名，tag 已推送，GitHub Release 已发布；Docker 门禁（含 androidTest 编译）、许可证检查与文档检查通过，模拟器验收继承自 `e054d5d` 基线，真机项留待发版后实测 |
-| 1.3.1 | 7 | 待填（候选冻结后登记） | — | GitHub Releases | 候选准备中；未签名、未打 tag、未发布 |
+| 1.3.1 | 7 | `fc40a3a0b830263060f36b6aeace219e6cd60213` | `v1.3.1` | GitHub Releases | 已签名，tag 已推送，GitHub Release 已发布；Docker 门禁（含 androidTest 编译）、许可证检查、文档检查与模拟器双语全量仪器测试（169/169 & 43/43）通过，真机项留待发版后实测 |
 
 本表是发布记录的唯一清单；没有表行、没有 tag、没有签名指纹的版本，不得对外称为“已发布”。打 tag 前工作区必须干净（`git status --porcelain` 为空），否则 tag 指向的提交与构建内容不一致。提交 SHA 列在打 tag 前填 RC_SHA；APK SHA-256 与证书指纹记入 §5.5。发布日期以 GitHub Release 或 tag 的时间为准，不另设列。
 
@@ -137,6 +137,7 @@ docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -w /workspace zotero
 | `1.1.0` / `4` | `8c916664acf3b8b813ede704f53916d3728f6322` | `CN=lionelsy, O=Zotero Reader` / `zoteroreader`（RSA 4096，v2/v3，有效期 10000 天） | `10fe826f5768c8638fee0b19655e05d61a2acab45c8f7d9e6e091abe115fe9cc` | `cd2cbe74d1f0aebbcbe986420070be05e0c9a874322c5c123c4fabdd37cb30ea` |
 | `1.2.0` / `5` | `27c7cb01dd54e58c1a7455eff88da790e0233a50` | `CN=lionelsy, O=Zotero Reader` / `zoteroreader`（RSA 4096，v2/v3，有效期 10000 天） | `10fe826f5768c8638fee0b19655e05d61a2acab45c8f7d9e6e091abe115fe9cc` | `5503fbff08d97d3832c8ab2ccd0e3c0c2c0be26c16cff885c2cd12939b6e669d` |
 | `1.3.0` / `6` | `fee887d72f540efba5280ed7dec1996d436b9bf6` | `CN=lionelsy, O=Zotero Reader` / `zoteroreader`（RSA 4096，v2/v3，有效期 10000 天） | `10fe826f5768c8638fee0b19655e05d61a2acab45c8f7d9e6e091abe115fe9cc` | `9b13930f868a80f68ac26d9b4def20ea3f9e56c7787eea97ce6694bd034f7c3d` |
+| `1.3.1` / `7` | `fc40a3a0b830263060f36b6aeace219e6cd60213` | `CN=lionelsy, O=Zotero Reader` / `zoteroreader`（RSA 4096，v2/v3，有效期 10000 天） | `10fe826f5768c8638fee0b19655e05d61a2acab45c8f7d9e6e091abe115fe9cc` | `e052cb0db80cbfeffd7fe7a19acdda1c9db7fcacb1784380b69c9b9dedc25b25` |
 
 ## 6. 同签名原位升级
 ### 6.1 条件
@@ -257,14 +258,14 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 
 ## 10. 未执行 / 未覆盖
 
-- `1.3.1` 候选（`versionCode 7`）的版本与发布记录已准备，待冻结提交并完成 Docker 门禁与双语模拟器验证；还没有签名、真机安装、tag 或 GitHub Release。
+- `1.3.1`（`fc40a3a`，`versionCode 7`）已通过本机 Docker 门禁（JVM 258 套件 2277 条测试 0 失败 0 错误 1 跳过、`lintRelease` 0 错误（Information 3，Warning 28）、`lintDebug` 0 错误、`assembleRelease`、`compileDebugAndroidTestKotlin`）、`scripts/license-check.sh` PASS（115/115 坐标一致、内嵌 OkHttp PSL NOTICE 逐字节一致）、`doc_checks.py --stage 2` 0 findings，以及模拟器 `zoterood_shots`（`-wipe-data`）双语全量仪器测试（debug 变体 169 条在 `zh-CN` 与 `en` 下各 169/169，`minifiedDebug` 非 Compose 冒烟 43 条各 43/43）；已用仓库外正式 keystore 离线签名（显式关闭 v1，只签 v2/v3，3,209,552 字节，SHA-256 `e052cb0db80cbfeffd7fe7a19acdda1c9db7fcacb1784380b69c9b9dedc25b25`）并通过 `apksigner`、`aapt2`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.3.1` 已推送、`release.yml` 通过（run `51055408346`，13 分 59 秒，含 `Upload release mapping`），GitHub Release `v1.3.1` 已发布 7 个资产并下载复核逐字节一致：https://github.com/Lionelsy/zotero-reader-android/releases/tag/v1.3.1 。真机项留待发版后实测，§9 各项未验证。
 - `1.3.0`（`fee887d`，`versionCode 6`）已通过本机 Docker 门禁（JVM 250 套件 2238 条测试 0 失败 0 错误 1 跳过、`lintRelease` 0 错误（Information 3，Warning 28）、`assembleRelease`、`compileDebugAndroidTestKotlin`）、`scripts/license-check.sh` PASS（115/115 坐标一致、内嵌 OkHttp PSL NOTICE 逐字节一致）与 `doc_checks.py --stage 2` 0 findings；模拟器验收继承自 `e054d5d` 基线（debug 变体 164 条在 `zh-CN` 与 `en` 下各 164/164，`minifiedDebug` 非 Compose 冒烟 42 条各 42/42，未在纯文档/版本增量提交上重跑模拟器）；已用仓库外正式 keystore 离线签名（显式关闭 v1，只签 v2/v3，3,209,552 字节，SHA-256 `9b13930f868a80f68ac26d9b4def20ea3f9e56c7787eea97ce6694bd034f7c3d`）并通过 `apksigner`、`aapt2`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.3.0` 已推送、`release.yml` 通过（run `50952971193`，11 分 57 秒，含 `Upload release mapping`），GitHub Release `v1.3.0` 已发布 7 个资产并下载复核逐字节一致：https://github.com/Lionelsy/zotero-reader-android/releases/tag/v1.3.0 。真机项留待发版后实测，§9 各项未验证。
 - `1.2.0`（`27c7cb0`）已通过本机 Docker 门禁（JVM 222 套件 2019 条测试 0 失败 0 错误 1 跳过、`lintRelease` 0 错误、`assembleRelease`、`compileDebugAndroidTestKotlin`）和模拟器 `zoterood_shots`（`-wipe-data`）上的双语仪器测试（debug 变体 150 条在 `zh-CN` 与 `en` 下各 150/150，`minifiedDebug` 变体的非 Compose 冒烟 42 条各 42/42）；已用仓库外正式 keystore 离线签名（显式关闭 v1，只签 v2/v3）并通过 `apksigner`、`aapt`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.2.0` 已推送、`release.yml` 通过（run `50712532939`，12 分 31 秒，含 `Upload release mapping`），GitHub Release `v1.2.0` 已发布 7 个资产：https://github.com/Lionelsy/zotero-reader-android/releases/tag/v1.2.0 。维护者确认本轮跳过真机验收（§9 清单各项）并书面豁免，设备项均未执行；`v4` → `v5` 的同签名覆盖升级、旧凭据容器迁移与 R8 压缩后的正式包在真机上都没有验证。
 - `1.1.0`（`8c91666`）已通过本机 Docker 门禁（JVM 187 套件 1603 条测试 0 失败、`lintRelease` 0 错误、`assembleRelease`）和模拟器 `zoterood_shots` 上的双语仪器测试（80 条在 `zh-CN` 与 `en` 下各 80/80）；已用仓库外正式 keystore 离线签名并通过 `apksigner`、`aapt`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release `v1.1.0` 已发布 7 个资产。维护者确认本轮不做真机验收，§9 各设备项未执行。
-- `release.yml` 有四次 tag 触发通过记录（`v1.0.1`、`v1.1.0`、`v1.2.0` 与 `v1.3.0`），tag 校验、许可打包校验、许可门禁与产物上传都通过；`v1.2.0` 与 `v1.3.0` 的运行里 `Upload release mapping` 步骤也实际执行并通过；手动触发没有运行过。
-- **R8 与资源压缩（`1.2.0` 起已按此发布）**：release 构建类型开启 R8 minify 与资源压缩，`1.2.0`、`1.3.0` 正式包尚未在真机上完成全功能回归；`release.yml` 的 `Upload release mapping` 步骤已在 `v1.2.0` 与 `v1.3.0` 的运行中执行并通过（artifact 只保留 14 天），各版本的 `mapping.txt` 已与正式 APK 一起离线归档；`minifiedDebug` 压缩调试变体仅用于模拟器冒烟，不能替代 release 真机验证。真机性能复测（详情页首条笔记事件日志、75 条笔记查询数与 WebView 创建数）未执行，模拟器结果不作为真机性能结论。
-- GitHub Release `v1.0.1` 仍是草稿，没有发布；`v1.1.0`、`v1.2.0`、`v1.3.0` 已发布；仓库是公开的。
-- Gradle 签名配置在 Docker 下的外部 keystore 只读挂载已实现（§5.3 第 6 条）：脚本生成的只读挂载参数由 JVM 行为测试用伪造 docker/git 覆盖，未在真实 Docker 引擎上用真实 keystore 执行签名构建，也未验证签名 APK；离线手工签名在 `1.0.1`、`1.1.0`、`1.2.0` 与 `1.3.0` 候选上执行过（`1.2.0`、`1.3.0` 均显式关闭 v1，只签 v2/v3），但都只到 `apksigner verify` 为止，没有做同签名覆盖安装演练（§6.3）或 16 KB 页设备验证。
+- `release.yml` 有五次 tag 触发通过记录（`v1.0.1`、`v1.1.0`、`v1.2.0`、`v1.3.0` 与 `v1.3.1`），tag 校验、许可打包校验、许可门禁与产物上传都通过；`v1.2.0`、`v1.3.0` 与 `v1.3.1` 的运行里 `Upload release mapping` 步骤也实际执行并通过；手动触发没有运行过。
+- **R8 与资源压缩（`1.2.0` 起已按此发布）**：release 构建类型开启 R8 minify 与资源压缩，`1.2.0`、`1.3.0`、`1.3.1` 正式包尚未在真机上完成全功能回归；`release.yml` 的 `Upload release mapping` 步骤已在 `v1.2.0`、`v1.3.0` 与 `v1.3.1` 的运行中执行并通过（artifact 只保留 14 天），各版本的 `mapping.txt` 已与正式 APK 一起离线归档；`minifiedDebug` 压缩调试变体仅用于模拟器冒烟，不能替代 release 真机验证。真机性能复测（详情页首条笔记事件日志、75 条笔记查询数与 WebView 创建数）未执行，模拟器结果不作为真机性能结论。
+- GitHub Release `v1.0.1` 仍是草稿，没有发布；`v1.1.0`、`v1.2.0`、`v1.3.0`、`v1.3.1` 已发布；仓库是公开的。
+- Gradle 签名配置在 Docker 下的外部 keystore 只读挂载已实现（§5.3 第 6 条）：脚本生成的只读挂载参数由 JVM 行为测试用伪造 docker/git 覆盖，未在真实 Docker 引擎上用真实 keystore 执行签名构建，也未验证签名 APK；离线手工签名在 `1.0.1`、`1.1.0`、`1.2.0`、`1.3.0` 与 `1.3.1` 候选上执行过（`1.2.0`、`1.3.0`、`1.3.1` 均显式关闭 v1，只签 v2/v3），但都只到 `apksigner verify` 为止，没有做同签名覆盖安装演练（§6.3）或 16 KB 页设备验证。
 - `buildToolsVersion = "35.0.0"` 与两个 workflow 的 Actions 完整 commit SHA 固定由静态契约测试校验；尚未在 GitHub Actions 上重新运行工作流，也没有重新构建复核 Build Tools 实际使用版本。
 - 仪器测试没有真机执行记录。
 - 维护者已在真机上安装并确认 debug 包可用，但签名正式包没有安装记录，§9 的逐项清单证据与签名正式包的安装/升级演练尚未按条目归档（含 `install -r`、TalkBack、200% 字体、API 26–36 与 16 KB 页设备运行时）。
@@ -276,7 +277,7 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 
 这些决定只能由维护者来做，其余未完成的事（真机验证、已知缺陷、工具链升级、其他分发渠道）不是发布决定，由维护者另行跟踪，这里不列。
 
-- 发布：`1.1.0`、`1.2.0` 与 `1.3.0` 已发布（发版前均跳过真机验收，实机表现待发版后实测）；`1.3.1` 候选已备，签名、tag、推送与 Release 仍待维护者逐项放行；`v1.0.1` 草稿保留不发布；之后版本发布前是否恢复真机验收由维护者决定。
+- 发布：`1.1.0`、`1.2.0`、`1.3.0` 与 `1.3.1` 已发布（发版前均跳过真机验收，实机表现待发版后实测）；`v1.0.1` 草稿保留不发布；之后版本发布前是否恢复真机验收由维护者决定。
 - 仓库可见性：仓库已公开。
 - 首个 Release 的版本号语义与发布时间：tag 已按 `1.0.1` 创建，它相对从未发布的 `1.0.0` 是否算 PATCH（§2.2）仍由维护者确认。
 - 许可证与 NOTICE 的最终签收，包括要不要清掉 NOTICE 里的修订记录和失效引用。
