@@ -1,6 +1,6 @@
 # Zotero Reader 版本、签名与发布流程
 
-本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 6` / `versionName 1.3.0`：提交 `fee887d`，已通过 Docker 门禁（含 androidTest 编译）、许可证检查与文档检查，模拟器验收继承自 `e054d5d` 基线（debug 变体 164 条、`minifiedDebug` 非 Compose 冒烟 42 条，`zh-CN` 与 `en` 各一遍，未在纯文档/版本增量提交上重跑模拟器），使用正式 keystore 离线仅 v2/v3 签名并通过 `apksigner`/`aapt2`/`apkanalyzer`/`zipalign` 校验，tag `v1.3.0` 已推送、`release.yml` 通过，GitHub Release 已发布；发版前真机验收跳过，真机项留待发版后实测（§9 各项未验证）。上一版 `1.2.0`（`versionCode 5`）：提交 `27c7cb0`，已通过 Docker 门禁（含 androidTest 编译）与模拟器双语仪器测试（debug 变体 150 条、`minifiedDebug` 非 Compose 冒烟 42 条，`zh-CN` 与 `en` 各一遍），使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.2.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认本轮不做真机验收，§9 各项未验证。此前的 `1.1.0`（`versionCode 4`）：提交 `8c91666`，已通过 Docker 门禁与模拟器双语仪器测试，使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认该轮不做真机验收，§9 各项未验证。此前的 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。更早的 `1.0.1`（`versionCode 2`）：维护者已在真机上安装并确认 debug 包运行正常，候选包已用正式 keystore 签名，tag 已推送且 `release.yml` 通过，GitHub Release 已建为草稿并复核过资产，尚未发布；§9 清单中的单项设备证据仍未逐项归档。
+本文是维护者照着做的操作说明：版本号怎么改、包怎么构建和签名、tag 怎么打、Release 怎么手工创建，以及发布前在真机上验证什么。它是流程，不是发布授权；push、打 tag、发布 Release、提交商店渠道都要维护者逐项同意。当前 `versionCode 7` / `versionName 1.3.1` 候选版本已准备（待冻结候选提交并完成 Docker 门禁与双语模拟器验证；尚未签名、未推 tag、未发 Release）。上一版 `1.3.0`（`versionCode 6`）：提交 `fee887d`，已通过 Docker 门禁（含 androidTest 编译）、许可证检查与文档检查，模拟器验收继承自 `e054d5d` 基线（debug 变体 164 条、`minifiedDebug` 非 Compose 冒烟 42 条，`zh-CN` 与 `en` 各一遍，未在纯文档/版本增量提交上重跑模拟器），使用正式 keystore 离线仅 v2/v3 签名并通过 `apksigner`/`aapt2`/`apkanalyzer`/`zipalign` 校验，tag `v1.3.0` 已推送、`release.yml` 通过，GitHub Release 已发布；发版前真机验收跳过，真机项留待发版后实测（§9 各项未验证）。此前的 `1.2.0`（`versionCode 5`）：提交 `27c7cb0`，已通过 Docker 门禁（含 androidTest 编译）与模拟器双语仪器测试（debug 变体 150 条、`minifiedDebug` 非 Compose 冒烟 42 条，`zh-CN` 与 `en` 各一遍），使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.2.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认本轮不做真机验收，§9 各项未验证。此前的 `1.1.0`（`versionCode 4`）：提交 `8c91666`，已通过 Docker 门禁与模拟器双语仪器测试，使用正式 keystore 离线签名并通过 `apksigner`/`aapt`/`apkanalyzer`/`zipalign` 校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release 已发布；维护者确认该轮不做真机验收，§9 各项未验证。此前的 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。更早的 `1.0.1`（`versionCode 2`）：维护者已在真机上安装并确认 debug 包运行正常，候选包已用正式 keystore 签名，tag 已推送且 `release.yml` 通过，GitHub Release 已建为草稿并复核过资产，尚未发布；§9 清单中的单项设备证据仍未逐项归档。
 
 ## 1. 事实基线
 ### 1.1 当前状态
@@ -10,7 +10,7 @@
 |---|---|
 | 应用与包名 | 应用名 `Zotero Reader`，`applicationId` / namespace 为 `io.github.lionelsy.zoteroreader` |
 | SDK | `compileSdk 35`、`minSdk 26`、`targetSdk 35` |
-| 版本 | 唯一来源是根目录 `version.properties`，当前 `versionCode 6`、`versionName 1.3.0`，已发布（GitHub Release `v1.3.0`） |
+| 版本 | 唯一来源是根目录 `version.properties`，当前 `versionCode 7`、`versionName 1.3.1`（候选准备中，未发布；上一正式版为 `1.3.0` / `versionCode 6`） |
 | 签名 | 仓库没有 keystore 或 `keystore.properties`；只有该文件存在且四个键齐全时才启用 release 签名，否则产出未签名 APK |
 | 构建入口 | 发布候选只走 `docker-build.sh`，容器内执行 `./gradlew`（Gradle 8.11.1，Wrapper 校验和固定）；本地 `keystore.properties` 指向仓库外 keystore 时脚本只读挂载其所在目录（§5.3 第 6 条） |
 | 工具链 | 镜像与 CI 都是 JDK 17、platform 35；`app/build.gradle.kts` 已声明 `buildToolsVersion = "35.0.0"`，与镜像和 CI 安装的 Build Tools 35.0.0 一致，不再依赖 AGP 8.7 默认的 34.0.0 |
@@ -22,13 +22,13 @@
 
 ## 2. 版本号规则
 ### 2.1 唯一来源
-根目录 `version.properties` 是版本号唯一来源，文件里是 `versionCode=6`、`versionName=1.3.0`。`app/build.gradle.kts` 在配置阶段读取并校验它：文件缺失、`versionCode` 不是正整数或 `versionName` 为空都会以 `GradleException` 失败。不要在 `app/build.gradle.kts`、`AndroidManifest.xml`、`strings.xml`、README 或 CI 里另写一份字面量；界面展示读 `BuildConfig.VERSION_NAME` / `VERSION_CODE`。每行一个 `key=value`，`#` 开头为注释；`versionName` 不加引号（Java `Properties` 会把引号当成值的一部分）；等号两侧不留空格，值尾空格会被保留。
+根目录 `version.properties` 是版本号唯一来源，文件里是 `versionCode=7`、`versionName=1.3.1`。`app/build.gradle.kts` 在配置阶段读取并校验它：文件缺失、`versionCode` 不是正整数或 `versionName` 为空都会以 `GradleException` 失败。不要在 `app/build.gradle.kts`、`AndroidManifest.xml`、`strings.xml`、README 或 CI 里另写一份字面量；界面展示读 `BuildConfig.VERSION_NAME` / `VERSION_CODE`。每行一个 `key=value`，`#` 开头为注释；`versionName` 不加引号（Java `Properties` 会把引号当成值的一部分）；等号两侧不留空格，值尾空格会被保留。
 
 ### 2.2 `versionName`
-采用 `MAJOR.MINOR.PATCH`，纯 ASCII，无空格、无中文。`MAJOR` 用于不兼容变更（数据库破坏性迁移、`applicationId` 变更、权限或隐私模型变更），`MINOR` 用于向后兼容的功能新增，`PATCH` 用于向后兼容的修复。预发布可加 `-alpha.N`、`-beta.N`、`-rc.N`，只用于 GitHub pre-release；正式稳定版不得带后缀。`versionName` 只影响展示与 tag，不参与升级判定；升级看 `applicationId`、签名证书和 `versionCode`。当前 `1.0.1` 尚未发布；它相对从未发布的 `1.0.0` 含功能新增和 `applicationId` 变更，是否符合 PATCH 语义由维护者决定（见 §11），本文不改版本号。`1.3.0`（`versionCode 6`）只含向后兼容的功能新增与修复：数据库版本与 schema、`applicationId`、权限集合与依赖列表都没有变化。`1.2.0`（`versionCode 5`）同样只含向后兼容的功能新增与修复：数据库版本与 schema、`applicationId`、权限集合与依赖列表都没有变化，已保存的凭据在升级后首次启动自动迁入新容器。`1.1.0`（`versionCode 4`）包含 Wave 2～4 的向后兼容功能新增与修复；原 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。
+采用 `MAJOR.MINOR.PATCH`，纯 ASCII，无空格、无中文。`MAJOR` 用于不兼容变更（数据库破坏性迁移、`applicationId` 变更、权限或隐私模型变更），`MINOR` 用于向后兼容的功能新增，`PATCH` 用于向后兼容的修复。预发布可加 `-alpha.N`、`-beta.N`、`-rc.N`，只用于 GitHub pre-release；正式稳定版不得带后缀。`versionName` 只影响展示与 tag，不参与升级判定；升级看 `applicationId`、签名证书和 `versionCode`。当前 `1.0.1` 尚未发布；它相对从未发布的 `1.0.0` 含功能新增和 `applicationId` 变更，是否符合 PATCH 语义由维护者决定（见 §11），本文不改版本号。`1.3.1`（`versionCode 7`）只含向后兼容的修复与精简（设置页零 Keystore 解密快路径、设置页拆卡与测量记忆化、移除防截屏并兼容旧备份、PDF 缩放拖动方向修复与手势隔离）：数据库版本与 schema、`applicationId`、权限集合与依赖列表都没有变化。`1.3.0`（`versionCode 6`）只含向后兼容的功能新增与修复：数据库版本与 schema、`applicationId`、权限集合与依赖列表都没有变化。`1.2.0`（`versionCode 5`）同样只含向后兼容的功能新增与修复：数据库版本与 schema、`applicationId`、权限集合与依赖列表都没有变化，已保存的凭据在升级后首次启动自动迁入新容器。`1.1.0`（`versionCode 4`）包含 Wave 2～4 的向后兼容功能新增与修复；原 `1.0.2`（`versionCode 3`）本地未签名候选未发布，已由 `1.1.0` 取代。
 
 ### 2.3 `versionCode`
-`versionCode` 是正整数，从 1 开始，只增不减：永不复用、永不回退、永不为两个不同内容的 APK 使用同一个值。当前 `1.0.0` = 1 已作废（从未离开本机），不得再分配；`1.0.1` = 2；`1.0.2` = 3（本地未发布候选，已由 1.1.0 取代）；`1.1.0` = 4；`1.2.0` = 5；`1.3.0` = 6。此后每产生一个离开本机的构建（含 draft 附件、pre-release、正式 release、发给测试者的包），至少 +1。本地演练（未上传、未分发）不占号，但文件名必须含 `-rehearsal` 或 `-local`，且不得外发。版本号采用线性递增（当前映射为 1.0.0 → 1、1.0.1 → 2、1.0.2 → 3、1.1.0 → 4、1.2.0 → 5、1.3.0 → 6，之后的版本依次递增），不用 `major*10000+...` 之类的推导公式。CI 不会自动递增；递增必须和代码变更在同一个提交里完成。
+`versionCode` 是正整数，从 1 开始，只增不减：永不复用、永不回退、永不为两个不同内容的 APK 使用同一个值。当前 `1.0.0` = 1 已作废（从未离开本机），不得再分配；`1.0.1` = 2；`1.0.2` = 3（本地未发布候选，已由 1.1.0 取代）；`1.1.0` = 4；`1.2.0` = 5；`1.3.0` = 6；`1.3.1` = 7。此后每产生一个离开本机的构建（含 draft 附件、pre-release、正式 release、发给测试者的包），至少 +1。本地演练（未上传、未分发）不占号，但文件名必须含 `-rehearsal` 或 `-local`，且不得外发。版本号采用线性递增（当前映射为 1.0.0 → 1、1.0.1 → 2、1.0.2 → 3、1.1.0 → 4、1.2.0 → 5、1.3.0 → 6、1.3.1 → 7，之后的版本依次递增），不用 `major*10000+...` 之类的推导公式。CI 不会自动递增；递增必须和代码变更在同一个提交里完成。
 
 ### 2.4 递增与纠正
 同一提交内：改 `version.properties`、在 §2.5 表追加一行、更新 `CHANGELOG.md`、跑完 §4.2 门禁、构建未签名包并用正式 keystore 离线签名、记录 APK SHA-256（§5.5）后再打 tag（§3）。已发布的版本不能回改或回滚：发现错误只能递增 PATCH 与 `versionCode`、打新 tag、用同一正式 keystore 重签并发纠正版；不得移动或删除已推送 tag，不得静默替换 Release 资产，也不得建议用户强制降级或清数据。纠正版发布前要在旧 Release 加警告，发布后更新 §2.5 并通知用户。
@@ -42,6 +42,7 @@
 | 1.1.0 | 4 | `8c916664acf3b8b813ede704f53916d3728f6322` | `v1.1.0` | GitHub Releases | 已签名，tag 已推送，GitHub Release 已发布；门禁与模拟器双语仪器测试通过，真机未验收（维护者确认不做） |
 | 1.2.0 | 5 | `27c7cb01dd54e58c1a7455eff88da790e0233a50` | `v1.2.0` | GitHub Releases | 已签名，tag 已推送，GitHub Release 已发布；Docker 门禁（含 androidTest 编译）与模拟器双语仪器测试通过，真机未验收（维护者确认跳过） |
 | 1.3.0 | 6 | `fee887d72f540efba5280ed7dec1996d436b9bf6` | `v1.3.0` | GitHub Releases | 已签名，tag 已推送，GitHub Release 已发布；Docker 门禁（含 androidTest 编译）、许可证检查与文档检查通过，模拟器验收继承自 `e054d5d` 基线，真机项留待发版后实测 |
+| 1.3.1 | 7 | 待填（候选冻结后登记） | — | GitHub Releases | 候选准备中；未签名、未打 tag、未发布 |
 
 本表是发布记录的唯一清单；没有表行、没有 tag、没有签名指纹的版本，不得对外称为“已发布”。打 tag 前工作区必须干净（`git status --porcelain` 为空），否则 tag 指向的提交与构建内容不一致。提交 SHA 列在打 tag 前填 RC_SHA；APK SHA-256 与证书指纹记入 §5.5。发布日期以 GitHub Release 或 tag 的时间为准，不另设列。
 
@@ -146,13 +147,13 @@ docker run --platform linux/amd64 --rm -v "$PWD:/workspace" -w /workspace zotero
 |---|---|---|
 | Debug → 正式签名 | `INSTALL_FAILED_UPDATE_INCOMPATIBLE`（证书不同） | 必须卸载，全部丢失 |
 | 演练签名 → 正式签名 | 同上 | 必须卸载，全部丢失 |
-| 正式 v5 → 正式 v6（同证书，versionCode 递增） | `adb install -r` 成功 | 保留 |
-| 正式 v6 → 正式 v5（versionCode 回退） | `INSTALL_FAILED_VERSION_DOWNGRADE` | 不允许；不要用 `-d` 绕过 |
+| 正式 v6 → 正式 v7（同证书，versionCode 递增） | `adb install -r` 成功 | 保留 |
+| 正式 v7 → 正式 v6（versionCode 回退） | `INSTALL_FAILED_VERSION_DOWNGRADE` | 不允许；不要用 `-d` 绕过 |
 
 debug 包用的是 Docker 卷 `zoterood-android-debug-home` 里的 debug 密钥，与任何演练或正式证书都不同，因此 debug 用户不存在原地升级到正式版的路径（改名前的旧用户见 §7）。
 
 ### 6.3 演练步骤（尚未执行）
-首次发布没有上一版，演练需要两个同包名、同签名、`versionCode` 严格递增的包。两条路：在临时 worktree 里用同一 Docker debug 卷构建两个 debug 包（能 `run-as` 自动比对，但不证明 release 签名），或用同一演练证书签两个 release 包（`debuggable=false`，没有 root adb 只能人工核对）。同版本覆盖不算升级；`install -r -d` 也绕不过证书不同。发布仓库的 `version.properties` 不得为演练改动，用临时 worktree，结束后删除。在 worktree 的 `version.properties` 里先把 `versionCode` 保持当前值构建基线包，再改成当前值 + 1（现在是 6 → 7）构建候选包，两次都执行 `bash docker-build.sh :app:assembleRelease`；走 debug 路线时对应 `:app:assembleDebug`。真机步骤是 `adb install` 基线包、写入种子数据、`adb install -r` 候选包，再用 `adb shell dumpsys package io.github.lionelsy.zoteroreader | grep -E "versionCode|versionName"` 核对版本。
+首次发布没有上一版，演练需要两个同包名、同签名、`versionCode` 严格递增的包。两条路：在临时 worktree 里用同一 Docker debug 卷构建两个 debug 包（能 `run-as` 自动比对，但不证明 release 签名），或用同一演练证书签两个 release 包（`debuggable=false`，没有 root adb 只能人工核对）。同版本覆盖不算升级；`install -r -d` 也绕不过证书不同。发布仓库的 `version.properties` 不得为演练改动，用临时 worktree，结束后删除。在 worktree 的 `version.properties` 里先把 `versionCode` 保持当前值构建基线包，再改成当前值 + 1（现在是 7 → 8）构建候选包，两次都执行 `bash docker-build.sh :app:assembleRelease`；走 debug 路线时对应 `:app:assembleDebug`。真机步骤是 `adb install` 基线包、写入种子数据、`adb install -r` 候选包，再用 `adb shell dumpsys package io.github.lionelsy.zoteroreader | grep -E "versionCode|versionName"` 核对版本。
 
 种子至少要有 1 篇带 PDF 的文献、已读标记、非零阅读页码和已缓存 PDF。升级后逐字节比较 `isRead`、`lastReadAt`、`lastReadPage`、`totalPages`、`localCachePath` 与 `pdf_cache` 文件，并在飞行模式下打开 PDF；凭据只确认仍为掩码或仍登录。任一状态变化即失败；无 root 读不到数据库时只能记“未覆盖”，不能记通过。通过标准是安装成功、版本号为新值、种子数据全部保留。
 
@@ -256,6 +257,7 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 
 ## 10. 未执行 / 未覆盖
 
+- `1.3.1` 候选（`versionCode 7`）的版本与发布记录已准备，待冻结提交并完成 Docker 门禁与双语模拟器验证；还没有签名、真机安装、tag 或 GitHub Release。
 - `1.3.0`（`fee887d`，`versionCode 6`）已通过本机 Docker 门禁（JVM 250 套件 2238 条测试 0 失败 0 错误 1 跳过、`lintRelease` 0 错误（Information 3，Warning 28）、`assembleRelease`、`compileDebugAndroidTestKotlin`）、`scripts/license-check.sh` PASS（115/115 坐标一致、内嵌 OkHttp PSL NOTICE 逐字节一致）与 `doc_checks.py --stage 2` 0 findings；模拟器验收继承自 `e054d5d` 基线（debug 变体 164 条在 `zh-CN` 与 `en` 下各 164/164，`minifiedDebug` 非 Compose 冒烟 42 条各 42/42，未在纯文档/版本增量提交上重跑模拟器）；已用仓库外正式 keystore 离线签名（显式关闭 v1，只签 v2/v3，3,209,552 字节，SHA-256 `9b13930f868a80f68ac26d9b4def20ea3f9e56c7787eea97ce6694bd034f7c3d`）并通过 `apksigner`、`aapt2`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.3.0` 已推送、`release.yml` 通过（run `50952971193`，11 分 57 秒，含 `Upload release mapping`），GitHub Release `v1.3.0` 已发布 7 个资产并下载复核逐字节一致：https://github.com/Lionelsy/zotero-reader-android/releases/tag/v1.3.0 。真机项留待发版后实测，§9 各项未验证。
 - `1.2.0`（`27c7cb0`）已通过本机 Docker 门禁（JVM 222 套件 2019 条测试 0 失败 0 错误 1 跳过、`lintRelease` 0 错误、`assembleRelease`、`compileDebugAndroidTestKotlin`）和模拟器 `zoterood_shots`（`-wipe-data`）上的双语仪器测试（debug 变体 150 条在 `zh-CN` 与 `en` 下各 150/150，`minifiedDebug` 变体的非 Compose 冒烟 42 条各 42/42）；已用仓库外正式 keystore 离线签名（显式关闭 v1，只签 v2/v3）并通过 `apksigner`、`aapt`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.2.0` 已推送、`release.yml` 通过（run `50712532939`，12 分 31 秒，含 `Upload release mapping`），GitHub Release `v1.2.0` 已发布 7 个资产：https://github.com/Lionelsy/zotero-reader-android/releases/tag/v1.2.0 。维护者确认本轮跳过真机验收（§9 清单各项）并书面豁免，设备项均未执行；`v4` → `v5` 的同签名覆盖升级、旧凭据容器迁移与 R8 压缩后的正式包在真机上都没有验证。
 - `1.1.0`（`8c91666`）已通过本机 Docker 门禁（JVM 187 套件 1603 条测试 0 失败、`lintRelease` 0 错误、`assembleRelease`）和模拟器 `zoterood_shots` 上的双语仪器测试（80 条在 `zh-CN` 与 `en` 下各 80/80）；已用仓库外正式 keystore 离线签名并通过 `apksigner`、`aapt`、`apkanalyzer`、`zipalign` 与打包内容校验，tag `v1.1.0` 已推送、`release.yml` 通过，GitHub Release `v1.1.0` 已发布 7 个资产。维护者确认本轮不做真机验收，§9 各设备项未执行。
@@ -274,7 +276,7 @@ Google Play 需要公网隐私政策 URL、Data safety 表单和审核员可用�
 
 这些决定只能由维护者来做，其余未完成的事（真机验证、已知缺陷、工具链升级、其他分发渠道）不是发布决定，由维护者另行跟踪，这里不列。
 
-- 发布：`1.1.0`、`1.2.0` 与 `1.3.0` 已发布（发版前均跳过真机验收，实机表现待发版后实测）；`v1.0.1` 草稿保留不发布；之后版本发布前是否恢复真机验收由维护者决定。
+- 发布：`1.1.0`、`1.2.0` 与 `1.3.0` 已发布（发版前均跳过真机验收，实机表现待发版后实测）；`1.3.1` 候选已备，签名、tag、推送与 Release 仍待维护者逐项放行；`v1.0.1` 草稿保留不发布；之后版本发布前是否恢复真机验收由维护者决定。
 - 仓库可见性：仓库已公开。
 - 首个 Release 的版本号语义与发布时间：tag 已按 `1.0.1` 创建，它相对从未发布的 `1.0.0` 是否算 PATCH（§2.2）仍由维护者确认。
 - 许可证与 NOTICE 的最终签收，包括要不要清掉 NOTICE 里的修订记录和失效引用。

@@ -6,7 +6,7 @@ Browse your Zotero library, notes, and PDFs on an Android phone in read-only mod
 
 Zotero Reader is an unofficial, read-only Zotero client: it syncs bibliographic data, notes, and annotations from a personal Zotero library, and reads PDFs on demand from OneDrive or a local folder on the phone. The app has no server or account system of its own; requests go directly to Zotero, Microsoft, and GitHub, and you authenticate with your own Zotero API key and a self-registered Azure app.
 
-> **Status:** Current version `1.3.0`. Signed APKs are distributed through GitHub Releases, or you can build from source.
+> **Status:** Current version `1.3.1`. Signed APKs are distributed through GitHub Releases, or you can build from source.
 
 ![Expanded three-pane view: collections and tags on the left, the item list in the middle, the selected item's details on the right](docs/screenshots/library-en.png)
 
@@ -116,7 +116,7 @@ See [PRIVACY.md](PRIVACY.md) for details; the document is currently in Chinese.
 | Is the PDF password-protected? | The built-in reader does not decrypt it; use **Open with external reader** in the attachment menu. |
 | Sync stays stuck on retry? | Wait for the automatic backoff to finish, and do not tap sync repeatedly; check that the network is reachable and the key has not been revoked. |
 | How do I keep my configuration when reinstalling or changing phones? | Export a configuration backup first (select **Include local reading progress** to carry reading progress too), then import it in the new installation with the same Zotero account; the library and PDFs must be synced and downloaded again. Collapsed and pinned group state is merged with the local state immediately after import, read marks and pages fill only items and attachments that have no local progress, and rows the library has not synced yet are filled in after a successful sync. |
-| Can I change the UI language? | Yes. On Android 13 and later, choose Follow system, Simplified Chinese, or English under **Settings → Reading, cache, and security → App language**. On Android 12 and earlier the row is unavailable and the UI follows the system language. |
+| Can I change the UI language? | Yes. On Android 13 and later, choose Follow system, Simplified Chinese, or English under **Settings → Reading and appearance → App language**. On Android 12 and earlier the row is unavailable and the UI follows the system language. |
 
 For how sync, cache, batch downloads, backup, and uninstall affect your data, see the [user guide](docs/guide.en.md).
 

@@ -1,12 +1,12 @@
 # 隐私政策
 
-文档版本：1.0.11
+文档版本：1.0.12
 
 更新日期：2026-12-22
 
 生效日期：2026-12-22
 
-适用应用：Zotero Reader（Android 应用，applicationId 为 io.github.lionelsy.zoteroreader，versionName 为 1.3.0）
+适用应用：Zotero Reader（Android 应用，applicationId 为 io.github.lionelsy.zoteroreader，versionName 为 1.3.1）
 
 文档状态：本文本依据 2026-12-22 的当前代码编写，不是法律意见。当前没有公网网址；纯文本副本位于 app/src/main/assets/privacy_policy.txt，设置页“隐私政策”卡片里的“查看完整隐私说明”读取该文件（不发起网络请求）。发布前必须确保该副本与本文同步。
 
