@@ -1940,4 +1940,147 @@ class SecretMigrationTest {
         assertSanitized(result)
         assertSanitizedMessages(harness)
     }
+
+    @Test
+    fun readbackFailureWithPreexistingTarget_rollsBackWithoutCorruptTargetRebuild() {
+        val dir = tempFolder.newFolder("readback_failure_with_existing_target")
+        val file = newSecretContainerFile(dir)
+        val existingKey = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val replacementKey = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val existing: Map<String, SecretEntry> = mapOf(
+            "zotero_api_key" to SecretEntry.Text("old-target-value")
+        )
+        file.writeBytes(SecretContainerFormat.sealVersioned(existing, existingKey, 0, epoch = 1L))
+        var loadOrCreateCalls = 0
+        val provider = object : SecretKeyProvider {
+            override fun loadOrCreateKey(): javax.crypto.SecretKey {
+                loadOrCreateCalls++
+                return replacementKey
+            }
+
+            override fun loadExistingKey(): javax.crypto.SecretKey = existingKey
+
+            override fun deleteKey(): Boolean = false
+
+            override fun containsKey(): Boolean = false
+
+            override fun hardwareStatus(): SecretKeyHardwareStatus =
+                SecretKeyHardwareStatus(true, false)
+        }
+        val storage = CorruptAfterWriteStorage(AtomicFileContainerStorage(file))
+        val target = KeystoreSecretMigrationTarget(storage, provider)
+        val harness = Harness(targetPresent = true)
+
+        val result = harness.migrate(targetProxy = target)
+
+        assertEquals(
+            "a readback failure with a preexisting target is still a verification failure, not a corrupt-target rebuild",
+            "VERIFICATION_FAILED",
+            SecretMigrationBridge.statusName(result)
+        )
+        assertTrue(
+            "the unverified target is rolled back after the failed readback",
+            SecretMigrationBridge.rollbackSucceeded(result)
+        )
+        assertEquals(
+            "the initial write happens exactly once and the failed readback never retries a rebuild",
+            1,
+            storage.writeCount
+        )
+        assertEquals(
+            "the failed readback rolls the target back once and never deletes it twice for a rebuild",
+            1,
+            storage.deleteCount
+        )
+        assertEquals(
+            "a readback failure must not create or reuse a replacement generation key",
+            0,
+            loadOrCreateCalls
+        )
+        assertEquals(
+            "legacy must not be cleaned after a failed verification",
+            0,
+            harness.destroyer.calls
+        )
+        assertFalse(
+            "the verified marker must stay false",
+            harness.general.getBoolean(harness.markerKey, false)
+        )
+        assertFalse(
+            "the rolled-back container file is gone",
+            file.exists()
+        )
+        assertTrue("the legacy container stays readable", harness.reader.existsResult)
+        assertEquals("the legacy entries stay intact", fullEntries(), harness.reader.entries)
+        assertSanitized(result)
+        assertSanitizedMessages(harness)
+    }
+
+    @Test
+    fun unverifiedMigrationRebuildRetryWithConfirmedCorruptKeyReportsNewContainerCorrupt() {
+        val dir = tempFolder.newFolder("rebuild_retry_confirmed_corrupt")
+        val file = newSecretContainerFile(dir)
+        file.writeBytes("not-a-zrs2-container".toByteArray() + ByteArray(64))
+        var loadOrCreateCalls = 0
+        val provider = object : SecretKeyProvider {
+            override fun loadOrCreateKey(): javax.crypto.SecretKey {
+                loadOrCreateCalls++
+                throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.MASTER_KEY_NOT_AES)
+            }
+
+            override fun loadExistingKey(): javax.crypto.SecretKey? = null
+
+            override fun deleteKey(): Boolean = false
+
+            override fun containsKey(): Boolean = false
+
+            override fun hardwareStatus(): SecretKeyHardwareStatus =
+                SecretKeyHardwareStatus(true, false)
+        }
+        val storage = CountingStorage(AtomicFileContainerStorage(file))
+        val target = KeystoreSecretMigrationTarget(storage, provider)
+        val harness = Harness(targetPresent = true)
+
+        val result = harness.migrate(targetProxy = target)
+
+        assertEquals(
+            "a confirmed-corrupt rebuild failure must report the new container as corrupt",
+            "NEW_CONTAINER_CORRUPT",
+            SecretMigrationBridge.statusName(result)
+        )
+        assertTrue(
+            "the damaged target was deleted, so the rollback itself succeeded",
+            SecretMigrationBridge.rollbackSucceeded(result)
+        )
+        assertEquals(
+            "the damaged target is deleted once before the rebuild is retried",
+            1,
+            storage.deleteCount
+        )
+        assertEquals(
+            "nothing is written when the rebuilding key is permanently unusable",
+            0,
+            storage.writeCount
+        )
+        assertEquals("the rebuild tries one generation-0 key load", 1, loadOrCreateCalls)
+        assertEquals(
+            "the error type comes from the permanent-unusable retry failure",
+            "UnrecoverableKeyException",
+            SecretMigrationBridge.errorType(result)
+        )
+        assertEquals(
+            "legacy must not be cleaned when rebuilding fails",
+            0,
+            harness.destroyer.calls
+        )
+        assertFalse(
+            "the verified marker must stay false",
+            harness.general.getBoolean(harness.markerKey, false)
+        )
+        assertTrue("the legacy container stays readable", harness.reader.existsResult)
+        assertEquals("the legacy entries stay intact", fullEntries(), harness.reader.entries)
+        assertFalse("the deleted corrupt target is gone", file.exists())
+        assertSanitized(result)
+        assertSanitizedMessages(harness)
+    }
 }
