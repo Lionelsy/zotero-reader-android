@@ -578,11 +578,12 @@ class ConfigBackupImportStepGateTest {
 
     @Test
     fun cpS1bCancellationAfterParkedRemovalRecordsMarkerAndRethrows() {
-        val variants = listOf<Pair<String, Boolean>>(
-            "marker-recorded" to true,
-            "marker-record-failed" to false
+        val variants = listOf<Triple<String, Boolean?, Boolean>>(
+            Triple("marker-recorded", true, true),
+            Triple("marker-record-failed", false, true),
+            Triple("healthy-cancel", null, false)
         )
-        for ((label, recordedResult) in variants) {
+        for ((label, recordedResult, markNotPersistable) in variants) {
             val events = mutableListOf<String>()
             var persistable = true
             var recordCalls = 0
@@ -590,7 +591,7 @@ class ConfigBackupImportStepGateTest {
                 clearPreviousAccountData = { events += "clear" },
                 signOutOneDrive = {
                     events += "sign-out"
-                    persistable = false
+                    if (markNotPersistable) persistable = false
                     throw CancellationException("import cancelled after sign-out parked removals")
                 },
                 writeConfiguration = {
@@ -612,7 +613,7 @@ class ConfigBackupImportStepGateTest {
                 recordPendingImportRollbackWipe = {
                     recordCalls++
                     events += "record-marker"
-                    recordedResult
+                    recordedResult == true
                 }
             )
             val step = ConfigBackupImportStep(
@@ -639,25 +640,42 @@ class ConfigBackupImportStepGateTest {
                     "[$label] cancellation must propagate unchanged, got ${e?.javaClass?.name}",
                     e is CancellationException
                 )
-                assertEquals("[$label] the marker effect must be attempted once", 1, recordCalls)
-                assertEquals(
-                    "[$label] the cancelled sign-out must stop before adopt, write or progress",
-                    listOf("sign-out", "record-marker"),
-                    events
-                )
-                if (recordedResult) {
+                if (!markNotPersistable) {
+                    assertEquals(
+                        "[$label] a healthy cancellation must not attempt to record the marker",
+                        0,
+                        recordCalls
+                    )
+                    assertEquals(
+                        "[$label] a healthy cancellation must stop after the sign-out",
+                        listOf("sign-out"),
+                        events
+                    )
                     assertFalse(
-                        "[$label] a recorded marker must not emit the failure diagnostic, got $recentNonFatals",
+                        "[$label] a healthy cancellation must not emit the failure diagnostic, got $recentNonFatals",
                         recentNonFatals.any { it.contains("[config_backup_sign_out_wipe_record]") }
                     )
                 } else {
-                    assertTrue(
-                        "[$label] a failed marker record must emit the fixed sanitized diagnostic, got $recentNonFatals",
-                        recentNonFatals.any {
-                            it.contains("[config_backup_sign_out_wipe_record]") &&
-                                it.contains("config backup import: pending container wipe record was not written")
-                        }
+                    assertEquals("[$label] the marker effect must be attempted once", 1, recordCalls)
+                    assertEquals(
+                        "[$label] the cancelled sign-out must stop before adopt, write or progress",
+                        listOf("sign-out", "record-marker"),
+                        events
                     )
+                    if (recordedResult == true) {
+                        assertFalse(
+                            "[$label] a recorded marker must not emit the failure diagnostic, got $recentNonFatals",
+                            recentNonFatals.any { it.contains("[config_backup_sign_out_wipe_record]") }
+                        )
+                    } else {
+                        assertTrue(
+                            "[$label] a failed marker record must emit the fixed sanitized diagnostic, got $recentNonFatals",
+                            recentNonFatals.any {
+                                it.contains("[config_backup_sign_out_wipe_record]") &&
+                                    it.contains("config backup import: pending container wipe record was not written")
+                            }
+                        )
+                    }
                 }
             } finally {
                 SafeCrashRecorder.clearRecentNonFatalsForTest()
@@ -906,6 +924,260 @@ class ConfigBackupImportStepGateTest {
         )
         assertEquals("the old user id must be untouched", OldAccountState.USER_ID, f.prefs.zoteroUserId)
         assertEquals("the old username must be untouched", OldAccountState.USERNAME, f.prefs.zoteroUsername)
+    }
+
+    @Test
+    fun flow_cancelledHealthySignOutDoesNotRecordMarker() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(
+            f.prefs.zoteroUserId,
+            f.prefs.zoteroUsername,
+            payload,
+            strings
+        )
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings,
+            signOutOneDrive = {
+                events += "sign-out-onedrive"
+                throw CancellationException("cancelled before parking anything")
+            }
+        )
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        try {
+            val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+            val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+
+            assertTrue(
+                "a healthy cancellation must propagate unchanged, got ${e?.javaClass?.name}",
+                e is CancellationException
+            )
+            assertEquals(
+                "a healthy cancellation must stop after the sign-out and before adopt or write",
+                listOf("sign-out-onedrive"),
+                events
+            )
+            assertFalse(
+                "a healthy cancellation must not record the pending wipe marker",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+            )
+            assertFalse(
+                "a healthy cancellation must not write any durable marker, got ${f.general.booleanWrites}",
+                f.general.booleanWrites.any {
+                    it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY
+                }
+            )
+            assertFalse(
+                "a healthy cancellation must not set the in-process marker flag",
+                CredentialResilienceBridge.pendingImportRollbackWipeFlag(f.prefs)
+            )
+            assertTrue(
+                "a healthy cancellation must leave the store persistable",
+                CredentialResilienceBridge.canPersistCredentials(f.prefs)
+            )
+            assertFalse(
+                "a healthy cancellation must not emit the wipe-record diagnostic, got $recentNonFatals",
+                recentNonFatals.any { it.contains("[config_backup_sign_out_wipe_record]") }
+            )
+        } finally {
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun flow_cancelledBookkeepingOnlyParkedSignOutDoesNotRecordMarker() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(
+            f.prefs.zoteroUserId,
+            f.prefs.zoteroUsername,
+            payload,
+            strings
+        )
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings,
+            signOutOneDrive = {
+                events += "sign-out-onedrive"
+                f.fake.removeFailure = { keys ->
+                    if (keys.contains(AppPreferences.SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT)) {
+                        IOException("disk busy")
+                    } else {
+                        null
+                    }
+                }
+                f.prefs.oneDriveSignInAttemptAt = 0L
+                throw CancellationException("cancelled with only a bookkeeping removal parked")
+            }
+        )
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        try {
+            val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+            val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+
+            assertTrue(
+                "a bookkeeping-only cancellation must propagate unchanged, got ${e?.javaClass?.name}",
+                e is CancellationException
+            )
+            assertEquals(
+                "a bookkeeping-only cancellation must stop after the sign-out",
+                listOf("sign-out-onedrive"),
+                events
+            )
+            assertEquals(
+                "the sign-in attempt removal must be parked",
+                "PARKED",
+                CredentialResilienceBridge.credentialWriteState(
+                    f.prefs,
+                    AppPreferences.SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT
+                )
+            )
+            assertFalse(
+                "a bookkeeping-only park must not record the pending container wipe marker",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+            )
+            assertFalse(
+                "a bookkeeping-only park must not write the durable marker, got ${f.general.booleanWrites}",
+                f.general.booleanWrites.any {
+                    it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY
+                }
+            )
+            assertFalse(
+                "a bookkeeping-only park must not set the in-process marker flag",
+                CredentialResilienceBridge.pendingImportRollbackWipeFlag(f.prefs)
+            )
+            assertFalse(CredentialResilienceBridge.canPersistCredentials(f.prefs))
+            assertFalse(
+                "a bookkeeping-only park must not emit the wipe-record diagnostic, got $recentNonFatals",
+                recentNonFatals.any { it.contains("[config_backup_sign_out_wipe_record]") }
+            )
+
+            f.fake.removeFailure = null
+            assertEquals(
+                "after the disk recovers, the parked bookkeeping removal must replay",
+                0L,
+                f.prefs.oneDriveSignInAttemptAt
+            )
+            assertTrue(
+                "the replayed bookkeeping removal must leave the store persistable",
+                CredentialResilienceBridge.canPersistCredentials(f.prefs)
+            )
+            assertFalse(
+                "the bookkeeping replay must not record a marker, got ${f.general.booleanWrites}",
+                f.general.booleanWrites.any {
+                    it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY
+                }
+            )
+        } finally {
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun flow_cancelledParkedSessionRemovalRecordsMarkerAndReplaysWithdraw() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(
+            f.prefs.zoteroUserId,
+            f.prefs.zoteroUsername,
+            payload,
+            strings
+        )
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings,
+            signOutOneDrive = {
+                events += "sign-out-onedrive"
+                f.fake.removeFailure = { keys ->
+                    if (keys.any { it == AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN }) {
+                        IOException("disk busy")
+                    } else {
+                        null
+                    }
+                }
+                f.prefs.clearOneDriveSession()
+                throw CancellationException("cancelled with a parked session removal")
+            }
+        )
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        try {
+            val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+            val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+
+            assertTrue(
+                "a parked-session cancellation must propagate unchanged, got ${e?.javaClass?.name}",
+                e is CancellationException
+            )
+            assertEquals(
+                "a parked-session cancellation must stop after the sign-out",
+                listOf("sign-out-onedrive"),
+                events
+            )
+            assertEquals(
+                "the refresh token removal must be parked",
+                "PARKED",
+                CredentialResilienceBridge.credentialWriteState(
+                    f.prefs,
+                    AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN
+                )
+            )
+            assertTrue(
+                "a parked session removal must record the durable pending container wipe marker",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+            )
+            assertTrue(
+                "a parked session removal must set the in-process marker flag",
+                CredentialResilienceBridge.pendingImportRollbackWipeFlag(f.prefs)
+            )
+            assertFalse(CredentialResilienceBridge.canPersistCredentials(f.prefs))
+            assertEquals(
+                "the old refresh token must still be on the simulated disk",
+                OldAccountState.REFRESH_TOKEN,
+                f.fake.peekString(AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN)
+            )
+            assertFalse(
+                "a recorded parked-session marker must not emit the failure diagnostic, got $recentNonFatals",
+                recentNonFatals.any { it.contains("[config_backup_sign_out_wipe_record]") }
+            )
+
+            f.fake.removeFailure = null
+            assertNull(
+                "after the disk recovers, the parked refresh-removal replay must clear the token",
+                f.prefs.oneDriveRefreshToken
+            )
+            assertFalse(
+                "the drained sign-out replay must withdraw the armed marker",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+            )
+            assertFalse(
+                "the drained sign-out replay must clear the in-process marker flag",
+                CredentialResilienceBridge.pendingImportRollbackWipeFlag(f.prefs)
+            )
+            assertTrue(
+                "the drained sign-out replay must reopen the store for a later import",
+                CredentialResilienceBridge.canPersistCredentials(f.prefs)
+            )
+            assertTrue(
+                "every credential write must be persisted after the replay",
+                CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+            )
+            assertNull(f.fake.peekString(AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN))
+        } finally {
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
     }
 
     @Test

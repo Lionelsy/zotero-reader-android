@@ -888,12 +888,15 @@ object ConfigBackupManager {
         }
 
         // A restored credential write that is still parked may replay the new value after a
-        // restart. Record the existing durable container-wipe marker so the next launch destroys
-        // the new container before opening anything; stores no credential key or value. Once every
-        // parked write is the restored old snapshot value (Phase 1a discarded every forward parked
-        // write), a successful replay in this process makes the marker unnecessary, so it is
-        // withdrawn when the store drains; a write that could not be discarded may still carry a
-        // forward value and keeps the marker and the fail-closed block in place.
+        // restart. Record the existing durable container-wipe marker so that, when the durable
+        // record succeeds, the next launch destroys the new container before opening anything;
+        // stores no credential key or value. Once every parked write is the restored old snapshot
+        // value (Phase 1a discarded every forward parked write), a successful replay in this process
+        // makes the marker unnecessary, so it is withdrawn when the store drains; a write that
+        // could not be discarded may still carry a forward value and keeps the marker and the
+        // fail-closed block in place. If the record itself cannot be written (or the process ends
+        // before it is written), only this process stays blocked and the next launch is not
+        // guaranteed to destroy the container.
         if (touched.any { prefs.credentialWriteState(it) == CredentialWriteState.PARKED }) {
             val recorded = runCatching {
                 prefs.recordPendingImportRollbackWipe(armAutoClear = unremovableParked.isEmpty())
@@ -1083,11 +1086,14 @@ internal class ConfigBackupImportEffects(
      */
     val restoreReadingProgress: suspend () -> ReadingProgressRestoreReport,
     /**
-     * Called when the sign-out before an import left credential removals parked and the import
-     * stops at CP-S1b. Records the durable pending-container-wipe marker so a process that ends
-     * before the parked removals replay destroys the container (and the old OneDrive session with
-     * it) on the next launch instead of reading that session back; returns whether the durable
-     * record was written. Defaults to a no-op success for isolated step tests.
+     * Called when the sign-out before an import left OneDrive session removals parked and the
+     * import stops at CP-S1b, or when the sign-out is cancelled after such a park. The production
+     * wiring calls it only while the preferences have parked OneDrive session removals (tokens or
+     * account identity) and returns true without recording for a healthy cancellation or a
+     * bookkeeping-only park. Records the durable pending-container-wipe marker so a process that ends before the
+     * parked removals replay destroys the container (and the old OneDrive session with it) on the
+     * next launch instead of reading that session back; returns whether the durable record was
+     * written. Defaults to a no-op success for isolated step tests.
      */
     val recordPendingImportRollbackWipe: () -> Boolean = { true }
 )
@@ -1169,15 +1175,20 @@ internal class ConfigBackupImportStep(
             try {
                 effects.signOutOneDrive()
             } catch (ce: CancellationException) {
-                // Cancelling a sign-out can still leave its credential removals parked in memory;
-                // a later launch would read the old session back unless the marker is recorded.
+                // Cancelling a sign-out can still leave its session removals parked in memory; a
+                // later launch would read the old session back unless the marker is recorded. The
+                // production effect records only when session credentials are parked, so a healthy
+                // cancellation or a bookkeeping-only park leaves the container alone.
                 if (!canPersist()) recordSignOutWipeMarker()
                 throw ce
             }
             // CP-S1b: signing out may have forced the store into memory-only fallback, or left the
             // removal of the old session parked. When it is not persistable now, record the durable
-            // container-wipe marker so a process that ends before the parked removal replays cannot
-            // read the old OneDrive session back on the next launch.
+            // container-wipe marker so that, when that durable record succeeds, a process that ends
+            // before the parked removal replays destroys the container on the next launch instead
+            // of reading the old OneDrive session back; if the record cannot be written (or the
+            // process ends before it is written), only this process stays blocked and the old
+            // session may come back on a later launch.
             if (!canPersist()) {
                 recordSignOutWipeMarker()
                 throw ConfigBackupException(storageLostText(cleared))

@@ -508,7 +508,14 @@ internal class ResilientSecretStore(
      * finish before it. A master key that survived means a container of an earlier launch may
      * still be on disk and readable; a record the disk refused means no launch retries by itself.
      */
-    private val unfinishedDestruction: ContainerDestruction? = null
+    private val unfinishedDestruction: ContainerDestruction? = null,
+    /**
+     * Whether a complete clear-all on this store also covers the active new container. False only
+     * for a launch that fell back to memory to finish a legacy container wipe, where clear-all
+     * destroys the legacy container but never reaches the new one: such a launch must not withdraw
+     * the import wipe marker that still tells the next launch to destroy the new container.
+     */
+    private val clearAllCoversActiveContainer: Boolean = true
 ) : SecretStore, BatchSecretReader {
 
     private val memoryFallback = InMemorySecretStore(delegate.strings)
@@ -730,6 +737,15 @@ internal class ResilientSecretStore(
     /** True once the store gave up on the disk for this process (runtime downgrade). */
     internal val hasDegradedFallback: Boolean
         get() = fallbackActive
+
+    /** False only when a complete clear-all cannot touch the active new container on this launch. */
+    internal val isActiveContainerCoveredByClearAll: Boolean
+        get() = clearAllCoversActiveContainer
+
+    /** True while any of [keys] has a parked write or removal waiting for the disk. */
+    internal fun hasParkedWritesAmong(keys: Collection<String>): Boolean = synchronized(lock) {
+        keys.any { pending.containsKey(it) }
+    }
 
     /** Write-time predicate: no transient error, nothing parked, not downgraded. Lock-free. */
     internal fun canPersistWritesNow(): Boolean =
@@ -1678,6 +1694,15 @@ class AppPreferences internal constructor(
         get() = (activeSecretStore as? ResilientSecretStore)?.hasDegradedFallback ?: false
 
     /**
+     * True while a credential that makes up the OneDrive session (tokens or account identity) is
+     * parked. Bookkeeping removals such as the sign-in attempt timestamp or PKCE state are not
+     * included: losing them with the process cannot bring the old session back.
+     */
+    internal val hasParkedOneDriveSessionWrites: Boolean
+        get() = (activeSecretStore as? ResilientSecretStore)
+            ?.hasParkedWritesAmong(ONEDRIVE_SESSION_SECRET_KEYS) ?: false
+
+    /**
      * Write-time predicate: lock-free and safe on the main thread, built from volatile fields only.
      * False for an init-failed launch, a non-persistent store, a runtime downgrade, a parked write,
      * a recorded transient error, or a pending import wipe marker this process has not withdrawn.
@@ -1719,8 +1744,9 @@ class AppPreferences internal constructor(
      *
      * While the marker is in effect [canPersistCredentials] stays false until it is withdrawn by a
      * successful replay of every parked write (only when [armAutoClear] was requested for restored
-     * old values) or by the next launch. Sets the in-process flag even when the durable write
-     * failed, so an unrecorded marker cannot let another import report success.
+     * old values), by a complete successful clear-all, or by the next launch. Sets the in-process
+     * flag even when the durable write failed, so an unrecorded marker cannot let another import
+     * report success.
      */
     internal fun recordPendingImportRollbackWipe(): Boolean =
         recordPendingImportRollbackWipe(armAutoClear = false)
@@ -1736,7 +1762,9 @@ class AppPreferences internal constructor(
             // visible to it; in that case its callback saw the flag false and skipped the marker.
             // A downgrade clears pending too, but that is not a safe replay drain: keep the marker.
             if (recorded && armAutoClear && !hasParkedSecretWrites && !hasDegradedSecretFallback) {
-                withdrawPendingImportRollbackWipeLocked()
+                // The condition above just proved the store healthy; a downgrade that starts
+                // after it is caught by the post-write re-check inside the safe withdrawal.
+                withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore = false)
             }
         }
         return recorded
@@ -1766,6 +1794,25 @@ class AppPreferences internal constructor(
     }
 
     /**
+     * Withdraws the marker after a safe drain or a complete clear-all, then re-checks whether a
+     * concurrent downgrade took over while the false write was in flight. A downgrade records its
+     * own wipe record and may have left it behind when destruction failed; our false must not
+     * erase that record, so the marker is written back and the in-process block stays fail-closed.
+     */
+    private fun withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore: Boolean): Boolean {
+        val cleared = withdrawPendingImportRollbackWipeLocked()
+        if (cleared && !degradedBefore && hasDegradedSecretFallback) {
+            runCatching {
+                generalStore.putBooleanDurable(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
+            }
+            pendingImportRollbackWipe = true
+            pendingImportRollbackWipeAutoClear = false
+            return false
+        }
+        return cleared
+    }
+
+    /**
      * A complete clear-all wiped every credential and the container: a pending import marker has
      * no basis left. Withdraw it durably (or, if the record cannot be cleared, keep the fail-closed
      * in-process block so another import cannot write into a container the next launch destroys).
@@ -1776,7 +1823,11 @@ class AppPreferences internal constructor(
                 generalStore.getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false)
             }.getOrDefault(false)
             if (!markerPresent) return
-            if (!withdrawPendingImportRollbackWipeLocked()) {
+            // A store that was already degraded before this clear-all may still withdraw: the
+            // caller only gets here when the wipe proved the container and memory gone. A store
+            // that degrades while the false write is in flight is caught by the re-check.
+            val degradedBefore = hasDegradedSecretFallback
+            if (!withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore)) {
                 pendingImportRollbackWipe = true
                 pendingImportRollbackWipeAutoClear = false
             }
@@ -2494,7 +2545,9 @@ class AppPreferences internal constructor(
             // Leftover key of a removed feature; clear-all drops it as well.
             LEGACY_KEY_SCREEN_PROTECTION_ENABLED
         )
-        if (wipeResult.memoryCleared && wipeResult.diskCleared) {
+        val activeStoreCoversClearAll =
+            (activeSecretStore as? ResilientSecretStore)?.isActiveContainerCoveredByClearAll ?: true
+        if (wipeResult.memoryCleared && wipeResult.diskCleared && activeStoreCoversClearAll) {
             withdrawPendingImportRollbackWipeAfterSuccessfulWipe()
         }
         lastSecretWipeResult = wipeResult
@@ -2919,6 +2972,18 @@ class AppPreferences internal constructor(
             SECRET_ONEDRIVE_PKCE_VERIFIER,
             SECRET_ONEDRIVE_OAUTH_STATE,
             SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+            SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+        )
+
+        /**
+         * Secret keys whose parked removal means the old OneDrive session could come back: the
+         * tokens and account identity, the same four the user's own sign-out removes as
+         * credentials. Expiry, PKCE and the sign-in attempt timestamp are bookkeeping.
+         */
+        internal val ONEDRIVE_SESSION_SECRET_KEYS = setOf(
+            SECRET_ONEDRIVE_ACCESS_TOKEN,
+            SECRET_ONEDRIVE_REFRESH_TOKEN,
             SECRET_ONEDRIVE_ACCOUNT_EMAIL,
             SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
         )

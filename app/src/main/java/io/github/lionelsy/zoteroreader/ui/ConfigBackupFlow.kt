@@ -114,10 +114,12 @@ internal class ConfigBackupImportFlow(
                     }
                 },
                 recordPendingImportRollbackWipe = {
-                    if (prefs.hasParkedSecretWrites) {
-                        // Only the removals parked by this import's sign-out remain: replaying them
-                        // removes the old session for good, so a successful drain can withdraw the
-                        // marker and reopen the store for a later import.
+                    if (prefs.hasParkedOneDriveSessionWrites) {
+                        // Only the session removals parked by this import's sign-out remain: replaying
+                        // them removes the old session for good, so a successful drain can withdraw
+                        // the marker and reopen the store for a later import. Bookkeeping removals
+                        // (the sign-in attempt timestamp, PKCE state) cannot bring the session back
+                        // and must not trigger destroying the container.
                         prefs.recordPendingImportRollbackWipe(armAutoClear = true)
                     } else {
                         true

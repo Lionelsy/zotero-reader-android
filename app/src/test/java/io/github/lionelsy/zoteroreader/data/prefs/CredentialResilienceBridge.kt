@@ -510,6 +510,56 @@ internal object CredentialResilienceBridge {
      * ordinary. C20 uses this to make a parked credential write impossible to discard.
      */
     fun makeParkedWriteUnremovable(prefs: AppPreferences, key: String) {
+        replacePending(prefs, UnremovablePending(key))
+    }
+
+    /**
+     * Replaces pending with a map whose remove(key) really drops the parked op, runs [onDrained]
+     * (simulating a concurrent replay that landed the value on disk) and still returns null, so
+     * the caller sees NOT_PARKED exactly as it does after a concurrent drain.
+     */
+    fun makeParkedWriteConcurrentlyDrained(
+        prefs: AppPreferences,
+        key: String,
+        onDrained: () -> Unit
+    ) {
+        replacePending(prefs, DrainingPending(key, onDrained))
+    }
+
+    /**
+     * Replaces pending with a map whose first [nullRemoves] remove(key) calls return null while
+     * keeping the op parked; the following call removes it normally and returns the op, so a
+     * bounded discard retry loop succeeds only after the requested number of attempts.
+     */
+    fun makeParkedWriteRemovableAfterNullRemoves(
+        prefs: AppPreferences,
+        key: String,
+        nullRemoves: Int
+    ) {
+        replacePending(prefs, RetryRemovablePending(key, nullRemoves))
+    }
+
+    /** Replaces pending with a map that runs [onClear] before its entries are cleared. */
+    fun makePendingObserveClear(prefs: AppPreferences, onClear: () -> Unit) {
+        replacePending(prefs, ClearObservingPending(onClear))
+    }
+
+    /** True while the in-process import pending-wipe flag is set, read straight from the field. */
+    fun pendingImportRollbackWipeFlag(prefs: AppPreferences): Boolean {
+        val missing = "AppPreferences.pendingImportRollbackWipe is not implemented yet"
+        val field = readableField(AppPreferences::class.java, "pendingImportRollbackWipe", missing)
+        return try {
+            field.getBoolean(prefs)
+        } catch (error: Throwable) {
+            throw AssertionError("$missing (${error.javaClass.simpleName})")
+        }
+    }
+
+    /** ResilientSecretStore.hasDegradedFallback read straight from the wrapper. */
+    fun resilientHasDegradedFallback(prefs: AppPreferences): Boolean =
+        resilientStore(prefs).hasDegradedFallback
+
+    private fun replacePending(prefs: AppPreferences, replacement: LinkedHashMap<String, Any?>) {
         val missing = "ResilientSecretStore.pending is not implemented yet"
         val store = resilientStore(prefs)
         val field = readableField(ResilientSecretStore::class.java, "pending", missing)
@@ -518,7 +568,6 @@ internal object CredentialResilienceBridge {
         } catch (error: Throwable) {
             throw AssertionError(missing)
         }
-        val replacement = UnremovablePending(key)
         if (current is Map<*, *>) {
             for ((existingKey, existingValue) in current) {
                 if (existingKey is String) replacement[existingKey] = existingValue
@@ -537,5 +586,39 @@ internal object CredentialResilienceBridge {
 
         override fun containsKey(key: String): Boolean =
             key == stuckKey || super.containsKey(key)
+    }
+
+    private class DrainingPending(
+        private val drainedKey: String,
+        private val onDrained: () -> Unit
+    ) : LinkedHashMap<String, Any?>() {
+        override fun remove(key: String): Any? {
+            if (key != drainedKey) return super.remove(key)
+            val removed = super.remove(key)
+            if (removed != null) onDrained()
+            return null
+        }
+    }
+
+    private class RetryRemovablePending(
+        private val keyToRemove: String,
+        private var nullRemovesLeft: Int
+    ) : LinkedHashMap<String, Any?>() {
+        override fun remove(key: String): Any? {
+            if (key == keyToRemove && nullRemovesLeft > 0) {
+                nullRemovesLeft--
+                return null
+            }
+            return super.remove(key)
+        }
+    }
+
+    private class ClearObservingPending(
+        private val onClear: () -> Unit
+    ) : LinkedHashMap<String, Any?>() {
+        override fun clear() {
+            onClear()
+            super.clear()
+        }
     }
 }
