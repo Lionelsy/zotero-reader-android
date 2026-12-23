@@ -946,6 +946,16 @@ class AccountSwitchWiringContractTest {
             gate(false, false, ZoteroKeyValidationUiState.Validating("Verifying"), false)
         )
         assertEquals(
+            "a confirmed switch that is still running blocks the import with its own message",
+            strings[R.string.viewmodel_config_import_blocked_account_switch],
+            gate(
+                false,
+                false,
+                ZoteroKeyValidationUiState.Validating("Switching", accountSwitch = true),
+                false
+            )
+        )
+        assertEquals(
             strings[R.string.viewmodel_config_import_blocked_sign_in],
             gate(false, false, ZoteroKeyValidationUiState.Idle, true)
         )

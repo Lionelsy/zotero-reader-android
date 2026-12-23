@@ -899,8 +899,13 @@ sealed interface ZoteroKeyValidationUiState {
     /**
      * Work is in flight and the button is busy. [label] is what the button says: verifying a Key
      * and storing a confirmed account switch are both reported as what they actually are.
+     * [accountSwitch] is true only while a confirmed switch is waiting or storing its Key, so a
+     * reader that does not show [label] can still tell the two apart.
      */
-    data class Validating(val label: String) : ZoteroKeyValidationUiState
+    data class Validating(
+        val label: String,
+        val accountSwitch: Boolean = false
+    ) : ZoteroKeyValidationUiState
     /**
      * The Key is valid but belongs to another Zotero account than the configured one. Nothing has
      * been saved and the library is intact; [keyInfo] is held only until the user confirms the

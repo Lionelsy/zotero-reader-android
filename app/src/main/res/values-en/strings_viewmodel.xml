@@ -123,6 +123,7 @@
     <!-- Prerequisites for importing a configuration -->
     <string name="viewmodel_config_import_blocked_sync">A sync is in progress. Import a configuration after it finishes.</string>
     <string name="viewmodel_config_import_blocked_key_validation">Verifying the Zotero API key. Import a configuration after it finishes.</string>
+    <string name="viewmodel_config_import_blocked_account_switch">Switching Zotero accounts. Import a configuration after it finishes.</string>
     <string name="viewmodel_config_import_blocked_pending_switch">Confirm or cancel the Zotero API key change before importing a configuration.</string>
     <string name="viewmodel_config_import_blocked_sign_in">OneDrive sign-in is in progress. Finish or cancel it first.</string>
 

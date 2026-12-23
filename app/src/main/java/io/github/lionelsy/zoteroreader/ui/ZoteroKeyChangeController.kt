@@ -118,7 +118,8 @@ internal class ZoteroKeyChangeController(
             ?: return
         val answeredQuestion = switchQuestionsRaised
         val switching = ZoteroKeyValidationUiState.Validating(
-            strings[R.string.viewmodel_zotero_key_switching_account]
+            strings[R.string.viewmodel_zotero_key_switching_account],
+            accountSwitch = true
         )
         setState(switching)
         val startedEpoch = puttingBackOnFailure(pending, switching) {

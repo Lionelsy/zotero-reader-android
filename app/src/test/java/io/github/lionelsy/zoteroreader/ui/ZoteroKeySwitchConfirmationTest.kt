@@ -1229,6 +1229,11 @@ class ZoteroKeySwitchConfirmationTest {
                 strings[R.string.viewmodel_zotero_key_switching_account],
                 (state as ZoteroKeyValidationUiState.Validating).label
             )
+            assertTrue(
+                "the state must say that this is an account switch while it stops " +
+                    "the transfers; state=$state",
+                (state as ZoteroKeyValidationUiState.Validating).accountSwitch
+            )
             assertFalse(
                 "no cancel must be accepted while the confirmed switch stops the transfers; " +
                     "state=$keyValidationState",
@@ -1298,6 +1303,11 @@ class ZoteroKeySwitchConfirmationTest {
                     "state=$state",
                 strings[R.string.viewmodel_zotero_key_switching_account],
                 (state as ZoteroKeyValidationUiState.Validating).label
+            )
+            assertTrue(
+                "the state must say that this is an account switch while it stores " +
+                    "its Key; state=$state",
+                (state as ZoteroKeyValidationUiState.Validating).accountSwitch
             )
             assertFalse(
                 "no cancel must be accepted while the confirmed switch stores its Key; " +
@@ -2036,9 +2046,7 @@ class ZoteroKeySwitchConfirmationTest {
             val answer = startAnswer(controller, gatedFailure(waitGate, boom))
             try {
                 val atWait = keyValidationState
-                keyValidationState = ZoteroKeyValidationUiState.Validating(
-                    (atWait as ZoteroKeyValidationUiState.Validating).label
-                )
+                keyValidationState = (atWait as ZoteroKeyValidationUiState.Validating).copy()
                 assertSame(
                     "assigning an equal state must not replace the current one, so the " +
                         "controller can still recognise its own state by identity; " +
@@ -2273,5 +2281,67 @@ class ZoteroKeySwitchConfirmationTest {
             waitGate.complete(Unit)
             checkGate.complete(Unit)
         }
+    }
+
+    @Test
+    fun theWaitingAndTheStoringSwitchSayTheyAreAnAccountSwitch() = runBlocking {
+        val controller = newController()
+        controller.raiseBobQuestion()
+        val storeGate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        switchSaveGate = storeGate
+        switchSaveEntered = entered
+        val waitGate = CompletableDeferred<Unit>()
+        val answer = startAnswer(controller, gatedWait(waitGate))
+        try {
+            val atWait = keyValidationState
+            assertTrue(
+                "a confirmed switch that is waiting for the writers must say so by its state; " +
+                    "state=$atWait",
+                atWait is ZoteroKeyValidationUiState.Validating &&
+                    (atWait as ZoteroKeyValidationUiState.Validating).accountSwitch
+            )
+            waitGate.complete(Unit)
+            withTimeout(5_000L) { entered.await() }
+            val atStore = keyValidationState
+            assertTrue(
+                "a confirmed switch that is storing its Key must still say so by its state; " +
+                    "state=$atStore",
+                atStore is ZoteroKeyValidationUiState.Validating &&
+                    (atStore as ZoteroKeyValidationUiState.Validating).accountSwitch
+            )
+            storeGate.complete(Unit)
+            withTimeout(5_000L) { answer.job.join() }
+            assertNull(
+                "the switch must finish normally; caught=${answer.caught}",
+                answer.caught
+            )
+            val done = keyValidationState
+            assertTrue(
+                "the switch must still end with its success; state=$done",
+                done is ZoteroKeyValidationUiState.Success
+            )
+        } finally {
+            waitGate.complete(Unit)
+            storeGate.complete(Unit)
+        }
+        // An ordinary validation is not an account switch, or every import would be told so.
+        val check = CompletableDeferred<Unit>()
+        verifyGate = check
+        verifyResult = Result.success(keyInfo("333", "carol"))
+        val validation = startValidation(controller, "KEY_CAROL")
+        val validating = keyValidationState
+        assertTrue(
+            "an ordinary validation must not say that it is an account switch; " +
+                "state=$validating",
+            validating is ZoteroKeyValidationUiState.Validating &&
+                !(validating as ZoteroKeyValidationUiState.Validating).accountSwitch
+        )
+        check.complete(Unit)
+        withTimeout(5_000L) { validation.job.join() }
+        assertNull(
+            "the ordinary validation must end normally; caught=${validation.caught}",
+            validation.caught
+        )
     }
 }
