@@ -181,7 +181,8 @@ internal class PersistentFakeSecretStore(
  * `putBoolean:<key>=<value>` and `removeKeys:<k1>,<k2>`; only writes that were applied are logged.
  * [putBooleanDurable] keeps the interface default, which delegates to [putBoolean], so a durable
  * record such as `PendingContainerWipe.NEW_CONTAINER_WIPE_KEY` lands in [booleanWrites] and
- * [writeLog] like any other boolean write.
+ * [writeLog] like any other boolean write. [durableBooleanResult] can intercept that durable call
+ * before the default runs, to simulate a disk that refuses or throws on the record write.
  */
 internal class TestGeneralPrefsStore(
     private val base: InMemoryGeneralPrefsStore = InMemoryGeneralPrefsStore(),
@@ -190,7 +191,8 @@ internal class TestGeneralPrefsStore(
     private val failOnPutBooleanValues: Set<Boolean> = emptySet(),
     private val afterPutString: ((key: String, value: String?) -> Unit)? = null,
     private val afterPutLong: ((key: String, value: Long) -> Unit)? = null,
-    private val afterPutBoolean: ((key: String, value: Boolean) -> Unit)? = null
+    private val afterPutBoolean: ((key: String, value: Boolean) -> Unit)? = null,
+    private val durableBooleanResult: ((key: String, value: Boolean) -> Boolean?)? = null
 ) : GeneralPrefsStore {
 
     val stringWrites: MutableList<Pair<String, String?>> = mutableListOf()
@@ -233,6 +235,11 @@ internal class TestGeneralPrefsStore(
         booleanWrites.add(key to value)
         writeLog.add("putBoolean:$key=$value")
         afterPutBoolean?.invoke(key, value)
+    }
+
+    override fun putBooleanDurable(key: String, value: Boolean): Boolean {
+        durableBooleanResult?.invoke(key, value)?.let { return it }
+        return super.putBooleanDurable(key, value)
     }
 
     override fun removeKeys(vararg keys: String) {

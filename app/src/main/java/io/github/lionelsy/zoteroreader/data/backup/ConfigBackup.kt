@@ -568,10 +568,13 @@ object ConfigBackupManager {
                 if (!prefs.allCredentialWritesPersisted) {
                     throw ConfigBackupStorageLostException(lostMessage)
                 }
-            } else if (oneDrive != null && prefs.oneDriveRefreshToken.isNullOrBlank()) {
+            } else if (oneDrive != null && snap.oneDriveRefreshToken.isNullOrBlank()) {
                 // CP-O1': a signed-out backup can still carry the Azure app ID/path. Only apply it
                 // when there is no live session: changing the Client ID under an existing refresh
-                // token would pair credentials issued by another Azure application.
+                // token would pair credentials issued by another Azure application. The decision
+                // reads the strict snapshot taken before any write, never the live getter: a
+                // transient read failure there returns null and would misread a live session as
+                // signed out while the post-write predicate ignores transient errors.
                 if (!prefs.allCredentialWritesPersisted) {
                     throw ConfigBackupStorageLostException(lostMessage)
                 }
@@ -746,6 +749,7 @@ object ConfigBackupManager {
 
         val touched = CREDENTIAL_ROLLBACK_ORDER.filter { it in journal.credentialKeys }
         val discarded = mutableSetOf<String>()
+        val unremovableParked = mutableSetOf<String>()
 
         // Phase 1a: discard every parked write first, so a later restore setter's replay cannot
         // push another touched key's parked removal or new value onto the disk. Discarding only
@@ -760,6 +764,7 @@ object ConfigBackupManager {
                         break
                     }
                 }
+                if (key !in discarded) unremovableParked += key
             }
         }
 
@@ -846,12 +851,44 @@ object ConfigBackupManager {
             step("restore:identity#3") { prefs.zoteroUserId = snap.zoteroUserId }
         }
 
+        // A restore setter publishes a snapshot, whose replay can hit a confirmed-corrupt store and
+        // degrade it after the first clear decision above; that replay also moves the parked
+        // restored value into the memory fallback. Reconcile once more after every setter: clear
+        // the touched credentials from the memory fallback and drop the old scope, which must not
+        // claim verified access once the old tokens are gone.
+        val degradedAfterRestore = degraded || isDegradedNow(prefs, touched)
+        if (degradedAfterRestore) {
+            // The unified clear above already ran when the store was degraded before any setter;
+            // only a degradation that happened during the restores can have moved a parked old
+            // value into the memory fallback after that first clear.
+            if (!degraded) {
+                touched.forEachIndexed { index, key ->
+                    step("clear:credential#${index + 1}") {
+                        clearMemoryCredential(prefs, key)
+                    }
+                }
+            }
+            if (
+                OneDriveGeneralField.SCOPE_STATUS in journal.oneDriveGeneral &&
+                prefs.oneDriveScopeStatus != OneDriveScopeStatus.UNVERIFIED
+            ) {
+                step("degrade:oneDriveGeneral#3") {
+                    prefs.oneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED
+                }
+            }
+        }
+
         // A restored credential write that is still parked may replay the new value after a
         // restart. Record the existing durable container-wipe marker so the next launch destroys
-        // the new container before opening anything; stores no credential key or value.
+        // the new container before opening anything; stores no credential key or value. Once every
+        // parked write is the restored old snapshot value (Phase 1a discarded every forward parked
+        // write), a successful replay in this process makes the marker unnecessary, so it is
+        // withdrawn when the store drains; a write that could not be discarded may still carry a
+        // forward value and keeps the marker and the fail-closed block in place.
         if (touched.any { prefs.credentialWriteState(it) == CredentialWriteState.PARKED }) {
-            val recorded = runCatching { prefs.recordPendingImportRollbackWipe() }
-                .getOrDefault(false)
+            val recorded = runCatching {
+                prefs.recordPendingImportRollbackWipe(armAutoClear = unremovableParked.isEmpty())
+            }.getOrDefault(false)
             if (!recorded) {
                 val error = IllegalStateException(PENDING_WIPE_RECORD_MESSAGE)
                 failures += error
@@ -1035,7 +1072,15 @@ internal class ConfigBackupImportEffects(
      * previous account's data was cleared on a switch, so the staging it writes is not deleted with
      * that library. Its own failures are reported and never fail the import.
      */
-    val restoreReadingProgress: suspend () -> ReadingProgressRestoreReport
+    val restoreReadingProgress: suspend () -> ReadingProgressRestoreReport,
+    /**
+     * Called when the sign-out before an import left credential removals parked and the import
+     * stops at CP-S1b. Records the durable pending-container-wipe marker so a process that ends
+     * before the parked removals replay destroys the container (and the old OneDrive session with
+     * it) on the next launch instead of reading that session back; returns whether the durable
+     * record was written. Defaults to a no-op success for isolated step tests.
+     */
+    val recordPendingImportRollbackWipe: () -> Boolean = { true }
 )
 
 /**
@@ -1113,8 +1158,21 @@ internal class ConfigBackupImportStep(
         }
         val report = if (live.restoresOneDrive) {
             effects.signOutOneDrive()
-            // CP-S1b: signing out may have forced the store into memory-only fallback.
-            if (!canPersist()) throw ConfigBackupException(storageLostText(cleared))
+            // CP-S1b: signing out may have forced the store into memory-only fallback, or left the
+            // removal of the old session parked. When it is not persistable now, record the durable
+            // container-wipe marker so a process that ends before the parked removal replays cannot
+            // read the old OneDrive session back on the next launch.
+            if (!canPersist()) {
+                val recorded = runCatching { effects.recordPendingImportRollbackWipe() }
+                    .getOrDefault(false)
+                if (!recorded) {
+                    SafeCrashRecorder.recordNonFatal(
+                        "config_backup_sign_out_wipe_record",
+                        IllegalStateException(SIGN_OUT_WIPE_RECORD_MESSAGE)
+                    )
+                }
+                throw ConfigBackupException(storageLostText(cleared))
+            }
             val written = try {
                 effects.adoptRestoredOneDriveSession(effects.writeConfiguration)
             } catch (e: ConfigBackupStorageLostException) {
@@ -1160,6 +1218,11 @@ internal class ConfigBackupImportStep(
                 readingProgress = progress
             )
         )
+    }
+
+    private companion object {
+        const val SIGN_OUT_WIPE_RECORD_MESSAGE =
+            "config backup import: pending container wipe record was not written"
     }
 }
 

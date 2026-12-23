@@ -475,7 +475,9 @@ interface OneDriveAuthService {
      *
      * Every other way a session ends goes through [signOut] instead: a token that expired or was
      * revoked, a changed application ID, clearing all data, an imported configuration. None of them
-     * is worth the Zotero Key, and none of them is a deletion the user asked for.
+     * is worth the Zotero Key, and none of them is a deletion the user asked for. An imported
+     * configuration whose sign-out removal cannot be persisted records the durable
+     * pending-container-wipe marker instead, so a later launch cannot restore the old session.
      */
     suspend fun signOutForGood(): OneDriveSignOut {
         signOut()

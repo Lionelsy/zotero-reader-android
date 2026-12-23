@@ -112,6 +112,16 @@ internal class ConfigBackupImportFlow(
                         // The preferences are already written; the sidebar must show the union.
                         onGroupsApplied(collapsed, pinned)
                     }
+                },
+                recordPendingImportRollbackWipe = {
+                    if (prefs.hasParkedSecretWrites) {
+                        // Only the removals parked by this import's sign-out remain: replaying them
+                        // removes the old session for good, so a successful drain can withdraw the
+                        // marker and reopen the store for a later import.
+                        prefs.recordPendingImportRollbackWipe(armAutoClear = true)
+                    } else {
+                        true
+                    }
                 }
             ),
             strings = strings,

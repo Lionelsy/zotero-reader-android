@@ -4,7 +4,13 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
+import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.PendingContainerWipe
+import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
+import io.github.lionelsy.zoteroreader.data.prefs.TestGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.persistentPrefs
 import io.github.lionelsy.zoteroreader.ui.ConfigBackupImportFlow
+import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -490,7 +496,14 @@ class ConfigBackupImportStepGateTest {
     fun flow_whenStorageDegradesInsideAdoptAfterTheWrite_throwsAtCpS2WithoutProgress() {
         val f = OldStateFixture(strings)
         val events = mutableListOf<String>()
-        val payload = fullBackup(zotero = sameAccountZotero())
+        val store = TestProgressStore()
+        store.items["ITEM1"] = ReadingProgressItemRow("ITEM1", isRead = false, lastReadAt = 0L)
+        val payload = fullBackup(
+            zotero = sameAccountZotero(),
+            progress = ReadingProgressConfigBackup(
+                items = listOf(ReadingProgressItem("ITEM1", r = true, t = 1_000L))
+            )
+        )
         val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
         val auth = FakeOneDriveAuthService(events)
         auth.afterRestore = {
@@ -501,7 +514,9 @@ class ConfigBackupImportStepGateTest {
         val flow = backupImportFlow(
             prefs = f.prefs,
             auth = auth,
-            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            restore = progressRestore(pendingProgressFile(), f.prefs, store) { _, _ ->
+                events += "groups-published"
+            },
             strings = strings
         )
 
@@ -524,6 +539,14 @@ class ConfigBackupImportStepGateTest {
             events
         )
         assertFalse(
+            "the real writer gate must stop before the progress row is written",
+            store.items["ITEM1"]?.isRead == true
+        )
+        assertTrue(
+            "the progress restore must not write the imported item",
+            store.itemWrites.isEmpty()
+        )
+        assertFalse(
             "the degraded store cannot persist writes",
             CredentialResilienceBridge.canPersistCredentials(f.prefs)
         )
@@ -531,6 +554,8 @@ class ConfigBackupImportStepGateTest {
             "the degraded store has not persisted its writes",
             CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
         )
+        assertEquals(OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals(OldAccountState.USERNAME, f.prefs.zoteroUsername)
     }
 
     @Test
@@ -783,5 +808,192 @@ class ConfigBackupImportStepGateTest {
         )
         f.fake.getFailure = null
         assertEquals("the written Zotero Key must be readable after recovery", "KEY_BOB", f.prefs.zoteroApiKey)
+    }
+
+    @Test
+    fun flow_signOutThatOnlyParksRemoval_recordsWipeMarkerAndReplayWithdrawsIt() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings,
+            signOutOneDrive = {
+                events += "sign-out-onedrive"
+                f.fake.removeFailure = { keys ->
+                    if (keys.any { it == AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN }) {
+                        IOException("disk busy")
+                    } else {
+                        null
+                    }
+                }
+                // The production signOut() path: endSessionLocked -> clearOneDriveSession -> removeKeys.
+                f.prefs.clearOneDriveSession()
+            }
+        )
+
+        val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+
+        assertNotNull("a sign-out whose removal stays parked must fail the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals("CP-S1b must use the storage-lost text", lostText(), error.message)
+        assertFalse(
+            "CP-S1b throws a plain ConfigBackupException, not a storage-lost one",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals(
+            "CP-S1b must stop after the sign-out and before adopt or write",
+            listOf("sign-out-onedrive"),
+            events
+        )
+        assertEquals("the old user id must be untouched", OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals("the old username must be untouched", OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertEquals("the old Zotero Key must be untouched", OldAccountState.API_KEY, f.prefs.zoteroApiKey)
+        assertTrue("a parked sign-out must not degrade the store", f.prefs.isSecureStorageAvailable)
+        assertEquals(
+            "the sign-out removal must stay parked",
+            "PARKED",
+            CredentialResilienceBridge.credentialWriteState(
+                f.prefs,
+                AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN
+            )
+        )
+        assertEquals(
+            "the old refresh token must still be on the simulated disk",
+            OldAccountState.REFRESH_TOKEN,
+            f.fake.peekString(AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN)
+        )
+        assertTrue(
+            "the parked sign-out must record the pending container wipe marker",
+            CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+        )
+        assertFalse(
+            "the store must not persist writes while the sign-out stays parked",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertFalse(
+            "the pending removal must not be reported as persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+
+        f.fake.removeFailure = null
+        assertNull(
+            "after the disk recovers, reading the refresh token must replay the removal",
+            f.prefs.oneDriveRefreshToken
+        )
+        assertNull(
+            "the old refresh token must be gone from the simulated disk",
+            f.fake.peekString(AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN)
+        )
+        assertNull(
+            "the old email must be gone from the simulated disk",
+            f.fake.peekString(AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL)
+        )
+        assertFalse(
+            "a successful replay of the removals must withdraw the pending wipe marker",
+            CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+        )
+        assertTrue(
+            "the store must be persistable again after the removal replayed",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertTrue(
+            "every removal must be persisted after replay",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+    }
+
+    @Test
+    fun flow_signOutParkedWhenWipeRecordCannotBeWritten_reportsStorageLostAndKeepsStoreBlocked() {
+        val base = InMemoryGeneralPrefsStore()
+        val fake = PersistentFakeSecretStore(strings)
+        seedOldState(fake, base)
+        val general = TestGeneralPrefsStore(
+            base = base,
+            durableBooleanResult = { key, value ->
+                if (key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && value) false else null
+            }
+        )
+        val prefs = persistentPrefs(strings, fake, general)
+        fake.clearLogs()
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(prefs.zoteroUserId, prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), prefs, TestProgressStore()),
+            strings = strings,
+            signOutOneDrive = {
+                events += "sign-out-onedrive"
+                fake.removeFailure = { keys ->
+                    if (keys.any { it == AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN }) {
+                        IOException("disk busy")
+                    } else {
+                        null
+                    }
+                }
+                prefs.clearOneDriveSession()
+            }
+        )
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        try {
+            val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+            val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+
+            assertNotNull("a sign-out whose wipe record cannot be written must fail the import: $e", e)
+            val error = e!!
+            assertTrue(
+                "the rejection must be a ConfigBackupException, got ${error.javaClass.name}",
+                error is ConfigBackupException
+            )
+            assertEquals("CP-S1b must use the storage-lost text", lostText(), error.message)
+            assertFalse(
+                "CP-S1b throws a plain ConfigBackupException, not a storage-lost one",
+                CredentialResilienceBridge.isStorageLost(error)
+            )
+            assertEquals(
+                "CP-S1b must stop after the sign-out and before adopt or write",
+                listOf("sign-out-onedrive"),
+                events
+            )
+            assertEquals("the old user id must be untouched", OldAccountState.USER_ID, prefs.zoteroUserId)
+            assertEquals("the old username must be untouched", OldAccountState.USERNAME, prefs.zoteroUsername)
+            assertEquals(
+                "the old refresh token must still be on the simulated disk",
+                OldAccountState.REFRESH_TOKEN,
+                fake.peekString(AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN)
+            )
+            assertFalse(
+                "the durable marker must not be recorded when the durable write failed",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(prefs)
+            )
+            assertFalse(
+                "the store must stay blocked even after the durable record failed",
+                CredentialResilienceBridge.canPersistCredentials(prefs)
+            )
+            assertTrue(
+                "the record failure must be recorded under config_backup_sign_out_wipe_record with the fixed message, got $recentNonFatals",
+                recentNonFatals.any {
+                    it.contains("[config_backup_sign_out_wipe_record]") &&
+                        it.contains("config backup import: pending container wipe record was not written")
+                }
+            )
+            assertFalse(
+                "the sanitized record failure must not leak the old refresh token, got $recentNonFatals",
+                recentNonFatals.joinToString("\n").contains(OldAccountState.REFRESH_TOKEN)
+            )
+        } finally {
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
     }
 }
