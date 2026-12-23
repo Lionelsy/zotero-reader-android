@@ -1774,6 +1774,7 @@ class ConfigBackupCredentialGateTest {
     @Test
     fun recordPendingImportRollbackWipe_whenNoParkedWrites_immediatelyWithdrawsMarker() {
         val f = OldStateFixture(strings)
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
 
         val recorded = f.prefs.recordPendingImportRollbackWipe(armAutoClear = true)
 
@@ -1802,6 +1803,12 @@ class ConfigBackupCredentialGateTest {
             "the in-process marker flag must be cleared by the immediate withdrawal",
             CredentialResilienceBridge.pendingImportRollbackWipeFlag(f.prefs)
         )
+        val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+        assertTrue(
+            "a healthy immediate withdrawal must not emit the rewrite diagnostic, got $recentNonFatals",
+            recentNonFatals.none { it.contains("[config_backup_wipe_marker_rewrite_failed]") }
+        )
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
     }
 
     @Test
@@ -2028,7 +2035,7 @@ class ConfigBackupCredentialGateTest {
         val leafLock = AppPreferences::class.java
             .getDeclaredField("pendingImportRollbackWipeLock")
             .apply { isAccessible = true }
-            .get(prefs)
+            .get(prefs)!!
         val providerLockStates = mutableListOf<Boolean>()
         SafeCrashRecorder.clearRecentNonFatalsForTest()
         SafeCrashRecorder.setExtraSecretsProvider {
@@ -2416,6 +2423,7 @@ class ConfigBackupCredentialGateTest {
             val base = InMemoryGeneralPrefsStore()
             val fake = PersistentFakeSecretStore(strings)
             seedOldState(fake, base)
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
             var withdrawAttempted = false
             val general = TestGeneralPrefsStore(
                 base = base,
@@ -2442,6 +2450,11 @@ class ConfigBackupCredentialGateTest {
             assertTrue(
                 "[$label] a complete wipe must attempt to withdraw the durable-only marker",
                 withdrawAttempted
+            )
+            val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+            assertTrue(
+                "[$label] a withdrawal without a concurrent downgrade must not emit the rewrite diagnostic, got $recentNonFatals",
+                recentNonFatals.none { it.contains("[config_backup_wipe_marker_rewrite_failed]") }
             )
             if (durable == null) {
                 assertFalse(
@@ -2574,7 +2587,16 @@ class ConfigBackupCredentialGateTest {
             )
             prefs = persistentPrefs(strings, fake, general)
             base.putBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
+            val leafLock = AppPreferences::class.java
+                .getDeclaredField("pendingImportRollbackWipeLock")
+                .apply { isAccessible = true }
+                .get(prefs)!!
+            val providerLockStates = mutableListOf<Boolean>()
             SafeCrashRecorder.clearRecentNonFatalsForTest()
+            SafeCrashRecorder.setExtraSecretsProvider {
+                synchronized(providerLockStates) { providerLockStates.add(Thread.holdsLock(leafLock)) }
+                emptyList()
+            }
             try {
                 val result = prefs.clearAllSecrets()
 
@@ -2626,6 +2648,17 @@ class ConfigBackupCredentialGateTest {
                     "[$label] the degraded store must keep imports blocked",
                     CredentialResilienceBridge.canPersistCredentials(prefs)
                 )
+                val states = synchronized(providerLockStates) { providerLockStates.toList() }
+                if (!rewriteSucceeds) {
+                    assertTrue(
+                        "[$label] the secret provider must be consulted when the rewrite diagnostic is recorded",
+                        states.isNotEmpty()
+                    )
+                }
+                assertFalse(
+                    "[$label] rewrite diagnostics must be recorded outside pendingImportRollbackWipeLock, provider lock states: $states",
+                    states.any { it }
+                )
                 val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
                 if (rewriteSucceeds) {
                     assertTrue(
@@ -2646,6 +2679,7 @@ class ConfigBackupCredentialGateTest {
                     recentNonFatals.joinToString("\n")
                 )
             } finally {
+                SafeCrashRecorder.setExtraSecretsProvider(null)
                 SafeCrashRecorder.clearRecentNonFatalsForTest()
             }
         }
