@@ -44,6 +44,7 @@ import io.github.lionelsy.zoteroreader.sync.SharedPrefsClearAllPendingMarker
 import io.github.lionelsy.zoteroreader.sync.SyncController
 import io.github.lionelsy.zoteroreader.sync.SyncForegroundService
 import io.github.lionelsy.zoteroreader.sync.transfer.AutoSyncCoordinator
+import io.github.lionelsy.zoteroreader.sync.transfer.AutoSyncForegroundLifecycle
 import io.github.lionelsy.zoteroreader.sync.transfer.ForegroundWorkTracker
 import io.github.lionelsy.zoteroreader.sync.transfer.PdfTransferCoordinator
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferBatchState
@@ -190,55 +191,31 @@ class ZoteroOdApplication : Application(), AppDependencies {
         )
     }
 
-    private var startedActivityCount = 0
-    private var appInBackground = true
-    private var autoSyncArmed = false
-    private var pendingForegroundTrigger = false
+    private val autoSyncForegroundLifecycle = AutoSyncForegroundLifecycle(
+        onAppForegrounded = { autoSyncCoordinator.onAppForegrounded() },
+        cancelPendingAutoSync = { autoSyncCoordinator.cancelPending() }
+    )
 
     private val autoSyncLifecycleCallbacks = object : ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-        override fun onActivityStarted(activity: Activity) {
-            startedActivityCount++
-            if (startedActivityCount == 1 && appInBackground && !activity.isChangingConfigurations) {
-                appInBackground = false
-                triggerAutoSyncOnForeground()
-            }
-        }
+        override fun onActivityStarted(activity: Activity) =
+            autoSyncForegroundLifecycle.onActivityStarted(activity.isChangingConfigurations)
 
         override fun onActivityResumed(activity: Activity) = Unit
         override fun onActivityPaused(activity: Activity) = Unit
-        override fun onActivityStopped(activity: Activity) {
-            if (startedActivityCount > 0) startedActivityCount--
-            if (startedActivityCount == 0 && !appInBackground && !activity.isChangingConfigurations) {
-                appInBackground = true
-                pendingForegroundTrigger = false
-                autoSyncCoordinator.cancelPending()
-            }
-        }
+        override fun onActivityStopped(activity: Activity) =
+            autoSyncForegroundLifecycle.onActivityStopped(activity.isChangingConfigurations)
 
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
         override fun onActivityDestroyed(activity: Activity) = Unit
-    }
-
-    private fun triggerAutoSyncOnForeground() {
-        if (!autoSyncArmed) {
-            pendingForegroundTrigger = true
-            return
-        }
-        autoSyncCoordinator.onAppForegrounded()
     }
 
     /**
      * Called once the startup runtime and settings snapshot are ready; releases a deferred
      * first-foreground auto-sync trigger without ever touching Keystore on the constructor thread.
      */
-    internal fun onAppStartupReadyForAutoSync() {
-        autoSyncArmed = true
-        if (pendingForegroundTrigger && !appInBackground) {
-            pendingForegroundTrigger = false
-            autoSyncCoordinator.onAppForegrounded()
-        }
-    }
+    internal fun onAppStartupReadyForAutoSync() =
+        autoSyncForegroundLifecycle.onAppStartupReadyForAutoSync()
 
     /**
      * Application-scoped owner of the "clear all data" wipe (`sync/ClearAllDataController.kt`).
@@ -353,7 +330,10 @@ class ZoteroOdApplication : Application(), AppDependencies {
                     val previous = observedBatchStates[batch.id]
                     observedBatchStates[batch.id] = batch.state
                     val newlyTerminal = batch.isTerminal && previous != batch.state
-                    if (newlyTerminal && batch.shouldNotifyCompletion && appInBackground) {
+                    if (newlyTerminal &&
+                        batch.shouldNotifyCompletion &&
+                        autoSyncForegroundLifecycle.appInBackground
+                    ) {
                         SyncForegroundService.notifyBatchCompleted(
                             context = this@ZoteroOdApplication,
                             completed = batch.completedCount,
