@@ -211,7 +211,7 @@ class AccountSwitchWiringContractTest {
             // account captured with the dialog as the consent.
             events.clear()
             saveResult = Result.success(ZoteroKeySaveOutcome.Saved(bob, switchedAccount = true))
-            controller.confirmSwitch(pending, startedEpoch = 0L)
+            controller.confirmSwitch { 0L }
             assertEquals(
                 listOf("reset", "save:222:111", "saved:222:true"),
                 events

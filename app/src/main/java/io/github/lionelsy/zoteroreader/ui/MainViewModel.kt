@@ -5108,16 +5108,20 @@ class MainViewModel(
     /**
      * The user agreed to switch to the Zotero account the pending Key belongs to, after reading what
      * that deletes. The repository stores the Key and clears the previous account's local library;
-     * every pointer into that library is dropped here first, the way "clear all" drops them.
+     * the wait for other writers and transfers, the pointer reset and the store all run in
+     * [ZoteroKeyChangeController.confirmSwitch]. That call claims the pending question before
+     * it waits.
      *
      * The consent names the account the dialog showed as the one being replaced
      * ([ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation.currentUserId]). If another
      * account is configured by the time the repository decides, nothing is cleared and nothing is
-     * stored.
+     * stored. A tap with no pending question does nothing, and one the maintenance gate refuses
+     * leaves the question on screen.
      */
     fun confirmZoteroAccountSwitch() {
-        val pending = _zoteroKeyValidation.value
-            as? ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation ?: return
+        if (_zoteroKeyValidation.value !is ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation) {
+            return
+        }
         if (rejectWhileBusy()) return
         if (syncProgress.value.isRunning) {
             // The library cannot be cleared under a running sync; the confirmation is dropped so a
@@ -5136,31 +5140,33 @@ class MainViewModel(
                 )
                 return@launchClearableWriter
             }
-            // A confirmed account switch begins a new Zotero library generation only once the
-            // maintenance lease is actually held, so a refused switch leaves old callbacks intact.
-            zoteroAccountEpoch.incrementAndGet()
-            val startedEpoch = libraryEpoch()
             var token: TransferMaintenanceToken? = null
-            val currentJob = coroutineContext[Job]
             try {
-                // Stop ViewModel writers other than this key-save coroutine, then the app queue.
-                clearableWriters.stopAll(except = currentJob) { attachmentKey ->
-                    cancelOwnedDownloadOperation(
-                        files = oneDriveFiles,
-                        attachmentKey = attachmentKey,
-                        ownerJob = null
-                    )
-                }
-                if (coordinator != null) {
-                    token = coordinator.beginMaintenance(TransferMaintenanceReason.ACCOUNT_SWITCH)
-                    if (!coordinator.cancelAllAndAwait()) {
-                        SafeCrashRecorder.recordNonFatal(
-                            "account_switch_transfer_timeout",
-                            IllegalStateException("PDF transfers did not become idle")
+                keyChange.confirmSwitch {
+                    // A confirmed account switch begins a new Zotero library generation only once the
+                    // maintenance lease is actually held, so a refused switch leaves old callbacks intact.
+                    zoteroAccountEpoch.incrementAndGet()
+                    val startedEpoch = libraryEpoch()
+                    val currentJob = coroutineContext[Job]
+                    // Stop ViewModel writers other than this key-save coroutine, then the app queue.
+                    clearableWriters.stopAll(except = currentJob) { attachmentKey ->
+                        cancelOwnedDownloadOperation(
+                            files = oneDriveFiles,
+                            attachmentKey = attachmentKey,
+                            ownerJob = null
                         )
                     }
+                    if (coordinator != null) {
+                        token = coordinator.beginMaintenance(TransferMaintenanceReason.ACCOUNT_SWITCH)
+                        if (!coordinator.cancelAllAndAwait()) {
+                            SafeCrashRecorder.recordNonFatal(
+                                "account_switch_transfer_timeout",
+                                IllegalStateException("PDF transfers did not become idle")
+                            )
+                        }
+                    }
+                    startedEpoch
                 }
-                keyChange.confirmSwitch(pending, startedEpoch)
             } finally {
                 token?.close()
                 lease?.close()
@@ -5171,7 +5177,8 @@ class MainViewModel(
     /**
      * The user backed out of an account switch. The new Key was never stored, so dropping the
      * pending state is all it takes: the previous Key, its account and the local data stay as they
-     * were.
+     * were. Once the switch is confirmed the question is already off screen and no cancel entry is
+     * left, so this does nothing.
      */
     fun cancelZoteroAccountSwitch() {
         if (keyChange.cancelSwitch()) {
