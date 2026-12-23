@@ -383,4 +383,57 @@ class TranslationBatchPlanTest {
         assertEquals(1, plan.optionSummary.maxFilesPerPaper)
         assertEquals(TranslationDownloadScope.ALL_PDFS, plan.optionSummary.scope)
     }
+
+    @Test
+    fun aDottedCapitalIInTheNameDoesNotFailTheWholeBatchPlan() = runBlocking {
+        val cacheDir = tempFolder.newFolder("pdf_cache")
+        val dottedItem = item("ITEM0001")
+        val dottedMono = attachment("TRAN0001", "\u0130stanbul_mono.pdf", itemKey = "ITEM0001")
+        val healthyItem = item("ITEM0002")
+        val healthyMono = attachment("TRAN0002", "Paper_zh-CN_mono.pdf", itemKey = "ITEM0002")
+        val plan = manager(cacheDir).planTranslationBatch(
+            TranslationBatchRequest(
+                papers = listOf(
+                    TranslationPaperInput(dottedItem, listOf(dottedMono)),
+                    TranslationPaperInput(healthyItem, listOf(healthyMono))
+                ),
+                policy = TranslationSelectionPolicy()
+            ),
+            localOnly = false
+        ).getOrThrow()
+
+        assertEquals(
+            "a U+0130 file name must not abort planning for the whole batch",
+            listOf("TRAN0001", "TRAN0002"),
+            plan.downloadTargets.map { it.attachment.key }
+        )
+        val dottedTarget = plan.downloadTargets.first { it.attachment.key == "TRAN0001" }
+        assertEquals(
+            "the dotted-capital-I file is selected by its filename marker",
+            TranslationEvidence.FILENAME_MARKER,
+            dottedTarget.evidence
+        )
+        assertEquals(
+            "a name with U+0130 is formatted MONO",
+            TranslationFormat.MONO,
+            dottedTarget.format
+        )
+        assertEquals(
+            "the marker must be _mono from the original name, not a shifted slice",
+            "_mono",
+            dottedTarget.marker
+        )
+        val healthyTarget = plan.downloadTargets.first { it.attachment.key == "TRAN0002" }
+        assertEquals(
+            "the healthy paper stays selected by its filename marker",
+            TranslationEvidence.FILENAME_MARKER,
+            healthyTarget.evidence
+        )
+        assertEquals(
+            "Paper_zh-CN_mono.pdf is formatted MONO",
+            TranslationFormat.MONO,
+            healthyTarget.format
+        )
+        assertEquals("_zh-CN_mono", healthyTarget.marker)
+    }
 }
