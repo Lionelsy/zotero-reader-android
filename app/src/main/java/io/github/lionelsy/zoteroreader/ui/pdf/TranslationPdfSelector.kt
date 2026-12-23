@@ -374,11 +374,13 @@ object TranslationPdfSelector {
     }
 
     /**
-     * [name] with every character lower-cased on its own: one character of the result for every
-     * character of [name], whatever the letter. [String.lowercase] maps the whole string and can
-     * make it longer (İ, U+0130, becomes two characters), so an index found in its result does
-     * not address the name. `İ` lower-cases to plain `i` here; that is fine because this view is
-     * only used to find positions.
+     * [name] with each of its UTF-16 code units lower-cased on its own: every code unit of
+     * [name] gets one position in the result, so the result is the same length as [name]. Each
+     * code unit takes its simple lower-case mapping, so a letter outside the Basic Multilingual
+     * Plane, made of two surrogate code units that have no mapping of their own, stays as it is.
+     * [String.lowercase] maps the whole string and can make it longer (İ, U+0130, becomes two
+     * characters), so an index found in its result does not address the name. `İ` lower-cases to
+     * plain `i` here; that is fine because this view is only used to find positions.
      */
     private fun lowercaseEachCharacter(name: String): String {
         val folded = StringBuilder(name.length)

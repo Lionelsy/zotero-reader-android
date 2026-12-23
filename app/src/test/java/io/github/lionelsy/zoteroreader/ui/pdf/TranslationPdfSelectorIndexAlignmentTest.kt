@@ -18,7 +18,12 @@ import org.junit.Test
  * the inputs.
  *
  * The first eight tests fail on the buggy build (the first call throws or asserts the shifted
- * marker text); the remaining tests pin decisions that must hold before and after the fix.
+ * marker text); the next eight pin decisions that must hold before and after the fix.
+ *
+ * These tests run on the JVM only and depend on the runtime's Unicode lower-case mapping data:
+ * the claim that an input which does not throw is classified as it was before the fix is
+ * verified against that data and has not been verified on the Android runtime; the continuation
+ * and boundary tests appended at the end pin the fixed code's behaviour on that same data.
  */
 class TranslationPdfSelectorIndexAlignmentTest {
 
@@ -337,5 +342,135 @@ class TranslationPdfSelectorIndexAlignmentTest {
         assertClassification("AAA_mono\u03A3.pdf", TranslationFormat.UNSPECIFIED, null, hasDual = false, hasMono = false)
         assertClassification("AAA_mono_\u03A3.pdf", TranslationFormat.UNSPECIFIED, null, hasDual = false, hasMono = false)
         assertClassification("A\u03A3\u02BC_mono_v2.pdf", TranslationFormat.MONO, "_mono", hasDual = false, hasMono = true)
+    }
+
+    // Continuation search: a candidate rejected by a boundary does not end the scan. Before the
+    // fix the lower-cased index sat to the right of U+0130, so the first name below ran past the
+    // end of the original name when it reached the second dual.
+
+    @Test
+    fun theSearchContinuesPastARejectedDualInDualityAfterADottedCapitalI() {
+        // "Duality" is a word, not a marker: the dual at index 9 is followed by "i", which is not
+        // a boundary, so the scan must move on to the second dual at the end and return its own
+        // "_dual". Returning null after the first rejection would lose the DUAL classification.
+        assertClassification(
+            "\u0130stanbul_duality_dual.pdf",
+            TranslationFormat.DUAL,
+            "_dual",
+            hasDual = true,
+            hasMono = false
+        )
+    }
+
+    @Test
+    fun aDualInsideGradualIsRejectedByTheCharacterBeforeIt() {
+        // A control without U+0130: the dual inside "gradual" is preceded by "a", not a boundary,
+        // so it is rejected and the scan moves on to the final dual. This pins the continuation
+        // on a plain ASCII name as well as on the dotted-capital-I name above.
+        assertClassification(
+            "Paper-gradual_dual.pdf",
+            TranslationFormat.DUAL,
+            "_dual",
+            hasDual = true,
+            hasMono = false
+        )
+    }
+
+    @Test
+    fun aDualFollowedByASiblingDualIsAcceptedAtTheFirstHit() {
+        // The first dual is followed by the sibling token "_dual", which the sibling rule allows,
+        // so it is accepted at the first hit. Before the fix the shifted index cut "_ual_" out of
+        // the name; after it the marker text is the first dual's own "_dual".
+        assertClassification(
+            "\u0130stanbul_dual_dual.pdf",
+            TranslationFormat.DUAL,
+            "_dual",
+            hasDual = true,
+            hasMono = false
+        )
+    }
+
+    // Leading boundary and separator characters: a short marker may sit after a space, a tab,
+    // an opening parenthesis or a closing bracket, and only "_- \t" are copied into the marker
+    // text.
+
+    @Test
+    fun aSpaceBeforeAShortMarkerIsBothABoundaryAndTheSeparator() {
+        // A space is a boundary before the marker and also a separator copied into its text:
+        // "Paper mono" must classify as MONO with marker " mono". Dropping the space from either
+        // character set would turn this common name into UNSPECIFIED or "mono".
+        assertClassification(
+            "Paper mono.pdf",
+            TranslationFormat.MONO,
+            " mono",
+            hasDual = false,
+            hasMono = true
+        )
+    }
+
+    @Test
+    fun aTabBeforeAShortMarkerIsBothABoundaryAndTheSeparator() {
+        // U+0009 is treated like the space: it opens the boundary before the marker and becomes
+        // the leading separator of the returned marker "\tmono".
+        assertClassification(
+            "Paper\tmono.pdf",
+            TranslationFormat.MONO,
+            "\tmono",
+            hasDual = false,
+            hasMono = true
+        )
+    }
+
+    @Test
+    fun anOpeningParenthesisBeforeAShortMarkerIsABoundaryButNotASeparator() {
+        // An opening parenthesis is a valid boundary, so the mono marker is found, but it is not
+        // one of the separator characters carried into the marker: the result is "mono".
+        assertClassification(
+            "Paper(mono.pdf",
+            TranslationFormat.MONO,
+            "mono",
+            hasDual = false,
+            hasMono = true
+        )
+    }
+
+    @Test
+    fun aClosingSquareBracketBeforeAShortMarkerIsABoundaryButNotASeparator() {
+        // A closing square bracket is a valid boundary, and the preceding token is still "paper"
+        // (negation is checked after TAG_SEPARATOR trims the bracket), while the bracket itself
+        // is not kept: the marker is "mono".
+        assertClassification(
+            "[Paper]mono.pdf",
+            TranslationFormat.MONO,
+            "mono",
+            hasDual = false,
+            hasMono = true
+        )
+    }
+
+    @Test
+    fun aShortMarkerFollowedDirectlyByAParenthesisedCopyNumberIsAccepted() {
+        // "(1)" starts with a boundary character and matches the copy-number suffix even with no
+        // space in front of it, and the underscore before "mono" is kept: the marker is "_mono".
+        assertClassification(
+            "Paper_mono(1).pdf",
+            TranslationFormat.MONO,
+            "_mono",
+            hasDual = false,
+            hasMono = true
+        )
+    }
+
+    @Test
+    fun aSpaceSeparatorBeforeDualIsKeptWhenItIsFollowedByAParenthesisedCopyNumber() {
+        // The space before "dual" is both the boundary and the separator (" dual"), while the
+        // trailing " (1)" is accepted as a copy suffix even though it starts with a space.
+        assertClassification(
+            "Paper dual (1).pdf",
+            TranslationFormat.DUAL,
+            " dual",
+            hasDual = true,
+            hasMono = false
+        )
     }
 }
