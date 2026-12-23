@@ -1086,14 +1086,20 @@ internal class ConfigBackupImportEffects(
      */
     val restoreReadingProgress: suspend () -> ReadingProgressRestoreReport,
     /**
-     * Called when the sign-out before an import left OneDrive session removals parked and the
-     * import stops at CP-S1b, or when the sign-out is cancelled after such a park. The production
-     * wiring calls it only while the preferences have parked OneDrive session removals (tokens or
-     * account identity) and returns true without recording for a healthy cancellation or a
-     * bookkeeping-only park. Records the durable pending-container-wipe marker so a process that ends before the
-     * parked removals replay destroys the container (and the old OneDrive session with it) on the
-     * next launch instead of reading that session back; returns whether the durable record was
-     * written. Defaults to a no-op success for isolated step tests.
+     * Called by the import step when the sign-out before an import stops at CP-S1b, or when that
+     * sign-out is cancelled after a park. The production wiring records only while the preferences
+     * have parked OneDrive session removals (access/refresh tokens or account identity); a healthy
+     * cancellation, a bookkeeping-only park (the sign-in attempt timestamp or PKCE state) and a
+     * confirmed-corruption downgrade return success without recording through this effect. The
+     * downgrade goes straight to container destruction, whose wipe protocol still writes its own
+     * pending-container-wipe record first and clears it only after successful destruction.
+     * When the durable record is written, a process that ends before the parked removals replay
+     * destroys the container (and the old OneDrive session with it) on the next launch instead of
+     * reading that session back. If the durable record cannot be written (or the process ends
+     * before that write completes), a later launch is not guaranteed to destroy the container and
+     * may read the old session back; a failed record also stays blocked in this process and emits
+     * the fixed diagnostic. Returns whether the durable record was written. Defaults to a no-op
+     * success for isolated step tests.
      */
     val recordPendingImportRollbackWipe: () -> Boolean = { true }
 )

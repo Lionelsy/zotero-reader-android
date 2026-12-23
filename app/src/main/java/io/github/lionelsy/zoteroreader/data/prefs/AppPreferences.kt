@@ -1500,7 +1500,8 @@ private class SharedPrefsGeneralStore(
  *   only for those scalar checks and the assignment; no storage, secret-store or
  *   `secretStateLock` call is made while it is held. Among the locks this class owns, the order is
  *   `secretStateLock` / resilient monitor -> `pendingImportRollbackWipeLock` (a leaf lock that may
- *   run one synchronous general-store durable write) and `secretStateLock` / resilient monitor ->
+ *   run up to two synchronous general-store durable writes: a `false` withdrawal and, when a
+ *   concurrent downgrade is detected, a `true` re-write) and `secretStateLock` / resilient monitor ->
  *   `snapshotPublishLock`; neither leaf lock ever acquires another lock or calls into
  *   [AppPreferences]. `onPendingDrained` runs under the resilient monitor and takes only the leaf
  *   `pendingImportRollbackWipeLock`, performing at most one synchronous durable commit on the
@@ -1744,7 +1745,9 @@ class AppPreferences internal constructor(
      *
      * While the marker is in effect [canPersistCredentials] stays false until it is withdrawn by a
      * successful replay of every parked write (only when [armAutoClear] was requested for restored
-     * old values), by a complete successful clear-all, or by the next launch. Sets the in-process
+     * old values), by a complete successful clear-all only when the active store covers the active
+     * new container (a legacy pending-wipe fallback does not; a degraded or fallback store stays
+     * blocked for this run), or by the next launch. Sets the in-process
      * flag even when the durable write failed, so an unrecorded marker cannot let another import
      * report success.
      */
@@ -1798,12 +1801,24 @@ class AppPreferences internal constructor(
      * concurrent downgrade took over while the false write was in flight. A downgrade records its
      * own wipe record and may have left it behind when destruction failed; our false must not
      * erase that record, so the marker is written back and the in-process block stays fail-closed.
+     * If the write-back itself fails, the marker may remain false on disk, a fixed sanitized
+     * diagnostic is recorded, and the in-process block still stays fail-closed.
      */
     private fun withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore: Boolean): Boolean {
         val cleared = withdrawPendingImportRollbackWipeLocked()
         if (cleared && !degradedBefore && hasDegradedSecretFallback) {
-            runCatching {
+            val restored = runCatching {
                 generalStore.putBooleanDurable(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
+            }.getOrDefault(false)
+            if (!restored) {
+                runCatching {
+                    SafeCrashRecorder.recordNonFatal(
+                        "config_backup_wipe_marker_rewrite_failed",
+                        IllegalStateException(
+                            "config backup import: pending container wipe marker could not be restored after downgrade"
+                        )
+                    )
+                }
             }
             pendingImportRollbackWipe = true
             pendingImportRollbackWipeAutoClear = false
@@ -1813,9 +1828,10 @@ class AppPreferences internal constructor(
     }
 
     /**
-     * A complete clear-all wiped every credential and the container: a pending import marker has
-     * no basis left. Withdraw it durably (or, if the record cannot be cleared, keep the fail-closed
-     * in-process block so another import cannot write into a container the next launch destroys).
+     * A complete clear-all wiped every credential and cleared or destroyed the container: a
+     * pending import marker has no basis left. Withdraw it durably (or, if the record cannot be
+     * cleared, keep the fail-closed in-process block so another import cannot write into a
+     * container the next launch destroys).
      */
     private fun withdrawPendingImportRollbackWipeAfterSuccessfulWipe() {
         synchronized(pendingImportRollbackWipeLock) {
@@ -1823,9 +1839,12 @@ class AppPreferences internal constructor(
                 generalStore.getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false)
             }.getOrDefault(false)
             if (!markerPresent) return
-            // A store that was already degraded before this clear-all may still withdraw: the
-            // caller only gets here when the wipe proved the container and memory gone. A store
-            // that degrades while the false write is in flight is caught by the re-check.
+            // A store that had already degraded by the time this clear-all finished may still
+            // withdraw: the caller only gets here when the wipe proved the container and memory
+            // gone. A store that degrades while the false write is in flight is caught by the
+            // re-check. Any unneeded true record a concurrent downgrade wrote after the container
+            // was already cleared is overwritten; the re-check restores it if the store is now
+            // degraded.
             val degradedBefore = hasDegradedSecretFallback
             if (!withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore)) {
                 pendingImportRollbackWipe = true

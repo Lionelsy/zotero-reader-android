@@ -1618,4 +1618,142 @@ class ConfigBackupImportStepGateTest {
             SafeCrashRecorder.clearRecentNonFatalsForTest()
         }
     }
+
+    @Test
+    fun hasParkedOneDriveSessionWrites_matchesOnlySessionCredentialKeys() {
+        val f = OldStateFixture(strings)
+        val store = CredentialResilienceBridge.resilientStore(f.prefs)
+        val sessionKeys = listOf(
+            AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN,
+            AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN,
+            AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+            AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+        )
+        val bookkeepingKeys = listOf(
+            AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+            AppPreferences.SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
+            AppPreferences.SECRET_ONEDRIVE_PKCE_VERIFIER,
+            AppPreferences.SECRET_ONEDRIVE_OAUTH_STATE,
+            AppPreferences.SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT
+        )
+        assertFalse("nothing is parked at the start", f.prefs.hasParkedOneDriveSessionWrites)
+        for (key in sessionKeys + bookkeepingKeys) {
+            val expectedSession = key in sessionKeys
+            f.fake.removeFailure = { keys ->
+                if (keys.contains(key)) IOException("disk busy") else null
+            }
+            store.removeKeys(key)
+            assertEquals(
+                "[$key] the single removal must be parked",
+                "PARKED",
+                CredentialResilienceBridge.credentialWriteState(f.prefs, key)
+            )
+            assertTrue("[$key] the parked write must be visible", f.prefs.hasParkedSecretWrites)
+            assertEquals(
+                "[$key] only the four session credentials count as session writes",
+                expectedSession,
+                f.prefs.hasParkedOneDriveSessionWrites
+            )
+            f.fake.removeFailure = null
+            store.removeKeys(key)
+            assertFalse("[$key] the replay must drain the park", f.prefs.hasParkedSecretWrites)
+            assertFalse(
+                "[$key] the session predicate must clear after replay",
+                f.prefs.hasParkedOneDriveSessionWrites
+            )
+        }
+    }
+
+    @Test
+    fun flow_cancelledEmailOnlyParkedSignOutRecordsMarkerAndReplaysWithdraw() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(
+            f.prefs.zoteroUserId,
+            f.prefs.zoteroUsername,
+            payload,
+            strings
+        )
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings,
+            signOutOneDrive = {
+                events += "sign-out-onedrive"
+                f.fake.removeFailure = { keys ->
+                    if (keys.contains(AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL)) {
+                        IOException("disk busy")
+                    } else {
+                        null
+                    }
+                }
+                CredentialResilienceBridge.resilientStore(f.prefs)
+                    .removeKeys(AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL)
+                throw CancellationException("cancelled with a parked account identity removal")
+            }
+        )
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        try {
+            val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+            val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+
+            assertTrue(
+                "an email-only parked cancellation must propagate unchanged, got ${e?.javaClass?.name}",
+                e is CancellationException
+            )
+            assertEquals(
+                "an email-only parked cancellation must stop after the sign-out",
+                listOf("sign-out-onedrive"),
+                events
+            )
+            assertEquals(
+                "the account email removal must be parked",
+                "PARKED",
+                CredentialResilienceBridge.credentialWriteState(
+                    f.prefs,
+                    AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL
+                )
+            )
+            assertTrue(
+                "a parked account identity removal must record the durable wipe marker",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+            )
+            assertTrue(
+                "a parked account identity removal must set the in-process marker flag",
+                CredentialResilienceBridge.pendingImportRollbackWipeFlag(f.prefs)
+            )
+            assertFalse(CredentialResilienceBridge.canPersistCredentials(f.prefs))
+            assertFalse(
+                "a recorded parked-identity marker must not emit the failure diagnostic, got $recentNonFatals",
+                recentNonFatals.any { it.contains("[config_backup_sign_out_wipe_record]") }
+            )
+
+            f.fake.removeFailure = null
+            assertNull(
+                "after recovery, reading the email must replay its parked removal",
+                f.prefs.oneDriveAccountEmail
+            )
+            assertNull(
+                "the old email must be gone from the simulated disk",
+                f.fake.peekString(AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL)
+            )
+            assertFalse(
+                "the drained identity-removal replay must withdraw the armed marker",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+            )
+            assertFalse(
+                "the drained identity-removal replay must clear the in-process marker flag",
+                CredentialResilienceBridge.pendingImportRollbackWipeFlag(f.prefs)
+            )
+            assertTrue(
+                "the drained identity-removal replay must reopen the store for a later import",
+                CredentialResilienceBridge.canPersistCredentials(f.prefs)
+            )
+        } finally {
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
 }

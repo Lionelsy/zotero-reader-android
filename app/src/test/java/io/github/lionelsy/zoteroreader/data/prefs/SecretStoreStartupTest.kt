@@ -1053,6 +1053,10 @@ class SecretStoreStartupTest {
             "the complete new-container wipe must write the marker false, got ${h.events}",
             h.events.any { it == "durable:$newWipeKey=false:ok" }
         )
+        assertFalse(
+            "a store still in the pending-wipe fallback must stay blocked for this run after withdrawal",
+            CredentialResilienceBridge.canPersistCredentials(prefs)
+        )
     }
 
     // ---------------------------------------------------------------------------------------
