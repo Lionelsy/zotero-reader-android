@@ -444,8 +444,11 @@ class InMemorySecretStore(
  *   destroyed by such an error, however often it repeats. The operation is retried once at once
  *   (no waiting, this may run on the main thread). If it still fails, reads return null, writes
  *   and removals are parked in [pending] (visible to later reads in this process) and replayed
- *   in order by the next operation that reaches the store. A container that is really broken is
- *   found by the probe of the next cold start. A failure counts only when the delegate throws:
+ *   in order by the next operation that reaches the store. The crash sanitizer's quiet read
+ *   ([readBatchQuietly]) is an exception to both outcomes above: it answers from [pending] and the
+ *   delegate without replaying, and on its own behalf records, downgrades and destroys nothing; a
+ *   key it cannot read is reported as missing. A container that is really broken is found by the
+ *   probe of the next cold start. A failure counts only when the delegate throws:
  *   [KeystoreSecretStore] writes atomically and throws a sanitized `IOException` when a write
  *   fails, so a refused save is parked and announced like any other transient failure and replayed
  *   once the store answers again; the branch is entered by any failing read or write.
@@ -682,6 +685,39 @@ internal class ResilientSecretStore(
             return SnapshotBatchRead(memoryFallback.readBatch(request), complete = true)
         }
 
+        val parked = parkedAnswersLocked(request)
+        val values = parked.values
+        if (parked.nothingLeftForTheDelegate) {
+            return SnapshotBatchRead(SecretBatchResult(values), complete = !replayFailed)
+        }
+
+        var complete = !replayFailed
+        when (val attempt = attempt { readFrom(delegate, parked.delegated) }) {
+            is Attempt.Ok -> values.putAll(attempt.value.values)
+            is Attempt.Transient -> {
+                complete = false
+                fillBatchDefaults(values, request)
+            }
+            Attempt.Degraded -> {
+                values.putAll(memoryFallback.readBatch(request).values)
+                complete = true // the memory fallback is authoritative, not a partial read
+            }
+        }
+        fillBatchDefaults(values, request)
+        return SnapshotBatchRead(SecretBatchResult(values), complete)
+    }
+
+    /** What the parked operations answer themselves, and what is left to the delegate. */
+    private class ParkedAnswers(
+        val values: MutableMap<String, SecretBatchValue>,
+        val delegated: SecretBatchRequest
+    ) {
+        val nothingLeftForTheDelegate: Boolean
+            get() = delegated.stringKeys.isEmpty() && delegated.longKeys.isEmpty()
+    }
+
+    /** The values the parked operations answer, and the request they leave to the delegate. */
+    private fun parkedAnswersLocked(request: SecretBatchRequest): ParkedAnswers {
         val values = LinkedHashMap<String, SecretBatchValue>(
             request.stringKeys.size + request.longKeys.size
         )
@@ -704,47 +740,77 @@ internal class ResilientSecretStore(
                 is PendingOp.PutString -> values[key] = SecretBatchValue.Number(request.longDefaults[key] ?: 0L)
             }
         }
-        if (unresolvedStrings.isEmpty() && unresolvedLongs.isEmpty()) {
-            return SnapshotBatchRead(SecretBatchResult(values), complete = !replayFailed)
-        }
-
-        val delegated = SecretBatchRequest(
-            stringKeys = unresolvedStrings.toSet(),
-            longKeys = unresolvedLongs.toSet(),
-            longDefaults = request.longDefaults
-        )
-        fun readFrom(target: SecretStore, batch: SecretBatchRequest): SecretBatchResult {
-            val reader = target as? BatchSecretReader
-            if (reader != null) return reader.readBatch(batch)
-            val copied = LinkedHashMap<String, SecretBatchValue>(
-                batch.stringKeys.size + batch.longKeys.size
+        return ParkedAnswers(
+            values,
+            SecretBatchRequest(
+                stringKeys = unresolvedStrings.toSet(),
+                longKeys = unresolvedLongs.toSet(),
+                longDefaults = request.longDefaults
             )
-            batch.stringKeys.forEach { key ->
-                copied[key] = SecretBatchValue.Text(target.getString(key))
+        )
+    }
+
+    /** Reads through the batch interface when the store has one, key by key otherwise. */
+    private fun readFrom(target: SecretStore, batch: SecretBatchRequest): SecretBatchResult {
+        val reader = target as? BatchSecretReader
+        if (reader != null) return reader.readBatch(batch)
+        val copied = LinkedHashMap<String, SecretBatchValue>(
+            batch.stringKeys.size + batch.longKeys.size
+        )
+        batch.stringKeys.forEach { key ->
+            copied[key] = SecretBatchValue.Text(target.getString(key))
+        }
+        batch.longKeys.forEach { key ->
+            copied[key] = SecretBatchValue.Number(
+                target.getLong(key, batch.longDefaults[key] ?: 0L)
+            )
+        }
+        return SecretBatchResult(copied)
+    }
+
+    /**
+     * For the crash sanitizer: the values a [readBatch] call covers, except that parked
+     * operations answer from [pending] without being replayed and a failing delegate read never
+     * downgrades the store. It adds no lock beyond this store's monitor; a delegate read takes
+     * the delegate's own locks as any read does. On its own behalf this store does nothing:
+     * nothing here is classified, recorded or degraded, and a delegate that fails neither
+     * downgrades the store nor leaves a note — a key that could not be read is reported as
+     * missing. The delegate's own read runs as any read does, its housekeeping included.
+     *
+     * That is what makes it safe from any thread. The sanitizer is asked for secrets by whichever
+     * thread records a failure, and that thread may hold this lock while a mutation holds the
+     * owner's state lock and waits for this one; a read that needed the state lock closed that
+     * cycle. It may also be asked while this very thread is inside a delegate call, so it must
+     * not replay, which would re-enter the caller's own iteration. Parked writes answer here even
+     * when a [readBatch] call would have replayed them first and then failed its own read.
+     */
+    internal fun readBatchQuietly(request: SecretBatchRequest): SecretBatchResult =
+        synchronized(lock) {
+            if (fallbackActive) return memoryFallback.readBatch(request)
+            val parked = parkedAnswersLocked(request)
+            val values = parked.values
+            if (!parked.nothingLeftForTheDelegate) {
+                readDelegateQuietly(parked.delegated)?.let { values.putAll(it.values) }
             }
-            batch.longKeys.forEach { key ->
-                copied[key] = SecretBatchValue.Number(
-                    target.getLong(key, batch.longDefaults[key] ?: 0L)
-                )
-            }
-            return SecretBatchResult(copied)
+            fillBatchDefaults(values, request)
+            SecretBatchResult(values)
         }
 
-        var complete = !replayFailed
-        when (val attempt = attempt { readFrom(delegate, delegated) }) {
-            is Attempt.Ok -> values.putAll(attempt.value.values)
-            is Attempt.Transient -> {
-                complete = false
-                fillBatchDefaults(values, request)
-            }
-            Attempt.Degraded -> {
-                values.putAll(memoryFallback.readBatch(request).values)
-                complete = true // the memory fallback is authoritative, not a partial read
+    /**
+     * One read, plus the single immediate retry every read gets when the first failure looks
+     * transient. A second failure is not classified again: the delegated keys are left to
+     * [fillBatchDefaults] and reported as missing.
+     */
+    private fun readDelegateQuietly(batch: SecretBatchRequest): SecretBatchResult? =
+        try {
+            readFrom(delegate, batch)
+        } catch (first: Throwable) {
+            if (SecretFailureClassifier.classify(first) != SecretFailureKind.POSSIBLY_TRANSIENT) {
+                null
+            } else {
+                try { readFrom(delegate, batch) } catch (_: Throwable) { null }
             }
         }
-        fillBatchDefaults(values, request)
-        return SnapshotBatchRead(SecretBatchResult(values), complete)
-    }
 
     private fun fillBatchDefaults(
         values: MutableMap<String, SecretBatchValue>,
@@ -1310,8 +1376,8 @@ private class SharedPrefsGeneralStore(
  *   outside `snapshotPublishLock` and atomically checks the summary revision against the current
  *   revision plus the general-store epoch before assigning `_settingsFlow`. The leaf lock is held
  *   only for those scalar checks and the assignment; no storage, secret-store or
- *   `secretStateLock` call is made while it is held. Lock order is therefore only
- *   `secretStateLock` / resilient monitor -> `snapshotPublishLock`.
+ *   `secretStateLock` call is made while it is held. Among the locks this class owns, the only
+ *   order is `secretStateLock` / resilient monitor -> `snapshotPublishLock`.
  * - `onSecretStoreDowngraded` runs while [ResilientSecretStore] holds its own monitor, so it must
  *   never acquire `secretStateLock`: that would ABBA-deadlock with a secret mutation waiting for
  *   the resilient lock. It increments the revision, re-enters the resilient monitor on the same
@@ -1320,6 +1386,11 @@ private class SharedPrefsGeneralStore(
  *   store call before the downgrade but bumped the revision afterwards, and whose setter never
  *   publishes), it rebuilds the summary from the stable fallback at the current revision and
  *   retries the publish once; a newer general-store epoch is left to the writer that owns it.
+ * - `diagnosticsSecretValues()` runs on whichever thread records a failure, so it never takes
+ *   `secretStateLock`: the resilient store is read through `readBatchQuietly` under its own
+ *   monitor without replaying parked operations or downgrading, and the in-memory store is read
+ *   without a lock. Provider callers therefore never wait for `secretStateLock`; the read can
+ *   still wait for the resilient monitor and, under it, the delegate's monitor and platform locks.
  */
 class AppPreferences internal constructor(
     secretStore: SecretStore,
@@ -1566,9 +1637,17 @@ class AppPreferences internal constructor(
      * Every stored credential that the generic crash sanitizer cannot recognise by shape. Handed
      * to [io.github.lionelsy.zoteroreader.util.SafeCrashRecorder] so recorded and displayed
      * diagnostics strip the exact values, including access tokens and pending OAuth material.
+     *
+     * Takes no [secretStateLock]: the crash sanitizer asks on whichever thread records a failure,
+     * and that thread may already hold the secret store's lock while a mutation holds
+     * [secretStateLock] and waits for the store.
      */
     internal fun diagnosticsSecretValues(): List<String> {
-        val batch = readSecretBatch(DIAGNOSTICS_SECRET_BATCH)
+        val batch = when (val store = activeSecretStore) {
+            is ResilientSecretStore -> store.readBatchQuietly(DIAGNOSTICS_SECRET_BATCH)
+            // Only the in-memory store gets here; it needs no lock.
+            else -> readSecretBatchLocked(DIAGNOSTICS_SECRET_BATCH)
+        }
         return listOf(
             SECRET_ZOTERO_API_KEY,
             SECRET_ONEDRIVE_ACCESS_TOKEN,
@@ -2348,6 +2427,12 @@ class AppPreferences internal constructor(
         return SecretBatchResult(values)
     }
 
+    /**
+     * A batch read under [secretStateLock]. Production code no longer calls it: the crash
+     * sanitizer reads through the resilient store's quiet read from [diagnosticsSecretValues],
+     * and this method stays as the seam that pins the secretStateLock -> resilient monitor order
+     * in tests.
+     */
     internal fun readSecretBatch(request: SecretBatchRequest): SecretBatchResult =
         synchronized(secretStateLock) { readSecretBatchLocked(request) }
 
