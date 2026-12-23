@@ -96,8 +96,11 @@ class PdfTransferCoordinator(
         var waitReason: String? = null
         var waitRemainingMillis: Long = 0L
         /**
-         * When non-null this queued entry starts only after the referenced same-key entry settles;
-         * the leader may still be queued in the scheduler or already running.
+         * When non-null, the same-key entry this one is waiting for. It is set while the entry is
+         * queued behind that entry and cleared when the scheduler takes the entry; a terminal
+         * entry keeps whatever it had. A later enqueue for the same key can hand a waiting
+         * entry to the scheduler again, so the leader may still be settling when its follower
+         * starts.
          */
         var dependsOn: String? = null
     }
@@ -319,11 +322,12 @@ class PdfTransferCoordinator(
         cancelEntries(listOf(transferId), reason)
 
     /**
-     * Cancels [transferIds] in one step. Every listed entry is taken out of the queue before any
-     * follower is released, so a follower that is on the list itself is never started only to be
-     * cancelled a moment later. Followers that stay — they belong to another batch or to none —
-     * are handed to the scheduler as soon as the entry they wait for can no longer run; those
-     * waiting for a running entry are released when it settles.
+     * Cancels every entry of [transferIds] that is still queued or running, all under one lock:
+     * each is taken out before any follower is released, so a follower that is on the list
+     * itself is never started only to be cancelled a moment later. The list is captured by the
+     * caller, so an entry queued after that is not touched. Followers that stay are handed to
+     * the scheduler as soon as the entry they wait for can no longer run; those waiting for a
+     * running entry are released when it settles.
      */
     private fun cancelEntries(transferIds: Collection<String>, reason: TransferCancelReason): Boolean {
         val jobs = mutableListOf<Pair<Job, String>>()
@@ -822,7 +826,8 @@ class PdfTransferCoordinator(
      * Hands [entry] to the scheduler and keeps its dependency in step with the answer. When
      * another live item already holds its attachment key the scheduler refuses it (`Existing`):
      * the entry then waits as that item's follower and is handed over again when the dependency
-     * is released. Returns true when the entry is in the scheduler now.
+     * is released. Returns true when nothing blocks the entry: the scheduler took it, or it named
+     * no other live entry to wait for.
      */
     private fun scheduleEntryLocked(entry: Entry): Boolean {
         val outcome = scheduler.submit(
@@ -842,8 +847,9 @@ class PdfTransferCoordinator(
             is TransferScheduler.SubmitOutcome.Existing -> {
                 val leader = entries[outcome.id]
                 if (leader == null || leader.id == entry.id) {
-                    // Only reachable when the scheduler names the entry itself: it is queued and
-                    // waits for nobody.
+                    // The scheduler named no other live entry in this map — at most the
+                    // entry itself, which is queued and waits for nobody — so there is
+                    // nothing to wait for.
                     entry.dependsOn = null
                     true
                 } else {
@@ -859,7 +865,10 @@ class PdfTransferCoordinator(
         }
     }
 
-    /** Followers queued behind [settledId] become schedulable now. */
+    /**
+     * Followers queued behind [settledId] are handed to the scheduler again, each on its own. One
+     * whose Key has another live entry waits behind that entry instead of being queued.
+     */
     private fun releaseDependentsLocked(settledId: String) {
         entries.values
             .filter { it.dependsOn == settledId && it.state == TransferItemState.QUEUED }

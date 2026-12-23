@@ -243,7 +243,7 @@ FTS 和三个附件派生标记（`hasPdfAttachment`、`hasBilingualDualPdf`、`
 这些是代码层不变量，不等于已经通过安全审计或设备验证。
 
 - **Zotero 只读**：只声明 GET；应用层与网络层两道拦截器都拒绝其他方法；host pin；禁用重定向。Key 不落明文、不写日志。
-- **诊断脱敏**：`SafeCrashRecorder` 的全局崩溃处理器、`recordNonFatal` 和设置页的诊断展示/导出共用同一个晚绑定的额外敏感值提供器（`extraSecretsProvider`，由 `ZoteroOdApplication` 经 `AppPreferences.diagnosticsSecretValues()` 提供 Zotero API Key、OneDrive access/refresh token、待回调 PKCE verifier 与 OAuth state），所以非致命异常摘要进入内存历史前也会按同一组值脱敏；展示或复制前（包括最近非致命列表、导出文本和历史 `last_crash.txt` 的崩溃卡片）会再次按同一提供器脱敏，覆盖 provider 重入或偏好尚未就绪时记录的裸值；提供器自身抛错时按空集合继续记录。
+- **诊断脱敏**：`SafeCrashRecorder` 的全局崩溃处理器、`recordNonFatal` 和设置页的诊断展示/导出共用同一个晚绑定的额外敏感值提供器（`extraSecretsProvider`，由 `ZoteroOdApplication` 经 `AppPreferences.diagnosticsSecretValues()` 提供 Zotero API Key、OneDrive access/refresh token、待回调 PKCE verifier 与 OAuth state、OneDrive 账号邮箱与显示名），所以非致命异常摘要进入内存历史前也会按同一组值脱敏；展示或复制前（包括最近非致命列表、导出文本和历史 `last_crash.txt` 的崩溃卡片）会再次按同一提供器脱敏，覆盖 provider 重入或偏好尚未就绪时记录的裸值；提供器自身抛错时按空集合继续记录。
 - **OneDrive 只读**：Graph 客户端在应用层和网络层各一道 `GraphReadOnlyInterceptor`，联网前拒绝非 GET；只有令牌端点的 POST 走单独客户端。预签名下载 URL 不带 Bearer，跨源重定向剥离 Authorization，拒绝 HTTPS→HTTP。
 - **OneDrive 最小权限**：登录固定走 `consumers` 端点，界面不显示租户类型，只申请 `Files.Read`、`User.Read`、`offline_access`。待回调的 PKCE 会话 10 分钟有效，PKCE 为 S256 且一次性消费，`state` 用常量时间比较；浏览器回调和“粘贴回调”走同一套校验。换浏览器会重新生成 state 与 PKCE，旧回调作废。要换 Microsoft 账号时不要先退出登录，直接点“重新登录”，界面会用 `prompt=select_account` 强制选择账号。
 - **令牌响应的 scope 白名单**：响应里出现三项之外的任何 scope 就不保存、不使用这组令牌；旧版本留下的过宽授权会在管理器创建时或取令牌前被丢弃。

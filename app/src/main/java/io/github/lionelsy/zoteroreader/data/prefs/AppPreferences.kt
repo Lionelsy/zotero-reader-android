@@ -445,9 +445,10 @@ class InMemorySecretStore(
  *   (no waiting, this may run on the main thread). If it still fails, reads return null, writes
  *   and removals are parked in [pending] (visible to later reads in this process) and replayed
  *   in order by the next operation that reaches the store. The crash sanitizer's quiet read
- *   ([readBatchQuietly]) is an exception to both outcomes above: it answers from [pending] and the
- *   delegate without replaying, and on its own behalf records, downgrades and destroys nothing; a
- *   key it cannot read is reported as missing. A container that is really broken is found by the
+ *   ([readBatchQuietly]) is an exception to both outcomes above: it answers from [pending]
+ *   and the delegate, or from the in-memory store once this one is downgraded, without
+ *   replaying, and on its own behalf records, downgrades and destroys nothing; a key it
+ *   cannot read is reported as missing. A container that is really broken is found by the
  *   probe of the next cold start. A failure counts only when the delegate throws:
  *   [KeystoreSecretStore] writes atomically and throws a sanitized `IOException` when a write
  *   fails, so a refused save is parked and announced like any other transient failure and replayed
@@ -772,10 +773,12 @@ internal class ResilientSecretStore(
      * For the crash sanitizer: the values a [readBatch] call covers, except that parked
      * operations answer from [pending] without being replayed and a failing delegate read never
      * downgrades the store. It adds no lock beyond this store's monitor; a delegate read takes
-     * the delegate's own locks as any read does. On its own behalf this store does nothing:
-     * nothing here is classified, recorded or degraded, and a delegate that fails neither
-     * downgrades the store nor leaves a note — a key that could not be read is reported as
-     * missing. The delegate's own read runs as any read does, its housekeeping included.
+     * the delegate's own locks as any read does. On its own behalf this store records nothing
+     * and degrades nothing: the first failure of a delegate read is classified only to decide
+     * whether to retry it once at once, and that classification is not recorded. A key that
+     * still cannot be read is reported as missing, with no note of its own. The delegate's own
+     * read runs as any read does, its housekeeping included, so whatever it records for
+     * itself it still records.
      *
      * That is what makes it safe from any thread. The sanitizer is asked for secrets by whichever
      * thread records a failure, and that thread may hold this lock while a mutation holds the
