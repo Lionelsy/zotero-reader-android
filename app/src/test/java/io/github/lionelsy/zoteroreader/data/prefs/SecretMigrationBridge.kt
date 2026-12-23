@@ -450,6 +450,26 @@ internal object SecretMigrationBridge {
         return unwrapInvocation { constructor.newInstance(context) }
     }
 
+    /**
+     * Two-argument reader used by tests that pin the API-level branching (`sdkInt <= 30` is a
+     * transient missing key, `sdkInt >= 31` is permanent). The production constructor is
+     * `@JvmOverloads (Context, sdkInt: Int = ...)`, so the explicit two-argument constructor exists
+     * without a default marker; on the baseline only the one-argument constructor exists and this
+     * throws an [AssertionError] naming the missing contract.
+     */
+    fun androidLegacyReaderWithSdk(context: Context, sdkInt: Int): LegacySecretContainerReader {
+        val cls = productionClass("AndroidLegacySecretContainerReader")
+        val constructor = cls.declaredConstructors.firstOrNull { ctor ->
+            !ctor.isSynthetic && ctor.parameterCount == 2 &&
+                ctor.parameterTypes[0].isInstance(context) &&
+                ctor.parameterTypes[1] == java.lang.Integer.TYPE
+        } ?: throw AssertionError(
+            "AndroidLegacySecretContainerReader(Context, int) constructor is not implemented yet"
+        )
+        constructor.isAccessible = true
+        return unwrapInvocation { constructor.newInstance(context, sdkInt) } as LegacySecretContainerReader
+    }
+
     fun readerExists(reader: Any): Boolean =
         invoke(reader, "exists") as? Boolean
             ?: throw AssertionError("LegacySecretContainerReader.exists() did not return a Boolean")
@@ -458,6 +478,30 @@ internal object SecretMigrationBridge {
     fun readerReadKnownEntries(reader: Any): Map<String, SecretEntry> =
         invoke(reader, "readKnownEntries") as? Map<String, SecretEntry>
             ?: throw AssertionError("LegacySecretContainerReader.readKnownEntries() did not return a Map")
+
+    // ---- destroyLegacySecretContainer with an explicit sdkInt ----
+
+    /**
+     * Calls the top-level `destroyLegacySecretContainer(context, sdkInt)` compiled into
+     * `SecretMigrationKt`. The explicit two-argument static method exists only once the production
+     * function gained the `sdkInt` parameter; on the baseline it is missing and this throws an
+     * [AssertionError] naming the missing contract.
+     */
+    fun destroyLegacySecretContainer(context: Context, sdkInt: Int): ContainerDestruction {
+        val facade = loadOrNull("SecretMigrationKt")
+            ?: throw AssertionError("SecretMigrationKt is not implemented on this branch yet")
+        val args = arrayOf<Any?>(context, sdkInt)
+        val method = methodsOf(facade).firstOrNull { method ->
+            !method.isSynthetic &&
+                normalized(method.name) == "destroyLegacySecretContainer" &&
+                Modifier.isStatic(method.modifiers) &&
+                accepts(method.parameterTypes, args)
+        } ?: throw AssertionError("destroyLegacySecretContainer with sdkInt is not implemented yet")
+        method.isAccessible = true
+        val result = unwrapInvocation { method.invoke(null, *args) }
+        return result as? ContainerDestruction
+            ?: throw AssertionError("destroyLegacySecretContainer must return ContainerDestruction")
+    }
 
     // ---- ResilientSecretStore legacy cleanup hook ----
 

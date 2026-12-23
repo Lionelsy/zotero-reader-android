@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.data.prefs
 
 import android.content.Context
+import android.os.Build
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
@@ -117,15 +118,12 @@ private fun pathExistsNoFollow(file: File): Boolean =
         true
     }
 
-private fun legacyAliasPresent(context: Context): Boolean {
-    return try {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-    } catch (t: Throwable) {
-        // Conservative: without proof the alias is gone, assume it may still exist.
-        SafeCrashRecorder.recordNonFatal("encrypted_prefs_master_key_check", t)
-        true
-    }
+private fun legacyAliasPresent(context: Context): Boolean = try {
+    val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+    keyStore.getKey(MasterKey.DEFAULT_MASTER_KEY_ALIAS, null) != null
+} catch (t: Throwable) {
+    SafeCrashRecorder.recordNonFatal("encrypted_prefs_master_key_check", t)
+    true
 }
 
 /** True when the legacy XML or its `.bak` sibling exists, without following symbolic links. */
@@ -211,9 +209,16 @@ private fun readLegacyXmlSafely(file: File): ByteArray {
  * (which could create or rewrite files). Only then does it reuse the existing legacy master key
  * and read the known keys of [AppPreferences.ALL_SECRET_KEYS] one by one; it never calls `getAll`
  * and never writes through the legacy API.
+ *
+ * The legacy master key alias is checked with a direct `getKey` call instead of a separate
+ * alias-existence probe: an alias holding something that is not an AES `SecretKey` is permanently
+ * unusable; a missing key (`getKey` returns `null`) is permanently missing on API 31 and later, but
+ * only transiently unavailable on API 30 and below, where a failed Keystore query can look like a
+ * missing alias; any exception thrown by `getKey` is propagated unchanged.
  */
-internal class AndroidLegacySecretContainerReader(
-    private val context: Context
+internal class AndroidLegacySecretContainerReader @JvmOverloads constructor(
+    private val context: Context,
+    private val sdkInt: Int = SecretFailurePlatform.currentSdkInt()
 ) : LegacySecretContainerReader {
 
     override fun exists(): Boolean = hasLegacyContainerFiles(context)
@@ -265,12 +270,16 @@ internal class AndroidLegacySecretContainerReader(
     private fun requireLegacyMasterKey(context: Context) {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val alias = MasterKey.DEFAULT_MASTER_KEY_ALIAS
-        if (!keyStore.containsAlias(alias)) {
-            throw UnrecoverableKeyException("Legacy secret master key is missing")
-        }
         val key = keyStore.getKey(alias, null)
-        if (key !is SecretKey || !key.algorithm.equals(AES_ALGORITHM, ignoreCase = true)) {
-            throw UnrecoverableKeyException("Legacy secret master key is not an AES key")
+        when {
+            key is SecretKey && key.algorithm.equals(AES_ALGORITHM, ignoreCase = true) -> return
+            key == null -> {
+                if (sdkInt >= 31) {
+                    throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.LEGACY_MASTER_KEY_MISSING)
+                }
+                throw UnrecoverableKeyException(SecretFailureMessages.LEGACY_MASTER_KEY_UNAVAILABLE)
+            }
+            else -> throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.LEGACY_MASTER_KEY_NOT_AES)
         }
     }
 
@@ -653,7 +662,10 @@ internal class AndroidLegacySecretContainerReader(
  * Destroys only the legacy EncryptedSharedPreferences container (XML, its `.bak` sibling) and the
  * legacy master key alias. The new container file and the new key alias are never touched.
  */
-internal fun destroyLegacySecretContainer(context: Context): ContainerDestruction {
+internal fun destroyLegacySecretContainer(
+    context: Context,
+    sdkInt: Int = Build.VERSION.SDK_INT
+): ContainerDestruction {
     val appContext = context.applicationContext ?: context
     val prefsFile = legacyPrefsFile(appContext)
     val backupFile = legacyBackupFile(appContext)
@@ -677,10 +689,20 @@ internal fun destroyLegacySecretContainer(context: Context): ContainerDestructio
 
     val keyDeleted = try {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+        var deleteReturnedNormally = false
+        try {
             keyStore.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+            deleteReturnedNormally = true
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("encrypted_prefs_master_key_delete", t)
         }
-        !keyStore.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+        val stillPresent: Boolean? = try {
+            keyStore.getKey(MasterKey.DEFAULT_MASTER_KEY_ALIAS, null) != null
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("encrypted_prefs_master_key_check", t)
+            null
+        }
+        isAliasDeletionProven(deleteReturnedNormally, stillPresent, sdkInt)
     } catch (t: Throwable) {
         SafeCrashRecorder.recordNonFatal("encrypted_prefs_master_key_delete", t)
         false
@@ -710,10 +732,19 @@ internal class KeystoreSecretMigrationTarget @JvmOverloads constructor(
 
     private val lock = Any()
     private var cachedKey: SecretKey? = null
+    private var cachedKeyGeneration: Int? = null
 
-    private fun key(): SecretKey {
-        cachedKey?.let { return it }
-        return keyProvider.loadOrCreateKey().also { cachedKey = it }
+    private fun cachedKeyFor(generation: Int): SecretKey? =
+        cachedKey?.takeIf { cachedKeyGeneration == generation }
+
+    private fun rememberKey(generation: Int, key: SecretKey) {
+        cachedKey = key
+        cachedKeyGeneration = generation
+    }
+
+    private fun loadOrCreateKeyForNewTarget(): SecretKey {
+        cachedKeyFor(0)?.let { return it }
+        return keyProvider.loadOrCreateKey().also { rememberKey(0, it) }
     }
 
     override fun exists(): Boolean = storage.exists()
@@ -727,8 +758,8 @@ internal class KeystoreSecretMigrationTarget @JvmOverloads constructor(
                 "Corrupted secret container: unsupported format"
             )
         }
-        val existingKey = cachedKey ?: loadExistingKeyForRead(header.generation)
-            ?: throw UnrecoverableKeyException("Secret master key is missing")
+        val existingKey = cachedKeyFor(header.generation) ?: loadExistingKeyForRead(header.generation)
+            ?: throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.MASTER_KEY_MISSING)
         val entries = SecretContainerFormat.openVersioned(bytes, existingKey, cipher)
         val floor = rollbackGuard.floor() ?: 0L
         if (header.epoch < floor) {
@@ -751,21 +782,33 @@ internal class KeystoreSecretMigrationTarget @JvmOverloads constructor(
 
     override fun writeEntriesAtomically(entries: Map<String, SecretEntry>): Unit = synchronized(lock) {
         val existingBytes = storage.read()
-        val existingEpoch = try {
-            existingBytes?.let { SecretContainerFormat.inspectHeader(it).epoch } ?: 0L
-        } catch (_: SecretContainerCorruptedException) {
-            0L
+        val existingHeader = existingBytes?.let { SecretContainerFormat.inspectHeader(it) }
+        val generation: Int
+        val key: SecretKey
+        if (existingHeader == null) {
+            generation = 0
+            key = loadOrCreateKeyForNewTarget()
+        } else {
+            if (!existingHeader.versioned) {
+                throw SecretContainerCorruptedException(
+                    "Corrupted secret container: unsupported format"
+                )
+            }
+            generation = existingHeader.generation
+            key = cachedKeyFor(generation)
+                ?: loadExistingKeyForRead(generation)
+                ?: throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.MASTER_KEY_MISSING)
         }
         val floor = rollbackGuard.floor() ?: 0L
-        val base = maxOf(floor, existingEpoch)
+        val base = maxOf(floor, existingHeader?.epoch ?: 0L)
         if (base >= Long.MAX_VALUE) {
             throw IOException("Secret container write epoch exhausted")
         }
         val epoch = base + 1
         val container = SecretContainerFormat.sealVersioned(
             entries,
-            key(),
-            0,
+            key,
+            generation,
             cipher,
             epoch
         )
@@ -776,7 +819,12 @@ internal class KeystoreSecretMigrationTarget @JvmOverloads constructor(
     }
 
     override fun deleteNewContainer(): Boolean = synchronized(lock) {
-        storage.delete()
+        val deleted = storage.delete()
+        if (deleted) {
+            cachedKey = null
+            cachedKeyGeneration = null
+        }
+        deleted
     }
 }
 
@@ -820,7 +868,7 @@ internal class LegacySecretMigration(
                 } else {
                     LegacyMigrationStatus.TRANSIENT_FAILURE
                 },
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 verifiedMarkerSet = false
             )
         }
@@ -883,7 +931,7 @@ internal class LegacySecretMigration(
                     } else {
                         LegacyMigrationStatus.TRANSIENT_FAILURE
                     },
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = false
                 )
             }
@@ -895,7 +943,7 @@ internal class LegacySecretMigration(
                 report(recordNonFatal, t)
                 return LegacyMigrationResult(
                     status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = false
                 )
             }
@@ -905,7 +953,7 @@ internal class LegacySecretMigration(
                     status = LegacyMigrationStatus.TRANSIENT_FAILURE,
                     legacyCleanup = cleanup?.destruction,
                     legacyCleanupPending = cleanup?.pending ?: false,
-                    errorType = marker.error.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(marker.error),
                     verifiedMarkerSet = false
                 )
                 is MarkerRead.Value -> {
@@ -929,7 +977,7 @@ internal class LegacySecretMigration(
         val marker = when (val read = readMarker()) {
             is MarkerRead.Failed -> return LegacyMigrationResult(
                 status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                errorType = read.error.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(read.error),
                 verifiedMarkerSet = false
             )
             is MarkerRead.Value -> read
@@ -940,7 +988,7 @@ internal class LegacySecretMigration(
             report(recordNonFatal, t)
             return LegacyMigrationResult(
                 status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 verifiedMarkerSet = false
             )
         }
@@ -971,7 +1019,7 @@ internal class LegacySecretMigration(
                 }
                 return LegacyMigrationResult(
                     status = status,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = false
                 )
             }
@@ -984,7 +1032,7 @@ internal class LegacySecretMigration(
                 report(recordNonFatal, t)
                 return LegacyMigrationResult(
                     status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = true
                 )
             }
@@ -1030,14 +1078,14 @@ internal class LegacySecretMigration(
                     migratedEntryCount = 0,
                     legacyCleanup = cleanup.destruction,
                     legacyCleanupPending = cleanup.pending,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = true
                 )
             }
             report(recordNonFatal, t)
             return LegacyMigrationResult(
                 status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 verifiedMarkerSet = true
             )
         }
@@ -1068,7 +1116,7 @@ internal class LegacySecretMigration(
                 }
                 return LegacyMigrationResult(
                     status = status,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = true
                 )
             }
@@ -1089,7 +1137,7 @@ internal class LegacySecretMigration(
                 }
                 return LegacyMigrationResult(
                     status = status,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = true
                 )
             }
@@ -1131,14 +1179,14 @@ internal class LegacySecretMigration(
                     migratedEntryCount = 0,
                     legacyCleanup = cleanup.destruction,
                     legacyCleanupPending = cleanup.pending,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = false
                 )
             }
             report(recordNonFatal, t)
             return LegacyMigrationResult(
                 status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 verifiedMarkerSet = false
             )
         }
@@ -1162,7 +1210,7 @@ internal class LegacySecretMigration(
                     }
                     return LegacyMigrationResult(
                         status = status,
-                        errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                        errorType = secretErrorTypeName(t),
                         verifiedMarkerSet = false
                     )
                 }
@@ -1201,7 +1249,7 @@ internal class LegacySecretMigration(
         }
 
         // Write the whole batch atomically (a fresh nonce for the whole map).
-        try {
+        fun attemptWrite(): Throwable? = try {
             SecretInitRetry.run(
                 delaysMs = delaysMs,
                 sleep = sleep,
@@ -1209,20 +1257,60 @@ internal class LegacySecretMigration(
             ) {
                 target.writeEntriesAtomically(entries)
             }
+            null
         } catch (t: Throwable) {
-            report(recordNonFatal, t)
-            val rollback = if (!targetExists) rollbackNewContainer() else true
-            val status = if (SecretFailureClassifier.classify(t) == SecretFailureKind.CONFIRMED_CORRUPT) {
-                LegacyMigrationStatus.NEW_CONTAINER_CORRUPT
+            t
+        }
+
+        val writeError = attemptWrite()
+        if (writeError != null) {
+            report(recordNonFatal, writeError)
+            val corruptExistingTarget = targetExists &&
+                SecretFailureClassifier.classify(writeError) == SecretFailureKind.CONFIRMED_CORRUPT
+            if (corruptExistingTarget) {
+                // Existing target is corrupt or its generation key is gone; legacy is still the
+                // only complete copy. Deleting the damaged target and rebuilding as a fresh gen-0
+                // target is lossless.
+                val deleted = rollbackNewContainer()
+                if (!deleted) {
+                    return LegacyMigrationResult(
+                        status = LegacyMigrationStatus.NEW_CONTAINER_CORRUPT,
+                        errorType = secretErrorTypeName(writeError),
+                        rollbackSucceeded = false,
+                        verifiedMarkerSet = false
+                    )
+                }
+                val retryError = attemptWrite()
+                if (retryError != null) {
+                    report(recordNonFatal, retryError)
+                    val status = if (SecretFailureClassifier.classify(retryError) == SecretFailureKind.CONFIRMED_CORRUPT) {
+                        LegacyMigrationStatus.NEW_CONTAINER_CORRUPT
+                    } else {
+                        LegacyMigrationStatus.TRANSIENT_FAILURE
+                    }
+                    // The damaged target has been deleted (the rollback is complete); legacy
+                    // stays and the marker stays false so the next launch retries.
+                    return LegacyMigrationResult(
+                        status = status,
+                        errorType = secretErrorTypeName(retryError),
+                        rollbackSucceeded = true,
+                        verifiedMarkerSet = false
+                    )
+                }
             } else {
-                LegacyMigrationStatus.TRANSIENT_FAILURE
+                val rollback = if (!targetExists) rollbackNewContainer() else true
+                val status = if (SecretFailureClassifier.classify(writeError) == SecretFailureKind.CONFIRMED_CORRUPT) {
+                    LegacyMigrationStatus.NEW_CONTAINER_CORRUPT
+                } else {
+                    LegacyMigrationStatus.TRANSIENT_FAILURE
+                }
+                return LegacyMigrationResult(
+                    status = status,
+                    errorType = secretErrorTypeName(writeError),
+                    rollbackSucceeded = rollback,
+                    verifiedMarkerSet = false
+                )
             }
-            return LegacyMigrationResult(
-                status = status,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
-                rollbackSucceeded = rollback,
-                verifiedMarkerSet = false
-            )
         }
 
         // Independent readback and exact per-entry comparison.
@@ -1239,7 +1327,7 @@ internal class LegacySecretMigration(
             val rollback = rollbackNewContainer()
             return LegacyMigrationResult(
                 status = LegacyMigrationStatus.VERIFICATION_FAILED,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 rollbackSucceeded = rollback,
                 verifiedMarkerSet = false
             )
@@ -1379,7 +1467,7 @@ internal class LegacySecretMigration(
 
     private fun sanitizedError(error: Throwable): Throwable =
         IllegalStateException(
-            "Secret migration failed (${error.javaClass.simpleName.ifBlank { "Exception" }})"
+            "Secret migration failed (${secretErrorTypeName(error)})"
         )
 }
 

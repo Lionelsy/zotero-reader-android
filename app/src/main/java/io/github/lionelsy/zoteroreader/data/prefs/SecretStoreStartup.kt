@@ -105,7 +105,8 @@ internal class SecretStoreStartup(
                 return pendingWipeFallback(
                     unfinished = legacyWipeUnfinished,
                     deleteDiskContainer = { legacyWipe.recorded(legacyDestroyer) },
-                    hook = null
+                    hook = null,
+                    coversActiveContainer = false
                 )
             }
             legacyWipeFinished = true
@@ -144,7 +145,8 @@ internal class SecretStoreStartup(
             return pendingWipeFallback(
                 unfinished = newWipeUnfinished,
                 deleteDiskContainer = { newWipe.recorded(newDestroyer) },
-                hook = coordinator
+                hook = coordinator,
+                coversActiveContainer = true
             )
         }
 
@@ -205,7 +207,8 @@ internal class SecretStoreStartup(
                     unfinished = unfinished,
                     deleteDiskContainer = { legacyWipe.recorded(legacyDestroyer) },
                     hook = null,
-                    migrationStatus = status
+                    migrationStatus = status,
+                    coversActiveContainer = false
                 )
             }
 
@@ -215,7 +218,8 @@ internal class SecretStoreStartup(
                     unfinished = unfinished,
                     deleteDiskContainer = { newWipe.recorded(newDestroyer) },
                     hook = coordinator,
-                    migrationStatus = status
+                    migrationStatus = status,
+                    coversActiveContainer = true
                 )
             }
         }
@@ -343,7 +347,8 @@ internal class SecretStoreStartup(
         unfinished: ContainerDestruction,
         deleteDiskContainer: () -> ContainerDestruction,
         hook: LegacySecretCleanupHook?,
-        migrationStatus: LegacyMigrationStatus? = null
+        migrationStatus: LegacyMigrationStatus? = null,
+        coversActiveContainer: Boolean
     ): SecretStoreStartupResult {
         val recordStuck = unfinished.secretsGone
         recordNonFatal(
@@ -359,7 +364,8 @@ internal class SecretStoreStartup(
         val store = ResilientSecretStore(
             delegate = InMemorySecretStore(strings),
             deleteDiskContainer = deleteDiskContainer,
-            unfinishedDestruction = unfinished
+            unfinishedDestruction = unfinished,
+            clearAllCoversActiveContainer = coversActiveContainer
         )
         if (hook != null) store.legacyCleanupHook = hook
         return SecretStoreStartupResult(
@@ -412,7 +418,7 @@ internal class SecretStoreStartup(
             secretStore = store,
             initFailure = AppPreferences.StoreInitFailure(
                 pendingWipe = null,
-                errorType = secondError.javaClass.simpleName.ifBlank { "KeystoreException" },
+                errorType = secretErrorTypeName(secondError),
                 migrationPending = false
             ),
             error = null,
@@ -422,7 +428,7 @@ internal class SecretStoreStartup(
 
     /** Fixed message plus exception type only: never a key name, value, path or raw message. */
     private fun sanitized(error: Throwable): Throwable {
-        val type = error.javaClass.simpleName.ifBlank { "Exception" }
+        val type = secretErrorTypeName(error)
         return IllegalStateException("Secret store startup failed ($type)")
     }
 }

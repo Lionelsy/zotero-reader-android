@@ -310,6 +310,8 @@
     <string name="settings_backup_select_file_required">Choose a backup file</string>
     <string name="settings_backup_working_checking_import">Decrypting and checking…</string>
     <string name="settings_backup_import_failed_inspect">Import failed. Check the password or the file.</string>
+    <string name="settings_backup_import_storage_lost">Secure storage became unavailable or switched to memory only during the import. The import did not finish and is not reported as restored. The app has tried to roll back or clear the credentials this import wrote; enter any credentials you need again, or import again once secure storage recovers</string>
+    <string name="settings_backup_import_storage_lost_after_clear">The local data for the previous Zotero account was cleared as part of the switch, but secure storage then became unavailable or switched to memory only. The import did not finish and is not reported as restored. Import again once secure storage recovers</string>
     <string name="settings_backup_choose_location">Choose where to save</string>
     <string name="settings_backup_decrypt_and_import">Decrypt and import</string>
     <string name="settings_backup_cancel">Cancel</string>

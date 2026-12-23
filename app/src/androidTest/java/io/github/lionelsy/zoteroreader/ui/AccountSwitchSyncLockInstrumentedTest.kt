@@ -8,6 +8,7 @@ import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupPayload
 import io.github.lionelsy.zoteroreader.data.backup.ZoteroConfigBackup
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
 import io.github.lionelsy.zoteroreader.domain.ZoteroSyncService
@@ -60,13 +61,23 @@ class AccountSwitchSyncLockInstrumentedTest {
     private class Dependencies(
         private val app: ZoteroOdApplication,
         override val zoteroSync: ZoteroSyncService,
-        override val oneDriveAuth: OneDriveAuthService
+        override val oneDriveAuth: OneDriveAuthService,
+        override val prefs: AppPreferences
     ) : AppDependencies by app
 
     @Test
     fun aConfirmedAccountSwitchWipesTheLibraryInsideTheSyncLock() = runBlocking {
         val dao = app.database.libraryDao()
-        val prefs = app.prefs
+        // A dedicated preferences instance with its own persistent container, not the process-wide
+        // app.prefs: in the same instrumentation process SecretStoreInstrumentedTest may already
+        // have parked app.prefs in memory-only fallback, where a real import is correctly blocked
+        // and this sync-lock test would fail for a reason unrelated to the lock. If Android Keystore
+        // fails to initialise on the device, that is a real device fault and the "apply failed"
+        // diagnostic below keeps the exception.
+        val prefs = AppPreferences(
+            ApplicationProvider.getApplicationContext<ZoteroOdApplication>(),
+            app.strings
+        )
         val itemKey = "ACCSWITCH_ITEM"
         val savedApiKey = prefs.zoteroApiKey
         val savedUserId = prefs.zoteroUserId
@@ -106,7 +117,7 @@ class AccountSwitchSyncLockInstrumentedTest {
 
         val sync = GatedSyncService(app.zoteroSync)
         val viewModel = MainViewModel(
-            Dependencies(app, sync, NoSessionAuthService(app.oneDriveAuth)),
+            Dependencies(app, sync, NoSessionAuthService(app.oneDriveAuth), prefs),
             app
         )
         val result = CompletableDeferred<Result<String>>()

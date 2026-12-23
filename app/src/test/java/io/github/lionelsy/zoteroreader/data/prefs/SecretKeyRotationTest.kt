@@ -16,6 +16,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.ProviderException
+import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -72,6 +73,9 @@ class SecretKeyRotationTest {
         var failDelete: Boolean = false
 
         @Volatile
+        var returnNullOnNextRead: Boolean = false
+
+        @Volatile
         private var readsToFail: Int = 0
 
         @Volatile
@@ -80,6 +84,10 @@ class SecretKeyRotationTest {
         override fun exists(): Boolean = delegate.exists()
 
         override fun read(): ByteArray? {
+            if (returnNullOnNextRead) {
+                returnNullOnNextRead = false
+                return null
+            }
             if (readsToFail > 0) {
                 readsToFail--
                 throw IOException("simulated readback failure")
@@ -102,6 +110,12 @@ class SecretKeyRotationTest {
         }
 
         override fun delete(): Boolean = if (failDelete) false else delegate.delete()
+
+        /** Resets the sticky rollback write failure so a later rotation can write normally. */
+        fun clearWriteFailure() {
+            writeFailureArmed = false
+            failWritesAfterNextWrite = false
+        }
     }
 
     private class GenerationTestKeyProvider : GenerationSecretKeyProvider {
@@ -112,6 +126,21 @@ class SecretKeyRotationTest {
         var createFailure: Throwable? = null
         val deletedGenerations = mutableListOf<Int>()
         var hardwareStatusCalls = 0
+        var createCalls: Int = 0
+        val createdGenerations = mutableListOf<Int>()
+        val loadExistingGenerations = mutableListOf<Int>()
+        var loadOrCreateKeyForGenerationCalls: Int = 0
+        var containsKeyForGenerationCalls: Int = 0
+        var deleteKeyForGenerationCalls: Int = 0
+
+        fun resetCounts() {
+            createCalls = 0
+            createdGenerations.clear()
+            loadExistingGenerations.clear()
+            loadOrCreateKeyForGenerationCalls = 0
+            containsKeyForGenerationCalls = 0
+            deleteKeyForGenerationCalls = 0
+        }
 
         fun keyFor(generation: Int): SecretKey? = slots[generation % 2]
 
@@ -125,25 +154,34 @@ class SecretKeyRotationTest {
             createFailure?.let { throw it }
             val created = newAesKey()
             slots[generation % 2] = created
+            createCalls++
+            createdGenerations += generation
             return created
         }
 
-        override fun loadOrCreateKeyForGeneration(generation: Int): SecretKey =
-            slots[generation % 2] ?: createKeyForGeneration(generation)
+        override fun loadOrCreateKeyForGeneration(generation: Int): SecretKey {
+            loadOrCreateKeyForGenerationCalls++
+            return loadExistingKeyForGeneration(generation) ?: createKeyForGeneration(generation)
+        }
 
-        override fun loadExistingKeyForGeneration(generation: Int): SecretKey? =
-            slots[generation % 2]
+        override fun loadExistingKeyForGeneration(generation: Int): SecretKey? {
+            loadExistingGenerations += generation
+            return slots[generation % 2]
+        }
 
         override fun deleteKeyForGeneration(generation: Int): Boolean {
             deletedGenerations += generation
+            deleteKeyForGenerationCalls++
             if (deleteThrows(generation)) throw ProviderException("simulated key deletion throw")
             if (deleteFailure(generation)) return false
             slots[generation % 2] = null
             return true
         }
 
-        override fun containsKeyForGeneration(generation: Int): Boolean =
-            slots[generation % 2] != null
+        override fun containsKeyForGeneration(generation: Int): Boolean {
+            containsKeyForGenerationCalls++
+            return slots[generation % 2] != null
+        }
 
         override fun loadOrCreateKey(): SecretKey = loadOrCreateKeyForGeneration(0)
 
@@ -279,12 +317,29 @@ class SecretKeyRotationTest {
 
         val reopenReplayError = expectThrows { newStore(file, provider) }
         assertTrue(
-            "opening a replayed old snapshot must fail authentication: $reopenReplayError",
-            reopenReplayError is AEADBadTagException
+            "opening a replayed old snapshot whose generation key was deleted must fail with a " +
+                "plain UnrecoverableKeyException: $reopenReplayError",
+            reopenReplayError is UnrecoverableKeyException
+        )
+        val reopenError = reopenReplayError as UnrecoverableKeyException
+        assertEquals(
+            "the transient unavailable-key signal must be the plain type",
+            "UnrecoverableKeyException",
+            reopenError.javaClass.simpleName
         )
         assertEquals(
-            SecretFailureKind.CONFIRMED_CORRUPT,
-            SecretFailureClassifier.classify(reopenReplayError)
+            "the transient unavailable-key message is fixed",
+            "Secret master key is unavailable",
+            reopenError.message
+        )
+        assertEquals(
+            "a missing master key must be classified as possibly transient",
+            SecretFailureKind.POSSIBLY_TRANSIENT,
+            SecretFailureClassifier.classify(reopenError)
+        )
+        assertFalse(
+            "a missing master key must not be the permanent-unusable subclass",
+            CredentialResilienceBridge.isPermanentlyUnusable(reopenError)
         )
     }
 
@@ -897,5 +952,145 @@ class SecretKeyRotationTest {
         val badMagic = first.copyOf().also { it[0] = 'X'.code.toByte() }
         val magicFailure = expectThrows { SecretContainerFormat.inspectHeader(badMagic) }
         assertTrue(magicFailure is SecretContainerCorruptedException)
+    }
+
+    @Test
+    fun sameParityRotationAfterRetainedPendingCleanupKeepsNewActiveKey() {
+        val file = newFile()
+        val provider = GenerationTestKeyProvider()
+        val storage = FlakyReadStorage(AtomicFileContainerStorage(file))
+        val store = newStore(storage, provider)
+        seed(store)
+        val oldBytes = file.readBytes()
+
+        storage.failReadsAfterNextWrite = 2
+        storage.failWritesAfterNextWrite = true
+
+        val removal = store.removeCredentials("onedrive_refresh_token")
+
+        assertEquals(CredentialRemoval.PERSISTED, removal)
+        assertEquals(
+            "the retained rotation must publish the gen-1 container",
+            1,
+            SecretContainerFormat.inspectHeader(file.readBytes()).generation
+        )
+        assertTrue(
+            "both the old and the new generation keys must exist before cleanup",
+            provider.hasKey(0)
+        )
+        assertTrue("the rotation key must exist", provider.hasKey(1))
+        assertFalse(
+            "the retained branch must have written the gen-1 container",
+            oldBytes.contentEquals(file.readBytes())
+        )
+
+        storage.clearWriteFailure()
+        storage.returnNullOnNextRead = true
+
+        store.clearAll()
+
+        assertEquals(
+            "clearAll must rotate to the next generation",
+            2,
+            SecretContainerFormat.inspectHeader(file.readBytes()).generation
+        )
+        assertTrue("the gen-2 key must occupy the even slot", provider.hasKey(2))
+        assertFalse(
+            "the gen-1 key must be deleted after the verified gen-2 write",
+            provider.hasKey(1)
+        )
+        assertTrue(
+            "the old gen-1 key must be cleaned up",
+            provider.deletedGenerations.contains(1)
+        )
+        assertFalse(
+            "same-parity pending cleanup must not delete generation 0 yet",
+            provider.deletedGenerations.contains(0)
+        )
+
+        assertNull("the cleared container has no entries", store.getString("zotero_api_key"))
+        assertTrue(
+            "same-parity pending cleanup must not delete the active generation key",
+            provider.hasKey(2)
+        )
+        assertFalse(
+            "same-parity pending cleanup must not delete the active generation slot",
+            provider.deletedGenerations.contains(0)
+        )
+
+        val reopenedAttempt = runCatching { newStore(file, provider) }
+        assertTrue(
+            "reopening after same-parity rotation must not fail: " +
+                reopenedAttempt.exceptionOrNull(),
+            reopenedAttempt.isSuccess
+        )
+        val reopened = reopenedAttempt.getOrNull()
+        assertNotNull("reopening must produce a store", reopened)
+        assertNull(
+            "the cleared container is still empty after reopening",
+            reopened!!.getString("zotero_api_key")
+        )
+        assertTrue("the gen-2 key must survive reopening", provider.hasKey(2))
+        assertSanitized(
+            String(file.readBytes(), Charsets.ISO_8859_1),
+            "TOP-SECRET-KEEP-VALUE",
+            "TOP-SECRET-REMOVE-VALUE",
+            "zotero_api_key",
+            "onedrive_refresh_token"
+        )
+        assertTrue(
+            "the gen-2 key must still be active after the secure read",
+            provider.hasKey(2)
+        )
+    }
+
+    @Test
+    fun rotationCreatesOnlyNextGenerationKeyAndReopensWithoutCreatingCounts() {
+        val file = newFile()
+        val provider = GenerationTestKeyProvider()
+        val store = newStore(file, provider)
+
+        seed(store)
+
+        assertEquals(
+            "a fresh container creates only the gen-0 key",
+            listOf(0),
+            provider.createdGenerations
+        )
+        assertEquals(
+            "exactly one generation key was created for the fresh store",
+            1,
+            provider.createCalls
+        )
+
+        store.removeCredentials("some_key")
+
+        assertEquals(
+            "rotation creates exactly the next generation key",
+            listOf(0, 1),
+            provider.createdGenerations
+        )
+        assertEquals("two generation keys were created in total", 2, provider.createCalls)
+        assertEquals(
+            "rotation must publish the next generation container",
+            1,
+            SecretContainerFormat.inspectHeader(file.readBytes()).generation
+        )
+
+        provider.resetCounts()
+
+        val reopened = newStore(file, provider)
+
+        assertEquals("reopening an existing container must not create a key", 0, provider.createCalls)
+        assertTrue(
+            "reopening an existing container must not create a key",
+            provider.createdGenerations.isEmpty()
+        )
+        assertEquals(
+            "reopening must load the key for the header generation",
+            listOf(1),
+            provider.loadExistingGenerations
+        )
+        assertEquals("TOP-SECRET-KEEP-VALUE", reopened.getString("zotero_api_key"))
     }
 }

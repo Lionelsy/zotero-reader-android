@@ -12,8 +12,10 @@ import java.io.IOException
  * to destroy. It goes once the master key is gone, which is when nothing on the container can be
  * read any more. It has to be gone for real: a record the disk will not drop keeps the next launch
  * off the disk as well, because that launch would destroy whatever was saved into the container it
- * opens. `clearAllSecrets()` leaves the record alone on purpose: a wipe whose destruction failed is
- * exactly the case the next launch has to finish.
+ * opens. `clearAllSecrets()` leaves the record of an unfinished destruction alone on purpose: that
+ * is exactly the case the next launch has to finish. Only a complete successful clear-all that
+ * covers the active new container withdraws the import pending-wipe marker; a failed withdrawal
+ * keeps this process fail-closed.
  */
 internal class PendingContainerWipe(
     private val generalStore: GeneralPrefsStore,

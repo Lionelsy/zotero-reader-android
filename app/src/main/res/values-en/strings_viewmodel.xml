@@ -126,6 +126,7 @@
     <string name="viewmodel_config_import_blocked_account_switch">Switching Zotero accounts. Import a configuration after it finishes.</string>
     <string name="viewmodel_config_import_blocked_pending_switch">Confirm or cancel the Zotero API key change before importing a configuration.</string>
     <string name="viewmodel_config_import_blocked_sign_in">OneDrive sign-in is in progress. Finish or cancel it first.</string>
+    <string name="viewmodel_config_import_blocked_secure_storage">Secure storage is unavailable right now, so a configuration cannot be imported. Restart the phone and try again; if it is still unavailable, check Settings → Security status → Storage diagnostics</string>
 
     <!-- Cache limit and clearing the cache -->
     <plurals name="viewmodel_cache_limit_updated">

@@ -475,7 +475,25 @@ interface OneDriveAuthService {
      *
      * Every other way a session ends goes through [signOut] instead: a token that expired or was
      * revoked, a changed application ID, clearing all data, an imported configuration. None of them
-     * is worth the Zotero Key, and none of them is a deletion the user asked for.
+     * is worth the Zotero Key, and none of them is a deletion the user asked for. An imported
+     * configuration whose sign-out removal cannot be persisted tries to record the durable
+     * pending-container-wipe marker instead when session credentials (tokens or account identity)
+     * are parked; a park of bookkeeping removals such as the sign-in attempt timestamp does not
+     * record it. When that record reaches disk, a later launch destroys the container before it can
+     * restore the old session. If the record cannot be written, only this process stays blocked and
+     * a later launch may restore the old session; if the process ends before that durable write
+     * completes, no diagnostic is possible and a later launch may restore the old session. A
+     * complete, successful Clear all data withdraws the marker only when the active store covers
+     * the active new container (a legacy pending-wipe fallback does not) and the active container
+     * and credentials are cleared; withdrawal restores importability in that run only while the
+     * store is persistent and not degraded (a fallback or degraded store stays blocked for the
+     * run). If the withdrawal write fails, the in-process block stays in place and any durable marker
+     * already on disk stays for the next launch to consume (a marker that never reached disk,
+     * such as after a failed record write, leaves no durable marker for the next launch); if a
+     * concurrent downgrade starts while the
+     * false write is in flight and the write-back of true also fails, the in-process block stays
+     * in place, the marker may remain false on disk, and the next launch may not destroy the
+     * container.
      */
     suspend fun signOutForGood(): OneDriveSignOut {
         signOut()

@@ -5688,7 +5688,10 @@ class MainViewModel(
         strings = deps.strings,
         // A sign-in whose authorize intent is being built off the main thread is still pending:
         // it is rewriting the client id and PKCE state and will hand the browser intent to the UI.
-        oneDriveSignInBuilding = oneDriveSignInIntentInFlight.get()
+        oneDriveSignInBuilding = oneDriveSignInIntentInFlight.get(),
+        // Credential writes must be able to reach disk; pure-preference backups are refused too
+        // for one uniform, pre-decrypt entry decision.
+        credentialsPersistable = { prefs.canPersistCredentials }
     )
 
     /**

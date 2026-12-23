@@ -103,8 +103,10 @@ class SecretStoreInstrumentedTest {
     fun resetPersistentState() {
         // The Application singleton opens its own preferences in a background warm-up, which reads
         // OneDrive credentials while constructing the auth manager. Park that store in memory-only
-        // fallback before this class deletes the master keys; otherwise its later read of a deleted
-        // key degrades in the background and destroys the artifacts a test just planted.
+        // fallback before this class deletes the master keys: the helper overwrites the new secret
+        // container with invalid bytes so the next credential read is classified as confirmed
+        // corruption and degrades the store, and its later read can no longer destroy the artifacts
+        // a test just planted.
         parkApplicationPrefsInMemoryFallback()
 
         deletePreferencesFiles()
@@ -119,14 +121,16 @@ class SecretStoreInstrumentedTest {
     private fun parkApplicationPrefsInMemoryFallback() {
         val application = context.applicationContext as? ZoteroOdApplication ?: return
         val appPrefs = runCatching { application.prefs }.getOrNull() ?: return
-        // Writing a probe gives the store a container whose decrypt needs the master key.
-        runCatching { appPrefs.oneDriveRefreshToken = "prefs-parking-probe" }
-        // Deleting the alias makes the next read fail as confirmed corruption, which moves the
-        // store to memory-only fallback and destroys its container and key.
-        deleteNewSecretKeyAlias()
-        runCatching { appPrefs.oneDriveRefreshToken }
-        // Do not keep the probe in the memory fallback visible to later tests.
-        runCatching { appPrefs.oneDriveRefreshToken = null }
+        // P1-9/R-E1: do NOT rely on deleting the master-key alias alone: with the precise classifier a
+        // read after only deleting an alias is no longer guaranteed to be classified as confirmed
+        // corruption on every API level (conservative numeric codes on API 31-32, varying shapes).
+        runCatching { appPrefs.oneDriveRefreshToken = "prefs-parking-probe" }   // probe creates/updates container
+        val wrote = runCatching {
+            newSecretContainerFile(context.noBackupFilesDir).writeBytes("not-a-zrs2-container".toByteArray(Charsets.UTF_8))
+        }.isSuccess
+        if (!wrote) deleteNewSecretKeyAlias()                                   // last-resort fallback on unwritable dir; best-effort only: a live store with a cached masterKey may not degrade immediately
+        runCatching { appPrefs.oneDriveRefreshToken }                           // read → SecretContainerCorruptedException → confirmed corrupt → degradeToMemory (destroys container + aliases)
+        runCatching { appPrefs.oneDriveRefreshToken = null }                    // drop probe from memory fallback
     }
 
     @After

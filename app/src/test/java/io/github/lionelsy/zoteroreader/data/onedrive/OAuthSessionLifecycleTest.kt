@@ -9,6 +9,7 @@ import io.github.lionelsy.zoteroreader.data.backup.ZoteroConfigBackup
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.ContainerDestruction
 import io.github.lionelsy.zoteroreader.data.prefs.CredentialRemoval
+import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
 import io.github.lionelsy.zoteroreader.data.prefs.GeneralPrefsStore
 import io.github.lionelsy.zoteroreader.data.prefs.InMemorySecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
@@ -16,6 +17,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.LegacyCleanupAttempt
 import io.github.lionelsy.zoteroreader.data.prefs.LegacySecretCleanupHook
 import io.github.lionelsy.zoteroreader.data.prefs.ResilientSecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.SecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.WipeRecord
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -68,7 +70,10 @@ class OAuthSessionLifecycleTest {
     fun setUp() {
         server = MockWebServer()
         server.start()
-        prefs = AppPreferences.createForTesting(strings = strings)
+        prefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
         authManager = OneDriveAuthManager(
             prefs = prefs,
             // Deliberately inject an insecure global-style client to verify OneDriveAuthManager
@@ -1279,6 +1284,10 @@ class OAuthSessionLifecycleTest {
         authManager.adoptRestoredSession {
             ConfigBackupManager.apply(prefs, restoredBackup(), strings)
         }
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
         assertEquals(0, server.requestCount)
         assertTrue("the settings screen must show the restored account", authManager.accountState.value.isSignedIn)
         assertEquals("restored@example.com", authManager.accountState.value.email)
@@ -1322,6 +1331,10 @@ class OAuthSessionLifecycleTest {
         authManager.adoptRestoredSession {
             ConfigBackupManager.apply(prefs, restoredBackup(clientId = "backup-beta"), strings)
         }
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
 
         server.enqueue(
             MockResponse().setResponseCode(200)
@@ -1350,6 +1363,10 @@ class OAuthSessionLifecycleTest {
         authManager.adoptRestoredSession {
             ConfigBackupManager.apply(prefs, restoredBackup(), strings)
         }
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
 
         // The settings screen saves another application's ID straight into the preferences.
         prefs.oneDriveClientId = "switched-in-settings"
@@ -1372,6 +1389,10 @@ class OAuthSessionLifecycleTest {
         // only re-read the account cache.
         authManager.signOut()
         ConfigBackupManager.apply(prefs, restoredBackup(), strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
         authManager.refreshAccountStateFromPrefs()
 
         assertTrue("the account cache alone already looks restored", authManager.accountState.value.isSignedIn)
@@ -1401,6 +1422,10 @@ class OAuthSessionLifecycleTest {
                 concurrentRequest.isCompleted
             )
         }
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
 
         assertEquals("queued-access", concurrentRequest.await().getOrThrow())
         assertEquals("queued-refresh", prefs.oneDriveRefreshToken)

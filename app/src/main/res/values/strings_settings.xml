@@ -309,6 +309,8 @@
     <string name="settings_backup_select_file_required">请选择一个备份文件</string>
     <string name="settings_backup_working_checking_import">正在解密并检查…</string>
     <string name="settings_backup_import_failed_inspect">导入失败，请检查密码或文件</string>
+    <string name="settings_backup_import_storage_lost">导入过程中安全存储不可用或已改为只用内存保存，本次导入没有完成，也没有报告为已恢复；应用已尽可能撤销或清除本次写入的凭据，请重新输入需要的凭据，或等安全存储恢复后重新导入</string>
+    <string name="settings_backup_import_storage_lost_after_clear">更换 Zotero 账号时已清除旧账号的本地数据，但随后安全存储不可用或已改为只用内存保存，本次导入没有完成，也没有报告为已恢复；请等安全存储恢复后重新导入</string>
     <string name="settings_backup_choose_location">选择保存位置</string>
     <string name="settings_backup_decrypt_and_import">解密并导入</string>
     <string name="settings_backup_cancel">取消</string>

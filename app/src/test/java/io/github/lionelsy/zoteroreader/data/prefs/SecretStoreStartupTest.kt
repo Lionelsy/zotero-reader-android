@@ -935,6 +935,130 @@ class SecretStoreStartupTest {
         assertSanitizedOutcome(h, outcome, prefs, "pending legacy wipe")
     }
 
+    @Test
+    fun legacyPendingWipeFallback_completeClearAllKeepsNewContainerMarkerAndStaysBlocked() {
+        val h = StartupHarness()
+        h.general.seedBoolean(legacyWipeKey, true)
+        h.general.seedBoolean(newWipeKey, true)
+        h.legacyExists = true
+        h.legacyDestroyResult = { survived() }
+        h.openStoreProvider = { throw AssertionError("openNewStore must not be called") }
+
+        val outcome = h.start()
+        val prefs = h.buildPrefs(outcome)
+
+        assertNotNull("the unfinished legacy wipe must leave the launch in fallback", outcome.initFailure)
+        assertFalse(outcome.store.isHardwareBackedPersistent)
+        assertTrue("the new-container marker must still be recorded", h.general.booleanValue(newWipeKey) == true)
+        assertTrue(
+            "the new-container marker must block imports on this launch",
+            CredentialResilienceBridge.pendingImportRollbackWipeFlag(prefs)
+        )
+        assertEquals("the legacy wipe attempt must have run", 1, h.legacyDestroyerCalls)
+        assertEquals("the legacy fallback must not touch the new container", 0, h.newDestroyerCalls)
+
+        h.legacyDestroyResult = { destroyed() }
+        val wipe = prefs.clearAllSecrets()
+
+        assertTrue("clear-all must destroy the legacy container and succeed: ${wipe.failure}", wipe.isSuccess)
+        assertTrue(wipe.memoryCleared && wipe.diskCleared)
+        assertFalse(prefs.savedSecretsMaySurviveWipe)
+        assertFalse(h.general.booleanValue(legacyWipeKey) == true)
+        assertTrue(
+            "a legacy-only clear-all must keep the new-container marker recorded",
+            h.general.booleanValue(newWipeKey) == true
+        )
+        assertTrue(
+            "a legacy-only clear-all must keep the in-process block",
+            CredentialResilienceBridge.pendingImportRollbackWipeFlag(prefs)
+        )
+        assertTrue(
+            "a legacy-only clear-all must never write the new-container marker false, got ${h.events}",
+            h.events.none { it.startsWith("durable:$newWipeKey=false") }
+        )
+        assertFalse(CredentialResilienceBridge.canPersistCredentials(prefs))
+    }
+
+    @Test
+    fun legacyPendingWipeFallback_withRecordStuckClearAllKeepsNewContainerMarker() {
+        val h = StartupHarness()
+        h.general.seedBoolean(legacyWipeKey, true)
+        h.general.seedBoolean(newWipeKey, true)
+        h.general.refuseDurable = { key, value -> key == legacyWipeKey && !value }
+        h.legacyExists = true
+        h.legacyDestroyResult = { survived() }
+        h.openStoreProvider = { throw AssertionError("openNewStore must not be called") }
+
+        val outcome = h.start()
+        val prefs = h.buildPrefs(outcome)
+
+        assertNotNull("the unfinished legacy wipe must leave the launch in fallback", outcome.initFailure)
+        h.legacyDestroyResult = { destroyed() }
+        val wipe = prefs.clearAllSecrets()
+
+        assertTrue("clear-all must destroy the legacy container: ${wipe.failure}", wipe.diskCleared)
+        assertTrue(
+            "a refused legacy record clear keeps the legacy record",
+            h.general.booleanValue(legacyWipeKey) == true
+        )
+        assertTrue(
+            "a legacy-only clear-all must keep the new-container marker recorded",
+            h.general.booleanValue(newWipeKey) == true
+        )
+        assertTrue(
+            "a legacy-only clear-all must keep the in-process block",
+            CredentialResilienceBridge.pendingImportRollbackWipeFlag(prefs)
+        )
+        assertTrue(
+            "a legacy-only clear-all must never write the new-container marker false, got ${h.events}",
+            h.events.none { it.startsWith("durable:$newWipeKey=false") }
+        )
+        assertFalse(CredentialResilienceBridge.canPersistCredentials(prefs))
+    }
+
+    @Test
+    fun newPendingWipeFallback_completeClearAllWithdrawsNewContainerMarker() {
+        val h = StartupHarness()
+        h.general.seedBoolean(newWipeKey, true)
+        h.legacyExists = false
+        h.newDestroyResult = { survived() }
+        h.openStoreProvider = { throw AssertionError("openNewStore must not be called") }
+
+        val outcome = h.start()
+        val prefs = h.buildPrefs(outcome)
+
+        assertNotNull("the unfinished new-container wipe must leave the launch in fallback", outcome.initFailure)
+        assertEquals("the new wipe attempt must have run", 1, h.newDestroyerCalls)
+        assertEquals("no legacy destroyer may run for a new-container wipe", 0, h.legacyDestroyerCalls)
+        assertTrue(h.general.booleanValue(newWipeKey) == true)
+        assertTrue(
+            "the new-container marker must block imports on this launch",
+            CredentialResilienceBridge.pendingImportRollbackWipeFlag(prefs)
+        )
+
+        h.newDestroyResult = { destroyed() }
+        val wipe = prefs.clearAllSecrets()
+
+        assertTrue("clear-all must destroy the new container and succeed: ${wipe.failure}", wipe.isSuccess)
+        assertTrue(wipe.memoryCleared && wipe.diskCleared && wipe.diskContainerDeleted)
+        assertFalse(
+            "a complete new-container clear-all must clear the marker",
+            h.general.booleanValue(newWipeKey) == true
+        )
+        assertFalse(
+            "a complete new-container clear-all must clear the in-process marker flag",
+            CredentialResilienceBridge.pendingImportRollbackWipeFlag(prefs)
+        )
+        assertTrue(
+            "the complete new-container wipe must write the marker false, got ${h.events}",
+            h.events.any { it == "durable:$newWipeKey=false:ok" }
+        )
+        assertFalse(
+            "a store still in the pending-wipe fallback must stay blocked for this run after withdrawal",
+            CredentialResilienceBridge.canPersistCredentials(prefs)
+        )
+    }
+
     // ---------------------------------------------------------------------------------------
     // (5) Legacy migration branches
     // ---------------------------------------------------------------------------------------

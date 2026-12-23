@@ -2,8 +2,10 @@ package io.github.lionelsy.zoteroreader.data.backup
 
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
 import io.github.lionelsy.zoteroreader.data.prefs.GeneralPrefsStore
 import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
 import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -96,10 +98,15 @@ class ConfigBackupLegacyBackupTest {
         assertTrue(plan.restoresOneDrive)
         assertTrue(plan.restoresPreferences)
         val prefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
             generalStore = generalStore,
             strings = strings
         )
         val report = ConfigBackupManager.apply(prefs, payload, strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
         return Applied(payload, prefs, generalStore, report)
     }
 

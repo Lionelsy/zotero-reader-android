@@ -44,6 +44,8 @@ class SecretStoreStartupPreferencesTest {
 
         override fun loadOrCreateKey(): SecretKey = key
 
+        override fun loadExistingKey(): SecretKey? = key
+
         override fun deleteKey(): Boolean {
             deleteCalls++
             return true

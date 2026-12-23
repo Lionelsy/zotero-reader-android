@@ -68,9 +68,18 @@ class AppPreferencesClearTest {
         unfinishedDestruction: ContainerDestruction?
     ): SecretStore {
         val type = Class.forName("io.github.lionelsy.zoteroreader.data.prefs.ResilientSecretStore")
-        val constructor = type.declaredConstructors.single { it.parameterCount == 3 }
+        val constructor = type.declaredConstructors.single {
+            !it.isSynthetic && it.parameterCount == 4
+        }
         constructor.isAccessible = true
-        return constructor.newInstance(delegate, deleteDiskContainer, unfinishedDestruction) as SecretStore
+        // clearAllCoversActiveContainer=true: these fixtures are ordinary stores, not the legacy
+        // pending-wipe fallback whose clear-all cannot reach the active new container.
+        return constructor.newInstance(
+            delegate,
+            deleteDiskContainer,
+            unfinishedDestruction,
+            true
+        ) as SecretStore
     }
 
     /**

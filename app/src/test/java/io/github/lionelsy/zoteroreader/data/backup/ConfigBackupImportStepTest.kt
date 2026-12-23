@@ -3,6 +3,8 @@ package io.github.lionelsy.zoteroreader.data.backup
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
+import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
@@ -48,7 +50,10 @@ class ConfigBackupImportStepTest {
         events.clear()
         deviceUserId = "111"
         deviceUsername = "alice"
-        prefs = AppPreferences.createForTesting(strings = ResourceFileAppStrings())
+        prefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = ResourceFileAppStrings()
+        )
         // Account 111 is configured and in use: a Key, a live OneDrive session, a preference.
         prefs.zoteroApiKey = "KEY_ALICE"
         prefs.zoteroUserId = "111"
@@ -99,13 +104,21 @@ class ConfigBackupImportStepTest {
         prefs.showAutoTags
     )
 
+    private fun stepWith(effects: ConfigBackupImportEffects): ConfigBackupImportStep =
+        CredentialResilienceBridge.stepWithGates(
+            { deviceUserId },
+            { deviceUsername },
+            effects,
+            strings,
+            { CredentialResilienceBridge.canPersistCredentials(prefs) },
+            { CredentialResilienceBridge.allCredentialWritesPersisted(prefs) }
+        )
+
     private fun step(
         payload: ConfigBackupPayload,
         progress: ReadingProgressRestoreReport = ReadingProgressRestoreReport.NotIncluded
-    ) = ConfigBackupImportStep(
-        currentUserId = { deviceUserId },
-        currentUsername = { deviceUsername },
-        effects = ConfigBackupImportEffects(
+    ) = stepWith(
+        ConfigBackupImportEffects(
             clearPreviousAccountData = { events += "clear-previous-account" },
             signOutOneDrive = { events += "sign-out-onedrive" },
             writeConfiguration = {
@@ -122,8 +135,7 @@ class ConfigBackupImportStepTest {
                 events += "restore-progress"
                 progress
             }
-        ),
-        strings = strings
+        )
     )
 
     /** Step 1 ("decrypt and decide") against the device account as it is right now. */
@@ -352,10 +364,8 @@ class ConfigBackupImportStepTest {
         // "Clear all data" gives up waiting for a writer after a few seconds and wipes anyway. The
         // import's job is cancelled while the wipe is still running, i.e. before any credential
         // of the backup could be written.
-        val cancellingStep = ConfigBackupImportStep(
-            currentUserId = { deviceUserId },
-            currentUsername = { deviceUsername },
-            effects = ConfigBackupImportEffects(
+        val cancellingStep = stepWith(
+            ConfigBackupImportEffects(
                 clearPreviousAccountData = {
                     events += "clear-previous-account"
                     currentCoroutineContext().job.cancel()
@@ -375,8 +385,7 @@ class ConfigBackupImportStepTest {
                     events += "restore-progress"
                     ReadingProgressRestoreReport.NotIncluded
                 }
-            ),
-            strings = strings
+            )
         )
 
         val job = launch {
@@ -476,10 +485,18 @@ class ConfigBackupImportStepTest {
     @Test
     fun summary_promisesUntouchedLocalData_onlyWhenNothingWasCleared() {
         // The bare preference write really never touches the library, so its line is true…
+        val barePrefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = ResourceFileAppStrings()
+        )
         val bareWrite = ConfigBackupManager.apply(
-            AppPreferences.createForTesting(strings = ResourceFileAppStrings()),
+            barePrefs,
             backup(),
             strings
+        )
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(barePrefs)
         )
         assertFalse(bareWrite.clearedPreviousAccountData)
         assertFalse(bareWrite.restoredCacheLimit)
@@ -503,10 +520,18 @@ class ConfigBackupImportStepTest {
         assertTrue(cleared.summary(strings).contains("已清除"))
 
         // A restored cache limit can evict PDFs above it, so that case says so as well.
+        val withLimitPrefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = ResourceFileAppStrings()
+        )
         val withLimit = ConfigBackupManager.apply(
-            AppPreferences.createForTesting(strings = ResourceFileAppStrings()),
+            withLimitPrefs,
             backup().copy(preferences = PreferencesConfigBackup(cacheLimitBytes = 1L, showAutoTags = true)),
             strings
+        )
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(withLimitPrefs)
         )
         assertTrue(withLimit.restoredCacheLimit)
         assertEquals(
@@ -627,10 +652,8 @@ class ConfigBackupImportStepTest {
     @Test
     fun aFailingProgressRestore_neverFailsTheImport() = runBlocking {
         val payload = backup(userId = "111", username = "alice", apiKey = "KEY_ALICE_ROTATED")
-        val failingStep = ConfigBackupImportStep(
-            currentUserId = { deviceUserId },
-            currentUsername = { deviceUsername },
-            effects = ConfigBackupImportEffects(
+        val failingStep = stepWith(
+            ConfigBackupImportEffects(
                 clearPreviousAccountData = { events += "clear-previous-account" },
                 signOutOneDrive = { events += "sign-out-onedrive" },
                 writeConfiguration = {
@@ -641,8 +664,7 @@ class ConfigBackupImportStepTest {
                 // The configuration is already written when this runs; its failure must stay in
                 // the report instead of turning the import into an error.
                 restoreReadingProgress = { throw IOException("disk full") }
-            ),
-            strings = strings
+            )
         )
 
         val report = appliedReport(
