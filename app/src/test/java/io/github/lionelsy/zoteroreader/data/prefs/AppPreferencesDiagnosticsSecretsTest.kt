@@ -5,8 +5,12 @@ import io.github.lionelsy.zoteroreader.currentCrashSanitizerSecrets
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Explicit credential stripping for crash and diagnostics output: every stored UI-visible secret
@@ -122,5 +126,50 @@ class AppPreferencesDiagnosticsSecretsTest {
         } finally {
             SafeCrashRecorder.setExtraSecretsProvider(null)
         }
+    }
+
+    @Test
+    fun diagnosticsSecretValuesDoesNotWaitForSecretStateLockOnTheInMemoryStore() {
+        val prefs = newPrefs()
+        val apiKey = "IN_MEMORY_KEY_SENTINEL_4242"
+        val accessToken = "IN_MEMORY_ACCESS_SENTINEL_4343"
+        prefs.zoteroApiKey = apiKey
+        prefs.oneDriveAccessToken = accessToken
+
+        // White-box probe: hold the state lock the way a secret mutation does, so an in-memory
+        // diagnostics read that tried to take it could never finish inside this block.
+        val lockField = AppPreferences::class.java.getDeclaredField("secretStateLock")
+        lockField.isAccessible = true
+        val stateLock: Any = lockField.get(prefs)!!
+
+        val finished = CountDownLatch(1)
+        val values = AtomicReference<List<String>>(emptyList())
+        val failure = AtomicReference<Throwable?>(null)
+        val reader = Thread({
+            runCatching { prefs.diagnosticsSecretValues() }
+                .onSuccess { values.set(it) }
+                .onFailure { failure.set(it) }
+            finished.countDown()
+        }, "in-memory-diagnostics-reader")
+        reader.isDaemon = true
+
+        try {
+            synchronized(stateLock) {
+                reader.start()
+                val completed = finished.await(5, TimeUnit.SECONDS)
+                assertTrue(
+                    "diagnosticsSecretValues() on the in-memory store must not wait for " +
+                        "secretStateLock; reader state ${reader.state}, finished=${finished.count}",
+                    completed
+                )
+            }
+        } finally {
+            // Leaving the block releases the state lock, so a reader that did take it finishes
+            // before the join and no thread is left behind.
+            reader.join(5_000)
+        }
+        assertFalse("the diagnostics reader must finish once the state lock is released", reader.isAlive)
+        assertNull("the diagnostics reader must not throw: ${failure.get()}", failure.get())
+        assertEquals(listOf(apiKey, accessToken), values.get())
     }
 }

@@ -40,7 +40,11 @@ class AutoSyncCoordinator(
         }
     }
 
-    /** Called on a resumed-Activity 0→1 transition (not on rotation/config changes). */
+    /**
+     * Called when a start that is not a configuration change takes the app from the background to
+     * the foreground, once startup has armed auto-sync; or once when startup becomes ready while
+     * such a start had been deferred until then.
+     */
     fun onAppForegrounded() {
         synchronized(lock) {
             pendingForeground?.cancel()

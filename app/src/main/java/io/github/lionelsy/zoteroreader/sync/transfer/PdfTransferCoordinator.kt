@@ -95,7 +95,13 @@ class PdfTransferCoordinator(
         var cancelReason: TransferCancelReason? = null
         var waitReason: String? = null
         var waitRemainingMillis: Long = 0L
-        /** When non-null this queued entry starts only after the referenced running entry settles. */
+        /**
+         * When non-null, the same-key entry this one is waiting for. It is set while the entry is
+         * queued behind that entry and cleared when the scheduler takes the entry; a terminal
+         * entry keeps whatever it had. A later enqueue for the same key can hand a waiting
+         * entry to the scheduler again, so the leader may still be settling when its follower
+         * starts.
+         */
         var dependsOn: String? = null
     }
 
@@ -179,6 +185,7 @@ class PdfTransferCoordinator(
         var leaseToClose: MaintenanceGate.Lease? = null
         var added = false
         var promotedExisting = false
+        var followerAdmitted = false
         val normalizedKey = attachment.key
         synchronized(lock) {
             if (maintenanceDepth > 0 || (keyMaintenanceDepth[normalizedKey] ?: 0) > 0) {
@@ -256,32 +263,17 @@ class PdfTransferCoordinator(
                     promotedExisting = true
                     changed = true
                 }
+                val wasWaiting = existing.dependsOn != null
                 if (interactiveConflict && existing.state == TransferItemState.QUEUED) {
                     existing.kind = kind
                     existing.redownload = redownload
                     existing.resolver = resolver
                     scheduler.removeQueued(existing.id)
-                    scheduler.submit(
-                        TransferScheduler.Request(
-                            id = existing.id,
-                            attachmentKey = existing.attachment.key,
-                            priority = existing.priority,
-                            kind = existing.kind,
-                            batchId = existing.batchId
-                        )
-                    )
+                    followerAdmitted = scheduleEntryLocked(existing) && wasWaiting
                     changed = true
                 } else if (changed && existing.state == TransferItemState.QUEUED) {
                     scheduler.removeQueued(existing.id)
-                    scheduler.submit(
-                        TransferScheduler.Request(
-                            id = existing.id,
-                            attachmentKey = existing.attachment.key,
-                            priority = existing.priority,
-                            kind = existing.kind,
-                            batchId = existing.batchId
-                        )
-                    )
+                    followerAdmitted = scheduleEntryLocked(existing) && wasWaiting
                 }
                 if (changed) publishLocked()
                 existingHandle = TransferHandle(existing.id, normalizedKey, existing.result, this)
@@ -302,15 +294,7 @@ class PdfTransferCoordinator(
                 lease = sharedLease
             )
             entries[id] = entry
-            scheduler.submit(
-                TransferScheduler.Request(
-                    id = id,
-                    attachmentKey = normalizedKey,
-                    priority = priority,
-                    kind = kind,
-                    batchId = batchId
-                )
-            )
+            scheduleEntryLocked(entry)
             ensureBatchLocked(batchId, attachment, kind)
             added = true
             publishLocked()
@@ -320,7 +304,7 @@ class PdfTransferCoordinator(
         leaseToClose?.close()
         rejected?.let { return it }
         if (added) ensureProgressCollector()
-        if (added || promotedExisting) requestPump()
+        if (added || promotedExisting || followerAdmitted) requestPump()
         return existingHandle!!
     }
 
@@ -334,43 +318,60 @@ class PdfTransferCoordinator(
         )
     }
 
-    fun cancelItem(transferId: String, reason: TransferCancelReason = TransferCancelReason.USER): Boolean {
+    fun cancelItem(transferId: String, reason: TransferCancelReason = TransferCancelReason.USER): Boolean =
+        cancelEntries(listOf(transferId), reason)
+
+    /**
+     * Cancels every entry of [transferIds] that is still queued or running, all under one lock:
+     * each is taken out before any follower is released, so a follower that is on the list
+     * itself is never started only to be cancelled a moment later. The list is captured by the
+     * caller, so an entry queued after that is not touched. Followers that stay are handed to
+     * the scheduler as soon as the entry they wait for can no longer run; those waiting for a
+     * running entry are released when it settles.
+     */
+    private fun cancelEntries(transferIds: Collection<String>, reason: TransferCancelReason): Boolean {
         val jobs = mutableListOf<Pair<Job, String>>()
         val completions = mutableListOf<Pair<Entry, Result<File>>>()
         val leases = mutableListOf<MaintenanceGate.Lease>()
-        var changed = false
-        synchronized(lock) {
-            val entry = entries[transferId] ?: return false
-            if (entry.state != TransferItemState.QUEUED && entry.state != TransferItemState.RUNNING) {
-                return false
+        val changed = synchronized(lock) {
+            val targets = transferIds.mapNotNull { entries[it] }.filter {
+                (it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING) &&
+                    it.cancelReason == null
             }
-            if (entry.cancelReason != null) return false
-            changed = true
-            entry.cancelReason = reason
-            if (entry.state == TransferItemState.QUEUED) {
-                scheduler.removeQueued(transferId)
-                entry.state = TransferItemState.CANCELLED
-                entry.failureMessage = null
-                entry.retryable = false
-                if (entry.completed.compareAndSet(false, true)) {
-                    completions += entry to Result.failure(DownloadCancelledException(entry.attachment.key))
+            if (targets.isEmpty()) return false
+            targets.forEach { entry ->
+                entry.cancelReason = reason
+                if (entry.state == TransferItemState.QUEUED) {
+                    scheduler.removeQueued(entry.id)
+                    entry.state = TransferItemState.CANCELLED
+                    entry.failureMessage = null
+                    entry.retryable = false
+                    if (entry.completed.compareAndSet(false, true)) {
+                        completions += entry to Result.failure(DownloadCancelledException(entry.attachment.key))
+                    }
+                    entry.lease?.let { leases += it }
+                } else {
+                    // Free the scheduler slot/key immediately so a new open does not join or wait on
+                    // the cancelling item; the physical job still settles through completeItem.
+                    scheduler.removeActive(entry.id)
+                    entry.job?.let { jobs += it to entry.attachment.key }
                 }
-                entry.lease?.let { leases += it }
-                publishLocked()
-                syncWorkLeaseLocked()
-            } else {
-                // Free the scheduler slot/key immediately so a new open does not join or wait on
-                // the cancelling item; the physical job still settles through completeItem.
-                scheduler.removeActive(transferId)
-                entry.job?.let { jobs += it to entry.attachment.key }
-                publishLocked()
             }
+            // Second pass: by now every listed entry is terminal or settling, so a follower that is
+            // still queued is not on the list and must not be left waiting for a cancelled leader.
+            targets.forEach { entry ->
+                if (entry.state == TransferItemState.CANCELLED) releaseDependentsLocked(entry.id)
+            }
+            publishLocked()
+            syncWorkLeaseLocked()
+            true
         }
+        if (!changed) return false
         jobs.forEach { (job, key) -> cancelRunningJob(job, key) }
         completions.forEach { (entry, result) -> entry.result.complete(result) }
         leases.forEach { it.close() }
-        if (changed) requestPump()
-        return changed
+        requestPump()
+        return true
     }
 
     /** Cancels every queued/running item for [attachmentKey]; used by per-key cache removal. */
@@ -386,9 +387,7 @@ class PdfTransferCoordinator(
                 }
                 .map { it.id }
         }
-        var changed = false
-        ids.forEach { id -> if (cancelItem(id, reason)) changed = true }
-        return changed
+        return cancelEntries(ids, reason)
     }
 
     fun cancelBatch(batchId: String): Boolean {
@@ -403,7 +402,7 @@ class PdfTransferCoordinator(
                 .map { it.id }
         }
         if (ids.isEmpty()) return false
-        ids.forEach { cancelItem(it, TransferCancelReason.USER) }
+        cancelEntries(ids, TransferCancelReason.USER)
         synchronized(lock) { publishLocked() }
         return true
     }
@@ -478,15 +477,7 @@ class PdfTransferCoordinator(
             entry.epoch = maintenanceEpoch
             entry.lease = sharedLease
             entry.batchIds.forEach { batches[it]?.cancelRequested = false }
-            scheduler.submit(
-                TransferScheduler.Request(
-                    id = entry.id,
-                    attachmentKey = entry.attachment.key,
-                    priority = entry.priority,
-                    kind = entry.kind,
-                    batchId = entry.batchId
-                )
-            )
+            scheduleEntryLocked(entry)
             publishLocked()
             syncWorkLeaseLocked()
             ensureProgressCollector()
@@ -792,6 +783,7 @@ class PdfTransferCoordinator(
                     val failure = result
                     completions += entry to failure
                     if (!skipped && isSourceStoppingFailure(actualError) && entry.batchIds.isNotEmpty()) {
+                        val skippedInBatch = mutableListOf<Entry>()
                         entries.values
                             .filter {
                                 it.state == TransferItemState.QUEUED &&
@@ -803,6 +795,7 @@ class PdfTransferCoordinator(
                                 queued.failureMessage = failureMessage(error)
                                 queued.retryable = false
                                 queued.cancelReason = null
+                                skippedInBatch += queued
                                 if (queued.completed.compareAndSet(false, true)) {
                                     completions += queued to Result.failure(
                                         TransferSourceStoppedException(
@@ -813,6 +806,9 @@ class PdfTransferCoordinator(
                                 }
                                 queued.lease?.let { leases += it }
                             }
+                        skippedInBatch.forEach { skippedEntry ->
+                            releaseDependentsLocked(skippedEntry.id)
+                        }
                     }
                 }
             }
@@ -826,22 +822,57 @@ class PdfTransferCoordinator(
         requestPump()
     }
 
-    /** A semantic-conflict follower queued behind [settledId] becomes schedulable now. */
+    /**
+     * Hands [entry] to the scheduler and keeps its dependency in step with the answer. When
+     * another live item already holds its attachment key the scheduler refuses it (`Existing`):
+     * the entry then waits as that item's follower and is handed over again when the dependency
+     * is released. Returns true when nothing blocks the entry: the scheduler took it, or it named
+     * no other live entry to wait for.
+     */
+    private fun scheduleEntryLocked(entry: Entry): Boolean {
+        val outcome = scheduler.submit(
+            TransferScheduler.Request(
+                id = entry.id,
+                attachmentKey = entry.attachment.key,
+                priority = entry.priority,
+                kind = entry.kind,
+                batchId = entry.batchId
+            )
+        )
+        return when (outcome) {
+            is TransferScheduler.SubmitOutcome.Added -> {
+                entry.dependsOn = null
+                true
+            }
+            is TransferScheduler.SubmitOutcome.Existing -> {
+                val leader = entries[outcome.id]
+                if (leader == null || leader.id == entry.id) {
+                    // The scheduler named no other live entry in this map — at most the
+                    // entry itself, which is queued and waits for nobody — so there is
+                    // nothing to wait for.
+                    entry.dependsOn = null
+                    true
+                } else {
+                    entry.dependsOn = leader.id
+                    // The scheduler has already moved the leader up; the leader's own priority
+                    // follows, the way [enqueue] keeps it in step.
+                    if (outcome.promoted && entry.priority.ordinal < leader.priority.ordinal) {
+                        leader.priority = entry.priority
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    /**
+     * Followers queued behind [settledId] are handed to the scheduler again, each on its own. One
+     * whose Key has another live entry waits behind that entry instead of being queued.
+     */
     private fun releaseDependentsLocked(settledId: String) {
         entries.values
             .filter { it.dependsOn == settledId && it.state == TransferItemState.QUEUED }
-            .forEach { follower ->
-                follower.dependsOn = null
-                scheduler.submit(
-                    TransferScheduler.Request(
-                        id = follower.id,
-                        attachmentKey = follower.attachment.key,
-                        priority = follower.priority,
-                        kind = follower.kind,
-                        batchId = follower.batchId
-                    )
-                )
-            }
+            .forEach { follower -> scheduleEntryLocked(follower) }
     }
 
     private fun cancelRunningJob(job: Job, attachmentKey: String) {

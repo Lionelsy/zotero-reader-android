@@ -211,7 +211,7 @@ class AccountSwitchWiringContractTest {
             // account captured with the dialog as the consent.
             events.clear()
             saveResult = Result.success(ZoteroKeySaveOutcome.Saved(bob, switchedAccount = true))
-            controller.confirmSwitch(pending, startedEpoch = 0L)
+            controller.confirmSwitch(waitForWriters = { 0L }, stopTransfers = {})
             assertEquals(
                 listOf("reset", "save:222:111", "saved:222:true"),
                 events
@@ -946,6 +946,16 @@ class AccountSwitchWiringContractTest {
             gate(false, false, ZoteroKeyValidationUiState.Validating("Verifying"), false)
         )
         assertEquals(
+            "a confirmed switch that is still running blocks the import with its own message",
+            strings[R.string.viewmodel_config_import_blocked_account_switch],
+            gate(
+                false,
+                false,
+                ZoteroKeyValidationUiState.Validating("Switching", accountSwitch = true),
+                false
+            )
+        )
+        assertEquals(
             strings[R.string.viewmodel_config_import_blocked_sign_in],
             gate(false, false, ZoteroKeyValidationUiState.Idle, true)
         )
@@ -1270,5 +1280,35 @@ class AccountSwitchWiringContractTest {
         assertTrue("no payload is encoded after a failed read", encodedFailed.isEmpty())
         assertFalse(failureEvents.contains("capture"))
         assertFalse(failureEvents.contains("encode"))
+    }
+
+    @Test
+    fun aRunningSyncOutranksAConfirmedSwitchAtTheImportGate() {
+        val switching = ZoteroKeyValidationUiState.Validating("Switching", accountSwitch = true)
+        // The gate keeps its baseline priority: clearing, then a running sync, then the Key
+        // states. A confirmed switch only names which Key state is blocking; it must not be
+        // reported ahead of a sync that is already running.
+        assertEquals(
+            "a running sync keeps the sync message while a confirmed switch is also running",
+            strings[R.string.viewmodel_config_import_blocked_sync],
+            ConfigImportGate.blockReason(
+                isClearing = false,
+                syncRunning = true,
+                keyValidation = switching,
+                oneDriveSignInPending = false,
+                strings = strings
+            )
+        )
+        assertEquals(
+            "a pending sign-in does not outrank the running sync next to a confirmed switch",
+            strings[R.string.viewmodel_config_import_blocked_sync],
+            ConfigImportGate.blockReason(
+                isClearing = false,
+                syncRunning = true,
+                keyValidation = switching,
+                oneDriveSignInPending = true,
+                strings = strings
+            )
+        )
     }
 }

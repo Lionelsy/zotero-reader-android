@@ -37,6 +37,9 @@ internal object ConfigImportGate {
     ): String? = when {
         isClearing -> strings[R.string.viewmodel_clearing_in_progress]
         syncRunning -> strings[R.string.viewmodel_config_import_blocked_sync]
+        // A confirmed switch says so; it is not a Key verification the user started.
+        keyValidation is ZoteroKeyValidationUiState.Validating && keyValidation.accountSwitch ->
+            strings[R.string.viewmodel_config_import_blocked_account_switch]
         keyValidation is ZoteroKeyValidationUiState.Validating ->
             strings[R.string.viewmodel_config_import_blocked_key_validation]
         keyValidation is ZoteroKeyValidationUiState.AwaitingAccountSwitchConfirmation ->

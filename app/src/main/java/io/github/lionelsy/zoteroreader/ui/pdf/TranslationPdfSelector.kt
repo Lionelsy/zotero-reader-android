@@ -335,17 +335,23 @@ object TranslationPdfSelector {
     /**
      * Finds a short standalone `dual`/`mono` marker at the end (optionally followed by a
      * version/copy suffix) or immediately before a sibling format token such as `dual-mono`.
+     *
+     * The returned text keeps the name's own capitalisation. Only the marker's position is
+     * looked up in [lowercaseEachCharacter]; every decision about that position (boundary,
+     * negation, allowed suffix) is made on the name before and after it, lower-cased as whole
+     * strings.
      */
     private fun findShortMarker(strippedName: String, marker: String): String? {
-        val lower = strippedName.lowercase()
         val suffixPattern = "(?:(?:v\\d+|copy|副本|\\(\\d+\\))[_\\-\\s]*)*" // not-ui-text: filename marker token
         val suffixRegex = Regex("^[_\\-\\s]*$suffixPattern$", RegexOption.IGNORE_CASE) // not-ui-text: filename marker token
         val siblingRegex = Regex("^[_\\-\\s]+(?:dual|mono)[_\\-\\s]*$suffixPattern$", RegexOption.IGNORE_CASE)
-        var index = lower.indexOf(marker)
+        val folded = lowercaseEachCharacter(strippedName)
+        var index = folded.indexOf(marker)
         while (index >= 0) {
-            val before = lower.substring(0, index)
-            val after = lower.substring(index + marker.length)
-            val startsAtBoundary = index == 0 || lower[index - 1] in "_- \t.()[]"
+            val before = strippedName.substring(0, index).lowercase()
+            val after = strippedName.substring(index + marker.length).lowercase()
+            val characterBefore = before.lastOrNull()
+            val startsAtBoundary = index == 0 || (characterBefore != null && characterBefore in "_- \t.()[]")
             val endsAtBoundary = after.isEmpty() || after.first() in "_- \t.()[]"
             if (startsAtBoundary && endsAtBoundary) {
                 val precedingTokens = before.split(TAG_SEPARATOR).filter { it.isNotEmpty() }
@@ -353,13 +359,32 @@ object TranslationPdfSelector {
                 if (!negated) {
                     val allowedTrailing = suffixRegex.matches(after) || siblingRegex.matches(after)
                     if (allowedTrailing) {
-                        val separator = if (index > 0 && lower[index - 1] in "_- \t") lower[index - 1].toString() else ""
+                        val separator =
+                            if (characterBefore != null && characterBefore in "_- \t") characterBefore.toString() else ""
+                        // `folded` has exactly one character per character of the name, so an
+                        // index found in it addresses the same character of the name: the slice
+                        // can neither run past the end nor slip onto neighbouring characters.
                         return separator + strippedName.substring(index, index + marker.length)
                     }
                 }
             }
-            index = lower.indexOf(marker, index + 1)
+            index = folded.indexOf(marker, index + 1)
         }
         return null
+    }
+
+    /**
+     * [name] with each of its UTF-16 code units lower-cased on its own: every code unit of
+     * [name] gets one position in the result, so the result is the same length as [name]. Each
+     * code unit takes its simple lower-case mapping, so a letter outside the Basic Multilingual
+     * Plane, made of two surrogate code units that have no mapping of their own, stays as it is.
+     * [String.lowercase] maps the whole string and can make it longer (İ, U+0130, becomes two
+     * characters), so an index found in its result does not address the name. `İ` lower-cases to
+     * plain `i` here; that is fine because this view is only used to find positions.
+     */
+    private fun lowercaseEachCharacter(name: String): String {
+        val folded = StringBuilder(name.length)
+        for (character in name) folded.append(character.lowercaseChar())
+        return folded.toString()
     }
 }
