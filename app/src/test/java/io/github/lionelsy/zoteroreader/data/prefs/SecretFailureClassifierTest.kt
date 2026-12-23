@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.data.prefs
 
 import android.security.keystore.KeyPermanentlyInvalidatedException
+import io.github.lionelsy.zoteroreader.testutil.hiddenThrowableCode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -68,6 +69,21 @@ class SecretFailureClassifierTest {
     }
 
     class ThrowableCodeChild : ThrowableCodeBase()
+
+    /** Throwable fail-safe fixtures: the production rule routes every Throwable target through here. */
+    class ThrowableCodeOnly : RuntimeException() {
+        fun getErrorCode(): Int = 17
+    }
+
+    class ThrowableWrongTypeCode : RuntimeException() {
+        fun getErrorCode(): String = "x"
+    }
+
+    class ThrowableThrowingCode : RuntimeException() {
+        fun getErrorCode(): Int = error("boom")
+    }
+
+    class ThrowableNoCode : RuntimeException()
 
     @Test
     fun confirmedCorruptionIsRecognised() {
@@ -604,53 +620,79 @@ class SecretFailureClassifierTest {
 
     @Test
     fun readIntMemberReflectsPublicIntAccessorsAndFailsSafe() {
+        // Bridge mirror for non-Throwable targets: KeystoreFailureBridge mirrors the same
+        // getMethod/invoke/catch logic for plain test classes.
         assertEquals(
-            "a public Int accessor is read directly",
+            "the bridge mirror reads a public Int accessor directly",
             17,
             KeystoreFailureBridge.readIntMember(IntCode(), "getErrorCode")
         )
         assertEquals(
-            "the keystore2 numeric code accessor is read directly",
+            "the bridge mirror reads the keystore2 numeric code accessor directly",
             6,
             KeystoreFailureBridge.readIntMember(NumericCode(), "getNumericErrorCode")
         )
         assertNull(
-            "a String-returning accessor is not an Int code",
+            "the bridge mirror rejects a String-returning accessor",
             KeystoreFailureBridge.readIntMember(WrongTypeCode(), "getErrorCode")
         )
         assertNull(
-            "an accessor that throws must fail safe to null",
+            "the bridge mirror maps a throwing accessor to null",
             KeystoreFailureBridge.readIntMember(ThrowingCode(), "getErrorCode")
         )
         assertNull(
-            "a missing accessor must fail safe to null",
+            "the bridge mirror maps a missing accessor to null",
             KeystoreFailureBridge.readIntMember(NoCode(), "getErrorCode")
         )
         assertNull(
-            "an inaccessible class must fail safe to null",
+            "the bridge mirror maps an inaccessible class to null",
             // Arrays$ArrayList is a non-public JDK class in another package, so getMethod() finds
             // its public size() but invoke() is denied (IllegalAccessException -> fail safe null).
             KeystoreFailureBridge.readIntMember(java.util.Arrays.asList(1), "size")
         )
         assertEquals(
-            "an inherited numeric accessor must be found",
+            "the bridge mirror finds an inherited numeric accessor",
             6,
             KeystoreFailureBridge.readIntMember(CodeChild(), "getNumericErrorCode")
         )
         assertEquals(
-            "an inherited error-code accessor must be found",
+            "the bridge mirror finds an inherited error-code accessor",
             7,
             KeystoreFailureBridge.readIntMember(CodeChild(), "getErrorCode")
         )
+
+        // Production SecretFailureRules.readIntMember(Throwable, String): every Throwable target
+        // goes through the production reflection rule, not the bridge mirror.
         assertEquals(
-            "production readIntMember must find an inherited accessor",
+            "production readIntMember reads a public Int accessor",
+            17,
+            KeystoreFailureBridge.readIntMember(ThrowableCodeOnly(), "getErrorCode")
+        )
+        assertEquals(
+            "production readIntMember finds an inherited numeric accessor",
             6,
             KeystoreFailureBridge.readIntMember(ThrowableCodeChild(), "getNumericErrorCode")
         )
         assertEquals(
-            "production readIntMember must find an inherited error-code accessor",
+            "production readIntMember finds an inherited error-code accessor",
             7,
             KeystoreFailureBridge.readIntMember(ThrowableCodeChild(), "getErrorCode")
+        )
+        assertNull(
+            "production readIntMember rejects a String-returning accessor",
+            KeystoreFailureBridge.readIntMember(ThrowableWrongTypeCode(), "getErrorCode")
+        )
+        assertNull(
+            "production readIntMember must catch a throwing accessor",
+            KeystoreFailureBridge.readIntMember(ThrowableThrowingCode(), "getErrorCode")
+        )
+        assertNull(
+            "production readIntMember must return null for a missing accessor",
+            KeystoreFailureBridge.readIntMember(ThrowableNoCode(), "getErrorCode")
+        )
+        assertNull(
+            "production readIntMember must catch an inaccessible throwable class",
+            KeystoreFailureBridge.readIntMember(hiddenThrowableCode(), "getErrorCode")
         )
     }
 
