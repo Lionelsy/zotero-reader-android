@@ -16,8 +16,10 @@ import org.junit.Test
  * `ZoteroOdApp.kt` as source text and pin the wiring that relies on: one field-level lifecycle
  * instance, two deferred callbacks as the only places the coordinator is named, forwarding
  * callbacks registered once with the application, and a single `appInBackground` owner. The exact
- * literal shapes are deliberate; changing the wiring means updating this contract with it. The
- * on-device counterpart is the instrumentation suite.
+ * literal shapes are deliberate; changing the wiring means updating this contract with it.
+ * No instrumentation test covers this wiring, so after changing it check on a device that a
+ * cold start followed by a trip to the background leaves the coordinator untouched and that
+ * auto-sync still fires on the next foreground.
  */
 class AutoSyncLifecycleWiringContractTest {
 

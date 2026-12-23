@@ -163,7 +163,7 @@ class AutoSyncForegroundLifecycleTest {
     }
 
     @Test
-    fun aDeferredTriggerIsFollowedByACancelWhenTheAppLeavesAgain() {
+    fun aReadyWhileInBackgroundReplaysNothingAndTheNextForegroundTriggersOnce() {
         val harness = Harness()
         harness.start()
         harness.stop()
@@ -171,8 +171,8 @@ class AutoSyncForegroundLifecycleTest {
         harness.start()
         val foregroundsAfterReturn = foregroundCount(harness.events)
         assertEquals(
-            "the trigger replayed on ready must be followed by exactly one foreground event " +
-                "when the app comes back to the foreground; expected 1 but got " +
+            "a ready while in the background must replay nothing, and the next foreground start " +
+                "must trigger exactly once; expected 1 but got " +
                 "$foregroundsAfterReturn in " + harness.events.toString(),
             1,
             foregroundsAfterReturn
@@ -371,7 +371,7 @@ class AutoSyncForegroundLifecycleTest {
     }
 
     @Test
-    fun aRepeatedReadyAfterABackgroundReadyCycleDoesNotTriggerAgain() {
+    fun aRepeatedReadyWhileInTheForegroundTriggersNothingAgain() {
         val harness = Harness()
         harness.start()
         harness.stop()
@@ -380,8 +380,8 @@ class AutoSyncForegroundLifecycleTest {
         harness.startupReady()
         val foregrounds = foregroundCount(harness.events)
         assertEquals(
-            "a repeated startup-ready after a background-ready cycle must not replay the " +
-                "already-consumed deferred trigger; expected 1 foreground event but got " +
+            "a repeated startup-ready while the app is in the foreground must not trigger " +
+                "again; expected 1 foreground event but got " +
                 "$foregrounds in " + harness.events.toString(),
             1,
             foregrounds

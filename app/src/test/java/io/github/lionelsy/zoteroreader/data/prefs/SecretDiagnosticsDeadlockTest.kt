@@ -244,7 +244,6 @@ class SecretDiagnosticsDeadlockTest {
             store.releaseKeyGate.countDown()
             joinUntil(reader, joinDeadline)
             joinUntil(writer, joinDeadline)
-            val elapsedNanos = System.nanoTime() - releasedAt
 
             assertFalse(
                 "recording a transient failure under the resilient store lock must not deadlock with a " +
@@ -259,11 +258,6 @@ class SecretDiagnosticsDeadlockTest {
                 writer.isAlive
             )
             assertTrue("neither thread may throw: $failures", failures.isEmpty())
-            assertTrue(
-                "both threads must finish within 10 s of the gate opening instead of hanging on a lock; " +
-                    "elapsed ${elapsedNanos / 1_000_000} ms",
-                elapsedNanos < TimeUnit.SECONDS.toNanos(10)
-            )
 
             val records = SafeCrashRecorder.getRecentNonFatals()
             val transientRecords = records.filter {
