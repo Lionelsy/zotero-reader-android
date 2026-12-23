@@ -1859,6 +1859,7 @@ class ConfigBackupCredentialGateTest {
             }
         )
         prefs = persistentPrefs(strings, fake, general)
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
 
         val recorded = prefs.recordPendingImportRollbackWipe(armAutoClear = true)
 
@@ -1891,6 +1892,12 @@ class ConfigBackupCredentialGateTest {
             PendingContainerWipe.NEW_CONTAINER_WIPE_KEY to true,
             general.booleanWrites.last { it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY }
         )
+        val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+        assertTrue(
+            "a successful write-back must not emit the rewrite diagnostic, got $recentNonFatals",
+            recentNonFatals.none { it.contains("[config_backup_wipe_marker_rewrite_failed]") }
+        )
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
     }
 
     @Test
@@ -1971,6 +1978,87 @@ class ConfigBackupCredentialGateTest {
             )
             assertSecretFree("SafeCrashRecorder recent non-fatals", recentNonFatals.joinToString("\n"))
         } finally {
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun recordPendingImportRollbackWipe_whenDegradeRewriteFails_recordsDiagnosticOutsideLeafLock() {
+        val base = InMemoryGeneralPrefsStore()
+        val fake = PersistentFakeSecretStore(strings)
+        seedOldState(fake, base)
+        var injected = false
+        var workerTrueDone = false
+        var rewriteRefused = false
+        var degradeThread: Thread? = null
+        lateinit var prefs: AppPreferences
+        lateinit var general: TestGeneralPrefsStore
+        general = TestGeneralPrefsStore(
+            base = base,
+            durableBooleanResult = { key, value ->
+                if (key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !value && !injected) {
+                    injected = true
+                    val thread = Thread {
+                        fake.writeFailure = { _, _ -> AEADBadTagException("bad tag") }
+                        prefs.oneDriveRefreshToken = "degrade-trigger"
+                        general.putBooleanDurable(
+                            PendingContainerWipe.NEW_CONTAINER_WIPE_KEY,
+                            true
+                        )
+                        workerTrueDone = true
+                    }
+                    degradeThread = thread
+                    thread.start()
+                    thread.join(5_000)
+                    null
+                } else if (
+                    key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY &&
+                    value &&
+                    injected &&
+                    workerTrueDone
+                ) {
+                    rewriteRefused = true
+                    false
+                } else {
+                    null
+                }
+            }
+        )
+        prefs = persistentPrefs(strings, fake, general)
+        val leafLock = AppPreferences::class.java
+            .getDeclaredField("pendingImportRollbackWipeLock")
+            .apply { isAccessible = true }
+            .get(prefs)
+        val providerLockStates = mutableListOf<Boolean>()
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        SafeCrashRecorder.setExtraSecretsProvider {
+            synchronized(providerLockStates) { providerLockStates.add(Thread.holdsLock(leafLock)) }
+            emptyList()
+        }
+        try {
+            val recorded = prefs.recordPendingImportRollbackWipe(armAutoClear = true)
+
+            assertTrue("the initial durable true write must succeed", recorded)
+            assertTrue("the downgrade must have been triggered during the false write", injected)
+            assertTrue("the write-back true attempt must have been refused", rewriteRefused)
+            val states = synchronized(providerLockStates) { providerLockStates.toList() }
+            assertTrue(
+                "the crash sanitizer's secret provider must be consulted when the diagnostic is recorded",
+                states.isNotEmpty()
+            )
+            assertFalse(
+                "the rewrite diagnostic must be recorded outside pendingImportRollbackWipeLock, provider lock states: $states",
+                states.any { it }
+            )
+            assertTrue(
+                "the failed write-back must still emit the fixed sanitized diagnostic",
+                SafeCrashRecorder.getRecentNonFatals().any {
+                    it.contains("[config_backup_wipe_marker_rewrite_failed]") &&
+                        it.contains("config backup import: pending container wipe marker could not be restored after downgrade")
+                }
+            )
+        } finally {
+            SafeCrashRecorder.setExtraSecretsProvider(null)
             SafeCrashRecorder.clearRecentNonFatalsForTest()
         }
     }
@@ -2438,6 +2526,129 @@ class ConfigBackupCredentialGateTest {
             "the store must reopen for imports",
             CredentialResilienceBridge.canPersistCredentials(prefs)
         )
+    }
+
+    @Test
+    fun clearAllSecrets_whenStoreDegradesDuringWithdrawal_rewritesMarkerOrReportsRewriteFailure() {
+        for (rewriteSucceeds in listOf(true, false)) {
+            val label = if (rewriteSucceeds) "rewrite-succeeds" else "rewrite-fails"
+            val base = InMemoryGeneralPrefsStore()
+            val fake = PersistentFakeSecretStore(strings)
+            seedOldState(fake, base)
+            var injected = false
+            var workerTrueDone = false
+            var rewriteAttempted = false
+            var degradeThread: Thread? = null
+            lateinit var prefs: AppPreferences
+            lateinit var general: TestGeneralPrefsStore
+            general = TestGeneralPrefsStore(
+                base = base,
+                durableBooleanResult = { key, value ->
+                    if (key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !value && !injected) {
+                        injected = true
+                        val thread = Thread {
+                            fake.writeFailure = { _, _ -> AEADBadTagException("bad tag") }
+                            prefs.oneDriveRefreshToken = "degrade-trigger"
+                            general.putBooleanDurable(
+                                PendingContainerWipe.NEW_CONTAINER_WIPE_KEY,
+                                true
+                            )
+                            workerTrueDone = true
+                        }
+                        degradeThread = thread
+                        thread.start()
+                        thread.join(5_000)
+                        null
+                    } else if (
+                        key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY &&
+                        value &&
+                        injected &&
+                        workerTrueDone
+                    ) {
+                        rewriteAttempted = true
+                        if (rewriteSucceeds) null else false
+                    } else {
+                        null
+                    }
+                }
+            )
+            prefs = persistentPrefs(strings, fake, general)
+            base.putBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+            try {
+                val result = prefs.clearAllSecrets()
+
+                assertTrue(
+                    "[$label] the complete wipe must succeed: $result",
+                    result.memoryCleared && result.diskCleared && result.failure == null
+                )
+                assertTrue(
+                    "[$label] the withdrawal false write must trigger the concurrent downgrade",
+                    injected
+                )
+                val worker = degradeThread
+                assertNotNull("[$label] the downgrade worker must have started", worker)
+                assertFalse(
+                    "[$label] the downgrade worker must have finished before the false write completes",
+                    worker!!.isAlive
+                )
+                assertTrue("[$label] the write-back true attempt must have run", rewriteAttempted)
+                assertTrue(
+                    "[$label] the concurrent downgrade must be active",
+                    CredentialResilienceBridge.resilientHasDegradedFallback(prefs)
+                )
+                if (rewriteSucceeds) {
+                    assertTrue(
+                        "[$label] the rewritten marker must be true on disk",
+                        CredentialResilienceBridge.pendingContainerWipeRecorded(prefs)
+                    )
+                    assertEquals(
+                        "[$label] the last observable marker write must be the true write-back",
+                        PendingContainerWipe.NEW_CONTAINER_WIPE_KEY to true,
+                        general.booleanWrites.last { it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY }
+                    )
+                } else {
+                    assertFalse(
+                        "[$label] a refused write-back may leave the marker false on disk",
+                        CredentialResilienceBridge.pendingContainerWipeRecorded(prefs)
+                    )
+                    assertEquals(
+                        "[$label] the last observable marker write must be false",
+                        PendingContainerWipe.NEW_CONTAINER_WIPE_KEY to false,
+                        general.booleanWrites.last { it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY }
+                    )
+                }
+                assertTrue(
+                    "[$label] the in-process marker flag must stay set after the withdrawal",
+                    CredentialResilienceBridge.pendingImportRollbackWipeFlag(prefs)
+                )
+                assertFalse(
+                    "[$label] the degraded store must keep imports blocked",
+                    CredentialResilienceBridge.canPersistCredentials(prefs)
+                )
+                val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+                if (rewriteSucceeds) {
+                    assertTrue(
+                        "[$label] a successful write-back must not emit the rewrite diagnostic, got $recentNonFatals",
+                        recentNonFatals.none { it.contains("[config_backup_wipe_marker_rewrite_failed]") }
+                    )
+                } else {
+                    assertTrue(
+                        "[$label] the failed write-back must emit the fixed sanitized diagnostic, got $recentNonFatals",
+                        recentNonFatals.any {
+                            it.contains("[config_backup_wipe_marker_rewrite_failed]") &&
+                                it.contains("config backup import: pending container wipe marker could not be restored after downgrade")
+                        }
+                    )
+                }
+                assertSecretFree(
+                    "[$label] SafeCrashRecorder recent non-fatals",
+                    recentNonFatals.joinToString("\n")
+                )
+            } finally {
+                SafeCrashRecorder.clearRecentNonFatalsForTest()
+            }
+        }
     }
 
     @Test

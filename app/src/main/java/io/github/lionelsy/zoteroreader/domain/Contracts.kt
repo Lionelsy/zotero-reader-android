@@ -487,8 +487,10 @@ interface OneDriveAuthService {
      * the active new container (a legacy pending-wipe fallback does not) and the active container
      * and credentials are cleared; withdrawal restores importability in that run only while the
      * store is persistent and not degraded (a fallback or degraded store stays blocked for the
-     * run). If the withdrawal write fails, the in-process block stays in place and the durable
-     * marker stays for the next launch to consume; if a concurrent downgrade starts while the
+     * run). If the withdrawal write fails, the in-process block stays in place and any durable marker
+     * already on disk stays for the next launch to consume (a marker that never reached disk,
+     * such as after a failed record write, leaves no durable marker for the next launch); if a
+     * concurrent downgrade starts while the
      * false write is in flight and the write-back of true also fails, the in-process block stays
      * in place, the marker may remain false on disk, and the next launch may not destroy the
      * container.

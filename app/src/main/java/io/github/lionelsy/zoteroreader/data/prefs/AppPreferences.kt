@@ -1863,12 +1863,12 @@ class AppPreferences internal constructor(
                 // A store that had already degraded by the time this clear-all finished may still
                 // withdraw: the caller only gets here when the wipe proved the container and memory
                 // gone. If a concurrent downgrade wrote its own true after the wipe but before this
-                // sample, degradedBefore is true: the false write overwrites it with no write-back
-                // and no rewrite diagnostic (accepted narrow residual: the container is already
-                // cleared, fallbackActive keeps this process blocked, and the next launch does not
-                // retry the destroy). A store that is healthy at this sample and degrades while
-                // the false write is in flight is caught by the re-check, which writes true back
-                // or reports REWRITE_FAILED when that write-back fails.
+                // sample, degradedBefore is true: a successful false write overwrites it with no
+                // write-back and no rewrite diagnostic (accepted narrow residual: the container is
+                // already cleared, fallbackActive keeps this process blocked, and the next launch
+                // does not retry the destroy). A store that is healthy at this sample and degrades
+                // while the false write is in flight is caught by the re-check, which writes true
+                // back or reports REWRITE_FAILED when that write-back fails.
                 val outcome = withdrawPendingImportRollbackWipeSafelyLocked(hasDegradedSecretFallback)
                 if (outcome != SafeWithdrawal.WITHDRAWN) {
                     pendingImportRollbackWipe = true
