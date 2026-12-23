@@ -211,9 +211,16 @@ private fun readLegacyXmlSafely(file: File): ByteArray {
  * (which could create or rewrite files). Only then does it reuse the existing legacy master key
  * and read the known keys of [AppPreferences.ALL_SECRET_KEYS] one by one; it never calls `getAll`
  * and never writes through the legacy API.
+ *
+ * The legacy master key alias is checked with a direct `getKey` call instead of a separate
+ * alias-existence probe: an alias holding something that is not an AES `SecretKey` is permanently
+ * unusable; a missing key (`getKey` returns `null`) is permanently missing on API 31 and later, but
+ * only transiently unavailable on API 30 and below, where a failed Keystore query can look like a
+ * missing alias; any exception thrown by `getKey` is propagated unchanged.
  */
-internal class AndroidLegacySecretContainerReader(
-    private val context: Context
+internal class AndroidLegacySecretContainerReader @JvmOverloads constructor(
+    private val context: Context,
+    private val sdkInt: Int = SecretFailurePlatform.currentSdkInt()
 ) : LegacySecretContainerReader {
 
     override fun exists(): Boolean = hasLegacyContainerFiles(context)
@@ -265,12 +272,16 @@ internal class AndroidLegacySecretContainerReader(
     private fun requireLegacyMasterKey(context: Context) {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val alias = MasterKey.DEFAULT_MASTER_KEY_ALIAS
-        if (!keyStore.containsAlias(alias)) {
-            throw UnrecoverableKeyException("Legacy secret master key is missing")
-        }
         val key = keyStore.getKey(alias, null)
-        if (key !is SecretKey || !key.algorithm.equals(AES_ALGORITHM, ignoreCase = true)) {
-            throw UnrecoverableKeyException("Legacy secret master key is not an AES key")
+        when {
+            key is SecretKey && key.algorithm.equals(AES_ALGORITHM, ignoreCase = true) -> return
+            key == null -> {
+                if (sdkInt >= 31) {
+                    throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.LEGACY_MASTER_KEY_MISSING)
+                }
+                throw UnrecoverableKeyException(SecretFailureMessages.LEGACY_MASTER_KEY_UNAVAILABLE)
+            }
+            else -> throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.LEGACY_MASTER_KEY_NOT_AES)
         }
     }
 
@@ -728,7 +739,7 @@ internal class KeystoreSecretMigrationTarget @JvmOverloads constructor(
             )
         }
         val existingKey = cachedKey ?: loadExistingKeyForRead(header.generation)
-            ?: throw UnrecoverableKeyException("Secret master key is missing")
+            ?: throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.MASTER_KEY_MISSING)
         val entries = SecretContainerFormat.openVersioned(bytes, existingKey, cipher)
         val floor = rollbackGuard.floor() ?: 0L
         if (header.epoch < floor) {
@@ -820,7 +831,7 @@ internal class LegacySecretMigration(
                 } else {
                     LegacyMigrationStatus.TRANSIENT_FAILURE
                 },
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 verifiedMarkerSet = false
             )
         }
@@ -883,7 +894,7 @@ internal class LegacySecretMigration(
                     } else {
                         LegacyMigrationStatus.TRANSIENT_FAILURE
                     },
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = false
                 )
             }
@@ -895,7 +906,7 @@ internal class LegacySecretMigration(
                 report(recordNonFatal, t)
                 return LegacyMigrationResult(
                     status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = false
                 )
             }
@@ -905,7 +916,7 @@ internal class LegacySecretMigration(
                     status = LegacyMigrationStatus.TRANSIENT_FAILURE,
                     legacyCleanup = cleanup?.destruction,
                     legacyCleanupPending = cleanup?.pending ?: false,
-                    errorType = marker.error.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(marker.error),
                     verifiedMarkerSet = false
                 )
                 is MarkerRead.Value -> {
@@ -929,7 +940,7 @@ internal class LegacySecretMigration(
         val marker = when (val read = readMarker()) {
             is MarkerRead.Failed -> return LegacyMigrationResult(
                 status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                errorType = read.error.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(read.error),
                 verifiedMarkerSet = false
             )
             is MarkerRead.Value -> read
@@ -940,7 +951,7 @@ internal class LegacySecretMigration(
             report(recordNonFatal, t)
             return LegacyMigrationResult(
                 status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 verifiedMarkerSet = false
             )
         }
@@ -971,7 +982,7 @@ internal class LegacySecretMigration(
                 }
                 return LegacyMigrationResult(
                     status = status,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = false
                 )
             }
@@ -984,7 +995,7 @@ internal class LegacySecretMigration(
                 report(recordNonFatal, t)
                 return LegacyMigrationResult(
                     status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = true
                 )
             }
@@ -1030,14 +1041,14 @@ internal class LegacySecretMigration(
                     migratedEntryCount = 0,
                     legacyCleanup = cleanup.destruction,
                     legacyCleanupPending = cleanup.pending,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = true
                 )
             }
             report(recordNonFatal, t)
             return LegacyMigrationResult(
                 status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 verifiedMarkerSet = true
             )
         }
@@ -1068,7 +1079,7 @@ internal class LegacySecretMigration(
                 }
                 return LegacyMigrationResult(
                     status = status,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = true
                 )
             }
@@ -1089,7 +1100,7 @@ internal class LegacySecretMigration(
                 }
                 return LegacyMigrationResult(
                     status = status,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = true
                 )
             }
@@ -1131,14 +1142,14 @@ internal class LegacySecretMigration(
                     migratedEntryCount = 0,
                     legacyCleanup = cleanup.destruction,
                     legacyCleanupPending = cleanup.pending,
-                    errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                    errorType = secretErrorTypeName(t),
                     verifiedMarkerSet = false
                 )
             }
             report(recordNonFatal, t)
             return LegacyMigrationResult(
                 status = LegacyMigrationStatus.TRANSIENT_FAILURE,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 verifiedMarkerSet = false
             )
         }
@@ -1162,7 +1173,7 @@ internal class LegacySecretMigration(
                     }
                     return LegacyMigrationResult(
                         status = status,
-                        errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                        errorType = secretErrorTypeName(t),
                         verifiedMarkerSet = false
                     )
                 }
@@ -1219,7 +1230,7 @@ internal class LegacySecretMigration(
             }
             return LegacyMigrationResult(
                 status = status,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 rollbackSucceeded = rollback,
                 verifiedMarkerSet = false
             )
@@ -1239,7 +1250,7 @@ internal class LegacySecretMigration(
             val rollback = rollbackNewContainer()
             return LegacyMigrationResult(
                 status = LegacyMigrationStatus.VERIFICATION_FAILED,
-                errorType = t.javaClass.simpleName.ifBlank { "Exception" },
+                errorType = secretErrorTypeName(t),
                 rollbackSucceeded = rollback,
                 verifiedMarkerSet = false
             )
@@ -1379,7 +1390,7 @@ internal class LegacySecretMigration(
 
     private fun sanitizedError(error: Throwable): Throwable =
         IllegalStateException(
-            "Secret migration failed (${error.javaClass.simpleName.ifBlank { "Exception" }})"
+            "Secret migration failed (${secretErrorTypeName(error)})"
         )
 }
 

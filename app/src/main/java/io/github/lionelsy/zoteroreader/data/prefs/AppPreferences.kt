@@ -347,7 +347,7 @@ interface SecretStore {
             SecretWipeResult(
                 memoryCleared = false,
                 diskCleared = false,
-                failure = strings.format(R.string.settings_secret_wipe_failed, t.javaClass.simpleName)
+                failure = strings.format(R.string.settings_secret_wipe_failed, secretErrorTypeName(t))
             )
         }
     }
@@ -940,7 +940,7 @@ internal class ResilientSecretStore(
             transientError = null
         } catch (t: Throwable) {
             delegateCleared = false
-            delegateError = strings.format(R.string.settings_secret_delegate_clear_failed, t.javaClass.simpleName)
+            delegateError = strings.format(R.string.settings_secret_delegate_clear_failed, secretErrorTypeName(t))
             SafeCrashRecorder.recordNonFatal("encrypted_prefs_clear_all", t)
             if (!fallbackActive) {
                 // An explicit wipe that cannot reach the disk must not report success, whatever
@@ -1090,10 +1090,10 @@ internal class ResilientSecretStore(
         SafeCrashRecorder.recordNonFatal("encrypted_prefs_transient", error)
         transientError = strings.format(
             R.string.settings_secret_temporarily_unavailable,
-            error.javaClass.simpleName.ifBlank { "SecurityException" }
+            secretErrorTypeName(error)
         )
         runCatching {
-            Log.w(TAG, "Encrypted secret store transient failure (${error.javaClass.simpleName}); keeping container, retrying later")
+            Log.w(TAG, "Encrypted secret store transient failure (${secretErrorTypeName(error)}); keeping container, retrying later")
         }
     }
 
@@ -1198,7 +1198,7 @@ internal class ResilientSecretStore(
         // Whatever was parked belongs to the user's current state; it survives in memory only.
         pending.forEach { (key, op) -> applyToMemory(key, op) }
         pending.clear()
-        val typeName = error.javaClass.simpleName.ifBlank { "SecurityException" }
+        val typeName = secretErrorTypeName(error)
         if (runtimeFallbackError == null && forcedWipeType == null) {
             if (removalForcedIt) {
                 forcedWipeType = typeName

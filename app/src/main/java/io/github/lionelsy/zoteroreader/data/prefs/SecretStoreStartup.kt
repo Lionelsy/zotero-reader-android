@@ -412,7 +412,7 @@ internal class SecretStoreStartup(
             secretStore = store,
             initFailure = AppPreferences.StoreInitFailure(
                 pendingWipe = null,
-                errorType = secondError.javaClass.simpleName.ifBlank { "KeystoreException" },
+                errorType = secretErrorTypeName(secondError),
                 migrationPending = false
             ),
             error = null,
@@ -422,7 +422,7 @@ internal class SecretStoreStartup(
 
     /** Fixed message plus exception type only: never a key name, value, path or raw message. */
     private fun sanitized(error: Throwable): Throwable {
-        val type = error.javaClass.simpleName.ifBlank { "Exception" }
+        val type = secretErrorTypeName(error)
         return IllegalStateException("Secret store startup failed ($type)")
     }
 }

@@ -11,7 +11,6 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import java.io.IOException
 import java.security.KeyStore
-import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -118,7 +117,7 @@ internal class AndroidKeystoreSecretKeyProvider(
         if (existing is SecretKey && existing.algorithm.equals(AES_ALGORITHM, ignoreCase = true)) {
             return existing
         }
-        throw UnrecoverableKeyException("Secret master key alias does not hold an AES key")
+        throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.MASTER_KEY_NOT_AES)
     }
 
     override fun createKeyForGeneration(generation: Int): SecretKey {
@@ -520,7 +519,7 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
                 diskCleared = false,
                 failure = strings.format(
                     R.string.settings_secret_container_clear_failed,
-                    t.javaClass.simpleName
+                    secretErrorTypeName(t)
                 )
             )
         }
@@ -846,7 +845,7 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
     }
 
     private fun recordRotationFailure(stage: String, error: Throwable) {
-        val type = error.javaClass.simpleName.ifBlank { "Exception" }
+        val type = secretErrorTypeName(error)
         SafeCrashRecorder.recordNonFatal(
             "secret_container_key_rotation",
             IllegalStateException("Secret container key rotation failed ($stage, $type)")

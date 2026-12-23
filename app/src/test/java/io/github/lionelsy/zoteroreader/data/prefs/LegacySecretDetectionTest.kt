@@ -22,10 +22,13 @@ import java.security.KeyStore
 import java.security.KeyStoreSpi
 import java.security.Provider
 import java.security.Security
+import java.security.UnrecoverableKeyException
 import java.security.cert.Certificate
 import java.util.Collections
 import java.util.Date
 import java.util.Enumeration
+import java.util.LinkedHashMap
+import javax.crypto.KeyGenerator
 
 /**
  * JVM behaviour of the production legacy-container detection helpers over a fake files context and
@@ -43,7 +46,7 @@ class LegacySecretDetectionTest {
 
     @Before
     fun installFakeKeystore() {
-        FakeAndroidKeyStoreSpi.aliases.clear()
+        FakeAndroidKeyStoreSpi.resetScript()
         Security.removeProvider(provider.name)
         Security.addProvider(provider)
     }
@@ -51,7 +54,7 @@ class LegacySecretDetectionTest {
     @After
     fun removeFakeKeystore() {
         Security.removeProvider(provider.name)
-        FakeAndroidKeyStoreSpi.aliases.clear()
+        FakeAndroidKeyStoreSpi.resetScript()
     }
 
     private class FakeFilesContext(private val root: File) : ContextWrapper(null) {
@@ -80,7 +83,7 @@ class LegacySecretDetectionTest {
     }
 
     private fun addLegacyAlias() {
-        FakeAndroidKeyStoreSpi.aliases.add(SecretV2.OLD_MASTER_KEY_ALIAS)
+        FakeAndroidKeyStoreSpi.addLegacyAlias()
     }
 
     @Test
@@ -235,7 +238,7 @@ class LegacySecretDetectionTest {
         assertFalse(attempt.residualReadable)
         assertEquals(1, destroyCalls)
 
-        FakeAndroidKeyStoreSpi.aliases.clear()
+        FakeAndroidKeyStoreSpi.removeLegacyAlias()
         assertFalse(
             "without the legacy alias nothing can be recovered",
             legacySecretReadableContainerPresent(context)
@@ -258,6 +261,8 @@ class LegacySecretDetectionTest {
         val backup = legacyBackupFile(root)
         writeFile(backup, xml)
         addLegacyAlias()
+        FakeAndroidKeyStoreSpi.getKeyFailure =
+            UnrecoverableKeyException("Failed to obtain information about key")
         val context = FakeFilesContext(root)
         val reader = AndroidLegacySecretContainerReader(context)
 
@@ -283,7 +288,11 @@ class LegacySecretDetectionTest {
 
 /** Fake KeyStoreSpi used only by [LegacySecretDetectionTest] to model the legacy alias. */
 class FakeAndroidKeyStoreSpi : KeyStoreSpi() {
-    override fun engineGetKey(alias: String?, password: CharArray?): Key? = null
+    override fun engineGetKey(alias: String?, password: CharArray?): Key? {
+        getKeyCalls++
+        getKeyFailure?.let { throw it }
+        return if (alias == null) null else keys[alias]
+    }
 
     override fun engineGetCertificateChain(alias: String?): Array<Certificate>? = null
 
@@ -304,8 +313,10 @@ class FakeAndroidKeyStoreSpi : KeyStoreSpi() {
     override fun engineAliases(): Enumeration<String> =
         Collections.enumeration(ArrayList(aliases))
 
-    override fun engineContainsAlias(alias: String?): Boolean =
-        alias != null && aliases.contains(alias)
+    override fun engineContainsAlias(alias: String?): Boolean {
+        containsAliasCalls++
+        return alias != null && aliases.contains(alias)
+    }
 
     override fun engineSize(): Int = aliases.size
 
@@ -323,6 +334,29 @@ class FakeAndroidKeyStoreSpi : KeyStoreSpi() {
 
     companion object {
         val aliases: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet<String>())
+        val keys: MutableMap<String, Key> = Collections.synchronizedMap(LinkedHashMap<String, Key>())
+        var getKeyFailure: Throwable? = null
+        var getKeyCalls: Int = 0
+        var containsAliasCalls: Int = 0
+
+        fun resetScript() {
+            aliases.clear()
+            keys.clear()
+            getKeyFailure = null
+            getKeyCalls = 0
+            containsAliasCalls = 0
+        }
+
+        fun addLegacyAlias() {
+            aliases.add(SecretV2.OLD_MASTER_KEY_ALIAS)
+            keys[SecretV2.OLD_MASTER_KEY_ALIAS] =
+                KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        }
+
+        fun removeLegacyAlias() {
+            aliases.remove(SecretV2.OLD_MASTER_KEY_ALIAS)
+            keys.remove(SecretV2.OLD_MASTER_KEY_ALIAS)
+        }
     }
 }
 
