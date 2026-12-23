@@ -41,9 +41,9 @@ class AutoSyncCoordinator(
     }
 
     /**
-     * Called when an activity starts while the app is counted as in the background (not on
-     * rotation or other configuration changes), and once more at most when startup becomes
-     * ready while such a start is still owed.
+     * Called when a start that is not a configuration change takes the app from the background to
+     * the foreground, once startup has armed auto-sync; or once when startup becomes ready while
+     * such a start had been deferred until then.
      */
     fun onAppForegrounded() {
         synchronized(lock) {

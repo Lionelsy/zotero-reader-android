@@ -41,8 +41,8 @@ internal class ZoteroKeyChangeController(
 
     /**
      * What the confirmed switch that has passed its decision point shows, or null while no switch
-     * is that far. From that point until its Key is stored, [verifyAndSave] lets no validation
-     * start.
+     * is that far. From that point until the switch ends, with its Key stored or with the second
+     * wait failed or cancelled, [verifyAndSave] lets no validation start.
      */
     private var switchUnderWay: ZoteroKeyValidationUiState.Validating? = null
 
@@ -100,12 +100,13 @@ internal class ZoteroKeyChangeController(
      * generation moved on, it stops there, having cleared nothing. The stopped writers and the
      * moved generation are not undone.
      *
-     * Past that point the switch is committed until its Key is stored. [verifyAndSave] then lets
-     * no validation start, and none is still running, so no later question can reach the form and
-     * nothing on screen offers a cancel while the library is being cleared. When either wait fails
-     * or is cancelled, the question is put back only if the form still shows this switch, so a
-     * dialog the user already closed is not brought back. A store that fails does not put it back:
-     * the library may have been cleared by then.
+     * Past that point the switch is committed: it goes on to store its Key unless the second wait
+     * fails or is cancelled. From then until it ends [verifyAndSave] lets no validation start, and
+     * none is still running, so no later question can reach the form and nothing on screen offers
+     * a cancel while the library is being cleared. When either wait fails or is cancelled, the
+     * question is put back only if the form still shows this switch, so a dialog the user already
+     * closed is not brought back. A store that fails does not put it back: the library may have
+     * been cleared by then.
      *
      * [waitForWriters] returns the library generation the switch starts from, captured before it
      * waited.

@@ -5193,7 +5193,6 @@ class MainViewModel(
      * switch fails or is cancelled, or the library generation moved on while it waited, and the
      * form still shows that switch.
      */
-
     fun cancelZoteroAccountSwitch() {
         if (keyChange.cancelSwitch()) {
             emitSnackbar(deps.strings[R.string.data_zotero_account_switch_key_change_cancelled])

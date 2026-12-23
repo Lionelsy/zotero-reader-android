@@ -16,9 +16,10 @@ internal class AutoSyncForegroundLifecycle(
     private val cancelPendingAutoSync: () -> Unit
 ) {
     /**
-     * True while no started activity keeps the app in the foreground. Only a start or stop that
-     * is not a configuration change moves it between the two; a configuration change leaves it
-     * as it is, even between the old activity stopping and the new one starting.
+     * Starts true. A start that is not a configuration change turns it false when it takes the
+     * started-activity count from 0 to 1, and a stop that is not a configuration change turns it
+     * back to true when it takes the count to 0. Nothing else moves it: through a configuration
+     * change it keeps its value between the old activity stopping and the new one starting.
      */
     var appInBackground: Boolean = true
         private set

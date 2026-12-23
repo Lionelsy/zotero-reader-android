@@ -277,7 +277,8 @@ class TranslationPdfSelectorIndexAlignmentTest {
     @Test
     fun anUnknownSuffixAfterAShortMarkerStaysUnclassified() {
         // "_extra" is neither a version/copy suffix nor a sibling format token, so the marker is
-        // rejected before any slice is cut; U+0130 only shifts the rejected index, not the verdict.
+        // refused and the text handed back stays null. The fixed lookup gives U+0130 a position
+        // of its own, so the name with U+0130 is classified like the one without it.
         assertClassification("\u0130stanbul_mono_extra.pdf", TranslationFormat.UNSPECIFIED, null, hasDual = false, hasMono = false)
         assertClassification("Paper_mono_extra.pdf", TranslationFormat.UNSPECIFIED, null, hasDual = false, hasMono = false)
     }
@@ -315,8 +316,10 @@ class TranslationPdfSelectorIndexAlignmentTest {
 
     @Test
     fun anUpperCaseNegationWordStillNegatesTheMarker() {
-        // Only whole-string lower-casing turns NON/Non into a negation token; the decision must
-        // keep rejecting the marker instead of treating the uppercase word as a plain token.
+        // The text before the marker is lower-cased as a whole string, which turns NON/Non into
+        // the negation token. Without that lower-casing the token splitter, which stops at any
+        // character outside a-z, 0-9 and the CJK range, would take the whole uppercase word as a
+        // separator and leave no negation token, so the marker would be accepted.
         assertClassification("NON-mono.pdf", TranslationFormat.UNSPECIFIED, null, hasDual = false, hasMono = false)
         assertClassification("Non-mono.pdf", TranslationFormat.UNSPECIFIED, null, hasDual = false, hasMono = false)
     }
