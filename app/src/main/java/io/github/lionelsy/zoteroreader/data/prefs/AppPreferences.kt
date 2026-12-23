@@ -1754,10 +1754,18 @@ class AppPreferences internal constructor(
     internal fun recordPendingImportRollbackWipe(): Boolean =
         recordPendingImportRollbackWipe(armAutoClear = false)
 
+    private enum class SafeWithdrawal {
+        WITHDRAWN,
+        KEPT,
+        REWRITTEN,
+        REWRITE_FAILED
+    }
+
     internal fun recordPendingImportRollbackWipe(armAutoClear: Boolean): Boolean {
         val recorded = runCatching {
             generalStore.putBooleanDurable(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
         }.getOrDefault(false)
+        var rewriteFailed = false
         synchronized(pendingImportRollbackWipeLock) {
             pendingImportRollbackWipe = true
             if (recorded && armAutoClear) pendingImportRollbackWipeAutoClear = true
@@ -1767,9 +1775,12 @@ class AppPreferences internal constructor(
             if (recorded && armAutoClear && !hasParkedSecretWrites && !hasDegradedSecretFallback) {
                 // The condition above just proved the store healthy; a downgrade that starts
                 // after it is caught by the post-write re-check inside the safe withdrawal.
-                withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore = false)
+                rewriteFailed =
+                    withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore = false) ==
+                    SafeWithdrawal.REWRITE_FAILED
             }
         }
+        if (rewriteFailed) recordWipeMarkerRewriteFailed()
         return recorded
     }
 
@@ -1801,30 +1812,39 @@ class AppPreferences internal constructor(
      * concurrent downgrade took over while the false write was in flight. A downgrade records its
      * own wipe record and may have left it behind when destruction failed; our false must not
      * erase that record, so the marker is written back and the in-process block stays fail-closed.
-     * If the write-back itself fails, the marker may remain false on disk, a fixed sanitized
-     * diagnostic is recorded, and the in-process block still stays fail-closed.
+     * Returns [SafeWithdrawal.REWRITE_FAILED] when the write-back could not be written; the caller
+     * records the fixed sanitized diagnostic outside this leaf lock. The re-check only runs when
+     * the store was healthy at sampling time: a store already degraded then keeps the false write
+     * without a write-back (the clear-all already proved the container and memory gone; the
+     * fallback keeps this process blocked and the next launch does not retry the destroy).
      */
-    private fun withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore: Boolean): Boolean {
+    private fun withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore: Boolean): SafeWithdrawal {
         val cleared = withdrawPendingImportRollbackWipeLocked()
         if (cleared && !degradedBefore && hasDegradedSecretFallback) {
             val restored = runCatching {
                 generalStore.putBooleanDurable(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
             }.getOrDefault(false)
-            if (!restored) {
-                runCatching {
-                    SafeCrashRecorder.recordNonFatal(
-                        "config_backup_wipe_marker_rewrite_failed",
-                        IllegalStateException(
-                            "config backup import: pending container wipe marker could not be restored after downgrade"
-                        )
-                    )
-                }
-            }
             pendingImportRollbackWipe = true
             pendingImportRollbackWipeAutoClear = false
-            return false
+            return if (restored) SafeWithdrawal.REWRITTEN else SafeWithdrawal.REWRITE_FAILED
         }
-        return cleared
+        return if (cleared) SafeWithdrawal.WITHDRAWN else SafeWithdrawal.KEPT
+    }
+
+    /**
+     * Records the fixed sanitized diagnostic for a failed downgrade write-back. Must be called
+     * outside [pendingImportRollbackWipeLock]: the production provider for [SafeCrashRecorder]
+     * reads diagnostics through the resilient store monitor.
+     */
+    private fun recordWipeMarkerRewriteFailed() {
+        runCatching {
+            SafeCrashRecorder.recordNonFatal(
+                "config_backup_wipe_marker_rewrite_failed",
+                IllegalStateException(
+                    "config backup import: pending container wipe marker could not be restored after downgrade"
+                )
+            )
+        }
     }
 
     /**
@@ -1834,23 +1854,30 @@ class AppPreferences internal constructor(
      * container the next launch destroys).
      */
     private fun withdrawPendingImportRollbackWipeAfterSuccessfulWipe() {
+        var rewriteFailed = false
         synchronized(pendingImportRollbackWipeLock) {
             val markerPresent = pendingImportRollbackWipe || runCatching {
                 generalStore.getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false)
             }.getOrDefault(false)
-            if (!markerPresent) return
-            // A store that had already degraded by the time this clear-all finished may still
-            // withdraw: the caller only gets here when the wipe proved the container and memory
-            // gone. A store that degrades while the false write is in flight is caught by the
-            // re-check. Any unneeded true record a concurrent downgrade wrote after the container
-            // was already cleared is overwritten; the re-check restores it if the store is now
-            // degraded.
-            val degradedBefore = hasDegradedSecretFallback
-            if (!withdrawPendingImportRollbackWipeSafelyLocked(degradedBefore)) {
-                pendingImportRollbackWipe = true
-                pendingImportRollbackWipeAutoClear = false
+            if (markerPresent) {
+                // A store that had already degraded by the time this clear-all finished may still
+                // withdraw: the caller only gets here when the wipe proved the container and memory
+                // gone. If a concurrent downgrade wrote its own true after the wipe but before this
+                // sample, degradedBefore is true: the false write overwrites it with no write-back
+                // and no rewrite diagnostic (accepted narrow residual: the container is already
+                // cleared, fallbackActive keeps this process blocked, and the next launch does not
+                // retry the destroy). A store that is healthy at this sample and degrades while
+                // the false write is in flight is caught by the re-check, which writes true back
+                // or reports REWRITE_FAILED when that write-back fails.
+                val outcome = withdrawPendingImportRollbackWipeSafelyLocked(hasDegradedSecretFallback)
+                if (outcome != SafeWithdrawal.WITHDRAWN) {
+                    pendingImportRollbackWipe = true
+                    pendingImportRollbackWipeAutoClear = false
+                    rewriteFailed = outcome == SafeWithdrawal.REWRITE_FAILED
+                }
             }
         }
+        if (rewriteFailed) recordWipeMarkerRewriteFailed()
     }
 
     /**

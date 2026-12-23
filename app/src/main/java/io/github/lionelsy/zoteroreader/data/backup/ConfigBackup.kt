@@ -894,9 +894,10 @@ object ConfigBackupManager {
         // value (Phase 1a discarded every forward parked write), a successful replay in this process
         // makes the marker unnecessary, so it is withdrawn when the store drains; a write that
         // could not be discarded may still carry a forward value and keeps the marker and the
-        // fail-closed block in place. If the record itself cannot be written (or the process ends
-        // before it is written), only this process stays blocked and the next launch is not
-        // guaranteed to destroy the container.
+        // fail-closed block in place. If the record itself cannot be written, only this process
+        // stays blocked and records the fixed diagnostic config_backup_rollback_wipe_record; if the
+        // process ends before the durable write completes, no diagnostic can be left and the next
+        // launch is not guaranteed to destroy the container.
         if (touched.any { prefs.credentialWriteState(it) == CredentialWriteState.PARKED }) {
             val recorded = runCatching {
                 prefs.recordPendingImportRollbackWipe(armAutoClear = unremovableParked.isEmpty())
@@ -1086,20 +1087,23 @@ internal class ConfigBackupImportEffects(
      */
     val restoreReadingProgress: suspend () -> ReadingProgressRestoreReport,
     /**
-     * Called by the import step when the sign-out before an import stops at CP-S1b, or when that
-     * sign-out is cancelled after a park. The production wiring records only while the preferences
-     * have parked OneDrive session removals (access/refresh tokens or account identity); a healthy
-     * cancellation, a bookkeeping-only park (the sign-in attempt timestamp or PKCE state) and a
-     * confirmed-corruption downgrade return success without recording through this effect. The
-     * downgrade goes straight to container destruction, whose wipe protocol still writes its own
-     * pending-container-wipe record first and clears it only after successful destruction.
-     * When the durable record is written, a process that ends before the parked removals replay
-     * destroys the container (and the old OneDrive session with it) on the next launch instead of
-     * reading that session back. If the durable record cannot be written (or the process ends
-     * before that write completes), a later launch is not guaranteed to destroy the container and
-     * may read the old session back; a failed record also stays blocked in this process and emits
-     * the fixed diagnostic. Returns whether the durable record was written. Defaults to a no-op
-     * success for isolated step tests.
+     * Called by the import step at CP-S1b or when a sign-out cancellation finds the store not
+     * persistable (`!canPersist()`); the step itself does not inspect parked keys, so a healthy
+     * cancellation (still persistable) never calls this effect. The production wiring is the
+     * filter: it records only while the preferences have parked OneDrive session removals
+     * (access/refresh tokens or account identity) and otherwise returns true without recording.
+     * A bookkeeping-only park (the sign-in attempt timestamp or PKCE state) and a
+     * confirmed-corruption downgrade reach the effect, and the wiring returns true without
+     * recording through it. The downgrade goes straight to container destruction, whose wipe
+     * protocol still writes its own pending-container-wipe record first and clears it only after
+     * successful destruction. When the durable record is written, a process that ends before the
+     * parked removals replay destroys the container (and the old OneDrive session with it) on the
+     * next launch instead of reading that session back. If the durable record cannot be written,
+     * a later launch is not guaranteed to destroy the container and may read the old session back,
+     * this process stays blocked, and the step records the fixed sanitized diagnostic; if the
+     * process ends before that write completes, no diagnostic is left and a later launch is not
+     * guaranteed to destroy the container. Returns whether the durable record was written.
+     * Defaults to a no-op success for isolated step tests.
      */
     val recordPendingImportRollbackWipe: () -> Boolean = { true }
 )
@@ -1192,9 +1196,10 @@ internal class ConfigBackupImportStep(
             // removal of the old session parked. When it is not persistable now, record the durable
             // container-wipe marker so that, when that durable record succeeds, a process that ends
             // before the parked removal replays destroys the container on the next launch instead
-            // of reading the old OneDrive session back; if the record cannot be written (or the
-            // process ends before it is written), only this process stays blocked and the old
-            // session may come back on a later launch.
+            // of reading the old OneDrive session back. If the record cannot be written, only this
+            // process stays blocked and records the fixed diagnostic config_backup_sign_out_wipe_record;
+            // if the process ends before the durable write completes, no diagnostic is left and the
+            // old session may come back on a later launch.
             if (!canPersist()) {
                 recordSignOutWipeMarker()
                 throw ConfigBackupException(storageLostText(cleared))
