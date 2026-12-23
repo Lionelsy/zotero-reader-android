@@ -11,6 +11,7 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import java.io.IOException
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -34,7 +35,9 @@ internal interface SecretKeyProvider {
 
     /**
      * Loads the existing master key without creating an alias when none exists. Read-only
-     * inspection paths use this so checking a container never changes Keystore state.
+     * inspection paths use this so checking a container never changes Keystore state. Providers
+     * with side effects or without a reliable alias-presence check must override this; the production
+     * provider does (generation 0).
      */
     fun loadExistingKey(): SecretKey? = if (containsKey()) loadOrCreateKey() else null
 
@@ -112,11 +115,11 @@ internal class AndroidKeystoreSecretKeyProvider(
     override fun loadExistingKeyForGeneration(generation: Int): SecretKey? {
         val targetAlias = aliasForGeneration(generation)
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (!keyStore.containsAlias(targetAlias)) return null
         val existing = keyStore.getKey(targetAlias, null)
         if (existing is SecretKey && existing.algorithm.equals(AES_ALGORITHM, ignoreCase = true)) {
             return existing
         }
+        if (existing == null) return null
         throw SecretKeyPermanentlyUnusableException(SecretFailureMessages.MASTER_KEY_NOT_AES)
     }
 
@@ -152,13 +155,14 @@ internal class AndroidKeystoreSecretKeyProvider(
     override fun deleteKey(): Boolean {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            var allDeleted = true
             for (generation in 0..1) {
                 val generationAlias = aliasForGeneration(generation)
-                if (keyStore.containsAlias(generationAlias)) {
-                    keyStore.deleteEntry(generationAlias)
+                if (!deleteAliasAndVerify(keyStore, generationAlias)) {
+                    allDeleted = false
                 }
             }
-            (0..1).none { generation -> keyStore.containsAlias(aliasForGeneration(generation)) }
+            allDeleted
         } catch (t: Throwable) {
             SafeCrashRecorder.recordNonFatal("secret_container_master_key_delete", t)
             false
@@ -169,10 +173,7 @@ internal class AndroidKeystoreSecretKeyProvider(
         val targetAlias = aliasForGeneration(generation)
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (keyStore.containsAlias(targetAlias)) {
-                keyStore.deleteEntry(targetAlias)
-            }
-            !keyStore.containsAlias(targetAlias)
+            deleteAliasAndVerify(keyStore, targetAlias)
         } catch (t: Throwable) {
             SafeCrashRecorder.recordNonFatal("secret_container_master_key_delete", t)
             false
@@ -182,7 +183,7 @@ internal class AndroidKeystoreSecretKeyProvider(
     override fun containsKey(): Boolean {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            (0..1).any { generation -> keyStore.containsAlias(aliasForGeneration(generation)) }
+            (0..1).any { generation -> keyStore.getKey(aliasForGeneration(generation), null) != null }
         } catch (t: Throwable) {
             // Conservative: without proof the alias is gone, assume the key may still exist.
             SafeCrashRecorder.recordNonFatal("secret_container_master_key_check", t)
@@ -194,12 +195,29 @@ internal class AndroidKeystoreSecretKeyProvider(
         val targetAlias = aliasForGeneration(generation)
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            keyStore.containsAlias(targetAlias)
+            keyStore.getKey(targetAlias, null) != null
         } catch (t: Throwable) {
             // Conservative: without proof the alias is gone, assume the key may still exist.
             SafeCrashRecorder.recordNonFatal("secret_container_master_key_check", t)
             true
         }
+    }
+
+    private fun deleteAliasAndVerify(keyStore: KeyStore, targetAlias: String): Boolean {
+        var deleteReturnedNormally = false
+        try {
+            keyStore.deleteEntry(targetAlias)
+            deleteReturnedNormally = true
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("secret_container_master_key_delete", t)
+        }
+        val stillPresent: Boolean? = try {
+            keyStore.getKey(targetAlias, null) != null
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("secret_container_master_key_check", t)
+            null
+        }
+        return isAliasDeletionProven(deleteReturnedNormally, stillPresent, Build.VERSION.SDK_INT)
     }
 
     override fun hardwareStatus(): SecretKeyHardwareStatus = hardwareStatusForGeneration(0)
@@ -298,16 +316,24 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
     init {
         val provider = generationProvider
         if (provider == null) {
-            masterKey = keyProvider.loadOrCreateKey()
-            if (storage.exists()) {
-                val bytes = storage.read()
-                if (bytes != null) {
-                    openVersionedContainer(bytes, masterKey)
+            val bytes = if (storage.exists()) storage.read() else null
+            if (bytes == null) {
+                masterKey = keyProvider.loadOrCreateKey()
+            } else {
+                val header = SecretContainerFormat.inspectHeader(bytes)
+                if (!header.versioned) {
+                    throw SecretContainerCorruptedException(
+                        "Corrupted secret container: unsupported format"
+                    )
                 }
+                masterKey = keyProvider.loadExistingKey()
+                    ?: throw UnrecoverableKeyException(SecretFailureMessages.MASTER_KEY_UNAVAILABLE)
+                openVersionedContainer(bytes, masterKey)
             }
         } else {
             val bytes = if (storage.exists()) storage.read() else null
             if (bytes == null) {
+                // The only init path allowed to create a generation-0 key: no container exists.
                 activeGeneration = 0
                 activeEpoch = 0L
                 masterKey = provider.loadOrCreateKeyForGeneration(0)
@@ -319,7 +345,8 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
                     )
                 }
                 activeGeneration = header.generation
-                masterKey = provider.loadOrCreateKeyForGeneration(header.generation)
+                masterKey = provider.loadExistingKeyForGeneration(header.generation)
+                    ?: throw UnrecoverableKeyException(SecretFailureMessages.MASTER_KEY_UNAVAILABLE)
                 openVersionedContainer(bytes, masterKey)
             }
             cleanupStaleGenerationKeysAfterOpen(provider)
@@ -548,7 +575,9 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
         val postReadCleanup = pendingPostReadOldKeyCleanup
         if (postReadCleanup != null) {
             pendingPostReadOldKeyCleanup = null
-            deleteGenerationKeyBestEffort(provider!!, postReadCleanup)
+            if (postReadCleanup % 2 != activeGeneration % 2) {
+                deleteGenerationKeyBestEffort(provider!!, postReadCleanup)
+            }
         }
         return entries to bytes
     }
@@ -632,6 +661,10 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
         // previously pending cleanup of the same slot.
         pendingStaleGenerationCleanup = null
         pendingCleanupReported = false
+        val pending = pendingPostReadOldKeyCleanup
+        if (pending != null && pending % 2 == nextGeneration % 2) {
+            pendingPostReadOldKeyCleanup = null
+        }
         val nextEpoch = try {
             nextEpoch()
         } catch (t: Throwable) {
@@ -856,6 +889,17 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
         const val MAX_SECRET_KEY_GENERATION = 1_000_000_000
     }
 }
+
+/**
+ * True only when a master-key alias is provably deleted: `getKey` returned null and either
+ * `deleteEntry` returned normally or the device runs API 31 (S) or later, where a missing alias
+ * maps to a successful deletion. A surviving key or a throwing `getKey` never proves deletion.
+ */
+internal fun isAliasDeletionProven(
+    deleteReturnedNormally: Boolean,
+    stillPresent: Boolean?,
+    sdkInt: Int = Build.VERSION.SDK_INT
+): Boolean = stillPresent == false && (deleteReturnedNormally || sdkInt >= Build.VERSION_CODES.S)
 
 /**
  * Destroys the new container file (including its temp sibling) and its master key alias. Only the
