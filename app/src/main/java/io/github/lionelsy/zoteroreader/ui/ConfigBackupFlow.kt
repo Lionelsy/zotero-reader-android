@@ -25,6 +25,11 @@ import kotlinx.coroutines.withContext
  *
  * A sign-in whose authorize intent is still being built off the main thread counts as pending: it
  * is rewriting the client id and PKCE secrets and will hand the browser intent to the UI next.
+ *
+ * The trailing `credentialsPersistable` predicate is evaluated lazily, at most once and only when
+ * no earlier blocker matched, so it must be lock-free and do no storage IO (production passes
+ * `prefs.canPersistCredentials`). Its default keeps existing six-argument callers compatible; the
+ * production ViewModel always passes the real predicate.
  */
 internal object ConfigImportGate {
     fun blockReason(
@@ -33,7 +38,8 @@ internal object ConfigImportGate {
         keyValidation: ZoteroKeyValidationUiState,
         oneDriveSignInPending: Boolean,
         strings: AppStrings,
-        oneDriveSignInBuilding: Boolean = false
+        oneDriveSignInBuilding: Boolean = false,
+        credentialsPersistable: () -> Boolean = { true }
     ): String? = when {
         isClearing -> strings[R.string.viewmodel_clearing_in_progress]
         syncRunning -> strings[R.string.viewmodel_config_import_blocked_sync]
@@ -46,6 +52,8 @@ internal object ConfigImportGate {
             strings[R.string.viewmodel_config_import_blocked_pending_switch]
         oneDriveSignInPending || oneDriveSignInBuilding ->
             strings[R.string.viewmodel_config_import_blocked_sign_in]
+        !credentialsPersistable() ->
+            strings[R.string.viewmodel_config_import_blocked_secure_storage]
         else -> null
     }
 }
@@ -106,7 +114,9 @@ internal class ConfigBackupImportFlow(
                     }
                 }
             ),
-            strings = strings
+            strings = strings,
+            canPersist = { prefs.canPersistCredentials },
+            allCredentialWritesPersisted = { prefs.allCredentialWritesPersisted }
         )
         return step.apply(plan, confirmedAccountSwitch)
     }

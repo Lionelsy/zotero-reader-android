@@ -120,6 +120,7 @@
     <string name="viewmodel_config_import_blocked_account_switch">正在切换 Zotero 账号，完成后再导入配置</string>
     <string name="viewmodel_config_import_blocked_pending_switch">请先确认或取消更换 Zotero Key，再导入配置</string>
     <string name="viewmodel_config_import_blocked_sign_in">OneDrive 登录进行中，请先完成或取消</string>
+    <string name="viewmodel_config_import_blocked_secure_storage">安全存储当前不可用，暂时无法导入配置。请重启手机后重试；如果仍然不可用，请查看设置页「安全状态」的存储诊断</string>
 
     <!-- 缓存上限与清空缓存 -->
     <plurals name="viewmodel_cache_limit_updated">

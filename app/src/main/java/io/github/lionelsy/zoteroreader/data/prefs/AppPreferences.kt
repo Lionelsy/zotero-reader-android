@@ -38,6 +38,32 @@ enum class OneDriveScopeStatus(val persistedValue: String) {
     }
 }
 
+/**
+ * Where a credential key stands in the active store when an import needs to know whether a write
+ * reached disk: persisted, parked in memory awaiting replay, memory-only after a downgrade or on a
+ * non-persistent store, or not persistent because this launch could not open the encrypted store.
+ */
+internal enum class CredentialWriteState {
+    PERSISTED,
+    PARKED,
+    MEMORY_ONLY,
+    NOT_PERSISTENT
+}
+
+/**
+ * Strict snapshot of the credentials and backup-relevant preferences an import needs to roll back.
+ * [complete] is false when the secret read was transient or degraded, or the store cannot persist.
+ */
+internal data class ImportCredentialSnapshot(
+    val complete: Boolean,
+    val zoteroApiKey: String?, val zoteroUserId: String?, val zoteroUsername: String?, val zoteroReadOnlyVerified: Boolean,
+    val oneDriveAccessToken: String?, val oneDriveRefreshToken: String?, val oneDriveTokenExpiresAt: Long,
+    val oneDriveAccountEmail: String?, val oneDriveAccountDisplayName: String?,
+    val oneDriveClientId: String?, val oneDriveBasePath: String, val oneDriveScopeStatus: OneDriveScopeStatus,
+    val cacheLimitBytes: Long, val showAutoTags: Boolean, val pdfNightInvert: Boolean,
+    val pdfPaperTint: PdfPaperTint?, val pdfKeepScreenOn: Boolean, val pdfSmartFitEnabled: Boolean
+)
+
 data class AppSettingsSnapshot(
     val zoteroUserId: String?,
     val zoteroUsername: String?,
@@ -488,6 +514,10 @@ internal class ResilientSecretStore(
     /** Writes and removals the disk store could not take yet, newest operation per key. */
     private val pending = LinkedHashMap<String, PendingOp>()
 
+    /** Number of keys in [pending]; equals pending.size whenever [lock] is not held for a mutation. */
+    @Volatile
+    private var parkedWriteCount: Int = 0
+
     private sealed interface PendingOp {
         data class PutString(val value: String?) : PendingOp
         data class PutLong(val value: Long) : PendingOp
@@ -638,6 +668,7 @@ internal class ResilientSecretStore(
             return
         }
         pending[key] = PendingOp.PutString(value)
+        parkedWriteCount = pending.size
         replayPending()
     }
 
@@ -662,6 +693,7 @@ internal class ResilientSecretStore(
             return
         }
         pending[key] = PendingOp.PutLong(value)
+        parkedWriteCount = pending.size
         replayPending()
     }
 
@@ -671,7 +703,31 @@ internal class ResilientSecretStore(
             return
         }
         keys.forEach { pending[it] = PendingOp.Remove }
+        parkedWriteCount = pending.size
         replayPending()
+    }
+
+    /** Write-time predicate: no transient error, nothing parked, not downgraded. Lock-free. */
+    internal fun canPersistWritesNow(): Boolean =
+        !fallbackActive && delegate.isHardwareBackedPersistent && parkedWriteCount == 0 && transientError == null
+
+    /** Post-write predicate: deliberately ignores a transient read error. Lock-free. */
+    internal fun allWritesPersisted(): Boolean =
+        !fallbackActive && delegate.isHardwareBackedPersistent && parkedWriteCount == 0
+
+    internal fun credentialWriteState(key: String): CredentialWriteState = synchronized(lock) {
+        when {
+            fallbackActive -> CredentialWriteState.MEMORY_ONLY
+            pending.containsKey(key) -> CredentialWriteState.PARKED
+            else -> CredentialWriteState.PERSISTED
+        }
+    }
+
+    internal fun discardParkedWrite(key: String): Boolean = synchronized(lock) {
+        if (fallbackActive) return false
+        val removed = pending.remove(key) != null
+        if (removed) parkedWriteCount = pending.size
+        removed
     }
 
     internal fun readBatchForSnapshot(request: SecretBatchRequest): SnapshotBatchRead =
@@ -840,6 +896,7 @@ internal class ResilientSecretStore(
                 // Parked operations on these keys are void: the credential is to be gone, and one
                 // of them replayed later would put it back.
                 keys.forEach { pending.remove(it) }
+                parkedWriteCount = pending.size
                 // Straight to the disk store, not through the replay: that stops at the first
                 // operation the disk refuses, and a removal queued behind it would not even be
                 // tried.
@@ -923,6 +980,7 @@ internal class ResilientSecretStore(
         memoryFallback.clearAll()
         // Parked values are credentials too: they must not be replayed after the wipe.
         pending.clear()
+        parkedWriteCount = 0
         // Reflect only the latest wipe attempt in the error surface.
         lastWipeFailure = null
         lastContainerNote = null
@@ -1061,7 +1119,10 @@ internal class ResilientSecretStore(
         while (iterator.hasNext()) {
             val (key, op) = iterator.next()
             when (val outcome = attempt { applyToDelegate(key, op) }) {
-                is Attempt.Ok -> iterator.remove()
+                is Attempt.Ok -> {
+                    iterator.remove()
+                    parkedWriteCount = pending.size
+                }
                 is Attempt.Transient -> return outcome.error
                 Attempt.Degraded -> return null
             }
@@ -1198,6 +1259,7 @@ internal class ResilientSecretStore(
         // Whatever was parked belongs to the user's current state; it survives in memory only.
         pending.forEach { (key, op) -> applyToMemory(key, op) }
         pending.clear()
+        parkedWriteCount = 0
         val typeName = secretErrorTypeName(error)
         if (runtimeFallbackError == null && forcedWipeType == null) {
             if (removalForcedIt) {
@@ -1543,6 +1605,88 @@ class AppPreferences internal constructor(
 
     val isStrongBoxBackedKeystore: Boolean
         get() = activeSecretStore.isStrongBoxBacked
+
+    /**
+     * Write-time predicate: lock-free and safe on the main thread, built from volatile fields only.
+     * False for an init-failed launch, a non-persistent store, a runtime downgrade, a parked write
+     * or a recorded transient error.
+     */
+    internal val canPersistCredentials: Boolean
+        get() = initFailure == null &&
+            activeSecretStore.isHardwareBackedPersistent &&
+            ((activeSecretStore as? ResilientSecretStore)?.canPersistWritesNow() ?: true)
+
+    /** Post-write predicate: ignores a transient read error so it cannot hide persisted writes. */
+    internal val allCredentialWritesPersisted: Boolean
+        get() = initFailure == null &&
+            activeSecretStore.isHardwareBackedPersistent &&
+            ((activeSecretStore as? ResilientSecretStore)?.allWritesPersisted() ?: true)
+
+    /** Per-key state, for the rollback decision: persisted, parked, memory-only or not persistent. */
+    internal fun credentialWriteState(key: String): CredentialWriteState {
+        if (initFailure != null) return CredentialWriteState.NOT_PERSISTENT
+        val store = activeSecretStore
+        if (!store.isHardwareBackedPersistent) return CredentialWriteState.MEMORY_ONLY
+        return (store as? ResilientSecretStore)?.credentialWriteState(key) ?: CredentialWriteState.PERSISTED
+    }
+
+    /** Drops a parked write of this import without touching the delegate or the old disk value. */
+    internal fun discardParkedCredentialWrite(key: String): Boolean =
+        (activeSecretStore as? ResilientSecretStore)?.discardParkedWrite(key) ?: false
+
+    /**
+     * Records, in ordinary preferences, that a rollback left a parked credential write whose restored
+     * value could not reach disk. The existing PendingContainerWipe protocol destroys the new secret
+     * container on the next launch before anything is opened. Stores no credential key or value.
+     */
+    internal fun recordPendingImportRollbackWipe(): Boolean =
+        runCatching { generalStore.putBooleanDurable(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true) }
+            .getOrDefault(false)
+
+    /**
+     * Strict snapshot of what an import needs to roll back. On the resilient store the secret keys
+     * are read in one batch under its lock; [ImportCredentialSnapshot.complete] is false when that
+     * read was transient or the store cannot persist. Non-sensitive preferences are read one by one.
+     */
+    internal fun readImportCredentialSnapshot(): ImportCredentialSnapshot {
+        val store = activeSecretStore
+        val resilient = store as? ResilientSecretStore
+        val read = resilient?.readBatchForSnapshot(IMPORT_CREDENTIAL_SNAPSHOT_BATCH)
+        val complete: Boolean
+        val stringValue: (String) -> String?
+        val longValue: (String) -> Long
+        if (read != null) {
+            val values = read.result.values
+            complete = read.complete && canPersistCredentials
+            stringValue = { key -> (values[key] as? SecretBatchValue.Text)?.value }
+            longValue = { key -> (values[key] as? SecretBatchValue.Number)?.value ?: 0L }
+        } else {
+            complete = true
+            stringValue = { key -> store.getString(key) }
+            longValue = { key -> store.getLong(key, 0L) }
+        }
+        return ImportCredentialSnapshot(
+            complete = complete,
+            zoteroApiKey = stringValue(SECRET_ZOTERO_API_KEY),
+            zoteroUserId = zoteroUserId,
+            zoteroUsername = zoteroUsername,
+            zoteroReadOnlyVerified = zoteroReadOnlyVerified,
+            oneDriveAccessToken = stringValue(SECRET_ONEDRIVE_ACCESS_TOKEN),
+            oneDriveRefreshToken = stringValue(SECRET_ONEDRIVE_REFRESH_TOKEN),
+            oneDriveTokenExpiresAt = longValue(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT),
+            oneDriveAccountEmail = stringValue(SECRET_ONEDRIVE_ACCOUNT_EMAIL),
+            oneDriveAccountDisplayName = stringValue(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME),
+            oneDriveClientId = oneDriveClientId,
+            oneDriveBasePath = oneDriveBasePath,
+            oneDriveScopeStatus = oneDriveScopeStatus,
+            cacheLimitBytes = cacheLimitBytes,
+            showAutoTags = showAutoTags,
+            pdfNightInvert = pdfNightInvert,
+            pdfPaperTint = pdfPaperTint,
+            pdfKeepScreenOn = pdfKeepScreenOn,
+            pdfSmartFitEnabled = pdfSmartFitEnabled
+        )
+    }
 
     private val _settingsFlow = MutableStateFlow(readSnapshot(initialSecretRead.summary))
     val settingsFlow: StateFlow<AppSettingsSnapshot> = _settingsFlow.asStateFlow()
@@ -2659,6 +2803,17 @@ class AppPreferences internal constructor(
                 SECRET_ONEDRIVE_ACCOUNT_EMAIL,
                 SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
             )
+        )
+
+        internal val IMPORT_CREDENTIAL_SNAPSHOT_BATCH = SecretBatchRequest(
+            stringKeys = setOf(
+                SECRET_ZOTERO_API_KEY,
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+            ),
+            longKeys = setOf(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT)
         )
 
         internal const val KEY_ZOTERO_USER_ID = "zotero_user_id"

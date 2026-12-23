@@ -27,6 +27,8 @@ import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthManager
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
+import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
@@ -118,7 +120,10 @@ class AccountSwitchWiringContractTest {
         progress = progress
     )
 
-    private fun devicePrefs() = AppPreferences.createForTesting(strings = strings).apply {
+    private fun devicePrefs() = AppPreferences.createForTesting(
+        secretStore = PersistentFakeSecretStore(strings),
+        strings = strings
+    ).apply {
         zoteroApiKey = "KEY_ALICE"
         zoteroUserId = "111"
         zoteroUsername = "alice"
@@ -509,6 +514,10 @@ class AccountSwitchWiringContractTest {
         val outcome = applyingFlow.apply(applyingPlan, confirmedAccountSwitch = true)
 
         assertTrue("expected applied, got $outcome", outcome is ConfigBackupImportOutcome.Applied)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
         val report = (outcome as ConfigBackupImportOutcome.Applied).report
         assertTrue(report.clearedPreviousAccountData)
         assertTrue(report.restoredZotero)
@@ -657,6 +666,10 @@ class AccountSwitchWiringContractTest {
             val outcome = flow.apply(plan, confirmedAccountSwitch = true)
 
             assertTrue("expected applied, got $outcome", outcome is ConfigBackupImportOutcome.Applied)
+            assertTrue(
+                "every credential write of the import must be persisted",
+                CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+            )
             assertEquals("backup-client", prefs.oneDriveClientId)
             assertEquals("backup-refresh", prefs.oneDriveRefreshToken)
             assertTrue(

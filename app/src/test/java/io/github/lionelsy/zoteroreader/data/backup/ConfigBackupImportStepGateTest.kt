@@ -1,0 +1,787 @@
+package io.github.lionelsy.zoteroreader.data.backup
+
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
+import io.github.lionelsy.zoteroreader.ui.ConfigBackupImportFlow
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+import javax.crypto.AEADBadTagException
+import kotlinx.coroutines.runBlocking
+
+/**
+ * Behaviour of the persistence gates of [ConfigBackupImportStep] and of the real
+ * [ConfigBackupImportFlow] wiring: a fail-closed default, the pre-write predicate at CP-S0/CP-S1
+ * and CP-S1b, the post-write predicate at CP-S2/CP-S2'/CP-S3, the storage-lost text mapping
+ * (after-clear only once the wipe returned), and the event order of the account-switch, sign-out
+ * and adopt effects.
+ */
+class ConfigBackupImportStepGateTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val strings = ResourceFileAppStrings()
+
+    private fun blockedText(): String =
+        CredentialResilienceBridge.resourceString(strings, "viewmodel_config_import_blocked_secure_storage")
+
+    private fun lostText(): String =
+        CredentialResilienceBridge.resourceString(strings, "settings_backup_import_storage_lost")
+
+    private fun afterClearText(): String =
+        CredentialResilienceBridge.resourceString(strings, "settings_backup_import_storage_lost_after_clear")
+
+    private fun pendingProgressFile(): File = File(tempFolder.root, "imported-reading-progress.json")
+
+    private fun stepApplyOutcome(
+        step: ConfigBackupImportStep,
+        plan: ConfigBackupImportPlan,
+        confirmedAccountSwitch: Boolean
+    ): Throwable? = runBlocking {
+        runCatching { step.apply(plan, confirmedAccountSwitch) }.exceptionOrNull()
+    }
+
+    private fun flowApplyOutcome(
+        flow: ConfigBackupImportFlow,
+        plan: ConfigBackupImportPlan,
+        confirmedAccountSwitch: Boolean
+    ): Throwable? = runBlocking {
+        runCatching { flow.apply(plan, confirmedAccountSwitch) }.exceptionOrNull()
+    }
+
+    @Test
+    fun fourArgumentStepDefaultsFailClosedBeforeAnySideEffect() {
+        val events = mutableListOf<String>()
+        val effects = ConfigBackupImportEffects(
+            clearPreviousAccountData = { events += "clear" },
+            signOutOneDrive = { events += "sign-out" },
+            writeConfiguration = {
+                events += "write"
+                ConfigBackupApplyReport(
+                    restoredZotero = true,
+                    restoredOneDrive = true,
+                    restoredPreferences = true
+                )
+            },
+            adoptRestoredOneDriveSession = { write ->
+                events += "adopt-begin"
+                val result = write()
+                events += "adopt-end"
+                result
+            },
+            restoreReadingProgress = {
+                events += "progress"
+                ReadingProgressRestoreReport.NotIncluded
+            }
+        )
+        val step = ConfigBackupImportStep(
+            currentUserId = { "111" },
+            currentUsername = { "alice" },
+            effects = effects,
+            strings = strings
+        )
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport("111", "alice", payload, strings)
+
+        val e = stepApplyOutcome(step, plan, confirmedAccountSwitch = true)
+
+        assertNotNull("a step built with only four arguments must fail closed, not apply: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals("the rejection must use the secure-storage blocked text", blockedText(), error.message)
+        assertTrue(
+            "CP-S0 must run before any side effect, got events=$events",
+            events.isEmpty()
+        )
+    }
+
+    @Test
+    fun stepWithDefaultAllPredicate_blocksAfterWriteCheck() {
+        val events = mutableListOf<String>()
+        val effects = ConfigBackupImportEffects(
+            clearPreviousAccountData = { events += "clear" },
+            signOutOneDrive = { events += "sign-out" },
+            writeConfiguration = {
+                events += "write"
+                ConfigBackupApplyReport(
+                    restoredZotero = true,
+                    restoredOneDrive = false,
+                    restoredPreferences = false
+                )
+            },
+            adoptRestoredOneDriveSession = { write ->
+                events += "adopt-begin"
+                val result = write()
+                events += "adopt-end"
+                result
+            },
+            restoreReadingProgress = {
+                events += "progress"
+                ReadingProgressRestoreReport.NotIncluded
+            }
+        )
+        val step = CredentialResilienceBridge.stepWithDefaultAll(
+            { "111" },
+            { "alice" },
+            effects,
+            strings,
+            { true }
+        )
+        val payload = ConfigBackupPayload(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport("111", "alice", payload, strings)
+
+        val e = stepApplyOutcome(step, plan, confirmedAccountSwitch = false)
+
+        assertNotNull("the default post-write predicate must fail closed after the write: $e", e)
+        val error = e!!
+        assertTrue(
+            "the failure must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        assertEquals("only the write may have run before CP-S2'", listOf("write"), events)
+        assertFalse(
+            "CP-S2' throws a plain ConfigBackupException, not a storage-lost one",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+    }
+
+    @Test
+    fun stepUsesCanPersistAtCpS0_notOnlyThePostWritePredicate() {
+        val events = mutableListOf<String>()
+        val effects = ConfigBackupImportEffects(
+            clearPreviousAccountData = { events += "clear" },
+            signOutOneDrive = { events += "sign-out" },
+            writeConfiguration = {
+                events += "write"
+                ConfigBackupApplyReport(
+                    restoredZotero = true,
+                    restoredOneDrive = true,
+                    restoredPreferences = true
+                )
+            },
+            adoptRestoredOneDriveSession = { write ->
+                events += "adopt-begin"
+                val result = write()
+                events += "adopt-end"
+                result
+            },
+            restoreReadingProgress = {
+                events += "progress"
+                ReadingProgressRestoreReport.NotIncluded
+            }
+        )
+        val step = CredentialResilienceBridge.stepWithGates(
+            { "111" },
+            { "alice" },
+            effects,
+            strings,
+            { false },
+            { true }
+        )
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport("111", "alice", payload, strings)
+
+        val e = stepApplyOutcome(step, plan, confirmedAccountSwitch = false)
+
+        assertNotNull("CP-S0 must block when only the write-time predicate is false: $e", e)
+        val error = e!!
+        assertTrue(
+            "the failure must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals("the CP-S0 text must be the secure-storage blocked text", blockedText(), error.message)
+        assertTrue(
+            "CP-S0 must run before any side effect, got events=$events",
+            events.isEmpty()
+        )
+    }
+
+    @Test
+    fun consentIsCheckedBeforeTheGateAndPredicateIsNotEvaluated() {
+        val events = mutableListOf<String>()
+        var canPersistCalls = 0
+        val effects = ConfigBackupImportEffects(
+            clearPreviousAccountData = { events += "clear" },
+            signOutOneDrive = { events += "sign-out" },
+            writeConfiguration = {
+                events += "write"
+                ConfigBackupApplyReport(
+                    restoredZotero = true,
+                    restoredOneDrive = true,
+                    restoredPreferences = true
+                )
+            },
+            adoptRestoredOneDriveSession = { write ->
+                events += "adopt-begin"
+                val result = write()
+                events += "adopt-end"
+                result
+            },
+            restoreReadingProgress = {
+                events += "progress"
+                ReadingProgressRestoreReport.NotIncluded
+            }
+        )
+        val step = CredentialResilienceBridge.stepWithGates(
+            { "111" },
+            { "alice" },
+            effects,
+            strings,
+            { canPersistCalls++; false },
+            { true }
+        )
+        val plan = ConfigBackupManager.planImport("111", "alice", fullBackup(), strings)
+
+        val outcome = runBlocking { step.apply(plan, confirmedAccountSwitch = false) }
+
+        assertEquals(
+            "an unconfirmed account switch must be answered before any gate runs",
+            ConfigBackupImportOutcome.NeedsAccountSwitchConfirmation,
+            outcome
+        )
+        assertEquals("the persistence predicate must not be evaluated before consent is known", 0, canPersistCalls)
+        assertTrue("no effect may run before consent is known, got events=$events", events.isEmpty())
+    }
+
+    @Test
+    fun flow_purePreferencesBackup_onInMemoryStore_isBlockedBeforeAnyEffect() {
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val events = mutableListOf<String>()
+        val payload = ConfigBackupPayload(
+            preferences = PreferencesConfigBackup(showAutoTags = true)
+        )
+        val plan = ConfigBackupManager.planImport(prefs.zoteroUserId, prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        val store = TestProgressStore()
+        val flow = backupImportFlow(
+            prefs = prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), prefs, store),
+            strings = strings,
+            clearPreviousAccountData = { events += "clear-previous-account" }
+        )
+
+        val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = false)
+
+        assertNotNull("the real flow must block a pure-preferences import on a memory-only store: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals("the rejection must use the secure-storage blocked text", blockedText(), error.message)
+        assertFalse("a rejected import must not change showAutoTags", prefs.showAutoTags)
+        assertTrue("no effect may run for a blocked pure-preferences import, got events=$events", events.isEmpty())
+    }
+
+    @Test
+    fun flowWithHealthyPersistentStore_appliesAllSectionsAndRestoresProgress() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        val store = TestProgressStore()
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, store),
+            strings = strings
+        )
+
+        val outcome = runBlocking { flow.apply(plan, confirmedAccountSwitch = true) }
+
+        val applied = outcome as? ConfigBackupImportOutcome.Applied
+        assertNotNull("a healthy persistent store must apply the backup, got $outcome", applied)
+        val report = applied!!.report
+        assertTrue("report.restoredZotero", report.restoredZotero)
+        assertTrue("report.restoredOneDrive", report.restoredOneDrive)
+        assertTrue("report.restoredPreferences", report.restoredPreferences)
+        assertFalse("a same-account import clears no local data", report.clearedPreviousAccountData)
+        assertEquals(
+            "the flow must sign the old session out and adopt the restored one around the write",
+            listOf("sign-out-onedrive", "adopt-begin", "adopt-end"),
+            events
+        )
+        assertEquals("KEY_BOB", f.prefs.zoteroApiKey)
+        assertEquals(OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals(OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertTrue(f.prefs.zoteroReadOnlyVerified)
+        assertEquals("backup-client", f.prefs.oneDriveClientId)
+        assertEquals("New/storage", f.prefs.oneDriveBasePath)
+        assertNull(f.prefs.oneDriveAccessToken)
+        assertEquals(0L, f.prefs.oneDriveTokenExpiresAt)
+        assertEquals("backup-refresh", f.prefs.oneDriveRefreshToken)
+        assertEquals("bob@example.com", f.prefs.oneDriveAccountEmail)
+        assertEquals("Bob", f.prefs.oneDriveAccountDisplayName)
+        assertEquals(io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus.UNVERIFIED, f.prefs.oneDriveScopeStatus)
+        assertTrue(f.prefs.showAutoTags)
+        assertTrue(
+            "every credential write of the flow import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+        assertTrue(
+            "the flow must leave a healthy store persistable",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+    }
+
+    @Test
+    fun flow_blocksWhenOnlyTheWriteTimePredicateIsFalse() {
+        val f = OldStateFixture(strings)
+        f.fake.getFailure = { key ->
+            if (key == AppPreferences.SECRET_ZOTERO_API_KEY) IOException("read busy") else null
+        }
+        assertNull("a transient read failure yields no Zotero Key", f.prefs.zoteroApiKey)
+        f.fake.clearLogs()
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings,
+            clearPreviousAccountData = { events += "clear-previous-account" }
+        )
+
+        val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+
+        assertNotNull("the flow must block while a transient read error blocks persistence: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals("CP-S0 must use the secure-storage blocked text", blockedText(), error.message)
+        assertTrue("no effect may run when CP-S0 blocks, got events=$events", events.isEmpty())
+        assertTrue(
+            "CP-S0 must block before any delegate write",
+            f.fake.putStringCalls.isEmpty()
+        )
+        assertTrue(
+            "CP-S0 must block before any preference write, got ${f.general.writeLog}",
+            f.general.writeLog.isEmpty()
+        )
+    }
+
+    @Test
+    fun flow_afterClearLosesPersistence_throwsAfterClearMessageBeforeSignOut() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup()
+        val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings,
+            clearPreviousAccountData = {
+                events += "clear-previous-account"
+                f.fake.persistent = false
+            }
+        )
+
+        val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+
+        assertNotNull("losing persistence during the clear must fail the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals(
+            "after a completed clear the failure must use the after-clear text",
+            afterClearText(),
+            error.message
+        )
+        assertEquals(
+            "CP-S1 must stop before the sign-out, adopt or write",
+            listOf("clear-previous-account"),
+            events
+        )
+        assertEquals("the old user id must be untouched", OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals("the old username must be untouched", OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertEquals("the old Zotero Key must be untouched", OldAccountState.API_KEY, f.prefs.zoteroApiKey)
+    }
+
+    @Test
+    fun flow_signOutThatDegradesTheStore_reportsStorageLostNotBlocked() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings,
+            signOutOneDrive = {
+                events += "sign-out-onedrive"
+                f.fake.removeFailure = { keys ->
+                    if (keys.contains(AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN)) {
+                        IOException("disk refuses removal")
+                    } else {
+                        null
+                    }
+                }
+                CredentialResilienceBridge.resilientStore(f.prefs).removeCredentials(
+                    AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN,
+                    AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN,
+                    AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                    AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+                )
+                Unit
+            }
+        )
+
+        val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+
+        assertNotNull("a sign-out that degrades the store must fail the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals(
+            "CP-S1b must report storage lost (not the entry-gate blocked text)",
+            lostText(),
+            error.message
+        )
+        assertFalse(
+            "CP-S1b throws a plain ConfigBackupException, not a storage-lost one",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals(
+            "CP-S1b must stop after the sign-out and before adopt or write",
+            listOf("sign-out-onedrive"),
+            events
+        )
+        assertEquals("the old user id must be untouched", OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals("the old username must be untouched", OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertFalse(
+            "the degraded store cannot persist writes",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertFalse(
+            "the degraded store has not persisted its writes",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+    }
+
+    @Test
+    fun flow_whenStorageDegradesInsideAdoptAfterTheWrite_throwsAtCpS2WithoutProgress() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        auth.afterRestore = {
+            f.fake.writeFailure = { _, _ -> AEADBadTagException("bad") }
+            runCatching { f.prefs.oneDrivePkceCodeVerifier = "degrade-in-adopt" }
+            Unit
+        }
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings
+        )
+
+        val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+
+        assertNotNull("a runtime downgrade inside adopt must fail the import at CP-S2: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals("CP-S2 must use the storage-lost text", lostText(), error.message)
+        assertFalse(
+            "CP-S2 throws a plain ConfigBackupException, not a storage-lost one",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals(
+            "CP-S2 must stop before the progress restore",
+            listOf("sign-out-onedrive", "adopt-begin", "adopt-end"),
+            events
+        )
+        assertFalse(
+            "the degraded store cannot persist writes",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertFalse(
+            "the degraded store has not persisted its writes",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+    }
+
+    @Test
+    fun flow_whenStorageDegradesDuringProgress_throwsAtCpS3AndDoesNotReturnApplied() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val store = TestProgressStore()
+        store.items["ITEM1"] = ReadingProgressItemRow("ITEM1", isRead = false, lastReadAt = 0L)
+        val progress = ReadingProgressConfigBackup(
+            items = listOf(ReadingProgressItem("ITEM1", r = true, t = 1_000L))
+        )
+        val payload = fullBackup(zotero = sameAccountZotero(), progress = progress)
+        val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        var triggered = false
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, store),
+            strings = strings,
+            onGroupsApplied = { _, _ ->
+                events += "groups-published"
+                if (!triggered) {
+                    triggered = true
+                    f.fake.writeFailure = { _, _ -> AEADBadTagException("bad") }
+                    runCatching { f.prefs.oneDrivePkceCodeVerifier = "degrade-during-progress" }
+                }
+            }
+        )
+
+        val e = flowApplyOutcome(flow, plan, confirmedAccountSwitch = true)
+
+        assertNotNull("a runtime downgrade during the progress restore must fail at CP-S3: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a ConfigBackupException, got ${error.javaClass.name}",
+            error is ConfigBackupException
+        )
+        assertEquals("CP-S3 must use the storage-lost text", lostText(), error.message)
+        assertFalse(
+            "CP-S3 throws a plain ConfigBackupException, not a storage-lost one",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals(
+            "the progress restore must have run (and published the groups) before CP-S3 failed",
+            listOf("sign-out-onedrive", "adopt-begin", "adopt-end", "groups-published"),
+            events
+        )
+        assertEquals("the progress row must have been written to the library", true, store.items["ITEM1"]?.isRead)
+        assertEquals(1_000L, store.items["ITEM1"]?.lastReadAt)
+        assertFalse(
+            "the degraded store cannot persist writes",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertFalse(
+            "the degraded store has not persisted its writes",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+    }
+
+    @Test
+    fun flowWithoutOneDrive_healthyPersistentStore_appliesAndChecksAllWrites() {
+        val f = OldStateFixture(strings)
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero(), oneDrive = null)
+        val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings
+        )
+
+        val outcome = runBlocking { flow.apply(plan, confirmedAccountSwitch = true) }
+
+        val applied = outcome as? ConfigBackupImportOutcome.Applied
+        assertNotNull("a backup without OneDrive must apply on a healthy store, got $outcome", applied)
+        val report = applied!!.report
+        assertTrue("report.restoredZotero", report.restoredZotero)
+        assertFalse("report.restoredOneDrive", report.restoredOneDrive)
+        assertTrue("report.restoredPreferences", report.restoredPreferences)
+        assertTrue(
+            "a backup without OneDrive must not sign out or adopt, got events=$events",
+            events.isEmpty()
+        )
+        assertEquals("KEY_BOB", f.prefs.zoteroApiKey)
+        assertEquals(OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals(OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertTrue(f.prefs.zoteroReadOnlyVerified)
+        assertTrue(f.prefs.showAutoTags)
+        assertTrue(
+            "all credential writes of the direct branch must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+        assertTrue(
+            "the healthy store must remain persistable",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+    }
+
+    @Test
+    fun step_mapsStorageLostToAfterClearOnlyWhenDataWasCleared() {
+        // 1. A confirmed switch that clears the account first reports the after-clear text.
+        val switchEvents = mutableListOf<String>()
+        val switchEffects = ConfigBackupImportEffects(
+            clearPreviousAccountData = { switchEvents += "clear" },
+            signOutOneDrive = { switchEvents += "sign-out" },
+            writeConfiguration = { throw CredentialResilienceBridge.storageLost("lost") as Throwable },
+            adoptRestoredOneDriveSession = { write ->
+                switchEvents += "adopt-begin"
+                write()
+            },
+            restoreReadingProgress = {
+                switchEvents += "progress"
+                ReadingProgressRestoreReport.NotIncluded
+            }
+        )
+        val switchStep = CredentialResilienceBridge.stepWithGates(
+            { "111" },
+            { "alice" },
+            switchEffects,
+            strings,
+            { true },
+            { true }
+        )
+        val switchPlan = ConfigBackupManager.planImport("111", "alice", fullBackup(), strings)
+
+        val switchError = stepApplyOutcome(switchStep, switchPlan, confirmedAccountSwitch = true)
+
+        assertNotNull("a storage-lost write on a switch must fail the import: $switchError", switchError)
+        val switchException = switchError!!
+        assertTrue(
+            "the failure must be a plain ConfigBackupException, got ${switchException.javaClass.name}",
+            switchException is ConfigBackupException
+        )
+        assertFalse(
+            "the step wraps the storage-lost manager failure in a plain exception",
+            CredentialResilienceBridge.isStorageLost(switchException)
+        )
+        assertEquals(
+            "a cleared account must report the after-clear text",
+            afterClearText(),
+            switchException.message
+        )
+        assertTrue(
+            "the storage-lost cause must be preserved on a switch",
+            CredentialResilienceBridge.isStorageLost(switchException.cause!!)
+        )
+        assertEquals(
+            "the switch order must be clear, sign-out, adopt and stop at the failing write",
+            listOf("clear", "sign-out", "adopt-begin"),
+            switchEvents
+        )
+
+        // 2. The same losing write without a switch reports the plain storage-lost text.
+        val sameEvents = mutableListOf<String>()
+        val sameEffects = ConfigBackupImportEffects(
+            clearPreviousAccountData = { sameEvents += "clear" },
+            signOutOneDrive = { sameEvents += "sign-out" },
+            writeConfiguration = { throw CredentialResilienceBridge.storageLost("lost") as Throwable },
+            adoptRestoredOneDriveSession = { write ->
+                sameEvents += "adopt-begin"
+                write()
+            },
+            restoreReadingProgress = {
+                sameEvents += "progress"
+                ReadingProgressRestoreReport.NotIncluded
+            }
+        )
+        val sameStep = CredentialResilienceBridge.stepWithGates(
+            { "111" },
+            { "alice" },
+            sameEffects,
+            strings,
+            { true },
+            { true }
+        )
+        val samePlan = ConfigBackupManager.planImport("111", "alice", fullBackup(zotero = sameAccountZotero()), strings)
+
+        val sameError = stepApplyOutcome(sameStep, samePlan, confirmedAccountSwitch = true)
+
+        assertNotNull("a storage-lost write without a switch must fail the import: $sameError", sameError)
+        val sameException = sameError!!
+        assertTrue(
+            "the failure must be a plain ConfigBackupException, got ${sameException.javaClass.name}",
+            sameException is ConfigBackupException
+        )
+        assertFalse(
+            "the step wraps the storage-lost manager failure in a plain exception",
+            CredentialResilienceBridge.isStorageLost(sameException)
+        )
+        assertEquals(
+            "without a clear the failure must use the plain storage-lost text",
+            lostText(),
+            sameException.message
+        )
+        assertTrue(
+            "the storage-lost cause must be preserved without a switch",
+            CredentialResilienceBridge.isStorageLost(sameException.cause!!)
+        )
+        assertEquals(
+            "the order must be sign-out, adopt and stop at the failing write",
+            listOf("sign-out", "adopt-begin"),
+            sameEvents
+        )
+    }
+
+    @Test
+    fun flow_afterSuccessfulWriteWithTransientReadError_returnsApplied() {
+        val f = OldStateFixture(strings)
+        f.fake.afterPutString = { key, value ->
+            if (key == AppPreferences.SECRET_ZOTERO_API_KEY && value == "KEY_BOB") {
+                f.fake.getFailure = { failingKey ->
+                    if (failingKey == AppPreferences.SECRET_ZOTERO_API_KEY) IOException("busy") else null
+                }
+            }
+        }
+        val events = mutableListOf<String>()
+        val payload = fullBackup(zotero = sameAccountZotero())
+        val plan = ConfigBackupManager.planImport(f.prefs.zoteroUserId, f.prefs.zoteroUsername, payload, strings)
+        val auth = FakeOneDriveAuthService(events)
+        val flow = backupImportFlow(
+            prefs = f.prefs,
+            auth = auth,
+            restore = progressRestore(pendingProgressFile(), f.prefs, TestProgressStore()),
+            strings = strings
+        )
+
+        val outcome = runBlocking { flow.apply(plan, confirmedAccountSwitch = true) }
+
+        val applied = outcome as? ConfigBackupImportOutcome.Applied
+        assertNotNull("a transient read error after the write must not fail an import whose writes reached disk, got $outcome", applied)
+        val report = applied!!.report
+        assertTrue("report.restoredZotero", report.restoredZotero)
+        assertTrue("report.restoredOneDrive", report.restoredOneDrive)
+        assertTrue("report.restoredPreferences", report.restoredPreferences)
+        assertEquals(
+            "the flow must have adopted the restored session and stopped before progress",
+            listOf("sign-out-onedrive", "adopt-begin", "adopt-end"),
+            events
+        )
+        assertFalse(
+            "the transient read error left behind blocks the write-time predicate",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertTrue(
+            "the post-write predicate ignores the transient read because every write persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+        f.fake.getFailure = null
+        assertEquals("the written Zotero Key must be readable after recovery", "KEY_BOB", f.prefs.zoteroApiKey)
+    }
+}

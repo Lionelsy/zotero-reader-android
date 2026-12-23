@@ -5,10 +5,12 @@ import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
 import io.github.lionelsy.zoteroreader.data.prefs.GeneralPrefsStore
 import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
 import io.github.lionelsy.zoteroreader.data.prefs.InMemorySecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.SecretStore
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfReadingComfort
@@ -64,12 +66,19 @@ class ConfigBackupTest {
 
     @Test
     fun apply_restoresCredentialsAndDropsTheOldAccessToken() {
-        val prefs = AppPreferences.createForTesting(strings = ResourceFileAppStrings())
+        val prefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = ResourceFileAppStrings()
+        )
         prefs.oneDriveAccessToken = "old-access"
         prefs.oneDriveRefreshToken = "old-refresh"
         prefs.oneDriveTokenExpiresAt = 999L
 
         val report = ConfigBackupManager.apply(prefs, samplePayload(), strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
 
         assertTrue(report.restoredZotero)
         assertTrue(report.restoredOneDrive)
@@ -144,15 +153,22 @@ class ConfigBackupTest {
 
     @Test
     fun apply_whenWritingTheNewUserIdFails_leavesNoPairingWithTheOldAccount() {
+        var recorder: AccountSnapshotRecorder? = null
         val prefs = AppPreferences.createForTesting(
-            secretStore = RecordingSecretStore(strings, onWrite = {}),
-            generalStore = RecordingGeneralPrefsStore(failOnPutStringValue = "222"),
+            secretStore = RecordingSecretStore(strings, onWrite = { recorder?.onSecretWrite() }),
+            generalStore = RecordingGeneralPrefsStore(
+                failOnPutStringValue = "222",
+                beforeWrite = { recorder?.beforeGeneralWrite() },
+                afterWrite = { recorder?.afterGeneralWrite() }
+            ),
             strings = strings
         )
         prefs.zoteroApiKey = "KEY_ALICE"
         prefs.zoteroUserId = "111"
         prefs.zoteroUsername = "alice"
         prefs.zoteroReadOnlyVerified = false
+        val activeRecorder = AccountSnapshotRecorder(prefs).also { it.start() }
+        recorder = activeRecorder
 
         assertThrows(IllegalStateException::class.java) {
             ConfigBackupManager.apply(
@@ -161,11 +177,38 @@ class ConfigBackupTest {
                 strings
             )
         }
+        activeRecorder.finish()
 
-        assertEquals("KEY_BOB", prefs.zoteroApiKey)
-        assertNull(
-            "the previous account's userId must not stay paired with the new API Key",
-            prefs.zoteroUserId
+        assertTrue(
+            "the recorder must have sampled the account fields while the import ran",
+            activeRecorder.snapshots.isNotEmpty()
+        )
+        val pairedWithOldUser = activeRecorder.snapshots.filter {
+            it.apiKey == "KEY_BOB" && it.userId == "111"
+        }
+        assertTrue(
+            "the new API Key appeared while the previous account's userId was still configured: " +
+                pairedWithOldUser,
+            pairedWithOldUser.isEmpty()
+        )
+        val incompleteIdentity = activeRecorder.snapshots.filter {
+            it.apiKey == "KEY_BOB" && it.userId != null && !it.isCompleteNewAccount()
+        }
+        assertTrue(
+            "the new API Key appeared without either no userId or the complete new account: " +
+                incompleteIdentity,
+            incompleteIdentity.isEmpty()
+        )
+        assertEquals("KEY_ALICE", prefs.zoteroApiKey)
+        assertEquals("111", prefs.zoteroUserId)
+        assertEquals("alice", prefs.zoteroUsername)
+        assertFalse(
+            "the previous account's readOnlyVerified flag must be restored",
+            prefs.zoteroReadOnlyVerified
+        )
+        assertTrue(
+            "every credential write, including the rollback restore, must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
         )
     }
 
@@ -261,7 +304,10 @@ class ConfigBackupTest {
 
     @Test
     fun apply_signedOutBackupDoesNotChangeALiveOneDriveSession() {
-        val prefs = AppPreferences.createForTesting(strings = ResourceFileAppStrings())
+        val prefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = ResourceFileAppStrings()
+        )
         prefs.oneDriveClientId = "current-client"
         prefs.oneDriveRefreshToken = "current-refresh"
 
@@ -275,6 +321,10 @@ class ConfigBackupTest {
                 )
             ),
             strings
+        )
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
         )
 
         assertEquals("current-client", prefs.oneDriveClientId)
@@ -375,8 +425,15 @@ class ConfigBackupTest {
         assertFalse("the same account never asks to clear the library", plan.switchesZoteroAccount)
         assertNull(plan.accountSwitchConfirmation)
 
-        val prefs = AppPreferences.createForTesting(strings = strings)
+        val prefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
         val report = ConfigBackupManager.apply(prefs, decoded, strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
         assertTrue(report.restoredZotero)
         assertTrue(report.restoredOneDrive)
         assertTrue(report.restoredPreferences)
@@ -615,15 +672,29 @@ class ConfigBackupTest {
 
     @Test
     fun applyWritesOnlyTheConfiguration_andLeavesTheProgressToTheRestoreStep() {
-        val withProgress = AppPreferences.createForTesting(strings = strings)
-        val withoutProgress = AppPreferences.createForTesting(strings = strings)
+        val withProgress = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
+        val withoutProgress = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
 
         val with = ConfigBackupManager.apply(
             withProgress,
             samplePayload().copy(progress = sampleProgress()),
             strings
         )
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(withProgress)
+        )
         val without = ConfigBackupManager.apply(withoutProgress, samplePayload(), strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(withoutProgress)
+        )
 
         // The progress section is written by the restore step after this one, against the account
         // that is configured then; applying a version 2 backup here is still only the
@@ -674,7 +745,10 @@ class ConfigBackupTest {
 
     @Test
     fun aBackupWithoutTheNewComfortFieldsLeavesTheDeviceComfortValuesUntouched() {
-        val prefs = AppPreferences.createForTesting(strings = strings)
+        val prefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
         prefs.pdfPaperTint = PdfPaperTint.SOFT_GRAY
         prefs.pdfKeepScreenOn = true
         prefs.pdfSmartFitEnabled = false
@@ -693,6 +767,10 @@ class ConfigBackupTest {
         )
 
         val report = ConfigBackupManager.apply(prefs, payload, strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
 
         assertTrue(report.restoredPreferences)
         assertTrue(report.restoredCacheLimit)
@@ -707,7 +785,10 @@ class ConfigBackupTest {
 
     @Test
     fun aLegacyOnlyBackupMigratesTheLegacyNightInvertIntoThePaperTint() {
-        val prefs = AppPreferences.createForTesting(strings = strings)
+        val prefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
         prefs.pdfPaperTint = PdfPaperTint.SOFT_GRAY
         prefs.pdfKeepScreenOn = true
         prefs.pdfSmartFitEnabled = false
@@ -716,6 +797,10 @@ class ConfigBackupTest {
             preferences = PreferencesConfigBackup(pdfNightInvert = true)
         )
         ConfigBackupManager.apply(prefs, legacyOn, strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
         assertTrue(prefs.pdfNightInvert)
         assertEquals(PdfPaperTint.NIGHT, prefs.pdfPaperTint)
         assertTrue(prefs.pdfKeepScreenOn)
@@ -725,16 +810,31 @@ class ConfigBackupTest {
             preferences = PreferencesConfigBackup(pdfNightInvert = false)
         )
         ConfigBackupManager.apply(prefs, legacyOff, strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
         assertFalse(prefs.pdfNightInvert)
         assertEquals(PdfPaperTint.SOFT_GRAY, prefs.pdfPaperTint)
         assertTrue(prefs.pdfKeepScreenOn)
         assertFalse(prefs.pdfSmartFitEnabled)
 
-        val fresh = AppPreferences.createForTesting(strings = strings)
+        val fresh = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
         ConfigBackupManager.apply(fresh, legacyOn, strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(fresh)
+        )
         assertTrue(fresh.pdfNightInvert)
         assertEquals(PdfPaperTint.NIGHT, fresh.pdfPaperTint)
         ConfigBackupManager.apply(fresh, legacyOff, strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(fresh)
+        )
         assertFalse(fresh.pdfNightInvert)
         assertNull(
             "night off without a remembered light paper keeps the theme default instead of storing warm paper",
@@ -763,8 +863,15 @@ class ConfigBackupTest {
         val legacyOff = ConfigBackupPayload(
             preferences = PreferencesConfigBackup(pdfNightInvert = false)
         )
-        val restored = AppPreferences.createForTesting(strings = strings)
+        val restored = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
         ConfigBackupManager.apply(restored, legacyOff, strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(restored)
+        )
 
         assertNull("the unchosen tint must stay unset, not become warm paper", restored.pdfPaperTint)
         assertFalse(restored.pdfNightInvert)
@@ -790,9 +897,21 @@ class ConfigBackupTest {
         assertNull("re-exporting must not solidify a default tint", reExported.preferences?.pdfPaperTint)
         assertNull("re-exporting must not solidify the legacy flag either", reExported.preferences?.pdfNightInvert)
 
-        val captured = ConfigBackupManager.capture(AppPreferences.createForTesting(strings = strings))
-        val roundTripped = AppPreferences.createForTesting(strings = strings)
+        val captured = ConfigBackupManager.capture(
+            AppPreferences.createForTesting(
+                secretStore = PersistentFakeSecretStore(strings),
+                strings = strings
+            )
+        )
+        val roundTripped = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
         ConfigBackupManager.apply(roundTripped, captured, strings)
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(roundTripped)
+        )
         assertNull(roundTripped.pdfPaperTint)
         assertFalse(roundTripped.pdfNightInvert)
         assertEquals(
@@ -807,7 +926,10 @@ class ConfigBackupTest {
 
     @Test
     fun aBackupTintWinsOverAConflictingLegacyNightFlag() {
-        val prefs = AppPreferences.createForTesting(strings = strings)
+        val prefs = AppPreferences.createForTesting(
+            secretStore = PersistentFakeSecretStore(strings),
+            strings = strings
+        )
 
         ConfigBackupManager.apply(
             prefs,
@@ -818,6 +940,10 @@ class ConfigBackupTest {
                 )
             ),
             strings
+        )
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
         )
         assertTrue(prefs.pdfNightInvert)
         assertEquals(PdfPaperTint.NIGHT, prefs.pdfPaperTint)
@@ -832,6 +958,10 @@ class ConfigBackupTest {
             ),
             strings
         )
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
         assertFalse(prefs.pdfNightInvert)
         assertEquals(PdfPaperTint.WARM_PAPER, prefs.pdfPaperTint)
 
@@ -842,6 +972,10 @@ class ConfigBackupTest {
                 preferences = PreferencesConfigBackup(pdfPaperTint = "NOT_A_TINT")
             ),
             strings
+        )
+        assertTrue(
+            "every credential write of the import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
         )
         assertEquals(PdfPaperTint.WARM_PAPER, prefs.pdfPaperTint)
     }

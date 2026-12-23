@@ -1,0 +1,1163 @@
+package io.github.lionelsy.zoteroreader.data.backup
+
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
+import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.prefs.PendingContainerWipe
+import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
+import io.github.lionelsy.zoteroreader.data.prefs.TestGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.persistentPrefs
+import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchPolicy
+import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import javax.crypto.AEADBadTagException
+
+/**
+ * Behaviour of [ConfigBackupManager.apply] when the credential store cannot persist every write:
+ * a memory-only or unhealthy store is refused before any read or write, every checkpoint and rollback
+ * restores the snapshot's old credentials and identity, a downgraded store clears the touched
+ * credentials from memory without resurrecting the snapshot, and a rollback that cannot reach disk
+ * leaves a durable wipe record for the next launch.
+ */
+class ConfigBackupCredentialGateTest {
+
+    private val strings = ResourceFileAppStrings()
+
+    private fun lostText(): String =
+        CredentialResilienceBridge.resourceString(strings, "settings_backup_import_storage_lost")
+
+    private fun applyOutcome(prefs: AppPreferences, payload: ConfigBackupPayload): Throwable? =
+        runCatching { ConfigBackupManager.apply(prefs, payload, strings) }.exceptionOrNull()
+
+    private fun devicePrefsWithOldState(): AppPreferences =
+        AppPreferences.createForTesting(strings = strings).apply {
+            zoteroApiKey = OldAccountState.API_KEY
+            zoteroUserId = OldAccountState.USER_ID
+            zoteroUsername = OldAccountState.USERNAME
+            zoteroReadOnlyVerified = false
+            oneDriveClientId = OldAccountState.CLIENT_ID
+            oneDriveBasePath = OldAccountState.BASE_PATH
+            oneDriveAccessToken = OldAccountState.ACCESS_TOKEN
+            oneDriveTokenExpiresAt = OldAccountState.EXPIRES_AT
+            oneDriveRefreshToken = OldAccountState.REFRESH_TOKEN
+            oneDriveAccountEmail = OldAccountState.EMAIL
+            oneDriveAccountDisplayName = OldAccountState.DISPLAY_NAME
+            oneDriveScopeStatus = OneDriveScopeStatus.VERIFIED_READ_ONLY
+            showAutoTags = false
+        }
+
+    private fun assertOldOneDriveTuple(
+        prefs: AppPreferences,
+        accessToken: String?,
+        expiresAt: Long,
+        refreshToken: String?,
+        email: String?,
+        displayName: String?
+    ) {
+        assertEquals(
+            "the live OneDrive session must stay as it was",
+            listOf<Any?>(accessToken, expiresAt, refreshToken, email, displayName),
+            listOf<Any?>(
+                prefs.oneDriveAccessToken,
+                prefs.oneDriveTokenExpiresAt,
+                prefs.oneDriveRefreshToken,
+                prefs.oneDriveAccountEmail,
+                prefs.oneDriveAccountDisplayName
+            )
+        )
+    }
+
+    @Test
+    fun apply_onInMemoryStore_isRejectedBeforeAnyWrite() {
+        val prefs = devicePrefsWithOldState()
+        val before = payloadState(prefs)
+
+        val e = applyOutcome(prefs, fullBackup())
+
+        assertNotNull("apply on a memory-only store must be rejected, not return a report: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the rejection must use the storage-lost text", lostText(), error.message)
+        assertEquals("CP0 must reject before any field changes", before, payloadState(prefs))
+    }
+
+    @Test
+    fun apply_onInMemoryStore_withPreferencesOnlyBackup_isAlsoRejected() {
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        prefs.showAutoTags = false
+        val payload = ConfigBackupPayload(
+            preferences = PreferencesConfigBackup(cacheLimitBytes = 123_456_789L, showAutoTags = true)
+        )
+
+        val e = applyOutcome(prefs, payload)
+
+        assertNotNull("even a pure-preferences backup must be rejected on a memory-only store: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the rejection must use the storage-lost text", lostText(), error.message)
+        assertFalse("a rejected backup must not change showAutoTags", prefs.showAutoTags)
+        assertEquals(
+            "a rejected backup must not change the cache limit",
+            AppPreferences.DEFAULT_CACHE_LIMIT_BYTES,
+            prefs.cacheLimitBytes
+        )
+    }
+
+    @Test
+    fun apply_onHealthyPersistentStore_appliesEverything_andAllWritesArePersisted() {
+        val f = OldStateFixture(strings)
+
+        val report = ConfigBackupManager.apply(f.prefs, fullBackup(), strings)
+
+        assertTrue(report.restoredZotero)
+        assertTrue(report.restoredOneDrive)
+        assertTrue(report.restoredPreferences)
+        assertEquals("KEY_BOB", f.prefs.zoteroApiKey)
+        assertEquals("222", f.prefs.zoteroUserId)
+        assertEquals("bob", f.prefs.zoteroUsername)
+        assertTrue(f.prefs.zoteroReadOnlyVerified)
+        assertEquals("backup-client", f.prefs.oneDriveClientId)
+        assertEquals("New/storage", f.prefs.oneDriveBasePath)
+        assertNull(f.prefs.oneDriveAccessToken)
+        assertEquals(0L, f.prefs.oneDriveTokenExpiresAt)
+        assertEquals("backup-refresh", f.prefs.oneDriveRefreshToken)
+        assertEquals("bob@example.com", f.prefs.oneDriveAccountEmail)
+        assertEquals("Bob", f.prefs.oneDriveAccountDisplayName)
+        assertEquals(OneDriveScopeStatus.UNVERIFIED, f.prefs.oneDriveScopeStatus)
+        assertTrue(f.prefs.showAutoTags)
+        assertTrue(
+            "every credential write of the healthy import must be persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+        assertTrue(
+            "a healthy persistent store must remain persistable after the import",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertTrue(
+            "the credential snapshot of a healthy store must be complete",
+            CredentialResilienceBridge.snapshotComplete(
+                CredentialResilienceBridge.readImportCredentialSnapshot(f.prefs)
+            )
+        )
+    }
+
+    @Test
+    fun apply_whenTransientReadErrorIsAlreadySet_blocksAtCp0WithoutReadingOrWriting() {
+        val f = OldStateFixture(strings)
+        val before = payloadState(f.prefs)
+        f.fake.getFailure = { IOException("read busy") }
+        assertNull(
+            "a transient read failure yields no value",
+            f.prefs.zoteroApiKey
+        )
+        f.fake.clearLogs()
+
+        val e = applyOutcome(f.prefs, fullBackup())
+
+        assertNotNull("CP0 must reject an import while a transient read error is set: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the rejection must use the storage-lost text", lostText(), error.message)
+        assertTrue(
+            "CP0 must run before the snapshot read: no delegate read may happen, got keys=${f.fake.getStringCalls}",
+            f.fake.getStringCalls.isEmpty()
+        )
+        assertTrue(
+            "CP0 must run before any delegate write, got keys=${f.fake.putStringCalls.map { it.first }}",
+            f.fake.putStringCalls.isEmpty() && f.fake.putLongCalls.isEmpty()
+        )
+        assertTrue(
+            "CP0 must reject before any preference write, got ${f.general.writeLog}",
+            f.general.writeLog.isEmpty()
+        )
+        assertFalse(
+            "a pending transient read error must block canPersistCredentials",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertTrue(
+            "a transient read error with nothing parked leaves all writes persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+        f.fake.getFailure = null
+        assertEquals("state must be untouched", before, payloadState(f.prefs))
+    }
+
+    @Test
+    fun apply_whenSnapshotReadIsTransientAtStart_abortsWithZeroWrites() {
+        val f = OldStateFixture(strings)
+        val before = payloadState(f.prefs)
+        f.fake.getFailure = { key ->
+            if (key == AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL) IOException("read busy") else null
+        }
+        f.fake.clearLogs()
+
+        val e = applyOutcome(f.prefs, fullBackup())
+
+        assertNotNull("an incomplete start snapshot must abort the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the rejection must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the rejection must use the storage-lost text", lostText(), error.message)
+        assertTrue(
+            "no delegate string write may happen after an incomplete snapshot, got keys=${f.fake.putStringCalls.map { it.first }}",
+            f.fake.putStringCalls.isEmpty()
+        )
+        assertTrue(
+            "no delegate long write may happen after an incomplete snapshot, got keys=${f.fake.putLongCalls.map { it.first }}",
+            f.fake.putLongCalls.isEmpty()
+        )
+        assertTrue(
+            "no preference write may happen after an incomplete snapshot, got ${f.general.writeLog}",
+            f.general.writeLog.isEmpty()
+        )
+        f.fake.getFailure = null
+        assertEquals("state must be untouched", before, payloadState(f.prefs))
+    }
+
+    @Test
+    fun apply_whenNewZoteroKeyWriteIsTransientlyParked_rollsBackWithoutDeletingOldKeyOrWritingNewIdentity() {
+        val f = OldStateFixture(strings)
+        f.fake.writeFailure = { key, value ->
+            if (key == AppPreferences.SECRET_ZOTERO_API_KEY && value == "KEY_BOB") {
+                IOException("write busy")
+            } else {
+                null
+            }
+        }
+
+        val e = applyOutcome(f.prefs, fullBackup())
+
+        assertNotNull("a parked new Zotero Key must fail the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the failure must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        assertEquals("the old Zotero Key must stay on disk", OldAccountState.API_KEY, f.prefs.zoteroApiKey)
+        assertEquals("the old user id must be restored", OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals("the old username must be restored", OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertFalse("read-only must be restored to the old value", f.prefs.zoteroReadOnlyVerified)
+        assertTrue(
+            "the rollback must never write a blind null over the old Key, got keys=${f.fake.putStringCalls.map { it.first }}",
+            f.fake.putStringCalls.none {
+                it.first == AppPreferences.SECRET_ZOTERO_API_KEY && it.second == null
+            }
+        )
+        assertTrue(
+            "CP-Z1 must stop the import before any new identity is written, got ${f.general.writeLog}",
+            f.general.stringWrites.none { it.second == "bob" || it.second == "222" }
+        )
+        assertEquals(
+            "the user id must be the last identity field written",
+            "putString:zotero_user_id=111",
+            f.general.writeLog.last()
+        )
+        assertOldOneDriveTuple(
+            f.prefs,
+            OldAccountState.ACCESS_TOKEN,
+            OldAccountState.EXPIRES_AT,
+            OldAccountState.REFRESH_TOKEN,
+            OldAccountState.EMAIL,
+            OldAccountState.DISPLAY_NAME
+        )
+        f.fake.writeFailure = null
+        assertEquals(
+            "after the transient failure clears, the old Key must still be readable",
+            OldAccountState.API_KEY,
+            f.prefs.zoteroApiKey
+        )
+        assertTrue(
+            "all credential writes must be persisted after the rollback",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+    }
+
+    @Test
+    fun apply_whenOneDriveAccessTokenNullIsParked_keepsOldTokenAndRestoresSession() {
+        val f = OldStateFixture(strings)
+        f.fake.writeFailure = { key, value ->
+            if (key == AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN && value == null) {
+                IOException("write busy")
+            } else {
+                null
+            }
+        }
+
+        val e = applyOutcome(f.prefs, fullBackup())
+
+        assertNotNull("a parked access-token clear must fail the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the failure must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        val accessNullWrites = f.fake.putStringCalls.count {
+            it.first == AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN && it.second == null
+        }
+        assertEquals(
+            "a transient replay tries twice per call (first attempt + immediate retry): once in the setter and once in its snapshot; the rollback must discard the parked clear instead of writing the delegate again",
+            4,
+            accessNullWrites
+        )
+        assertTrue(
+            "the parked access-token clear must be discarded, not restored through the delegate",
+            f.fake.putStringCalls.none {
+                it.first == AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN && it.second == "device-access"
+            }
+        )
+        assertEquals(
+            "the old access token must still be readable",
+            OldAccountState.ACCESS_TOKEN,
+            f.prefs.oneDriveAccessToken
+        )
+        assertEquals(
+            "every old credential and general field must be restored",
+            listOf<Any?>(
+                OldAccountState.API_KEY,
+                OldAccountState.USER_ID,
+                OldAccountState.USERNAME,
+                false,
+                OldAccountState.EXPIRES_AT,
+                OldAccountState.REFRESH_TOKEN,
+                OldAccountState.EMAIL,
+                OldAccountState.DISPLAY_NAME,
+                OldAccountState.CLIENT_ID,
+                OldAccountState.BASE_PATH,
+                OneDriveScopeStatus.VERIFIED_READ_ONLY
+            ),
+            listOf<Any?>(
+                f.prefs.zoteroApiKey,
+                f.prefs.zoteroUserId,
+                f.prefs.zoteroUsername,
+                f.prefs.zoteroReadOnlyVerified,
+                f.prefs.oneDriveTokenExpiresAt,
+                f.prefs.oneDriveRefreshToken,
+                f.prefs.oneDriveAccountEmail,
+                f.prefs.oneDriveAccountDisplayName,
+                f.prefs.oneDriveClientId,
+                f.prefs.oneDriveBasePath,
+                f.prefs.oneDriveScopeStatus
+            )
+        )
+        f.fake.writeFailure = null
+        assertEquals(
+            "after the failure clears, the old access token must still be on disk",
+            OldAccountState.ACCESS_TOKEN,
+            f.prefs.oneDriveAccessToken
+        )
+        assertTrue(
+            "all credential writes must be persisted after the rollback",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+    }
+
+    @Test
+    fun apply_whenEachOneDriveCredentialWriteIsParked_rollsBackPerKeyAndRestoresOldSession() {
+        val targets = listOf(
+            AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN to "accessToken",
+            AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT to "expiresAt",
+            AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN to "refreshToken",
+            AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL to "email",
+            AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME to "displayName"
+        )
+        for ((target, label) in targets) {
+            val f = OldStateFixture(strings)
+            when (target) {
+                AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN -> {
+                    f.fake.writeFailure = { key, value ->
+                        if (key == target && value == null) IOException("write busy") else null
+                    }
+                }
+                AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT -> {
+                    f.fake.longWriteFailure = { key, value ->
+                        if (key == target && value == 0L) IOException("write busy") else null
+                    }
+                }
+                AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN -> {
+                    f.fake.writeFailure = { key, value ->
+                        if (key == target && value == "backup-refresh") IOException("write busy") else null
+                    }
+                }
+                AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL -> {
+                    f.fake.writeFailure = { key, value ->
+                        if (key == target && value == "bob@example.com") IOException("write busy") else null
+                    }
+                }
+                AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME -> {
+                    f.fake.writeFailure = { key, value ->
+                        if (key == target && value == "Bob") IOException("write busy") else null
+                    }
+                }
+            }
+
+            val e = applyOutcome(f.prefs, fullBackup())
+
+            assertNotNull("[$label] a parked OneDrive credential write must fail the import: $e", e)
+            val error = e!!
+            assertTrue(
+                "[$label] the failure must be a storage-lost exception, got ${error.javaClass.name}",
+                CredentialResilienceBridge.isStorageLost(error)
+            )
+            assertEquals("[$label] the failure must use the storage-lost text", lostText(), error.message)
+
+            val later = targets.dropWhile { it.first != target }.drop(1).map { it.first }.toSet()
+            assertTrue(
+                "[$label] expiresAt must not be attempted when a later key parks",
+                AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT !in later ||
+                    f.fake.putLongCalls.none {
+                        it.first == AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT && it.second == 0L
+                    }
+            )
+            assertTrue(
+                "[$label] refreshToken must not be attempted when a later key parks",
+                AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN !in later ||
+                    f.fake.putStringCalls.none {
+                        it.first == AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN && it.second == "backup-refresh"
+                    }
+            )
+            assertTrue(
+                "[$label] the email must not be attempted when a later key parks",
+                AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL !in later ||
+                    f.fake.putStringCalls.none {
+                        it.first == AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL && it.second == "bob@example.com"
+                    }
+            )
+            assertTrue(
+                "[$label] the display name must not be attempted when a later key parks",
+                AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME !in later ||
+                    f.fake.putStringCalls.none {
+                        it.first == AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME && it.second == "Bob"
+                    }
+            )
+
+            when (target) {
+                AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN -> assertTrue(
+                    "[$label] the parked clear must be discarded, not restored through the delegate",
+                    f.fake.putStringCalls.none {
+                        it.first == target && it.second == "device-access"
+                    }
+                )
+                AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT -> assertTrue(
+                    "[$label] the parked long write must be discarded, not restored through the delegate",
+                    f.fake.putLongCalls.none { it.first == target && it.second == 777L }
+                )
+                AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN -> assertTrue(
+                    "[$label] the parked refresh write must be discarded, not restored through the delegate",
+                    f.fake.putStringCalls.none {
+                        it.first == target && it.second == "device-refresh"
+                    }
+                )
+                AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL -> assertTrue(
+                    "[$label] the parked email write must be discarded, not restored through the delegate",
+                    f.fake.putStringCalls.none {
+                        it.first == target && it.second == "alice@example.com"
+                    }
+                )
+                AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME -> assertTrue(
+                    "[$label] the parked display-name write must be discarded, not restored through the delegate",
+                    f.fake.putStringCalls.none { it.first == target && it.second == "Alice" }
+                )
+            }
+
+            assertTrue(
+                "[$label] the rollback must leave every credential write persisted before the failure clears",
+                CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+            )
+            assertTrue(
+                "[$label] the rollback must complete without suppressed failures, got ${error.suppressed.map { it.javaClass.simpleName }}",
+                error.suppressed.isEmpty()
+            )
+
+            f.fake.writeFailure = null
+            f.fake.longWriteFailure = null
+            assertEquals(
+                "[$label] after the failure clears, every field must be back to the old state",
+                listOf<Any?>(
+                    OldAccountState.API_KEY,
+                    OldAccountState.USER_ID,
+                    OldAccountState.USERNAME,
+                    false,
+                    OldAccountState.ACCESS_TOKEN,
+                    OldAccountState.EXPIRES_AT,
+                    OldAccountState.REFRESH_TOKEN,
+                    OldAccountState.EMAIL,
+                    OldAccountState.DISPLAY_NAME,
+                    OldAccountState.CLIENT_ID,
+                    OldAccountState.BASE_PATH,
+                    OneDriveScopeStatus.VERIFIED_READ_ONLY
+                ),
+                listOf<Any?>(
+                    f.prefs.zoteroApiKey,
+                    f.prefs.zoteroUserId,
+                    f.prefs.zoteroUsername,
+                    f.prefs.zoteroReadOnlyVerified,
+                    f.prefs.oneDriveAccessToken,
+                    f.prefs.oneDriveTokenExpiresAt,
+                    f.prefs.oneDriveRefreshToken,
+                    f.prefs.oneDriveAccountEmail,
+                    f.prefs.oneDriveAccountDisplayName,
+                    f.prefs.oneDriveClientId,
+                    f.prefs.oneDriveBasePath,
+                    f.prefs.oneDriveScopeStatus
+                )
+            )
+            assertTrue(
+                "[$label] all credential writes must be persisted after the failure clears",
+                CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+            )
+        }
+    }
+
+    @Test
+    fun apply_whenStorageDegradesDuringOneDriveEmailWrite_clearsTouchedCredentialsAndRestoresOldIdentity() {
+        val f = OldStateFixture(strings)
+        f.fake.writeFailure = { key, value ->
+            if (key == AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL && value == "bob@example.com") {
+                AEADBadTagException("bad tag")
+            } else {
+                null
+            }
+        }
+
+        val e = applyOutcome(f.prefs, fullBackup())
+
+        assertNotNull("a confirmed-corrupt credential write must fail the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the failure must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        assertNull("the degraded memory must not keep the Zotero Key", f.prefs.zoteroApiKey)
+        assertNull(f.prefs.oneDriveAccessToken)
+        assertNull(f.prefs.oneDriveRefreshToken)
+        assertNull(f.prefs.oneDriveAccountEmail)
+        assertNull(f.prefs.oneDriveAccountDisplayName)
+        assertEquals(0L, f.prefs.oneDriveTokenExpiresAt)
+        assertEquals(
+            "the old user id must be restored from the snapshot, not cleared",
+            OldAccountState.USER_ID,
+            f.prefs.zoteroUserId
+        )
+        assertEquals(
+            "the old username must be restored from the snapshot, not cleared",
+            OldAccountState.USERNAME,
+            f.prefs.zoteroUsername
+        )
+        assertFalse("read-only must be restored from the snapshot", f.prefs.zoteroReadOnlyVerified)
+        assertEquals(
+            "the user id must be the last identity field written",
+            "putString:zotero_user_id=111",
+            f.general.writeLog.last()
+        )
+        assertEquals(OldAccountState.CLIENT_ID, f.prefs.oneDriveClientId)
+        assertEquals(OldAccountState.BASE_PATH, f.prefs.oneDriveBasePath)
+        assertEquals(
+            "a degraded rollback must leave the touched scope at UNVERIFIED",
+            OneDriveScopeStatus.UNVERIFIED,
+            f.prefs.oneDriveScopeStatus
+        )
+        assertFalse("an untouched preference must keep its old value", f.prefs.showAutoTags)
+
+        f.fake.writeFailure = null
+        assertNull("after the failure clears the degraded store must still return null for the Zotero Key", f.prefs.zoteroApiKey)
+        assertNull("after the failure clears the degraded store must still return null for the email", f.prefs.oneDriveAccountEmail)
+        assertNull("after the failure clears the degraded store must still return null for the refresh token", f.prefs.oneDriveRefreshToken)
+        assertEquals(0L, f.prefs.oneDriveTokenExpiresAt)
+        assertFalse(
+            "the store must remain unpublishable after a runtime downgrade",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertFalse(
+            "a downgraded store has not persisted its writes",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+        assertEquals(
+            "MEMORY_ONLY",
+            CredentialResilienceBridge.credentialWriteState(f.prefs, AppPreferences.SECRET_ZOTERO_API_KEY)
+        )
+    }
+
+    @Test
+    fun apply_whenStorageDegradesDuringZoteroKeyWrite_clearsMemoryAndNeverRestoresOldKey() {
+        val f = OldStateFixture(strings)
+        f.fake.writeFailure = { key, _ ->
+            if (key == AppPreferences.SECRET_ZOTERO_API_KEY) AEADBadTagException("bad tag") else null
+        }
+
+        val e = applyOutcome(f.prefs, fullBackup())
+
+        assertNotNull("a confirmed-corrupt Zotero Key write must fail the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the failure must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        assertNull("the degraded memory must not keep either the old or the new Zotero Key", f.prefs.zoteroApiKey)
+        assertEquals("the old user id must be restored from the snapshot", OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals("the old username must be restored from the snapshot", OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertFalse(f.prefs.zoteroReadOnlyVerified)
+        assertEquals(
+            "the user id must be the last identity field written",
+            "putString:zotero_user_id=111",
+            f.general.writeLog.last()
+        )
+        assertNull(f.prefs.oneDriveAccessToken)
+        assertNull(f.prefs.oneDriveRefreshToken)
+        assertNull(f.prefs.oneDriveAccountEmail)
+        assertNull(f.prefs.oneDriveAccountDisplayName)
+        assertEquals(0L, f.prefs.oneDriveTokenExpiresAt)
+
+        f.fake.writeFailure = null
+        assertNull("after the failure clears the degraded store must not resurrect the old Zotero Key", f.prefs.zoteroApiKey)
+        assertFalse(
+            "the store must remain unpublishable after a runtime downgrade",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertFalse(
+            "a downgraded store has not persisted its writes",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+        assertEquals(
+            "MEMORY_ONLY",
+            CredentialResilienceBridge.credentialWriteState(f.prefs, AppPreferences.SECRET_ZOTERO_API_KEY)
+        )
+    }
+
+    @Test
+    fun apply_whenWritingNewUserIdFails_restoresOldIdentityAndRethrowsOriginal() {
+        val base = InMemoryGeneralPrefsStore()
+        val fake = PersistentFakeSecretStore(strings)
+        seedOldState(fake, base)
+        val general = TestGeneralPrefsStore(base = base, failOnPutStringValues = setOf("222"))
+        val prefs = persistentPrefs(strings, fake, general)
+        fake.clearLogs()
+        val payload = ConfigBackupPayload(zotero = bobZoteroBackup())
+
+        val e = applyOutcome(prefs, payload)
+
+        assertNotNull("writing the new user id must fail: $e", e)
+        val error = e!!
+        assertTrue("the original failure must be an IllegalStateException, got ${error.javaClass.name}", error is IllegalStateException)
+        assertTrue(
+            "the original failure message must name the rejected value, got ${error.message}",
+            error.message?.contains("222") == true
+        )
+        assertEquals("the old Zotero Key must be restored", OldAccountState.API_KEY, prefs.zoteroApiKey)
+        assertEquals("the old user id must be restored", OldAccountState.USER_ID, prefs.zoteroUserId)
+        assertEquals("the old username must be restored", OldAccountState.USERNAME, prefs.zoteroUsername)
+        assertFalse("read-only must be restored", prefs.zoteroReadOnlyVerified)
+        assertTrue(
+            "an untouched preference must not be rolled back, got ${general.writeLog}",
+            general.writeLog.none {
+                it.contains("onedrive_client_id") || it.contains("show_auto_tags") || it.contains("pdf_")
+            }
+        )
+        assertFalse("the original failure must not be mapped to storage lost", CredentialResilienceBridge.isStorageLost(error))
+        assertTrue(
+            "all credential writes must be persisted after the rollback",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
+    }
+
+    @Test
+    fun apply_whenRollbackRestoreFails_keepsOriginalFailureAndSuppressesRollbackError() {
+        val base = InMemoryGeneralPrefsStore()
+        val fake = PersistentFakeSecretStore(strings)
+        seedOldState(fake, base)
+        val general = TestGeneralPrefsStore(base = base, failOnPutStringValues = setOf("222", "alice"))
+        val prefs = persistentPrefs(strings, fake, general)
+        fake.clearLogs()
+        val payload = ConfigBackupPayload(zotero = bobZoteroBackup())
+
+        val e = applyOutcome(prefs, payload)
+
+        assertNotNull("writing the new user id must fail: $e", e)
+        val error = e!!
+        assertTrue("the original failure must be an IllegalStateException, got ${error.javaClass.name}", error is IllegalStateException)
+        val thrown = error as IllegalStateException
+        assertTrue(
+            "the original failure message must name the rejected value, got ${thrown.message}",
+            thrown.message?.contains("222") == true
+        )
+        assertTrue(
+            "the failed username restore must be suppressed, got ${thrown.suppressed.map { it.javaClass.simpleName + ": " + it.message }}",
+            thrown.suppressed.any { it.message?.contains("alice") == true }
+        )
+        assertEquals("the Zotero Key restore must succeed", OldAccountState.API_KEY, prefs.zoteroApiKey)
+        assertEquals("the user id restore must succeed", OldAccountState.USER_ID, prefs.zoteroUserId)
+        assertEquals(
+            "the username restore failed, so the forward value stays",
+            "bob",
+            prefs.zoteroUsername
+        )
+        assertFalse("read-only must be restored", prefs.zoteroReadOnlyVerified)
+        assertFalse("the original failure must not be mapped to storage lost", CredentialResilienceBridge.isStorageLost(thrown))
+        assertTrue(
+            "the credential write must be persisted even though the username restore failed",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
+    }
+
+    @Test
+    fun apply_whenStorageDegradesDuringPreferences_rollsBackAtCpFinal() {
+        val base = InMemoryGeneralPrefsStore()
+        val fake = PersistentFakeSecretStore(strings)
+        seedOldState(fake, base)
+        var triggered = false
+        lateinit var prefs: AppPreferences
+        val general = TestGeneralPrefsStore(
+            base = base,
+            afterPutBoolean = { key, value ->
+                if (key == AppPreferences.KEY_SHOW_AUTO_TAGS && value && !triggered) {
+                    triggered = true
+                    fake.writeFailure = { _, _ -> AEADBadTagException("bad") }
+                    runCatching { prefs.oneDrivePkceCodeVerifier = "degrade-at-cp-final" }
+                }
+            }
+        )
+        prefs = persistentPrefs(strings, fake, general)
+        fake.clearLogs()
+        val payload = ConfigBackupPayload(
+            zotero = bobZoteroBackup(),
+            preferences = PreferencesConfigBackup(showAutoTags = true)
+        )
+
+        val e = applyOutcome(prefs, payload)
+
+        assertNotNull("a runtime downgrade during the preference write must not let the import succeed: $e", e)
+        val error = e!!
+        assertTrue(
+            "CP-Final must report a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        assertFalse("the touched showAutoTags preference must be rolled back", prefs.showAutoTags)
+        assertNull("the touched Zotero Key must be cleared from the degraded memory", prefs.zoteroApiKey)
+        assertEquals(OldAccountState.USER_ID, prefs.zoteroUserId)
+        assertEquals(OldAccountState.USERNAME, prefs.zoteroUsername)
+        assertFalse(prefs.zoteroReadOnlyVerified)
+        assertFalse(CredentialResilienceBridge.canPersistCredentials(prefs))
+        assertFalse(CredentialResilienceBridge.allCredentialWritesPersisted(prefs))
+    }
+
+    @Test
+    fun apply_whenReadsTurnTransientAfterKeyPersists_completesWithoutStorageLost() {
+        val f = OldStateFixture(strings)
+        f.fake.afterPutString = { key, value ->
+            if (key == AppPreferences.SECRET_ZOTERO_API_KEY && value == "KEY_BOB") {
+                f.fake.getFailure = { failingKey ->
+                    if (failingKey == AppPreferences.SECRET_ZOTERO_API_KEY) IOException("read busy") else null
+                }
+            }
+        }
+        val payload = fullBackup(zotero = sameAccountZotero())
+
+        val report = ConfigBackupManager.apply(f.prefs, payload, strings)
+
+        assertTrue(report.restoredZotero)
+        assertTrue(report.restoredOneDrive)
+        assertTrue(report.restoredPreferences)
+        assertEquals("the Key write must have reached the delegate", "KEY_BOB", f.fake.peekString(AppPreferences.SECRET_ZOTERO_API_KEY))
+        assertEquals(OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals(OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertTrue(f.prefs.zoteroReadOnlyVerified)
+        assertEquals("backup-client", f.prefs.oneDriveClientId)
+        assertEquals("New/storage", f.prefs.oneDriveBasePath)
+        assertTrue(f.prefs.showAutoTags)
+        assertFalse(
+            "a transient read error left behind by the write blocks the write-time predicate",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+        assertTrue(
+            "the post-write predicate ignores the transient read because every write reached disk",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+        f.fake.getFailure = null
+        assertEquals("backup-refresh", f.prefs.oneDriveRefreshToken)
+        assertEquals("KEY_BOB", f.prefs.zoteroApiKey)
+        assertTrue(
+            "after a successful read clears the transient error, the write predicates recover",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+    }
+
+    @Test
+    fun apply_signedOutBackupOnHealthyLiveSession_writesNothing() {
+        val f = OldStateFixture(strings)
+        val payload = ConfigBackupPayload(
+            oneDrive = OneDriveConfigBackup(
+                clientId = "backup-client",
+                basePath = "New/storage",
+                refreshToken = null
+            )
+        )
+
+        val report = ConfigBackupManager.apply(f.prefs, payload, strings)
+
+        assertFalse(report.restoredZotero)
+        assertFalse("a signed-out backup does not restore OneDrive", report.restoredOneDrive)
+        assertFalse(report.restoredPreferences)
+        assertEquals(OldAccountState.REFRESH_TOKEN, f.prefs.oneDriveRefreshToken)
+        assertEquals(OldAccountState.CLIENT_ID, f.prefs.oneDriveClientId)
+        assertEquals(OldAccountState.BASE_PATH, f.prefs.oneDriveBasePath)
+        assertTrue(
+            "the live session must remain persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+    }
+
+    @Test
+    fun apply_signedOutBackup_whenPreferencesWriteFails_restoresClientIdAndBasePath() {
+        val base = InMemoryGeneralPrefsStore()
+        base.putString(AppPreferences.KEY_ONEDRIVE_CLIENT_ID, OldAccountState.CLIENT_ID)
+        base.putString(AppPreferences.KEY_ONEDRIVE_BASE_PATH, OldAccountState.BASE_PATH)
+        base.putBoolean(AppPreferences.KEY_SHOW_AUTO_TAGS, false)
+        val general = TestGeneralPrefsStore(base = base, failOnPutBooleanValues = setOf(true))
+        val fake = PersistentFakeSecretStore(strings)
+        val prefs = persistentPrefs(strings, fake, general)
+        fake.clearLogs()
+        val payload = ConfigBackupPayload(
+            oneDrive = OneDriveConfigBackup(
+                clientId = "backup-client",
+                basePath = "New/storage",
+                refreshToken = null
+            ),
+            preferences = PreferencesConfigBackup(showAutoTags = true)
+        )
+
+        val e = applyOutcome(prefs, payload)
+
+        assertNotNull("the rejected preference write must fail the import: $e", e)
+        val error = e!!
+        assertTrue("the original failure must be an IllegalStateException, got ${error.javaClass.name}", error is IllegalStateException)
+        val message = error.message.orEmpty()
+        assertTrue(
+            "the failure message must say the value was refused, got $message",
+            message.lowercase().contains("refusing") && message.contains("true")
+        )
+        assertEquals(
+            "the signed-out branch's client id must be rolled back",
+            OldAccountState.CLIENT_ID,
+            prefs.oneDriveClientId
+        )
+        assertEquals(
+            "the signed-out branch's base path must be rolled back",
+            OldAccountState.BASE_PATH,
+            prefs.oneDriveBasePath
+        )
+        assertFalse("the failed showAutoTags write must not be applied", prefs.showAutoTags)
+        assertTrue(
+            "all credential writes must be persisted after the rollback",
+            CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+        )
+    }
+
+    @Test
+    fun apply_whenStorageDegradesAfterPreferencesWrites_restoresAllPreferenceAndCredentialFields() {
+        val base = InMemoryGeneralPrefsStore()
+        val fake = PersistentFakeSecretStore(strings)
+        seedOldState(fake, base)
+        base.putBoolean(AppPreferences.KEY_PDF_KEEP_SCREEN_ON, false)
+        base.putBoolean(AppPreferences.KEY_PDF_SMART_FIT_ENABLED, false)
+        base.putString(AppPreferences.KEY_PDF_PAPER_TINT, PdfPaperTint.SOFT_GRAY.name)
+        base.putBoolean(AppPreferences.KEY_PDF_NIGHT_INVERT, false)
+        base.putString(AppPreferences.KEY_PDF_LAST_LIGHT_PAPER_TINT, PdfPaperTint.SOFT_GRAY.name)
+        var triggered = false
+        lateinit var prefs: AppPreferences
+        val general = TestGeneralPrefsStore(
+            base = base,
+            afterPutBoolean = { key, value ->
+                if (key == AppPreferences.KEY_PDF_SMART_FIT_ENABLED && value && !triggered) {
+                    triggered = true
+                    fake.writeFailure = { _, _ -> AEADBadTagException("bad") }
+                    runCatching { prefs.oneDrivePkceCodeVerifier = "degrade-end" }
+                }
+            }
+        )
+        prefs = persistentPrefs(strings, fake, general)
+        fake.clearLogs()
+        val oldCacheLimit = prefs.cacheLimitBytes
+        assertEquals(PdfPaperTint.SOFT_GRAY, prefs.pdfPaperTint)
+        assertFalse(prefs.pdfSmartFitEnabled)
+        val payload = ConfigBackupPayload(
+            zotero = bobZoteroBackup(),
+            preferences = PreferencesConfigBackup(
+                cacheLimitBytes = 123_456_789L,
+                showAutoTags = true,
+                pdfPaperTint = "NIGHT",
+                pdfKeepScreenOn = true,
+                pdfSmartFitEnabled = true
+            )
+        )
+
+        val e = applyOutcome(prefs, payload)
+
+        assertNotNull("a runtime downgrade after the preference writes must not let the import succeed: $e", e)
+        val error = e!!
+        assertTrue(
+            "CP-Final must report a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        assertEquals("the cache limit must be rolled back to the snapshot", oldCacheLimit, prefs.cacheLimitBytes)
+        assertFalse("showAutoTags must be rolled back to the snapshot", prefs.showAutoTags)
+        assertEquals("the paper tint must be rolled back to the snapshot", PdfPaperTint.SOFT_GRAY, prefs.pdfPaperTint)
+        assertFalse("keep-screen-on must be rolled back to the snapshot", prefs.pdfKeepScreenOn)
+        assertFalse("smart-fit must be rolled back to the snapshot", prefs.pdfSmartFitEnabled)
+        assertNull("the touched Zotero Key must be cleared from the degraded memory", prefs.zoteroApiKey)
+        assertEquals(OldAccountState.USER_ID, prefs.zoteroUserId)
+        assertEquals(OldAccountState.USERNAME, prefs.zoteroUsername)
+        assertFalse(prefs.zoteroReadOnlyVerified)
+        assertFalse(CredentialResilienceBridge.canPersistCredentials(prefs))
+        assertFalse(CredentialResilienceBridge.allCredentialWritesPersisted(prefs))
+    }
+
+    @Test
+    fun degradedRollbackKeepsOldIdentitySoSavingAnotherAccountKeyStillNeedsSwitchConfirmation() {
+        val f = OldStateFixture(strings)
+        f.fake.writeFailure = { key, _ ->
+            if (key == AppPreferences.SECRET_ZOTERO_API_KEY) AEADBadTagException("bad tag") else null
+        }
+
+        val e = applyOutcome(f.prefs, fullBackup())
+
+        assertNotNull("a confirmed-corrupt Key write must fail the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the failure must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        assertEquals("the old user id must be restored", OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals("the old username must be restored", OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertFalse("read-only must be restored", f.prefs.zoteroReadOnlyVerified)
+        assertNull(f.prefs.zoteroApiKey)
+        assertNull(f.prefs.oneDriveAccessToken)
+        assertNull(f.prefs.oneDriveRefreshToken)
+        assertNull(f.prefs.oneDriveAccountEmail)
+        assertNull(f.prefs.oneDriveAccountDisplayName)
+        assertEquals(0L, f.prefs.oneDriveTokenExpiresAt)
+        assertNotNull(
+            "saving another account's Key after a degraded rollback must still ask for the switch confirmation",
+            ZoteroAccountSwitchPolicy.between(
+                f.prefs.zoteroUserId,
+                f.prefs.zoteroUsername,
+                "222",
+                "bob"
+            )
+        )
+        assertNull(
+            "saving the old account's Key must not trigger a switch",
+            ZoteroAccountSwitchPolicy.between(
+                f.prefs.zoteroUserId,
+                f.prefs.zoteroUsername,
+                OldAccountState.USER_ID,
+                OldAccountState.USERNAME
+            )
+        )
+        assertTrue(ZoteroAccountSwitchPolicy.isAccountSwitch("111", "222"))
+        assertFalse(ZoteroAccountSwitchPolicy.isAccountSwitch("111", "111"))
+        assertFalse(CredentialResilienceBridge.canPersistCredentials(f.prefs))
+        assertFalse(CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs))
+    }
+
+    @Test
+    fun rollbackRestoreWriteParkedLeavesDurableWipeRecordForNextLaunch() {
+        val f = OldStateFixture(strings)
+        f.fake.writeFailure = { key, value ->
+            if (
+                (key == AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL && value == "bob@example.com") ||
+                (key == AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN && value == "device-refresh")
+            ) {
+                IOException("write busy")
+            } else {
+                null
+            }
+        }
+
+        val e = applyOutcome(f.prefs, fullBackup())
+
+        assertNotNull("a rollback that leaves a parked restore must fail the import: $e", e)
+        val error = e!!
+        assertTrue(
+            "the failure must be a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        assertTrue(
+            "the rollback must record the pending container wipe for the next launch",
+            CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+        )
+        assertTrue(
+            "the durable wipe record must be written through the general store, got ${f.general.booleanWrites.map { it.first }}",
+            f.general.booleanWrites.any {
+                it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && it.second
+            }
+        )
+        assertFalse(
+            "a parked restore write means not every credential write persisted",
+            CredentialResilienceBridge.allCredentialWritesPersisted(f.prefs)
+        )
+        assertEquals("the old Zotero Key must be restored", OldAccountState.API_KEY, f.prefs.zoteroApiKey)
+        assertEquals(OldAccountState.USER_ID, f.prefs.zoteroUserId)
+        assertEquals(OldAccountState.USERNAME, f.prefs.zoteroUsername)
+        assertFalse(f.prefs.zoteroReadOnlyVerified)
+        assertEquals(OldAccountState.CLIENT_ID, f.prefs.oneDriveClientId)
+        assertEquals(OldAccountState.BASE_PATH, f.prefs.oneDriveBasePath)
+        assertEquals(OneDriveScopeStatus.VERIFIED_READ_ONLY, f.prefs.oneDriveScopeStatus)
+        assertEquals(
+            "PARKED",
+            CredentialResilienceBridge.credentialWriteState(
+                f.prefs,
+                AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN
+            )
+        )
+        f.fake.writeFailure = null
+        assertEquals(
+            "after the failure clears, reading the refresh token must replay the old value",
+            OldAccountState.REFRESH_TOKEN,
+            f.prefs.oneDriveRefreshToken
+        )
+    }
+
+    @Test
+    fun parkedWriteUnremovableKeepsFailureMessageKeyFreeAndSanitized() {
+        val f = OldStateFixture(strings)
+        try {
+            CredentialResilienceBridge.makeParkedWriteUnremovable(
+                f.prefs,
+                AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL
+            )
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+            f.fake.writeFailure = { key, value ->
+                if (key == AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL && value == "bob@example.com") {
+                    IOException("write busy")
+                } else {
+                    null
+                }
+            }
+
+            val e = applyOutcome(f.prefs, fullBackup())
+            val recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
+
+            assertNotNull("an unremovable parked write must fail the import: $e", e)
+            val error = e!!
+            assertTrue(
+                "the failure must be a storage-lost exception, got ${error.javaClass.name}",
+                CredentialResilienceBridge.isStorageLost(error)
+            )
+            assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+            val parkedFailure = error.suppressed.firstOrNull {
+                it is IllegalStateException &&
+                    it.message == "config backup rollback: a credential write is still parked"
+            }
+            assertNotNull(
+                "the rollback must suppress the fixed key-free parked-write failure, got ${error.suppressed.map { it.javaClass.simpleName + ": " + it.message }}",
+                parkedFailure
+            )
+            assertTrue(
+                "the rollback failure must be recorded under config_backup_rollback_failed with the fixed message, got $recentNonFatals",
+                recentNonFatals.any {
+                    it.contains("[config_backup_rollback_failed]") &&
+                        it.contains("config backup rollback: a credential write is still parked")
+                }
+            )
+            assertSecretFree("suppressed failures", error.suppressed.joinToString("\n") { it.toString() })
+            assertSecretFree("the main exception", error.toString())
+            assertSecretFree("SafeCrashRecorder recent non-fatals", recentNonFatals.joinToString("\n"))
+            assertEquals(
+                "the old Zotero Key must be restored",
+                OldAccountState.API_KEY,
+                f.prefs.zoteroApiKey
+            )
+            assertEquals(
+                "the old access token must be restored",
+                OldAccountState.ACCESS_TOKEN,
+                f.prefs.oneDriveAccessToken
+            )
+            assertEquals(
+                "the old expiry must be restored",
+                OldAccountState.EXPIRES_AT,
+                f.prefs.oneDriveTokenExpiresAt
+            )
+            assertEquals(
+                "the old refresh token must be restored",
+                OldAccountState.REFRESH_TOKEN,
+                f.prefs.oneDriveRefreshToken
+            )
+            assertEquals(OldAccountState.USER_ID, f.prefs.zoteroUserId)
+            assertEquals(OldAccountState.USERNAME, f.prefs.zoteroUsername)
+            assertFalse(f.prefs.zoteroReadOnlyVerified)
+            assertEquals(
+                "the unremovable write must still be parked",
+                "PARKED",
+                CredentialResilienceBridge.credentialWriteState(
+                    f.prefs,
+                    AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL
+                )
+            )
+            assertTrue(
+                "the rollback must record the pending container wipe",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+            )
+        } finally {
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    private fun assertSecretFree(label: String, text: String) {
+        for (needle in CREDENTIAL_KEY_NAMES + CREDENTIAL_VALUES) {
+            assertFalse(
+                "$label must not contain credential material ($needle): $text",
+                text.contains(needle)
+            )
+        }
+    }
+
+    private companion object {
+        val CREDENTIAL_KEY_NAMES = listOf(
+            "zotero_api_key",
+            "onedrive_access_token",
+            "onedrive_refresh_token",
+            "onedrive_token_expires_at",
+            "onedrive_account_email",
+            "onedrive_account_display_name"
+        )
+
+        val CREDENTIAL_VALUES = listOf(
+            "KEY_ALICE",
+            "KEY_BOB",
+            "backup-refresh",
+            "device-access",
+            "device-refresh",
+            "alice@example.com",
+            "bob@example.com",
+            "Alice",
+            "Bob"
+        )
+    }
+}
