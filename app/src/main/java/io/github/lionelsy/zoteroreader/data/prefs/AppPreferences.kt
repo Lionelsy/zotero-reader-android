@@ -50,6 +50,13 @@ internal enum class CredentialWriteState {
     NOT_PERSISTENT
 }
 
+/** Result of one atomic attempt to drop a parked write without touching the disk value. */
+internal enum class ParkedDiscardResult {
+    DISCARDED,
+    NOT_PARKED,
+    STILL_PARKED
+}
+
 /**
  * Strict snapshot of the credentials and backup-relevant preferences an import needs to roll back.
  * [complete] is false when the secret read was transient or degraded, or the store cannot persist.
@@ -720,6 +727,10 @@ internal class ResilientSecretStore(
     internal val hasParkedWrites: Boolean
         get() = parkedWriteCount > 0
 
+    /** True once the store gave up on the disk for this process (runtime downgrade). */
+    internal val hasDegradedFallback: Boolean
+        get() = fallbackActive
+
     /** Write-time predicate: no transient error, nothing parked, not downgraded. Lock-free. */
     internal fun canPersistWritesNow(): Boolean =
         !fallbackActive && delegate.isHardwareBackedPersistent && parkedWriteCount == 0 && transientError == null
@@ -736,12 +747,23 @@ internal class ResilientSecretStore(
         }
     }
 
-    internal fun discardParkedWrite(key: String): Boolean = synchronized(lock) {
-        if (fallbackActive) return false
+    /** Atomically distinguishes a discard from a key that was never parked or can never be dropped. */
+    internal fun discardParkedWriteResult(key: String): ParkedDiscardResult = synchronized(lock) {
+        if (fallbackActive) return ParkedDiscardResult.NOT_PARKED
         val removed = pending.remove(key) != null
-        if (removed) parkedWriteCount = pending.size
-        removed
+        if (removed) {
+            parkedWriteCount = pending.size
+            ParkedDiscardResult.DISCARDED
+        } else if (pending.containsKey(key)) {
+            // A pending map that refuses to remove the key (test seam) still counts as parked.
+            ParkedDiscardResult.STILL_PARKED
+        } else {
+            ParkedDiscardResult.NOT_PARKED
+        }
     }
+
+    internal fun discardParkedWrite(key: String): Boolean =
+        discardParkedWriteResult(key) == ParkedDiscardResult.DISCARDED
 
     internal fun readBatchForSnapshot(request: SecretBatchRequest): SnapshotBatchRead =
         synchronized(lock) { readBatchLocked(request) }
@@ -1460,8 +1482,13 @@ private class SharedPrefsGeneralStore(
  *   outside `snapshotPublishLock` and atomically checks the summary revision against the current
  *   revision plus the general-store epoch before assigning `_settingsFlow`. The leaf lock is held
  *   only for those scalar checks and the assignment; no storage, secret-store or
- *   `secretStateLock` call is made while it is held. Among the locks this class owns, the only
- *   order is `secretStateLock` / resilient monitor -> `snapshotPublishLock`.
+ *   `secretStateLock` call is made while it is held. Among the locks this class owns, the order is
+ *   `secretStateLock` / resilient monitor -> `pendingImportRollbackWipeLock` (a leaf lock that may
+ *   run one synchronous general-store durable write) and `secretStateLock` / resilient monitor ->
+ *   `snapshotPublishLock`; neither leaf lock ever acquires another lock or calls into
+ *   [AppPreferences]. `onPendingDrained` runs under the resilient monitor and takes only the leaf
+ *   `pendingImportRollbackWipeLock`, performing at most one synchronous durable commit on the
+ *   replaying thread.
  * - `onSecretStoreDowngraded` runs while [ResilientSecretStore] holds its own monitor, so it must
  *   never acquire `secretStateLock`: that would ABBA-deadlock with a secret mutation waiting for
  *   the resilient lock. It increments the revision, re-enters the resilient monitor on the same
@@ -1647,6 +1674,9 @@ class AppPreferences internal constructor(
     internal val hasParkedSecretWrites: Boolean
         get() = (activeSecretStore as? ResilientSecretStore)?.hasParkedWrites ?: false
 
+    private val hasDegradedSecretFallback: Boolean
+        get() = (activeSecretStore as? ResilientSecretStore)?.hasDegradedFallback ?: false
+
     /**
      * Write-time predicate: lock-free and safe on the main thread, built from volatile fields only.
      * False for an init-failed launch, a non-persistent store, a runtime downgrade, a parked write,
@@ -1676,6 +1706,11 @@ class AppPreferences internal constructor(
     internal fun discardParkedCredentialWrite(key: String): Boolean =
         (activeSecretStore as? ResilientSecretStore)?.discardParkedWrite(key) ?: false
 
+    /** Phase-1a rollback decision: DISCARDED, NOT_PARKED (e.g. a concurrent replay drained it) or STILL_PARKED. */
+    internal fun discardParkedCredentialWriteForRollback(key: String): ParkedDiscardResult =
+        (activeSecretStore as? ResilientSecretStore)?.discardParkedWriteResult(key)
+            ?: ParkedDiscardResult.NOT_PARKED
+
     /**
      * Records, in ordinary preferences, that an import left parked credential work whose outcome
      * cannot be trusted to survive a process death: the existing PendingContainerWipe protocol
@@ -1699,7 +1734,8 @@ class AppPreferences internal constructor(
             if (recorded && armAutoClear) pendingImportRollbackWipeAutoClear = true
             // A concurrent replay may have drained every parked write before the flag became
             // visible to it; in that case its callback saw the flag false and skipped the marker.
-            if (recorded && armAutoClear && !hasParkedSecretWrites) {
+            // A downgrade clears pending too, but that is not a safe replay drain: keep the marker.
+            if (recorded && armAutoClear && !hasParkedSecretWrites && !hasDegradedSecretFallback) {
                 withdrawPendingImportRollbackWipeLocked()
             }
         }
@@ -1718,13 +1754,32 @@ class AppPreferences internal constructor(
         }
     }
 
-    private fun withdrawPendingImportRollbackWipeLocked() {
+    private fun withdrawPendingImportRollbackWipeLocked(): Boolean {
         val cleared = runCatching {
             generalStore.putBooleanDurable(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false)
         }.getOrDefault(false)
         if (cleared) {
             pendingImportRollbackWipe = false
             pendingImportRollbackWipeAutoClear = false
+        }
+        return cleared
+    }
+
+    /**
+     * A complete clear-all wiped every credential and the container: a pending import marker has
+     * no basis left. Withdraw it durably (or, if the record cannot be cleared, keep the fail-closed
+     * in-process block so another import cannot write into a container the next launch destroys).
+     */
+    private fun withdrawPendingImportRollbackWipeAfterSuccessfulWipe() {
+        synchronized(pendingImportRollbackWipeLock) {
+            val markerPresent = pendingImportRollbackWipe || runCatching {
+                generalStore.getBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, false)
+            }.getOrDefault(false)
+            if (!markerPresent) return
+            if (!withdrawPendingImportRollbackWipeLocked()) {
+                pendingImportRollbackWipe = true
+                pendingImportRollbackWipeAutoClear = false
+            }
         }
     }
 
@@ -2439,6 +2494,9 @@ class AppPreferences internal constructor(
             // Leftover key of a removed feature; clear-all drops it as well.
             LEGACY_KEY_SCREEN_PROTECTION_ENABLED
         )
+        if (wipeResult.memoryCleared && wipeResult.diskCleared) {
+            withdrawPendingImportRollbackWipeAfterSuccessfulWipe()
+        }
         lastSecretWipeResult = wipeResult
         emitSnapshot()
         return wipeResult

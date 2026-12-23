@@ -7,6 +7,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.CredentialWriteState
 import io.github.lionelsy.zoteroreader.data.prefs.ImportCredentialSnapshot
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.prefs.ParkedDiscardResult
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchPolicy
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -759,12 +760,20 @@ object ConfigBackupManager {
                 var attempts = 0
                 while (attempts < 3) {
                     attempts++
-                    if (prefs.discardParkedCredentialWrite(key)) {
-                        discarded += key
-                        break
+                    when (prefs.discardParkedCredentialWriteForRollback(key)) {
+                        ParkedDiscardResult.DISCARDED -> {
+                            discarded += key
+                            break
+                        }
+                        // A concurrent replay drained the key to disk (not a failed discard):
+                        // Phase 1b restores the old snapshot value below instead.
+                        ParkedDiscardResult.NOT_PARKED -> break
+                        ParkedDiscardResult.STILL_PARKED -> Unit
                     }
                 }
-                if (key !in discarded) unremovableParked += key
+                if (key !in discarded && prefs.credentialWriteState(key) == CredentialWriteState.PARKED) {
+                    unremovableParked += key
+                }
             }
         }
 
@@ -1157,20 +1166,20 @@ internal class ConfigBackupImportStep(
             }
         }
         val report = if (live.restoresOneDrive) {
-            effects.signOutOneDrive()
+            try {
+                effects.signOutOneDrive()
+            } catch (ce: CancellationException) {
+                // Cancelling a sign-out can still leave its credential removals parked in memory;
+                // a later launch would read the old session back unless the marker is recorded.
+                if (!canPersist()) recordSignOutWipeMarker()
+                throw ce
+            }
             // CP-S1b: signing out may have forced the store into memory-only fallback, or left the
             // removal of the old session parked. When it is not persistable now, record the durable
             // container-wipe marker so a process that ends before the parked removal replays cannot
             // read the old OneDrive session back on the next launch.
             if (!canPersist()) {
-                val recorded = runCatching { effects.recordPendingImportRollbackWipe() }
-                    .getOrDefault(false)
-                if (!recorded) {
-                    SafeCrashRecorder.recordNonFatal(
-                        "config_backup_sign_out_wipe_record",
-                        IllegalStateException(SIGN_OUT_WIPE_RECORD_MESSAGE)
-                    )
-                }
+                recordSignOutWipeMarker()
                 throw ConfigBackupException(storageLostText(cleared))
             }
             val written = try {
@@ -1218,6 +1227,17 @@ internal class ConfigBackupImportStep(
                 readingProgress = progress
             )
         )
+    }
+
+    private fun recordSignOutWipeMarker() {
+        val recorded = runCatching { effects.recordPendingImportRollbackWipe() }
+            .getOrDefault(false)
+        if (!recorded) {
+            SafeCrashRecorder.recordNonFatal(
+                "config_backup_sign_out_wipe_record",
+                IllegalStateException(SIGN_OUT_WIPE_RECORD_MESSAGE)
+            )
+        }
     }
 
     private companion object {

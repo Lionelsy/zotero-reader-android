@@ -5,6 +5,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
 import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.prefs.ParkedDiscardResult
 import io.github.lionelsy.zoteroreader.data.prefs.PendingContainerWipe
 import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.TestGeneralPrefsStore
@@ -1642,6 +1643,426 @@ class ConfigBackupCredentialGateTest {
             f.general.booleanWrites.any {
                 it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !it.second
             }
+        )
+    }
+
+    @Test
+    fun rollbackRestoreWriteParked_whenMarkerWithdrawCannotBePersisted_keepsBlockedAndMarker() {
+        val variants = listOf<Pair<String, (String, Boolean) -> Boolean?>>(
+            "refuses" to { key, value ->
+                if (key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !value) false else null
+            },
+            "throws" to { key, value ->
+                if (key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !value) {
+                    throw IllegalStateException("disk full")
+                } else {
+                    null
+                }
+            }
+        )
+        for ((label, durable) in variants) {
+            val base = InMemoryGeneralPrefsStore()
+            val fake = PersistentFakeSecretStore(strings)
+            seedOldState(fake, base)
+            val general = TestGeneralPrefsStore(base = base, durableBooleanResult = durable)
+            val prefs = persistentPrefs(strings, fake, general)
+            fake.clearLogs()
+            fake.writeFailure = { key, value ->
+                if (
+                    (key == AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL && value == "bob@example.com") ||
+                    (key == AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN && value == OldAccountState.REFRESH_TOKEN)
+                ) {
+                    IOException("write busy")
+                } else {
+                    null
+                }
+            }
+
+            val first = applyOutcome(prefs, fullBackup())
+
+            assertNotNull("[$label] the parked rollback must fail the import: $first", first)
+            assertTrue(
+                "[$label] a parked rollback must record the durable marker",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(prefs)
+            )
+            fake.writeFailure = null
+            assertEquals(
+                "[$label] the recovery read must replay the parked old refresh token",
+                OldAccountState.REFRESH_TOKEN,
+                prefs.oneDriveRefreshToken
+            )
+            assertTrue(
+                "[$label] a failed marker withdrawal must leave the durable marker in place",
+                CredentialResilienceBridge.pendingContainerWipeRecorded(prefs)
+            )
+            assertFalse(
+                "[$label] a failed marker withdrawal must keep the store blocked",
+                CredentialResilienceBridge.canPersistCredentials(prefs)
+            )
+            assertFalse(
+                "[$label] no successful durable false write may be recorded, got ${general.booleanWrites}",
+                general.booleanWrites.any {
+                    it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !it.second
+                }
+            )
+            assertTrue(
+                "[$label] the replay itself must have reached disk",
+                CredentialResilienceBridge.allCredentialWritesPersisted(prefs)
+            )
+            val retry = applyOutcome(prefs, fullBackup())
+            assertNotNull("[$label] a marker whose withdrawal failed must still block a new import: $retry", retry)
+            assertTrue(
+                "[$label] the blocked import must be storage-lost, got ${retry!!.javaClass.name}",
+                CredentialResilienceBridge.isStorageLost(retry)
+            )
+            assertEquals("[$label] the blocked import must use the storage-lost text", lostText(), retry.message)
+            assertEquals(
+                "[$label] the retry must not overwrite the restored old key",
+                OldAccountState.API_KEY,
+                fake.peekString(AppPreferences.SECRET_ZOTERO_API_KEY)
+            )
+        }
+    }
+
+    @Test
+    fun preExistingWipeMarker_blocksPersistenceAndReplayDoesNotWithdrawIt() {
+        val base = InMemoryGeneralPrefsStore()
+        val fake = PersistentFakeSecretStore(strings)
+        seedOldState(fake, base)
+        base.putBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
+        val general = TestGeneralPrefsStore(base = base)
+        val prefs = persistentPrefs(strings, fake, general)
+        fake.clearLogs()
+        assertFalse(
+            "a marker already on disk at construction must block persistence",
+            CredentialResilienceBridge.canPersistCredentials(prefs)
+        )
+        fake.writeFailure = { key, value ->
+            if (key == AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN && value == "new-access") {
+                IOException("write busy")
+            } else {
+                null
+            }
+        }
+        prefs.oneDriveAccessToken = "new-access"
+        assertEquals(
+            "PARKED",
+            CredentialResilienceBridge.credentialWriteState(prefs, AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN)
+        )
+
+        fake.writeFailure = null
+        assertEquals("new-access", prefs.oneDriveAccessToken)
+
+        assertTrue(
+            "a marker from an earlier process is not auto-cleared by a replay drain",
+            CredentialResilienceBridge.pendingContainerWipeRecorded(prefs)
+        )
+        assertFalse(
+            "a pre-existing marker must never receive a durable false write from replay",
+            general.booleanWrites.any {
+                it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !it.second
+            }
+        )
+        assertFalse(
+            "the pre-existing marker must keep blocking after replay",
+            CredentialResilienceBridge.canPersistCredentials(prefs)
+        )
+    }
+
+    @Test
+    fun recordPendingImportRollbackWipe_whenNoParkedWrites_immediatelyWithdrawsMarker() {
+        val f = OldStateFixture(strings)
+
+        val recorded = f.prefs.recordPendingImportRollbackWipe(armAutoClear = true)
+
+        assertTrue("the durable true write must succeed", recorded)
+        assertTrue(
+            "the durable true write must be recorded",
+            f.general.booleanWrites.any {
+                it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && it.second
+            }
+        )
+        assertTrue(
+            "with no parked writes an armed marker must be withdrawn immediately",
+            f.general.booleanWrites.any {
+                it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !it.second
+            }
+        )
+        assertFalse(
+            "the withdrawn marker must be false on the simulated disk",
+            CredentialResilienceBridge.pendingContainerWipeRecorded(f.prefs)
+        )
+        assertTrue(
+            "the store must be persistable after the immediate withdrawal",
+            CredentialResilienceBridge.canPersistCredentials(f.prefs)
+        )
+    }
+
+    @Test
+    fun recordPendingImportRollbackWipe_whenStoreDegradesWhileRecording_keepsMarker() {
+        val base = InMemoryGeneralPrefsStore()
+        val fake = PersistentFakeSecretStore(strings)
+        seedOldState(fake, base)
+        var triggered = false
+        lateinit var actualPrefs: AppPreferences
+        val general = TestGeneralPrefsStore(
+            base = base,
+            durableBooleanResult = { key, value ->
+                if (key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && value && !triggered) {
+                    triggered = true
+                    // A runtime downgrade clears pending too; that must not count as a safe drain.
+                    fake.writeFailure = { _, _ -> AEADBadTagException("bad tag") }
+                    actualPrefs.oneDriveRefreshToken = "degrade-trigger"
+                }
+                null
+            }
+        )
+        actualPrefs = persistentPrefs(strings, fake, general)
+        val prefs = actualPrefs
+        fake.clearLogs()
+        fake.writeFailure = { key, value ->
+            if (key == AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN && value == "parked-new") {
+                IOException("write busy")
+            } else {
+                null
+            }
+        }
+        prefs.oneDriveAccessToken = "parked-new"
+        assertEquals(
+            "PARKED",
+            CredentialResilienceBridge.credentialWriteState(prefs, AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN)
+        )
+
+        val recorded = prefs.recordPendingImportRollbackWipe(armAutoClear = true)
+
+        assertTrue("the durable true write must succeed", recorded)
+        assertTrue("the pending write must have triggered the downgrade callback", triggered)
+        assertTrue(
+            "the durable true write must be recorded",
+            general.booleanWrites.any {
+                it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && it.second
+            }
+        )
+        assertTrue(
+            "a downgrade-cleared pending list is not a safe drain: the marker must stay true",
+            CredentialResilienceBridge.pendingContainerWipeRecorded(prefs)
+        )
+        assertFalse(
+            "a downgrade-cleared pending list must not write a durable false marker",
+            general.booleanWrites.any {
+                it.first == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !it.second
+            }
+        )
+        assertFalse(CredentialResilienceBridge.canPersistCredentials(prefs))
+    }
+
+    @Test
+    fun apply_whenStoreDegradesDuringRollbackGeneralRestore_clearsAllParkedOldCredentials() {
+        val base = InMemoryGeneralPrefsStore()
+        val fake = PersistentFakeSecretStore(strings)
+        seedOldState(fake, base)
+        var armed = false
+        val general = TestGeneralPrefsStore(
+            base = base,
+            failOnPutLongValues = setOf(104_857_600L),
+            afterPutString = { key, value ->
+                if (
+                    key == AppPreferences.KEY_ONEDRIVE_CLIENT_ID &&
+                    value == OldAccountState.CLIENT_ID &&
+                    !armed
+                ) {
+                    armed = true
+                    fake.writeFailure = { _, _ -> AEADBadTagException("bad tag") }
+                    fake.longWriteFailure = null
+                }
+            }
+        )
+        val prefs = persistentPrefs(strings, fake, general)
+        fake.clearLogs()
+        fake.writeFailure = { key, value ->
+            when {
+                key == AppPreferences.SECRET_ZOTERO_API_KEY && value == OldAccountState.API_KEY ->
+                    IOException("write busy")
+                key == AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN && value == OldAccountState.ACCESS_TOKEN ->
+                    IOException("write busy")
+                key == AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN && value == OldAccountState.REFRESH_TOKEN ->
+                    IOException("write busy")
+                key == AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL && value == OldAccountState.EMAIL ->
+                    IOException("write busy")
+                key == AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME && value == OldAccountState.DISPLAY_NAME ->
+                    IOException("write busy")
+                else -> null
+            }
+        }
+        fake.longWriteFailure = { key, value ->
+            if (key == AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT && value == OldAccountState.EXPIRES_AT) {
+                IOException("write busy")
+            } else {
+                null
+            }
+        }
+
+        val e = applyOutcome(
+            prefs,
+            fullBackup(preferences = PreferencesConfigBackup(cacheLimitBytes = 104_857_600L, showAutoTags = true))
+        )
+
+        assertNotNull("the refused cache-limit write must fail the import after all credential writes: $e", e)
+        val error = e!!
+        assertTrue(
+            "the late rollback downgrade must report a storage-lost exception, got ${error.javaClass.name}",
+            CredentialResilienceBridge.isStorageLost(error)
+        )
+        assertEquals("the failure must use the storage-lost text", lostText(), error.message)
+        assertTrue("the rollback must have reached the client-id restore", armed)
+        assertEquals(
+            "all six touched credentials must be in the degraded memory fallback state",
+            6,
+            listOf(
+                AppPreferences.SECRET_ZOTERO_API_KEY,
+                AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN,
+                AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+                AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN,
+                AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+            ).count { CredentialResilienceBridge.credentialWriteState(prefs, it) == "MEMORY_ONLY" }
+        )
+        assertNull("the degraded memory must not keep the old Zotero Key", prefs.zoteroApiKey)
+        assertNull("the degraded memory must not keep the old access token", prefs.oneDriveAccessToken)
+        assertEquals(0L, prefs.oneDriveTokenExpiresAt)
+        assertNull("the degraded memory must not keep the old refresh token", prefs.oneDriveRefreshToken)
+        assertNull("the degraded memory must not keep the old email", prefs.oneDriveAccountEmail)
+        assertNull("the degraded memory must not keep the old display name", prefs.oneDriveAccountDisplayName)
+        assertEquals(
+            "a late degraded rollback must not restore the old verified scope",
+            OneDriveScopeStatus.UNVERIFIED,
+            prefs.oneDriveScopeStatus
+        )
+        assertEquals(OldAccountState.USER_ID, prefs.zoteroUserId)
+        assertEquals(OldAccountState.USERNAME, prefs.zoteroUsername)
+        assertFalse(prefs.zoteroReadOnlyVerified)
+        assertFalse(CredentialResilienceBridge.canPersistCredentials(prefs))
+    }
+
+    @Test
+    fun clearAllSecrets_whenCompleteWithdrawsPendingImportMarker_orKeepsBlockedOnFailure() {
+        val variants = listOf<Pair<String, ((String, Boolean) -> Boolean?)?>>(
+            "clears" to null,
+            "withdraw-refused" to { key, value ->
+                if (key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !value) false else null
+            },
+            "withdraw-throws" to { key, value ->
+                if (key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !value) {
+                    throw IllegalStateException("disk full")
+                } else {
+                    null
+                }
+            }
+        )
+        for ((label, durable) in variants) {
+            val base = InMemoryGeneralPrefsStore()
+            val fake = PersistentFakeSecretStore(strings)
+            seedOldState(fake, base)
+            base.putBoolean(PendingContainerWipe.NEW_CONTAINER_WIPE_KEY, true)
+            var withdrawAttempted = false
+            val general = TestGeneralPrefsStore(
+                base = base,
+                durableBooleanResult = { key, value ->
+                    if (key == PendingContainerWipe.NEW_CONTAINER_WIPE_KEY && !value) {
+                        withdrawAttempted = true
+                    }
+                    durable?.invoke(key, value)
+                }
+            )
+            val prefs = persistentPrefs(strings, fake, general)
+
+            assertFalse(
+                "[$label] the pre-existing marker must block before the wipe",
+                CredentialResilienceBridge.canPersistCredentials(prefs)
+            )
+
+            val result = prefs.clearAllSecrets()
+
+            assertTrue(
+                "[$label] the complete wipe must succeed with no failure/diagnostic: $result",
+                result.memoryCleared && result.diskCleared && result.failure == null && result.diagnostic == null
+            )
+            assertTrue(
+                "[$label] a complete wipe must attempt to withdraw the marker durably",
+                withdrawAttempted
+            )
+            if (durable == null) {
+                assertFalse(
+                    "[$label] a complete wipe must clear the durable marker",
+                    CredentialResilienceBridge.pendingContainerWipeRecorded(prefs)
+                )
+                assertTrue(
+                    "[$label] a complete wipe must reopen the store for imports",
+                    CredentialResilienceBridge.canPersistCredentials(prefs)
+                )
+            } else {
+                assertTrue(
+                    "[$label] a failed withdrawal must keep the durable marker",
+                    CredentialResilienceBridge.pendingContainerWipeRecorded(prefs)
+                )
+                assertFalse(
+                    "[$label] a failed withdrawal must keep the store blocked",
+                    CredentialResilienceBridge.canPersistCredentials(prefs)
+                )
+            }
+        }
+    }
+
+    @Test
+    fun parkedDiscardResultDistinguishesDiscardedNotParkedAndStuck() {
+        val f = OldStateFixture(strings)
+        f.fake.writeFailure = { key, value ->
+            if (key == AppPreferences.SECRET_ZOTERO_API_KEY && value == "parked-key") {
+                IOException("write busy")
+            } else {
+                null
+            }
+        }
+        f.prefs.zoteroApiKey = "parked-key"
+        assertEquals(
+            "an ordinary parked write must be discarded atomically",
+            ParkedDiscardResult.DISCARDED,
+            f.prefs.discardParkedCredentialWriteForRollback(AppPreferences.SECRET_ZOTERO_API_KEY)
+        )
+        assertEquals(
+            "a key with nothing parked must report NOT_PARKED",
+            ParkedDiscardResult.NOT_PARKED,
+            f.prefs.discardParkedCredentialWriteForRollback(AppPreferences.SECRET_ZOTERO_API_KEY)
+        )
+        assertFalse(
+            "the boolean discard API must stay consistent with NOT_PARKED",
+            f.prefs.discardParkedCredentialWrite(AppPreferences.SECRET_ZOTERO_API_KEY)
+        )
+
+        f.fake.writeFailure = { key, value ->
+            if (key == AppPreferences.SECRET_ZOTERO_API_KEY && value == "parked-stuck") {
+                IOException("write busy")
+            } else {
+                null
+            }
+        }
+        f.prefs.zoteroApiKey = "parked-stuck"
+        assertEquals(
+            "PARKED",
+            CredentialResilienceBridge.credentialWriteState(f.prefs, AppPreferences.SECRET_ZOTERO_API_KEY)
+        )
+        CredentialResilienceBridge.makeParkedWriteUnremovable(
+            f.prefs,
+            AppPreferences.SECRET_ZOTERO_API_KEY
+        )
+        assertEquals(
+            "a pending map that refuses removal must report STILL_PARKED",
+            ParkedDiscardResult.STILL_PARKED,
+            f.prefs.discardParkedCredentialWriteForRollback(AppPreferences.SECRET_ZOTERO_API_KEY)
+        )
+        assertEquals(
+            "PARKED",
+            CredentialResilienceBridge.credentialWriteState(f.prefs, AppPreferences.SECRET_ZOTERO_API_KEY)
         )
     }
 
