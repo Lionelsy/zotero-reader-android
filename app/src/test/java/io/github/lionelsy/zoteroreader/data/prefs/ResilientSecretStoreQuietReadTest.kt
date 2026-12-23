@@ -328,4 +328,34 @@ class ResilientSecretStoreQuietReadTest {
             assertEquals("$what must answer $key", value, result.values[key])
         }
     }
+
+    @Test
+    fun aParkedLongKeyAnswersTheRequestsDefaultForRemoveAndTypeMismatch() {
+        val store = RecordingStore(strings)
+        val resilient = ResilientSecretStore(store)
+        // Both writes are refused by the delegate, so a removal and a type-mismatched string
+        // stay parked in the overlay for different long keys.
+        resilient.removeKeys("removedLong")
+        resilient.putString("typedLong", "text")
+        store.resetCounts()
+        val request = SecretBatchRequest(
+            longKeys = setOf("removedLong", "typedLong"),
+            longDefaults = mapOf("removedLong" to 7L, "typedLong" to 9L)
+        )
+
+        val batch = resilient.readBatchQuietly(request)
+
+        assertEquals(
+            "a parked Remove on a long key reads as the long default",
+            SecretBatchValue.Number(7L),
+            batch.values["removedLong"]
+        )
+        assertEquals(
+            "a parked PutString on a long key reads as the long default",
+            SecretBatchValue.Number(9L),
+            batch.values["typedLong"]
+        )
+        assertEquals("both keys are parked, so the delegate is not read", 0, store.readBatchCalls)
+        assertEquals("a quiet read must not attempt a replay write", 0, store.writeAttempts)
+    }
 }

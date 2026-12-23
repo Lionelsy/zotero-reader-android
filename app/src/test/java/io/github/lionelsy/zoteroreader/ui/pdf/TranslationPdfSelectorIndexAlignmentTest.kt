@@ -476,4 +476,48 @@ class TranslationPdfSelectorIndexAlignmentTest {
             hasMono = false
         )
     }
+
+    // Controls for the remaining boundary characters and repeated-marker lookups: "[" and ")"
+    // are boundaries like "(" and "]", the first accepted occurrence supplies the marker text,
+    // and the continuation search stays case-insensitive after a rejected occurrence.
+
+    @Test
+    fun anOpeningSquareBracketBeforeAShortMarkerIsABoundaryButNotASeparator() {
+        // "[" is a boundary before the marker and, like "(", is not copied into the marker text.
+        // Dropping it from the boundary set turns these names into UNSPECIFIED.
+        assertClassification("Paper[mono.pdf", TranslationFormat.MONO, "mono", hasDual = false, hasMono = true)
+        assertClassification("[mono.pdf", TranslationFormat.MONO, "mono", hasDual = false, hasMono = true)
+        assertClassification("Paper[dual_v2.pdf", TranslationFormat.DUAL, "dual", hasDual = true, hasMono = false)
+    }
+
+    @Test
+    fun aClosingParenthesisBeforeAShortMarkerIsABoundaryButNotASeparator() {
+        // ")" is a boundary before the marker and, like "(", is not copied into the marker text.
+        // Dropping it from the boundary set turns these names into UNSPECIFIED.
+        assertClassification("Paper)mono.pdf", TranslationFormat.MONO, "mono", hasDual = false, hasMono = true)
+        assertClassification("Paper)dual.pdf", TranslationFormat.DUAL, "dual", hasDual = true, hasMono = false)
+        assertClassification("Smith (2024)mono_v2.pdf", TranslationFormat.MONO, "mono", hasDual = false, hasMono = true)
+    }
+
+    @Test
+    fun theFirstAcceptedShortMarkerSuppliesTheReturnedText() {
+        // Both occurrences are accepted, the first through the sibling rule and the last at the
+        // end of the name. The scan starts from the first hit, so the returned text keeps that
+        // hit's own capitalisation and leading separator; starting from the last hit would
+        // return "_dual", "_mono" and "_dual" instead.
+        assertClassification("Paper_DUAL_dual.pdf", TranslationFormat.DUAL, "_DUAL", hasDual = true, hasMono = false)
+        assertClassification("Paper_MONO_mono.pdf", TranslationFormat.MONO, "_MONO", hasDual = false, hasMono = true)
+        assertClassification("dual_dual.pdf", TranslationFormat.DUAL, "dual", hasDual = true, hasMono = false)
+    }
+
+    @Test
+    fun theSearchContinuesPastARejectedDualToAnUpperCaseMarker() {
+        // The first dual is rejected (unknown suffix or not at a leading boundary) and the next
+        // accepted occurrence is upper-case: the continuation search must stay case-insensitive
+        // exactly like the initial lookup and keep that occurrence's own capitalisation.
+        assertClassification("Paper_dual_extra_DUAL.pdf", TranslationFormat.DUAL, "_DUAL", hasDual = true, hasMono = false)
+        assertClassification("Paper-gradual_DUAL.pdf", TranslationFormat.DUAL, "_DUAL", hasDual = true, hasMono = false)
+        assertClassification("Paper_mono_extra_MONO.pdf", TranslationFormat.MONO, "_MONO", hasDual = false, hasMono = true)
+        assertClassification("\u0130stanbul_duality_DUAL.pdf", TranslationFormat.DUAL, "_DUAL", hasDual = true, hasMono = false)
+    }
 }

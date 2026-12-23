@@ -1336,4 +1336,332 @@ class PdfTransferCoordinatorDependencyTest {
             runCurrent()
         }
     }
+
+    @Test
+    fun cancellingABatchReleasesFollowersOfEveryCancelledLeaderItRemoves() = runTest {
+        val fixture = Fixture(backgroundScope)
+        try {
+            // P1 and P2 occupy both batch slots and do not belong to batch B.
+            val gateP1 = fixture.gate()
+            val gateP2 = fixture.gate()
+            val p1 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("P1"),
+                    TransferKind.TRANSLATION_BATCH,
+                    resolver = TransferProbe("P1", gate = gateP1).resolver()
+                )
+            )
+            val p2 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("P2"),
+                    TransferKind.TRANSLATION_BATCH,
+                    resolver = TransferProbe("P2", gate = gateP2).resolver()
+                )
+            )
+            // Q is a queued member of batch B inserted before F1, so it comes first in the
+            // cancellation list and owns no follower of its own.
+            val qProbe = TransferProbe("Q")
+            val q = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("Q"),
+                    TransferKind.TRANSLATION_BATCH,
+                    batchId = "B",
+                    resolver = qProbe.resolver()
+                )
+            )
+            runCurrent()
+            assertEquals("P1 must occupy a batch slot", TransferItemState.RUNNING, fixture.row(p1).state)
+            assertEquals("P2 must occupy a batch slot", TransferItemState.RUNNING, fixture.row(p2).state)
+            assertEquals("Q must wait for a batch slot", TransferItemState.QUEUED, fixture.row(q).state)
+            // T takes the interactive slot; F1 and F2 conflict with it and wait as followers.
+            val gateT = fixture.gate()
+            val t = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("K"),
+                    TransferKind.REDOWNLOAD,
+                    redownload = true,
+                    resolver = TransferProbe("K", gate = gateT).resolver()
+                )
+            )
+            runCurrent()
+            assertEquals("T must be running", TransferItemState.RUNNING, fixture.row(t).state)
+            val f1Probe = TransferProbe("K")
+            val f1 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("K"),
+                    TransferKind.TRANSLATION_BATCH,
+                    batchId = "B",
+                    resolver = f1Probe.resolver()
+                )
+            )
+            val f2Probe = TransferProbe("K")
+            val f2 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("K"),
+                    TransferKind.COLLECTION_PREFETCH,
+                    resolver = f2Probe.resolver()
+                )
+            )
+            assertEquals("F1 must wait behind T", TransferItemState.QUEUED, fixture.row(f1).state)
+            assertEquals("F2 must wait behind T", TransferItemState.QUEUED, fixture.row(f2).state)
+            // When T settles, F1 becomes a queued leader behind the full batch slots and F2 waits
+            // behind F1 outside the scheduler.
+            gateT.complete(Unit)
+            runCurrent()
+            assertEquals(
+                "F1 must be queued in the scheduler behind the full batch slots",
+                TransferItemState.QUEUED,
+                fixture.row(f1).state
+            )
+            assertNotNull("F1 must be in the scheduler queue", fixture.row(f1).queuePosition)
+            assertEquals("F2 must still be queued behind F1", TransferItemState.QUEUED, fixture.row(f2).state)
+            assertNull("F2 must still be a follower outside the scheduler", fixture.row(f2).queuePosition)
+            assertEquals("F1 must not run before a batch slot frees", 0, f1Probe.calls)
+            assertEquals("F2 must not run before a batch slot frees", 0, f2Probe.calls)
+            // Cancelling batch B names [Q, F1]: both are CANCELLED. F2 is outside the batch, so it
+            // is not on the list and must be released when F1 is processed in the second pass.
+            assertTrue("cancelling batch B must report a change", fixture.coordinator.cancelBatch("B"))
+            assertEquals("Q must be CANCELLED", TransferItemState.CANCELLED, fixture.row(q).state)
+            assertEquals("F1 must be CANCELLED", TransferItemState.CANCELLED, fixture.row(f1).state)
+            assertTrue("Q's handle must be completed", q.result.isCompleted)
+            assertTrue(
+                "Q must fail with DownloadCancelledException",
+                q.result.getCompleted().exceptionOrNull() is DownloadCancelledException
+            )
+            assertTrue("F1's handle must be completed", f1.result.isCompleted)
+            assertTrue(
+                "F1 must fail with DownloadCancelledException",
+                f1.result.getCompleted().exceptionOrNull() is DownloadCancelledException
+            )
+            assertNotNull(
+                "a follower of the second cancelled leader must be handed to the scheduler at once; " +
+                    "releasing only the first cancelled target leaves F2 an orphan with no queue position",
+                fixture.row(f2).queuePosition
+            )
+            // Freeing a batch slot must let F2 run and settle.
+            gateP1.complete(Unit)
+            gateP2.complete(Unit)
+            runCurrent()
+            assertEquals(
+                "the follower of the second cancelled leader must run once a batch slot frees; " +
+                    "releasing only the first cancelled target leaves F2 an orphan at zero calls",
+                1,
+                f2Probe.calls
+            )
+            assertTrue("F2's handle must complete after it runs", f2.result.isCompleted)
+            assertTrue("F2 must succeed", f2.result.getCompleted().isSuccess)
+            assertEquals("Q's resolver must never run", 0, qProbe.calls)
+            assertEquals("F1's resolver must never run", 0, f1Probe.calls)
+            fixture.assertSettled()
+        } finally {
+            fixture.releaseAllGates()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun sourceStopSkipReleasesAFollowerWhoseQueuedLeaderIsNotTheFirstSkippedItem() = runTest {
+        val fixture = Fixture(backgroundScope)
+        try {
+            val e1Probe = TransferProbe("K", failFirstCall = true)
+            val e1 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("K"),
+                    TransferKind.TRANSLATION_BATCH,
+                    resolver = e1Probe.resolver()
+                )
+            )
+            runCurrent()
+            assertEquals("E1 must fail first so it can be retried later", TransferItemState.FAILED, fixture.row(e1).state)
+            val gateF = fixture.gate()
+            val gateP = fixture.gate()
+            val f = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("F"),
+                    TransferKind.TRANSLATION_BATCH,
+                    batchId = "B",
+                    resolver = TransferProbe(
+                        "F",
+                        gate = gateF,
+                        failAfterGateWith = OneDriveAuthException("expired")
+                    ).resolver()
+                )
+            )
+            val p = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("P"),
+                    TransferKind.TRANSLATION_BATCH,
+                    batchId = "B",
+                    resolver = TransferProbe("P", gate = gateP).resolver()
+                )
+            )
+            runCurrent()
+            assertEquals("F must be running before its gated failure", TransferItemState.RUNNING, fixture.row(f).state)
+            assertEquals("P must be running", TransferItemState.RUNNING, fixture.row(p).state)
+            // Q is enqueued before E2 so the skip pass sees it first; only E2 owns a queued
+            // follower (the retried E1) that is not part of batch B.
+            val gateQ = fixture.gate()
+            val q = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("Q"),
+                    TransferKind.TRANSLATION_BATCH,
+                    batchId = "B",
+                    resolver = TransferProbe("Q", gate = gateQ).resolver()
+                )
+            )
+            val gateE2 = fixture.gate()
+            val e2Probe = TransferProbe("K", gate = gateE2)
+            val e2 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("K"),
+                    TransferKind.TRANSLATION_BATCH,
+                    batchId = "B",
+                    resolver = e2Probe.resolver()
+                )
+            )
+            runCurrent()
+            assertEquals(
+                "Q must stay queued behind the two running batch items",
+                TransferItemState.QUEUED,
+                fixture.row(q).state
+            )
+            assertEquals(
+                "E2 must stay queued behind the two running batch items",
+                TransferItemState.QUEUED,
+                fixture.row(e2).state
+            )
+            val ids = fixture.coordinator.queue.value.items.map { it.id }
+            assertTrue(
+                "Q must precede E2 in entries order so E2 is not the first skipped item",
+                ids.indexOf(q.transferId) < ids.indexOf(e2.transferId)
+            )
+            val retried = fixture.track(
+                requireHandle(
+                    "retrying E1 behind the queued E2 must return a handle",
+                    fixture.coordinator.retryItem(e1.transferId)
+                )
+            )
+            assertEquals("the retried E1 must be queued behind E2", TransferItemState.QUEUED, fixture.row(retried).state)
+            // F fails with a source-stopping error: Q and E2 are skipped in that order, and E1
+            // waits behind E2.
+            gateF.complete(Unit)
+            runCurrent()
+            assertEquals("Q must be skipped first", TransferItemState.SKIPPED, fixture.row(q).state)
+            assertEquals("E2 must be skipped second", TransferItemState.SKIPPED, fixture.row(e2).state)
+            assertTrue("the skipped E2 must complete its result", e2.result.isCompleted)
+            assertTrue(
+                "the skipped E2 must fail with TransferSourceStoppedException",
+                e2.result.getCompleted().exceptionOrNull() is TransferSourceStoppedException
+            )
+            assertEquals(
+                "the follower of the second skipped queued leader must still run its second attempt; " +
+                    "releasing only the first skipped item leaves E1 orphaned",
+                2,
+                e1Probe.calls
+            )
+            assertTrue("the retry handle must complete after E1 runs", retried.result.isCompleted)
+            assertTrue("the retried transfer must succeed", retried.result.getCompleted().isSuccess)
+            assertEquals("the retried E1 must succeed", TransferItemState.SUCCEEDED, fixture.row(retried).state)
+            gateP.complete(Unit)
+            runCurrent()
+            assertEquals("P must still complete successfully", TransferItemState.SUCCEEDED, fixture.row(p).state)
+            assertTrue("P's handle must be completed", p.result.isCompleted)
+            assertTrue("P must succeed", p.result.getCompleted().isSuccess)
+            fixture.assertSettled()
+        } finally {
+            fixture.releaseAllGates()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun cancellingABatchStartsTheFollowerItsQueuedLeaderReleases() = runTest {
+        val fixture = Fixture(backgroundScope)
+        try {
+            val e1Probe = TransferProbe("K", failFirstCall = true)
+            val e1 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("K"),
+                    TransferKind.TRANSLATION_BATCH,
+                    resolver = e1Probe.resolver()
+                )
+            )
+            runCurrent()
+            assertEquals("E1 must fail first so it can be retried later", TransferItemState.FAILED, fixture.row(e1).state)
+            // P1 and P2 belong to batch B and hold their batch slots inside a non-cancellable gate,
+            // so the cancellation cannot settle them and none of them can pump the queue later.
+            val gateP1 = fixture.gate()
+            val gateP2 = fixture.gate()
+            val p1 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("P1"),
+                    TransferKind.TRANSLATION_BATCH,
+                    batchId = "B",
+                    resolver = TransferProbe("P1", gate = gateP1, gateIsNonCancellable = true).resolver()
+                )
+            )
+            val p2 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("P2"),
+                    TransferKind.TRANSLATION_BATCH,
+                    batchId = "B",
+                    resolver = TransferProbe("P2", gate = gateP2, gateIsNonCancellable = true).resolver()
+                )
+            )
+            runCurrent()
+            assertEquals("P1 must occupy a batch slot", TransferItemState.RUNNING, fixture.row(p1).state)
+            assertEquals("P2 must occupy a batch slot", TransferItemState.RUNNING, fixture.row(p2).state)
+            assertEquals("both batch slots must be full", 2, fixture.coordinator.queue.value.activeCount)
+            val gateE2 = fixture.gate()
+            val e2 = fixture.track(
+                fixture.coordinator.enqueue(
+                    attachment("K"),
+                    TransferKind.TRANSLATION_BATCH,
+                    batchId = "B",
+                    resolver = TransferProbe("K", gate = gateE2).resolver()
+                )
+            )
+            runCurrent()
+            assertEquals(
+                "E2 must stay queued while both batch slots are occupied",
+                TransferItemState.QUEUED,
+                fixture.row(e2).state
+            )
+            val retried = fixture.track(
+                requireHandle(
+                    "retrying E1 behind the queued E2 must return a handle",
+                    fixture.coordinator.retryItem(e1.transferId)
+                )
+            )
+            assertEquals("the retried E1 must be queued behind E2", TransferItemState.QUEUED, fixture.row(retried).state)
+            assertEquals("the retry must not run its resolver again while E2 owns the key", 1, e1Probe.calls)
+            // Cancelling batch B removes P1 and P2 from the scheduler and cancels E2, releasing E1
+            // behind it; the same call must hand E1 to the scheduler and pump it at once.
+            assertTrue("cancelling batch B must report a change", fixture.coordinator.cancelBatch("B"))
+            assertEquals("E2 must be CANCELLED at once", TransferItemState.CANCELLED, fixture.row(e2).state)
+            assertEquals(
+                "the follower released by the cancelled queued leader must be started by the " +
+                    "cancellation's own pump, not left waiting for another event",
+                TransferItemState.RUNNING,
+                fixture.row(retried).state
+            )
+            runCurrent()
+            assertEquals(
+                "the released follower must run once the same cancellation frees a batch slot; " +
+                    "without the pump it waits for another event",
+                2,
+                e1Probe.calls
+            )
+            assertTrue("the retry handle must complete after the released follower runs", retried.result.isCompleted)
+            assertTrue("the retried transfer must succeed", retried.result.getCompleted().isSuccess)
+            assertEquals("the released follower must have succeeded", TransferItemState.SUCCEEDED, fixture.row(retried).state)
+            gateP1.complete(Unit)
+            gateP2.complete(Unit)
+            runCurrent()
+            fixture.assertSettled()
+        } finally {
+            fixture.releaseAllGates()
+            runCurrent()
+        }
+    }
 }

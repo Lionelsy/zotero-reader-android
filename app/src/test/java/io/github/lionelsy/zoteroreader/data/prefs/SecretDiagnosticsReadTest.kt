@@ -800,4 +800,40 @@ class SecretDiagnosticsReadTest {
             values
         )
     }
+
+    @Test
+    fun aHealthyKeystoreBackedStoreReportsItsStoredSecrets() {
+        val file = newContainerFile()
+        val keyProvider = RotationTestKeyProvider()
+        val storage = RotationFlakyReadStorage(AtomicFileContainerStorage(file))
+        val delegate = KeystoreSecretStore(
+            storage = storage,
+            keyProvider = keyProvider,
+            strings = strings
+        )
+        val apiKey = "KEYSTORE_ZOTERO_KEY_6101"
+        val accessToken = "KEYSTORE_ACCESS_TOKEN_6102"
+        // Seed through the real delegate so the container is written under generation 0.
+        delegate.putString(AppPreferences.SECRET_ZOTERO_API_KEY, apiKey)
+        delegate.putString(AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN, accessToken)
+        var destroyCalls = 0
+        val resilient = ResilientSecretStore(
+            delegate = delegate,
+            deleteDiskContainer = {
+                destroyCalls++
+                destroySecretContainer(AtomicFileContainerStorage(file), keyProvider)
+            }
+        )
+        val prefs = AppPreferences.createForTesting(secretStore = resilient, strings = strings)
+
+        assertTrue("a seeded keystore store must be persisting", prefs.isSecureStorageAvailable)
+        val values = prefs.diagnosticsSecretValues()
+
+        assertEquals(
+            "the diagnostics read must reach the real keystore delegate and report its stored credentials",
+            listOf(apiKey, accessToken),
+            values
+        )
+        assertEquals("a healthy diagnostics read must not destroy the container", 0, destroyCalls)
+    }
 }

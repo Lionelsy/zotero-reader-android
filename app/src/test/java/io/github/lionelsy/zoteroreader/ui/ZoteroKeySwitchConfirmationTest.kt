@@ -105,6 +105,9 @@ class ZoteroKeySwitchConfirmationTest {
     /** When set, the confirmed switch's save throws it, the way a cancelled save does. */
     private var switchSaveThrow: Throwable? = null
 
+    /** When set, the confirmed switch's save returns it as a normal outcome, not a failure. */
+    private var switchSaveOutcome: ZoteroKeySaveOutcome? = null
+
     private val saveBehavior: (ZoteroKeyInfo, String?) -> ZoteroKeySaveOutcome = { info, consent ->
         when {
             // The configured account is "111"/alice: its own Key is stored without a question.
@@ -154,7 +157,11 @@ class ZoteroKeySwitchConfirmationTest {
                 switchSaveGate?.await()
                 switchSaveThrow?.let { throw it }
                 val failure = switchSaveFailure
-                if (failure != null) Result.failure(failure) else Result.success(saveBehavior(info, consent))
+                if (failure != null) {
+                    Result.failure(failure)
+                } else {
+                    Result.success(switchSaveOutcome ?: saveBehavior(info, consent))
+                }
             }
         },
         resetSelectionAndReaderSession = { events += "reset" },
@@ -2344,4 +2351,49 @@ class ZoteroKeySwitchConfirmationTest {
             validation.caught
         )
     }
+
+    @Test
+    fun aConfirmedSwitchWhoseConsentIsOutdatedReportsTheOutdatedErrorAndRaisesNoNewQuestion() =
+        runBlocking {
+            val controller = newController()
+            controller.raiseBobQuestion()
+            // The repository refuses the consent "111" by the time the answer is saved: the
+            // configured account is now "333"/carol, so nothing was written.
+            switchSaveOutcome = ZoteroKeySaveOutcome.ConfirmationRequired(
+                currentUserId = "333",
+                currentUsername = "carol"
+            )
+            controller.answerThenWait {
+                events += "wait"
+                0L
+            }
+            val state = keyValidationState
+            assertEquals(
+                "a consent that no longer names the configured account must end the switch " +
+                    "with the outdated error, not a new question; state=$state, timeline=$events",
+                ZoteroKeyValidationUiState.Error(
+                    strings[R.string.data_zotero_account_switch_key_confirmation_outdated]
+                ),
+                state
+            )
+            assertNull(
+                "no confirmation dialog may be offered after the confirmed switch has ended; " +
+                    "state=$state",
+                zoteroKeySwitchDialogState(state, busy = false, strings = strings)
+            )
+            assertFalse(
+                "the ended switch must not leave a pending question for cancelSwitch to accept; " +
+                    "state=$state",
+                controller.cancelSwitch()
+            )
+            assertTrue(
+                "an outdated consent must not report a success; timeline=$events",
+                events.none { it.startsWith("saved:") }
+            )
+            assertEquals(
+                "the consent from the dialog must be sent exactly once; timeline=$events",
+                listOf("save:222:111"),
+                saves()
+            )
+        }
 }

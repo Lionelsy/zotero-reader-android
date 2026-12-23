@@ -432,4 +432,50 @@ class AutoSyncLifecycleWiringContractTest {
         }
         return source.length
     }
+
+    @Test
+    fun theBatchCompletionObserverNotifiesOnlyInTheBackground() {
+        val app = strippedAppSource()
+        val observer = functionBlock(app, "private fun observeTransferBatchCompletions()")
+        val guards = Regex(
+            """if\s*\(\s*([^)]*?)\s*\)\s*\{\s*SyncForegroundService\s*\.\s*notifyBatchCompleted\s*\("""
+        ).findAll(observer).toList()
+        assertEquals(
+            "observeTransferBatchCompletions must guard notifyBatchCompleted with exactly one if " +
+                "so a negated or relaxed guard cannot slip through; matches: " +
+                guards.joinToString { it.value },
+            1,
+            guards.size
+        )
+        val condition = guards.single().groupValues[1].filterNot { it.isWhitespace() }
+        assertEquals(
+            "the batch-completion observer must notify only when newlyTerminal && " +
+                "batch.shouldNotifyCompletion && autoSyncForegroundLifecycle.appInBackground; " +
+                "a negated guard posts foreground notices and drops background ones; " +
+                "observed condition: $condition; observer: $observer",
+            "newlyTerminal&&batch.shouldNotifyCompletion&&autoSyncForegroundLifecycle.appInBackground",
+            condition
+        )
+        assertFalse(
+            "the batch-completion notification guard must not negate " +
+                "autoSyncForegroundLifecycle.appInBackground",
+            Regex("""!\s*autoSyncForegroundLifecycle\s*\.\s*appInBackground\b""").containsMatchIn(observer)
+        )
+    }
+
+    @Test
+    fun theCoordinatorStaysALazySingleton() {
+        val app = strippedAppSource()
+        val lazyDeclarations = Regex(
+            """\b(?:internal\s+|private\s+|public\s+)?val\s+autoSyncCoordinator\s*:\s*AutoSyncCoordinator\s+by\s+lazy\b"""
+        ).findAll(app).toList()
+        assertEquals(
+            "autoSyncCoordinator must stay a `by lazy` singleton so the two deferred callbacks " +
+                "reach the same instance; a getter that builds a new coordinator makes " +
+                "cancelPending() unable to cancel the debounce job onAppForegrounded() launched; " +
+                "lazy declarations: " + lazyDeclarations.joinToString { it.value },
+            1,
+            lazyDeclarations.size
+        )
+    }
 }

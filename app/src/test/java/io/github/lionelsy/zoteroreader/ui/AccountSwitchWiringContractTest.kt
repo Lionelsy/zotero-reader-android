@@ -1281,4 +1281,34 @@ class AccountSwitchWiringContractTest {
         assertFalse(failureEvents.contains("capture"))
         assertFalse(failureEvents.contains("encode"))
     }
+
+    @Test
+    fun aRunningSyncOutranksAConfirmedSwitchAtTheImportGate() {
+        val switching = ZoteroKeyValidationUiState.Validating("Switching", accountSwitch = true)
+        // The gate keeps its baseline priority: clearing, then a running sync, then the Key
+        // states. A confirmed switch only names which Key state is blocking; it must not be
+        // reported ahead of a sync that is already running.
+        assertEquals(
+            "a running sync keeps the sync message while a confirmed switch is also running",
+            strings[R.string.viewmodel_config_import_blocked_sync],
+            ConfigImportGate.blockReason(
+                isClearing = false,
+                syncRunning = true,
+                keyValidation = switching,
+                oneDriveSignInPending = false,
+                strings = strings
+            )
+        )
+        assertEquals(
+            "a pending sign-in does not outrank the running sync next to a confirmed switch",
+            strings[R.string.viewmodel_config_import_blocked_sync],
+            ConfigImportGate.blockReason(
+                isClearing = false,
+                syncRunning = true,
+                keyValidation = switching,
+                oneDriveSignInPending = true,
+                strings = strings
+            )
+        )
+    }
 }
