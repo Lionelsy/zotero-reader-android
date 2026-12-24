@@ -6024,6 +6024,13 @@ class ZoteroSyncRepositoryTest {
         /** When set, the next library clear fails at its first statement, like a full disk. */
         var failNextClearWith: Throwable? = null
 
+        /**
+         * One-shot failure thrown at the start of [persistSyncBatchAndMaintainDerivedState],
+         * before the batch is recorded or written; consumed on first use. Default null keeps
+         * every existing test's behavior unchanged.
+         */
+        var failNextPersistWith: Throwable? = null
+
         /** Simulates cancellation right after a batch transaction commits, before callers resume. */
         var cancelAfterPersistCommit: Boolean = false
 
@@ -6644,6 +6651,10 @@ class ZoteroSyncRepositoryTest {
             annotations: List<AnnotationEntity>,
             maintainFts: Boolean
         ): List<String> {
+            failNextPersistWith?.let { failure ->
+                failNextPersistWith = null
+                throw failure
+            }
             persistedItemKeyBatches.add(items.map { it.key })
             callLog.add("persist")
             val invalidatedPaths = super.persistSyncBatchAndMaintainDerivedState(
