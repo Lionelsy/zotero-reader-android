@@ -253,17 +253,23 @@ internal fun <T> readBoundedChars(
     }
 }
 
+// Mirrors OkHttp 4.12's Util.UNICODE_BOMS exactly, including its literal UTF-32 constants
+// (0000ffff / ffff0000 rather than the standard 0000feff / fffe0000) and its option order:
+// UTF-8, UTF-16BE, UTF-16LE, UTF-32BE, UTF-32LE. ResponseBody.string() consumes whichever entry
+// this list matches, so mirroring it byte-for-byte preserves decoding parity (a standard
+// UTF-32BE BOM matches nothing and a standard UTF-32LE BOM is consumed as UTF-16LE).
 private val BOM_UTF8 = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
 private val BOM_UTF16_BE = byteArrayOf(0xFE.toByte(), 0xFF.toByte())
 private val BOM_UTF16_LE = byteArrayOf(0xFF.toByte(), 0xFE.toByte())
-private val BOM_UTF32_BE = byteArrayOf(0x00, 0x00, 0xFE.toByte(), 0xFF.toByte())
-private val BOM_UTF32_LE = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x00)
+private val BOM_UTF32_BE = byteArrayOf(0x00, 0x00, 0xFF.toByte(), 0xFF.toByte())
+private val BOM_UTF32_LE = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0x00, 0x00)
 
 private class BomMatch(val charset: Charset, val length: Int)
 
 /**
- * Mirrors OkHttp's `Util.readBomAsCharset` + `source.select(UNICODE_BOMS)`: a leading UTF-8/16/32
- * byte-order mark is consumed and selects the matching charset, exactly like `ResponseBody.string()`.
+ * Mirrors OkHttp 4.12's `Util.readBomAsCharset` + `source.select(UNICODE_BOMS)`: a leading BOM
+ * from OkHttp's option table is consumed and selects the matching charset, exactly like
+ * `ResponseBody.string()`.
  */
 private fun matchBom(prefix: ByteArray, prefixLength: Int, defaultCharset: Charset): BomMatch {
     fun matches(candidate: ByteArray): Boolean {
@@ -275,10 +281,10 @@ private fun matchBom(prefix: ByteArray, prefixLength: Int, defaultCharset: Chars
     }
     return when {
         matches(BOM_UTF8) -> BomMatch(Charsets.UTF_8, BOM_UTF8.size)
-        matches(BOM_UTF32_BE) -> BomMatch(Charsets.UTF_32BE, BOM_UTF32_BE.size)
-        matches(BOM_UTF32_LE) -> BomMatch(Charsets.UTF_32LE, BOM_UTF32_LE.size)
         matches(BOM_UTF16_BE) -> BomMatch(Charsets.UTF_16BE, BOM_UTF16_BE.size)
         matches(BOM_UTF16_LE) -> BomMatch(Charsets.UTF_16LE, BOM_UTF16_LE.size)
+        matches(BOM_UTF32_BE) -> BomMatch(Charsets.UTF_32BE, BOM_UTF32_BE.size)
+        matches(BOM_UTF32_LE) -> BomMatch(Charsets.UTF_32LE, BOM_UTF32_LE.size)
         else -> BomMatch(defaultCharset, 0)
     }
 }

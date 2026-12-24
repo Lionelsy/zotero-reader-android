@@ -12,7 +12,6 @@ import io.github.lionelsy.zoteroreader.domain.NoteImageUnavailableReason
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assume
 import org.junit.Test
 import java.security.MessageDigest
 import java.util.Base64
@@ -22,10 +21,15 @@ import java.util.concurrent.atomic.AtomicReference
 
 // Final Wave 2b budgets calibrated on JDK 17.0.21.1 OpenJDK 64-Bit Server VM (HotSpot, compact strings on).
 // Budgets satisfy max(fixed, fixed*1.35) < budget < min(baseline, trimRevert, encodeRevert)*0.9:
-// normal: fixed=2,885,872 trimRevert=8,535,392 encodeRevert=5,648,064 baseline=15,115,752 -> 4,500,000.
-// notice (English copy, ASCII): fixed=2,890,296 trimRevert=8,540,232 encodeRevert=5,652,488 baseline=17,916,104 -> 4,500,000.
+// normal (ASCII output; zh strings produce an ASCII document): fixed=2,885,872 trimRevert=8,535,392 encodeRevert=5,648,064 baseline=15,115,752 -> 4,500,000.
+// notice (English copy, ASCII output): fixed=2,890,296 trimRevert=8,540,232 encodeRevert=5,652,488 baseline=17,916,104 -> 4,500,000.
+// notice (Chinese copy, UTF-16 output): fixed=8,511,456 trimRevert=25,379,664 encodeRevert=11,273,648 baseline=44,521,944.
+// The UTF-16 row has no non-empty 1.35/0.9 interval (fixed*1.35=11,490,466 > encodeRevert*0.9=10,146,283),
+// so it uses a separate upper bound chosen above fixed*1.35 and below trimRevert/baseline*0.9:
+// 12,000,000 kills baseline and trimRevert; encodeRevert is killed by the ASCII rows above.
 private const val RENDER_ALLOCATION_BUDGET_BYTES: Long = 4_500_000L
 private const val NOTICE_RENDER_ALLOCATION_BUDGET_BYTES: Long = 4_500_000L
+private const val ZH_NOTICE_RENDER_ALLOCATION_BUDGET_BYTES: Long = 12_000_000L
 
 private val GOLDEN_SHA256: Map<String, String> = linkedMapOf(
     "01_plain_zh_locale_cn" to "f9191e58607a73c15531f470f776bf9cceec06c6973d46472c5f01f49511a547",
@@ -66,10 +70,11 @@ private val GOLDEN_SHA256: Map<String, String> = linkedMapOf(
 /**
  * Wave 2a baseline red + characterization tests for the editorial note renderer (P1-5).
  *
- * The two allocation tests fail on the baseline `bccf882` renderer with the calibrated budgets: the
- * baseline copies the whole editorial document through whole-string replace/trimIndent steps and
- * encodes each inlined image into a full data URI string. The golden tests capture the exact bytes
- * the baseline emits for the documented corpus so the memory work can be proven byte-identical.
+ * The three allocation tests (ASCII normal, ASCII notice, Chinese UTF-16 notice) fail on the
+ * baseline `bccf882` renderer with the calibrated budgets: the baseline copies the whole
+ * editorial document through whole-string replace/trimIndent steps and encodes each inlined
+ * image into a full data URI string. The golden tests capture the exact bytes the baseline emits
+ * for the documented corpus so the memory work can be proven byte-identical.
  */
 class NoteEditorialBaselineMemoryTest {
 
@@ -575,7 +580,7 @@ class NoteEditorialBaselineMemoryTest {
 
     private data class RenderMeasurement(
         val html: String,
-        val allocated: Long?
+        val allocated: Long
     )
 
     private fun largeKeyedImages(): Map<String, NoteImageLocalResult> {
@@ -632,9 +637,36 @@ class NoteEditorialBaselineMemoryTest {
                 )
             }
         }
-    } catch (_: Throwable) {
+    } catch (_: Exception) {
         null
     }
+
+    /** Diagnostic environment snapshot for the fail-closed allocation measurement path. */
+    private fun threadAllocationAvailability(): String = try {
+        val factory = Class.forName("java.lang.management.ManagementFactory")
+        val comSunMx = Class.forName("com.sun.management.ThreadMXBean")
+        val bean = factory.getMethod("getThreadMXBean").invoke(null)
+        if (bean == null) {
+            "bean=null"
+        } else if (!comSunMx.isInstance(bean)) {
+            "bean=${bean.javaClass.name}"
+        } else {
+            val supported = comSunMx.getMethod("isThreadAllocatedMemorySupported").invoke(bean)
+            val enabled = comSunMx.getMethod("isThreadAllocatedMemoryEnabled").invoke(bean)
+            "isThreadAllocatedMemorySupported=$supported, isThreadAllocatedMemoryEnabled=$enabled"
+        }
+    } catch (e: Exception) {
+        "probe=${e.javaClass.simpleName}"
+    }
+
+    private fun threadAllocationUnavailableMessage(): String =
+        "HotSpot ThreadMXBean thread allocation required for allocation budget tests but unavailable " +
+            "(java.vm.name=${System.getProperty("java.vm.name")}, " +
+            "java.version=${System.getProperty("java.version")}, " +
+            "java.vm.version=${System.getProperty("java.vm.version")}, " +
+            "${threadAllocationAvailability()}); failing explicitly instead of skipping, as required by " +
+            "the allocation-guard contract (alternative structural tests still run, but the whole-document " +
+            "trim/template rollbacks have no behavioral red test on this JVM)"
 
     private fun measureRender(
         rawHtml: String,
@@ -651,7 +683,7 @@ class NoteEditorialBaselineMemoryTest {
             inlineImages = images
         )
         val mx = hostThreadAllocation()
-            ?: return RenderMeasurement(renderOnce(), null)
+            ?: throw AssertionError(threadAllocationUnavailableMessage())
         val failure = AtomicReference<Throwable?>()
         val htmlRef = AtomicReference<String>()
         val allocatedRef = AtomicLong(Long.MIN_VALUE)
@@ -692,15 +724,10 @@ class NoteEditorialBaselineMemoryTest {
 
     @Test
     fun largeKeyedRenderStaysWithinAllocationBudget() {
-        Assume.assumeTrue(
-            "HotSpot ThreadMXBean thread allocation required",
-            hostThreadAllocation() != null
-        )
         val images = largeKeyedImages()
         val rawHtml = largeKeyedRawHtml(withStoredNotice = false)
         val result = measureRender(rawHtml, images)
         val allocated = result.allocated
-            ?: throw AssertionError("thread allocation measurement unavailable")
         val html = result.html
         assertEquals("data:image/png;base64, occurrence count", 4, occurrences(html, "data:image/png;base64,"))
         assertTrue(
@@ -712,17 +739,13 @@ class NoteEditorialBaselineMemoryTest {
 
     @Test
     fun largeKeyedRenderWithStoredNoticeStaysWithinAllocationBudget() {
-        Assume.assumeTrue(
-            "HotSpot ThreadMXBean thread allocation required",
-            hostThreadAllocation() != null
-        )
         val images = largeKeyedImages()
         val rawHtml = largeKeyedRawHtml(withStoredNotice = true)
         // ASCII notice copy keeps the measured allocation about the renderer's copies (the fused
         // localising sink vs whole-string replace), not JDK compact-string UTF-16 inflation.
+        // The default Chinese copy has its own upper bound in the test below.
         val result = measureRender(rawHtml, images, enStrings)
         val allocated = result.allocated
-            ?: throw AssertionError("thread allocation measurement unavailable")
         val html = result.html
         assertTrue(
             html.contains(escapeHtml(enStrings[R.string.reader_note_oversized_inline_images_notice]))
@@ -731,6 +754,26 @@ class NoteEditorialBaselineMemoryTest {
         assertTrue(
             "allocated=$allocated budget=$NOTICE_RENDER_ALLOCATION_BUDGET_BYTES htmlLen=${html.length}",
             allocated <= NOTICE_RENDER_ALLOCATION_BUDGET_BYTES
+        )
+        assertTrue(html.contains("hello"))
+    }
+
+    @Test
+    fun largeKeyedRenderWithChineseStoredNoticeStaysWithinZhAllocationBudget() {
+        val images = largeKeyedImages()
+        val rawHtml = largeKeyedRawHtml(withStoredNotice = true)
+        // Default Chinese notice copy switches the pre-sized builder to UTF-16; this row bounds
+        // that path separately with the calibrated budget and kills baseline / trimIndent rollback.
+        val result = measureRender(rawHtml, images, zhStrings)
+        val allocated = result.allocated
+        val html = result.html
+        assertTrue(
+            html.contains(escapeHtml(zhStrings[R.string.reader_note_oversized_inline_images_notice]))
+        )
+        assertEquals("data:image/png;base64, occurrence count", 4, occurrences(html, "data:image/png;base64,"))
+        assertTrue(
+            "allocated=$allocated budget=$ZH_NOTICE_RENDER_ALLOCATION_BUDGET_BYTES htmlLen=${html.length}",
+            allocated <= ZH_NOTICE_RENDER_ALLOCATION_BUDGET_BYTES
         )
         assertTrue(html.contains("hello"))
     }

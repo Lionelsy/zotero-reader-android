@@ -186,6 +186,49 @@ class ZoteroItemVersionsDeletedStreamingTest {
     }
 
     @Test
+    fun parseItemVersionsStreaming_repeatedRawKeysWithTrimCollisionsMatchLegacy() {
+        val cases = listOf(
+            """{"K1":1," K1 ":2,"K1":3}""",
+            """{" K1 ":1,"K1":2," K1 ":3}""",
+            """{"K1":1," K1 ":2,"\u004b1":3}""",
+            """{"K1":1," K1 ":2,"K1":3," K1 ":4}""",
+            """{"K1":1,"K1":2," K1 ":3}""",
+            """{" K1 ":1,"K1":2,"K1":3}""",
+            """{" K1 ":1,"K1 ":2,"K1":3," K1 ":4}""",
+            """{" K1 ":1,"K1 ":2,"K1":3," K1 ":4,"K1 ":5}""",
+            """{" K1 ":1,"K2":2,"K1":3," K2 ":4,"K1 ":5}""",
+            """{"K1":1," K1 ":2,"\u004b1":3,"k1":4," K1":5}"""
+        )
+        for (json in cases) {
+            val legacy = ZoteroJsonParser.parseItemVersions(json)
+            for (threshold in listOf(0, json.length - 1)) {
+                val streamed = parseItemVersionsStreaming(StringReader(json), threshold)
+                assertEquals("keys $json threshold=$threshold", legacy.keys.toList(), streamed.keys.toList())
+                assertEquals("entries $json threshold=$threshold", legacy.entries.toList(), streamed.entries.toList())
+            }
+        }
+        // The earliest raw key K1 reappears last with 3; the legacy JsonObject folds K1 last-wins
+        // to 3 but iterates raw keys in first-occurrence order K1, " K1 ", so " K1 " (2) wins.
+        assertEquals(2L, parseItemVersionsStreaming(StringReader("""{"K1":1," K1 ":2,"K1":3}"""), 0)["K1"])
+        assertEquals(2L, parseItemVersionsStreaming(StringReader("""{" K1 ":1,"K1":2," K1 ":3}"""), 0)["K1"])
+        // Escaped raw keys decode to the same raw key; the lowercase "k1" is a distinct trimmed key.
+        val mixedCase = parseItemVersionsStreaming(
+            StringReader("""{"K1":1," K1 ":2,"\u004b1":3,"k1":4," K1 ":5}"""),
+            0
+        )
+        assertEquals(5L, mixedCase["K1"])
+        assertEquals(4L, mixedCase["k1"])
+        assertEquals(4L, parseItemVersionsStreaming(StringReader("""{"K1":1," K1 ":2,"K1":3," K1 ":4}"""), 0)["K1"])
+        assertEquals(3L, parseItemVersionsStreaming(StringReader("""{" K1 ":1,"K1 ":2,"K1":3," K1 ":4}"""), 0)["K1"])
+        val ordered = parseItemVersionsStreaming(
+            StringReader("""{" K1 ":1,"K2":2,"K1":3," K2 ":4,"K1 ":5}"""),
+            0
+        )
+        assertEquals(listOf("K1", "K2"), ordered.keys.toList())
+        assertEquals(listOf(5L, 4L), ordered.values.toList())
+    }
+
+    @Test
     fun parseItemVersionsStreaming_valueTypesMapToStringNumberBoolNullNested() {
         val json = """
             {
@@ -271,6 +314,24 @@ class ZoteroItemVersionsDeletedStreamingTest {
             parseItemVersionsStreaming(StringReader("{\"K\":1} trailing"), 0)
         }
         assertEquals("trailing characters after root value", trailingError.message)
+    }
+
+    @Test
+    fun parseItemVersionsStreaming_rootObjectCountsTowardNestingDepth() {
+        fun nestedObjects(count: Int): String =
+            "{\"K\":" + "{\"a\":".repeat(count) + "0" + "}".repeat(count) + "}"
+        fun nestedArrays(count: Int): String =
+            "{\"K\":" + "[".repeat(count) + "0" + "]".repeat(count) + "}"
+        // The root object is depth 1, so 127 nested containers reach 128 and are accepted.
+        for (json in listOf(nestedObjects(127), nestedArrays(127))) {
+            assertEquals(0L, parseItemVersionsStreaming(StringReader(json), 0)["K"])
+        }
+        for (json in listOf(nestedObjects(128), nestedArrays(128))) {
+            val error = assertThrows(SerializationException::class.java) {
+                parseItemVersionsStreaming(StringReader(json), 0)
+            }
+            assertEquals("nesting too deep", error.message)
+        }
     }
 
     @Test
@@ -519,6 +580,32 @@ class ZoteroItemVersionsDeletedStreamingTest {
             parseDeletedStreaming(StringReader("[] trailing"), 0)
         }
         assertEquals("trailing characters after root value", nonObjectTrailing.message)
+    }
+
+    @Test
+    fun parseDeletedStreaming_rootObjectAndKnownArrayCountTowardNestingDepth() {
+        fun nestedObjectsValue(field: String, count: Int): String =
+            "{\"$field\":" + "{\"a\":".repeat(count) + "0" + "}".repeat(count) + "}"
+        fun nestedArrayElement(open: String, close: String, count: Int): String =
+            "{\"items\":[" + open.repeat(count) + "0" + close.repeat(count) + "]}"
+        // Unknown and known non-array fields: root object depth 1 + 127 nested = 128 accepted.
+        for (field in listOf("unknown", "items")) {
+            val accepted = parseDeletedStreaming(StringReader(nestedObjectsValue(field, 127)), 0)
+            assertTrue(accepted.items.isEmpty())
+            val rejected = assertThrows(SerializationException::class.java) {
+                parseDeletedStreaming(StringReader(nestedObjectsValue(field, 128)), 0)
+            }
+            assertEquals("nesting too deep", rejected.message)
+        }
+        // Known array field: root object 1 + array 2 + 126 nested elements = 128 accepted.
+        for ((open, close) in listOf("{\"a\":" to "}", "[" to "]")) {
+            val accepted = parseDeletedStreaming(StringReader(nestedArrayElement(open, close, 126)), 0)
+            assertTrue(accepted.items.isEmpty())
+            val rejected = assertThrows(SerializationException::class.java) {
+                parseDeletedStreaming(StringReader(nestedArrayElement(open, close, 127)), 0)
+            }
+            assertEquals("nesting too deep", rejected.message)
+        }
     }
 
     @Test

@@ -1043,7 +1043,7 @@ internal class ZoteroItemsBatchScanner(
         appendRaw('"')
         if (readNext() != '"'.code) fail()
 
-        val rawBuilder = StringBuilder(1024)
+        var rawBuilder: StringBuilder? = StringBuilder(1024)
         var decodedBytes = 0
         var pendingHigh = false
         var capture: NoteStreamCapture? = null
@@ -1091,16 +1091,18 @@ internal class ZoteroItemsBatchScanner(
             }
             pendingHigh = decoded.isHighSurrogate()
             if (!oversized) {
-                rawBuilder.append(decoded)
+                rawBuilder!!.append(decoded)
                 decodedBytes += bytes
                 if (decodedBytes > ZoteroJsonParser.MAX_STORED_NOTE_HTML_UTF8_BYTES) {
                     oversized = true
-                    elementRaw.setLength(noteRawStart)
-                    elementRaw.append("\"\"")
+                    // Rebind elementRaw to a small builder so the oversized note's multi-MB char
+                    // buffer becomes unreachable instead of staying retained for the rest of the scan.
+                    elementRaw = StringBuilder(noteRawStart + 2).append(elementRaw, 0, noteRawStart).append("\"\"")
                     val newCapture = NoteStreamCapture()
                     val newStripper = StreamingBase64Stripper(newCapture)
-                    newStripper.feedAll(rawBuilder)
-                    rawBuilder.setLength(0)
+                    newStripper.feedAll(rawBuilder!!)
+                    // Release the decoded prefix builder as soon as the stripper consumed it.
+                    rawBuilder = null
                     capture = newCapture
                     stripper = newStripper
                     oversizedNoteCount++
@@ -1159,18 +1161,76 @@ private val KNOWN_DELETED_FIELDS: Set<String> = setOf("collections", "items", "s
 private fun legacyVersionLongOrNull(token: String): Long =
     JsonPrimitive(token).longOrNull ?: token.trim().toLongOrNull() ?: 0L
 
-private fun readVersionValue(cursor: FlatJsonCursor): Long = when (cursor.peek()) {
+private fun readVersionValue(cursor: FlatJsonCursor, rootDepth: Int): Long = when (cursor.peek()) {
     '"'.code -> legacyVersionLongOrNull(cursor.readStringToken())
     '{'.code, '['.code -> {
-        cursor.skipValue(depth = 0)
+        cursor.skipValue(depth = rootDepth)
         0L
     }
     else -> legacyVersionLongOrNull(cursor.readLiteralOrNumberToken())
 }
 
 /**
- * Streaming counterpart of [ZoteroJsonParser.parseItemVersions] returning a `LinkedHashMap`
- * (insertion order preserved, last-wins on trimmed duplicate keys).
+ * Collision state for one trimmed versions key that has at least one raw key differing from its
+ * trimmed form. The legacy parser iterates unique raw keys in first-occurrence order (last value
+ * per raw key) and writes `result[rawKey.trim()]`, so the final value is the last value of the raw
+ * key whose first occurrence is latest (ties impossible: first occurrences are unique). Normal
+ * Zotero responses use only canonical raw keys and never allocate this holder.
+ */
+private class VersionKeyCollision(
+    var winnerRawKey: String,
+    var canonicalSeen: Boolean,
+    val nonCanonicalRawKeys: MutableSet<String>
+)
+
+private fun recordVersionEntry(
+    result: LinkedHashMap<String, Long>,
+    collisions: HashMap<String, VersionKeyCollision>,
+    rawKey: String,
+    trimmedKey: String,
+    version: Long
+) {
+    val collision = collisions[trimmedKey]
+    if (collision == null) {
+        if (rawKey == trimmedKey) {
+            // Fast path: a canonical raw key with no collision state yet is the only writer.
+            result[trimmedKey] = version
+        } else {
+            // result already contains this trimmed key iff the canonical raw key appeared earlier.
+            collisions[trimmedKey] = VersionKeyCollision(
+                winnerRawKey = rawKey,
+                canonicalSeen = result.containsKey(trimmedKey),
+                nonCanonicalRawKeys = hashSetOf(rawKey)
+            )
+            result[trimmedKey] = version
+        }
+        return
+    }
+    if (rawKey == trimmedKey) {
+        if (!collision.canonicalSeen) {
+            // The canonical raw key appears for the first time, so its first occurrence is newest.
+            collision.canonicalSeen = true
+            collision.winnerRawKey = rawKey
+            result[trimmedKey] = version
+        } else if (collision.winnerRawKey == rawKey) {
+            result[trimmedKey] = version
+        }
+    } else if (collision.nonCanonicalRawKeys.add(rawKey)) {
+        collision.winnerRawKey = rawKey
+        result[trimmedKey] = version
+    } else if (collision.winnerRawKey == rawKey) {
+        result[trimmedKey] = version
+    }
+}
+
+/**
+ * Streaming counterpart of [ZoteroJsonParser.parseItemVersions] returning a `LinkedHashMap` in
+ * first-seen trimmed-key order. It reproduces the legacy whole-tree semantics exactly, including
+ * non-standard repeated raw keys and raw keys that collide after trimming: the legacy `JsonObject`
+ * iterates raw keys in first-occurrence order with last-value-wins per raw key, then writes
+ * `result[key.trim()]`, so each trimmed key takes the last value of the raw key whose first
+ * occurrence is latest. Canonical duplicate keys take the zero-allocation fast path; collision
+ * state is allocated only when a raw key differs from its trimmed form.
  *
  * Bodies of at most [threshold] characters are delegated to the legacy whole-tree parser
  * unchanged; longer bodies are validated and decoded with [FlatJsonCursor] without building a
@@ -1219,14 +1279,17 @@ internal fun parseItemVersionsStreaming(
             if (cursor.peekIs('}')) {
                 cursor.consume('}')
             } else {
+                val collisions = HashMap<String, VersionKeyCollision>()
                 while (true) {
                     val key = cursor.readStringToken()
                     val trimmedKey = key.trim()
                     cursor.skipWs()
                     cursor.consume(':')
                     cursor.skipWs()
-                    val version = readVersionValue(cursor)
-                    if (trimmedKey.isNotEmpty()) result[trimmedKey] = version
+                    val version = readVersionValue(cursor, rootDepth = 1)
+                    if (trimmedKey.isNotEmpty()) {
+                        recordVersionEntry(result, collisions, key, trimmedKey, version)
+                    }
                     cursor.skipWs()
                     when (cursor.next()) {
                         ','.code -> {
@@ -1316,7 +1379,7 @@ internal fun parseDeletedStreaming(
                                             val v = cursor.readStringToken().trim()
                                             if (v.isNotEmpty()) set.add(v)
                                         }
-                                        '{'.code, '['.code -> cursor.skipValue(depth = 0)
+                                        '{'.code, '['.code -> cursor.skipValue(depth = 2)
                                         else -> {
                                             val token = cursor.readLiteralOrNumberToken()
                                             if (token != "null") {
@@ -1339,11 +1402,11 @@ internal fun parseDeletedStreaming(
                                 cursor.consume(']')
                             }
                         } else {
-                            cursor.skipValue(depth = 0)
+                            cursor.skipValue(depth = 1)
                         }
                         fields[key] = set
                     } else {
-                        cursor.skipValue(depth = 0)
+                        cursor.skipValue(depth = 1)
                     }
                     cursor.skipWs()
                     when (cursor.next()) {

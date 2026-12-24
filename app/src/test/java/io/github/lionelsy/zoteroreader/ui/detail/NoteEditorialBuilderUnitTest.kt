@@ -14,7 +14,6 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.Assume
 import org.junit.Test
 import java.util.Base64
 import java.util.Locale
@@ -631,9 +630,33 @@ class NoteEditorialBuilderUnitTest {
                 )
             }
         }
-    } catch (_: Throwable) {
+    } catch (_: Exception) {
         null
     }
+
+    private fun countingPassAllocationAvailability(): String = try {
+        val factory = Class.forName("java.lang.management.ManagementFactory")
+        val comSunMx = Class.forName("com.sun.management.ThreadMXBean")
+        val bean = factory.getMethod("getThreadMXBean").invoke(null)
+        if (bean == null) {
+            "bean=null"
+        } else if (!comSunMx.isInstance(bean)) {
+            "bean=${bean.javaClass.name}"
+        } else {
+            val supported = comSunMx.getMethod("isThreadAllocatedMemorySupported").invoke(bean)
+            val enabled = comSunMx.getMethod("isThreadAllocatedMemoryEnabled").invoke(bean)
+            "isThreadAllocatedMemorySupported=$supported, isThreadAllocatedMemoryEnabled=$enabled"
+        }
+    } catch (e: Exception) {
+        "probe=${e.javaClass.simpleName}"
+    }
+
+    private fun countingPassAllocationUnavailableMessage(): String =
+        "HotSpot ThreadMXBean thread allocation required for counting-pass allocation test but unavailable " +
+            "(java.vm.name=${System.getProperty("java.vm.name")}, " +
+            "java.version=${System.getProperty("java.version")}, " +
+            "java.vm.version=${System.getProperty("java.vm.version")}, " +
+            "${countingPassAllocationAvailability()}); failing explicitly instead of skipping"
 
     private val legacyOversizedHtml =
         "<p><em>（部分超大内嵌图片已省略以保障移动端稳定显示）</em></p>"
@@ -1074,8 +1097,7 @@ class NoteEditorialBuilderUnitTest {
             val measure = measureEditorialBodyChars(raw, false, enStrings, images, limits)
             assertEquals(expectedChars, measure.chars)
             assertTrue(measure.hasNonWhitespace)
-            Assume.assumeTrue("HotSpot ThreadMXBean thread allocation required", false)
-            return
+            throw AssertionError(countingPassAllocationUnavailableMessage())
         }
         val failure = AtomicReference<Throwable?>()
         val charsRef = AtomicLong(-1L)

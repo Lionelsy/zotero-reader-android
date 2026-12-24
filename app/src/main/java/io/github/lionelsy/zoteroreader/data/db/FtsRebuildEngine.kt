@@ -162,11 +162,17 @@ internal suspend fun collectBoundedFtsNotesText(
             prevRowId = row.rowId
         }
 
+        // Rows are strictly increasing inside the page, so checking the first row against the
+        // request cursor guarantees the whole page advances; an overlapping prefix page (tail
+        // past the cursor but first row at or behind it) is rejected instead of appended twice.
+        val firstParent = page.first().parentItemKey!!
+        val firstRowId = page.first().rowId
+        val advanced = compareSqliteBinary(firstParent, request.afterParentKey) > 0 ||
+            (firstParent == request.afterParentKey && firstRowId > request.afterRowId)
+        if (!advanced) throw IllegalArgumentException("FTS notes page did not advance")
+
         val lastParent = prevParent!!
         val lastRowId = prevRowId
-        val advanced = compareSqliteBinary(lastParent, request.afterParentKey) > 0 ||
-            (lastParent == request.afterParentKey && lastRowId > request.afterRowId)
-        if (!advanced) throw IllegalArgumentException("FTS notes page did not advance")
 
         for (row in page) {
             val parent = row.parentItemKey!!
@@ -274,7 +280,6 @@ internal suspend fun rebuildFtsIndexInPages(
     deleteAllFts()
 
     var afterKey: String? = null
-    var itemPages = 0
     while (true) {
         val page = if (afterKey == null) {
             fetchFirstPage(pageSize)
@@ -283,7 +288,6 @@ internal suspend fun rebuildFtsIndexInPages(
         }
         require(page.size <= pageSize) { "item page exceeds pageSize: ${page.size}" }
         if (page.isEmpty()) break
-        itemPages++
 
         for (i in 1 until page.size) {
             require(compareSqliteBinary(page[i - 1].key, page[i].key) < 0) {

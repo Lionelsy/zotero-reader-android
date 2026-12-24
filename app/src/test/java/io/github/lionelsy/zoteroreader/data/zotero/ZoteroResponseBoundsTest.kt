@@ -1072,6 +1072,79 @@ class ZoteroResponseBoundsTest {
     }
 
     @Test
+    fun utf16AndUtf32BomVariantsMatchResponseBodyString() {
+        val text = "{\"中文\":\"😀\"}"
+        // Standard BOMs plus the literal UTF-32 constants OkHttp 4.12 actually matches.
+        val bomPrefixes = listOf(
+            "utf-16be" to (byteArrayOf(0xFE.toByte(), 0xFF.toByte()) to Charsets.UTF_16BE),
+            "utf-16le" to (byteArrayOf(0xFF.toByte(), 0xFE.toByte()) to Charsets.UTF_16LE),
+            "standard-utf32be" to (
+                byteArrayOf(0x00, 0x00, 0xFE.toByte(), 0xFF.toByte()) to Charsets.UTF_32BE
+            ),
+            "standard-utf32le" to (
+                byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x00) to Charsets.UTF_32LE
+            ),
+            "okhttp-utf32be" to (
+                byteArrayOf(0x00, 0x00, 0xFF.toByte(), 0xFF.toByte()) to Charsets.UTF_32BE
+            ),
+            "okhttp-utf32le" to (
+                byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0x00, 0x00) to Charsets.UTF_32LE
+            )
+        )
+        val payloads = bomPrefixes.map { (name, bomAndCharset) ->
+            val (bom, charset) = bomAndCharset
+            name to (bom + text.toByteArray(charset))
+        }
+        val truncatedBoms = listOf(
+            "utf-16be-bom-only" to byteArrayOf(0xFE.toByte(), 0xFF.toByte()),
+            "utf-16le-bom-only" to byteArrayOf(0xFF.toByte(), 0xFE.toByte()),
+            "utf-32be-bom-only" to byteArrayOf(0x00, 0x00, 0xFE.toByte(), 0xFF.toByte()),
+            "utf-32le-bom-only" to byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x00),
+            "partial-utf16le" to byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00),
+            "partial-utf16be" to byteArrayOf(0xFE.toByte())
+        )
+        val utf8ContentType = "application/json; charset=utf-8".toMediaType()
+        val utf16leContentType = "application/json; charset=utf-16le".toMediaType()
+        for ((name, bytes) in payloads + truncatedBoms) {
+            for (contentType in listOf(utf8ContentType, utf16leContentType)) {
+                val expected = bodyOf(bytes, contentType).use { it.string() }
+                assertEquals(
+                    "readBoundedText $name with Content-Type $contentType",
+                    expected,
+                    bodyOf(bytes, contentType).use { body ->
+                        readBoundedText(body, bytes.size.toLong() + 16L, "item_versions")
+                    }
+                )
+                assertEquals(
+                    "readBoundedChars $name with Content-Type $contentType",
+                    expected,
+                    bodyOf(bytes, contentType).use { body ->
+                        readBoundedChars(
+                            body,
+                            bytes.size.toLong() + 16L,
+                            "item_versions"
+                        ) { reader -> reader.readText() }
+                    }
+                )
+            }
+        }
+        val utf32le = payloads.first { it.first == "okhttp-utf32le" }.second
+        val expectedUtf32le = bodyOf(utf32le, utf8ContentType).use { it.string() }
+        assertFalse("matching UTF-32LE BOM is stripped like ResponseBody.string()", expectedUtf32le.startsWith("\uFEFF"))
+        assertTrue(expectedUtf32le.startsWith("{\"中文\""))
+        val standardUtf32be = payloads.first { it.first == "standard-utf32be" }.second
+        val expectedStandardUtf32be = bodyOf(standardUtf32be, utf8ContentType).use { it.string() }
+        assertEquals(
+            "standard UTF-32BE BOM fallback to the Content-Type charset matches ResponseBody.string()",
+            expectedStandardUtf32be,
+            bodyOf(standardUtf32be, utf8ContentType).use { body ->
+                readBoundedText(body, standardUtf32be.size.toLong() + 16L, "item_versions")
+            }
+        )
+        assertFalse(expectedStandardUtf32be.startsWith("{\"中文\""))
+    }
+
+    @Test
     fun responseBodyAlwaysClosed_onAllPaths() {
         val success = TrackedBody("small".toByteArray())
         assertEquals("small", success.use { readBoundedText(it, 1024L, "key_info") })

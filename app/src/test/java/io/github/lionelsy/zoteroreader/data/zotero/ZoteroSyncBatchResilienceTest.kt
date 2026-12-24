@@ -2441,6 +2441,9 @@ class ZoteroSyncBatchResilienceTest {
                 val outcome = result.getOrThrow()
                 assertEquals(1, outcome.pendingParseCount)
                 assertEquals(0, outcome.skippedParseCount)
+                assertEquals("completing right-half checkpoint is reported", 9L, outcome.toVersion)
+                assertEquals("clean left checkpoint 11 must survive final commit", 11L, harness.dao.getSyncState()?.libraryVersion)
+                assertEquals("baseline records the highest applied item version", 13L, harness.prefs.parseFailureAppliedThroughVersion)
                 assertEquals(4, harness.dao.items.size)
                 val counts = harness.prefs.parseFailureCounts
                 assertEquals("only the top-level chunk key may be written", setOf("__unidentified_K0_K3"), counts.keys)
@@ -2962,6 +2965,7 @@ class ZoteroSyncBatchResilienceTest {
                 assertEquals("completing right-half checkpoint is reported", 24L, outcome.toVersion)
                 assertEquals("clean left checkpoint 25 must survive final commit", 25L, harness.dao.getSyncState()?.libraryVersion)
                 assertEquals(mapOf(topKey to 1), harness.prefs.parseFailureCounts)
+                assertEquals(26L, harness.prefs.parseFailureAppliedThroughVersion)
                 assertEquals(setOf("K0", "K1"), harness.dao.items.keys)
                 assertEquals(
                     listOf(keys, listOf("K0"), listOf("K1")),
@@ -2984,11 +2988,378 @@ class ZoteroSyncBatchResilienceTest {
             assertEquals(0, healed.skippedParseCount)
             assertEquals(26L, healed.toVersion)
             assertEquals(26L, harness.dao.getSyncState()?.libraryVersion)
+            assertEquals(
+                "a successful run must prune the synthetic key left behind by the drifted chunk boundary",
+                emptyMap<String, Int>(),
+                harness.prefs.parseFailureCounts
+            )
+            assertEquals(0L, harness.prefs.parseFailureAppliedThroughVersion)
         } finally {
             harness.close()
             SafeCrashRecorder.clearRecentNonFatalsForTest()
         }
     }
+
+    @Test
+    fun splitCleanLeftUnidentifiedRightDriftPrunesStaleKeyAndHealsOnFourthRun() = runBlocking {
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        val keys = listOf("K0", "K1", "K2", "K3")
+        val versionOf = mapOf("K0" to 10L, "K1" to 11L, "K2" to 12L, "K3" to 13L)
+        val initialTopKey = "__unidentified_K0_K3"
+        val driftedTopKey = "__unidentified_K2_K3"
+        val failRoot = java.util.concurrent.atomic.AtomicBoolean(true)
+        val unidentifiedRight = java.util.concurrent.atomic.AtomicBoolean(true)
+        val harness = SyncTestHarness()
+        try {
+            harness.setUpCredentials()
+            harness.server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    nonItemResponse(request, 13, versionOf)?.let { return it }
+                    val url = request.requestUrl
+                    if (url?.encodedPath?.endsWith("/items") == true) {
+                        val requested = itemBatchKeys(request)
+                        val body = when (requested) {
+                            listOf("K0", "K1") -> batchBody(listOf("K0" to 10, "K1" to 11))
+                            listOf("K2", "K3") -> if (unidentifiedRight.get()) {
+                                "[{}]"
+                            } else {
+                                batchBody(listOf("K2" to 12, "K3" to 13))
+                            }
+                            else -> batchBody(requested.map { it to versionOf.getValue(it).toInt() })
+                        }
+                        return jsonResponse(13, body)
+                    }
+                    return MockResponse().setResponseCode(400).setBody("unexpected request")
+                }
+            }
+            suspend fun runRound(): Pair<Result<SyncOutcome>, OomOnRequestInterceptor> {
+                val log = OomOnRequestInterceptor { false }
+                val repo = harness.newRepository(client = clientWith(log))
+                installParser(repo) { text ->
+                    if (failRoot.get() && text.contains("\"key\":\"K0\"") && text.contains("\"key\":\"K3\"")) {
+                        ResponseTooLargeException(1L, 2L, "items_batch")
+                    } else {
+                        null
+                    }
+                }
+                val result = withTimeout(5_000L) { repo.syncLibraryWithResult(false) }
+                resetParser(repo)
+                return result to log
+            }
+
+            val (first, log1) = runRound()
+            assertTrue("round 1 must succeed: ${first.exceptionOrNull()}", first.isSuccess)
+            val outcome1 = first.getOrThrow()
+            assertEquals(1, outcome1.pendingParseCount)
+            assertEquals(0, outcome1.skippedParseCount)
+            assertEquals(9L, outcome1.toVersion)
+            assertEquals(11L, harness.dao.getSyncState()?.libraryVersion)
+            assertEquals(mapOf(initialTopKey to 1), harness.prefs.parseFailureCounts)
+            assertEquals(11L, harness.prefs.parseFailureAppliedThroughVersion)
+            assertEquals(listOf(keys, listOf("K0", "K1"), listOf("K2", "K3")), log1.itemKeyRequests)
+
+            val (second, log2) = runRound()
+            assertTrue("round 2 must succeed: ${second.exceptionOrNull()}", second.isSuccess)
+            val outcome2 = second.getOrThrow()
+            assertEquals("round 2 refetches only the right half (since=11)", listOf(listOf("K2", "K3")), log2.itemKeyRequests)
+            assertEquals(1, outcome2.pendingParseCount)
+            assertEquals(0, outcome2.skippedParseCount)
+            assertEquals(11L, outcome2.toVersion)
+            assertEquals(11L, harness.dao.getSyncState()?.libraryVersion)
+            assertEquals(
+                "drifted chunk key starts at 1 and the old synthetic key is pruned",
+                mapOf(driftedTopKey to 1),
+                harness.prefs.parseFailureCounts
+            )
+            assertEquals(11L, harness.prefs.parseFailureAppliedThroughVersion)
+
+            val (third, log3) = runRound()
+            assertTrue("round 3 must succeed: ${third.exceptionOrNull()}", third.isSuccess)
+            val outcome3 = third.getOrThrow()
+            assertEquals(listOf(listOf("K2", "K3")), log3.itemKeyRequests)
+            assertEquals(1, outcome3.pendingParseCount)
+            assertEquals(11L, outcome3.toVersion)
+            assertEquals("attempts accumulate on the drifted key", mapOf(driftedTopKey to 2), harness.prefs.parseFailureCounts)
+            assertEquals(11L, harness.prefs.parseFailureAppliedThroughVersion)
+
+            unidentifiedRight.set(false)
+            failRoot.set(false)
+            val (fourth, log4) = runRound()
+            assertTrue("round 4 healing must succeed: ${fourth.exceptionOrNull()}", fourth.isSuccess)
+            val outcome4 = fourth.getOrThrow()
+            assertEquals(listOf(listOf("K2", "K3")), log4.itemKeyRequests)
+            assertEquals(0, outcome4.pendingParseCount)
+            assertEquals(0, outcome4.skippedParseCount)
+            assertEquals(13L, outcome4.toVersion)
+            assertEquals(13L, harness.dao.getSyncState()?.libraryVersion)
+            assertEquals("healed run prunes the drifted key", emptyMap<String, Int>(), harness.prefs.parseFailureCounts)
+            assertEquals(0L, harness.prefs.parseFailureAppliedThroughVersion)
+            assertEquals(setOf("K0", "K1", "K2", "K3"), harness.dao.items.keys)
+        } finally {
+            harness.close()
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun splitCleanLeftUnidentifiedRightDriftQuarantinesOnFourthRunAndPrunesAfterwards() = runBlocking {
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        val keys = listOf("K0", "K1", "K2", "K3")
+        val versionOf = mapOf("K0" to 10L, "K1" to 11L, "K2" to 12L, "K3" to 13L)
+        val initialTopKey = "__unidentified_K0_K3"
+        val driftedTopKey = "__unidentified_K2_K3"
+        val failRoot = java.util.concurrent.atomic.AtomicBoolean(true)
+        val harness = SyncTestHarness()
+        try {
+            harness.setUpCredentials()
+            harness.server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    nonItemResponse(request, 13, versionOf)?.let { return it }
+                    val url = request.requestUrl
+                    if (url?.encodedPath?.endsWith("/items") == true) {
+                        val requested = itemBatchKeys(request)
+                        val body = when (requested) {
+                            listOf("K0", "K1") -> batchBody(listOf("K0" to 10, "K1" to 11))
+                            listOf("K2", "K3") -> "[{}]"
+                            else -> batchBody(requested.map { it to versionOf.getValue(it).toInt() })
+                        }
+                        return jsonResponse(13, body)
+                    }
+                    return MockResponse().setResponseCode(400).setBody("unexpected request")
+                }
+            }
+            suspend fun runRound(log: OomOnRequestInterceptor): SyncOutcome {
+                val repo = harness.newRepository(client = clientWith(log))
+                installParser(repo) { text ->
+                    if (failRoot.get() && text.contains("\"key\":\"K0\"") && text.contains("\"key\":\"K3\"")) {
+                        ResponseTooLargeException(1L, 2L, "items_batch")
+                    } else {
+                        null
+                    }
+                }
+                try {
+                    val result = withTimeout(5_000L) { repo.syncLibraryWithResult(false) }
+                    assertTrue("round must succeed: ${result.exceptionOrNull()}", result.isSuccess)
+                    return result.getOrThrow()
+                } finally {
+                    resetParser(repo)
+                }
+            }
+
+            val log1 = OomOnRequestInterceptor { false }
+            val outcome1 = runRound(log1)
+            assertEquals(1, outcome1.pendingParseCount)
+            assertEquals(mapOf(initialTopKey to 1), harness.prefs.parseFailureCounts)
+            assertEquals(listOf(keys, listOf("K0", "K1"), listOf("K2", "K3")), log1.itemKeyRequests)
+
+            val outcome2 = runRound(OomOnRequestInterceptor { false })
+            assertEquals(1, outcome2.pendingParseCount)
+            assertEquals(mapOf(driftedTopKey to 1), harness.prefs.parseFailureCounts)
+            assertEquals(11L, harness.dao.getSyncState()?.libraryVersion)
+
+            val outcome3 = runRound(OomOnRequestInterceptor { false })
+            assertEquals(1, outcome3.pendingParseCount)
+            assertEquals(mapOf(driftedTopKey to 2), harness.prefs.parseFailureCounts)
+
+            val log4 = OomOnRequestInterceptor { false }
+            val outcome4 = runRound(log4)
+            assertEquals(listOf(listOf("K2", "K3")), log4.itemKeyRequests)
+            assertEquals("third attempt on the drifted key quarantines it", 0, outcome4.pendingParseCount)
+            assertEquals(1, outcome4.skippedParseCount)
+            assertEquals(13L, outcome4.toVersion)
+            assertEquals(13L, harness.dao.getSyncState()?.libraryVersion)
+            assertEquals(mapOf(driftedTopKey to 3), harness.prefs.parseFailureCounts)
+            assertEquals(0L, harness.prefs.parseFailureAppliedThroughVersion)
+
+            // A later successful run has no changed keys (since=13) and prunes the quarantined
+            // synthetic key left outside this run's completed chunk set.
+            val log5 = OomOnRequestInterceptor { false }
+            val outcome5 = runRound(log5)
+            assertTrue(log5.itemKeyRequests.isEmpty())
+            assertEquals(0, outcome5.pendingParseCount)
+            assertEquals(0, outcome5.skippedParseCount)
+            assertEquals(13L, outcome5.toVersion)
+            assertEquals(13L, harness.dao.getSyncState()?.libraryVersion)
+            assertEquals("quarantined stale synthetic key is pruned by a later successful run", emptyMap<String, Int>(), harness.prefs.parseFailureCounts)
+            assertEquals(0L, harness.prefs.parseFailureAppliedThroughVersion)
+        } finally {
+            harness.close()
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun unidentifiedFloorQuarantineClosesPresetPendingKeyAndReplayBaseline() = runBlocking {
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        val keys = listOf("K0", "K1")
+        val versionOf = mapOf("K0" to 9L, "K1" to 15L)
+        val topKey = "__unidentified_K0_K1"
+        val log = OomOnRequestInterceptor { false }
+        val harness = SyncTestHarness()
+        try {
+            harness.setUpCredentials()
+            harness.dao.syncState = SyncStateEntity(libraryVersion = 10L, lastCollectionVersion = 10L)
+            harness.prefs.parseFailureCounts = mapOf(topKey to 1)
+            harness.prefs.parseFailureAppliedThroughVersion = 10L
+            harness.server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    nonItemResponse(request, 15, versionOf)?.let { return it }
+                    val url = request.requestUrl
+                    if (url?.encodedPath?.endsWith("/items") == true) {
+                        val requested = itemBatchKeys(request)
+                        return if (requested == listOf("K1")) {
+                            jsonResponse(15, "[" + minimalItemJson("K1", 15) + ",{}]")
+                        } else {
+                            jsonResponse(15, batchBody(requested.map { it to versionOf.getValue(it).toInt() }))
+                        }
+                    }
+                    return MockResponse().setResponseCode(400).setBody("unexpected request")
+                }
+            }
+            val repo = harness.newRepository(client = clientWith(log))
+            installParser(repo) { text ->
+                if (text.contains("\"key\":\"K0\"") && text.contains("\"key\":\"K1\"")) {
+                    ResponseTooLargeException(1L, 2L, "items_batch")
+                } else {
+                    null
+                }
+            }
+            try {
+                val result = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = true) }
+                assertTrue("forced full split run must succeed: ${result.exceptionOrNull()}", result.isSuccess)
+                val outcome = result.getOrThrow()
+                assertEquals(0, outcome.pendingParseCount)
+                assertEquals(1, outcome.skippedParseCount)
+                assertEquals(15L, outcome.toVersion)
+                assertEquals(15L, harness.dao.getSyncState()?.libraryVersion)
+                assertTrue("floor quarantine must close the preset pending key", harness.prefs.parseFailureCounts.isEmpty())
+                assertEquals("no pending keys means no stale replay baseline", 0L, harness.prefs.parseFailureAppliedThroughVersion)
+                assertEquals(setOf("K0", "K1"), harness.dao.items.keys)
+                assertEquals(listOf(keys, listOf("K0"), listOf("K1")), log.itemKeyRequests)
+            } finally {
+                resetParser(repo)
+            }
+        } finally {
+            harness.close()
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun failedAndCancelledRunsDoNotPruneStaleUnidentifiedKey() = runBlocking {
+        SafeCrashRecorder.clearRecentNonFatalsForTest()
+        val keys = listOf("K0", "K1")
+        val versionOf = mapOf("K0" to 25L, "K1" to 26L)
+        val topKey = "__unidentified_K0_K1"
+        val failFetch = java.util.concurrent.atomic.AtomicBoolean(false)
+        val retryWait = java.util.concurrent.atomic.AtomicBoolean(false)
+        val harness = SyncTestHarness()
+        try {
+            harness.setUpCredentials()
+            harness.server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    nonItemResponse(request, 26, versionOf)?.let { return it }
+                    val url = request.requestUrl
+                    if (url?.encodedPath?.endsWith("/items") == true) {
+                        val requested = itemBatchKeys(request)
+                        if (requested == listOf("K1")) {
+                            if (retryWait.get()) {
+                                return MockResponse().setResponseCode(503)
+                                    .addHeader("Retry-After", "30")
+                                    .setBody("busy")
+                            }
+                            if (failFetch.get()) {
+                                return MockResponse().setResponseCode(500).setBody("boom")
+                            }
+                            return jsonResponse(26, "[" + minimalItemJson("K1", 26) + ",{}]")
+                        }
+                        return if (requested == listOf("K0")) {
+                            jsonResponse(26, "[" + minimalItemJson("K0", 25) + "]")
+                        } else {
+                            jsonResponse(26, batchBody(requested.map { it to versionOf.getValue(it).toInt() }))
+                        }
+                    }
+                    return MockResponse().setResponseCode(400).setBody("unexpected request")
+                }
+            }
+            val log1 = OomOnRequestInterceptor { false }
+            val repo1 = harness.newRepository(client = clientWith(log1))
+            installParser(repo1) { text ->
+                if (text.contains("\"key\":\"K0\"") && text.contains("\"key\":\"K1\"")) {
+                    ResponseTooLargeException(1L, 2L, "items_batch")
+                } else {
+                    null
+                }
+            }
+            try {
+                val first = withTimeout(5_000L) { repo1.syncLibraryWithResult(false) }
+                assertTrue("round 1 must succeed: ${first.exceptionOrNull()}", first.isSuccess)
+                val outcome1 = first.getOrThrow()
+                assertEquals(1, outcome1.pendingParseCount)
+                assertEquals(24L, outcome1.toVersion)
+                assertEquals(25L, harness.dao.getSyncState()?.libraryVersion)
+                assertEquals(mapOf(topKey to 1), harness.prefs.parseFailureCounts)
+                assertEquals(26L, harness.prefs.parseFailureAppliedThroughVersion)
+                assertEquals(listOf(keys, listOf("K0"), listOf("K1")), log1.itemKeyRequests)
+            } finally {
+                resetParser(repo1)
+            }
+
+            failFetch.set(true)
+            val log2 = OomOnRequestInterceptor { false }
+            val repo2 = harness.newRepository(
+                client = clientWith(log2),
+                retryPolicy = SyncRetryPolicy(
+                    maxRetries = 0,
+                    minDelayMs = 1L,
+                    baseDelayMs = 1L,
+                    maxDelayMs = 5L,
+                    minRequestIntervalMs = 0L
+                )
+            )
+            val failed = withTimeout(5_000L) { repo2.syncLibraryWithResult(false) }
+            assertTrue("round 2 server error must fail the run", failed.isFailure)
+            assertEquals(listOf(listOf("K1")), log2.itemKeyRequests)
+            assertEquals("failed run must keep the stale synthetic key", mapOf(topKey to 1), harness.prefs.parseFailureCounts)
+            assertEquals("failed run must keep the replay baseline", 26L, harness.prefs.parseFailureAppliedThroughVersion)
+            assertEquals(25L, harness.dao.getSyncState()?.libraryVersion)
+
+            failFetch.set(false)
+            retryWait.set(true)
+            val log3 = OomOnRequestInterceptor { false }
+            val repo3 = harness.newRepository(client = clientWith(log3))
+            var returned: Result<SyncOutcome>? = null
+            var thrown: Throwable? = null
+            val job = launch(Dispatchers.IO) {
+                try {
+                    returned = repo3.syncLibraryWithResult(false)
+                } catch (e: Throwable) {
+                    thrown = e
+                    throw e
+                }
+            }
+            try {
+                val observed = withTimeoutOrNull(5_000L) {
+                    while (repo3.syncProgress.value.retryAttempt < 1) delay(20L)
+                    true
+                }
+                assertTrue("expected right-half retry wait before cancel", observed == true)
+                withTimeout(5_000L) { job.cancelAndJoin() }
+            } finally {
+                if (job.isActive) withTimeout(5_000L) { job.cancelAndJoin() }
+            }
+            assertTrue("round 3 must propagate cancellation", thrown is CancellationException)
+            assertNull(returned)
+            assertEquals(listOf(listOf("K1")), log3.itemKeyRequests)
+            assertEquals("cancelled run must keep the stale synthetic key", mapOf(topKey to 1), harness.prefs.parseFailureCounts)
+            assertEquals("cancelled run must keep the replay baseline", 26L, harness.prefs.parseFailureAppliedThroughVersion)
+            assertEquals(25L, harness.dao.getSyncState()?.libraryVersion)
+        } finally {
+            harness.close()
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
     @Test
     fun batchSplitDiagnosticAtMostOncePerReasonPerChunk() = runBlocking {
         SafeCrashRecorder.clearRecentNonFatalsForTest()

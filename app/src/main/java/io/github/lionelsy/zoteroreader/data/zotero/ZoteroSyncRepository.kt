@@ -111,6 +111,8 @@ private sealed interface RetryOutcome<out T> {
     class Unread(val response: Response<ResponseBody>) : RetryOutcome<Nothing>
 }
 
+private const val UNIDENTIFIED_TOP_CHUNK_KEY_PREFIX = "__unidentified_"
+
 /** State shared by all nodes of one top-level key chunk while it is fetched and split. */
 private class TopChunkState(
     val start: Int,
@@ -120,7 +122,7 @@ private class TopChunkState(
     val lastKey: String,
     val retryBudget: ChunkRetryBudget
 ) {
-    val unidentifiedKey: String get() = "__unidentified_${firstKey}_${lastKey}"
+    val unidentifiedKey: String get() = "$UNIDENTIFIED_TOP_CHUNK_KEY_PREFIX${firstKey}_${lastKey}"
     var unidentifiedCount: Int = 0
     var sizeLimitDiagRecorded: Boolean = false
     var memoryLimitDiagRecorded: Boolean = false
@@ -552,6 +554,12 @@ class ZoteroSyncRepository internal constructor(
         // Whether a whole-index FTS rebuild already failed in this run. Rebuilds are never retried in
         // the same run: the committed pending marker survives for the next run's leading repair.
         var ftsRebuildFailedThisRun = false
+        // Top-level synthetic keys that reached completion in this run. On a successful run the
+        // finally block drops synthetic keys left behind by earlier chunk boundaries (a clean-left
+        // split can lift the persisted watermark so the next run's `since` filter renames the
+        // chunk key); a failed or cancelled run keeps every counter for the next retry.
+        val completedTopChunkKeys = mutableSetOf<String>()
+        var completedSuccessfully = false
 
         // Single entry point for the two whole-index rebuilds of a full sync (leading pending-marker
         // repair and end-of-full-sync rebuild). A failure (including cancellation, OOM or other Error)
@@ -740,6 +748,7 @@ class ZoteroSyncRepository internal constructor(
 
             fun applyUnidentifiedCompletion(topChunk: TopChunkState) {
                 val key = topChunk.unidentifiedKey
+                completedTopChunkKeys.add(key)
                 val count = topChunk.unidentifiedCount
                 if (count == 0) {
                     parseFailureCounts.remove(key)
@@ -747,8 +756,11 @@ class ZoteroSyncRepository internal constructor(
                 }
                 if (topChunk.firstVersion <= floorLibraryVersion) {
                     // A full re-fetch replayed a record at or below the floor: the floor may never
-                    // move backwards, so surface it as skipped instead of pretending it healed.
+                    // move backwards, so surface it as skipped instead of pretending it healed. Any
+                    // earlier pending count for this key is closed too: it has just been accounted
+                    // for as skipped and must not pin pendingExists or the replay baseline.
                     if (quarantinedParseKeys.add(key)) run.skippedParse += count
+                    parseFailureCounts.remove(key)
                     return
                 }
                 val attempts = (parseFailureCounts[key] ?: 0) + 1
@@ -1211,6 +1223,8 @@ class ZoteroSyncRepository internal constructor(
                     toVersion = finalLibraryVersion
                 )
             )
+            // The run is committed from here on; only now is it safe to prune stale synthetic keys.
+            completedSuccessfully = true
             return Result.success(
                 SyncOutcome(
                     isFullSync = run.isFullSync,
@@ -1352,6 +1366,18 @@ class ZoteroSyncRepository internal constructor(
             )
             return Result.failure(ZoteroSyncException(userFacing, cause = null))
         } finally {
+            // A completed run closes every synthetic top-chunk key that was not completed in this
+            // run. A clean left half can advance the persisted watermark so the next run's `since`
+            // filter renames the chunk key; without pruning, the old key would keep pendingExists
+            // true and pin parseFailureAppliedThroughVersion, making a later full re-fetch count
+            // already persisted records as replayed duplicates. Failed or cancelled runs keep all
+            // counters so the next attempt still sees them.
+            if (completedSuccessfully) {
+                val staleUnidentifiedKeys = parseFailureCounts.keys.filter { key ->
+                    key.startsWith(UNIDENTIFIED_TOP_CHUNK_KEY_PREFIX) && key !in completedTopChunkKeys
+                }
+                for (key in staleUnidentifiedKeys) parseFailureCounts.remove(key)
+            }
             // Persist from one place for every outcome, including cancellation: a cancelled run
             // keeps its committed batches, so it must keep their consecutive parse-failure
             // counters too (and drop the ones it parsed fine), or a malformed record could never

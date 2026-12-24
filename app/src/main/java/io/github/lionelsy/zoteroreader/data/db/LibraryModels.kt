@@ -167,7 +167,8 @@ data class ItemFtsSourceRow(
 )
 
 /**
- * Lightweight note projection used by [LibraryDao.rebuildFtsIndex].
+ * Lightweight note projection kept for the legacy whole-table note queries and bounded
+ * notes-text helpers; the paged index rebuild reads [FtsNotesPageRow] instead.
  * Never reads `htmlContent`, eliminating CursorWindow overflow & OOM during index rebuild.
  */
 data class NoteFtsSourceRow(

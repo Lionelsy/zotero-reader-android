@@ -531,11 +531,32 @@ class FtsRebuildEngineTest {
         assertEquals(legacyBoundedFtsNotesText(List(32) { "" to "x" }), greaterParent.getValue("P0"))
         assertEquals("y", greaterParent.getValue("P1"))
 
-        // Next page parent BINARY smaller ("A" < "P0"): the tail goes backwards.
+        // Next page parent BINARY smaller ("A" < "P0"): the first row goes backwards.
         expectIae("FTS notes page did not advance") {
             collectBoundedFtsNotesText(parentItemKeys = listOf("P0", "A"), fetchNotesPage = { request ->
                 if (request.offset == 0) rows(32, parent = "P0", startRowId = 1L)
                 else listOf(NoteFtsPageRow("A", "", "y", 1L))
+            })
+        }
+
+        // Overlapping prefix page: internally increasing with a tail past the cursor (56 > 32),
+        // which a tail-only guard would accept and append twice. The first row (25 <= 32) must fail.
+        expectIae("FTS notes page did not advance") {
+            collectBoundedFtsNotesText(parentItemKeys = listOf("P0"), fetchNotesPage = { request ->
+                if (request.offset == 0) rows(32, startRowId = 1L)
+                else rows(32, startRowId = 25L)
+            })
+        }
+
+        // Overlapping prefix page across parents: first row parent "A" < cursor "P0" while the
+        // tail row ("P0", 40) is past the cursor; only the first-row guard rejects it.
+        expectIae("FTS notes page did not advance") {
+            collectBoundedFtsNotesText(parentItemKeys = listOf("P0", "A"), fetchNotesPage = { request ->
+                if (request.offset == 0) rows(32, parent = "P0", startRowId = 1L)
+                else listOf(
+                    NoteFtsPageRow("A", "", "y", 50L),
+                    NoteFtsPageRow("P0", "", "x", 40L)
+                )
             })
         }
 
