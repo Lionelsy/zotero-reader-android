@@ -539,12 +539,13 @@ class FtsRebuildEngineTest {
             })
         }
 
-        // Overlapping prefix page: internally increasing with a tail past the cursor (56 > 32),
-        // which a tail-only guard would accept and append twice. The first row (25 <= 32) must fail.
+        // Overlapping prefix page: internally increasing, a short page (31 < 32) whose tail is past
+        // the cursor (55 > 32). The old tail-only guard would accept it, stop on the short page and
+        // return without error; the first row (25 <= 32) must be rejected instead.
         expectIae("FTS notes page did not advance") {
             collectBoundedFtsNotesText(parentItemKeys = listOf("P0"), fetchNotesPage = { request ->
                 if (request.offset == 0) rows(32, startRowId = 1L)
-                else rows(32, startRowId = 25L)
+                else rows(31, startRowId = 25L)
             })
         }
 

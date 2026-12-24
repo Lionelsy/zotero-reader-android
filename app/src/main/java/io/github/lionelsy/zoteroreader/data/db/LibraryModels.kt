@@ -169,7 +169,7 @@ data class ItemFtsSourceRow(
 /**
  * Lightweight note projection kept for the legacy whole-table note queries and bounded
  * notes-text helpers; the paged index rebuild reads [FtsNotesPageRow] instead.
- * Never reads `htmlContent`, eliminating CursorWindow overflow & OOM during index rebuild.
+ * Never reads `htmlContent`, eliminating CursorWindow overflow & OOM during these reads.
  */
 data class NoteFtsSourceRow(
     val parentItemKey: String?,

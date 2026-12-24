@@ -93,10 +93,11 @@ internal fun buildBoundedFtsNotesTextRows(notes: List<NoteFtsSourceRow>): String
  * - page size must not exceed [notesPageSize];
  * - every row has a non-blank parent inside the batch and a positive `rowId`;
  * - rows inside a page are strictly increasing by `(parentItemKey BINARY, rowId)`;
- * - the last row of a non-empty page must advance strictly past the request cursor
+ * - the first row of a non-empty page must advance strictly past the request cursor
  *   `(afterParentKey, afterRowId)`, otherwise `IllegalArgumentException("FTS notes page did not
- *   advance")` is thrown. This rejects stalled pages while accepting notes whose projected
- *   content is identical, because their SQLite row ids still increase.
+ *   advance")` is thrown. Because rows inside the page are strictly increasing, this guarantees
+ *   the whole page advances and rejects overlapping-prefix pages; identical projected content is
+ *   still accepted because SQLite row ids increase.
  *
  * An empty page ends the loop; full pages advance `offset` and the cursor; a short page ends the
  * loop; when every parent's builder is closed no further page is requested. Returned map keys

@@ -41,20 +41,19 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * P1-7 baseline-red subset of `ZoteroSyncBatchResilienceTest` (P17 §6.1): items-batch reads that
- * throw [OutOfMemoryError] during the response body read must split the batch, isolate a toxic
- * leaf key, keep an already persisted left-half checkpoint across a later right-half failure or
- * cancellation, and retry only the unpersisted half on the next sync.
+ * P1-7 items-batch streaming, response-bound and split-resilience tests (P17).
  *
- * At baseline (`bccf882`) `ZoteroApi` has no `@Streaming`, so Retrofit buffers each successful
- * `Response<ResponseBody>` inside `call()` on the OkHttp dispatcher thread. The simulated OOM
- * thrown there escapes the coroutine (the continuation may never resume), so every repository
- * sync below is wrapped in `withTimeoutOrNull(5_000L)`: at baseline the timeout returns `null`
- * and the `assertNotNull` fails cleanly (or, if the OOM is wrapped as an `IOException`, the
- * `failFastRepository` returns a failed `Result` and the success assertion fails).
+ * The leading baseline-red subset (first four tests) simulates reads that throw [OutOfMemoryError]
+ * during the response body read: they require the batch to split, isolate a toxic leaf key, keep
+ * an already persisted left-half checkpoint across a later right-half failure or cancellation,
+ * and retry only the unpersisted half on the next sync. At baseline (`bccf882`) `ZoteroApi` has no
+ * `@Streaming`, so Retrofit buffers each successful `Response<ResponseBody>` inside `call()` on
+ * the OkHttp dispatcher thread; the simulated OOM thrown there escapes the coroutine, so those
+ * baseline tests are wrapped in `withTimeoutOrNull(5_000L)` and fail cleanly at baseline.
  *
- * Only baseline symbols and the shared `ZoteroTestFixtures.kt` are referenced here; no P17
- * production symbol, constant, exception or method is named.
+ * The remaining green-phase tests cover the P17 streaming parser/limits, split/leaf-skip,
+ * watermark, synthetic-key cleanup, diagnostics and cancellation behavior against the committed
+ * production symbols (`ZoteroJsonParser.parseItemsBatchStreaming`, `SyncResponseLimits`, etc.).
  */
 class ZoteroSyncBatchResilienceTest {
 

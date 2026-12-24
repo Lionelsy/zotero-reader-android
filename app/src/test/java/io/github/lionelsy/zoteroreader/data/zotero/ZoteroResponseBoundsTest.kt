@@ -1100,7 +1100,11 @@ class ZoteroResponseBoundsTest {
             "utf-16le-bom-only" to byteArrayOf(0xFF.toByte(), 0xFE.toByte()),
             "utf-32be-bom-only" to byteArrayOf(0x00, 0x00, 0xFE.toByte(), 0xFF.toByte()),
             "utf-32le-bom-only" to byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x00),
+            "okhttp-utf32be-bom-only" to byteArrayOf(0x00, 0x00, 0xFF.toByte(), 0xFF.toByte()),
+            "okhttp-utf32le-bom-only" to byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0x00, 0x00),
             "partial-utf16le" to byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00),
+            "partial-okhttp-utf32be" to byteArrayOf(0x00, 0x00, 0xFF.toByte()),
+            "partial-okhttp-utf32le" to byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0x00),
             "partial-utf16be" to byteArrayOf(0xFE.toByte())
         )
         val utf8ContentType = "application/json; charset=utf-8".toMediaType()
