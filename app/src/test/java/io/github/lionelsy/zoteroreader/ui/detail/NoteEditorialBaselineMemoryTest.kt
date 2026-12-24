@@ -19,8 +19,9 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-// Final Wave 2b budgets calibrated on JDK 17.0.21.1 OpenJDK 64-Bit Server VM (HotSpot, compact strings on).
-// Budgets satisfy max(fixed, fixed*1.35) < budget < min(baseline, trimRevert, encodeRevert)*0.9:
+// Final budgets calibrated on JDK 17.0.21.1 OpenJDK 64-Bit Server VM (HotSpot; compact strings
+// inferred on from the JDK 17 default), with the Wave 3 zh UTF-16 bound derived from these measurements.
+// The ASCII budgets satisfy max(fixed, fixed*1.35) < budget < min(baseline, trimRevert, encodeRevert)*0.9:
 // normal (ASCII output; zh strings produce an ASCII document): fixed=2,885,872 trimRevert=8,535,392 encodeRevert=5,648,064 baseline=15,115,752 -> 4,500,000.
 // notice (English copy, ASCII output): fixed=2,890,296 trimRevert=8,540,232 encodeRevert=5,652,488 baseline=17,916,104 -> 4,500,000.
 // notice (Chinese copy, UTF-16 output): fixed=8,511,456 trimRevert=25,379,664 encodeRevert=11,273,648 baseline=44,521,944.

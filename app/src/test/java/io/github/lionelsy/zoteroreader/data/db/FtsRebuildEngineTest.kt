@@ -455,7 +455,7 @@ class FtsRebuildEngineTest {
             })
         }
 
-        // Page tail not strictly greater than the request cursor.
+        // Page rows do not advance past the request cursor.
         var stalledFetches = 0
         expectIae("FTS notes page did not advance") {
             collectBoundedFtsNotesText(parentItemKeys = listOf("P0"), fetchNotesPage = { request ->
