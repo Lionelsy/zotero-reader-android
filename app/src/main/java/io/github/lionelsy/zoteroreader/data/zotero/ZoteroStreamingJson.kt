@@ -19,6 +19,15 @@ internal const val JSON_TRAILING_COMMA_MESSAGE = "trailing comma"
 internal const val JSON_TRAILING_GARBAGE_MESSAGE = "trailing characters after root value"
 internal const val JSON_NESTING_TOO_DEEP_MESSAGE = "nesting too deep"
 internal const val JSON_SCALAR_ROOT_TOO_LARGE_MESSAGE = "scalar root exceeds limit"
+internal const val JSON_TOKEN_TOO_LARGE_MESSAGE = "token exceeds limit"
+
+/**
+ * Maximum decoded length (or raw length for a literal/number token) of a token the flat cursor
+ * materializes for keys or values. Skipped object values, nested array elements and unknown
+ * fields are validated without materializing and are not subject to this materialization bound;
+ * scalar roots are bounded separately by [MAX_SCALAR_ROOT_CHARS].
+ */
+internal const val FLAT_MAX_MATERIALIZED_TOKEN_CHARS = 262_144
 
 internal fun interface CharSource {
     /** Returns the next UTF-16 code unit, or -1 at EOF. */
@@ -206,6 +215,9 @@ internal class FlatJsonCursor(private val source: CharSource) {
                 if (c < 0x20) fail()
                 sb.append(c.toChar())
             }
+            if (sb.length > FLAT_MAX_MATERIALIZED_TOKEN_CHARS) {
+                throw SerializationException(JSON_TOKEN_TOO_LARGE_MESSAGE)
+            }
         }
     }
 
@@ -214,27 +226,144 @@ internal class FlatJsonCursor(private val source: CharSource) {
         val sb = StringBuilder()
         while (true) {
             val c = peek()
-            if (c < 0 || isJsonWhitespace(c) || c == ','.code || c == ']'.code ||
-                c == '}'.code || c == ':'.code
-            ) {
-                break
-            }
+            if (isTokenDelimiter(c)) break
             read()
             sb.append(c.toChar())
+            if (sb.length > FLAT_MAX_MATERIALIZED_TOKEN_CHARS) {
+                throw SerializationException(JSON_TOKEN_TOO_LARGE_MESSAGE)
+            }
         }
         val token = sb.toString()
         if (token.isEmpty() || !isValidLiteralOrNumber(token)) fail()
         return token
     }
 
-    /** Validates and consumes one JSON value starting at the cursor. */
+    private fun isTokenDelimiter(c: Int): Boolean =
+        c < 0 || isJsonWhitespace(c) || c == ','.code || c == ']'.code || c == '}'.code || c == ':'.code
+
+    /**
+     * Validates and consumes a JSON string without materializing it. Returns the decoded char
+     * count. When [maxRawChars] is exceeded (raw characters including quotes and escapes), throws
+     * the fixed scalar-root limit error; only scalar roots pass a finite bound.
+     */
+    fun skipStringToken(maxRawChars: Int = Int.MAX_VALUE): Int {
+        if (read() != '"'.code) fail()
+        var raw = 1
+        var decoded = 0
+        while (true) {
+            val c = read()
+            if (c < 0) fail()
+            raw++
+            if (raw > maxRawChars) throw SerializationException(JSON_SCALAR_ROOT_TOO_LARGE_MESSAGE)
+            if (c == '"'.code) return decoded
+            if (c == '\\'.code) {
+                val esc = read()
+                if (esc < 0) fail()
+                raw++
+                if (raw > maxRawChars) throw SerializationException(JSON_SCALAR_ROOT_TOO_LARGE_MESSAGE)
+                when (esc) {
+                    '"'.code, '\\'.code, '/'.code, 'b'.code, 'f'.code, 'n'.code, 'r'.code, 't'.code -> Unit
+                    'u'.code -> {
+                        var i = 0
+                        while (i < 4) {
+                            val h = read()
+                            if (h < 0) fail()
+                            raw++
+                            if (raw > maxRawChars) throw SerializationException(JSON_SCALAR_ROOT_TOO_LARGE_MESSAGE)
+                            if (hexValue(h) < 0) fail()
+                            i++
+                        }
+                    }
+                    else -> fail()
+                }
+            } else if (c < 0x20) {
+                fail()
+            }
+            decoded++
+        }
+    }
+
+    /**
+     * Validates and consumes true/false/null or a strict JSON number without materializing it.
+     * [maxRawChars] bounds the raw token length for scalar roots; skipped nested values use the
+     * default unlimited bound because the response byte cap already bounds the stream.
+     */
+    fun skipLiteralOrNumberToken(maxRawChars: Int = Int.MAX_VALUE) {
+        val first = peek()
+        if (isTokenDelimiter(first)) fail()
+        if (first == 't'.code || first == 'f'.code || first == 'n'.code) {
+            val literal = when (first) {
+                't'.code -> "true"
+                'f'.code -> "false"
+                else -> "null"
+            }
+            var raw = 0
+            for (expected in literal) {
+                val c = read()
+                if (c < 0) fail()
+                raw++
+                if (raw > maxRawChars) throw SerializationException(JSON_SCALAR_ROOT_TOO_LARGE_MESSAGE)
+                if (c != expected.code) fail()
+            }
+            if (!isTokenDelimiter(peek())) fail()
+            return
+        }
+        var raw = 0
+        fun take(): Int {
+            val c = read()
+            if (c < 0) fail()
+            raw++
+            if (raw > maxRawChars) throw SerializationException(JSON_SCALAR_ROOT_TOO_LARGE_MESSAGE)
+            return c
+        }
+        var c = take()
+        if (c == '-'.code) {
+            c = take()
+        }
+        if (c == '0'.code) {
+            if (peek() in '0'.code..'9'.code) fail()
+        } else if (c in '1'.code..'9'.code) {
+            while (peek() in '0'.code..'9'.code) take()
+        } else {
+            fail()
+        }
+        if (peek() == '.'.code) {
+            take()
+            if (peek() !in '0'.code..'9'.code) fail()
+            while (peek() in '0'.code..'9'.code) take()
+        }
+        if (peek() == 'e'.code || peek() == 'E'.code) {
+            take()
+            if (peek() == '+'.code || peek() == '-'.code) take()
+            if (peek() !in '0'.code..'9'.code) fail()
+            while (peek() in '0'.code..'9'.code) take()
+        }
+        if (!isTokenDelimiter(peek())) fail()
+    }
+
+    /** Validates and consumes one JSON value starting at the cursor without materializing it. */
     fun skipValue(depth: Int) {
         when (peek()) {
             '{'.code -> skipObjectValue(depth)
             '['.code -> skipArrayValue(depth)
-            '"'.code -> readStringToken()
+            '"'.code -> skipStringToken()
             -1 -> fail()
-            else -> readLiteralOrNumberToken()
+            else -> skipLiteralOrNumberToken()
+        }
+    }
+
+    /**
+     * Validates and consumes a non-object, non-array root value. Scalar roots are bounded like the
+     * items scanner: at most [MAX_SCALAR_ROOT_CHARS] raw characters, then the fixed scalar-root
+     * error; they are never materialized.
+     */
+    fun skipRootValue() {
+        when (peek()) {
+            '{'.code -> skipObjectValue(0)
+            '['.code -> skipArrayValue(0)
+            '"'.code -> skipStringToken(maxRawChars = MAX_SCALAR_ROOT_CHARS)
+            -1 -> fail()
+            else -> skipLiteralOrNumberToken(maxRawChars = MAX_SCALAR_ROOT_CHARS)
         }
     }
 
@@ -249,7 +378,7 @@ internal class FlatJsonCursor(private val source: CharSource) {
         }
         while (true) {
             if (peek() != '"'.code) fail()
-            readStringToken()
+            skipStringToken()
             skipWs()
             consume(':')
             skipWs()
@@ -1305,7 +1434,7 @@ internal fun parseItemVersionsStreaming(
             if (!cursor.eof()) cursor.failTrailingGarbage()
         }
         else -> {
-            cursor.skipValue(depth = 0)
+            cursor.skipRootValue()
             cursor.skipAllWhitespaceRoot()
             if (!cursor.eof()) cursor.failTrailingGarbage()
             return emptyMap()
@@ -1423,7 +1552,7 @@ internal fun parseDeletedStreaming(
             if (!cursor.eof()) cursor.failTrailingGarbage()
         }
         else -> {
-            cursor.skipValue(depth = 0)
+            cursor.skipRootValue()
             cursor.skipAllWhitespaceRoot()
             if (!cursor.eof()) cursor.failTrailingGarbage()
             return ZoteroDeletedResponseDto()

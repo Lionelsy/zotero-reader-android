@@ -551,6 +551,10 @@ class ZoteroSyncRepository internal constructor(
         val persistedTopVersions = LinkedHashMap<String, Long>()
         // Whether this run wrote batches while FTS maintenance was deferred to one rebuild.
         var ftsDeferred = false
+        // Whether this run's deferred whole-index rebuild already succeeded at the end of a full
+        // sync. A later failure/cancel in the final commit window must not trigger a redundant
+        // repair rebuild: the index is already rebuilt and the pending marker is cleared.
+        var ftsEndRebuildDone = false
         // Whether a whole-index FTS rebuild already failed in this run. Rebuilds are never retried in
         // the same run: the committed pending marker survives for the next run's leading repair.
         var ftsRebuildFailedThisRun = false
@@ -1151,6 +1155,7 @@ class ZoteroSyncRepository internal constructor(
                 }
                 rebuildFtsOnce()
                 ftsDeferred = false
+                ftsEndRebuildDone = !ftsRebuildFailedThisRun
             }
 
             // 5. Final commit: only a completed run updates "last successful sync".
@@ -1244,13 +1249,16 @@ class ZoteroSyncRepository internal constructor(
                 )
             )
         } catch (e: CancellationException) {
-            // A full sync deferred FTS to its end; a cancelled run never reaches that end, so
-            // repair the index before returning, outside the cancellation. At most one whole-index
-            // rebuild runs per run: if an earlier rebuild already failed, the committed marker is
-            // left for the next run instead of being retried here. A cancelled repair is never
-            // diagnosed; the original cancellation and the cleanup below stay the observable outcome.
+            // A full sync deferred FTS to its end; a cancelled run that ended before that rebuild
+            // repairs the index before returning, outside the cancellation. Once the end rebuild
+            // has already succeeded (ftsEndRebuildDone), a failure/cancel in the final commit
+            // window must not run a second rebuild: the index is current and the marker is clear.
+            // At most one whole-index rebuild runs per run: if an earlier rebuild already failed,
+            // the committed marker is left for the next run instead of being retried here. A
+            // cancelled repair is never diagnosed; the original cancellation and the cleanup below
+            // stay the observable outcome.
             repairDeferredFtsAfterInterruptedFullSync(
-                deferred = ftsDeferred || persistedTopVersions.isNotEmpty(),
+                deferred = ftsDeferred || (!ftsEndRebuildDone && persistedTopVersions.isNotEmpty()),
                 rebuildAlreadyFailed = ftsRebuildFailedThisRun,
                 fromCancelPath = true
             )
@@ -1270,7 +1278,8 @@ class ZoteroSyncRepository internal constructor(
             throw e
         } catch (e: Throwable) {
             // Same obligation as the cancel path: batches committed without FTS maintenance must
-            // stay searchable even when the run failed halfway through. At most one whole-index
+            // stay searchable even when the run failed halfway through; once the deferred end
+            // rebuild already succeeded there is nothing left to repair. At most one whole-index
             // rebuild per run: if an earlier rebuild already failed this run, leave the committed
             // marker for the next run instead of retrying here. The repair never masks `e`: a
             // non-cancellation repair failure is recorded as a fixed diagnostic and swallowed.
@@ -1279,7 +1288,7 @@ class ZoteroSyncRepository internal constructor(
             // the finally below still runs.
             try {
                 repairDeferredFtsAfterInterruptedFullSync(
-                    deferred = ftsDeferred || persistedTopVersions.isNotEmpty(),
+                    deferred = ftsDeferred || (!ftsEndRebuildDone && persistedTopVersions.isNotEmpty()),
                     rebuildAlreadyFailed = ftsRebuildFailedThisRun,
                     fromCancelPath = false
                 )
@@ -2022,9 +2031,7 @@ class ZoteroSyncRepository internal constructor(
                             endpoint = "item_versions",
                             checkActive = { ctx.ensureActive() }
                         ) { reader ->
-                            perfTrace("sync.parse_item_versions") {
-                                parseItemVersionsStreaming(reader, limits.smallBatchFullBufferChars)
-                            }
+                            parseItemVersionsStreaming(reader, limits.smallBatchFullBufferChars)
                         }
                     }
                 }

@@ -130,7 +130,9 @@ internal class ZoteroReadOnlyHeaderInterceptor : Interceptor {
  *
  * - Successful responses are returned untouched; bounded reads of success bodies belong to the
  *   caller.
- * - Responses without a body (for example 304) pass through unchanged.
+ * - Responses whose `body` is null pass through unchanged. A real OkHttp 304 carries a non-null
+ *   empty body and is therefore handled by the wrapper below, which preserves its status and
+ *   headers and reads zero bytes.
  * - When the declared `Content-Length` exceeds [maxBytes], the original body is closed without
  *   reading and replaced with an empty body; the status code and every header (including
  *   `Backoff`, `Retry-After` and `Last-Modified-Version`) are preserved.

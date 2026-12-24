@@ -153,6 +153,64 @@ class FtsRebuildPaginationSqlTest {
     }
 
     @Test
+    fun itemsAfterKey_nonAscendingInsertion_stillPagesInSqliteBinaryOrder() {
+        withDatabase { connection ->
+            // Insertion order is deliberately far from SQLite BINARY order (including the
+            // U+E000 vs astral emoji distinction where Kotlin UTF-16 order differs) so that a
+            // regression to `ORDER BY rowid` or no ORDER BY cannot pass the paging assertions.
+            val insertionOrder = listOf(
+                "Z", "A0", "a", "é", "\uE000", "\uD83D\uDE00", "A", "", "b'", "Z0", "aa", "\uE001"
+            )
+            for (key in insertionOrder) insertItem(connection, key, title = "Title [$key]")
+            val expectedOrder = legacyBinarySort(insertionOrder)
+            assertTrue("fixture must not be inserted in BINARY order", insertionOrder != expectedOrder)
+            assertTrue("BINARY order must not start with the first inserted key", expectedOrder.first() != insertionOrder.first())
+
+            val paged = mutableListOf<ItemFtsSourceRow>()
+            val pageSizes = mutableListOf<Int>()
+            var afterKey: String? = null
+            var guard = 0
+            while (true) {
+                assertTrue("pagination must terminate", ++guard <= 10)
+                val page = if (afterKey == null) {
+                    queryBound(
+                        connection,
+                        LibraryDao.ACTIVE_ITEMS_FOR_FTS_FIRST_PAGE_SQL,
+                        mapOf("limit" to 3),
+                        expectedBindCount = 1
+                    ) { it.itemSourceRow() }
+                } else {
+                    queryBound(
+                        connection,
+                        LibraryDao.ACTIVE_ITEMS_FOR_FTS_AFTER_KEY_PAGE_SQL,
+                        mapOf("afterKey" to afterKey, "limit" to 3),
+                        expectedBindCount = 2
+                    ) { it.itemSourceRow() }
+                }
+                pageSizes += page.size
+                paged += page
+                if (page.isEmpty()) break
+                afterKey = page.last().key
+            }
+            assertEquals(listOf(3, 3, 3, 3, 0), pageSizes)
+            assertEquals(expectedOrder, paged.map { it.key })
+            assertEquals(insertionOrder.size, paged.map { it.key }.distinct().size)
+            assertEquals("Title [b']", paged.first { it.key == "b'" }.title)
+
+            val afterAa = queryBound(
+                connection,
+                LibraryDao.ACTIVE_ITEMS_FOR_FTS_AFTER_KEY_PAGE_SQL,
+                mapOf("afterKey" to "aa", "limit" to 3),
+                expectedBindCount = 2
+            ) { it.itemSourceRow() }
+            val expectedAfterAa = expectedOrder
+                .filter { legacyCompareSqliteBinary(it, "aa") > 0 }
+                .take(3)
+            assertEquals(expectedAfterAa, afterAa.map { it.key })
+        }
+    }
+
+    @Test
     fun itemsProjection_truncatesAbstractAt8000CodePoints() {
         withDatabase { connection ->
             val asciiLong = "A".repeat(8_001)
@@ -286,6 +344,156 @@ class FtsRebuildPaginationSqlTest {
                 ).use { rs -> buildList { while (rs.next()) add(rs.notePageRow()) } }
             }
             assertEquals(explicit, rows)
+        }
+    }
+
+    @Test
+    fun notesPageConstant_outOfOrderInsertion_locksParentKeyBinaryPrimaryOrderAcrossPages() = runBlocking {
+        withDatabase { connection ->
+            // Add the production notes indexes so the query planner may use them; the explicit
+            // `ORDER BY parentItemKey, rowid` must still win over index/dateModified/insertion order.
+            exec(
+                connection,
+                "CREATE INDEX IF NOT EXISTS `index_notes_parentItemKey_isDeleted` " +
+                    "ON notes(parentItemKey, isDeleted)"
+            )
+            exec(
+                connection,
+                "CREATE INDEX IF NOT EXISTS `index_notes_parentItemKey_isDeleted_dateModified` " +
+                    "ON notes(parentItemKey, isDeleted, dateModified)"
+            )
+
+            // Parent BINARY order is P0, P1, Z, a, é, U+E000, astral emoji, but rows are inserted
+            // in a deliberately different order with repeated parents interleaved: Z rowids 1..5
+            // precede every P0 row, and Z (36..38) / P0 (39..40) appear again at the tail.
+            val insertionParents = buildList {
+                addAll(List(5) { "Z" })
+                addAll(List(5) { "a" })
+                addAll(List(4) { "P1" })
+                addAll(List(11) { "P0" })
+                addAll(List(3) { "\uD83D\uDE00" })
+                addAll(List(3) { "\uE000" })
+                addAll(List(4) { "é" })
+                addAll(List(3) { "Z" })
+                addAll(List(2) { "P0" })
+            }
+            assertEquals(40, insertionParents.size)
+            val rawNotes = insertionParents.mapIndexed { index, parent ->
+                val rowNumber = index + 1
+                // Note keys descend while rowids ascend so `ORDER BY key` is distinguishable too.
+                NoteEntity(
+                    key = "NK%02d".format(41 - rowNumber),
+                    parentItemKey = parent,
+                    title = "P=$parent#$rowNumber",
+                    plainText = "body-$rowNumber"
+                )
+            }
+            // dateModified moves opposite to rowid, so an accidental dateModified tiebreak order
+            // (the production composite index) cannot match the oracle either.
+            rawNotes.forEachIndexed { index, note ->
+                insertNote(
+                    connection,
+                    note.key,
+                    note.parentItemKey,
+                    title = note.title,
+                    plainText = note.plainText,
+                    dateModified = "2026-01-01T00:%02d:00Z".format(40 - index)
+                )
+            }
+            val rowIdToKey = connection.createStatement().use { statement ->
+                statement.executeQuery("SELECT rowid, `key` FROM notes ORDER BY rowid").use { rs ->
+                    buildList { while (rs.next()) add(rs.getLong(1) to rs.getString(2)) }
+                }
+            }
+            assertEquals(
+                rawNotes.mapIndexed { index, note -> (index + 1).toLong() to note.key },
+                rowIdToKey
+            )
+
+            val parents = listOf("Z", "a", "P1", "P0", "é", "\uE000", "\uD83D\uDE00")
+            // Independent oracle: SQLite BINARY parent order, then insertion rowid per parent.
+            val oracle = rawNotes.mapIndexed { index, note ->
+                NoteFtsPageRow(
+                    parentItemKey = note.parentItemKey!!,
+                    title = note.title,
+                    plainText = note.plainText,
+                    rowId = (index + 1).toLong()
+                )
+            }.sortedWith(
+                Comparator { left, right ->
+                    val byParent = legacyCompareSqliteBinary(left.parentItemKey!!, right.parentItemKey!!)
+                    if (byParent != 0) byParent else left.rowId.compareTo(right.rowId)
+                }
+            )
+            val oracleParents = oracle.map { it.parentItemKey }
+            assertTrue(
+                "rowid insertion order must differ from the BINARY parent-key ordering",
+                oracleParents != insertionParents
+            )
+            assertTrue(
+                "rowid ordering would start with Z rows while BINARY ordering starts with P0",
+                oracleParents.first() == "P0" && insertionParents.first() == "Z"
+            )
+            assertEquals(
+                "oracle must start with the eleven P0 rows inserted at rowids 15..25",
+                (15L..25L).toList(),
+                oracle.take(11).map { it.rowId }
+            )
+
+            val pageRows = mutableListOf<NoteFtsPageRow>()
+            val pageSizes = mutableListOf<Int>()
+            val offsets = mutableListOf<Int>()
+            var offset = 0
+            while (true) {
+                val page = queryBound(
+                    connection,
+                    LibraryDao.ACTIVE_NOTES_FOR_FTS_PAGE_SQL,
+                    mapOf("parentItemKeys" to parents, "limit" to 32, "offset" to offset),
+                    expectedBindCount = parents.size + 2
+                ) { it.notePageRow() }
+                offsets += offset
+                pageSizes += page.size
+                pageRows += page
+                if (page.size < 32) break
+                offset += 32
+            }
+            assertEquals(listOf(0, 32), offsets)
+            assertEquals(listOf(32, 8), pageSizes)
+            assertEquals(oracle, pageRows)
+            assertEquals(
+                "first page crosses from P0 through P1/Z/a into é",
+                listOf("P0", "P1", "Z", "a", "é"),
+                pageRows.take(32).map { it.parentItemKey }.distinct()
+            )
+
+            // End-to-end SQL -> collector guard chain over the same scrambled fixture.
+            val requests = mutableListOf<FtsNotesPageRequest>()
+            val result = collectBoundedFtsNotesText(
+                parentItemKeys = parents,
+                notesPageSize = 32,
+                fetchNotesPage = { request ->
+                    requests += request
+                    queryBound(
+                        connection,
+                        LibraryDao.ACTIVE_NOTES_FOR_FTS_PAGE_SQL,
+                        mapOf(
+                            "parentItemKeys" to request.parentItemKeys,
+                            "limit" to request.limit,
+                            "offset" to request.offset
+                        ),
+                        expectedBindCount = request.parentItemKeys.size + 2
+                    ) { it.notePageRow() }
+                }
+            )
+            assertEquals(listOf(0, 32), requests.map { it.offset })
+            assertEquals("é", requests[1].afterParentKey)
+            assertEquals(33L, requests[1].afterRowId)
+            val expectedByParent = parents.associateWith { parent ->
+                legacyBoundedFtsNotesText(
+                    rawNotes.filter { it.parentItemKey == parent }.map { it.title to it.plainText }
+                )
+            }
+            assertEquals(expectedByParent, result)
         }
     }
 
@@ -1083,10 +1291,12 @@ class FtsRebuildPaginationSqlTest {
         parentItemKey: String?,
         title: String = "",
         plainText: String = "",
-        isDeleted: Boolean = false
+        isDeleted: Boolean = false,
+        dateModified: String = ""
     ) {
         connection.prepareStatement(
-            "INSERT INTO notes (`key`, parentItemKey, title, plainText, isDeleted) VALUES (?, ?, ?, ?, ?)"
+            "INSERT INTO notes (`key`, parentItemKey, title, plainText, isDeleted, dateModified) " +
+                "VALUES (?, ?, ?, ?, ?, ?)"
         ).use { statement ->
             statement.setString(1, key)
             if (parentItemKey == null) {
@@ -1097,6 +1307,7 @@ class FtsRebuildPaginationSqlTest {
             statement.setString(3, title)
             statement.setString(4, plainText)
             statement.setInt(5, if (isDeleted) 1 else 0)
+            statement.setString(6, dateModified)
             statement.executeUpdate()
         }
     }

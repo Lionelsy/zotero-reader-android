@@ -1091,4 +1091,63 @@ class ZoteroItemVersionsDeletedStreamingTest {
             SafeCrashRecorder.clearRecentNonFatalsForTest()
         }
     }
+
+    @Test
+    fun scalarRootOverLimitRejectedWithFixedMessage_andAtLimitAccepted() {
+        val atLimitRaw = "\"" + "a".repeat(6_499_998) + "\""
+        assertEquals(6_500_000, atLimitRaw.length)
+        assertEquals(emptyMap<String, Long>(), versionsStreaming(atLimitRaw))
+        assertEquals(ZoteroDeletedResponseDto(), deletedStreaming(atLimitRaw))
+
+        val overLimit = "\"" + "a".repeat(6_499_999) + "\""
+        val versionsError = assertThrows(SerializationException::class.java) {
+            versionsStreaming(overLimit)
+        }
+        assertEquals("scalar root exceeds limit", versionsError.message)
+        assertTrue(
+            "fixed message must not echo the payload",
+            versionsError.message.orEmpty().length < 64 &&
+                !versionsError.message.orEmpty().contains("aaaa")
+        )
+        val deletedError = assertThrows(SerializationException::class.java) {
+            deletedStreaming(overLimit)
+        }
+        assertEquals("scalar root exceeds limit", deletedError.message)
+    }
+
+    @Test
+    fun flatCursorSkipsLargeUnknownAndNestedValuesWithoutMaterializing() {
+        val big = "x".repeat(1_000_000)
+        val versions = versionsStreaming(
+            "{\"K1\":1,\"NEST\":{\"a\":\"$big\",\"n\":[1e999,true,null]},\"ARR\":[\"$big\"]}"
+        )
+        assertEquals(mapOf("K1" to 1L, "NEST" to 0L, "ARR" to 0L), versions)
+
+        val deleted = deletedStreaming(
+            "{\"items\":[\"K1\"],\"pad\":\"$big\",\"meta\":{\"note\":\"$big\"},\"collections\":{\"pad\":\"$big\"}}"
+        )
+        assertEquals(ZoteroDeletedResponseDto(items = listOf("K1")), deleted)
+    }
+
+    @Test
+    fun flatCursorMaterializedTokensOverLimitUseFixedMessage() {
+        val tooLong = "1".repeat(FLAT_MAX_MATERIALIZED_TOKEN_CHARS + 1)
+        val versionValueError = assertThrows(SerializationException::class.java) {
+            versionsStreaming("{\"K\":\"$tooLong\"}")
+        }
+        assertEquals("token exceeds limit", versionValueError.message)
+        val keyError = assertThrows(SerializationException::class.java) {
+            versionsStreaming("{\"" + "k".repeat(FLAT_MAX_MATERIALIZED_TOKEN_CHARS + 1) + "\":1}")
+        }
+        assertEquals("token exceeds limit", keyError.message)
+        val deletedItemError = assertThrows(SerializationException::class.java) {
+            deletedStreaming("{\"items\":[\"$tooLong\"]}")
+        }
+        assertEquals("token exceeds limit", deletedItemError.message)
+        // A literal/number token in a known deleted array is materialized and capped too.
+        val numberError = assertThrows(SerializationException::class.java) {
+            deletedStreaming("{\"items\":[$tooLong]}")
+        }
+        assertEquals("token exceeds limit", numberError.message)
+    }
 }

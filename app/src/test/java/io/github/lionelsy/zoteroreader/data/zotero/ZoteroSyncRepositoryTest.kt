@@ -6031,6 +6031,16 @@ class ZoteroSyncRepositoryTest {
          */
         var failNextPersistWith: Throwable? = null
 
+        /**
+         * One-shot failure thrown when [upsertSyncState] receives a state matching
+         * [failUpsertSyncStateWhen] (or always when that predicate is null), before the state is
+         * written; used to fail or cancel a run inside the final commit window after the
+         * end-of-full-sync FTS rebuild has already succeeded. Default null keeps existing tests
+         * unchanged.
+         */
+        var failNextUpsertSyncStateWith: Throwable? = null
+        var failUpsertSyncStateWhen: ((SyncStateEntity) -> Boolean)? = null
+
         /** Simulates cancellation right after a batch transaction commits, before callers resume. */
         var cancelAfterPersistCommit: Boolean = false
 
@@ -6926,6 +6936,13 @@ class ZoteroSyncRepositoryTest {
         override suspend fun getSyncState(): SyncStateEntity? = syncState
 
         override suspend fun upsertSyncState(state: SyncStateEntity) {
+            val failure = failNextUpsertSyncStateWith
+            val matches = failure != null && (failUpsertSyncStateWhen?.invoke(state) ?: true)
+            if (failure != null && matches) {
+                failNextUpsertSyncStateWith = null
+                failUpsertSyncStateWhen = null
+                throw failure
+            }
             syncState = state
         }
 

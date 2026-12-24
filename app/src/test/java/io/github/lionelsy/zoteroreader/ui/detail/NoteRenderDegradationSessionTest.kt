@@ -453,7 +453,40 @@ class NoteRenderDegradationSessionTest {
         assertEquals(snap.html, readyK2.html)
         assertEquals(0, session.cacheSize)
         assertEquals(0L, session.cacheEstimatedBytes)
-        assertTrue(session.beginRender(identity, k2) is Loading)
+        val next = session.beginRender(identity, k2)
+        assertTrue("an over-budget K2 must be handed back once instead of forcing a third render", next is Ready)
+        next as Ready
+        assertEquals(snap.html, next.html)
+        assertEquals(snap.contentHash, next.contentHash)
+        assertEquals(0, session.cacheSize)
+        assertEquals(0L, session.cacheEstimatedBytes)
+        assertTrue(session.beginRender(identity, key(fingerprint = "FP2")) is Loading)
+    }
+
+    @Test
+    fun overBudgetK2HandoffDoesNotSurviveInvalidateOrIdentityChange() {
+        val snapshot = NoteDocumentSnapshot(
+            html = "<html>" + "x".repeat(600) + "</html>",
+            contentHash = 1
+        )
+        val k1 = key(fingerprint = "FP1")
+        val k2 = k1.copy(imageFingerprint = "")
+
+        val invalidated = NoteRenderSession(NoteDocumentCache(maxBytes = 1024))
+        val identity = defaultIdentity()
+        val loading = invalidated.beginRender(identity, k1) as Loading
+        assertNotNull(invalidated.acceptImageFreeSnapshot(identity, loading.token, k1, snapshot))
+        invalidated.invalidate()
+        assertTrue("invalidate must drop the non-cached handoff", invalidated.beginRender(identity, k2) is Loading)
+
+        val switched = NoteRenderSession(NoteDocumentCache(maxBytes = 1024))
+        val loading2 = switched.beginRender(identity, k1) as Loading
+        assertNotNull(switched.acceptImageFreeSnapshot(identity, loading2.token, k1, snapshot))
+        val otherIdentity = identity.copy(imageRevision = 1L)
+        assertTrue(
+            "an identity change must drop the non-cached handoff",
+            switched.beginRender(otherIdentity, k2) is Loading
+        )
     }
 
     @Test

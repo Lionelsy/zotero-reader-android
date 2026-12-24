@@ -109,9 +109,10 @@ internal const val DEFAULT_NOTE_DOCUMENT_CACHE_MAX_BYTES: Long = 16L * 1024L * 1
  *
  * Entries are bounded by both [maxEntries] and an estimated UTF-16 byte budget ([maxBytes]).
  * A single document larger than the whole byte budget is never cached and also removes any
- * stale entry for the same key; very large notes with inline images are still displayed once,
- * they simply render again instead of staying in memory. [clear] bumps [clearGeneration] so
- * in-flight work started before a wipe cannot repopulate the cache.
+ * stale entry for the same key; very large notes with inline images are still displayed once and
+ * the coordinator may hand the just-committed snapshot back once to the composition that produced
+ * it, without occupying the bounded cache. [clear] bumps [clearGeneration] so in-flight work
+ * started before a wipe cannot repopulate the cache.
  */
 internal class NoteDocumentCache(
     maxEntries: Int = 4,
@@ -174,6 +175,13 @@ internal data class Loading(val key: NoteRenderKey, val token: Long) : NoteRende
  * both its token and key still match and the cache has not been cleared since [begin]. [invalidate]
  * additionally drops the active key and clears the cache, so identity changes cannot leave stale
  * documents behind.
+ *
+ * A document that is too large for the bounded cache (an over-budget K2 from a level-one
+ * degradation) is still handed back once by the next [begin] for the same key via a single
+ * non-cached handoff slot, so recomposition reuses the just-built snapshot and never triggers a
+ * third render. The slot holds only a reference to the snapshot the caller already owns, is
+ * dropped by [invalidate], and is replaced as soon as another key begins or another snapshot
+ * commits; it is not counted in [NoteDocumentCache.size] or [NoteDocumentCache.estimatedBytes].
  */
 internal class NoteRenderCoordinator(private val cache: NoteDocumentCache) {
     var generation: Long = 0L
@@ -181,17 +189,23 @@ internal class NoteRenderCoordinator(private val cache: NoteDocumentCache) {
     var activeKey: NoteRenderKey? = null
         private set
     private var activeCacheGeneration: Long = 0L
+    private var uncachedHandoff: Ready? = null
 
     fun begin(key: NoteRenderKey): NoteRenderStart {
         generation += 1
         activeKey = key
         activeCacheGeneration = cache.clearGeneration
         val cached = cache.getSnapshot(key)
-        return if (cached != null) {
-            Ready(key, cached.html, cached.contentHash)
-        } else {
-            Loading(key, generation)
+        if (cached != null) {
+            uncachedHandoff = null
+            return Ready(key, cached.html, cached.contentHash)
         }
+        val handoff = uncachedHandoff
+        if (handoff != null && handoff.key == key) {
+            return handoff
+        }
+        uncachedHandoff = null
+        return Loading(key, generation)
     }
 
     fun isCurrent(token: Long, key: NoteRenderKey): Boolean =
@@ -207,6 +221,13 @@ internal class NoteRenderCoordinator(private val cache: NoteDocumentCache) {
         if (!isCurrent(token, key)) return false
         if (degradation == NoteRenderDegradation.NONE) {
             cache.put(key, NoteDocumentSnapshot(html = html, contentHash = contentHash))
+            uncachedHandoff = if (cache.getSnapshot(key) != null) {
+                null
+            } else {
+                Ready(key, html, contentHash)
+            }
+        } else {
+            uncachedHandoff = null
         }
         return true
     }
@@ -214,6 +235,7 @@ internal class NoteRenderCoordinator(private val cache: NoteDocumentCache) {
     fun invalidate() {
         generation += 1
         activeKey = null
+        uncachedHandoff = null
         cache.clear()
     }
 
@@ -310,9 +332,10 @@ internal class NoteRenderSession(
     /**
      * Materializes the image-free view of a level-one degraded render: registers K2 =
      * `key.copy(imageFingerprint = "")` as a legitimate [NoteRenderDegradation.NONE] document and
-     * returns [Ready] so the next composition hits the cache instead of rendering a third time.
-     * Returns null without touching the cache when identity, token, key or cache generation are
-     * stale. The caller must have validated the original K1 token first.
+     * returns [Ready] so the next composition reuses the cached snapshot, or the coordinator's
+     * single non-cached handoff slot when the snapshot exceeds the cache byte budget, instead of
+     * rendering a third time. Returns null without touching the cache when identity, token, key
+     * or cache generation are stale. The caller must have validated the original K1 token first.
      */
     fun acceptImageFreeSnapshot(
         identity: NoteImageStateIdentity,

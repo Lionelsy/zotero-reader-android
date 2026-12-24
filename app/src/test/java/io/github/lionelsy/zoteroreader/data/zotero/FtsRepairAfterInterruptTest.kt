@@ -684,6 +684,66 @@ class FtsRepairAfterInterruptTest {
     }
 
     @Test
+    fun endRebuildSuccessThenFinalCommitFailure_doesNotRebuildAgain() = runBlocking {
+        try {
+            val keys = (1..500).map { "TOP%04d".format(it) }
+            val versionOf = keys.mapIndexed { index, key -> key to index + 1 }.toMap()
+            server.dispatcher = topFirstFullSyncDispatcher(keys, versionOf)
+            // Match only the final commit (it carries the active item count); earlier watermark
+            // advances during /deleted use the default zero count.
+            dao.failUpsertSyncStateWhen = { it.totalItemsSynced == 500 }
+            dao.failNextUpsertSyncStateWith = IllegalStateException("SENTINEL_FINAL_COMMIT_FAILURE")
+            val repo = createRepository(topFirstEnabled = true).also {
+                it.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+            }
+
+            val result = withTimeout(15_000L) { repo.syncLibraryWithResult(forceFullSync = false) }
+
+            assertTrue(result.isFailure)
+            assertEquals(SyncStage.ERROR, repo.syncProgress.value.stage)
+            assertTrue(repo.syncProgress.value.errorMessage.orEmpty().isNotBlank())
+            assertEquals("the end rebuild ran once and the commit-window failure must not rebuild again", 1, dao.rebuildFtsCalls)
+            assertEquals("leading check + repair marker check only", 2, dao.pendingMarkerCheckCalls)
+            assertFalse("the successful end rebuild cleared the marker", dao.ftsRebuildPending)
+            assertEquals(500, dao.items.size)
+            assertFalse(repo.syncProgress.value.isRunning)
+            assertNoRepairDiagnostic()
+        } finally {
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun endRebuildSuccessThenFinalCommitCancellation_doesNotRebuildAgain() = runBlocking {
+        try {
+            val keys = (1..500).map { "TPC%04d".format(it) }
+            val versionOf = keys.mapIndexed { index, key -> key to index + 1 }.toMap()
+            server.dispatcher = topFirstFullSyncDispatcher(keys, versionOf)
+            dao.failUpsertSyncStateWhen = { it.totalItemsSynced == 500 }
+            dao.failNextUpsertSyncStateWith = CancellationException("SENTINEL_FINAL_COMMIT_CE")
+            val repo = createRepository(topFirstEnabled = true).also {
+                it.retryPolicy = SyncRetryPolicy(minRequestIntervalMs = 0L)
+            }
+
+            val thrown = runCatching {
+                withTimeout(15_000L) { repo.syncLibraryWithResult(forceFullSync = false) }
+            }.exceptionOrNull()
+
+            assertTrue("original cancellation must propagate, got: $thrown", thrown is CancellationException)
+            assertTrue(thrown?.message.orEmpty().contains("SENTINEL_FINAL_COMMIT_CE"))
+            assertEquals("the end rebuild ran once and the cancelled commit must not rebuild again", 1, dao.rebuildFtsCalls)
+            assertEquals("leading check + repair marker check only", 2, dao.pendingMarkerCheckCalls)
+            assertFalse("the successful end rebuild cleared the marker", dao.ftsRebuildPending)
+            assertEquals(500, dao.items.size)
+            assertFalse(repo.syncProgress.value.isRunning)
+            assertNotEquals(SyncStage.ERROR, repo.syncProgress.value.stage)
+            assertNoRepairDiagnostic()
+        } finally {
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
     fun realJobCancel_repairRebuildCancellation_keepsOriginalCancelAndCleanup() = runBlocking {
         try {
             val keys = (1..60).map { "RJC%04d".format(it) }
@@ -878,13 +938,15 @@ class FtsRepairAfterInterruptTest {
     // -------------------------------------------------------------------------
 
     private fun createRepository(
-        client: OkHttpClient = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+        client: OkHttpClient = OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+        topFirstEnabled: Boolean = false
     ): ZoteroSyncRepository = ZoteroSyncRepository(
         libraryDao = dao,
         prefs = prefs,
         okHttpClient = client,
         baseUrl = server.url("/").toString(),
         clock = { fakeNow },
+        topFirstEnabled = topFirstEnabled,
         strings = strings
     )
 
@@ -919,6 +981,51 @@ class FtsRepairAfterInterruptTest {
         keys.joinToString(prefix = "[", postfix = "]") { key ->
             minimalItemJson(key, versionOf.getValue(key))
         }
+
+    /**
+     * Dispatcher for a large first sync with top-first prefetch: `/items/top` returns one item
+     * (then an empty page), versions lists every key, and batch requests echo the requested keys.
+     * This makes `persistedTopVersions` non-empty for the full run without changing the endpoint
+     * limits.
+     */
+    private fun topFirstFullSyncDispatcher(
+        keys: List<String>,
+        versionOf: Map<String, Int>
+    ): Dispatcher {
+        val version = versionOf.values.maxOrNull() ?: 0
+        return object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl
+                val path = url?.encodedPath.orEmpty()
+                return when {
+                    path.endsWith("/collections") -> jsonResponse(version, "[]")
+                    path.endsWith("/deleted") -> emptyDeletedResponse(version)
+                    path.endsWith("/items/top") -> {
+                        if (url?.queryParameter("start") == "0") {
+                            val first = keys.first()
+                            jsonResponse(version, "[${minimalItemJson(first, versionOf.getValue(first))}]")
+                        } else {
+                            jsonResponse(version, "[]")
+                        }
+                    }
+                    path.endsWith("/items") -> {
+                        if (url?.queryParameter("format") == "versions") {
+                            jsonResponse(version, versionsJson(keys))
+                        } else {
+                            val itemKeys = url?.queryParameter("itemKey").orEmpty()
+                            if (itemKeys.isEmpty()) {
+                                MockResponse().setResponseCode(400).setBody("unexpected item request")
+                            } else {
+                                val batch = itemKeys.split(",")
+                                jsonResponse(version, batchBody(batch, versionOf))
+                            }
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(400).setBody("unexpected request: ${request.path}")
+                }
+            }
+        }
+    }
 
     /**
      * Answers any unexpected request with a non-retryable failure, so a regression can never

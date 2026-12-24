@@ -485,6 +485,52 @@ class NoteRenderOutcomeRouterTest {
     }
 
     @Test
+    fun imagesDroppedOverBudgetK2NeverRendersAThirdTime() {
+        val cache = NoteDocumentCache(maxBytes = 1024)
+        val session = NoteRenderSession(cache)
+        val images = mapOf("KEYA0001" to available("KEYA0001", pngBytes(2, 2)))
+        val degradedSnapshot = NoteDocumentSnapshot("<html>" + "x".repeat(600) + "</html>", 7)
+        assertTrue("fixture snapshot must exceed the 1 KiB cache budget", degradedSnapshot.estimatedBytes > 1024L)
+        val calls = mutableListOf<Map<String, NoteImageLocalResult>>()
+        val stages = NoteRenderStages(
+            renderHtml = { keyArg, renderedImages, _ ->
+                assertEquals(key1, keyArg)
+                calls += renderedImages
+                if (renderedImages.isNotEmpty()) throw OutOfMemoryError("SENTINEL_OVER_BUDGET_OOM")
+                degradedSnapshot.html
+            },
+            onOutOfMemory = {}
+        )
+        val start = session.beginRender(identity, key1) as Loading
+
+        val result = runBlocking {
+            renderNoteDocumentWithFallback(key = key1, inlineImages = images, stages = stages)
+        }
+        assertEquals(2, calls.size)
+
+        val publication = routeNoteRenderResult(
+            result,
+            session,
+            identity,
+            start.token,
+            key1,
+            NoteRenderUiState()
+        )
+        assertTrue(publication is NoteRenderPublication.Apply)
+        val apply = publication as NoteRenderPublication.Apply
+        assertEquals(k2, apply.next.lastReadyDocument?.key)
+        assertEquals(0, session.cacheSize)
+
+        val nextStart = session.beginRender(identity, k2)
+        assertTrue("an over-budget K2 must come back Ready from the non-cached handoff", nextStart is Ready)
+        nextStart as Ready
+        assertEquals(degradedSnapshot.html, nextStart.html)
+        assertEquals("recomposition of an over-budget K2 must not render a third time", 2, calls.size)
+        assertNull(cache.get(key1))
+        assertNull(cache.get(k2))
+    }
+
+    @Test
     fun loadDataOutOfMemoryRequestsPendingPlainTextAndClearsReferences() {
         val events = mutableListOf<String>()
         val current = NoteRenderUiState(
