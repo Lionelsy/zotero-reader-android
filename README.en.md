@@ -6,7 +6,7 @@ Browse your Zotero library, notes, and PDFs on an Android phone in read-only mod
 
 Zotero Reader is an unofficial, read-only Zotero client: it syncs bibliographic data, notes, and annotations from a personal Zotero library, and reads PDFs on demand from OneDrive or a local folder on the phone. The app has no server or account system of its own; requests go directly to Zotero, Microsoft, and GitHub, and you authenticate with your own Zotero API key and a self-registered Azure app.
 
-> **Status:** Current version `1.3.1`. Signed APKs are distributed through GitHub Releases, or you can build from source.
+> **Status:** Current version `1.3.2`. Signed APKs are distributed through GitHub Releases, or you can build from source.
 
 ![Expanded three-pane view: collections and tags on the left, the item list in the middle, the selected item's details on the right](docs/screenshots/library-en.png)
 
