@@ -177,6 +177,32 @@ data class NoteFtsSourceRow(
 )
 
 /**
+ * One page request for the paged FTS notes stream. It carries both the OFFSET window used by the
+ * primary `@Query` and a `(afterParentKey, afterRowId)` cursor also consumed by the collector's
+ * strictly-advancing guard; the primary path reads only [offset]. The initial cursor is
+ * `("", Long.MIN_VALUE)`, which is below every non-blank parent key and every SQLite row id.
+ */
+data class FtsNotesPageRequest(
+    val parentItemKeys: List<String>,
+    val limit: Int,
+    val offset: Int,
+    val afterParentKey: String = "",
+    val afterRowId: Long = Long.MIN_VALUE
+)
+
+/**
+ * One row of the paged FTS notes projection (`rowid AS rowId`). [rowId] is the real SQLite
+ * implicit row id required by the strictly-advancing page guard; it is mandatory and always
+ * supplied by the query.
+ */
+data class NoteFtsPageRow(
+    val parentItemKey: String?,
+    val title: String,
+    val plainText: String,
+    val rowId: Long
+)
+
+/**
  * Metadata + character lengths of a single note row, used by [LibraryDao.loadNoteSafely]
  * to decide whether to read directly or stream `htmlContent`/`plainText` in safe `SUBSTR` chunks.
  */

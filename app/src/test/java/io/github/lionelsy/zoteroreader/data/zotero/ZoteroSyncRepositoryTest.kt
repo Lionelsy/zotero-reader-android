@@ -12,6 +12,7 @@ import io.github.lionelsy.zoteroreader.data.db.CollectionWithCount
 import io.github.lionelsy.zoteroreader.data.db.ItemCollectionCrossRef
 import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
+import io.github.lionelsy.zoteroreader.data.db.FtsNotesPageRequest
 import io.github.lionelsy.zoteroreader.data.db.ItemFtsEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemFtsSourceRow
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
@@ -24,9 +25,11 @@ import io.github.lionelsy.zoteroreader.data.db.ItemWithDetails
 import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteFtsPageRow
 import io.github.lionelsy.zoteroreader.data.db.NoteFtsSourceRow
 import io.github.lionelsy.zoteroreader.data.db.NoteMetaWithLengths
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.data.db.NotesPagingMode
 import io.github.lionelsy.zoteroreader.data.db.NoteWithItemInfo
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
@@ -34,6 +37,8 @@ import io.github.lionelsy.zoteroreader.data.db.SidebarCountsRow
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.db.SyncedRecordKeyVersion
 import io.github.lionelsy.zoteroreader.data.db.TagWithCount
+import io.github.lionelsy.zoteroreader.data.db.legacyCompareSqliteBinary
+import io.github.lionelsy.zoteroreader.data.db.legacySqliteSubstr
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.GeneralPrefsStore
 import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
@@ -5947,7 +5952,7 @@ class ZoteroSyncRepositoryTest {
      * `replaceItemRelations`, `markKeysDeleted`, `rebuildFtsIndex`, `clearAllLibraryData`)
      * directly from [LibraryDao].
      */
-    private class FakeLibraryDao : LibraryDao() {
+    internal class FakeLibraryDao : LibraryDao() {
         val collections = LinkedHashMap<String, CollectionEntity>()
         val items = LinkedHashMap<String, ItemEntity>()
         val itemCollections = LinkedHashSet<ItemCollectionCrossRef>()
@@ -5964,12 +5969,51 @@ class ZoteroSyncRepositoryTest {
         var refreshAllCalls: Int = 0
         var rebuildFtsCalls: Int = 0
 
+        /** One-shot failures thrown at the start of rebuildFtsIndex(), before calling super. */
+        val rebuildFailures = ArrayDeque<Throwable>()
+
+        /** 1-based isFtsRebuildPending() call count and a one-shot failure at that call index. */
+        var pendingMarkerCheckCalls: Int = 0
+        var failPendingMarkerCheckOnCall: Int? = null
+        var failNextPendingMarkerCheckWith: Throwable? = null
+
         /** Times `DELETE FROM item_fts WHERE itemKey IN (...)` ran, and the keys it scanned. */
         var ftsDeleteScanCalls: Int = 0
         var ftsDeleteScanKeyCount: Int = 0
 
         /** The marker row [LibraryDao.markFtsRebuildPending] writes; `DELETE FROM item_fts` removes it. */
         var ftsRebuildPending: Boolean = false
+
+        /** Green-phase FTS paging counters; legacy queries stay counted for the red guards. */
+        var getAllActiveItemsForFtsCalls: Int = 0
+        var getAllItemTagsCalls: Int = 0
+        var getAllActiveNotesForFtsCalls: Int = 0
+        var getActiveNotesForFtsByParentsChunkCalls: Int = 0
+        var getActiveItemsForFtsByKeysChunkCalls: Int = 0
+        var itemsPageCalls: Int = 0
+        var notesPageCalls: Int = 0
+        var ftsInsertCalls: Int = 0
+        var maxFtsItemTagsKeysPerQuery: Int = 0
+        var maxFtsActiveItemsKeysPerQuery: Int = 0
+        var maxFtsNotesParentsPerQuery: Int = 0
+        var maxFtsNotesPageRows: Int = 0
+        var maxFtsInsertBatchEntries: Int = 0
+        var maxFtsItemsPageRows: Int = 0
+        var ftsInsertObservedEntriesTotal: Int = 0
+        val deleteChunkSizes = mutableListOf<Int>()
+        val deleteChunkKeys = mutableListOf<List<String>>()
+
+        /** Rebuild rollback hook: an insert writes first, then throws while a rebuild is running. */
+        var ftsRebuildInProgress: Boolean = false
+        var failNextRebuildInsertWith: Throwable? = null
+
+        /**
+         * Stable insertion-order note row ids (1..n) assigned once per note key, and the paging
+         * mode used by [fetchActiveNotesForFtsPage] (primary OFFSET or keyset cursor).
+         */
+        val noteRowIds = HashMap<String, Long>()
+        private var nextNoteRowId = 0L
+        var notesPagingMode: NotesPagingMode = NotesPagingMode.PRIMARY_OFFSET
 
         /** Order of the derived-data and write calls the tests reason about. */
         val callLog = CopyOnWriteArrayList<String>()
@@ -6513,16 +6557,19 @@ class ZoteroSyncRepositoryTest {
             return items.values.filter { !it.deleted && !it.isTrashed }
         }
 
-        override suspend fun getAllItemTags(): List<ItemTagEntity> =
-            itemTags.values.toList()
+        override suspend fun getAllItemTags(): List<ItemTagEntity> {
+            getAllItemTagsCalls++
+            return itemTags.values.toList()
+        }
 
         override suspend fun getAllActiveNotes(): List<NoteEntity> {
             getAllActiveNotesCalls++
             return notes.values.filter { !it.isDeleted }
         }
 
-        override suspend fun getAllActiveItemsForFts(): List<ItemFtsSourceRow> =
-            items.values
+        override suspend fun getAllActiveItemsForFts(): List<ItemFtsSourceRow> {
+            getAllActiveItemsForFtsCalls++
+            return items.values
                 .filter { !it.deleted && !it.isTrashed }
                 .map {
                     ItemFtsSourceRow(
@@ -6534,9 +6581,11 @@ class ZoteroSyncRepositoryTest {
                         abstractNote = it.abstractNote.take(8_000)
                     )
                 }
+        }
 
-        override suspend fun getAllActiveNotesForFts(): List<NoteFtsSourceRow> =
-            notes.values
+        override suspend fun getAllActiveNotesForFts(): List<NoteFtsSourceRow> {
+            getAllActiveNotesForFtsCalls++
+            return notes.values
                 .filter { !it.isDeleted && it.parentItemKey != null }
                 .map {
                     NoteFtsSourceRow(
@@ -6545,6 +6594,7 @@ class ZoteroSyncRepositoryTest {
                         plainText = it.plainText.take(32_000)
                     )
                 }
+        }
 
         override suspend fun markItemRead(itemKey: String, isRead: Boolean, lastReadAt: Long) {
             val existing = items[itemKey] ?: return
@@ -6617,30 +6667,141 @@ class ZoteroSyncRepositoryTest {
             require(itemKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${itemKeys.size}" }
             ftsDeleteScanCalls++
             ftsDeleteScanKeyCount += itemKeys.size
+            deleteChunkSizes.add(itemKeys.size)
+            deleteChunkKeys.add(itemKeys.toList())
             val wanted = itemKeys.toSet()
             ftsEntries.removeAll { it.itemKey in wanted }
         }
 
-        override suspend fun getActiveItemsForFtsByKeysChunk(itemKeys: List<String>): List<ItemFtsSourceRow> {
-            require(itemKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${itemKeys.size}" }
-            val wanted = itemKeys.toSet()
-            return items.values
-                .filter { it.key in wanted && !it.deleted && !it.isTrashed }
-                .map {
-                    ItemFtsSourceRow(
-                        key = it.key,
-                        title = it.title,
-                        creatorsSummary = it.creatorsSummary,
-                        creatorsJson = it.creatorsJson,
-                        publicationTitle = it.publicationTitle,
-                        abstractNote = it.abstractNote.take(8_000)
+        /**
+         * Stable insertion-order note row ids: the first page call assigns 1..n following
+         * [notes] insertion order; existing ids never change, deleted notes keep theirs, and a
+         * value update keeps the note's id.
+         */
+        private fun ensureNoteRowIdsAssigned() {
+            for (key in notes.keys) {
+                if (noteRowIds[key] == null) {
+                    noteRowIds[key] = ++nextNoteRowId
+                }
+            }
+        }
+
+        private fun activeFtsItemsSorted(): List<ItemEntity> =
+            items.values
+                .filter { !it.deleted && !it.isTrashed }
+                .sortedWith(Comparator<ItemEntity> { a, b -> legacyCompareSqliteBinary(a.key, b.key) })
+
+        private fun ItemEntity.toFtsSourceRow(): ItemFtsSourceRow = ItemFtsSourceRow(
+            key = key,
+            title = title,
+            creatorsSummary = creatorsSummary,
+            creatorsJson = creatorsJson,
+            publicationTitle = publicationTitle,
+            abstractNote = legacySqliteSubstr(abstractNote, 8_000)
+        )
+
+        /**
+         * Shared notes page computation for both the `@Query`-shaped entry point and the
+         * adapter override: active notes of the requested parents, projected with SQLite
+         * SUBSTR semantics, ordered by (SQLite BINARY parent, stable rowId). In
+         * [NotesPagingMode.PRIMARY_OFFSET] the request window is `drop(offset).take(limit)`;
+         * in [NotesPagingMode.KEYSET] rows must be strictly past the `(afterParentKey,
+         * afterRowId)` cursor. Both modes yield the same rows on the same ordered fixture.
+         */
+        private fun activeNotesForParentsPage(request: FtsNotesPageRequest): List<NoteFtsPageRow> {
+            require(request.parentItemKeys.size + 2 <= 999) {
+                "SQLite 999 bind-parameter limit exceeded: ${request.parentItemKeys.size + 2}"
+            }
+            ensureNoteRowIdsAssigned()
+            val parentSet = request.parentItemKeys.toSet()
+            val ordered = notes.values
+                .mapNotNull { note ->
+                    val parent = note.parentItemKey
+                    if (note.isDeleted || parent == null || parent !in parentSet) {
+                        return@mapNotNull null
+                    }
+                    NoteFtsPageRow(
+                        parentItemKey = parent,
+                        title = note.title,
+                        plainText = legacySqliteSubstr(note.plainText, 32_000),
+                        rowId = noteRowIds.getValue(note.key)
                     )
                 }
+                .sortedWith(Comparator<NoteFtsPageRow> { a, b ->
+                    val byParent = legacyCompareSqliteBinary(
+                        a.parentItemKey.orEmpty(),
+                        b.parentItemKey.orEmpty()
+                    )
+                    if (byParent != 0) byParent else a.rowId.compareTo(b.rowId)
+                })
+            return when (notesPagingMode) {
+                NotesPagingMode.PRIMARY_OFFSET -> ordered.drop(request.offset).take(request.limit)
+                NotesPagingMode.KEYSET -> ordered
+                    .filter { row ->
+                        val parent = row.parentItemKey.orEmpty()
+                        legacyCompareSqliteBinary(parent, request.afterParentKey) > 0 ||
+                            (parent == request.afterParentKey && row.rowId > request.afterRowId)
+                    }
+                    .take(request.limit)
+            }
+        }
+
+        override suspend fun getActiveItemsForFtsFirstPage(limit: Int): List<ItemFtsSourceRow> {
+            itemsPageCalls++
+            val page = activeFtsItemsSorted().take(limit).map { it.toFtsSourceRow() }
+            maxFtsItemsPageRows = maxOf(maxFtsItemsPageRows, page.size)
+            return page
+        }
+
+        override suspend fun getActiveItemsForFtsAfterKey(
+            afterKey: String,
+            limit: Int
+        ): List<ItemFtsSourceRow> {
+            itemsPageCalls++
+            val page = activeFtsItemsSorted()
+                .filter { legacyCompareSqliteBinary(it.key, afterKey) > 0 }
+                .take(limit)
+                .map { it.toFtsSourceRow() }
+            maxFtsItemsPageRows = maxOf(maxFtsItemsPageRows, page.size)
+            return page
+        }
+
+        override suspend fun getActiveNotesForFtsPage(
+            parentItemKeys: List<String>,
+            limit: Int,
+            offset: Int
+        ): List<NoteFtsPageRow> = activeNotesForParentsPage(
+            FtsNotesPageRequest(
+                parentItemKeys = parentItemKeys,
+                limit = limit,
+                offset = offset
+            )
+        )
+
+        override suspend fun fetchActiveNotesForFtsPage(
+            request: FtsNotesPageRequest
+        ): List<NoteFtsPageRow> {
+            notesPageCalls++
+            maxFtsNotesParentsPerQuery = maxOf(maxFtsNotesParentsPerQuery, request.parentItemKeys.size)
+            val page = activeNotesForParentsPage(request)
+            maxFtsNotesPageRows = maxOf(maxFtsNotesPageRows, page.size)
+            return page
+        }
+
+        override suspend fun getActiveItemsForFtsByKeysChunk(itemKeys: List<String>): List<ItemFtsSourceRow> {
+            require(itemKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${itemKeys.size}" }
+            getActiveItemsForFtsByKeysChunkCalls++
+            maxFtsActiveItemsKeysPerQuery = maxOf(maxFtsActiveItemsKeysPerQuery, itemKeys.size)
+            val wanted = itemKeys.toSet()
+            return activeFtsItemsSorted()
+                .filter { it.key in wanted }
+                .map { it.toFtsSourceRow() }
         }
 
         override suspend fun getActiveNotesForFtsByParentsChunk(
             parentItemKeys: List<String>
         ): List<NoteFtsSourceRow> {
+            getActiveNotesForFtsByParentsChunkCalls++
             require(parentItemKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${parentItemKeys.size}" }
             val wanted = parentItemKeys.toSet()
             return notes.values
@@ -6656,8 +6817,14 @@ class ZoteroSyncRepositoryTest {
 
         override suspend fun getItemTagsForItemsChunk(itemKeys: List<String>): List<ItemTagEntity> {
             require(itemKeys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${itemKeys.size}" }
+            maxFtsItemTagsKeysPerQuery = maxOf(maxFtsItemTagsKeysPerQuery, itemKeys.size)
             val wanted = itemKeys.toSet()
-            return itemTags.values.filter { it.itemKey in wanted }
+            return itemTags.values
+                .filter { it.itemKey in wanted }
+                .sortedWith(Comparator<ItemTagEntity> { a, b ->
+                    val byItem = legacyCompareSqliteBinary(a.itemKey, b.itemKey)
+                    if (byItem != 0) byItem else legacyCompareSqliteBinary(a.tag, b.tag)
+                })
         }
 
         override suspend fun getNoteParentItemKeysChunk(noteKeys: List<String>): List<String> {
@@ -6708,7 +6875,22 @@ class ZoteroSyncRepositoryTest {
             currentCoroutineContext().ensureActive()
             rebuildFtsCalls++
             callLog.add("rebuildFts")
-            super.rebuildFtsIndex()
+            val failure = rebuildFailures.removeFirstOrNull()
+            if (failure != null) throw failure
+            val entriesBefore = ftsEntries.toList()
+            val pendingBefore = ftsRebuildPending
+            ftsRebuildInProgress = true
+            try {
+                super.rebuildFtsIndex()
+            } catch (t: Throwable) {
+                // Like Room's @Transaction rollback: restore the pre-rebuild rows and marker.
+                ftsEntries.clear()
+                ftsEntries.addAll(entriesBefore)
+                ftsRebuildPending = pendingBefore
+                throw t
+            } finally {
+                ftsRebuildInProgress = false
+            }
         }
 
         override suspend fun markFtsRebuildPending() {
@@ -6716,7 +6898,17 @@ class ZoteroSyncRepositoryTest {
             callLog.add("markFtsRebuildPending")
         }
 
-        override suspend fun isFtsRebuildPending(): Boolean = ftsRebuildPending
+        override suspend fun isFtsRebuildPending(): Boolean {
+            pendingMarkerCheckCalls++
+            if (failPendingMarkerCheckOnCall == pendingMarkerCheckCalls) {
+                failPendingMarkerCheckOnCall = null
+                failNextPendingMarkerCheckWith?.let { failure ->
+                    failNextPendingMarkerCheckWith = null
+                    throw failure
+                }
+            }
+            return ftsRebuildPending
+        }
 
         override fun observeSyncState(): Flow<SyncStateEntity?> = flowOf(syncState)
 
@@ -6808,7 +7000,16 @@ class ZoteroSyncRepositoryTest {
         }
 
         override suspend fun insertFtsEntries(entries: List<ItemFtsEntity>) {
+            ftsInsertCalls++
+            ftsInsertObservedEntriesTotal += entries.size
+            maxFtsInsertBatchEntries = maxOf(maxFtsInsertBatchEntries, entries.size)
             ftsEntries.addAll(entries)
+            if (ftsRebuildInProgress) {
+                failNextRebuildInsertWith?.let { failure ->
+                    failNextRebuildInsertWith = null
+                    throw failure
+                }
+            }
         }
 
         override suspend fun deleteAllCollections() {

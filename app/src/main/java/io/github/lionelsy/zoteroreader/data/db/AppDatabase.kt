@@ -134,17 +134,17 @@ abstract class AppDatabase : RoomDatabase() {
                         "SELECT i.`key`, i.title, i.creatorsSummary, i.publicationTitle, " +
                         "SUBSTR(i.abstractNote, 1, 8000), " +
                         // The derived tables force a deterministic concat order identical to the
-                        // Kotlin builder (`LibraryDao.buildFtsEntries`: tags by (itemKey, tag),
+                        // Kotlin builder (`FtsRebuildEngine.buildFtsEntries`: tags by (itemKey, tag),
                         // notes by (parentItemKey, rowid)). Without it SQLite may emit a different
                         // order than an incremental rebuild, so the 32,000-char notes cap would
                         // index a different tail after a migration vs. after a later sync.
                         "COALESCE((SELECT group_concat(tag, ' ') FROM " +
                         "(SELECT itemKey, tag FROM item_tags ORDER BY itemKey, tag) t " +
                         "WHERE t.itemKey = i.`key`), ''), " +
-                        // Mirror LibraryDao.buildBoundedFtsNotesText: trim each "title plainText"
-                        // segment, skip blank notes, join with one space, then cap the TOTAL at
-                        // 32,000 (not each note at 16,000) so a later incremental rebuild does not
-                        // index a different tail.
+                        // Mirror FtsRebuildEngine.BoundedFtsNotesTextBuilder: trim each
+                        // "title plainText" segment, skip blank notes, join with one space, then
+                        // cap the TOTAL at 32,000 (not each note at 16,000) so a later incremental
+                        // rebuild does not index a different tail.
                         "SUBSTR(COALESCE((SELECT group_concat(TRIM(n.title || ' ' || n.plainText), ' ') FROM " +
                         "(SELECT parentItemKey, title, plainText FROM notes " +
                         "WHERE isDeleted = 0 AND TRIM(title || ' ' || plainText) <> '' " +
@@ -194,7 +194,7 @@ abstract class AppDatabase : RoomDatabase() {
                         "SELECT i.`key`, i.title, i.creatorsSummary, '', i.publicationTitle, " +
                         "SUBSTR(i.abstractNote, 1, 8000), " +
                         // Same deterministic concat order as MIGRATION_2_3 and
-                        // `LibraryDao.buildFtsEntries`: tags by (itemKey, tag), notes by
+                        // `FtsRebuildEngine.buildFtsEntries`: tags by (itemKey, tag), notes by
                         // (parentItemKey, rowid), the notes text capped at 32,000 chars.
                         "COALESCE((SELECT group_concat(tag, ' ') FROM " +
                         "(SELECT itemKey, tag FROM item_tags ORDER BY itemKey, tag) t " +

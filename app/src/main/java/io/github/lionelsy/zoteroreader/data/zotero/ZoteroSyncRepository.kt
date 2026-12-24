@@ -462,6 +462,22 @@ class ZoteroSyncRepository internal constructor(
         val persistedTopVersions = LinkedHashMap<String, Long>()
         // Whether this run wrote batches while FTS maintenance was deferred to one rebuild.
         var ftsDeferred = false
+        // Whether a whole-index FTS rebuild already failed in this run. Rebuilds are never retried in
+        // the same run: the committed pending marker survives for the next run's leading repair.
+        var ftsRebuildFailedThisRun = false
+
+        // Single entry point for the two whole-index rebuilds of a full sync (leading pending-marker
+        // repair and end-of-full-sync rebuild). A failure (including cancellation, OOM or other Error)
+        // marks the run failed and is rethrown unchanged so the existing catch paths decide the outcome.
+        suspend fun rebuildFtsOnce() {
+            if (ftsRebuildFailedThisRun) return
+            try {
+                perfTraceSuspend("sync.rebuild_fts") { libraryDao.rebuildFtsIndex() }
+            } catch (t: Throwable) {
+                ftsRebuildFailedThisRun = true
+                throw t
+            }
+        }
 
         try {
             // A process killed in the middle of a full sync can leave the pending marker behind.
@@ -469,7 +485,7 @@ class ZoteroSyncRepository internal constructor(
             // attempted offline) leaves the items persisted earlier searchable.
             if (pendingFtsRebuildIsNeeded()) {
                 emitRunProgress(run, SyncStage.REBUILDING_INDEX, strings[R.string.data_zotero_sync_rebuilding_index])
-                perfTraceSuspend("sync.rebuild_fts") { libraryDao.rebuildFtsIndex() }
+                rebuildFtsOnce()
             }
             var userId = prefs.zoteroUserId?.trim().orEmpty()
             if (userId.isEmpty()) {
@@ -891,7 +907,7 @@ class ZoteroSyncRepository internal constructor(
                 if (forceFullSync) {
                     libraryDao.refreshAllItemAttachmentFlags()
                 }
-                perfTraceSuspend("sync.rebuild_fts") { libraryDao.rebuildFtsIndex() }
+                rebuildFtsOnce()
                 ftsDeferred = false
             }
 
@@ -978,8 +994,15 @@ class ZoteroSyncRepository internal constructor(
             )
         } catch (e: CancellationException) {
             // A full sync deferred FTS to its end; a cancelled run never reaches that end, so
-            // repair the index before returning, outside the cancellation.
-            repairDeferredFtsAfterInterruptedFullSync(ftsDeferred || persistedTopVersions.isNotEmpty())
+            // repair the index before returning, outside the cancellation. At most one whole-index
+            // rebuild runs per run: if an earlier rebuild already failed, the committed marker is
+            // left for the next run instead of being retried here. A cancelled repair is never
+            // diagnosed; the original cancellation and the cleanup below stay the observable outcome.
+            repairDeferredFtsAfterInterruptedFullSync(
+                deferred = ftsDeferred || persistedTopVersions.isNotEmpty(),
+                rebuildAlreadyFailed = ftsRebuildFailedThisRun,
+                fromCancelPath = true
+            )
             // Batches already persisted keep their checkpoint; never leave the UI "running" or
             // stuck on a retry/cooldown wait this cancelled run will never continue. Keep the
             // stage as it was: a cancel is not a failure and not a completion.
@@ -996,8 +1019,32 @@ class ZoteroSyncRepository internal constructor(
             throw e
         } catch (e: Throwable) {
             // Same obligation as the cancel path: batches committed without FTS maintenance must
-            // stay searchable even when the run failed halfway through.
-            repairDeferredFtsAfterInterruptedFullSync(ftsDeferred || persistedTopVersions.isNotEmpty())
+            // stay searchable even when the run failed halfway through. At most one whole-index
+            // rebuild per run: if an earlier rebuild already failed this run, leave the committed
+            // marker for the next run instead of retrying here. The repair never masks `e`: a
+            // non-cancellation repair failure is recorded as a fixed diagnostic and swallowed.
+            // If the repair itself is cancelled on this live path, run the same cancel cleanup as
+            // the cancel path before rethrowing (no diagnostic, no lastError / ERROR stage write);
+            // the finally below still runs.
+            try {
+                repairDeferredFtsAfterInterruptedFullSync(
+                    deferred = ftsDeferred || persistedTopVersions.isNotEmpty(),
+                    rebuildAlreadyFailed = ftsRebuildFailedThisRun,
+                    fromCancelPath = false
+                )
+            } catch (ce: CancellationException) {
+                emitBase(
+                    _syncProgress.value.copy(
+                        isRunning = false,
+                        errorMessage = null,
+                        message = "",
+                        retryAttempt = 0,
+                        retryDelaySeconds = 0,
+                        cooldownSeconds = 0
+                    )
+                )
+                throw ce
+            }
             // Keep consecutive-failure counters even for an aborted run, otherwise a malformed
             // record could never reach the quarantine threshold when the sync fails elsewhere.
             val safeMessage = buildSafeSyncErrorMessage(
@@ -1114,20 +1161,51 @@ class ZoteroSyncRepository internal constructor(
      * whole-index rebuild. Runs under [NonCancellable] so a cancelled run finishes the repair
      * before releasing the sync mutex. The committed pending marker is checked as well as
      * [deferred] so a cancellation right after a batch transaction commits still repairs the
-     * index. A failed repair is swallowed because each deferred batch already committed the
-     * pending marker, so the next sync retries [LibraryDao.rebuildFtsIndex].
+     * index.
+     *
+     * At most one whole-index rebuild runs per sync run: when [rebuildAlreadyFailed] is true an
+     * earlier rebuild already failed this run, so the marker is left for the next sync's leading
+     * repair. [fromCancelPath] is passed explicitly by the caller (true from the cancellation
+     * catch, false from the failure catch) so cancellation is never inferred from coroutine state:
+     * on the cancel path a cancelled marker read or rebuild returns without recording anything,
+     * leaving the original cancellation and its cleanup to run; on the live path a cancellation is
+     * rethrown and the caller performs the cancel cleanup before rethrowing it. A non-cancellation
+     * repair failure (including `OutOfMemoryError`) is recorded as a fixed diagnostic and swallowed
+     * because each deferred batch already committed the pending marker, so the next sync retries
+     * [LibraryDao.rebuildFtsIndex]; the original failure is never masked.
      */
-    private suspend fun repairDeferredFtsAfterInterruptedFullSync(deferred: Boolean) {
+    private suspend fun repairDeferredFtsAfterInterruptedFullSync(
+        deferred: Boolean,
+        rebuildAlreadyFailed: Boolean = false,
+        fromCancelPath: Boolean
+    ) {
+        if (rebuildAlreadyFailed) return
+
         withContext(NonCancellable) {
             val markerPending = try {
                 libraryDao.isFtsRebuildPending()
             } catch (e: CancellationException) {
+                if (fromCancelPath) return@withContext
                 throw e
             } catch (t: Throwable) {
                 deferred
             }
             if (!deferred && !markerPending) return@withContext
-            runCatching { libraryDao.rebuildFtsIndex() }
+
+            try {
+                libraryDao.rebuildFtsIndex()
+            } catch (e: CancellationException) {
+                if (fromCancelPath) return@withContext
+                throw e
+            } catch (t: Throwable) {
+                // Fixed diagnostic only: the raw throwable/message never reaches the crash ring.
+                // Swallowed so the original failure (live path) or original cancellation (cancel
+                // path) stays observable; OOM from the recorder itself is swallowed by the helper,
+                // while cancellation or other Error from the recorder propagates.
+                FtsRepairDiagnostics.recordFtsRepairFailure { tag, fixed ->
+                    SafeCrashRecorder.recordNonFatal(tag, fixed)
+                }
+            }
         }
     }
 
