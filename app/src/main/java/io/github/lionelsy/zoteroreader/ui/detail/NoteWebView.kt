@@ -89,7 +89,11 @@ import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.perfTrace
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -227,7 +231,11 @@ fun NoteWebView(
             imageFingerprint = resolved.fingerprint
         )
     }
-    val renderStart = remember(imageStateIdentity, renderKey) {
+    var degradedPlainText by remember(htmlContent, imageStateIdentity) { mutableStateOf<String?>(null) }
+    var plainTextFailed by remember(htmlContent, imageStateIdentity) { mutableStateOf(false) }
+    var plainTextPending by remember(htmlContent, imageStateIdentity) { mutableStateOf(false) }
+    var renderEpoch by remember(htmlContent, imageStateIdentity) { mutableIntStateOf(0) }
+    val renderStart = remember(imageStateIdentity, renderKey, renderEpoch) {
         renderKey?.let { session.beginRender(imageStateIdentity, it) }
     }
     var lastReadyDocument by remember(imageStateIdentity) { mutableStateOf<Ready?>(null) }
@@ -262,9 +270,46 @@ fun NoteWebView(
     }
     val styledDocument = styledDocumentSnapshot.html
     val styledDocumentContentHash = styledDocumentSnapshot.contentHash
-    LaunchedEffect(imageStateIdentity, renderKey, renderStart, currentInlineImages) {
+    val showingOomPlainText = plainTextPending || degradedPlainText != null
+    fun currentUiState() = NoteRenderUiState(
+        lastReadyDocument = lastReadyDocument,
+        lastDisplayedDocument = lastDisplayedDocument,
+        degradedPlainText = degradedPlainText,
+        plainTextFailed = plainTextFailed,
+        plainTextPending = plainTextPending,
+        renderEpoch = renderEpoch
+    )
+    fun applyPublication(publication: NoteRenderPublication) {
+        if (publication !is NoteRenderPublication.Apply) return
+        val next = publication.next
+        lastReadyDocument = next.lastReadyDocument
+        lastDisplayedDocument = next.lastDisplayedDocument
+        degradedPlainText = next.degradedPlainText
+        plainTextFailed = next.plainTextFailed
+        plainTextPending = next.plainTextPending
+        renderEpoch = next.renderEpoch
+        if (publication.clearResolvedInlineImages) {
+            resolvedInlineImages = NoteResolvedInlineImages.EMPTY
+        }
+    }
+    fun applyRetryUiState(state: NoteRenderUiState) {
+        lastReadyDocument = state.lastReadyDocument
+        lastDisplayedDocument = state.lastDisplayedDocument
+        degradedPlainText = state.degradedPlainText
+        plainTextFailed = state.plainTextFailed
+        plainTextPending = state.plainTextPending
+        renderEpoch = state.renderEpoch
+    }
+    LaunchedEffect(
+        imageStateIdentity,
+        renderKey,
+        renderStart,
+        currentInlineImages,
+        renderEpoch,
+        plainTextPending
+    ) {
+        if (plainTextPending || degradedPlainText != null) return@LaunchedEffect
         val key = renderKey ?: return@LaunchedEffect
-        val resolved = currentInlineImages ?: return@LaunchedEffect
         when (val start = renderStart) {
             null -> Unit
             is Ready -> {
@@ -272,17 +317,36 @@ fun NoteWebView(
                 lastDisplayedDocument = NoteDocumentSnapshot(start.html, start.contentHash)
             }
             is Loading -> {
-                val rendered = renderNoteDocumentForDisplay(
+                val result = renderNoteDocumentForDisplay(
                     key = key,
-                    inlineImages = resolved.results,
+                    inlineImages = currentInlineImages?.results ?: emptyMap(),
                     imageLimits = NoteImageInlineLimits()
                 )
-                if (session.commitRender(imageStateIdentity, start.token, key, rendered)) {
-                    lastReadyDocument = Ready(key, rendered.html, rendered.contentHash)
-                    lastDisplayedDocument = rendered
-                }
+                applyPublication(
+                    routeNoteRenderResult(
+                        result = result,
+                        session = session,
+                        identity = imageStateIdentity,
+                        token = start.token,
+                        key = key,
+                        current = currentUiState()
+                    )
+                )
             }
         }
+    }
+    LaunchedEffect(plainTextPending, htmlContent, imageStateIdentity) {
+        if (!plainTextPending) return@LaunchedEffect
+        val key = noteRenderKeyFor(
+            rawHtml = htmlContent,
+            isDarkTheme = isDark,
+            isCompactPreview = isCompactPreview,
+            usePaperBackground = usePaperBackground,
+            strings = strings,
+            imageFingerprint = currentInlineImages?.fingerprint.orEmpty()
+        )
+        val result = buildNotePlainTextForLoadOutOfMemory(key = key)
+        applyPublication(routeLoadOutOfMemoryPlainTextBuilt(currentUiState(), result))
     }
 
     var webViewInitFailed by remember { mutableStateOf(false) }
@@ -317,17 +381,29 @@ fun NoteWebView(
         }
     }
 
-    if (webViewInitFailed) {
+    if (webViewInitFailed || showingOomPlainText) {
         NotePlainTextFallbackView(
             rawHtml = htmlContent,
             isCompactPreview = isCompactPreview,
             usePaperBackground = usePaperBackground,
             retryPlan = retryState.plan,
-            onRetry = {
-                retryState = retryState.afterRetryRequested()
-                rebuildGeneration += 1
-                webViewInitFailed = false
+            onRetry = if (showingOomPlainText) {
+                {
+                    val outcome = requestPlainTextRetry(currentUiState(), retryState)
+                    if (outcome.retryAccepted) {
+                        retryState = outcome.retryState
+                        applyRetryUiState(outcome.uiState)
+                    }
+                }
+            } else {
+                {
+                    retryState = retryState.afterRetryRequested()
+                    rebuildGeneration += 1
+                    webViewInitFailed = false
+                }
             },
+            plainTextOverride = if (plainTextPending) null else degradedPlainText,
+            plainTextPending = plainTextPending,
             modifier = modifier
         )
         return
@@ -539,7 +615,7 @@ fun NoteWebView(
                     // The next onPageFinished measurement belongs to a new document; let the overflow
                     // callback fire again even when the boolean happens to match the previous note.
                     holder.lastOverflow = null
-                    runCatching {
+                    try {
                         webView.loadDataWithBaseURL(
                             NOTE_BASE_URL,
                             styledDocument,
@@ -547,7 +623,19 @@ fun NoteWebView(
                             "UTF-8",
                             null
                         )
-                    }.onFailure { t ->
+                    } catch (_: OutOfMemoryError) {
+                        // Fixed sanitized diagnostic, drop large references, build plain text off main.
+                        applyPublication(
+                            routeNoteLoadDataOutOfMemory(
+                                current = currentUiState(),
+                                onOutOfMemory = {
+                                    recordNoteRenderOutOfMemory(NoteRenderDegradation.PLAIN_TEXT)
+                                }
+                            )
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Exception) {
                         SafeCrashRecorder.recordNonFatal("note_webview_load", t)
                         webViewInitFailed = true
                     }
@@ -579,19 +667,33 @@ fun NoteWebView(
 /**
  * Resolves keyed note images off the main thread. Extracting keys runs a full sanitizer pass over
  * up to 1 MiB of note HTML and the render fingerprint hashes up to the inline byte budget, so the
- * whole resolution runs on [Dispatchers.Default]. The local image service still performs its own
- * I/O on the dispatcher it configures.
+ * whole resolution runs on [dispatcher] (default [Dispatchers.Default]). The local image service
+ * still performs its own I/O on the dispatcher it configures.
+ *
+ * The outer try wraps [withContext], so an OOM thrown while dispatching (or escaping the inner
+ * resolution) degrades to [NoteResolvedInlineImages.EMPTY] with one fixed diagnostic through the
+ * best-effort [notifyImageResolveOutOfMemory] helper; cancellation and other errors propagate.
  */
 internal suspend fun resolveNoteInlineImagesForRender(
     rawHtml: String,
     imageService: NoteImageLocalService?,
-    strings: AppStrings
-): NoteResolvedInlineImages = withContext(Dispatchers.Default) {
-    resolveNoteInlineImages(
-        rawHtml = rawHtml,
-        imageService = imageService,
-        strings = strings
-    )
+    strings: AppStrings,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    onOutOfMemory: () -> Unit = ::recordNoteImageResolveOutOfMemory
+): NoteResolvedInlineImages = try {
+    withContext(dispatcher) {
+        resolveNoteInlineImages(
+            rawHtml = rawHtml,
+            imageService = imageService,
+            strings = strings
+        )
+    }
+} catch (ce: CancellationException) {
+    throw ce
+} catch (_: OutOfMemoryError) {
+    currentCoroutineContext().ensureActive()
+    notifyImageResolveOutOfMemory(onOutOfMemory)
+    NoteResolvedInlineImages.EMPTY
 }
 
 private class NoteWebViewHolder(
@@ -732,14 +834,24 @@ private fun NotePlainTextFallbackView(
     usePaperBackground: Boolean,
     retryPlan: NoteWebViewRetryPlan,
     onRetry: () -> Unit,
+    plainTextOverride: String? = null,
+    plainTextPending: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val emptyNoteText = stringResource(R.string.reader_note_web_view_empty_note)
     val strings = rememberAppStrings()
-    val plainText = remember(rawHtml, emptyNoteText, strings) {
-        htmlToSafePlainTextFallback(rawHtml, strings).ifBlank { emptyNoteText }
+    val plainText: String? = remember(
+        rawHtml,
+        emptyNoteText,
+        strings,
+        plainTextOverride,
+        plainTextPending
+    ) {
+        resolveNotePlainTextBody(plainTextOverride, plainTextPending, emptyNoteText) {
+            htmlToSafePlainTextFallback(rawHtml, strings)
+        }
     }
     val containerBg = if (usePaperBackground) extended.notePaperSurface else colors.surface
     val scrollState = rememberScrollState()
@@ -804,12 +916,14 @@ private fun NotePlainTextFallbackView(
                 )
             }
         }
-        SelectionContainer {
-            Text(
-                text = plainText,
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.onSurface
-            )
+        if (plainText != null) {
+            SelectionContainer {
+                Text(
+                    text = plainText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurface
+                )
+            }
         }
     }
 }
@@ -1497,6 +1611,326 @@ internal fun escapeHtml(plain: String): String {
         .replace("\n", "<br/>")
 }
 
+/**
+ * Streaming, write-only equivalent of [localizeNoteNotices] for the editorial HTML body: the
+ * stored notice markers and legacy Chinese sentences are replaced with the current language copy
+ * while characters flow through to [downstream]. At most one pattern length minus one character
+ * is held back, so a match split across chunks is still replaced and no whole-body copy is made.
+ */
+internal class NoteNoticeLocalisingSink(
+    private val downstream: NoteHtmlSink,
+    strings: AppStrings
+) : NoteHtmlSink {
+    private val patterns: Array<String>
+    private val replacements: Array<String>
+    private val pending = StringBuilder(128)
+
+    init {
+        val builtPatterns = ArrayList<String>(4)
+        val builtReplacements = ArrayList<String>(4)
+        for (notice in STORED_NOTE_NOTICES) {
+            val copy = noteNoticeCopy(notice.textResId, strings, plainText = false)
+            builtPatterns.add(notice.marker)
+            builtReplacements.add(copy)
+            builtPatterns.add(notice.legacyHtml)
+            builtReplacements.add(copy)
+        }
+        patterns = builtPatterns.toTypedArray()
+        replacements = builtReplacements.toTypedArray()
+    }
+
+    private fun matchesPattern(pattern: String, start: Int, length: Int): Boolean {
+        var k = 0
+        while (k < length) {
+            if (pending[start + k] != pattern[k]) return false
+            k++
+        }
+        return true
+    }
+
+    private fun drain(flush: Boolean) {
+        val available = pending.length
+        var read = 0
+        while (read < available) {
+            val remaining = available - read
+            // Pass 1: look for a complete match among all four patterns, in stored notice order.
+            var matched = false
+            var index = 0
+            while (index < patterns.size) {
+                val pattern = patterns[index]
+                if (remaining >= pattern.length &&
+                    matchesPattern(pattern, read, pattern.length)
+                ) {
+                    downstream.append(replacements[index])
+                    read += pattern.length
+                    matched = true
+                    break
+                }
+                index++
+            }
+            if (matched) continue
+            // Pass 2: unless flushing, hold back a proper prefix of any pattern.
+            if (!flush) {
+                var needsMore = false
+                index = 0
+                while (index < patterns.size) {
+                    val pattern = patterns[index]
+                    if (remaining < pattern.length &&
+                        matchesPattern(pattern, read, remaining)
+                    ) {
+                        needsMore = true
+                        break
+                    }
+                    index++
+                }
+                if (needsMore) break
+            }
+            downstream.append(pending[read])
+            read++
+        }
+        pending.delete(0, read)
+    }
+
+    fun flush() {
+        drain(flush = true)
+    }
+
+    private fun feedChar(c: Char) {
+        pending.append(c)
+        drain(flush = false)
+    }
+
+    private fun feedChars(chars: CharArray, start: Int, end: Int) {
+        var i = start
+        while (i < end) {
+            val c = chars[i]
+            if (pending.isEmpty() && c != '<') {
+                var j = i + 1
+                while (j < end && chars[j] != '<') j++
+                downstream.append(chars, i, j)
+                i = j
+            } else {
+                pending.append(c)
+                drain(flush = false)
+                i++
+            }
+        }
+    }
+
+    private fun feedSequence(text: CharSequence, start: Int, end: Int) {
+        var i = start
+        while (i < end) {
+            val c = text[i]
+            if (pending.isEmpty() && c != '<') {
+                var j = i + 1
+                while (j < end && text[j] != '<') j++
+                downstream.append(text, i, j)
+                i = j
+            } else {
+                pending.append(c)
+                drain(flush = false)
+                i++
+            }
+        }
+    }
+
+    override fun append(c: Char): NoteHtmlSink {
+        if (pending.isEmpty() && c != '<') {
+            downstream.append(c)
+        } else {
+            feedChar(c)
+        }
+        return this
+    }
+
+    override fun append(text: CharSequence): NoteHtmlSink {
+        if (pending.isEmpty()) {
+            var i = 0
+            val end = text.length
+            while (i < end && text[i] != '<') i++
+            if (i == end) {
+                downstream.append(text)
+                return this
+            }
+        }
+        feedSequence(text, 0, text.length)
+        return this
+    }
+
+    override fun append(text: CharSequence, start: Int, end: Int): NoteHtmlSink {
+        if (pending.isEmpty()) {
+            var i = start
+            while (i < end && text[i] != '<') i++
+            if (i == end) {
+                downstream.append(text, start, end)
+                return this
+            }
+        }
+        feedSequence(text, start, end)
+        return this
+    }
+
+    override fun append(chars: CharArray, start: Int, end: Int): NoteHtmlSink {
+        if (pending.isEmpty()) {
+            var i = start
+            while (i < end && chars[i] != '<') i++
+            if (i == end) {
+                downstream.append(chars, start, end)
+                return this
+            }
+        }
+        feedChars(chars, start, end)
+        return this
+    }
+
+    override fun writeBase64(bytes: ByteArray): NoteHtmlSink {
+        if (pending.isEmpty()) {
+            downstream.writeBase64(bytes)
+            return this
+        }
+        val buffer = CharArray(NOTE_BASE64_CHUNK_CHARS)
+        encodeStandardBase64Chunks(bytes, buffer) { chars, len ->
+            feedChars(chars, 0, len)
+        }
+        return this
+    }
+}
+
+internal data class NoteEditorialBodyMeasure(val chars: Long, val hasNonWhitespace: Boolean)
+
+/**
+ * Zero-buffer exact counting pass for the editorial body: the same sanitizer, notice localizer,
+ * fallback flag and limits as the write pass, but with [CountingNoteHtmlSink] so base64 payloads
+ * are only counted (never encoded). The result's [NoteEditorialBodyMeasure.chars] equals the exact
+ * number of characters the write pass emits for the localized body.
+ */
+internal fun measureEditorialBodyChars(
+    rawHtml: String,
+    darkTheme: Boolean,
+    strings: AppStrings,
+    inlineImages: Map<String, NoteImageLocalResult>,
+    imageLimits: NoteImageInlineLimits
+): NoteEditorialBodyMeasure {
+    if (rawHtml.isEmpty()) return NoteEditorialBodyMeasure(0L, false)
+    if (rawHtml.length > MAX_NOTE_HTML_SANITIZE_CHARS) {
+        val fallback = oversizedNoteFallback(rawHtml, strings)
+        return NoteEditorialBodyMeasure(
+            fallback.length.toLong(),
+            fallback.any { !it.isWhitespace() }
+        )
+    }
+    val counter = CountingNoteHtmlSink()
+    val localizer = NoteNoticeLocalisingSink(counter, strings)
+    sanitizeNoteHtmlWithImagesInto(
+        output = localizer,
+        rawHtml = rawHtml,
+        darkTheme = darkTheme,
+        strings = strings,
+        inlineImages = inlineImages,
+        imageLimits = imageLimits,
+        emitImageFallbacks = true
+    )
+    localizer.flush()
+    return NoteEditorialBodyMeasure(counter.count, counter.hasNonWhitespace)
+}
+
+private fun saturatingAdd(a: Long, b: Long): Long {
+    if (a < 0L || b < 0L) return Long.MAX_VALUE
+    return if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
+}
+
+private fun isKotlinBlankRange(sb: StringBuilder, start: Int, end: Int): Boolean {
+    var i = start
+    while (i < end) {
+        if (!sb[i].isWhitespace()) return false
+        i++
+    }
+    return true
+}
+
+/**
+ * In-place equivalent of Kotlin 2.1 `String.trimIndent()`: normalize CRLF/CR to LF, find the
+ * minimum leading whitespace over non-blank lines, drop at most one leading and one trailing
+ * blank line, copy every other line with `drop(min(minIndent, lineLength))` and join with `\n`.
+ * Runs in three linear passes with O(1) extra memory.
+ */
+internal fun trimIndentInPlace(sb: StringBuilder) {
+    // Phase 0: normalize CRLF/CR -> LF in place (write pointer w <= read pointer r).
+    val rawLen = sb.length
+    var w = 0
+    var r = 0
+    while (r < rawLen) {
+        val ch = sb[r]
+        if (ch == '\r') {
+            sb[w++] = '\n'
+            r += if (r + 1 < rawLen && sb[r + 1] == '\n') 2 else 1
+        } else {
+            sb[w++] = ch
+            r += 1
+        }
+    }
+    sb.setLength(w)
+    val len = w
+    if (len == 0) return
+
+    // Phase 1: min indent over non-blank lines + first/last line blank flags.
+    var minIndent = Int.MAX_VALUE
+    var lineCount = 0
+    var firstBlank = false
+    var lastBlank = false
+    var pos = 0
+    while (true) {
+        val lineStart = pos
+        var lineEnd = lineStart
+        while (lineEnd < len && sb[lineEnd] != '\n') lineEnd++
+        var idx = lineStart
+        while (idx < lineEnd && sb[idx].isWhitespace()) idx++
+        val blank = idx == lineEnd
+        if (lineCount == 0) firstBlank = blank
+        lastBlank = blank
+        if (!blank) {
+            val indent = idx - lineStart
+            if (indent < minIndent) minIndent = indent
+        }
+        lineCount++
+        if (lineEnd >= len) break
+        pos = lineEnd + 1
+        if (pos == len) {          // trailing empty line after the final '\n'
+            lastBlank = true
+            lineCount++
+            break
+        }
+    }
+    if (minIndent == Int.MAX_VALUE) minIndent = 0
+    val lastIndex = lineCount - 1
+
+    // Phase 2: compact retained lines in place (w2 <= lineStart always).
+    var w2 = 0
+    var lineIndex = 0
+    pos = 0
+    var wroteAnyLine = false
+    while (lineIndex < lineCount) {
+        val lineStart = pos
+        var lineEnd = lineStart
+        while (lineEnd < len && sb[lineEnd] != '\n') lineEnd++
+        val dropThis = (lineIndex == 0 && firstBlank) ||
+            (lineIndex == lastIndex && lastBlank && lastIndex != 0)
+        if (!dropThis) {
+            if (wroteAnyLine) sb[w2++] = '\n'
+            wroteAnyLine = true
+            val from = lineStart + minOf(minIndent, lineEnd - lineStart)
+            var k = from
+            while (k < lineEnd) sb[w2++] = sb[k++]
+        }
+        lineIndex++
+        if (lineEnd >= len) break
+        pos = lineEnd + 1
+    }
+    sb.setLength(w2)
+}
+
+internal const val EDITORIAL_DOCUMENT_SUFFIX_RAW = "</div>\n        </body>\n        </html>\n    "
+
 internal fun buildEditorialNoteHtml(
     rawHtml: String,
     isDarkTheme: Boolean,
@@ -1513,36 +1947,13 @@ internal fun buildEditorialNoteHtml(
     inlineImages: Map<String, NoteImageLocalResult> = emptyMap(),
     imageLimits: NoteImageInlineLimits = NoteImageInlineLimits()
 ): String {
-    val sanitizedWithImages = sanitizeNoteHtmlWithImages(
-        rawHtml = rawHtml,
-        darkTheme = isDarkTheme,
-        strings = strings,
-        inlineImages = inlineImages,
-        imageLimits = imageLimits,
-        emitImageFallbacks = true
-    )
-    val sanitizedContent = sanitizedWithImages.html
-    // Large inlined data URIs can exceed the language sample window before their closing `>`,
-    // and the localized fallback copy is not author text, so language detection must see the
-    // same note without generated image markup.
-    val hasImageKeys = sanitizedWithImages.inlinedImageKeys.isNotEmpty() ||
-        sanitizedWithImages.omittedImageKeys.isNotEmpty() ||
-        sanitizedWithImages.referencedImageKeys.isNotEmpty() ||
-        sanitizedWithImages.hasKeyedImageMarkup
-    val languageSource = if (hasImageKeys) {
-        sanitizeNoteHtml(rawHtml, darkTheme = isDarkTheme, strings = strings)
-    } else {
-        sanitizedContent
-    }
-    val sanitized = localizeNoteNotices(sanitizedContent, strings).ifBlank {
-        strings[R.string.reader_note_web_view_empty_note_html]
-    }
-    // Resolve from the sanitized author content, never from the Chinese "（空笔记）" placeholder:
-    // an empty note on an English device must not become lang="zh-CN" just because the placeholder
-    // is CJK. Sanitized (not raw) HTML also keeps stripped <script>/<style> bodies from deciding
-    // the language.
+    // Language: an explicit valid tag skips the S0 pre-scan; otherwise S0 is the sanitized note
+    // without generated image markup or localized fallback copy (see noteLanguageSample).
     val languageTag = normalizeNoteLanguageTag(documentLanguage)
-        ?: resolveNoteDocumentLanguage(languageSource, systemLocale)
+        ?: resolveNoteDocumentLanguage(
+            sanitizeNoteHtml(rawHtml, darkTheme = isDarkTheme, strings = strings),
+            systemLocale
+        )
 
     val notePalette = resolveNotePalette(isDarkTheme)
     val bg = notePalette.backgroundColorCss(usePaperBackground)
@@ -1564,8 +1975,104 @@ internal fun buildEditorialNoteHtml(
     } else {
         "width=device-width, initial-scale=1.0, minimum-scale=0.8, maximum-scale=3.0, user-scalable=yes"
     }
+    val prefix = editorialDocumentPrefixRaw(
+        languageTag,
+        viewportMeta,
+        bg,
+        textPrimary,
+        textSecondary,
+        accent,
+        border,
+        quoteBg,
+        codeBg,
+        tableHeaderBg,
+        markBg,
+        markColor,
+        baseFontSize,
+        bodyPadding,
+        maxWidthRule
+    )
 
-    return """
+    // Empty note fast path: no sanitize/localize passes, just the localized placeholder; the
+    // language tag already came from "" + systemLocale above.
+    if (rawHtml.isEmpty()) {
+        val body = strings[R.string.reader_note_web_view_empty_note_html]
+        val out = StringBuilder(prefix.length + body.length + EDITORIAL_DOCUMENT_SUFFIX_RAW.length)
+        out.append(prefix).append(body).append(EDITORIAL_DOCUMENT_SUFFIX_RAW)
+        trimIndentInPlace(out)
+        return out.toString()
+    }
+
+    // Every non-empty note first runs an exact counting pass through the same sanitizer,
+    // localizer, fallback flag and limits as the write pass below (no base64 encoding), so the
+    // single write builder is allocated at the exact body character count.
+    val measure = measureEditorialBodyChars(
+        rawHtml = rawHtml,
+        darkTheme = isDarkTheme,
+        strings = strings,
+        inlineImages = inlineImages,
+        imageLimits = imageLimits
+    )
+    // Blank fast path: the counting pass already proved there is no visible body text, so write
+    // the placeholder directly instead of materializing the whitespace body.
+    val placeholderText: String? = if (!measure.hasNonWhitespace) {
+        strings[R.string.reader_note_web_view_empty_note_html]
+    } else {
+        null
+    }
+    val bodyCapacity: Long = placeholderText?.length?.toLong() ?: measure.chars
+    val total = saturatingAdd(
+        prefix.length.toLong(),
+        saturatingAdd(bodyCapacity, EDITORIAL_DOCUMENT_SUFFIX_RAW.length.toLong())
+    ).coerceIn(16L, Int.MAX_VALUE - 8L)
+    val out = StringBuilder(total.toInt())
+    out.append(prefix)
+    val bodyStart = out.length
+    if (placeholderText != null) {
+        out.append(placeholderText)
+    } else {
+        // Write pass: the only base64 encoding happens here; capacity comes from the exact
+        // counting pass over the same sanitizer semantics (measure.chars == body write length).
+        val localizer = NoteNoticeLocalisingSink(StringBuilderNoteHtmlSink(out), strings)
+        sanitizeNoteHtmlWithImagesInto(
+            output = localizer,
+            rawHtml = rawHtml,
+            darkTheme = isDarkTheme,
+            strings = strings,
+            inlineImages = inlineImages,
+            imageLimits = imageLimits,
+            emitImageFallbacks = true
+        )
+        localizer.flush()
+        // Defensive re-check of the legacy `ifBlank { placeholder }` semantics with the same
+        // Kotlin whitespace set as String.isBlank().
+        if (isKotlinBlankRange(out, bodyStart, out.length)) {
+            out.setLength(bodyStart)
+            out.append(strings[R.string.reader_note_web_view_empty_note_html])
+        }
+    }
+    out.append(EDITORIAL_DOCUMENT_SUFFIX_RAW)
+    trimIndentInPlace(out)
+    return out.toString()
+}
+
+private fun editorialDocumentPrefixRaw(
+    languageTag: String,
+    viewportMeta: String,
+    bg: String,
+    textPrimary: String,
+    textSecondary: String,
+    accent: String,
+    border: String,
+    quoteBg: String,
+    codeBg: String,
+    tableHeaderBg: String,
+    markBg: String,
+    markColor: String,
+    baseFontSize: String,
+    bodyPadding: String,
+    maxWidthRule: String
+): String = """
         <!DOCTYPE html>
         <html lang="$languageTag">
         <head>
@@ -1755,8 +2262,4 @@ internal fun buildEditorialNoteHtml(
             </style>
         </head>
         <body>
-            <div class="editorial-root">$sanitized</div>
-        </body>
-        </html>
-    """.trimIndent()
-}
+            <div class="editorial-root">"""

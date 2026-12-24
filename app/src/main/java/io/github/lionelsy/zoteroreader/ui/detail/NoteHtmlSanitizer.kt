@@ -3,6 +3,7 @@ package io.github.lionelsy.zoteroreader.ui.detail
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.NoteImageLocalResult
+import io.github.lionelsy.zoteroreader.domain.NoteImageMime
 import io.github.lionelsy.zoteroreader.domain.isValidNoteImageAttachmentKey
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import java.util.Locale
@@ -23,7 +24,7 @@ private const val MAX_TAG_NAME_CHARS = 64
 private const val MAX_ATTRIBUTE_NAME_CHARS = 64
 private const val MAX_CLASS_ATTRIBUTE_CHARS = 256
 private const val MAX_TITLE_ATTRIBUTE_CHARS = 512
-private const val MAX_ALT_ATTRIBUTE_CHARS = 1024
+internal const val MAX_ALT_ATTRIBUTE_CHARS = 1024
 private const val MAX_ANCHOR_IDENTIFIER_CHARS = 128
 internal const val MAX_NOTE_IN_PAGE_ANCHOR_FRAGMENT_CHARS = 128
 
@@ -193,6 +194,13 @@ internal data class SanitizedNoteHtmlWithImages(
     val hasKeyedImageMarkup: Boolean = false
 )
 
+internal data class NoteSanitizedImageMetadata(
+    val referencedImageKeys: List<String>,
+    val inlinedImageKeys: List<String>,
+    val omittedImageKeys: List<String>,
+    val hasKeyedImageMarkup: Boolean
+)
+
 internal fun sanitizeNoteHtml(
     rawHtml: String,
     darkTheme: Boolean = false,
@@ -202,6 +210,46 @@ internal fun sanitizeNoteHtml(
     darkTheme = darkTheme,
     strings = strings
 ).html
+
+internal fun oversizedNoteFallback(rawHtml: String, strings: AppStrings): String =
+    strings.format(
+        R.string.reader_note_web_view_oversized_plain_text_html,
+        escapeHtml(rawHtml.take(MAX_FALLBACK_PLAIN_CHARS))
+    )
+
+/** Empty rawHtml writes no characters; over-limit input writes the legacy oversized fallback (empty metadata); everything else is sanitized linearly into [output]. */
+internal fun sanitizeNoteHtmlWithImagesInto(
+    output: NoteHtmlSink,
+    rawHtml: String,
+    darkTheme: Boolean = false,
+    strings: AppStrings,
+    inlineImages: Map<String, NoteImageLocalResult> = emptyMap(),
+    imageLimits: NoteImageInlineLimits = NoteImageInlineLimits(),
+    emitImageFallbacks: Boolean = false
+): NoteSanitizedImageMetadata {
+    if (rawHtml.isEmpty()) {
+        return NoteSanitizedImageMetadata(emptyList(), emptyList(), emptyList(), hasKeyedImageMarkup = false)
+    }
+    if (rawHtml.length > MAX_NOTE_HTML_SANITIZE_CHARS) {
+        output.append(oversizedNoteFallback(rawHtml, strings))
+        return NoteSanitizedImageMetadata(emptyList(), emptyList(), emptyList(), hasKeyedImageMarkup = false)
+    }
+    val collector = NoteInlineImageCollector(inlineImages = inlineImages, limits = imageLimits)
+    sanitizeNoteHtmlLinearInto(
+        output = output,
+        rawHtml = rawHtml,
+        darkTheme = darkTheme,
+        inlineCollector = collector,
+        strings = strings,
+        emitImageFallbacks = emitImageFallbacks
+    )
+    return NoteSanitizedImageMetadata(
+        referencedImageKeys = collector.referencedKeys.toList(),
+        inlinedImageKeys = collector.inlinedKeys.toList(),
+        omittedImageKeys = collector.omittedKeys.toList(),
+        hasKeyedImageMarkup = collector.hasKeyedImageMarkup
+    )
+}
 
 internal fun sanitizeNoteHtmlWithImages(
     rawHtml: String,
@@ -215,27 +263,43 @@ internal fun sanitizeNoteHtmlWithImages(
         return SanitizedNoteHtmlWithImages("", emptyList(), emptyList(), emptyList())
     }
     if (rawHtml.length > MAX_NOTE_HTML_SANITIZE_CHARS) {
-        val snippet = rawHtml.take(MAX_FALLBACK_PLAIN_CHARS)
-        val fallback = strings.format(
-            R.string.reader_note_web_view_oversized_plain_text_html,
-            escapeHtml(snippet)
+        return SanitizedNoteHtmlWithImages(
+            oversizedNoteFallback(rawHtml, strings),
+            emptyList(),
+            emptyList(),
+            emptyList()
         )
-        return SanitizedNoteHtmlWithImages(fallback, emptyList(), emptyList(), emptyList())
     }
-    val collector = NoteInlineImageCollector(inlineImages = inlineImages, limits = imageLimits)
-    val html = sanitizeNoteHtmlLinear(
-        rawHtml,
-        darkTheme,
-        collector,
+    // Normal path: exact counting pass through the same sanitizer semantics as the write pass.
+    // emitImageFallbacks is forwarded unchanged so fallback wrapping and alt double escaping are
+    // counted when htmlToSafePlainTextFallback asks for them.
+    val counter = CountingNoteHtmlSink()
+    sanitizeNoteHtmlWithImagesInto(
+        output = counter,
+        rawHtml = rawHtml,
+        darkTheme = darkTheme,
         strings = strings,
+        inlineImages = inlineImages,
+        imageLimits = imageLimits,
+        emitImageFallbacks = emitImageFallbacks
+    )
+    val exact = counter.count
+    val out = StringBuilder(exact.toInt())
+    val metadata = sanitizeNoteHtmlWithImagesInto(
+        output = StringBuilderNoteHtmlSink(out),
+        rawHtml = rawHtml,
+        darkTheme = darkTheme,
+        strings = strings,
+        inlineImages = inlineImages,
+        imageLimits = imageLimits,
         emitImageFallbacks = emitImageFallbacks
     )
     return SanitizedNoteHtmlWithImages(
-        html = html,
-        referencedImageKeys = collector.referencedKeys.toList(),
-        inlinedImageKeys = collector.inlinedKeys.toList(),
-        omittedImageKeys = collector.omittedKeys.toList(),
-        hasKeyedImageMarkup = collector.hasKeyedImageMarkup
+        html = out.toString(),
+        referencedImageKeys = metadata.referencedImageKeys,
+        inlinedImageKeys = metadata.inlinedImageKeys,
+        omittedImageKeys = metadata.omittedImageKeys,
+        hasKeyedImageMarkup = metadata.hasKeyedImageMarkup
     )
 }
 
@@ -259,8 +323,27 @@ private fun sanitizeNoteHtmlLinear(
     strings: AppStrings? = null,
     emitImageFallbacks: Boolean = false
 ): String {
+    val out = StringBuilder(rawHtml.length)
+    sanitizeNoteHtmlLinearInto(
+        output = StringBuilderNoteHtmlSink(out),
+        rawHtml = rawHtml,
+        darkTheme = darkTheme,
+        inlineCollector = inlineCollector,
+        strings = strings,
+        emitImageFallbacks = emitImageFallbacks
+    )
+    return out.toString()
+}
+
+internal fun sanitizeNoteHtmlLinearInto(
+    output: NoteHtmlSink,
+    rawHtml: String,
+    darkTheme: Boolean,
+    inlineCollector: NoteInlineImageCollector,
+    strings: AppStrings? = null,
+    emitImageFallbacks: Boolean = false
+) {
     val n = rawHtml.length
-    val output = StringBuilder(n)
     var i = 0
     while (i < n) {
         val c = rawHtml[i]
@@ -365,10 +448,13 @@ private fun sanitizeNoteHtmlLinear(
                                     dropSource = inlineResolution?.dropSource == true,
                                     inlineCollector = inlineCollector
                                 )
-                                if (inlineResolution?.dataUri != null) {
-                                    output.append(" src=\"")
-                                        .append(inlineResolution.dataUri)
-                                        .append('"')
+                                val inlineData = inlineResolution?.inlineData
+                                if (inlineData != null) {
+                                    appendInlineImageDataUri(
+                                        output,
+                                        inlineData.mimeType,
+                                        inlineData.bytes
+                                    )
                                 }
                                 output.append('>')
                             }
@@ -389,7 +475,6 @@ private fun sanitizeNoteHtmlLinear(
         }
         i++
     }
-    return output.toString()
 }
 
 private fun isUnsafeLiteralLtFollower(c: Char): Boolean =
@@ -710,11 +795,16 @@ private fun skipContainerElement(html: String, contentStart: Int, tagName: Strin
 
 private class InlineImageResolution(
     val dropSource: Boolean,
-    val dataUri: String?,
+    val inlineData: InlineImageData?,
     val fallbackKind: NoteInlineImageFallbackKind? = null
 )
 
-private val NO_INLINE_IMAGE = InlineImageResolution(dropSource = false, dataUri = null)
+private class InlineImageData(
+    val mimeType: NoteImageMime,
+    val bytes: ByteArray
+)
+
+private val NO_INLINE_IMAGE = InlineImageResolution(dropSource = false, inlineData = null)
 
 /**
  * Decides how an allowed `<img>` tag's source is emitted. Any image carrying a
@@ -739,24 +829,27 @@ private fun resolveInlineNoteImage(
         }
         return InlineImageResolution(
             dropSource = true,
-            dataUri = null,
+            inlineData = null,
             fallbackKind = NoteInlineImageFallbackKind.UNAVAILABLE
         )
     }
     collector.referencedKeys.add(rawKey)
     val result = collector.inlineImages[rawKey]
     if (result is NoteImageLocalResult.Available && result.attachmentKey == rawKey) {
-        when (val attempt = attemptInlineNoteImage(result, collector.limits, collector.budget)) {
-            is NoteInlineImageAttempt.Inlined -> {
+        when (val decision = decideInlineNoteImage(result, collector.limits, collector.budget)) {
+            is NoteInlineImageDecision.Inlined -> {
                 collector.inlinedKeys.add(rawKey)
-                return InlineImageResolution(dropSource = true, dataUri = attempt.dataUri)
+                return InlineImageResolution(
+                    dropSource = true,
+                    inlineData = InlineImageData(decision.mimeType, decision.bytes)
+                )
             }
-            is NoteInlineImageAttempt.Omitted -> {
+            is NoteInlineImageDecision.Omitted -> {
                 collector.omittedKeys.add(rawKey)
                 return InlineImageResolution(
                     dropSource = true,
-                    dataUri = null,
-                    fallbackKind = attempt.kind
+                    inlineData = null,
+                    fallbackKind = decision.kind
                 )
             }
         }
@@ -765,14 +858,14 @@ private fun resolveInlineNoteImage(
         collector.omittedKeys.add(rawKey)
         return InlineImageResolution(
             dropSource = true,
-            dataUri = null,
+            inlineData = null,
             fallbackKind = noteImageFallbackKind(result.reason)
         )
     }
     collector.omittedKeys.add(rawKey)
     return InlineImageResolution(
         dropSource = true,
-        dataUri = null,
+        inlineData = null,
         fallbackKind = NoteInlineImageFallbackKind.UNAVAILABLE
     )
 }
@@ -783,7 +876,7 @@ private fun resolveInlineNoteImage(
  * available; the visible alt text and localized label are escaped plain text, never author markup.
  */
 private fun appendInlineImageFallback(
-    output: StringBuilder,
+    output: NoteHtmlSink,
     attributes: List<RawAttribute>,
     darkTheme: Boolean,
     kind: NoteInlineImageFallbackKind,
@@ -820,7 +913,7 @@ private fun isAllowedAttachmentKeyAttribute(value: String): Boolean {
 }
 
 private fun appendSanitizedAttributes(
-    output: StringBuilder,
+    output: NoteHtmlSink,
     tagName: String,
     attributes: List<RawAttribute>,
     darkTheme: Boolean,
