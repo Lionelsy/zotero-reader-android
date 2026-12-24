@@ -2,14 +2,21 @@ package io.github.lionelsy.zoteroreader.data.zotero
 
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.buffer
 import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.Path
 import retrofit2.http.Query
+import retrofit2.http.Streaming
 import java.io.IOException
 
 /**
@@ -22,11 +29,13 @@ import java.io.IOException
  */
 interface ZoteroApi {
 
+    @Streaming
     @GET("keys/current")
     suspend fun getCurrentKey(
         @Header(ZoteroApiConstants.HEADER_API_KEY) apiKey: String
     ): Response<ResponseBody>
 
+    @Streaming
     @GET("users/{uid}/collections")
     suspend fun getCollections(
         @Path("uid") userId: String,
@@ -36,6 +45,7 @@ interface ZoteroApi {
         @Query("start") start: Int = 0
     ): Response<ResponseBody>
 
+    @Streaming
     @GET("users/{uid}/items")
     suspend fun getItemVersions(
         @Path("uid") userId: String,
@@ -45,6 +55,7 @@ interface ZoteroApi {
         @Query("includeTrashed") includeTrashed: Int = 1
     ): Response<ResponseBody>
 
+    @Streaming
     @GET("users/{uid}/items")
     suspend fun getItemsByKeys(
         @Path("uid") userId: String,
@@ -58,6 +69,7 @@ interface ZoteroApi {
      * Top-level items only. Used for a best-effort "papers first" pass on a large first sync;
      * child notes, attachments and annotations still arrive through the normal key batches.
      */
+    @Streaming
     @GET("users/{uid}/items/top")
     suspend fun getTopItems(
         @Path("uid") userId: String,
@@ -68,6 +80,7 @@ interface ZoteroApi {
         @Query("includeTrashed") includeTrashed: Int = 1
     ): Response<ResponseBody>
 
+    @Streaming
     @GET("users/{uid}/deleted")
     suspend fun getDeleted(
         @Path("uid") userId: String,
@@ -112,6 +125,59 @@ internal class ZoteroReadOnlyHeaderInterceptor : Interceptor {
 }
 
 /**
+ * Caps non-2xx error bodies at [maxBytes] so a failing endpoint cannot stream an unbounded
+ * error body into Retrofit's in-memory `errorBody` buffer.
+ *
+ * - Successful responses are returned untouched; bounded reads of success bodies belong to the
+ *   caller.
+ * - Responses whose `body` is null pass through unchanged. A real OkHttp 304 carries a non-null
+ *   empty body and is therefore handled by the wrapper below, which preserves its status and
+ *   headers and reads zero bytes.
+ * - When the declared `Content-Length` exceeds [maxBytes], the original body is closed without
+ *   reading and replaced with an empty body; the status code and every header (including
+ *   `Backoff`, `Retry-After` and `Last-Modified-Version`) are preserved.
+ * - Chunked or unknown-length bodies (and bodies that under-report their length) are wrapped in
+ *   a [ForwardingSource] that returns EOF once [maxBytes] bytes have been delivered.
+ */
+internal class ZoteroErrorBodyLimitInterceptor(
+    private val maxBytes: Long = ERROR_BODY_MAX_RESPONSE_BYTES
+) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): okhttp3.Response {
+        val response = chain.proceed(chain.request())
+        if (response.isSuccessful) return response
+        val body = response.body ?: return response
+        val bodyContentType = body.contentType()
+        val declared = body.contentLength()
+        if (declared > maxBytes) {
+            body.close()
+            return response.newBuilder()
+                .body(ByteArray(0).toResponseBody(bodyContentType))
+                .build()
+        }
+        val capped = object : ResponseBody() {
+            override fun contentType(): MediaType? = bodyContentType
+            override fun contentLength(): Long = if (declared >= 0L) declared else -1L
+            override fun source(): BufferedSource {
+                var read = 0L
+                val upstream = body.source()
+                val limited = object : ForwardingSource(upstream) {
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        val remaining = maxBytes - read
+                        if (remaining <= 0L) return -1L
+                        val n = super.read(sink, minOf(byteCount, remaining))
+                        if (n > 0L) read += n
+                        return n
+                    }
+                }
+                return limited.buffer()
+            }
+            override fun close() = body.close()
+        }
+        return response.newBuilder().body(capped).build()
+    }
+}
+
+/**
  * Network-layer defense-in-depth interceptor that pins every outgoing Zotero API request
  * to the configured host/port (and HTTPS when configured with HTTPS) and re-verifies GET-only,
  * guaranteeing `Zotero-API-Key` is never transmitted to any unexpected destination.
@@ -151,6 +217,7 @@ internal object ZoteroApiClientFactory {
             .followRedirects(false)
             .followSslRedirects(false)
             .addInterceptor(ZoteroReadOnlyHeaderInterceptor())
+            .addInterceptor(ZoteroErrorBodyLimitInterceptor())
             .addNetworkInterceptor(
                 ZoteroHostPinInterceptor(
                     expectedHost = parsedBaseUrl.host,

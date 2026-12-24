@@ -19,6 +19,15 @@ import java.io.File
 import java.lang.reflect.Proxy
 
 /**
+ * Notes paging strategy used by the in-memory DAO fakes: the primary OFFSET window or the
+ * fallback rowid keyset cursor. Both modes return the same ordered rows on the same fixture.
+ */
+internal enum class NotesPagingMode {
+    PRIMARY_OFFSET,
+    KEYSET
+}
+
+/**
  * Pure-JVM stress and safety tests for the Room data layer:
  * - FTS4 special-character sanitization (`#世界模型`, symbols, reserved operators, giant pastes)
  * - Cycle-safe collection traversal and parent-cycle breaking
@@ -1321,7 +1330,7 @@ class LibraryDatabaseAndQueryStressTest {
     // Guarded In-Memory LibraryDao (Enforces 999 SQL Variables & 2 MB CursorWindow)
     // -------------------------------------------------------------------------
 
-    private class CursorWindowGuardedLibraryDao : LibraryDao() {
+    internal class CursorWindowGuardedLibraryDao : LibraryDao() {
         val collections = LinkedHashMap<String, CollectionEntity>()
         val items = LinkedHashMap<String, ItemEntity>()
         val itemCollections = LinkedHashSet<ItemCollectionCrossRef>()
@@ -1335,6 +1344,35 @@ class LibraryDatabaseAndQueryStressTest {
 
         /** The marker row `LibraryDao.markFtsRebuildPending` writes; `deleteAllFts` removes it. */
         var ftsRebuildPending: Boolean = false
+
+        var getAllActiveItemsForFtsCalls: Int = 0
+        var getAllItemTagsCalls: Int = 0
+        var getAllActiveNotesForFtsCalls: Int = 0
+        var getActiveNotesForFtsByParentsChunkCalls: Int = 0
+        val ftsCallOrder = mutableListOf<String>()
+
+        /** Green-phase FTS paging counters (same names as FakeLibraryDao's). */
+        var getActiveItemsForFtsByKeysChunkCalls: Int = 0
+        var itemsPageCalls: Int = 0
+        var notesPageCalls: Int = 0
+        var ftsInsertCalls: Int = 0
+        var maxFtsItemTagsKeysPerQuery: Int = 0
+        var maxFtsActiveItemsKeysPerQuery: Int = 0
+        var maxFtsNotesParentsPerQuery: Int = 0
+        var maxFtsNotesPageRows: Int = 0
+        var maxFtsInsertBatchEntries: Int = 0
+        var maxFtsItemsPageRows: Int = 0
+        var ftsInsertObservedEntriesTotal: Int = 0
+        val deleteChunkSizes = mutableListOf<Int>()
+        val deleteChunkKeys = mutableListOf<List<String>>()
+
+        /**
+         * Stable insertion-order note row ids (1..n) assigned once per note key, and the paging
+         * mode used by [fetchActiveNotesForFtsPage] (primary OFFSET or keyset cursor).
+         */
+        val noteRowIds = HashMap<String, Long>()
+        private var nextNoteRowId = 0L
+        var notesPagingMode: NotesPagingMode = NotesPagingMode.PRIMARY_OFFSET
 
         var directNoteReadCalls: Int = 0
         var htmlChunkReadCalls: Int = 0
@@ -1831,7 +1869,11 @@ class LibraryDatabaseAndQueryStressTest {
         override suspend fun getAllActiveItems(): List<ItemEntity> =
             items.values.filter { !it.deleted && !it.isTrashed }
 
-        override suspend fun getAllItemTags(): List<ItemTagEntity> = itemTags.values.toList()
+        override suspend fun getAllItemTags(): List<ItemTagEntity> {
+            getAllItemTagsCalls++
+            ftsCallOrder += "getAllItemTags"
+            return itemTags.values.toList()
+        }
 
         override suspend fun getAllActiveNotes(): List<NoteEntity> {
             val active = notes.values.filter { !it.isDeleted }
@@ -1839,8 +1881,10 @@ class LibraryDatabaseAndQueryStressTest {
             return active
         }
 
-        override suspend fun getAllActiveItemsForFts(): List<ItemFtsSourceRow> =
-            items.values.filter { !it.deleted && !it.isTrashed }.map {
+        override suspend fun getAllActiveItemsForFts(): List<ItemFtsSourceRow> {
+            getAllActiveItemsForFtsCalls++
+            ftsCallOrder += "getAllActiveItemsForFts"
+            return items.values.filter { !it.deleted && !it.isTrashed }.map {
                 ItemFtsSourceRow(
                     key = it.key,
                     title = it.title,
@@ -1850,44 +1894,161 @@ class LibraryDatabaseAndQueryStressTest {
                     abstractNote = it.abstractNote.take(8_000)
                 )
             }
+        }
 
-        override suspend fun getAllActiveNotesForFts(): List<NoteFtsSourceRow> =
-            notes.values.filter { !it.isDeleted && it.parentItemKey != null }.map {
+        override suspend fun getAllActiveNotesForFts(): List<NoteFtsSourceRow> {
+            getAllActiveNotesForFtsCalls++
+            ftsCallOrder += "getAllActiveNotesForFts"
+            return notes.values.filter { !it.isDeleted && it.parentItemKey != null }.map {
                 NoteFtsSourceRow(
                     parentItemKey = it.parentItemKey,
                     title = it.title,
                     plainText = it.plainText.take(32_000)
                 )
             }
+        }
 
         override suspend fun deleteFtsEntriesForItemsChunk(itemKeys: List<String>) {
             checkFtsChunkLimit(itemKeys, "deleteFtsEntriesForItemsChunk")
+            deleteChunkSizes.add(itemKeys.size)
+            deleteChunkKeys.add(itemKeys.toList())
             val keySet = itemKeys.toSet()
             ftsEntries.removeAll { it.itemKey in keySet }
+        }
+
+        /**
+         * Stable insertion-order note row ids: the first page call assigns 1..n following
+         * [notes] insertion order; existing ids never change, deleted notes keep theirs, and a
+         * value update keeps the note's id.
+         */
+        private fun ensureNoteRowIdsAssigned() {
+            for (key in notes.keys) {
+                if (noteRowIds[key] == null) {
+                    noteRowIds[key] = ++nextNoteRowId
+                }
+            }
+        }
+
+        private fun activeFtsItemsSorted(): List<ItemEntity> =
+            items.values
+                .filter { !it.deleted && !it.isTrashed }
+                .sortedWith(Comparator<ItemEntity> { a, b -> legacyCompareSqliteBinary(a.key, b.key) })
+
+        private fun ItemEntity.toFtsSourceRow(): ItemFtsSourceRow = ItemFtsSourceRow(
+            key = key,
+            title = title,
+            creatorsSummary = creatorsSummary,
+            creatorsJson = creatorsJson,
+            publicationTitle = publicationTitle,
+            abstractNote = abstractNote.sqliteSubstr(1, 8_000)
+        )
+
+        /**
+         * Shared notes page computation for both the `@Query`-shaped entry point and the
+         * adapter override: active notes of the requested parents, projected with SQLite
+         * SUBSTR semantics, ordered by (SQLite BINARY parent, stable rowId). In
+         * [NotesPagingMode.PRIMARY_OFFSET] the request window is `drop(offset).take(limit)`;
+         * in [NotesPagingMode.KEYSET] rows must be strictly past the `(afterParentKey,
+         * afterRowId)` cursor. Both modes yield the same rows on the same ordered fixture.
+         * Unlike the legacy whole-chunk note read this projected page never touches
+         * `htmlContent`, so no CursorWindow row-size guard is applied here.
+         */
+        private fun activeNotesForParentsPage(request: FtsNotesPageRequest): List<NoteFtsPageRow> {
+            // Primary query binds the parents plus :limit and :offset.
+            checkBindLimit(request.parentItemKeys + listOf("", ""), "getActiveNotesForFtsPage")
+            ensureNoteRowIdsAssigned()
+            val parentSet = request.parentItemKeys.toSet()
+            val ordered = notes.values
+                .mapNotNull { note ->
+                    val parent = note.parentItemKey
+                    if (note.isDeleted || parent == null || parent !in parentSet) {
+                        return@mapNotNull null
+                    }
+                    NoteFtsPageRow(
+                        parentItemKey = parent,
+                        title = note.title,
+                        plainText = note.plainText.sqliteSubstr(1, 32_000),
+                        rowId = noteRowIds.getValue(note.key)
+                    )
+                }
+                .sortedWith(Comparator<NoteFtsPageRow> { a, b ->
+                    val byParent = legacyCompareSqliteBinary(
+                        a.parentItemKey.orEmpty(),
+                        b.parentItemKey.orEmpty()
+                    )
+                    if (byParent != 0) byParent else a.rowId.compareTo(b.rowId)
+                })
+            return when (notesPagingMode) {
+                NotesPagingMode.PRIMARY_OFFSET -> ordered.drop(request.offset).take(request.limit)
+                NotesPagingMode.KEYSET -> ordered
+                    .filter { row ->
+                        val parent = row.parentItemKey.orEmpty()
+                        legacyCompareSqliteBinary(parent, request.afterParentKey) > 0 ||
+                            (parent == request.afterParentKey && row.rowId > request.afterRowId)
+                    }
+                    .take(request.limit)
+            }
+        }
+
+        override suspend fun getActiveItemsForFtsFirstPage(limit: Int): List<ItemFtsSourceRow> {
+            itemsPageCalls++
+            val page = activeFtsItemsSorted().take(limit).map { it.toFtsSourceRow() }
+            maxFtsItemsPageRows = maxOf(maxFtsItemsPageRows, page.size)
+            return page
+        }
+
+        override suspend fun getActiveItemsForFtsAfterKey(
+            afterKey: String,
+            limit: Int
+        ): List<ItemFtsSourceRow> {
+            itemsPageCalls++
+            val page = activeFtsItemsSorted()
+                .filter { legacyCompareSqliteBinary(it.key, afterKey) > 0 }
+                .take(limit)
+                .map { it.toFtsSourceRow() }
+            maxFtsItemsPageRows = maxOf(maxFtsItemsPageRows, page.size)
+            return page
+        }
+
+        override suspend fun getActiveNotesForFtsPage(
+            parentItemKeys: List<String>,
+            limit: Int,
+            offset: Int
+        ): List<NoteFtsPageRow> = activeNotesForParentsPage(
+            FtsNotesPageRequest(
+                parentItemKeys = parentItemKeys,
+                limit = limit,
+                offset = offset
+            )
+        )
+
+        override suspend fun fetchActiveNotesForFtsPage(
+            request: FtsNotesPageRequest
+        ): List<NoteFtsPageRow> {
+            notesPageCalls++
+            maxFtsNotesParentsPerQuery = maxOf(maxFtsNotesParentsPerQuery, request.parentItemKeys.size)
+            val page = activeNotesForParentsPage(request)
+            maxFtsNotesPageRows = maxOf(maxFtsNotesPageRows, page.size)
+            return page
         }
 
         override suspend fun getActiveItemsForFtsByKeysChunk(
             itemKeys: List<String>
         ): List<ItemFtsSourceRow> {
             checkFtsChunkLimit(itemKeys, "getActiveItemsForFtsByKeysChunk")
+            getActiveItemsForFtsByKeysChunkCalls++
+            maxFtsActiveItemsKeysPerQuery = maxOf(maxFtsActiveItemsKeysPerQuery, itemKeys.size)
             val keySet = itemKeys.toSet()
-            return items.values
-                .filter { it.key in keySet && !it.deleted && !it.isTrashed }
-                .map {
-                    ItemFtsSourceRow(
-                        key = it.key,
-                        title = it.title,
-                        creatorsSummary = it.creatorsSummary,
-                        creatorsJson = it.creatorsJson,
-                        publicationTitle = it.publicationTitle,
-                        abstractNote = it.abstractNote.take(8_000)
-                    )
-                }
+            return activeFtsItemsSorted()
+                .filter { it.key in keySet }
+                .map { it.toFtsSourceRow() }
         }
 
         override suspend fun getActiveNotesForFtsByParentsChunk(
             parentItemKeys: List<String>
         ): List<NoteFtsSourceRow> {
+            getActiveNotesForFtsByParentsChunkCalls++
+            ftsCallOrder += "getActiveNotesForFtsByParentsChunk"
             checkFtsChunkLimit(parentItemKeys, "getActiveNotesForFtsByParentsChunk")
             val parentSet = parentItemKeys.toSet()
             return notes.values
@@ -1907,8 +2068,14 @@ class LibraryDatabaseAndQueryStressTest {
 
         override suspend fun getItemTagsForItemsChunk(itemKeys: List<String>): List<ItemTagEntity> {
             checkFtsChunkLimit(itemKeys, "getItemTagsForItemsChunk")
+            maxFtsItemTagsKeysPerQuery = maxOf(maxFtsItemTagsKeysPerQuery, itemKeys.size)
             val keySet = itemKeys.toSet()
-            return itemTags.values.filter { it.itemKey in keySet }
+            return itemTags.values
+                .filter { it.itemKey in keySet }
+                .sortedWith(Comparator<ItemTagEntity> { a, b ->
+                    val byItem = legacyCompareSqliteBinary(a.itemKey, b.itemKey)
+                    if (byItem != 0) byItem else legacyCompareSqliteBinary(a.tag, b.tag)
+                })
         }
 
         override suspend fun getNoteParentItemKeysChunk(noteKeys: List<String>): List<String> {
@@ -2004,6 +2171,7 @@ class LibraryDatabaseAndQueryStressTest {
         }
 
         override suspend fun deleteAllFts() {
+            ftsCallOrder += "deleteAllFts"
             ftsEntries.clear()
             ftsRebuildPending = false
         }
@@ -2015,6 +2183,10 @@ class LibraryDatabaseAndQueryStressTest {
         override suspend fun isFtsRebuildPending(): Boolean = ftsRebuildPending
 
         override suspend fun insertFtsEntries(entries: List<ItemFtsEntity>) {
+            ftsInsertCalls++
+            ftsInsertObservedEntriesTotal += entries.size
+            maxFtsInsertBatchEntries = maxOf(maxFtsInsertBatchEntries, entries.size)
+            ftsCallOrder += "insertFtsEntries"
             ftsEntries.addAll(entries)
         }
 

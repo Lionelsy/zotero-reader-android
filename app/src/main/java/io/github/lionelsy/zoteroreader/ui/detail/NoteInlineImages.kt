@@ -8,6 +8,8 @@ import io.github.lionelsy.zoteroreader.domain.NoteImageMime
 import io.github.lionelsy.zoteroreader.domain.NoteImageUnavailableReason
 import io.github.lionelsy.zoteroreader.domain.isValidNoteImageAttachmentKey
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.Base64
@@ -101,41 +103,75 @@ internal sealed interface NoteInlineImageAttempt {
     data class Omitted(val kind: NoteInlineImageFallbackKind) : NoteInlineImageAttempt
 }
 
+internal sealed interface NoteInlineImageDecision {
+    data class Inlined(val mimeType: NoteImageMime, val bytes: ByteArray) : NoteInlineImageDecision
+    data class Omitted(val kind: NoteInlineImageFallbackKind) : NoteInlineImageDecision
+}
+
 /**
- * Validates one locally resolved image and returns either a CSP-compatible bitmap data URI or
- * the placeholder category explaining why it was omitted. The MIME type and pixel dimensions
- * come from the bytes themselves (magic bytes), never from metadata or the note, and every
- * occurrence must fit the budgets.
+ * Validates one locally resolved image and returns either the bytes to inline (with their
+ * detected MIME type) or the placeholder category explaining why it was omitted. The MIME type
+ * and pixel dimensions come from the bytes themselves (magic bytes), never from metadata or the
+ * note, and every occurrence must fit the budgets. The validation/limit/reserve order is
+ * unchanged; unlike [attemptInlineNoteImage] this never encodes bytes.
+ */
+internal fun decideInlineNoteImage(
+    available: NoteImageLocalResult.Available,
+    limits: NoteImageInlineLimits,
+    budget: NoteInlineImageBudget
+): NoteInlineImageDecision {
+    val bytes = available.bytes
+    if (bytes.isEmpty()) {
+        return NoteInlineImageDecision.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    }
+    val header = NoteImageFormat.inspect(bytes)
+        ?: return NoteInlineImageDecision.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    if (header.mimeType != available.mimeType) {
+        return NoteInlineImageDecision.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    }
+    if (header.width <= 0 || header.height <= 0) {
+        return NoteInlineImageDecision.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    }
+    val pixels = header.width.toLong() * header.height.toLong()
+    if (pixels <= 0L) {
+        return NoteInlineImageDecision.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
+    }
+    if (bytes.size.toLong() > limits.maxBytesPerImage || pixels > limits.maxPixelsPerImage) {
+        return NoteInlineImageDecision.Omitted(NoteInlineImageFallbackKind.OVERSIZED)
+    }
+    if (!budget.reserve(bytes.size.toLong(), pixels, limits)) {
+        return NoteInlineImageDecision.Omitted(NoteInlineImageFallbackKind.OVERSIZED)
+    }
+    return NoteInlineImageDecision.Inlined(header.mimeType, bytes)
+}
+
+/**
+ * Compatibility wrapper: validates one locally resolved image and returns either a
+ * CSP-compatible bitmap data URI or the placeholder category explaining why it was omitted.
+ * Output stays byte-identical to the original single-pass encoder.
  */
 internal fun attemptInlineNoteImage(
     available: NoteImageLocalResult.Available,
     limits: NoteImageInlineLimits,
     budget: NoteInlineImageBudget
-): NoteInlineImageAttempt {
-    val bytes = available.bytes
-    if (bytes.isEmpty()) {
-        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
-    }
-    val header = NoteImageFormat.inspect(bytes)
-        ?: return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
-    if (header.mimeType != available.mimeType) {
-        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
-    }
-    if (header.width <= 0 || header.height <= 0) {
-        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
-    }
-    val pixels = header.width.toLong() * header.height.toLong()
-    if (pixels <= 0L) {
-        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.UNAVAILABLE)
-    }
-    if (bytes.size.toLong() > limits.maxBytesPerImage || pixels > limits.maxPixelsPerImage) {
-        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.OVERSIZED)
-    }
-    if (!budget.reserve(bytes.size.toLong(), pixels, limits)) {
-        return NoteInlineImageAttempt.Omitted(NoteInlineImageFallbackKind.OVERSIZED)
-    }
-    val encoded = Base64.getEncoder().encodeToString(bytes)
-    return NoteInlineImageAttempt.Inlined("data:${header.mimeType.value};base64,$encoded")
+): NoteInlineImageAttempt = when (val decision = decideInlineNoteImage(available, limits, budget)) {
+    is NoteInlineImageDecision.Inlined -> NoteInlineImageAttempt.Inlined(
+        "data:${decision.mimeType.value};base64," + Base64.getEncoder().encodeToString(decision.bytes)
+    )
+    is NoteInlineImageDecision.Omitted -> NoteInlineImageAttempt.Omitted(decision.kind)
+}
+
+/** Single streaming emission point: bytes go straight to sink.writeBase64, never a whole data URI string. */
+internal fun appendInlineImageDataUri(
+    output: NoteHtmlSink,
+    mimeType: NoteImageMime,
+    bytes: ByteArray
+) {
+    output.append(" src=\"data:")
+    output.append(mimeType.value)
+    output.append(";base64,")
+    output.writeBase64(bytes)
+    output.append('"')
 }
 
 /** Compatibility wrapper: the data URI when inlined, or null when omitted. */
@@ -372,12 +408,50 @@ internal fun noteImageAttachmentKeys(rawHtml: String, strings: AppStrings): List
  * only asked about keys that survive sanitization, in document order, once per unique key, and
  * never more than the inline image budget allows. Failures degrade to an empty resolution so a
  * rendering path can never leak exception text or block the note.
+ *
+ * An [OutOfMemoryError] anywhere in the resolution degrades to [NoteResolvedInlineImages.EMPTY]
+ * and records one fixed, sanitized diagnostic through [notifyImageResolveOutOfMemory];
+ * cancellation is rethrown before any diagnostic and other errors propagate unchanged.
  */
 internal suspend fun resolveNoteInlineImages(
     rawHtml: String,
     imageService: NoteImageLocalService?,
     strings: AppStrings,
-    limits: NoteImageInlineLimits = NoteImageInlineLimits()
+    limits: NoteImageInlineLimits = NoteImageInlineLimits(),
+    onOutOfMemory: () -> Unit = ::recordNoteImageResolveOutOfMemory
+): NoteResolvedInlineImages = try {
+    resolveNoteInlineImagesUnguarded(
+        rawHtml = rawHtml,
+        imageService = imageService,
+        strings = strings,
+        limits = limits
+    )
+} catch (ce: CancellationException) {
+    throw ce
+} catch (_: OutOfMemoryError) {
+    currentCoroutineContext().ensureActive()
+    notifyImageResolveOutOfMemory(onOutOfMemory)
+    NoteResolvedInlineImages.EMPTY
+}
+
+/**
+ * Best-effort OOM diagnostic hook shared by [resolveNoteInlineImages] and the outer dispatch
+ * boundary of `resolveNoteInlineImagesForRender`. Only [OutOfMemoryError] from the callback is
+ * swallowed; cancellation and other errors still propagate.
+ */
+internal fun notifyImageResolveOutOfMemory(onOutOfMemory: () -> Unit) {
+    try {
+        onOutOfMemory()
+    } catch (_: OutOfMemoryError) {
+        // Diagnostic recording is best-effort; cancellation and other errors still propagate.
+    }
+}
+
+private suspend fun resolveNoteInlineImagesUnguarded(
+    rawHtml: String,
+    imageService: NoteImageLocalService?,
+    strings: AppStrings,
+    limits: NoteImageInlineLimits
 ): NoteResolvedInlineImages {
     if (imageService == null || !noteRawHtmlMayReferenceImages(rawHtml)) {
         return NoteResolvedInlineImages.EMPTY

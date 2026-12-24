@@ -995,14 +995,24 @@ abstract class LibraryDao {
     @Query("SELECT * FROM items WHERE deleted = 0 AND isTrashed = 0")
     abstract suspend fun getAllActiveItems(): List<ItemEntity>
 
-    /// `ORDER BY itemKey, tag` keeps the concatenated FTS `tagsText` identical between the
-    /// full rebuild and the incremental per-chunk rebuild.
+    /**
+     * Legacy unbounded tag read kept for compatibility tests; production FTS maintenance reads
+     * tags per bounded parent batch via [getItemTagsForItemsChunk] instead. `ORDER BY itemKey,
+     * tag` keeps the concatenated FTS `tagsText` identical between the full rebuild and the
+     * incremental per-chunk rebuild.
+     */
     @Query("SELECT * FROM item_tags ORDER BY itemKey, tag")
     abstract suspend fun getAllItemTags(): List<ItemTagEntity>
 
     @Query("SELECT * FROM notes WHERE isDeleted = 0")
     abstract suspend fun getAllActiveNotes(): List<NoteEntity>
 
+    /**
+     * Legacy unbounded FTS item projection kept for compatibility tests. [rebuildFtsIndex] now
+     * reads active items in bounded keyset pages via [getActiveItemsForFtsFirstPage] and
+     * [getActiveItemsForFtsAfterKey], and incremental maintenance reads bounded batches via
+     * [getActiveItemsForFtsByKeysChunk]; production no longer calls this method.
+     */
     @Query(
         """
         SELECT `key`, title, creatorsSummary, publicationTitle,
@@ -1013,6 +1023,11 @@ abstract class LibraryDao {
     )
     abstract suspend fun getAllActiveItemsForFts(): List<ItemFtsSourceRow>
 
+    /**
+     * Legacy unbounded FTS note projection kept for compatibility tests. Production rebuild and
+     * incremental maintenance stream notes through [ACTIVE_NOTES_FOR_FTS_PAGE_SQL] via
+     * [fetchActiveNotesForFtsPage] and no longer call this method.
+     */
     @Query(
         """
         SELECT parentItemKey, title,
@@ -1201,9 +1216,10 @@ abstract class LibraryDao {
 
     /**
      * Deletes the FTS rows of exactly [itemKeys]. FTS4 has no unique constraint on `itemKey`,
-     * so incremental maintenance always deletes before re-inserting.
+     * so incremental maintenance always deletes before re-inserting. Runs once per 500-key chunk
+     * on the incremental path; duplicate keys are harmless.
      */
-    @Query("DELETE FROM item_fts WHERE itemKey IN (:itemKeys)")
+    @Query(DELETE_FTS_ENTRIES_FOR_ITEMS_CHUNK_SQL)
     abstract suspend fun deleteFtsEntriesForItemsChunk(itemKeys: List<String>)
 
     /**
@@ -1227,36 +1243,58 @@ abstract class LibraryDao {
     abstract suspend fun isFtsRebuildPending(): Boolean
 
     /**
-     * FTS source projection for a bounded key chunk. Mirrors [getAllActiveItemsForFts] so
-     * incremental and full rebuilds index identical content.
+     * First keyset page of active FTS item projections, ordered by SQLite BINARY `key`. Mirrors
+     * [getAllActiveItemsForFts] so full and incremental rebuilds index identical content.
      */
-    @Query(
-        """
-        SELECT `key`, title, creatorsSummary, publicationTitle,
-               SUBSTR(abstractNote, 1, 8000) AS abstractNote, creatorsJson
-        FROM items
-        WHERE deleted = 0 AND isTrashed = 0 AND `key` IN (:itemKeys)
-        """
-    )
+    @Query(ACTIVE_ITEMS_FOR_FTS_FIRST_PAGE_SQL)
+    abstract suspend fun getActiveItemsForFtsFirstPage(limit: Int): List<ItemFtsSourceRow>
+
+    /** Continuation page: active FTS item projections with `key` strictly greater than [afterKey]. */
+    @Query(ACTIVE_ITEMS_FOR_FTS_AFTER_KEY_PAGE_SQL)
+    abstract suspend fun getActiveItemsForFtsAfterKey(
+        afterKey: String,
+        limit: Int
+    ): List<ItemFtsSourceRow>
+
+    /**
+     * One bounded page of active notes for a parent batch (at most 25 parents, at most [limit]
+     * rows), ordered by `(parentItemKey, rowid)` so repeated content keeps insertion order.
+     * `rowid AS rowId` projects the real SQLite row id; never reads `htmlContent`.
+     */
+    @Query(ACTIVE_NOTES_FOR_FTS_PAGE_SQL)
+    abstract suspend fun getActiveNotesForFtsPage(
+        parentItemKeys: List<String>,
+        limit: Int,
+        offset: Int
+    ): List<NoteFtsPageRow>
+
+    /**
+     * Stable notes-page adapter used by the paging engine and incremental maintenance. The
+     * primary implementation reads the bounded `@Query` window directly from SQLite; tests
+     * override this single method to drive the paging engine from an in-memory fixture.
+     */
+    open suspend fun fetchActiveNotesForFtsPage(
+        request: FtsNotesPageRequest
+    ): List<NoteFtsPageRow> =
+        getActiveNotesForFtsPage(request.parentItemKeys, request.limit, request.offset)
+
+    /**
+     * FTS source projection for a bounded key chunk. Mirrors [getAllActiveItemsForFts] so
+     * incremental and full rebuilds index identical content. SQL `IN` ignores duplicate binds.
+     */
+    @Query(ACTIVE_ITEMS_FOR_FTS_BY_KEYS_CHUNK_SQL)
     abstract suspend fun getActiveItemsForFtsByKeysChunk(itemKeys: List<String>): List<ItemFtsSourceRow>
 
     /**
-     * FTS note projection for the parents of a bounded item-key chunk. Mirrors
-     * [getAllActiveNotesForFts] (never reads `htmlContent`).
+     * Legacy whole-chunk note projection kept for compatibility tests only; production rebuild
+     * and incremental maintenance no longer call this method and stream notes through
+     * [ACTIVE_NOTES_FOR_FTS_PAGE_SQL] instead. Never reads `htmlContent`.
      */
-    @Query(
-        """
-        SELECT parentItemKey, title,
-               SUBSTR(plainText, 1, 32000) AS plainText
-        FROM notes
-        WHERE isDeleted = 0 AND parentItemKey IS NOT NULL
-          AND parentItemKey IN (:parentItemKeys)
-        ORDER BY parentItemKey, rowid
-        """
-    )
+    @Query(ACTIVE_NOTES_FOR_FTS_BY_PARENTS_CHUNK_SQL)
     abstract suspend fun getActiveNotesForFtsByParentsChunk(parentItemKeys: List<String>): List<NoteFtsSourceRow>
 
-    @Query("SELECT * FROM item_tags WHERE itemKey IN (:itemKeys) ORDER BY itemKey, tag")
+    /** Tags for a bounded parent batch, ordered by `(itemKey, tag)` BINARY. */
+    @Query(ITEM_TAGS_FOR_ITEMS_CHUNK_SQL)
     abstract suspend fun getItemTagsForItemsChunk(itemKeys: List<String>): List<ItemTagEntity>
 
     @Insert
@@ -1435,9 +1473,11 @@ abstract class LibraryDao {
      * - With [maintainFts] false, the batch's FTS rows are not touched: a full sync pays for one
      *   whole-index rebuild at its end instead of every batch, and [markFtsRebuildPending] records
      *   the debt in that same transaction. A cancelled, failed or killed full sync therefore never
-     *   leaves persisted items unindexed without a mark: the sync repairs on its way out and the
-     *   next sync repairs a mark left by a killed process before it does anything else, and the
-     *   rebuild (`DELETE FROM item_fts` inside [rebuildFtsIndex]) clears the mark with it.
+     *   leaves persisted items unindexed without a mark: the sync attempts the repair at most once
+     *   on its way out, and a mark left by a killed process is repaired by the next sync before it
+     *   does anything else. If a whole-index rebuild already failed in the same run, the repair is
+     *   skipped and the mark stays for the next run. The rebuild (`DELETE FROM item_fts` inside
+     *   [rebuildFtsIndex]) clears the mark with it.
      * - Attachment-derived item flags (`hasPdfAttachment`, `hasBilingualDualPdf`, `hasCachedPdf`)
      *   are refreshed for every item in the batch as well as the parents of touched attachments,
      *   including the previous parents of attachments moved to another item or to standalone.
@@ -1520,8 +1560,15 @@ abstract class LibraryDao {
      * still visible. The pre-delete reads necessarily run inside the same transaction: they map
      * deleted keys back to the item rows that must be re-indexed.
      *
+     * Caller contract for [itemKeys]: keys must already be trimmed and non-empty, as produced by
+     * the `/deleted` parser; their order is preserved and duplicates are allowed. Delete is
+     * idempotent and active rows come only from the distinct note parents, so a duplicate key
+     * cannot produce a duplicate FTS row. Any other direct caller must normalize its keys first.
+     *
      * With [maintainFts] false (a full sync, which rebuilds the whole index once at its end) the
      * transaction records the pending rebuild marker instead of re-indexing the touched keys.
+     * With [maintainFts] true, [rebuildFtsIndexForNormalizedItems] refreshes `uniqueItems +
+     * noteParentKeys` (concatenated without deduplication).
      *
      * @return Local PDF cache paths that must be removed from disk.
      */
@@ -1531,7 +1578,7 @@ abstract class LibraryDao {
         itemKeys: List<String>,
         maintainFts: Boolean = true
     ): List<String> {
-        val uniqueItems = itemKeys.filter { it.isNotBlank() }.distinct()
+        val uniqueItems = itemKeys
         val staleAttachments = if (uniqueItems.isEmpty()) {
             emptyList()
         } else {
@@ -1554,27 +1601,31 @@ abstract class LibraryDao {
         )
         refreshAttachmentFlagsForItems(staleAttachments.mapNotNull { it.parentItemKey })
         if (maintainFts) {
-            rebuildFtsIndexForItems(uniqueItems + noteParentKeys)
+            rebuildFtsIndexForNormalizedItems(uniqueItems + noteParentKeys)
         } else if (uniqueItems.isNotEmpty() || noteParentKeys.isNotEmpty()) {
             markFtsRebuildPending()
         }
         return invalidatedPaths
     }
 
+    /**
+     * Rebuilds the whole FTS index inside one transaction without materialising the whole
+     * library. The first statement is [deleteAllFts] (old rows and the pending-rebuild marker),
+     * even on an empty library. Active items are read in keyset pages of 100 keys ordered by
+     * SQLite BINARY `key`; each page is split into 25-parent batches, and each batch reads its
+     * tags and streams its notes in pages of 32 rows ordered by `(parentItemKey, rowid)` before
+     * inserting at most one row per parent. Output matches [rebuildFtsIndexForItems].
+     */
     @Transaction
     open suspend fun rebuildFtsIndex() {
-        val activeItems = getAllActiveItemsForFts()
-        val tagsByItem = getAllItemTags().groupBy { it.itemKey }
-        val notesByItem = getAllActiveNotesForFts()
-            .filter { !it.parentItemKey.isNullOrBlank() }
-            .groupBy { it.parentItemKey!! }
-
-        deleteAllFts()
-        if (activeItems.isEmpty()) return
-
-        buildFtsEntries(activeItems, tagsByItem, notesByItem)
-            .chunked(FTS_INSERT_BATCH)
-            .forEach { chunk -> insertFtsEntries(chunk) }
+        rebuildFtsIndexInPages(
+            fetchFirstPage = { limit -> getActiveItemsForFtsFirstPage(limit) },
+            fetchAfterKeyPage = { afterKey, limit -> getActiveItemsForFtsAfterKey(afterKey, limit) },
+            fetchTags = { keys -> getItemTagsForItemsChunk(keys) },
+            fetchNotesPage = { request -> fetchActiveNotesForFtsPage(request) },
+            insertEntries = { entries -> insertFtsEntries(entries) },
+            deleteAllFts = { deleteAllFts() }
+        )
     }
 
     /**
@@ -1583,55 +1634,46 @@ abstract class LibraryDao {
      * pays a full index rebuild per sync.
      *
      * Keys that are no longer active (deleted, trashed, or unknown) simply lose their stale FTS
-     * rows, so deletions are reflected without a follow-up call. All `IN` binds are chunked to
-     * stay below SQLite's variable limit, and the entry assembly is shared with [rebuildFtsIndex]
-     * so both paths index identical fields and truncation limits.
+     * rows, so deletions are reflected without a follow-up call. Input keys are trimmed, blank
+     * keys dropped and duplicates removed before maintenance. Deletes stay in chunks of 500 keys;
+     * active items, tags, notes and inserts use batches of at most 25 parents with notes streamed
+     * in pages of 32 rows. Entry assembly and paging are shared with [rebuildFtsIndex] so both
+     * paths index identical fields and truncation limits.
      */
     @Transaction
     open suspend fun rebuildFtsIndexForItems(itemKeys: List<String>) {
-        val uniqueKeys = itemKeys.asSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .toList()
-        if (uniqueKeys.isEmpty()) return
-
-        uniqueKeys.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
-            deleteFtsEntriesForItemsChunk(chunk)
-            val activeItems = getActiveItemsForFtsByKeysChunk(chunk)
-            if (activeItems.isEmpty()) return@forEach
-            val tagsByItem = getItemTagsForItemsChunk(chunk).groupBy { it.itemKey }
-            val notesByItem = getActiveNotesForFtsByParentsChunk(chunk)
-                .filter { !it.parentItemKey.isNullOrBlank() }
-                .groupBy { it.parentItemKey!! }
-            buildFtsEntries(activeItems, tagsByItem, notesByItem)
-                .chunked(FTS_INSERT_BATCH)
-                .forEach { entries -> insertFtsEntries(entries) }
-        }
+        rebuildFtsForItemKeys(
+            itemKeys = itemKeys,
+            fetchActiveItems = { keys -> getActiveItemsForFtsByKeysChunk(keys) },
+            fetchTags = { keys -> getItemTagsForItemsChunk(keys) },
+            fetchNotesPage = { request -> fetchActiveNotesForFtsPage(request) },
+            deleteEntries = { keys -> deleteFtsEntriesForItemsChunk(keys) },
+            insertEntries = { entries -> insertFtsEntries(entries) }
+        )
     }
 
-    private fun buildFtsEntries(
-        items: List<ItemFtsSourceRow>,
-        tagsByItem: Map<String, List<ItemTagEntity>>,
-        notesByItem: Map<String, List<NoteFtsSourceRow>>
-    ): List<ItemFtsEntity> {
-        if (items.isEmpty()) return emptyList()
-        val entries = ArrayList<ItemFtsEntity>(items.size)
-        for (item in items) {
-            entries.add(
-                ItemFtsEntity(
-                    itemKey = item.key,
-                    title = item.title,
-                    creatorsSummary = item.creatorsSummary,
-                    creatorsText = CreatorNames.buildFtsText(item.creatorsJson),
-                    publicationTitle = item.publicationTitle,
-                    abstractNote = item.abstractNote,
-                    tagsText = tagsByItem[item.key].orEmpty().joinToString(" ") { it.tag },
-                    notesText = buildBoundedFtsNotesText(notesByItem[item.key].orEmpty())
-                )
-            )
-        }
-        return entries
+    /**
+     * Normalized incremental rebuild: the caller guarantees that [keys] are already trimmed and
+     * non-empty, and duplicates are allowed. Keys are taken as-is, with no second trim, blank
+     * filter or distinct pass. Each duplicate delete is idempotent (`DELETE FROM item_fts WHERE
+     * itemKey IN (...)`), and active rows come from a SQL `IN` lookup that matches each active
+     * item once, so a duplicate never produces a duplicate FTS row. The 500-key delete chunks
+     * and the 25-parent active/tag/notes/insert batches (with their upper-bound checks) match
+     * [rebuildFtsIndexForItems].
+     *
+     * Not annotated with `@Transaction`: it runs inside the transaction of its caller
+     * ([applyDeletedKeysAndMaintainDerivedState]); empty input returns without any DAO call.
+     */
+    internal suspend fun rebuildFtsIndexForNormalizedItems(keys: List<String>) {
+        if (keys.isEmpty()) return
+        rebuildFtsForNormalizedItemKeys(
+            keys = keys,
+            fetchActiveItems = { chunk -> getActiveItemsForFtsByKeysChunk(chunk) },
+            fetchTags = { chunk -> getItemTagsForItemsChunk(chunk) },
+            fetchNotesPage = { request -> fetchActiveNotesForFtsPage(request) },
+            deleteEntries = { chunk -> deleteFtsEntriesForItemsChunk(chunk) },
+            insertEntries = { entries -> insertFtsEntries(entries) }
+        )
     }
 
     @Transaction
@@ -1650,41 +1692,74 @@ abstract class LibraryDao {
         deleteSyncState()
     }
 
-    private fun buildBoundedFtsNotesText(notes: List<NoteFtsSourceRow>): String {
-        if (notes.isEmpty()) return ""
-        val sb = StringBuilder()
-        var codePoints = 0
-        for (note in notes) {
-            if (codePoints >= MAX_FTS_NOTES_TEXT_PER_ITEM) break
-            // Match SQLite `TRIM()` in MIGRATION_2_3: only ASCII spaces are trimmed.
-            val segment = "${note.title} ${note.plainText}".trim { it == ' ' }
-            if (segment.isEmpty()) continue
-            if (sb.isNotEmpty()) {
-                // A separator still counts toward the SQLite SUBSTR(..., 1, 32000) prefix.
-                if (codePoints >= MAX_FTS_NOTES_TEXT_PER_ITEM) break
-                sb.append(' ')
-                codePoints++
-            }
-            val remaining = MAX_FTS_NOTES_TEXT_PER_ITEM - codePoints
-            if (remaining <= 0) break
-            val segmentCodePoints = segment.codePointCount(0, segment.length)
-            if (segmentCodePoints <= remaining) {
-                sb.append(segment)
-                codePoints += segmentCodePoints
-            } else {
-                // SQLite SUBSTR counts Unicode code points, not UTF-16 units: never split a
-                // surrogate pair or the migration and incremental index would diverge.
-                sb.append(segment, 0, segment.offsetByCodePoints(0, remaining))
-                codePoints = MAX_FTS_NOTES_TEXT_PER_ITEM
-                break
-            }
-        }
-        return sb.toString()
-    }
+    /**
+     * Thin wrapper for tests that reach this private member by reflection; delegates to the
+     * shared streaming builder used by the paged rebuild.
+     */
+    private fun buildBoundedFtsNotesText(notes: List<NoteFtsSourceRow>): String =
+        buildBoundedFtsNotesTextRows(notes)
 
     companion object {
-        private const val SQLITE_BIND_CHUNK = 500
-        private const val FTS_INSERT_BATCH = 200
+        internal const val SQLITE_BIND_CHUNK = 500
+        internal const val FTS_INSERT_BATCH = 200
+
+        /** First keyset page of active FTS source rows, ordered by SQLite BINARY `key`. */
+        internal const val ACTIVE_ITEMS_FOR_FTS_FIRST_PAGE_SQL =
+            "SELECT `key`, title, creatorsSummary, publicationTitle, " +
+                "SUBSTR(abstractNote, 1, 8000) AS abstractNote, creatorsJson " +
+                "FROM items WHERE deleted = 0 AND isTrashed = 0 " +
+                "ORDER BY `key` LIMIT :limit"
+
+        /** Continuation keyset page: active FTS source rows with `key` greater than the last key. */
+        internal const val ACTIVE_ITEMS_FOR_FTS_AFTER_KEY_PAGE_SQL =
+            "SELECT `key`, title, creatorsSummary, publicationTitle, " +
+                "SUBSTR(abstractNote, 1, 8000) AS abstractNote, creatorsJson " +
+                "FROM items WHERE deleted = 0 AND isTrashed = 0 AND `key` > :afterKey " +
+                "ORDER BY `key` LIMIT :limit"
+
+        /**
+         * One bounded page of active notes for a parent batch, ordered by `(parentItemKey, rowid)`.
+         * `rowid AS rowId` projects the SQLite implicit row id; `plainText` is capped to 32,000
+         * code points by SQLite SUBSTR and `htmlContent` is never read.
+         */
+        internal const val ACTIVE_NOTES_FOR_FTS_PAGE_SQL =
+            "SELECT parentItemKey, title, SUBSTR(plainText, 1, 32000) AS plainText, rowid AS rowId " +
+                "FROM notes WHERE isDeleted = 0 AND parentItemKey IS NOT NULL " +
+                "AND parentItemKey IN (:parentItemKeys) " +
+                "ORDER BY parentItemKey, rowid LIMIT :limit OFFSET :offset"
+
+        /**
+         * Tags for a bounded item-key chunk. `ORDER BY itemKey, tag` keeps the concatenated FTS
+         * `tagsText` identical between the full rebuild and the incremental rebuild.
+         */
+        internal const val ITEM_TAGS_FOR_ITEMS_CHUNK_SQL =
+            "SELECT * FROM item_tags WHERE itemKey IN (:itemKeys) ORDER BY itemKey, tag"
+
+        /**
+         * Deletes the FTS rows of an incremental key chunk. FTS4 has no unique constraint on
+         * `itemKey`, so incremental maintenance always deletes before re-inserting.
+         */
+        internal const val DELETE_FTS_ENTRIES_FOR_ITEMS_CHUNK_SQL =
+            "DELETE FROM item_fts WHERE itemKey IN (:itemKeys)"
+
+        /**
+         * Active FTS source rows for a bounded item-key chunk. Mirrors
+         * [ACTIVE_ITEMS_FOR_FTS_FIRST_PAGE_SQL]; SQL `IN` ignores duplicate bind values.
+         */
+        internal const val ACTIVE_ITEMS_FOR_FTS_BY_KEYS_CHUNK_SQL =
+            "SELECT `key`, title, creatorsSummary, publicationTitle, " +
+                "SUBSTR(abstractNote, 1, 8000) AS abstractNote, creatorsJson " +
+                "FROM items WHERE deleted = 0 AND isTrashed = 0 AND `key` IN (:itemKeys)"
+
+        /**
+         * Legacy note projection for a bounded item-key chunk. Retained with its `@Query`
+         * declaration for compatibility tests only; production rebuild and incremental
+         * maintenance stream notes through [ACTIVE_NOTES_FOR_FTS_PAGE_SQL] instead.
+         */
+        internal const val ACTIVE_NOTES_FOR_FTS_BY_PARENTS_CHUNK_SQL =
+            "SELECT parentItemKey, title, SUBSTR(plainText, 1, 32000) AS plainText " +
+                "FROM notes WHERE isDeleted = 0 AND parentItemKey IS NOT NULL " +
+                "AND parentItemKey IN (:parentItemKeys) ORDER BY parentItemKey, rowid"
 
         /**
          * The row [markFtsRebuildPending] writes: docid -1 (never handed out to an ordinary insert)
@@ -1711,7 +1786,8 @@ abstract class LibraryDao {
         internal const val NOTE_SUBSTR_CHUNK_CHARS = 200_000
         internal const val MAX_SAFE_NOTE_HTML_CHARS = 4_000_000
         internal const val MAX_SAFE_NOTE_PLAIN_CHARS = 500_000
-        private const val MAX_FTS_NOTES_TEXT_PER_ITEM = 32_000
+        /** Per-item cap on concatenated notes text, shared with [BoundedFtsNotesTextBuilder]. */
+        internal const val MAX_FTS_NOTES_TEXT_PER_ITEM = 32_000
 
         /**
          * Guard shared by every cross-item note query: a note is visible only while its parent item

@@ -167,13 +167,40 @@ data class ItemFtsSourceRow(
 )
 
 /**
- * Lightweight note projection used by [LibraryDao.rebuildFtsIndex].
- * Never reads `htmlContent`, eliminating CursorWindow overflow & OOM during index rebuild.
+ * Lightweight note projection kept for the legacy whole-table note queries and bounded
+ * notes-text helpers; the paged index rebuild reads [FtsNotesPageRow] instead.
+ * Never reads `htmlContent`, eliminating CursorWindow overflow & OOM during these reads.
  */
 data class NoteFtsSourceRow(
     val parentItemKey: String?,
     val title: String,
     val plainText: String
+)
+
+/**
+ * One page request for the paged FTS notes stream. It carries both the OFFSET window used by the
+ * primary `@Query` and a `(afterParentKey, afterRowId)` cursor also consumed by the collector's
+ * strictly-advancing guard; the primary path reads only [offset]. The initial cursor is
+ * `("", Long.MIN_VALUE)`, which is below every non-blank parent key and every SQLite row id.
+ */
+data class FtsNotesPageRequest(
+    val parentItemKeys: List<String>,
+    val limit: Int,
+    val offset: Int,
+    val afterParentKey: String = "",
+    val afterRowId: Long = Long.MIN_VALUE
+)
+
+/**
+ * One row of the paged FTS notes projection (`rowid AS rowId`). [rowId] is the real SQLite
+ * implicit row id required by the strictly-advancing page guard; it is mandatory and always
+ * supplied by the query.
+ */
+data class NoteFtsPageRow(
+    val parentItemKey: String?,
+    val title: String,
+    val plainText: String,
+    val rowId: Long
 )
 
 /**

@@ -10,6 +10,7 @@ import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteStoredNotice
 import io.github.lionelsy.zoteroreader.domain.BilingualPdfDetector
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -23,6 +24,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import java.io.Reader
 
 /**
  * Fault-tolerant, pure-Kotlin parser for Zotero Web API v3 JSON payloads.
@@ -49,9 +51,9 @@ object ZoteroJsonParser {
     private const val MAX_DATA_URI_HEADER_CHARS = 96
     // Language-neutral markers: the reader localizes them when displaying the note, so a stored
     // row never freezes the current UI language into its content.
-    private const val OVERSIZED_BASE64_NOTICE_HTML =
+    internal const val OVERSIZED_BASE64_NOTICE_HTML =
         NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER + "\n"
-    private const val OVERSIZED_NOTE_TRUNCATED_NOTICE_HTML =
+    internal const val OVERSIZED_NOTE_TRUNCATED_NOTICE_HTML =
         "\n" + NoteStoredNotice.TRUNCATED_END_MARKER
 
     private val USER_ID_REGEX = Regex("""^\d{1,12}$""")
@@ -128,7 +130,13 @@ object ZoteroJsonParser {
     // /keys/current
     // -------------------------------------------------------------------------
 
-    fun parseKeyInfo(jsonString: String, fallbackKey: String = ""): ZoteroKeyInfo {
+    fun parseKeyInfo(
+        jsonString: String,
+        fallbackKey: String = "",
+        decodeAccess: (JsonElement) -> ZoteroPermissionSetDto = {
+            ZoteroJsonParser.json.decodeFromJsonElement<ZoteroPermissionSetDto>(it)
+        }
+    ): ZoteroKeyInfo {
         val dto = json.decodeFromString(ZoteroKeyResponseDto.serializer(), jsonString)
         val userId = dto.userID
             ?.takeIf { it !is JsonNull }
@@ -145,7 +153,7 @@ object ZoteroJsonParser {
         val accessObj = dto.access as? JsonObject
         val userObj = accessObj?.get("user") as? JsonObject
         val userAccess = userObj?.let {
-            runCatching { json.decodeFromJsonElement<ZoteroPermissionSetDto>(it) }.getOrNull()
+            runCatchingRecord { decodeAccess(it) }
         }
         val canReadLibrary = userAccess?.library == true
         val canReadNotes = userAccess?.notes ?: canReadLibrary
@@ -176,7 +184,12 @@ object ZoteroJsonParser {
     fun parseCollections(jsonString: String): List<CollectionEntity> =
         parseCollectionsPage(jsonString).collections
 
-    fun parseCollectionsPage(jsonString: String): ParsedCollectionsPage {
+    fun parseCollectionsPage(
+        jsonString: String,
+        decodeEnvelope: (JsonElement) -> ZoteroCollectionEnvelopeDto = {
+            ZoteroJsonParser.json.decodeFromJsonElement<ZoteroCollectionEnvelopeDto>(it)
+        }
+    ): ParsedCollectionsPage {
         if (jsonString.isBlank()) {
             return ParsedCollectionsPage(emptyList(), rawCount = 0, maxVersion = 0L)
         }
@@ -191,9 +204,7 @@ object ZoteroJsonParser {
         var maxVersion = 0L
 
         for (element in elements) {
-            val envelope = runCatching {
-                json.decodeFromJsonElement<ZoteroCollectionEnvelopeDto>(element)
-            }.getOrNull() ?: continue
+            val envelope = runCatchingRecord { decodeEnvelope(element) } ?: continue
 
             val data = envelope.data
             val key = envelope.key?.trim()?.ifEmpty { null }
@@ -270,7 +281,7 @@ object ZoteroJsonParser {
     // -------------------------------------------------------------------------
 
     fun parseItemsBatch(jsonString: String): ParsedItemsBatch =
-        parseItemsBatch(jsonString, ::stripInlineBase64DataUris)
+        parseItemsBatch(jsonString, ::stripInlineBase64DataUris, ZoteroItemRecordSeams())
 
     /**
      * Same as [parseItemsBatch], with the inline-base64 stripper a note's HTML goes through passed
@@ -280,6 +291,16 @@ object ZoteroJsonParser {
     internal fun parseItemsBatch(
         jsonString: String,
         stripInlineBase64: (String) -> String
+    ): ParsedItemsBatch = parseItemsBatch(jsonString, stripInlineBase64, ZoteroItemRecordSeams())
+
+    /**
+     * Same as the two-argument overload, with the record seams (envelope/meta decoders and
+     * attachment/annotation/library parsers) injectable for failure-propagation tests.
+     */
+    internal fun parseItemsBatch(
+        jsonString: String,
+        stripInlineBase64: (String) -> String = { ZoteroJsonParser.stripInlineBase64DataUris(it) },
+        seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams()
     ): ParsedItemsBatch {
         if (jsonString.isBlank()) return ParsedItemsBatch()
         val root = json.parseToJsonElement(jsonString)
@@ -288,123 +309,67 @@ object ZoteroJsonParser {
             is JsonObject -> listOf(root)
             else -> emptyList()
         }
-
-        val items = mutableListOf<ItemEntity>()
-        val itemKeysForRelations = LinkedHashSet<String>()
-        val collectionRefs = LinkedHashSet<ItemCollectionCrossRef>()
-        val tags = mutableListOf<ItemTagEntity>()
-        val attachments = mutableListOf<AttachmentEntity>()
-        val notes = mutableListOf<NoteEntity>()
-        val annotations = mutableListOf<AnnotationEntity>()
-        val failedParseKeys = mutableListOf<String>()
-        val failedParseVersions = mutableMapOf<String, Long>()
-        var failedParseMinVersion = Long.MAX_VALUE
-        var maxVersion = 0L
-
-        fun markParseFailure(key: String, version: Long) {
-            failedParseKeys.add(key)
-            if (version > 0L) {
-                failedParseVersions[key] = version
-                failedParseMinVersion = minOf(failedParseMinVersion, version)
-            }
-        }
-
-        // Records whose envelope/key/version cannot be identified at all. They are never
-        // silently dropped: the batch reports the count so the sync engine can hold its
-        // checkpoint below this chunk and, after repeated failures, quarantine the range.
-        var unidentifiedParseFailures = 0
-
-        for (element in elements) {
-            val envelope = runCatching {
-                json.decodeFromJsonElement<ZoteroItemEnvelopeDto>(element)
-            }.getOrNull()
-            // Fall back to the raw object so a partially malformed `data` block still yields
-            // the identity needed to retry (or quarantine) the exact record.
-            val rawObject = element as? JsonObject
-            val rawData = rawObject?.get("data") as? JsonObject
-            val key = envelope?.key?.trim()?.ifEmpty { null }
-                ?: envelope?.data?.optString("key")?.ifEmpty { null }
-                ?: rawObject?.optString("key")?.ifEmpty { null }
-                ?: rawData?.optString("key")?.ifEmpty { null }
-            val version = (
-                envelope?.version
-                    ?: envelope?.data?.optLong("version")
-                    ?: rawObject?.optLong("version")
-                    ?: rawData?.optLong("version")
-                    ?: 0L
-                ).coerceAtLeast(0L)
-            if (version > maxVersion) maxVersion = version
-
-            val data = envelope?.data ?: rawData
-            if (key == null || data == null) {
-                if (key != null && version > 0L) {
-                    // The record can be named and re-fetched, but not decoded yet.
-                    markParseFailure(key, version)
-                } else {
-                    unidentifiedParseFailures++
-                }
-                continue
-            }
-
-            val itemType = data.optString("itemType")
-            if (itemType.isEmpty()) {
-                // A keyed record that cannot be classified must still hold the checkpoint.
-                markParseFailure(key, version)
-                continue
-            }
-
-            // Zotero PHP backend frequently serializes empty `meta` as `[]` instead of `{}` or `null`.
-            val meta = (envelope?.meta as? JsonObject)?.let { metaObj ->
-                runCatching { json.decodeFromJsonElement<ZoteroItemMetaDto>(metaObj) }.getOrNull()
-            }
-
-            when (itemType.lowercase()) {
-                "attachment" -> {
-                    val parsed = runCatching { parseAttachment(key, version, data) }.getOrNull()
-                    if (parsed != null) attachments.add(parsed) else markParseFailure(key, version)
-                }
-                "note" -> {
-                    val parsed = runCatching { parseNote(key, version, data, stripInlineBase64) }.getOrNull()
-                    if (parsed != null) notes.add(parsed) else markParseFailure(key, version)
-                }
-                "annotation" -> {
-                    val parsed = runCatching { parseAnnotation(key, version, data) }.getOrNull()
-                    if (parsed != null) annotations.add(parsed) else markParseFailure(key, version)
-                }
-                else -> {
-                    val parsed = runCatching {
-                        parseLibraryItem(key, version, itemType, meta, data)
-                    }.getOrNull()
-                    if (parsed == null) {
-                        markParseFailure(key, version)
-                    } else {
-                        items.add(parsed.item)
-                        itemKeysForRelations.add(parsed.item.key)
-                        collectionRefs.addAll(parsed.collectionRefs)
-                        tags.addAll(parsed.tags)
-                    }
-                }
-            }
-        }
-
-        return ParsedItemsBatch(
-            items = items,
-            itemKeysForRelations = itemKeysForRelations.toList(),
-            collectionRefs = collectionRefs.toList(),
-            tags = tags,
-            attachments = attachments,
-            notes = notes,
-            annotations = annotations,
-            maxVersion = maxVersion,
-            rawCount = elements.size,
-            failedParseKeys = failedParseKeys,
-            failedParseVersions = failedParseVersions.toMap(),
-            failedParseMinVersion = if (failedParseMinVersion == Long.MAX_VALUE) 0L else failedParseMinVersion,
-            unidentifiedParseFailureCount = unidentifiedParseFailures
-        )
+        val accumulator = BatchAccumulator(stripInlineBase64, seams)
+        for (element in elements) accumulator.addElement(element)
+        return accumulator.build()
     }
 
-    private fun parseLibraryItem(
+    /**
+     * Streaming entry point for items_batch / top_items.
+     *
+     * Bodies of at most `limits.fullBufferThresholdChars` characters are delegated to the legacy
+     * whole-tree parser (stats are all zero on that path); larger bodies are scanned element by
+     * element with bounded per-element text and node budgets.
+     */
+    internal fun parseItemsBatchStreaming(
+        reader: Reader,
+        limits: StreamParseLimits = StreamParseLimits(),
+        seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams()
+    ): ParsedItemsBatch = parseItemsBatchStreamingWithStats(reader, limits, seams).batch
+
+    internal fun parseItemsBatchStreamingWithStats(
+        reader: Reader,
+        limits: StreamParseLimits,
+        seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams()
+    ): StreamingParseOutcome {
+        require(limits.fullBufferThresholdChars >= 0) { "fullBufferThresholdChars must be >= 0" }
+        val threshold = limits.fullBufferThresholdChars
+        val source: CharSource
+        if (threshold > 0) {
+            val prefix = StringBuilder(minOf(threshold.toLong() + 1L, 16_384L).toInt())
+            val chunk = CharArray(8192)
+            var eof = false
+            while (prefix.length <= threshold) {
+                val want = minOf(
+                    chunk.size.toLong(),
+                    threshold.toLong() + 1L - prefix.length.toLong()
+                ).toInt()
+                val read = reader.read(chunk, 0, want)
+                if (read < 0) {
+                    eof = true
+                    break
+                }
+                if (read > 0) prefix.append(chunk, 0, read)
+            }
+            if (eof && prefix.length <= threshold) {
+                return StreamingParseOutcome(
+                    parseItemsBatch(prefix.toString(), ::stripInlineBase64DataUris, seams),
+                    StreamParseStats()
+                )
+            }
+            source = ReplayCharSource(prefix, reader)
+        } else {
+            source = ReplayCharSource("", reader)
+        }
+        val accumulator = BatchAccumulator(::stripInlineBase64DataUris, seams)
+        val scanner = ZoteroItemsBatchScanner(source, limits) { element, streamedNote ->
+            accumulator.addElement(element, streamedNote)
+        }
+        val stats = scanner.scan()
+        return StreamingParseOutcome(accumulator.build(), stats)
+    }
+
+    internal fun parseLibraryItem(
         key: String,
         version: Long,
         itemType: String,
@@ -502,7 +467,7 @@ object ZoteroJsonParser {
         )
     }
 
-    private fun parseAttachment(
+    internal fun parseAttachment(
         key: String,
         version: Long,
         data: JsonObject
@@ -550,13 +515,33 @@ object ZoteroJsonParser {
         )
     }
 
-    private fun parseNote(
+    internal fun parseNote(
         key: String,
         version: Long,
         data: JsonObject,
-        stripInlineBase64: (String) -> String
+        stripInlineBase64: (String) -> String,
+        streamedNote: StreamedNoteContent? = null
     ): NoteEntity {
         val parentItemKey = parseParentKey(data["parentItem"])
+        val dateAdded = data.optString("dateAdded")
+        val dateModified = data.optString("dateModified").ifEmpty { dateAdded }
+        val isDeleted = data["deleted"].asTruthyFlag()
+        if (streamedNote != null) {
+            // Branch A: oversized note already stripped/captured while streaming; skip strip,
+            // plainText, title and sanitize (they were computed by NoteStreamCapture.finish).
+            return NoteEntity(
+                key = key,
+                parentItemKey = parentItemKey,
+                title = streamedNote.title,
+                htmlContent = streamedNote.htmlContent,
+                plainText = streamedNote.plainText,
+                dateAdded = dateAdded,
+                dateModified = dateModified,
+                version = version,
+                isDeleted = isDeleted
+            )
+        }
+        // Branch B: identical to the legacy whole-string implementation.
         val rawHtml = data.optRawString("note")
         // Strip inline base64 once per note: the stripped HTML feeds plainText and, for an
         // oversized raw note, the stored HTML as well (previously a huge note was scanned twice).
@@ -564,8 +549,6 @@ object ZoteroJsonParser {
         val plainText = plainTextOfNoteHtml(strippedHtml)
         val title = extractNoteTitle(plainText)
         val htmlContent = sanitizeStoredNoteHtml(rawHtml, strippedHtml)
-        val dateAdded = data.optString("dateAdded")
-        val dateModified = data.optString("dateModified").ifEmpty { dateAdded }
 
         return NoteEntity(
             key = key,
@@ -576,7 +559,7 @@ object ZoteroJsonParser {
             dateAdded = dateAdded,
             dateModified = dateModified,
             version = version,
-            isDeleted = data["deleted"].asTruthyFlag()
+            isDeleted = isDeleted
         )
     }
 
@@ -605,7 +588,7 @@ object ZoteroJsonParser {
         return result
     }
 
-    private fun parseAnnotation(
+    internal fun parseAnnotation(
         key: String,
         version: Long,
         data: JsonObject
@@ -694,7 +677,7 @@ object ZoteroJsonParser {
         plainTextOfNoteHtml(stripInlineBase64DataUris(html))
 
     /** [htmlToPlainText] for HTML whose inline base64 was already stripped. */
-    private fun plainTextOfNoteHtml(strippedHtml: String): String {
+    internal fun plainTextOfNoteHtml(strippedHtml: String): String {
         if (strippedHtml.isBlank()) return ""
 
         val withoutBase64 = strippedHtml
@@ -818,17 +801,17 @@ object ZoteroJsonParser {
         return out.toString()
     }
 
-    private fun hasDataUriHeaderBreak(input: String, start: Int, end: Int): Boolean {
+    internal fun hasDataUriHeaderBreak(input: String, start: Int, end: Int): Boolean {
         for (i in start until end) {
-            val ch = input[i]
-            if (ch == '"' || ch == '\'' || ch == '>' || ch == '<' || ch.isWhitespace()) {
-                return true
-            }
+            if (isDataUriHeaderBreakChar(input[i])) return true
         }
         return false
     }
 
-    private fun isBase64PayloadChar(ch: Char): Boolean =
+    internal fun isDataUriHeaderBreakChar(ch: Char): Boolean =
+        ch == '"' || ch == '\'' || ch == '>' || ch == '<' || ch.isWhitespace()
+
+    internal fun isBase64PayloadChar(ch: Char): Boolean =
         (ch in 'A'..'Z') ||
             (ch in 'a'..'z') ||
             (ch in '0'..'9') ||
@@ -864,13 +847,16 @@ object ZoteroJsonParser {
     // Internal Parsing Helpers
     // -------------------------------------------------------------------------
 
-    private fun parseCreators(element: JsonElement?): List<ZoteroCreatorDto> {
+    internal fun parseCreators(
+        element: JsonElement?,
+        decode: (JsonElement) -> ZoteroCreatorDto = {
+            ZoteroJsonParser.json.decodeFromJsonElement(ZoteroCreatorDto.serializer(), it)
+        }
+    ): List<ZoteroCreatorDto> {
         val array = element as? JsonArray ?: return emptyList()
         val result = ArrayList<ZoteroCreatorDto>(array.size)
         for (entry in array) {
-            val dto = runCatching {
-                json.decodeFromJsonElement<ZoteroCreatorDto>(entry)
-            }.getOrNull() ?: continue
+            val dto = runCatchingRecord { decode(entry) } ?: continue
             val hasName = !dto.lastName.isNullOrBlank() ||
                 !dto.firstName.isNullOrBlank() ||
                 !dto.name.isNullOrBlank()
@@ -881,15 +867,18 @@ object ZoteroJsonParser {
         return result
     }
 
-    private fun parseTagDtos(element: JsonElement?): List<ZoteroTagDto> {
+    internal fun parseTagDtos(
+        element: JsonElement?,
+        decode: (JsonElement) -> ZoteroTagDto = {
+            ZoteroJsonParser.json.decodeFromJsonElement(ZoteroTagDto.serializer(), it)
+        }
+    ): List<ZoteroTagDto> {
         val array = element as? JsonArray ?: return emptyList()
         val result = ArrayList<ZoteroTagDto>(array.size)
         for (entry in array) {
             when (entry) {
                 is JsonObject -> {
-                    val dto = runCatching {
-                        json.decodeFromJsonElement<ZoteroTagDto>(entry)
-                    }.getOrNull()
+                    val dto = runCatchingRecord { decode(entry) }
                     if (dto != null && dto.tag.isNotBlank()) {
                         result.add(dto)
                     }
@@ -1002,12 +991,6 @@ object ZoteroJsonParser {
         return text.equals("true", ignoreCase = true) || text == "1"
     }
 
-    private fun JsonObject.optString(key: String): String {
-        val primitive = this[key] as? JsonPrimitive ?: return ""
-        if (primitive is JsonNull) return ""
-        if (!primitive.isString && primitive.booleanOrNull == false) return ""
-        return primitive.contentOrNull?.trim().orEmpty()
-    }
 
     private fun JsonObject.optRawString(key: String): String {
         val primitive = this[key] as? JsonPrimitive ?: return ""
@@ -1016,11 +999,6 @@ object ZoteroJsonParser {
         return primitive.contentOrNull.orEmpty()
     }
 
-    private fun JsonObject.optLong(key: String): Long? {
-        val primitive = this[key] as? JsonPrimitive ?: return null
-        if (primitive is JsonNull) return null
-        return primitive.longOrNull ?: primitive.contentOrNull?.trim()?.toLongOrNull()
-    }
 
     private fun JsonObject.optStringList(key: String): List<String> {
         val array = this[key] as? JsonArray ?: return emptyList()
@@ -1034,3 +1012,181 @@ object ZoteroJsonParser {
         return result.toList()
     }
 }
+
+private fun JsonObject.optString(key: String): String {
+    val primitive = this[key] as? JsonPrimitive ?: return ""
+    if (primitive is JsonNull) return ""
+    if (!primitive.isString && primitive.booleanOrNull == false) return ""
+    return primitive.contentOrNull?.trim().orEmpty()
+}
+
+private fun JsonObject.optLong(key: String): Long? {
+    val primitive = this[key] as? JsonPrimitive ?: return null
+    if (primitive is JsonNull) return null
+    return primitive.longOrNull ?: primitive.contentOrNull?.trim()?.toLongOrNull()
+}
+
+/**
+ * Injectable seams for the five per-record decode/parse points of a batch. Defaults call the
+ * production parsers via [ZoteroJsonParser]; tests can override any seam to inject failures.
+ * [decodeMeta] may return null, which means "no meta" (not a parse failure).
+ */
+internal class ZoteroItemRecordSeams(
+    val decodeEnvelope: (JsonElement) -> ZoteroItemEnvelopeDto = {
+        ZoteroJsonParser.json.decodeFromJsonElement(ZoteroItemEnvelopeDto.serializer(), it)
+    },
+    val decodeMeta: (JsonObject) -> ZoteroItemMetaDto? = {
+        ZoteroJsonParser.json.decodeFromJsonElement(ZoteroItemMetaDto.serializer(), it)
+    },
+    val parseAttachment: (String, Long, JsonObject) -> AttachmentEntity =
+        ZoteroJsonParser::parseAttachment,
+    val parseAnnotation: (String, Long, JsonObject) -> AnnotationEntity? =
+        ZoteroJsonParser::parseAnnotation,
+    val parseLibraryItem: (String, Long, String, ZoteroItemMetaDto?, JsonObject) -> ParsedLibraryItem =
+        ZoteroJsonParser::parseLibraryItem
+)
+
+/**
+ * Accumulates one batch from decoded elements (whole-tree and streaming paths share this state
+ * machine). Every legacy catching block here uses [runCatchingRecord] so OOM, cancellation and
+ * both size-bound exceptions propagate instead of turning into silent parse failures.
+ */
+internal class BatchAccumulator(
+    private val stripInlineBase64: (String) -> String,
+    private val seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams()
+) {
+    private val items = mutableListOf<ItemEntity>()
+    private val itemKeysForRelations = LinkedHashSet<String>()
+    private val collectionRefs = LinkedHashSet<ItemCollectionCrossRef>()
+    private val tags = mutableListOf<ItemTagEntity>()
+    private val attachments = mutableListOf<AttachmentEntity>()
+    private val notes = mutableListOf<NoteEntity>()
+    private val annotations = mutableListOf<AnnotationEntity>()
+    private val failedParseKeys = mutableListOf<String>()
+    private val failedParseVersions = mutableMapOf<String, Long>()
+    private var failedParseMinVersion = Long.MAX_VALUE
+    private var maxVersion = 0L
+    private var unidentifiedParseFailures = 0
+    private var rawCount = 0
+
+    private fun markParseFailure(key: String, version: Long) {
+        failedParseKeys.add(key)
+        if (version > 0L) {
+            failedParseVersions[key] = version
+            failedParseMinVersion = minOf(failedParseMinVersion, version)
+        }
+    }
+
+    fun addElement(element: JsonElement, streamedNote: StreamedNoteContent? = null) {
+        rawCount++
+        val envelope = runCatchingRecord { seams.decodeEnvelope(element) }
+        // Fall back to the raw object so a partially malformed `data` block still yields
+        // the identity needed to retry (or quarantine) the exact record.
+        val rawObject = element as? JsonObject
+        val rawData = rawObject?.get("data") as? JsonObject
+        val key = envelope?.key?.trim()?.ifEmpty { null }
+            ?: envelope?.data?.optString("key")?.ifEmpty { null }
+            ?: rawObject?.optString("key")?.ifEmpty { null }
+            ?: rawData?.optString("key")?.ifEmpty { null }
+        val version = (
+            envelope?.version
+                ?: envelope?.data?.optLong("version")
+                ?: rawObject?.optLong("version")
+                ?: rawData?.optLong("version")
+                ?: 0L
+            ).coerceAtLeast(0L)
+        if (version > maxVersion) maxVersion = version
+
+        val data = envelope?.data ?: rawData
+        if (key == null || data == null) {
+            if (key != null && version > 0L) {
+                // The record can be named and re-fetched, but not decoded yet.
+                markParseFailure(key, version)
+            } else {
+                // Records whose envelope/key/version cannot be identified at all are never
+                // silently dropped: the batch reports the count so the sync engine can hold its
+                // checkpoint below this chunk and, after repeated failures, quarantine the range.
+                unidentifiedParseFailures++
+            }
+            return
+        }
+
+        val itemType = data.optString("itemType")
+        if (itemType.isEmpty()) {
+            // A keyed record that cannot be classified must still hold the checkpoint.
+            markParseFailure(key, version)
+            return
+        }
+
+        // Zotero PHP backend frequently serializes empty `meta` as `[]` instead of `{}` or `null`.
+        val meta = (envelope?.meta as? JsonObject)?.let { metaObj ->
+            runCatchingRecord { seams.decodeMeta(metaObj) }
+        }
+
+        when (itemType.lowercase()) {
+            "attachment" -> {
+                val parsed = runCatchingRecord { seams.parseAttachment(key, version, data) }
+                if (parsed != null) attachments.add(parsed) else markParseFailure(key, version)
+            }
+            "note" -> {
+                val parsed = runCatchingRecord {
+                    ZoteroJsonParser.parseNote(key, version, data, stripInlineBase64, streamedNote)
+                }
+                if (parsed != null) notes.add(parsed) else markParseFailure(key, version)
+            }
+            "annotation" -> {
+                val parsed = runCatchingRecord { seams.parseAnnotation(key, version, data) }
+                if (parsed != null) annotations.add(parsed) else markParseFailure(key, version)
+            }
+            else -> {
+                val parsed = runCatchingRecord {
+                    seams.parseLibraryItem(key, version, itemType, meta, data)
+                }
+                if (parsed == null) {
+                    markParseFailure(key, version)
+                } else {
+                    items.add(parsed.item)
+                    itemKeysForRelations.add(parsed.item.key)
+                    collectionRefs.addAll(parsed.collectionRefs)
+                    tags.addAll(parsed.tags)
+                }
+            }
+        }
+    }
+
+    fun build(): ParsedItemsBatch = ParsedItemsBatch(
+        items = items,
+        itemKeysForRelations = itemKeysForRelations.toList(),
+        collectionRefs = collectionRefs.toList(),
+        tags = tags,
+        attachments = attachments,
+        notes = notes,
+        annotations = annotations,
+        maxVersion = maxVersion,
+        rawCount = rawCount,
+        failedParseKeys = failedParseKeys,
+        failedParseVersions = failedParseVersions.toMap(),
+        failedParseMinVersion = if (failedParseMinVersion == Long.MAX_VALUE) 0L else failedParseMinVersion,
+        unidentifiedParseFailureCount = unidentifiedParseFailures
+    )
+}
+
+/**
+ * Isolation helper: fatal and size-bound failures are rethrown unchanged so callers can cancel,
+ * split the range, or route OutOfMemoryError to the existing sync error path; any other throwable
+ * yields null so the record is reported as a parse failure.
+ */
+internal inline fun <T> runCatchingRecord(block: () -> T): T? =
+    try {
+        block()
+    } catch (e: OutOfMemoryError) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: ResponseTooLargeException) {
+        throw e
+    } catch (e: RecordTooLargeException) {
+        throw e
+    } catch (t: Throwable) {
+        null
+    }
