@@ -834,9 +834,9 @@ private fun NotePlainTextFallbackView(
     usePaperBackground: Boolean,
     retryPlan: NoteWebViewRetryPlan,
     onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
     plainTextOverride: String? = null,
-    plainTextPending: Boolean = false,
-    modifier: Modifier = Modifier
+    plainTextPending: Boolean = false
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
