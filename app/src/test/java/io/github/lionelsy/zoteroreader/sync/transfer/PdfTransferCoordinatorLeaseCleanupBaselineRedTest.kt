@@ -484,4 +484,65 @@ class PdfTransferCoordinatorLeaseCleanupBaselineRedTest {
         assertEquals(0, gate.activeSharedCount)
         assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
     }
+
+    @Test
+    fun beginKeyMaintenanceCancellingACapacityQueuedEntryClosesItsOpenSharedLease() = runTest {
+        val gate = MaintenanceGate()
+        var starts = 0
+        var stops = 0
+        var queuedResolverCalls = 0
+        val tracker = ForegroundWorkTracker(
+            startService = { starts++ },
+            stopService = { stops++ }
+        )
+        val coordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            maintenanceGate = gate,
+            workTracker = tracker
+        )
+        val gateK1 = CompletableDeferred<Result<File>>()
+        val gateK2 = CompletableDeferred<Result<File>>()
+        val handleK1 = coordinator.enqueue(
+            attachment("K1"),
+            TransferKind.TRANSLATION_BATCH,
+            resolver = { gateK1.await() }
+        )
+        val handleK2 = coordinator.enqueue(
+            attachment("K2"),
+            TransferKind.TRANSLATION_BATCH,
+            resolver = { gateK2.await() }
+        )
+        val handleQueued = coordinator.enqueue(
+            attachment("Q"),
+            TransferKind.TRANSLATION_BATCH,
+            resolver = {
+                queuedResolverCalls++
+                Result.success(File("/tmp/q.pdf"))
+            }
+        )
+        runCurrent()
+        assertEquals(TransferItemState.RUNNING, snapshotRow(coordinator, handleK1).state)
+        assertEquals(TransferItemState.RUNNING, snapshotRow(coordinator, handleK2).state)
+        assertEquals(TransferItemState.QUEUED, snapshotRow(coordinator, handleQueued).state)
+        assertEquals(3, gate.activeSharedCount)
+        assertEquals(1, starts)
+
+        val token = coordinator.beginKeyMaintenance("Q")
+        assertEquals(TransferItemState.CANCELLED, snapshotRow(coordinator, handleQueued).state)
+        assertTrue(handleQueued.result.isCompleted)
+        assertTrue(handleQueued.result.getCompleted().exceptionOrNull() is DownloadCancelledException)
+        assertEquals("the cancelled QUEUED entry's open shared lease must be closed", 2, gate.activeSharedCount)
+        assertEquals(0, queuedResolverCalls)
+        token.close()
+
+        coordinator.cancelAll()
+        runCurrent()
+        assertTrue(handleK1.result.isCompleted)
+        assertTrue(handleK2.result.isCompleted)
+        assertEquals(TransferItemState.CANCELLED, snapshotRow(coordinator, handleK1).state)
+        assertEquals(TransferItemState.CANCELLED, snapshotRow(coordinator, handleK2).state)
+        assertEquals(0, gate.activeSharedCount)
+        assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+        assertEquals(1, stops)
+    }
 }

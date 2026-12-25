@@ -471,4 +471,74 @@ class ForegroundWorkTrackerRecoveryTest {
         assertEquals(1, stops)
         assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
     }
+
+    @Test
+    fun rolledBackRetryWithActiveIntentKeepsTheFailurePeriodDiagnosticThrottled() {
+        val failures = mutableListOf<Throwable>()
+        var attempts = 0
+        var stops = 0
+        val cancellation = CancellationException("sync start cancelled")
+        val tracker = ForegroundWorkTracker(
+            startService = {
+                attempts++
+                when (attempts) {
+                    1 -> throw IllegalStateException("attempt 1 denied")
+                    2 -> throw cancellation
+                    3 -> throw IllegalStateException("attempt 3 denied")
+                    4 -> Unit
+                    5 -> throw IllegalStateException("attempt 5 denied")
+                    else -> Unit
+                }
+            },
+            stopService = { stops++ },
+            onStartFailure = { failures += it }
+        )
+
+        tracker.beginTransfers()
+        assertEquals(1, attempts)
+        assertEquals(
+            AppWorkSnapshot(transferActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+
+        val thrown = assertThrows(CancellationException::class.java) { tracker.beginSync() }
+        assertSame(cancellation, thrown)
+        assertEquals(2, attempts)
+        assertEquals(
+            "a CE rollback while another intent stays active must not reset the failure period",
+            1,
+            failures.size
+        )
+        assertEquals(
+            AppWorkSnapshot(transferActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+
+        assertTrue(tracker.retryPendingServiceStart())
+        assertEquals(3, attempts)
+        assertEquals("the same failure period still records only one diagnostic", 1, failures.size)
+        assertEquals(
+            AppWorkSnapshot(transferActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+
+        assertTrue(tracker.retryPendingServiceStart())
+        assertEquals(4, attempts)
+        assertEquals(AppWorkSnapshot(transferActive = true), tracker.snapshot.value)
+        assertEquals(1, failures.size)
+        tracker.endTransfers()
+        assertEquals(1, stops)
+        assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+
+        tracker.beginTransfers()
+        assertEquals(5, attempts)
+        assertEquals("a new failure period must record one new diagnostic", 2, failures.size)
+        assertEquals(
+            AppWorkSnapshot(transferActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+        tracker.endTransfers()
+        assertEquals(2, stops)
+        assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+    }
 }
