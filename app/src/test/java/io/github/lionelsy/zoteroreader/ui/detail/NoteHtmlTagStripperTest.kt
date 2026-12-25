@@ -51,6 +51,8 @@ class NoteHtmlTagStripperTest {
         assertEquals("t", stripped("<img src=x>t"))
         assertEquals("y", stripped("<a href = x>y</a>"))
         assertEquals("t", stripped("<a href=\"\">t</a>"))
+        assertEquals("t", stripped("<a x=>t"))
+        assertEquals("link", stripped("<a href=>link</a>"))
     }
 
     @Test
