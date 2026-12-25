@@ -230,6 +230,55 @@ object OneDrivePathEncoder {
         return trimmed
     }
 
+    private fun utf8LengthOfCodePoint(codePoint: Int): Int = when {
+        codePoint <= 0x7F -> 1
+        codePoint <= 0x7FF -> 2
+        codePoint <= 0xFFFF -> 3
+        else -> 4
+    }
+
+    /**
+     * UTF-8 byte length measured per Unicode code point. A lone surrogate (which UTF-8 cannot
+     * encode) counts as three bytes, the length of the replacement character it would become, so
+     * budgets stay conservative before [replaceUnpairedSurrogates] runs.
+     */
+    private fun conservativeUtf8Length(text: String): Int {
+        var bytes = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val units = Character.charCount(cp)
+            bytes += if (text[i].isSurrogate() && units == 1) 3 else utf8LengthOfCodePoint(cp)
+            i += units
+        }
+        return bytes
+    }
+
+    /**
+     * Replaces every unpaired UTF-16 surrogate with `_`. Such a sequence can be neither encoded to
+     * UTF-8 nor persisted as a valid filesystem name, so it is folded into a single-byte
+     * placeholder before any byte budget is measured.
+     */
+    private fun replaceUnpairedSurrogates(text: String): String {
+        if (text.none { it.isSurrogate() }) return text
+        val out = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (ch.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
+                out.append(ch).append(text[i + 1])
+                i += 2
+            } else if (ch.isSurrogate()) {
+                out.append('_')
+                i++
+            } else {
+                out.append(ch)
+                i++
+            }
+        }
+        return out.toString()
+    }
+
     /**
      * Sanitizes a filename for safe storage under the local app-private cache directory.
      */
@@ -238,6 +287,7 @@ object OneDrivePathEncoder {
             .substringAfterLast('/')
             .substringAfterLast('\\')
             .replace(UNSAFE_LOCAL_FILENAME_CHARS, "_")
+            .let(::replaceUnpairedSurrogates)
             .trim()
             .trimStart('.')
             .trimEnd('.')
@@ -310,21 +360,31 @@ object OneDrivePathEncoder {
             b == '~'.code
     }
 
+    /**
+     * Truncates [name] so its UTF-8 encoding fits [maxBytes], keeping an extension of 2..12
+     * UTF-16 units when present and never splitting a code point. The caller passes [name] through
+     * [replaceUnpairedSurrogates] first, so the early return sees only valid pairs; the truncation
+     * loop still counts a lone surrogate as three bytes conservatively.
+     */
     private fun truncateUtf8PreservingExtension(name: String, maxBytes: Int): String {
-        if (name.toByteArray(Charsets.UTF_8).size <= maxBytes) return name
+        if (conservativeUtf8Length(name) <= maxBytes) return name
         val dotIdx = name.lastIndexOf('.')
-        val hasExt = dotIdx > 0 && name.length - dotIdx <= 12
+        val hasExt = dotIdx > 0 && (name.length - dotIdx) in 2..12
         val ext = if (hasExt) name.substring(dotIdx) else ""
-        val extBytes = ext.toByteArray(Charsets.UTF_8).size
+        val extBytes = conservativeUtf8Length(ext)
         val stemBudget = (maxBytes - extBytes).coerceAtLeast(16)
         val stem = if (hasExt) name.substring(0, dotIdx) else name
         val sb = StringBuilder()
         var used = 0
-        for (ch in stem) {
-            val chBytes = ch.toString().toByteArray(Charsets.UTF_8).size
-            if (used + chBytes > stemBudget) break
-            sb.append(ch)
-            used += chBytes
+        var i = 0
+        while (i < stem.length) {
+            val cp = stem.codePointAt(i)
+            val n = Character.charCount(cp)
+            val bytes = if (stem[i].isSurrogate() && n == 1) 3 else utf8LengthOfCodePoint(cp)
+            if (used + bytes > stemBudget) break
+            sb.appendCodePoint(cp)
+            used += bytes
+            i += n
         }
         val trimmedStem = sb.toString().trimEnd('.', ' ').ifEmpty { "file" }
         return "$trimmedStem$ext"

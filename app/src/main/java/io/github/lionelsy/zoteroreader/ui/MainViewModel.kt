@@ -132,6 +132,8 @@ import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
 import io.github.lionelsy.zoteroreader.sync.SyncController
 import io.github.lionelsy.zoteroreader.sync.SyncStartResult
 import io.github.lionelsy.zoteroreader.sync.SyncTrigger
+import io.github.lionelsy.zoteroreader.sync.transfer.ForegroundLeaseReservation
+import io.github.lionelsy.zoteroreader.sync.transfer.ForegroundReservationScope
 import io.github.lionelsy.zoteroreader.sync.transfer.PdfTransferCoordinator
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferCancelReason
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferHandle
@@ -4734,14 +4736,26 @@ class MainViewModel(
         if (originCollectionKey == null) {
             pointers.listSelection.exit()
         }
-        startTranslationBatchExecution(
-            service = service,
-            execution = execution,
-            sourceLabel = sourceLabel,
-            originCollectionKey = originCollectionKey,
-            originCollectionName = originCollectionName,
-            startedEpoch = startedEpoch
-        )
+        val reservation: ForegroundLeaseReservation? = if (execution.targets.isNotEmpty()) {
+            transferCoordinator?.reserveForegroundLease()
+        } else {
+            null
+        }
+        val reservationScope = ForegroundReservationScope(reservation)
+        try {
+            startTranslationBatchExecution(
+                service = service,
+                execution = execution,
+                sourceLabel = sourceLabel,
+                originCollectionKey = originCollectionKey,
+                originCollectionName = originCollectionName,
+                startedEpoch = startedEpoch,
+                reservationScope = reservationScope
+            )
+        } catch (t: Throwable) {
+            reservationScope.close()
+            throw t
+        }
     }
 
     private fun startTranslationBatchExecution(
@@ -4750,44 +4764,47 @@ class MainViewModel(
         sourceLabel: String,
         originCollectionKey: String?,
         originCollectionName: String?,
-        startedEpoch: Long
+        startedEpoch: Long,
+        reservationScope: ForegroundReservationScope
     ) {
         val batchId = execution.batchId.orEmpty()
         val job = launchClearableWriter(name = "translation-batch:$batchId") {
-            if (originCollectionKey != null) {
-                _prefetchState.value = CollectionPrefetchState(
-                    collectionKey = originCollectionKey,
-                    collectionName = originCollectionName ?: sourceLabel,
-                    completed = 0,
-                    total = 0
+            reservationScope.runBatch {
+                if (originCollectionKey != null) {
+                    _prefetchState.value = CollectionPrefetchState(
+                        collectionKey = originCollectionKey,
+                        collectionName = originCollectionName ?: sourceLabel,
+                        completed = 0,
+                        total = 0
+                    )
+                }
+                val result = service.prefetchTranslationBatch(
+                    request = execution,
+                    onProgress = { completed, total, _ ->
+                        if (!isStaleClearEpoch(startedEpoch) && originCollectionKey != null) {
+                            _prefetchState.value = CollectionPrefetchState(
+                                collectionKey = originCollectionKey,
+                                collectionName = originCollectionName ?: sourceLabel,
+                                completed = completed,
+                                total = total
+                            )
+                        }
+                    },
+                    onItemState = {}
                 )
-            }
-            val result = service.prefetchTranslationBatch(
-                request = execution,
-                onProgress = { completed, total, _ ->
-                    if (!isStaleClearEpoch(startedEpoch) && originCollectionKey != null) {
-                        _prefetchState.value = CollectionPrefetchState(
-                            collectionKey = originCollectionKey,
-                            collectionName = originCollectionName ?: sourceLabel,
-                            completed = completed,
-                            total = total
+                if (isStaleClearEpoch(startedEpoch)) return@runBatch
+                if (originCollectionKey != null) _prefetchState.value = null
+                result.onSuccess { report ->
+                    emitSnackbar(translationBatchSummary(sourceLabel, report, deps.strings))
+                    refreshCacheStats()
+                    refreshOfflineTruth()
+                }.onFailure { error ->
+                    if (error !is CancellationException) {
+                        showAttachmentFailure(
+                            prefix = deps.strings[R.string.translation_batch_failed_prefix],
+                            error = error
                         )
                     }
-                },
-                onItemState = {}
-            )
-            if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
-            if (originCollectionKey != null) _prefetchState.value = null
-            result.onSuccess { report ->
-                emitSnackbar(translationBatchSummary(sourceLabel, report, deps.strings))
-                refreshCacheStats()
-                refreshOfflineTruth()
-            }.onFailure { error ->
-                if (error !is CancellationException) {
-                    showAttachmentFailure(
-                        prefix = deps.strings[R.string.translation_batch_failed_prefix],
-                        error = error
-                    )
                 }
             }
         }
@@ -4799,6 +4816,7 @@ class MainViewModel(
         }
         activePrefetchJob = job
         job.invokeOnCompletion {
+            reservationScope.close()
             if (activeTranslationBatchJob === job) {
                 activeTranslationBatchJob = null
                 activeTranslationBatchId = null

@@ -2493,6 +2493,35 @@ class AppPreferences internal constructor(
     }
 
     /**
+     * Clears only persisted OneDrive tokens and account identity (the token half of
+     * [clearOneDriveSession]), leaving pending PKCE material, the sign-in attempt marker,
+     * Client ID/base path configuration and timestamp bookkeeping untouched.
+     *
+     * Keep the key lists in step with the token half of [clearOneDriveSession]: any secret token
+     * key added there must be added to both methods.
+     */
+    fun clearOneDriveTokens() {
+        mutateSecrets {
+            activeSecretStore.removeKeys(
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+            )
+        }
+        try {
+            generalStore.removeKeys(
+                KEY_ONEDRIVE_ACCOUNT_EMAIL,
+                KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                KEY_ONEDRIVE_SCOPE_STATUS
+            )
+        } finally {
+            emitSnapshot()
+        }
+    }
+
+    /**
      * The user's own sign-out: the session must not be left in this process alone. When the disk
      * refuses the removal, the store gives up on the container instead of keeping the removal for
      * itself, and [CredentialRemoval] says whether a later launch could still read the session

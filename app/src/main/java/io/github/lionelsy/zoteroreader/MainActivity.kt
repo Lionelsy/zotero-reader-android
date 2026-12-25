@@ -77,6 +77,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        zoteroApplication().foregroundWorkTracker.retryPendingServiceStart()
+    }
+
     override fun onStart() {
         super.onStart()
         if (BuildConfig.DEBUG && frameMetricsSession == null) {

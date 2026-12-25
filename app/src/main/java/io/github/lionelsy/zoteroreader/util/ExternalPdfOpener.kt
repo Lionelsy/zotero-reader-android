@@ -262,7 +262,15 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
             return MAILTO_SCHEME_PREFIX + rest
         }
 
-        /** Percent-decodes [value], or returns null when a `%` is not followed by two hex digits. */
+        /** ASCII hex digit value, or -1 for any other character. */
+        private fun hexDigitValue(ch: Char): Int = when (ch) {
+            in '0'..'9' -> ch - '0'
+            in 'a'..'f' -> ch - 'a' + 10
+            in 'A'..'F' -> ch - 'A' + 10
+            else -> -1
+        }
+
+        /** Percent-decodes [value] (byte to Char), or null when a `%` is not followed by two ASCII hex digits. */
         private fun decodePercentBytes(value: String): String? {
             if (!value.contains('%')) return value
             val decoded = StringBuilder(value.length)
@@ -271,8 +279,10 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
                 val ch = value[index]
                 if (ch == '%') {
                     if (index + 2 >= value.length) return null
-                    val byte = value.substring(index + 1, index + 3).toIntOrNull(16) ?: return null
-                    decoded.append(byte.toChar())
+                    val hi = hexDigitValue(value[index + 1])
+                    val lo = hexDigitValue(value[index + 2])
+                    if (hi < 0 || lo < 0) return null
+                    decoded.append(((hi shl 4) or lo).toChar())
                     index += 3
                 } else {
                     decoded.append(ch)
@@ -282,13 +292,29 @@ class ExternalPdfOpener() : ExternalPdfOpenerService {
             return decoded.toString()
         }
 
-        /** True when [value] carries a percent-encoded CR, LF, tab, DEL or other control byte. */
+        /**
+         * True when [value] carries a percent-encoded CR, LF, tab, DEL or other control byte.
+         * Every `%` is examined on its own: a malformed or truncated escape advances by one
+         * character only, so a control escape immediately after it is still scanned.
+         */
         private fun hasPercentEncodedControlChars(value: String): Boolean {
-            var index = value.indexOf('%')
-            while (index >= 0 && index + 2 < value.length) {
-                val byte = value.substring(index + 1, index + 3).toIntOrNull(16)
-                if (byte != null && (byte < 0x20 || byte == 0x7F)) return true
-                index = value.indexOf('%', index + 3)
+            var index = 0
+            while (index < value.length) {
+                if (value[index] != '%') {
+                    index++
+                    continue
+                }
+                if (index + 2 < value.length) {
+                    val hi = hexDigitValue(value[index + 1])
+                    val lo = hexDigitValue(value[index + 2])
+                    if (hi >= 0 && lo >= 0) {
+                        val byte = (hi shl 4) or lo
+                        if (byte < 0x20 || byte == 0x7F) return true
+                        index += 3
+                        continue
+                    }
+                }
+                index++
             }
             return false
         }

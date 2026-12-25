@@ -168,6 +168,16 @@ class OneDriveAuthManager(
      */
     private var sessionGeneration: Long = 0L
 
+    /**
+     * Bumped whenever the stored token set is written or cleared (sign-in commit, refresh commit,
+     * token-only clear, full session end, adopted session, failed sign-out cleanup). Refreshes
+     * capture it with [sessionGeneration] and discard a stale result; a token-only clear never
+     * touches [sessionGeneration] or a pending PKCE session.
+     *
+     * Guarded by [pkceLock].
+     */
+    private var tokenGeneration: Long = 0L
+
     /** The seed is usable only while no secret changed since it was derived. */
     private fun currentStartupSeed(): OneDriveStartupSeed? =
         startupSeed?.takeIf { it.credentialRevision == prefs.secretRevision }
@@ -398,8 +408,11 @@ class OneDriveAuthManager(
             // A Client ID change while a callback is in flight invalidates the stored session
             // before the pending PKCE material is dropped.
             syncClientBindingLocked()
-            // Access/refresh tokens of a signed-in account survive a plain cancel; they are
-            // discarded above only when their issuing Client ID is no longer configured.
+            // Access/refresh tokens of a signed-in account survive a plain cancel; they are discarded here
+            // only when their issuing Client ID is no longer configured. They are also cleared if a refresh
+            // of those same tokens was already in flight and the token endpoint subsequently rejects it
+            // (e.g. invalid_grant): tokenGeneration is unchanged by cancelling a pending PKCE session, so
+            // the rejection guard clears only the token set and never this generation or a later PKCE.
             clearTransientPkceState()
             // Invalidates an exchange that already consumed the verifier and is waiting on the
             // token endpoint, so it cannot complete a sign-in the user just cancelled.
@@ -591,6 +604,8 @@ class OneDriveAuthManager(
                                 prefs.oneDriveAccountDisplayName = profile.displayName
                                 prefs.oneDriveAccountEmail = profile.effectiveEmail
                             }
+                            // A completed sign-in is a new token set: invalidate snapshots taken before it.
+                            tokenGeneration++
                             boundClientId = clientId
                             clientIdBindingKnown = true
                             val info = readAccountStateFromPrefs()
@@ -669,7 +684,8 @@ class OneDriveAuthManager(
                                 accessToken = prefs.oneDriveAccessToken,
                                 refreshToken = prefs.oneDriveRefreshToken,
                                 expiresAt = prefs.oneDriveTokenExpiresAt,
-                                generation = sessionGeneration
+                                generation = sessionGeneration,
+                                tokenGeneration = tokenGeneration
                             )
                         }
                     }
@@ -727,7 +743,17 @@ class OneDriveAuthManager(
                                 )
                             )
                         }
-                        synchronized(pkceLock) { endSessionLocked() }
+                        synchronized(pkceLock) {
+                            if (tokenGeneration == snapshot.tokenGeneration &&
+                                clientIdsMatch(effectiveClientIdLocked(), clientId)
+                            ) {
+                                clearTokenSessionLocked()
+                            } else {
+                                runCatching {
+                                    Log.w(TAG, "OneDrive expired session clear ignored: session changed")
+                                }
+                            }
+                        }
                         return@withLock Result.failure(
                             OneDriveAuthException(
                                 message = strings[R.string.data_onedrive_auth_one_drive_session_expired_open_settings],
@@ -753,6 +779,9 @@ class OneDriveAuthManager(
                         onSuccess = { validated ->
                             val response = validated.dto
                             val newExpiresAt = computeExpiresAtMillis(response.expiresIn)
+                            // Test-only seam; production leaves it null. Invoked outside pkceLock
+                            // so a test can commit newer tokens without lock re-entry.
+                            beforeRefreshCommitForTest?.invoke()
                             val committed = synchronized(pkceLock) {
                                 // A Client ID change while the refresh was on the wire clears the
                                 // old session and bumps the generation; a new authorization
@@ -760,6 +789,7 @@ class OneDriveAuthManager(
                                 val invalidatedDuringRefresh = syncClientBindingLocked()
                                 if (invalidatedDuringRefresh ||
                                     sessionGeneration != refreshGeneration ||
+                                    tokenGeneration != snapshot.tokenGeneration ||
                                     !clientIdsMatch(effectiveClientIdLocked(), clientId)
                                 ) {
                                     false
@@ -773,6 +803,7 @@ class OneDriveAuthManager(
                                     // broader grant never reaches this branch (it fails above as
                                     // "sign in again" and the session is cleared).
                                     prefs.oneDriveScopeStatus = validated.scopeStatus
+                                    tokenGeneration++
                                     boundClientId = clientId
                                     clientIdBindingKnown = true
                                     _accountState.value = readAccountStateFromPrefs()
@@ -798,14 +829,15 @@ class OneDriveAuthManager(
                         onFailure = { err ->
                             val authErr = err as? OneDriveAuthException
                             if (authErr?.requiresReauth == true) {
-                                // Only clear if this rejection still belongs to the session that
-                                // issued the refresh; an old invalid_grant must not wipe a newer
-                                // Client ID's session or a sign-in started meanwhile.
+                                // Only clear if this rejection still belongs to the token set that
+                                // issued the refresh; an old invalid_grant must not wipe tokens
+                                // written or cleared since the snapshot, another Client ID's
+                                // session, or a pending PKCE session started meanwhile.
                                 val cleared = synchronized(pkceLock) {
-                                    if (sessionGeneration == refreshGeneration &&
+                                    if (tokenGeneration == snapshot.tokenGeneration &&
                                         clientIdsMatch(effectiveClientIdLocked(), clientId)
                                     ) {
-                                        endSessionLocked()
+                                        clearTokenSessionLocked()
                                         true
                                     } else {
                                         false
@@ -898,6 +930,7 @@ class OneDriveAuthManager(
                 // late response cannot be mistaken for a live session.
                 synchronized(pkceLock) {
                     sessionGeneration++
+                    tokenGeneration++
                     boundClientId = effectiveClientIdLocked()
                     clientIdBindingKnown = true
                 }
@@ -940,6 +973,43 @@ class OneDriveAuthManager(
     }
 
     /**
+     * Observes every refresh success right before it enters the commit critical section.
+     * Test seam: production leaves it null. Any test that sets it must reset it to null in a
+     * `finally` block so later tests never observe a stale handler.
+     */
+    @Volatile
+    internal var beforeRefreshCommitForTest: (() -> Unit)? = null
+
+    /**
+     * Test-only token commit used to force an interleaving with a refresh that is about to commit.
+     * Never call from production code. The caller must not hold `refreshMutex` when invoking it:
+     * this method only takes [pkceLock], which keeps it out of the refreshMutex -> pkceLock lock
+     * order and avoids lock-order recursion.
+     */
+    internal fun commitTokensForTest(
+        clientId: String,
+        accessToken: String,
+        refreshToken: String?,
+        expiresAt: Long,
+        scopeStatus: OneDriveScopeStatus,
+        email: String?,
+        displayName: String?
+    ) {
+        synchronized(pkceLock) {
+            prefs.oneDriveAccessToken = accessToken
+            if (!refreshToken.isNullOrBlank()) prefs.oneDriveRefreshToken = refreshToken
+            prefs.oneDriveTokenExpiresAt = expiresAt
+            prefs.oneDriveScopeStatus = scopeStatus
+            if (email != null) prefs.oneDriveAccountEmail = email
+            prefs.oneDriveAccountDisplayName = displayName
+            tokenGeneration++
+            boundClientId = clientId
+            clientIdBindingKnown = true
+            _accountState.value = readAccountStateFromPrefs()
+        }
+    }
+
+    /**
      * Adopts a OneDrive session that was restored outside this manager (an imported configuration
      * backup) and rebinds this manager to the restored Client ID.
      *
@@ -965,6 +1035,7 @@ class OneDriveAuthManager(
             // An exchange or refresh that captured the previous session before the restore must
             // not write its result over the restored credentials.
             sessionGeneration++
+            tokenGeneration++
             boundClientId = effectiveClientIdLocked()
             clientIdBindingKnown = true
         }
@@ -1028,9 +1099,25 @@ class OneDriveAuthManager(
         end()
     } finally {
         sessionGeneration++
+        tokenGeneration++
         boundClientId = effectiveClientIdLocked()
         clientIdBindingKnown = true
         _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+    }
+
+    /**
+     * Clears only the persisted token set and account identity (see [AppPreferences.clearOneDriveTokens])
+     * and invalidates refresh snapshots through [tokenGeneration]. Leaves [sessionGeneration], the
+     * Client ID binding and any pending PKCE/sign-in-attempt bookkeeping untouched, so a pending
+     * re-authorization survives. Caller must hold [pkceLock].
+     */
+    private fun clearTokenSessionLocked() {
+        try {
+            prefs.clearOneDriveTokens()
+        } finally {
+            tokenGeneration++
+            _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+        }
     }
 
     /**
@@ -1053,7 +1140,7 @@ class OneDriveAuthManager(
         if (!hasTokens || prefs.oneDriveScopeStatus != OneDriveScopeStatus.WRITE_DETECTED) {
             return false
         }
-        endSessionLocked()
+        clearTokenSessionLocked()
         runCatching {
             Log.w(TAG, "OneDrive session dropped: stored grant exceeds the requested read-only scopes")
         }
@@ -1310,7 +1397,7 @@ class OneDriveAuthManager(
     )
 
     /**
-     * Consistent read of the persisted token set plus the generation it belongs to. Taken under
+     * Consistent read of the persisted token set plus the generations it belongs to. Taken under
      * [pkceLock] so a Client ID change can never pair one application's ID with another
      * application's tokens.
      */
@@ -1319,7 +1406,8 @@ class OneDriveAuthManager(
         val accessToken: String?,
         val refreshToken: String?,
         val expiresAt: Long,
-        val generation: Long
+        val generation: Long,
+        val tokenGeneration: Long
     )
 
     @Serializable

@@ -116,7 +116,12 @@ class SyncController internal constructor(
                 sharedLease.close()
                 return SyncStartResult.AlreadyRunning
             }
-            foregroundTracker.beginSync()
+            try {
+                foregroundTracker.beginSync()
+            } catch (t: Throwable) {
+                sharedLease.close()
+                throw t
+            }
             val deferred = scope.async {
                 try {
                     syncLibrary(forceFullSync)

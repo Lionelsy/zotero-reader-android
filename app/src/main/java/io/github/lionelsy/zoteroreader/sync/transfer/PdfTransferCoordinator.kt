@@ -43,6 +43,43 @@ class TransferHandle internal constructor(
     fun cancelItem(): Boolean = coordinator?.cancelItem(transferId) ?: false
 }
 
+/**
+ * One foreground-service reservation held by a batch owner (for example the batch download
+ * confirmation) until its work has been admitted. Closing it releases exactly one reservation;
+ * repeated or concurrent closes are harmless.
+ */
+class ForegroundLeaseReservation internal constructor(private val release: () -> Unit) : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) release()
+    }
+}
+
+/**
+ * Releases one batch's [ForegroundLeaseReservation] exactly once, whether the batch body exits
+ * (normal return / exception / cancellation / early return), the launched job completes without
+ * entering the body, or the launcher throws before a job exists. Pure JVM-testable; the
+ * ViewModel only wires it (see MainViewModel.confirmBatchDownload).
+ */
+internal class ForegroundReservationScope internal constructor(
+    private val reservation: ForegroundLeaseReservation?
+) : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+    override fun close() {
+        if (closed.compareAndSet(false, true)) reservation?.close()
+    }
+
+    /** Runs [block] and releases the reservation when it returns, throws, is cancelled or returns early. */
+    suspend fun runBatch(block: suspend () -> Unit) {
+        try {
+            block()
+        } finally {
+            close()
+        }
+    }
+}
+
 data class TransferNotice(
     val id: Long,
     val reason: TransferCancelReason,
@@ -116,6 +153,62 @@ class PdfTransferCoordinator(
         var finalized: Boolean = true
     )
 
+    private data class EntryStateSnapshot(
+        val state: TransferItemState,
+        val result: CompletableDeferred<Result<File>>,
+        val completed: Boolean,
+        val failureMessage: String?,
+        val retryable: Boolean,
+        val lease: MaintenanceGate.Lease?,
+        val bytesDownloaded: Long,
+        val bytesTotal: Long?,
+        val epoch: Long,
+        val cancelReason: TransferCancelReason?,
+        val waitReason: String?,
+        val waitRemainingMillis: Long,
+        val dependsOn: String?,
+        val job: Job?,
+        val batchCancelRequested: Map<String, Boolean>
+    ) {
+        companion object {
+            fun capture(entry: Entry, batches: Map<String, BatchRecord>) = EntryStateSnapshot(
+                state = entry.state,
+                result = entry.result,
+                completed = entry.completed.get(),
+                failureMessage = entry.failureMessage,
+                retryable = entry.retryable,
+                lease = entry.lease,
+                bytesDownloaded = entry.bytesDownloaded,
+                bytesTotal = entry.bytesTotal,
+                epoch = entry.epoch,
+                cancelReason = entry.cancelReason,
+                waitReason = entry.waitReason,
+                waitRemainingMillis = entry.waitRemainingMillis,
+                dependsOn = entry.dependsOn,
+                job = entry.job,
+                batchCancelRequested = entry.batchIds.associateWith { batches[it]?.cancelRequested ?: false }
+            )
+        }
+
+        fun restore(entry: Entry, batches: Map<String, BatchRecord>) {
+            entry.state = state
+            entry.result = result
+            entry.completed.set(completed)
+            entry.failureMessage = failureMessage
+            entry.retryable = retryable
+            entry.lease = lease
+            entry.bytesDownloaded = bytesDownloaded
+            entry.bytesTotal = bytesTotal
+            entry.epoch = epoch
+            entry.cancelReason = cancelReason
+            entry.waitReason = waitReason
+            entry.waitRemainingMillis = waitRemainingMillis
+            entry.dependsOn = dependsOn
+            entry.job = job
+            batchCancelRequested.forEach { (batchId, value) -> batches[batchId]?.cancelRequested = value }
+        }
+    }
+
     private val lock = Any()
     private val scheduler = TransferScheduler()
     private val entries = LinkedHashMap<String, Entry>()
@@ -128,7 +221,11 @@ class PdfTransferCoordinator(
     private val maintenanceTokenIds = AtomicLong(0L)
     private var maintenanceEpoch = 0L
     private val keyMaintenanceDepth = HashMap<String, Int>()
+    private var foregroundReservations = 0
+    /** Registered with the tracker and not waiting for a pending start. */
     private var transferLeaseRegistered = false
+    /** Registered with the tracker and not yet ended; stays true while a start is pending. */
+    private var transferLeaseOutstanding = false
     private val progressCollectorStarted = AtomicBoolean(false)
 
     private val _queue = MutableStateFlow(TransferQueueSnapshot())
@@ -164,6 +261,35 @@ class PdfTransferCoordinator(
     }
 
     /**
+     * Reserves the foreground service for a batch owner on the calling thread: the reservation
+     * counts as active work and starts (or retries) the foreground service synchronously, before
+     * any I/O hop. Returns null (with no state change) while maintenance is active. The caller
+     * must close the returned reservation when its batch exits; closing is idempotent and only
+     * lets the service end once no reservation and no queued/running entry remains.
+     */
+    fun reserveForegroundLease(): ForegroundLeaseReservation? {
+        val token = synchronized(lock) {
+            if (maintenanceDepth > 0 || maintenanceGate.isExclusiveHeld) return null
+            foregroundReservations++
+            try {
+                syncWorkLeaseLocked(admitWork = true)
+            } catch (t: Throwable) {
+                foregroundReservations--
+                throw t
+            }
+            ForegroundLeaseReservation { releaseForegroundLease() }
+        }
+        return token
+    }
+
+    private fun releaseForegroundLease() {
+        synchronized(lock) {
+            if (foregroundReservations > 0) foregroundReservations--
+            syncWorkLeaseLocked(admitWork = false)
+        }
+    }
+
+    /**
      * Enqueues one transfer. Cache hits happen inside [OneDriveFileService] as usual; only requests
      * that enter the coordinator are visible in the queue. A duplicate attachment key joins the
      * existing in-flight item instead of starting a second physical download.
@@ -186,6 +312,7 @@ class PdfTransferCoordinator(
         var added = false
         var promotedExisting = false
         var followerAdmitted = false
+        var pendingThrow: Throwable? = null
         val normalizedKey = attachment.key
         synchronized(lock) {
             if (maintenanceDepth > 0 || (keyMaintenanceDepth[normalizedKey] ?: 0) > 0) {
@@ -245,12 +372,22 @@ class PdfTransferCoordinator(
                         lease = sharedLease
                     )
                     follow.dependsOn = existing.id
+                    val previouslyKnownBatch = batchId != null && batches.containsKey(batchId)
                     entries[id] = follow
                     ensureBatchLocked(batchId, attachment, kind)
                     added = true
                     publishLocked()
-                    syncWorkLeaseLocked()
-                    existingHandle = TransferHandle(id, normalizedKey, follow.result, this)
+                    // Secure the foreground lease before the entry can ever reach the scheduler;
+                    // a failure rolls the new entry back without touching the scheduler.
+                    try {
+                        syncWorkLeaseLocked(admitWork = true)
+                    } catch (t: Throwable) {
+                        pendingThrow = t
+                        rollbackNewEntryLocked(follow, batchId, previouslyKnownBatch, t)
+                    }
+                    if (pendingThrow == null) {
+                        existingHandle = TransferHandle(id, normalizedKey, follow.result, this)
+                    }
                     return@synchronized
                 }
                 var changed = false
@@ -293,14 +430,33 @@ class PdfTransferCoordinator(
                 epoch = maintenanceEpoch,
                 lease = sharedLease
             )
+            val previouslyKnownBatch = batchId != null && batches.containsKey(batchId)
             entries[id] = entry
-            scheduleEntryLocked(entry)
             ensureBatchLocked(batchId, attachment, kind)
-            added = true
             publishLocked()
-            syncWorkLeaseLocked()
-            existingHandle = TransferHandle(id, normalizedKey, entry.result, this)
+            // Lease first, schedule second: a failed start attempt rolls the entry back without
+            // ever submitting it to the scheduler (which has no rollback for priority promotion).
+            try {
+                syncWorkLeaseLocked(admitWork = true)
+            } catch (t: Throwable) {
+                pendingThrow = t
+                rollbackNewEntryLocked(entry, batchId, previouslyKnownBatch, t)
+            }
+            if (pendingThrow == null) {
+                // A reentrant callback during the lease sync may already have cancelled, removed
+                // or started this entry; only an entry still waiting here is submitted.
+                if (entries[id] === entry &&
+                    entry.state == TransferItemState.QUEUED &&
+                    !entry.completed.get()
+                ) {
+                    scheduleEntryLocked(entry)
+                    publishLocked()
+                }
+                added = true
+                existingHandle = TransferHandle(id, normalizedKey, entry.result, this)
+            }
         }
+        pendingThrow?.let { throw it }
         leaseToClose?.close()
         rejected?.let { return it }
         if (added) ensureProgressCollector()
@@ -318,6 +474,37 @@ class PdfTransferCoordinator(
         )
     }
 
+    private fun rollbackNewEntryLocked(
+        entry: Entry,
+        createdBatchId: String?,
+        previouslyKnownBatch: Boolean,
+        failure: Throwable
+    ) {
+        val stillPending = entries[entry.id] === entry &&
+            entry.state == TransferItemState.QUEUED &&
+            !entry.completed.get()
+        if (stillPending) {
+            entries.remove(entry.id)
+            scheduler.removeQueued(entry.id)
+            if (createdBatchId != null && !previouslyKnownBatch &&
+                batches.containsKey(createdBatchId) &&
+                entries.values.none { createdBatchId in it.batchIds }
+            ) {
+                batches.remove(createdBatchId)
+            }
+            entry.completed.set(true)
+            // A reentrant enqueue may have joined this entry; settle its waiter with the failure
+            // instead of leaving it suspended forever. Without a reentrant join nobody holds it.
+            entry.result.complete(Result.failure(failure))
+            entry.lease?.close()
+            entry.lease = null
+            publishLocked()
+        }
+        // else: a reentrant callback already cancelled, removed or started this entry. Cancellation
+        // or removal already settled its result and closed its lease; a running entry keeps its
+        // lease until completeItem closes it. Nothing is restored or resurrected here.
+    }
+
     fun cancelItem(transferId: String, reason: TransferCancelReason = TransferCancelReason.USER): Boolean =
         cancelEntries(listOf(transferId), reason)
 
@@ -333,6 +520,7 @@ class PdfTransferCoordinator(
         val jobs = mutableListOf<Pair<Job, String>>()
         val completions = mutableListOf<Pair<Entry, Result<File>>>()
         val leases = mutableListOf<MaintenanceGate.Lease>()
+        var pendingThrow: Throwable? = null
         val changed = synchronized(lock) {
             val targets = transferIds.mapNotNull { entries[it] }.filter {
                 (it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING) &&
@@ -363,14 +551,23 @@ class PdfTransferCoordinator(
                 if (entry.state == TransferItemState.CANCELLED) releaseDependentsLocked(entry.id)
             }
             publishLocked()
-            syncWorkLeaseLocked()
+            try {
+                syncWorkLeaseLocked()
+            } catch (t: Throwable) {
+                pendingThrow = t
+            }
             true
         }
         if (!changed) return false
-        jobs.forEach { (job, key) -> cancelRunningJob(job, key) }
-        completions.forEach { (entry, result) -> entry.result.complete(result) }
-        leases.forEach { it.close() }
-        requestPump()
+        jobs.forEach { (job, key) ->
+            pendingThrow = captureFailure(pendingThrow) { cancelRunningJob(job, key) }
+        }
+        completions.forEach { (entry, completion) ->
+            pendingThrow = captureFailure(pendingThrow) { entry.result.complete(completion) }
+        }
+        leases.forEach { lease -> pendingThrow = captureFailure(pendingThrow) { lease.close() } }
+        pendingThrow = captureFailure(pendingThrow) { requestPump() }
+        pendingThrow?.let { throw it }
         return true
     }
 
@@ -412,6 +609,7 @@ class PdfTransferCoordinator(
         val completions = mutableListOf<Pair<Entry, Result<File>>>()
         val leases = mutableListOf<MaintenanceGate.Lease>()
         var queuedCancelled = false
+        var pendingThrow: Throwable? = null
         synchronized(lock) {
             if (reason == TransferCancelReason.SYSTEM_TIMEOUT) {
                 _notices.value = _notices.value + TransferNotice(
@@ -441,17 +639,27 @@ class PdfTransferCoordinator(
             }
             if (queuedCancelled) {
                 publishLocked()
-                syncWorkLeaseLocked()
+                try {
+                    syncWorkLeaseLocked()
+                } catch (t: Throwable) {
+                    pendingThrow = t
+                }
             }
         }
-        jobs.forEach { (job, key) -> cancelRunningJob(job, key) }
-        completions.forEach { (entry, result) -> entry.result.complete(result) }
-        leases.forEach { it.close() }
+        jobs.forEach { (job, key) ->
+            pendingThrow = captureFailure(pendingThrow) { cancelRunningJob(job, key) }
+        }
+        completions.forEach { (entry, completion) ->
+            pendingThrow = captureFailure(pendingThrow) { entry.result.complete(completion) }
+        }
+        leases.forEach { lease -> pendingThrow = captureFailure(pendingThrow) { lease.close() } }
+        pendingThrow?.let { throw it }
     }
 
     fun retryItem(transferId: String): TransferHandle? {
         val sharedLease = maintenanceGate.tryAcquireShared() ?: return null
         var handle: TransferHandle? = null
+        var pendingThrow: Throwable? = null
         synchronized(lock) {
             val entry = entries[transferId]
             if (entry == null || entry.state != TransferItemState.FAILED || !entry.retryable ||
@@ -461,10 +669,12 @@ class PdfTransferCoordinator(
                 sharedLease.close()
                 return null
             }
+            val snapshot = EntryStateSnapshot.capture(entry, batches)
+            val retryResult = CompletableDeferred<Result<File>>()
             // Reuse the failed slot instead of adding a second row for the same logical target.
             entry.state = TransferItemState.QUEUED
             entry.completed.set(false)
-            entry.result = CompletableDeferred()
+            entry.result = retryResult
             entry.job = null
             entry.bytesDownloaded = 0L
             entry.bytesTotal = null
@@ -477,12 +687,52 @@ class PdfTransferCoordinator(
             entry.epoch = maintenanceEpoch
             entry.lease = sharedLease
             entry.batchIds.forEach { batches[it]?.cancelRequested = false }
-            scheduleEntryLocked(entry)
+            // Publish before the lease sync so a synchronous start callback sees the retry row
+            // as QUEUED without a queue position, and can re-enter the coordinator consistently.
             publishLocked()
-            syncWorkLeaseLocked()
-            ensureProgressCollector()
-            handle = TransferHandle(entry.id, entry.attachment.key, entry.result, this)
+            try {
+                syncWorkLeaseLocked(admitWork = true)
+            } catch (t: Throwable) {
+                pendingThrow = t
+                val stillRetrying = entries[transferId] === entry &&
+                    entry.state == TransferItemState.QUEUED &&
+                    entry.cancelReason == null &&
+                    entry.result === retryResult &&
+                    entry.job == null &&
+                    !entry.completed.get()
+                if (stillRetrying) {
+                    // A reentrant enqueue during the lease sync may have submitted the entry.
+                    scheduler.removeQueued(transferId)
+                    snapshot.restore(entry, batches)
+                    retryResult.complete(Result.failure(t))
+                    sharedLease.close()
+                    publishLocked()
+                } else when {
+                    entries[transferId] !== entry -> {
+                        sharedLease.close()
+                        publishLocked()
+                    }
+                    entry.state == TransferItemState.RUNNING -> Unit
+                    else -> {
+                        sharedLease.close()
+                        publishLocked()
+                    }
+                }
+            }
+            if (pendingThrow == null) {
+                // Lease first, schedule second: only an entry still waiting here is submitted.
+                if (entries[transferId] === entry &&
+                    entry.state == TransferItemState.QUEUED &&
+                    !entry.completed.get()
+                ) {
+                    scheduleEntryLocked(entry)
+                    publishLocked()
+                }
+                ensureProgressCollector()
+                handle = TransferHandle(entry.id, entry.attachment.key, entry.result, this)
+            }
         }
+        pendingThrow?.let { throw it }
         if (handle != null) requestPump()
         return handle
     }
@@ -590,6 +840,7 @@ class PdfTransferCoordinator(
         val jobs = mutableListOf<Pair<Job, String>>()
         val completions = mutableListOf<Pair<Entry, Result<File>>>()
         val leases = mutableListOf<MaintenanceGate.Lease>()
+        var pendingThrow: Throwable? = null
         // Also close the file-service gate in the same operationLock that registers direct
         // operations, so a resolve/download path outside the coordinator cannot slip in during
         // the cache removal that follows.
@@ -615,11 +866,31 @@ class PdfTransferCoordinator(
                     }
                 }
             publishLocked()
-            syncWorkLeaseLocked()
+            try {
+                syncWorkLeaseLocked()
+            } catch (t: Throwable) {
+                pendingThrow = t
+            }
+            if (pendingThrow != null) {
+                // The caller never receives the token, so the key gate must not stay armed.
+                val depth = (keyMaintenanceDepth[attachmentKey] ?: 1) - 1
+                if (depth <= 0) {
+                    keyMaintenanceDepth.remove(attachmentKey)
+                } else {
+                    keyMaintenanceDepth[attachmentKey] = depth
+                }
+                publishLocked()
+            }
         }
-        jobs.forEach { (job, key) -> cancelRunningJob(job, key) }
-        completions.forEach { (entry, result) -> entry.result.complete(result) }
-        leases.forEach { it.close() }
+        if (pendingThrow != null) runCatching { keyQuiescer?.endKeyClear(attachmentKey) }
+        jobs.forEach { (job, key) ->
+            pendingThrow = captureFailure(pendingThrow) { cancelRunningJob(job, key) }
+        }
+        completions.forEach { (entry, completion) ->
+            pendingThrow = captureFailure(pendingThrow) { entry.result.complete(completion) }
+        }
+        leases.forEach { lease -> pendingThrow = captureFailure(pendingThrow) { lease.close() } }
+        pendingThrow?.let { throw it }
         return object : TransferMaintenanceToken {
             private val closed = AtomicBoolean(false)
             override fun close() {
@@ -660,6 +931,7 @@ class PdfTransferCoordinator(
 
     private fun requestPump() {
         val jobsToStart = mutableListOf<Job>()
+        var pendingThrow: Throwable? = null
         synchronized(lock) {
             if (maintenanceDepth > 0 || maintenanceGate.isExclusiveHeld) return
             while (true) {
@@ -683,10 +955,15 @@ class PdfTransferCoordinator(
             }
             if (jobsToStart.isNotEmpty()) {
                 publishLocked()
-                syncWorkLeaseLocked()
+                try {
+                    syncWorkLeaseLocked()
+                } catch (t: Throwable) {
+                    pendingThrow = t
+                }
             }
         }
         jobsToStart.forEach { job -> runCatching { job.start() } }
+        pendingThrow?.let { throw it }
     }
 
     private suspend fun runItem(id: String) {
@@ -731,6 +1008,7 @@ class PdfTransferCoordinator(
     private fun completeItem(id: String, result: Result<File>) {
         val completions = mutableListOf<Pair<Entry, Result<File>>>()
         val leases = mutableListOf<MaintenanceGate.Lease>()
+        var pendingThrow: Throwable? = null
         synchronized(lock) {
             val entry = entries[id]
             if (entry == null) {
@@ -753,7 +1031,11 @@ class PdfTransferCoordinator(
                 entry.lease?.let { leases += it }
                 releaseDependentsLocked(id)
                 publishLocked()
-                syncWorkLeaseLocked()
+                try {
+                    syncWorkLeaseLocked()
+                } catch (t: Throwable) {
+                    pendingThrow = t
+                }
                 return@synchronized
             }
             when {
@@ -815,11 +1097,18 @@ class PdfTransferCoordinator(
             entry.lease?.let { leases += it }
             releaseDependentsLocked(id)
             publishLocked()
-            syncWorkLeaseLocked()
+            try {
+                syncWorkLeaseLocked()
+            } catch (t: Throwable) {
+                pendingThrow = t
+            }
         }
-        leases.forEach { it.close() }
-        completions.forEach { (entry, result) -> entry.result.complete(result) }
-        requestPump()
+        for (lease in leases) pendingThrow = captureFailure(pendingThrow) { lease.close() }
+        for ((entry, completion) in completions) {
+            pendingThrow = captureFailure(pendingThrow) { entry.result.complete(completion) }
+        }
+        pendingThrow = captureFailure(pendingThrow) { requestPump() }
+        pendingThrow?.let { throw it }
     }
 
     /**
@@ -889,6 +1178,7 @@ class PdfTransferCoordinator(
     private fun clearQueueForMaintenance() {
         val completions = mutableListOf<Pair<Entry, Result<File>>>()
         val leases = mutableListOf<MaintenanceGate.Lease>()
+        var pendingThrow: Throwable? = null
         synchronized(lock) {
             entries.values.forEach { entry ->
                 if (!entry.completed.compareAndSet(false, true)) return@forEach
@@ -901,10 +1191,17 @@ class PdfTransferCoordinator(
             batches.clear()
             scheduler.clearAll()
             publishLocked()
-            syncWorkLeaseLocked()
+            try {
+                syncWorkLeaseLocked()
+            } catch (t: Throwable) {
+                pendingThrow = t
+            }
         }
-        leases.forEach { it.close() }
-        completions.forEach { (entry, result) -> entry.result.complete(result) }
+        for (lease in leases) pendingThrow = captureFailure(pendingThrow) { lease.close() }
+        for ((entry, completion) in completions) {
+            pendingThrow = captureFailure(pendingThrow) { entry.result.complete(completion) }
+        }
+        pendingThrow?.let { throw it }
     }
 
     private fun publishLocked() {
@@ -973,18 +1270,63 @@ class PdfTransferCoordinator(
         )
     }
 
-    private fun syncWorkLeaseLocked() {
-        val hasWork = entries.values.any {
+    private fun syncWorkLeaseLocked(admitWork: Boolean = false) {
+        val hasWork = foregroundReservations > 0 || entries.values.any {
             it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING
         }
-        if (hasWork && !transferLeaseRegistered) {
-            transferLeaseRegistered = true
-            workTracker.beginTransfers()
-        } else if (!hasWork && transferLeaseRegistered) {
+        if (hasWork) {
+            val snap = workTracker.snapshot.value
+            // The tracker forgot our intent (for example a system timeout): only a fresh
+            // admission re-registers, so settlement events do not re-open that window.
+            val intentLost = transferLeaseOutstanding && !snap.transferActive && !snap.foregroundServicePending
+            if (admitWork && intentLost) {
+                transferLeaseRegistered = false
+                transferLeaseOutstanding = false
+            }
+            when {
+                !transferLeaseRegistered && !transferLeaseOutstanding -> registerTransferLeaseLocked()
+                !transferLeaseRegistered -> if (admitWork) registerTransferLeaseLocked()
+                admitWork && snap.foregroundServicePending -> retryTransferLeaseLocked()
+            }
+        } else if (transferLeaseRegistered || transferLeaseOutstanding) {
             transferLeaseRegistered = false
+            transferLeaseOutstanding = false
             workTracker.endTransfers()
         }
     }
+
+    private fun registerTransferLeaseLocked() {
+        val wasOutstanding = transferLeaseOutstanding
+        transferLeaseRegistered = true
+        transferLeaseOutstanding = true
+        try {
+            workTracker.beginTransfers()
+        } catch (t: Throwable) {
+            transferLeaseRegistered = false
+            transferLeaseOutstanding = wasOutstanding && workTracker.snapshot.value.transferActive
+            throw t
+        }
+        if (workTracker.snapshot.value.foregroundServicePending) transferLeaseRegistered = false
+    }
+
+    private fun retryTransferLeaseLocked() {
+        // The tracker intent is already active; a CE/Error propagates without rolling it back.
+        workTracker.beginTransfers()
+        if (workTracker.snapshot.value.foregroundServicePending) transferLeaseRegistered = false
+    }
+
+    /**
+     * Runs one lock-external settlement step after a locked syncWorkLeaseLocked failure. Keeps the
+     * first Throwable (lease failure or a cleanup step's own failure) and lets every remaining step
+     * run; the first failure is rethrown as-is by the caller after the last step.
+     */
+    private inline fun captureFailure(current: Throwable?, step: () -> Unit): Throwable? =
+        try {
+            step()
+            current
+        } catch (t: Throwable) {
+            current ?: t
+        }
 
     private fun currentCancelReasonLocked(): TransferCancelReason {
         val reason = maintenanceTokens.lastOrNull()?.second ?: return TransferCancelReason.USER
