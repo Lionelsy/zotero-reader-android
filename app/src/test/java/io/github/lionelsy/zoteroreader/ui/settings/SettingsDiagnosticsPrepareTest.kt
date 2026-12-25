@@ -332,6 +332,7 @@ class SettingsDiagnosticsPrepareTest {
 
         cases.forEach { case ->
             providerCalls = 0
+            installCountingProvider(case.secrets)
             val prepared = SettingsDiagnosticsCopy.prepare(case.entries, case.crash, case.strings, case.secrets)
             assertEquals("${case.name}: prepare must not resolve the provider", 0, providerCalls)
             val expectedDisplay = oracleDisplay(case.entries, case.secrets)
@@ -369,6 +370,7 @@ class SettingsDiagnosticsPrepareTest {
                 }
             }
         }
+        SafeCrashRecorder.setExtraSecretsProvider(null)
 
         // Explicit boundary expectations from the frozen design.
         val r1 = "x".repeat(270) + "&secret=alice@example.com" + " " + "y".repeat(40)

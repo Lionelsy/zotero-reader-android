@@ -38,8 +38,19 @@ class NoteHtmlTagStripperTest {
         assertEquals("ab", stripped("a<br/>b"))
         assertEquals("ab", stripped("a<br />b"))
         assertEquals("ab", stripped("<p>a</p><p>b</p>"))
+        assertEquals("a", stripped("<p>a"))
+        assertEquals("bold", stripped("<b>bold"))
         assertEquals("a</p", stripped("<p>a</p"))
         assertEquals("abcdef", stripped("a</div>b</li>c</h1>d</blockquote>e</tr>f"))
+    }
+
+    @Test
+    fun stripperDirectEntryHandlesUnquotedAndBooleanAttributes() {
+        assertEquals("yx", stripped("<a href=https://example.org/x>y</a>x"))
+        assertEquals("x", stripped("<a hidden>x</a>"))
+        assertEquals("t", stripped("<img src=x>t"))
+        assertEquals("y", stripped("<a href = x>y</a>"))
+        assertEquals("t", stripped("<a href=\"\">t</a>"))
     }
 
     @Test
@@ -93,6 +104,13 @@ class NoteHtmlTagStripperTest {
         assertEquals("ab", stripped("a<textarea>x</textarea>b"))
         assertEquals("ab", stripped("a<SCRIPT>x</ScRiPt>b"))
         assertEquals("ab", stripped("a<script>1</scriptx>2</script>b"))
+        for (tag in listOf("script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes")) {
+            assertEquals("raw-text $tag must drop its inner content", "ab", stripped("a<$tag>junk < ></$tag>b"))
+            assertEquals("unclosed raw-text $tag must stay swallowed", "a", stripped("a<$tag>junk > b"))
+        }
+        assertEquals("ab", stripped("a<TiTlE>x</tItLe>b"))
+        assertEquals("ay", stripped("a<script>x</script/>y"))
+        assertEquals("ay", stripped("a<script>x</ScRiPt />y"))
         // Direct-entry layering: only tags are stripped here; containers keep their inner text.
         assertEquals("axb", stripped("a<svg><p>x</p></svg>b"))
         assertEquals("axb", stripped("a<plaintext>x</plaintext>b"))
