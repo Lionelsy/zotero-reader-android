@@ -326,8 +326,9 @@ class PdfViewerScrollCoordinatorTest {
             "the old landing attempt was replaced by the mode plan",
             c.onLandingScrollCompleted(landing.attemptId)
         )
+        c.onLandingScrollAbandoned(landing.attemptId)
         assertEquals(
-            "mode scroll completion settles the renderer",
+            "mode scroll completion settles the renderer even after the cancelled old landing abandons",
             "R",
             c.onModeScrollCompleted(plan.requestId)
         )
@@ -648,6 +649,7 @@ class PdfViewerScrollCoordinatorTest {
         )
 
         assertNull("old landing attempt is ignored", c.onLandingScrollCompleted(l1.attemptId))
+        c.onLandingScrollAbandoned(l1.attemptId)
         assertNull("old mode plan is ignored", c.onModeScrollCompleted(m1.requestId))
         assertFalse("old mode plan cannot change the layout mode", c.layoutMode)
         assertNull("old mode plan cannot settle a renderer", c.settledRendererToken())
@@ -655,6 +657,9 @@ class PdfViewerScrollCoordinatorTest {
         assertEquals("R2 landing completes", "R2", c.onLandingScrollCompleted(l2.attemptId))
         assertEquals("settled is R2", "R2", c.settledRendererToken())
         assertFalse("layout mode remains single-page", c.layoutMode)
+        c.onLandingScrollAbandoned(l2.attemptId)
+        assertEquals("a completed landing abandon is a no-op", "R2", c.settledRendererToken())
+        assertFalse("a completed landing abandon does not change layout mode", c.layoutMode)
 
         val l3 = ready(c, "R3", 1, 10, mode = false)
         assertEquals("R3 landing row", 1, l3.targetRow)
@@ -718,6 +723,7 @@ class PdfViewerScrollCoordinatorTest {
         assertFalse("layout mode follows the second flip", c.layoutMode)
 
         assertNull("the original landing attempt was replaced", c.onLandingScrollCompleted(landing.attemptId))
+        c.onLandingScrollAbandoned(landing.attemptId)
         assertNull("p1 was replaced", c.onModeScrollCompleted(p1.requestId))
         assertEquals("p2 settles R", "R", c.onModeScrollCompleted(p2.requestId))
         assertEquals("settled R", "R", c.settledRendererToken())

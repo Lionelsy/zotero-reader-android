@@ -158,12 +158,13 @@ class PdfRenderLifecycleDisposalTest {
         val r1 = FakeRenderer("late")
         val gate = CompletableDeferred<Result<FakeRenderer>>()
         var ready = false
+        var probedRenderer: FakeRenderer? = null
         runBlocking {
             val job = launch(Dispatchers.Unconfined) {
                 fixture.lifecycle.openDocument(
                     onLoading = {},
                     open = { gate.await() },
-                    probe = { fail("a disposed lifecycle must not probe the late renderer") },
+                    probe = { probedRenderer = it },
                     isActive = { true },
                     onError = { fail("a disposed lifecycle must not report an error") },
                     onReady = { ready = true }
@@ -174,6 +175,7 @@ class PdfRenderLifecycleDisposalTest {
             job.join()
         }
 
+        assertNull("a disposed lifecycle must not probe the late renderer", probedRenderer)
         assertEquals("a renderer arriving after dispose is closed exactly once", 1, r1.closeCount)
         assertEquals(listOf(r1), fixture.closed)
         assertFalse("a late open must never publish Ready", ready)
