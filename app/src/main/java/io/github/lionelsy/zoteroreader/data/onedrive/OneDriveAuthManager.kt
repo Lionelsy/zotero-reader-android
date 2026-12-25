@@ -180,7 +180,7 @@ class OneDriveAuthManager(
 
     /** The seed is usable only while no secret changed since it was derived. */
     private fun currentStartupSeed(): OneDriveStartupSeed? =
-        startupSeed?.takeIf { it.credentialRevision == prefs.secretRevision }
+        startupSeed?.takeIf { it.complete && it.credentialRevision == prefs.secretRevision }
 
     private val _accountState = MutableStateFlow(
         currentStartupSeed()?.account ?: readAccountStateFromPrefs()

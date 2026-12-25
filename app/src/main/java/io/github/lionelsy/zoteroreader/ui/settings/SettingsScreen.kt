@@ -169,10 +169,12 @@ import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfReadingComfort
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
+import io.github.lionelsy.zoteroreader.ui.SystemPickerLaunchResult
 import io.github.lionelsy.zoteroreader.ui.UpdateCheckUiState
 import io.github.lionelsy.zoteroreader.ui.ZoteroKeyValidationUiState
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.horizontalSafeDrawingPadding
+import io.github.lionelsy.zoteroreader.ui.launchSystemPicker
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
@@ -185,6 +187,7 @@ import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.appLanguage
 import io.github.lionelsy.zoteroreader.util.setAppLanguage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -600,10 +603,12 @@ fun SettingsScreen(
     val appLanguageSupported = AppLanguage.isSelectableOnSdk(Build.VERSION.SDK_INT)
     val selectedAppLanguage = remember(context) { context.appLanguage() }
 
-    var lastCrashReport by remember { mutableStateOf<String?>(null) }
-    var crashReportLoaded by remember { mutableStateOf(false) }
+    var lastCrashReport by remember { mutableStateOf<String?>(null) } // sanitized
+    var crashReportLoaded by remember { mutableStateOf(false) } // first prepare finished or failed
     var crashReportExpanded by remember { mutableStateOf(false) }
-    var recentNonFatals by remember { mutableStateOf(emptyList<String>()) }
+    var displayNonFatals by remember { mutableStateOf(emptyList<String>()) } // sanitized
+    var diagnosticsExportText by remember { mutableStateOf("") } // sanitized export text
+    var diagnosticsGeneration by remember { mutableStateOf(0) } // bumped on clear to drop stale prepares
     var techDetailsExpanded by remember { mutableStateOf(false) }
     var pasteCallbackExpanded by remember { mutableStateOf(false) }
     var pastedCallbackUrl by remember { mutableStateOf("") }
@@ -620,18 +625,6 @@ fun SettingsScreen(
             withFrameNanos { }
             runCatching { pasteCallbackBringIntoView.bringIntoView() }
             runCatching { pasteCallbackFocusRequester.requestFocus() }
-        }
-    }
-    LaunchedEffect(context) {
-        lastCrashReport = withContext(Dispatchers.IO) {
-            SafeCrashRecorder.readLastCrash(context)
-        }
-        recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
-        crashReportLoaded = true
-    }
-    LaunchedEffect(techDetailsExpanded) {
-        if (techDetailsExpanded) {
-            recentNonFatals = SafeCrashRecorder.getRecentNonFatals()
         }
     }
 
@@ -681,8 +674,34 @@ fun SettingsScreen(
     }
 
     val appStrings = rememberAppStrings()
-    val displayNonFatals = remember(recentNonFatals) {
-        SettingsDiagnosticsCopy.displayEntries(recentNonFatals)
+    LaunchedEffect(context, techDetailsExpanded) {
+        // First open (crashReportLoaded=false) always prepares; expanding refreshes through the
+        // same path; collapsing after a completed load does not read again.
+        if (!techDetailsExpanded && crashReportLoaded) return@LaunchedEffect
+        val requestGeneration = diagnosticsGeneration
+        val prepared = try {
+            withContext(Dispatchers.IO) {
+                val rawNonFatals = SafeCrashRecorder.getRecentNonFatals()
+                val rawCrash = SafeCrashRecorder.readLastCrashRaw(context)
+                val secrets = SafeCrashRecorder.extraSecretsForDisplay() // exactly one resolution per prepare
+                SettingsDiagnosticsCopy.prepare(rawNonFatals, rawCrash, appStrings, secrets)
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        }
+        if (requestGeneration != diagnosticsGeneration) return@LaunchedEffect // cleared meanwhile: drop stale result
+        if (prepared != null) {
+            displayNonFatals = prepared.displayEntries
+            lastCrashReport = prepared.crashReport
+            diagnosticsExportText = prepared.exportText
+        } else {
+            displayNonFatals = emptyList()
+            lastCrashReport = null
+            diagnosticsExportText = ""
+        }
+        crashReportLoaded = true
     }
 
     // Real readability probe, never during composition: `checkLocalMirrorStatus` reads
@@ -877,11 +896,15 @@ fun SettingsScreen(
                             },
                             onClearReport = {
                                 coroutineScope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        SafeCrashRecorder.clearLastCrash(context)
-                                    }
+                                    withContext(Dispatchers.IO) { SafeCrashRecorder.clearLastCrash(context) }
+                                    diagnosticsGeneration += 1
                                     lastCrashReport = null
                                     crashReportExpanded = false
+                                    diagnosticsExportText = SettingsDiagnosticsCopy.exportTextFromSanitized(
+                                        displayNonFatals = displayNonFatals,
+                                        crashOrNull = null,
+                                        strings = appStrings
+                                    )
                                     onCopyFeedback(appStrings[R.string.settings_crash_clear_feedback])
                                 }
                             }
@@ -1935,7 +1958,13 @@ fun SettingsScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     OutlinedButton(
-                                        onClick = { mirrorTreePickerLauncher.launch(null) },
+                                        onClick = {
+                                            when (launchSystemPicker { mirrorTreePickerLauncher.launch(null) }) {
+                                                SystemPickerLaunchResult.Launched -> Unit
+                                                SystemPickerLaunchResult.NoPickerAvailable ->
+                                                    onCopyFeedback(appStrings[R.string.settings_file_picker_unavailable])
+                                            }
+                                        },
                                         enabled = !busy,
                                         shape = RoundedCornerShape(10.dp),
                                         border = BorderStroke(1.dp, extended.inputBorder)
@@ -2361,13 +2390,8 @@ fun SettingsScreen(
                                         if (displayNonFatals.isNotEmpty() || !lastCrashReport.isNullOrBlank()) {
                                             TextButton(
                                                 onClick = {
-                                                    val exportText = SettingsDiagnosticsCopy.exportText(
-                                                        recentNonFatals = displayNonFatals,
-                                                        lastCrash = lastCrashReport,
-                                                        strings = appStrings
-                                                    )
-                                                    if (exportText.isNotEmpty()) {
-                                                        clipboard.setText(AnnotatedString(exportText))
+                                                    if (diagnosticsExportText.isNotEmpty()) {
+                                                        clipboard.setText(AnnotatedString(diagnosticsExportText))
                                                         onCopyFeedback(
                                                             appStrings[R.string.settings_diagnostics_copy_feedback]
                                                         )
@@ -4464,7 +4488,13 @@ private fun ConfigBackupDialogHost(
         backupError = null
         backupUiState = backupUiState.openMode(ConfigBackupMode.EXPORT)
     }
-    controller.openImport = { openDocument.launch(arrayOf("*/*")) }
+    controller.openImport = {
+        when (launchSystemPicker { openDocument.launch(arrayOf("*/*")) }) {
+            SystemPickerLaunchResult.Launched -> Unit
+            SystemPickerLaunchResult.NoPickerAvailable ->
+                onFeedback(strings[R.string.settings_file_picker_unavailable])
+        }
+    }
 
     // A backup from another Zotero account takes the place of the import dialog until the user
     // decides. Nothing has been written at this point, so cancelling really changes nothing.
@@ -4685,7 +4715,13 @@ private fun ConfigBackupDialogHost(
                             passphrase = ""
                             confirmPassphrase = ""
                             backupError = null
-                            createDocument.launch(defaultBackupFileName())
+                            if (launchSystemPicker { createDocument.launch(defaultBackupFileName()) } ==
+                                SystemPickerLaunchResult.NoPickerAvailable
+                            ) {
+                                pendingExportPassphrase = discardPendingExportPassphrase(pendingExportPassphrase)
+                                exportChoice.clearPending()
+                                onFeedback(strings[R.string.settings_file_picker_unavailable])
+                            }
                         } else {
                             val bytes = pendingImportBytes
                             if (bytes == null) {

@@ -721,7 +721,11 @@ fun MainScreen(
         } else if (viewModel.configBackupBusy.value) {
             viewModel.emitSnackbar(strings[R.string.viewmodel_config_backup_in_progress])
         } else {
-            localFolderPicker.launch(null)
+            when (launchSystemPicker { localFolderPicker.launch(null) }) {
+                SystemPickerLaunchResult.Launched -> Unit
+                SystemPickerLaunchResult.NoPickerAvailable ->
+                    viewModel.emitSnackbar(strings[R.string.settings_file_picker_unavailable])
+            }
         }
     }
 

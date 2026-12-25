@@ -1493,8 +1493,6 @@ fun FullScreenNoteReader(
     }
 }
 
-private val HTML_TAG_STRIP_REGEX = Regex("""<[^>]+>""")
-
 internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): String {
     val visibleHtml = rawHtml.take(MAX_FALLBACK_PLAIN_CHARS)
     val sanitized = sanitizeNoteHtmlWithImages(
@@ -1505,7 +1503,7 @@ internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): 
     val text = localizeNoteNotices(sanitized, strings, plainText = true)
         .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
         .replace(Regex("""</(?:p|div|li|h[1-6]|blockquote|tr)>""", RegexOption.IGNORE_CASE), "\n")
-        .replace(HTML_TAG_STRIP_REGEX, "")
+        .let { stripped -> stripNoteHtmlTagsForPlainText(stripped) }
         .replace("&nbsp;", " ", ignoreCase = true)
         .replace("&lt;", "<", ignoreCase = true)
         .replace("&gt;", ">", ignoreCase = true)

@@ -118,14 +118,19 @@ data class AppSettingsSnapshot(
  * Derived, non-secret startup view of the OneDrive session. It carries only booleans and the
  * fields already exposed by [OneDriveAccountInfo]; it never keeps an access token, refresh token,
  * API key or PKCE value. [credentialRevision] must match the current secret revision before a
- * consumer may trust it.
+ * consumer may trust it, and [complete] must be true: a seed from an incomplete batch read is
+ * untrusted and never cached.
  */
 data class OneDriveStartupSeed(
     val credentialRevision: Long,
     val hasAccessToken: Boolean,
     val hasRefreshToken: Boolean,
     val hasAnySessionMaterial: Boolean,
-    val account: OneDriveAccountInfo
+    val account: OneDriveAccountInfo,
+    /** False when the batch read was incomplete (transient failure or failed pending replay):
+     *  missing keys were filled with defaults. Consumers must treat every field as untrusted
+     *  and must not cache the seed; default true keeps legacy/test construction compatible. */
+    val complete: Boolean = true
 )
 
 /**
@@ -1488,6 +1493,10 @@ private class SharedPrefsGeneralStore(
  *   downgrade) or from the downgrade callback. It never contains a raw API key, access/refresh
  *   token, PKCE verifier or OAuth state, and a summary derived from an incomplete (transient
  *   failure) batch is never cached.
+ * - The startup OneDrive seed is cached only when its batch read was complete and is stamped with
+ *   the revision captured before the read; an incomplete read is returned once and never cached.
+ *   The first complete read after an incomplete initial read also stores and publishes the full
+ *   summary from that same batch (one-shot, outside `secretStateLock`); lock order is unchanged.
  * - `isSecureStorageAvailable` and `secureStorageError` stay live reads (lock-free/volatile), so
  *   availability and transient error text follow the current state on the next snapshot without
  *   another ciphertext read. The hardware placement flags are cached with the summary because
@@ -1579,14 +1588,15 @@ class AppPreferences internal constructor(
         val revision = secretRevisionCounter.get()
         val read = readSnapshotBatchLocked()
         InitialSecretRead(
-            seed = buildOneDriveStartupSeed(revision, read.result),
+            seed = buildOneDriveStartupSeed(revision, read.result, read.complete),
             summary = buildSecretSnapshotSummary(revision, read.result),
             complete = read.complete
         )
     }
 
     @Volatile
-    private var cachedStartupSeed: OneDriveStartupSeed = initialSecretRead.seed
+    private var cachedStartupSeed: OneDriveStartupSeed? =
+        initialSecretRead.seed.takeIf { it.complete }
 
     private val cachedSecretSummary =
         AtomicReference<SecretSnapshotSummary?>(null).apply {
@@ -2866,20 +2876,59 @@ class AppPreferences internal constructor(
     /**
      * Derived startup seed for [OneDriveAuthManager]. Reuses the startup snapshot while no
      * secret changed; after any secret mutation the revision moved and one fresh batch read
-     * rebuilds it. The return value contains no raw credential material.
+     * rebuilds it. An incomplete read is returned as a `complete = false` placeholder and is never
+     * cached, so the next call reads again; only a complete seed is cached, stamped with the
+     * revision captured before its read. The return value contains no raw credential material.
      */
     internal fun oneDriveStartupSeedIfCurrent(): OneDriveStartupSeed {
-        return synchronized(secretStateLock) {
-            val revision = secretRevisionCounter.get()
-            cachedStartupSeed.takeIf { it.credentialRevision == revision }?.let { return@synchronized it }
-            val batch = readSecretBatchLocked(STARTUP_SECRET_BATCH)
-            buildOneDriveStartupSeed(revision, batch).also { cachedStartupSeed = it }
+        var publishRecoverySummary = false
+        val seed = synchronized(secretStateLock) {
+            val beforeRevision = secretRevisionCounter.get()
+            cachedStartupSeed?.let { cached ->
+                if (cached.complete && cached.credentialRevision == beforeRevision) {
+                    return@synchronized cached
+                }
+            }
+            val recoveringFromIncompleteInitialRead = cachedStartupSeed == null
+            val read = readSnapshotBatchLocked()
+            // A seed is only ever paired with the revision captured BEFORE its read. A downgrade
+            // callback (onSecretStoreDowngraded) can run on this or another thread during the read
+            // and bump the revision without taking secretStateLock; stamping the read-after revision
+            // would let a pre-downgrade signed-in snapshot pass the currentStartupSeed() guard.
+            val rebuilt = buildOneDriveStartupSeed(beforeRevision, read.result, read.complete)
+            if (read.complete) {
+                cachedStartupSeed = rebuilt
+                // One-shot bounded self-heal after an incomplete initial read: publish the complete
+                // summary from this same batch read so settingsFlow/gates recover without waiting
+                // for an unrelated preference write. Skip when a concurrent downgrade already moved
+                // the revision (that callback published its own fallback summary).
+                if (recoveringFromIncompleteInitialRead &&
+                    secretRevisionCounter.get() == beforeRevision
+                ) {
+                    storeSecretSummary(buildSecretSnapshotSummary(beforeRevision, read.result))
+                    publishRecoverySummary = true
+                }
+            }
+            rebuilt
         }
+        if (publishRecoverySummary) {
+            // Outside secretStateLock: emitSnapshot() reads generalStore. The summary stored above
+            // makes currentSecretSummary() take its fast path (no extra secret-store batch read).
+            // A publication failure must never turn a successful seed read into a throw: catch
+            // RuntimeException only (Error still propagates); settingsFlow catches up later.
+            try {
+                publishSnapshotAfterBookkeeping()
+            } catch (_: RuntimeException) {
+                // Best-effort publish; the seed read and its cache already succeeded.
+            }
+        }
+        return seed
     }
 
     private fun buildOneDriveStartupSeed(
         revision: Long,
-        batch: SecretBatchResult
+        batch: SecretBatchResult,
+        complete: Boolean
     ): OneDriveStartupSeed {
         val access = batch.text(SECRET_ONEDRIVE_ACCESS_TOKEN)
         val refresh = batch.text(SECRET_ONEDRIVE_REFRESH_TOKEN)
@@ -2906,7 +2955,8 @@ class AppPreferences internal constructor(
                 displayName = if (hasTokens) displayName else null,
                 email = if (hasTokens) email else null,
                 expiresAtMillis = if (hasTokens) batch.number(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT) else 0L
-            )
+            ),
+            complete = complete
         )
     }
 

@@ -33,10 +33,21 @@ internal class ConfigBackupExportChoice(initialIncluded: Boolean = true) {
         pending = _included.value
     }
 
+    /** Drops a captured pending export choice; the visible checkbox value is untouched. */
+    fun clearPending() {
+        pending = null
+    }
+
     /** Returns the captured choice once; an export that never confirmed falls back to included. */
     fun consumePending(): Boolean {
         val value = pending ?: true
         pending = null
         return value
     }
+}
+
+/** Zero-fills a pending export passphrase buffer and returns null for null-safe state reset. */
+internal fun discardPendingExportPassphrase(pending: CharArray?): CharArray? {
+    pending?.fill(0.toChar())
+    return null
 }

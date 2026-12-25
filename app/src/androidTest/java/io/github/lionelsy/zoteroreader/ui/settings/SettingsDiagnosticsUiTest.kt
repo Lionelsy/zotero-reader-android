@@ -104,7 +104,11 @@ class SettingsDiagnosticsUiTest {
         val techDetails = app.getString(R.string.settings_tech_details)
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(techDetails))
         composeRule.onNode(hasText(techDetails) and hasClickAction()).performClick()
-        composeRule.waitForIdle()
+        composeRule.waitUntil(5_000) {
+            runCatching {
+                composeRule.onNodeWithText(tag, substring = true).assertExists()
+            }.isSuccess
+        }
 
         val tagNode = composeRule.onNodeWithText(tag, substring = true)
         tagNode.assertExists()

@@ -291,6 +291,34 @@ object SafeCrashRecorder {
     fun sanitizeForDisplay(raw: String): String =
         CrashSanitizer.sanitize(raw, currentExtraSecrets())
 
+    /**
+     * Resolves the registered provider once and returns a snapshot list. The thread-local reentry
+     * guard and provider-exception fallback (empty collection) are unchanged. The production
+     * provider reads the encrypted preferences, so call this off the main thread.
+     */
+    fun extraSecretsForDisplay(): List<String> = currentExtraSecrets().toList()
+
+    /**
+     * Pure sanitizer with an explicit secrets snapshot; never resolves the provider. May process
+     * large text, so the settings screen calls it off the main thread.
+     */
+    fun sanitizeForDisplay(raw: String, secrets: Collection<String>): String =
+        CrashSanitizer.sanitize(raw, secrets)
+
+    /** Batch helper: sanitizes every raw entry with the same secrets snapshot, order preserved. */
+    fun sanitizeForDisplayBatch(rawEntries: List<String>, secrets: Collection<String>): List<String> =
+        rawEntries.map { raw -> sanitizeForDisplay(raw, secrets) }
+
+    /**
+     * Raw `last_crash.txt` text (16 KiB bounded, blank -> null) WITHOUT secrets resolution or
+     * sanitizing. File I/O: call off the main thread. The caller must sanitize it before display
+     * or export.
+     */
+    fun readLastCrashRaw(context: Context): String? {
+        val appContext = context.applicationContext ?: context
+        return readLastCrash(File(appContext.filesDir, CRASH_FILE_NAME))
+    }
+
     fun formatCrashReport(
         threadName: String,
         throwable: Throwable,
