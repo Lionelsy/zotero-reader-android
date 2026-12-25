@@ -211,6 +211,9 @@ class ForegroundWorkTracker(
             } else {
                 serviceStarted = false
                 startPending = false
+                // The start succeeded only after every intent was already cleared: this ends the
+                // failure period, so a later failure cycle must record its own diagnostic.
+                failureDiagnosticRecorded = false
                 stopNeeded = true
             }
             publishLocked()
@@ -254,6 +257,10 @@ class ForegroundWorkTracker(
             // Two-way rule: another owner's live intent keeps a retry pending, while an empty
             // intent always clears a pending flag left over from earlier rejections.
             startPending = (syncActive || transferActive) && !serviceStarted && !systemTimeout
+            if (!startPending) {
+                // An empty intent (or the system timeout) ends the failure period.
+                failureDiagnosticRecorded = false
+            }
             publishLocked()
         }
     }

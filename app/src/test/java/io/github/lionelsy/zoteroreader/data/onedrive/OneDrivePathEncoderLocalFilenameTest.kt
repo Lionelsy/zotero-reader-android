@@ -206,6 +206,20 @@ class OneDrivePathEncoderLocalFilenameTest {
         assertEquals(258, utf8Bytes("${emoji.repeat(60)}.pdf.12345678.part"))
     }
 
+    @Test
+    fun truncatedStemTrimsTrailingDotsAndSpacesAfterTheByteBudget() {
+        val trailingDot = "a".repeat(179) + "." + "b".repeat(50)
+        val trailingSpace = "a".repeat(179) + " " + "b".repeat(50)
+        val expected = "a".repeat(179)
+        for (input in listOf(trailingDot, trailingSpace)) {
+            val safe = sanitize(input)
+            assertEquals("a truncated stem must not end with a dot or space", expected, safe)
+            assertEquals(179, utf8Bytes(safe))
+            assertFalse(safe.endsWith("."))
+            assertFalse(safe.endsWith(" "))
+        }
+    }
+
     private fun sanitize(name: String, isPdf: Boolean = true): String =
         OneDrivePathEncoder.sanitizeLocalFilename(name, "KEY", isPdf)
 

@@ -598,4 +598,220 @@ class PdfTransferCoordinatorReservationTest {
         fallbackScope.close()
         assertEquals(1, fallbackReleases.get())
     }
+
+    @Test
+    fun serviceDestroyedPendingLeaseIsRetriedByTheNextAdmissionAndRejectedRetryIsRetriedAgain() = runTest {
+        val gate = MaintenanceGate()
+        var startAttempts = 0
+        var stops = 0
+        val tracker = ForegroundWorkTracker(
+            startService = {
+                startAttempts++
+                if (startAttempts == 2) throw IllegalStateException("retry denied")
+            },
+            stopService = { stops++ },
+            onStartFailure = {}
+        )
+        val coordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            maintenanceGate = gate,
+            workTracker = tracker
+        )
+
+        val reservation = coordinator.reserveForegroundLease()
+        assertNotNull(reservation)
+        val held = reservation!!
+        assertEquals(1, startAttempts)
+        assertEquals(AppWorkSnapshot(transferActive = true), tracker.snapshot.value)
+
+        tracker.onServiceDestroyed()
+        assertEquals(
+            AppWorkSnapshot(transferActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+
+        val handleA = coordinator.enqueue(
+            attachment("A"),
+            TransferKind.READER_OPEN,
+            resolver = { Result.success(File("/tmp/a.pdf")) }
+        )
+        assertEquals("the next admission must retry the pending start", 2, startAttempts)
+        assertEquals(
+            AppWorkSnapshot(transferActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+        runCurrent()
+        assertTrue(handleA.result.isCompleted)
+        assertTrue(handleA.result.getCompleted().isSuccess)
+        assertEquals(
+            "a completion event must not retry the pending start",
+            2,
+            startAttempts
+        )
+
+        val handleB = coordinator.enqueue(
+            attachment("B"),
+            TransferKind.READER_OPEN,
+            resolver = { Result.success(File("/tmp/b.pdf")) }
+        )
+        assertEquals("a rejected retry must be retried by the following admission", 3, startAttempts)
+        assertEquals(AppWorkSnapshot(transferActive = true), tracker.snapshot.value)
+        assertFalse(tracker.snapshot.value.foregroundServicePending)
+        runCurrent()
+        assertTrue(handleB.result.isCompleted)
+        assertTrue(handleB.result.getCompleted().isSuccess)
+
+        held.close()
+        assertEquals(1, stops)
+        assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+        assertEquals(0, gate.activeSharedCount)
+    }
+
+    @Test
+    fun reserveFailureRollsBackTheForegroundReservationForCancellationAndError() = runTest {
+        val cancellation = CancellationException("reserve start cancelled")
+        var cancelAttempts = 0
+        var cancelStops = 0
+        val cancelTracker = ForegroundWorkTracker(
+            startService = {
+                cancelAttempts++
+                if (cancelAttempts == 1) throw cancellation
+            },
+            stopService = { cancelStops++ },
+            onStartFailure = {}
+        )
+        val cancelGate = MaintenanceGate()
+        val cancelCoordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            maintenanceGate = cancelGate,
+            workTracker = cancelTracker
+        )
+
+        val thrown = assertThrows(CancellationException::class.java) {
+            cancelCoordinator.reserveForegroundLease()
+            Unit
+        }
+        assertSame(cancellation, thrown)
+        assertEquals(1, cancelAttempts)
+        assertEquals(0, cancelStops)
+        assertEquals(AppWorkSnapshot(), cancelTracker.snapshot.value)
+
+        val cancelReservation = cancelCoordinator.reserveForegroundLease()
+        assertNotNull("the rolled-back reservation must allow a later reservation", cancelReservation)
+        val cancelHeld = cancelReservation!!
+        assertEquals(2, cancelAttempts)
+        assertEquals(AppWorkSnapshot(transferActive = true), cancelTracker.snapshot.value)
+        cancelHeld.close()
+        assertEquals(1, cancelStops)
+        assertEquals(AppWorkSnapshot(), cancelTracker.snapshot.value)
+        assertEquals(0, cancelGate.activeSharedCount)
+
+        val fatal = OutOfMemoryError("reserve start error")
+        var errorAttempts = 0
+        var errorStops = 0
+        val errorTracker = ForegroundWorkTracker(
+            startService = {
+                errorAttempts++
+                if (errorAttempts == 1) throw fatal
+            },
+            stopService = { errorStops++ },
+            onStartFailure = {}
+        )
+        val errorGate = MaintenanceGate()
+        val errorCoordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            maintenanceGate = errorGate,
+            workTracker = errorTracker
+        )
+
+        val thrownError = assertThrows(OutOfMemoryError::class.java) {
+            errorCoordinator.reserveForegroundLease()
+            Unit
+        }
+        assertSame(fatal, thrownError)
+        assertEquals(1, errorAttempts)
+        assertEquals(0, errorStops)
+        assertEquals(AppWorkSnapshot(), errorTracker.snapshot.value)
+
+        val errorReservation = errorCoordinator.reserveForegroundLease()
+        assertNotNull("the Error rollback must allow a later reservation", errorReservation)
+        val errorHeld = errorReservation!!
+        assertEquals(2, errorAttempts)
+        assertEquals(AppWorkSnapshot(transferActive = true), errorTracker.snapshot.value)
+        errorHeld.close()
+        assertEquals(1, errorStops)
+        assertEquals(AppWorkSnapshot(), errorTracker.snapshot.value)
+        assertEquals(0, errorGate.activeSharedCount)
+    }
+
+    @Test
+    fun followerAdmissionCancellationRollsBackOnlyTheFollower() = runTest {
+        val gate = MaintenanceGate()
+        var startAttempts = 0
+        var stops = 0
+        val startCancellation = CancellationException("follower start cancelled")
+        val tracker = ForegroundWorkTracker(
+            startService = {
+                startAttempts++
+                if (startAttempts == 2) throw startCancellation
+            },
+            stopService = { stops++ },
+            onStartFailure = {}
+        )
+        val coordinator = PdfTransferCoordinator(
+            scope = backgroundScope,
+            maintenanceGate = gate,
+            workTracker = tracker
+        )
+
+        val resolverGate = CompletableDeferred<Result<File>>()
+        val leader = coordinator.enqueue(
+            attachment("K"),
+            TransferKind.TRANSLATION_BATCH,
+            resolver = { resolverGate.await() }
+        )
+        runCurrent()
+        assertEquals(
+            TransferItemState.RUNNING,
+            coordinator.queue.value.items.single { it.id == leader.transferId }.state
+        )
+        assertEquals(1, gate.activeSharedCount)
+        assertEquals(1, startAttempts)
+
+        tracker.onServiceDestroyed()
+        assertEquals(
+            AppWorkSnapshot(transferActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+
+        val thrown = assertThrows(CancellationException::class.java) {
+            coordinator.enqueue(
+                attachment("K"),
+                TransferKind.READER_OPEN,
+                resolver = { Result.success(File("/tmp/f.pdf")) }
+            )
+        }
+        assertSame(startCancellation, thrown)
+        assertEquals(
+            "the rolled-back follower must not remain in the queue",
+            listOf(leader.transferId),
+            coordinator.queue.value.items.map { it.id }
+        )
+        assertEquals(TransferItemState.RUNNING, coordinator.queue.value.items.single().state)
+        assertEquals("the rolled-back follower must release its shared lease", 1, gate.activeSharedCount)
+        assertEquals(2, startAttempts)
+        assertEquals(0, stops)
+        assertEquals(
+            AppWorkSnapshot(transferActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+
+        resolverGate.complete(Result.success(File("/tmp/k.pdf")))
+        runCurrent()
+        assertTrue(leader.result.isCompleted)
+        assertTrue(leader.result.getCompleted().isSuccess)
+        assertEquals(1, stops)
+        assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+        assertEquals(0, gate.activeSharedCount)
+    }
 }

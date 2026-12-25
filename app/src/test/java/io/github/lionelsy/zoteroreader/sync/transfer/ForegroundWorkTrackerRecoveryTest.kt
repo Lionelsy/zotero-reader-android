@@ -380,4 +380,95 @@ class ForegroundWorkTrackerRecoveryTest {
         assertFalse(tracker.retryPendingServiceStart())
         assertEquals(3, startAttempts)
     }
+
+    @Test
+    fun successfulEmptyStartEndsFailurePeriodSoTheNextFailureRecordsAgain() {
+        val failures = mutableListOf<Throwable>()
+        var attempts = 0
+        var stops = 0
+        lateinit var tracker: ForegroundWorkTracker
+        tracker = ForegroundWorkTracker(
+            startService = {
+                attempts++
+                when (attempts) {
+                    1, 3 -> throw IllegalStateException("attempt $attempts denied")
+                    else -> tracker.endSync()
+                }
+            },
+            stopService = { stops++ },
+            onStartFailure = { failures += it }
+        )
+
+        tracker.beginSync()
+        assertEquals(1, attempts)
+        assertEquals(1, failures.size)
+        assertEquals(
+            AppWorkSnapshot(syncActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+
+        assertTrue(tracker.retryPendingServiceStart())
+        assertEquals(2, attempts)
+        assertEquals("the empty-intent successful start still stops the service once", 1, stops)
+        assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+
+        tracker.beginSync()
+        assertEquals(3, attempts)
+        assertEquals("a new failure period must record one new diagnostic", 2, failures.size)
+        assertEquals(
+            AppWorkSnapshot(syncActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+        tracker.endSync()
+        assertEquals(2, stops)
+        assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+    }
+
+    @Test
+    fun rolledBackRetryWithEmptyIntentEndsFailurePeriodSoTheNextFailureRecordsAgain() {
+        val failures = mutableListOf<Throwable>()
+        var attempts = 0
+        var stops = 0
+        val cancellation = CancellationException("retry cancelled after end")
+        lateinit var tracker: ForegroundWorkTracker
+        tracker = ForegroundWorkTracker(
+            startService = {
+                attempts++
+                when (attempts) {
+                    1 -> throw IllegalStateException("attempt 1 denied")
+                    2 -> {
+                        tracker.endSync()
+                        throw cancellation
+                    }
+                    3 -> throw IllegalStateException("attempt 3 denied")
+                    else -> Unit
+                }
+            },
+            stopService = { stops++ },
+            onStartFailure = { failures += it }
+        )
+
+        tracker.beginSync()
+        assertEquals(1, attempts)
+        assertEquals(1, failures.size)
+        val thrown = assertThrows(CancellationException::class.java) {
+            tracker.retryPendingServiceStart()
+            Unit
+        }
+        assertSame(cancellation, thrown)
+        assertEquals(2, attempts)
+        assertEquals("no stop is issued for a rolled-back start", 0, stops)
+        assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+
+        tracker.beginSync()
+        assertEquals(3, attempts)
+        assertEquals("a new failure period must record one new diagnostic", 2, failures.size)
+        assertEquals(
+            AppWorkSnapshot(syncActive = true, foregroundServicePending = true),
+            tracker.snapshot.value
+        )
+        tracker.endSync()
+        assertEquals(1, stops)
+        assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+    }
 }
