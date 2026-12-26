@@ -82,6 +82,9 @@ class PdfCacheManagerTest {
     @Test
     fun removeStaleCachePaths_deletesOnlyFilesInsideCacheDir() = runBlocking {
         val cached = createCachedAttachment(key = "STALE1", itemKey = "IS1", sizeBytes = 256, lastOpenedAt = 100L)
+        // Sync commits the DB invalidation before calling removeStaleCachePaths: simulate the
+        // post-sync cleared pointer so this fixture matches the production ordering.
+        metadataStore.clearAttachmentCache("STALE1")
         val outsideFile = tempFolder.newFile("outside_should_stay.pdf").apply { writeBytes(ByteArray(64)) }
 
         val deleted = cacheManager.removeStaleCachePaths(listOf(cached.absolutePath, outsideFile.absolutePath))
@@ -460,6 +463,9 @@ class PdfCacheManagerTest {
         assertEquals(1L, files.noteImageRevision.value)
 
         val staleFile = createCachedAttachment(key = "IMGSTL01", itemKey = "ITEM_STL", sizeBytes = 128, lastOpenedAt = 200L)
+        // Sync commits the DB invalidation before calling removeStaleCachePaths: simulate the
+        // post-sync cleared pointer so this fixture matches the production ordering.
+        metadataStore.clearAttachmentCache("IMGSTL01")
         val outside = tempFolder.newFile("outside_image_stale.bin").apply { writeBytes(ByteArray(32)) }
         assertEquals(1, manager.removeStaleCachePaths(listOf(staleFile.absolutePath, outside.absolutePath)))
         assertFalse(staleFile.exists())

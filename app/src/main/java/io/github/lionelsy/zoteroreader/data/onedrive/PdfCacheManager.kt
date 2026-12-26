@@ -568,11 +568,37 @@ class PdfCacheManager internal constructor(
         }
     }
 
+    /**
+     * Removes cached files at [paths] that a sync run invalidated.
+     *
+     * Contract: every invalidation this call learns about has **already been committed to the
+     * DB** by the sync transaction before this method is entered — a metadata/filename change
+     * clears `localCachePath`, a `/deleted` tombstone sets `isDeleted = 1` and keeps the old path.
+     * Because of that order, a live row (`!isDeleted`) whose `localCachePath` still canonicalizes
+     * to a target that exists is not the state this call is cleaning up: it is a concurrent
+     * commit (download, open, redownload) that landed after the sync transaction. Such a path is
+     * skipped untouched, exactly like a path whose attachment key has an operation in flight.
+     *
+     * Per path: blank, invalid, out-of-root and symlinked paths are ignored as before. For an
+     * existing file the key's latest row is read first (a failed lookup skips the path
+     * conservatively) and the active-key snapshot is taken after that read; that order narrows
+     * the window in which a concurrent commit can slip through, but it cannot close it — a commit
+     * that registers and finishes after the read is not in the snapshot (see the residual
+     * interleaving in the design notes). A fresh commit or an
+     * active key skips the whole path without touching the file, the digest memo, empty
+     * directories, the download-state invalidator or the note-image revision. A tombstoned row
+     * (`isDeleted`) is treated as invalidated, not as a fresh commit. A missing file still
+     * contributes its key to the invalidation set so a dangling `Cached` state is dropped.
+     *
+     * @return the number of files actually deleted; skipped and missing paths are not counted.
+     */
     override suspend fun removeStaleCachePaths(paths: Collection<String>): Int = withContext(ioDispatcher) {
         if (paths.isEmpty() || !cacheRootDir.exists()) return@withContext 0
         PdfCacheEvictor.evictionMutex.withLock {
             // Map every reported path back to its attachment before deleting, so the matching
-            // `Cached` download state is dropped even when the file was already missing.
+            // `Cached` download state is dropped even when the file was already missing. This is
+            // an affected-keys fallback only: it is a snapshot taken before the loop and must
+            // never be used as a protection criterion.
             val keyByPath = runCatching { metadataStore.getCachedAttachmentsOrderByLru() }
                 .getOrDefault(emptyList())
                 .mapNotNull { row ->
@@ -589,16 +615,35 @@ class PdfCacheManager internal constructor(
                 val keySegment = File(rawPath).parentFile?.name ?: continue
                 val target = resolveRealCacheFileUnderKeyDir(rawPath, keySegment) ?: continue
                 val mappedKey = keyByPath[target.path]
-                if (mappedKey != null) {
-                    affectedKeys.add(mappedKey)
-                } else if (canonicalRoot != null &&
+                val dirKey = if (canonicalRoot != null &&
                     target.parentFile?.parentFile?.path == canonicalRoot
                 ) {
+                    target.parentFile?.name
+                } else {
+                    null
+                }
+                val exists = target.exists() && target.isFile
+                if (exists) {
+                    // Read the key's latest row before refreshing the active-key snapshot: the
+                    // row is the only witness of a commit that finished between the sync commit
+                    // and this callback (its operation has already unregistered by then).
+                    val read = readRowSafely(metadataStore, keySegment)
+                    if (read !is RowRead.Found) continue
+                    val freshCommit = liveCachePointerOf(read.row).mayReference(target.path)
+                    if (keySegment in activeOperationKeys() || freshCommit) continue
+                } else if (keySegment in activeOperationKeys()) {
+                    // An active operation manages this key's directory; the state it produces is
+                    // published by that operation itself, so this path leaves no trace at all.
+                    continue
+                }
+                if (mappedKey != null) {
+                    affectedKeys.add(mappedKey)
+                } else if (dirKey != null) {
                     // The DB row may already be gone (sync deleted it first); the key directory
                     // name still identifies which Cached state must be dropped.
-                    target.parentFile?.name?.let(affectedKeys::add)
+                    affectedKeys.add(dirKey)
                 }
-                if (target.exists() && target.isFile && target.delete()) {
+                if (exists && target.delete()) {
                     deletedCount++
                     (fileService as? CachedDigestMemoInvalidator)
                         ?.invalidateCachedDigest(target.absolutePath)
