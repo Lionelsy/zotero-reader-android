@@ -162,6 +162,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
@@ -691,8 +692,24 @@ fun PdfViewerScreen(
     // Retry trigger for error recovery.
     var retryNonce by remember { mutableIntStateOf(0) }
 
-    // Preserve reading position across Original <-> Bilingual attachment switches.
-    var pendingPageTransfer by remember { mutableStateOf<PageTransferState?>(null) }
+    // Reading-session token (host Activity ViewModelStore scope, only a random UUID):
+    // configuration recreation keeps the same ViewModel -> same token -> pendingPageTransfer can
+    // be restored; non-configuration destroy or process death yields a new ViewModel -> new token
+    // -> stale saved state is rejected. The pending value itself stays in the rememberSaveable
+    // state below and is not hoisted into the ViewModel.
+    val landingSessionToken: PdfViewerLandingSessionToken = viewModel(
+        factory = PdfViewerLandingSessionToken.factory
+    )
+
+    // Preserve reading position across Original <-> Bilingual attachment switches during
+    // configuration recreation within the same reading session (ViewModelStore). The saved value
+    // carries the session token, so a value saved by another ViewModelStore (non-configuration
+    // destroy) or a dead process is rejected instead of landing a fresh open on a stale page.
+    var pendingPageTransfer by rememberSaveable(
+        stateSaver = pendingPageTransferSaver(landingSessionToken.token)
+    ) {
+        mutableStateOf<PageTransferState?>(null)
+    }
 
     // Optimistic switch indicator: a cached target still spends time in an MD5 check before the
     // ViewModel publishes switchingProgress, which used to look like a dead tap on big files.
@@ -816,6 +833,17 @@ fun PdfViewerScreen(
         }
     }
 
+    // Unconditionally close the active renderer the lifecycle still owns when the composition
+    // leaves or the lifecycle identity changes. This must stay in its own
+    // DisposableEffect(renderLifecycle): the effect above is disposed on every document
+    // switch/reload/ready (activeRenderer change), which would otherwise dispose the lifecycle
+    // permanently on the first renderer change.
+    DisposableEffect(renderLifecycle) {
+        onDispose {
+            renderLifecycle.dispose()
+        }
+    }
+
     // List state & zoom state.
     val listState = rememberLazyListState()
     var scale by remember { mutableFloatStateOf(MIN_ZOOM) }
@@ -850,6 +878,10 @@ fun PdfViewerScreen(
         userEnabled = isTwoPageSpread,
         splitNotesVisible = showNotesPane
     )
+    // Single conversion state machine for landing, mode flips and explicit jumps.
+    val scrollCoordinator = remember {
+        PdfViewerScrollCoordinator<PdfPageRenderer>(initialMode = effectiveTwoPageSpread)
+    }
     val pageCount = activeRenderer?.pageCount ?: 0
     val pageProgressPersistable = shouldPersistPdfProgress(
         pageCount = pageCount,
@@ -909,11 +941,20 @@ fun PdfViewerScreen(
     // [initialPage] arrives already resolved by the host: the open-time page for a fresh
     // document, or the session's latest page when a rebuilt reader (Activity recreation) or a
     // redownload reopens a document the session has already landed on.
+    // The landing row is computed once by the scroll coordinator, so a same-frame spread flip
+    // reuses the landing record instead of converting the page a second time.
     LaunchedEffect(activeRenderer) {
-        val renderer = activeRenderer ?: return@LaunchedEffect
+        val renderer = activeRenderer
+        if (renderer == null) {
+            scrollCoordinator.onRendererCleared()
+            return@LaunchedEffect
+        }
         val total = renderer.pageCount
-        if (total <= 0) return@LaunchedEffect
-
+        val mode = effectiveTwoPageSpread
+        if (total <= 0) {
+            scrollCoordinator.onRendererReady(renderer, destinationPage = 0, pageCount = 0, mode = mode)
+            return@LaunchedEffect
+        }
         // Reset zoom cleanly on document switch.
         zoomAnimJob?.cancel()
         scale = MIN_ZOOM
@@ -930,36 +971,46 @@ fun PdfViewerScreen(
         if (landing.transfer != null) {
             pendingPageTransfer = null
         }
-        val destinationPage = landing.pageIndex
-        spreadAnchorPage = destinationPage
-
-        val maxRow = if (effectiveTwoPageSpread) ((total + 1) / 2 - 1).coerceAtLeast(0) else (total - 1).coerceAtLeast(0)
-        val targetRow = (if (effectiveTwoPageSpread) destinationPage / 2 else destinationPage).coerceIn(0, maxRow)
-        listState.scrollToItem(targetRow)
-        // Only a completed scroll marks the renderer as settled; cancellation inside scrollToItem
-        // leaves progress persistence disabled.
-        settledInitialScrollRenderer = renderer
+        val plan = scrollCoordinator.onRendererReady(
+            renderer = renderer,
+            destinationPage = landing.pageIndex,
+            pageCount = total,
+            mode = mode
+        ) ?: return@LaunchedEffect
+        spreadAnchorPage = plan.anchorPage
+        var completed = false
+        try {
+            listState.scrollToItem(plan.targetRow)
+            completed = true
+        } finally {
+            // Only a completed scroll marks the renderer as settled; cancellation inside
+            // scrollToItem abandons the landing attempt and leaves progress persistence disabled.
+            if (completed) {
+                scrollCoordinator.onLandingScrollCompleted(plan.attemptId)?.let { settled ->
+                    settledInitialScrollRenderer = settled
+                }
+            } else {
+                scrollCoordinator.onLandingScrollAbandoned(plan.attemptId)
+            }
+        }
     }
 
     // Preserve the page when the effective spread mode flips (toggle, fold, or the split notes
-    // pane). `currentPageIndex` is already expressed in the *new* mode by the time a mode-change
-    // effect could read it, so converting it again doubled/halved the target (single-page row 10 =
-    // page 11 became two-page row 10 = pages 21-22, and two-page row 10 folded back landed on
-    // page 11). The centered row plus the mode it was scrolled in is the mode-independent truth.
-    var previousTwoPageSpread by remember { mutableStateOf(effectiveTwoPageSpread) }
+    // pane). The scroll coordinator owns the single conversion: a pending landing is converted
+    // exactly once from its landing record, or skipped when it was already issued in the new
+    // mode, and later flips convert the laid-out row plus the mode it was scrolled in.
     LaunchedEffect(effectiveTwoPageSpread, pageCount) {
-        val wasTwoPageSpread = previousTwoPageSpread
-        previousTwoPageSpread = effectiveTwoPageSpread
-        if (wasTwoPageSpread == effectiveTwoPageSpread || pageCount <= 0) return@LaunchedEffect
-        val plan = PdfSplitLayoutPolicy.planModeSwitch(
-            previousRowIndex = centeredRowIndex,
-            wasTwoPageSpread = wasTwoPageSpread,
-            nowTwoPageSpread = effectiveTwoPageSpread,
-            totalPages = pageCount,
-            anchorPageIndex = spreadAnchorPage
-        )
-        spreadAnchorPage = plan.anchorPageIndex
+        val plan = scrollCoordinator.onModeChanged(
+            newMode = effectiveTwoPageSpread,
+            centeredRowIndex = centeredRowIndex,
+            pageCount = pageCount,
+            anchorPage = spreadAnchorPage
+        ) ?: return@LaunchedEffect
+        spreadAnchorPage = plan.anchorPage
         listState.scrollToItem(plan.targetRow)
+        scrollCoordinator.onModeScrollCompleted(plan.requestId)?.let { settled ->
+            settledInitialScrollRenderer = settled
+        }
     }
 
     // Debounced persistence of reading progress into Room via onPageChanged. The last written
@@ -1124,12 +1175,18 @@ fun PdfViewerScreen(
     // Helper: jump immediately to a 0-based PDF page index.
     fun jumpToPage(pageIndex: Int) {
         if (pageCount <= 0) return
-        val clampedPage = pageIndex.coerceIn(0, pageCount - 1)
-        spreadAnchorPage = clampedPage
-        val maxRow = if (effectiveTwoPageSpread) ((pageCount + 1) / 2 - 1).coerceAtLeast(0) else (pageCount - 1).coerceAtLeast(0)
-        val targetRow = (if (effectiveTwoPageSpread) clampedPage / 2 else clampedPage).coerceIn(0, maxRow)
+        val plan = scrollCoordinator.onJumpToPage(
+            pageIndex = pageIndex,
+            pageCount = pageCount,
+            mode = effectiveTwoPageSpread,
+            activeRenderer = activeRenderer
+        ) ?: return
+        spreadAnchorPage = plan.anchorPage
         coroutineScope.launch {
-            listState.scrollToItem(targetRow)
+            listState.scrollToItem(plan.targetRow)
+            scrollCoordinator.onJumpScrollCompleted(plan.requestId)?.let { settled ->
+                settledInitialScrollRenderer = settled
+            }
         }
     }
 
@@ -2823,22 +2880,34 @@ private fun PdfBottomScrubberBar(
         currentPageIndex
     }
 
-    val pageLabel = if (pageCount <= 0) {
-        stringResource(R.string.reader_pdf_viewer_page_zero_of_zero)
-    } else if (isTwoPageSpread && displayPageIndex + 1 < pageCount) {
-        val left = (displayPageIndex / 2) * 2 + 1
-        val right = (left + 1).coerceAtMost(pageCount)
-        if (left == right) {
-            stringResource(R.string.reader_pdf_viewer_page_of_pages, left, pageCount)
-        } else {
-            stringResource(R.string.reader_pdf_viewer_page_range_of_pages, left, right, pageCount)
-        }
-    } else {
-        stringResource(
+    val nav = resolvePdfScrubberNavigation(displayPageIndex, pageCount, isTwoPageSpread)
+    val pageLabel = when {
+        nav.pageCount <= 0 -> stringResource(R.string.reader_pdf_viewer_page_zero_of_zero)
+        nav.pageWindow == null -> stringResource(
             R.string.reader_pdf_viewer_page_of_pages_current,
-            displayPageIndex + 1,
-            pageCount
+            nav.currentPage1Based,
+            nav.pageCount
         )
+        else -> {
+            val window = nav.pageWindow
+            if (window.leftPage1Based == window.rightPage1Based) {
+                // Single-page last spread row in two-page mode: keep referencing
+                // reader_pdf_viewer_page_of_pages (verbatim identical to _current in both
+                // locales; no resource diff and the accessibility expectations are unchanged).
+                stringResource(
+                    R.string.reader_pdf_viewer_page_of_pages,
+                    window.leftPage1Based,
+                    nav.pageCount
+                )
+            } else {
+                stringResource(
+                    R.string.reader_pdf_viewer_page_range_of_pages,
+                    window.leftPage1Based,
+                    window.rightPage1Based,
+                    nav.pageCount
+                )
+            }
+        }
     }
 
     val palette = resolvePdfReaderPalette(nightInvert)
@@ -2892,9 +2961,8 @@ private fun PdfBottomScrubberBar(
             Column(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
-                val pageStep = if (isTwoPageSpread) 2 else 1
-                val canGoPrevious = displayPageIndex > 0
-                val canGoNext = pageCount > 0 && displayPageIndex + pageStep < pageCount
+                val canGoPrevious = nav.canGoPrevious
+                val canGoNext = nav.canGoNext
                 val previousPageLabel = if (isTwoPageSpread) {
                     stringResource(R.string.reader_pdf_viewer_previous_spread)
                 } else {
@@ -2914,9 +2982,7 @@ private fun PdfBottomScrubberBar(
                     // TalkBack cannot drag it precisely. Each page step therefore gets an
                     // explicit >=48dp control with its own spoken label and disabled state.
                     IconButton(
-                        onClick = {
-                            onJumpToPage((displayPageIndex - pageStep).coerceAtLeast(0))
-                        },
+                        onClick = { nav.previousTargetPage?.let(onJumpToPage) },
                         enabled = canGoPrevious,
                         modifier = Modifier.size(PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
                     ) {
@@ -2988,9 +3054,7 @@ private fun PdfBottomScrubberBar(
                     }
 
                     IconButton(
-                        onClick = {
-                            onJumpToPage((displayPageIndex + pageStep).coerceAtMost(pageCount - 1))
-                        },
+                        onClick = { nav.nextTargetPage?.let(onJumpToPage) },
                         enabled = canGoNext,
                         modifier = Modifier.size(PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
                     ) {
@@ -3011,18 +3075,13 @@ private fun PdfBottomScrubberBar(
                     // SetProgress wired to the same scrub state.
                     val maxPageIndex = (pageCount - 1).coerceAtLeast(0)
                     val maxPageValue = maxPageIndex.toFloat()
-                    val spreadRowCount = ((pageCount + 1) / 2).coerceAtLeast(1)
-                    val maxSpreadRowIndex = (spreadRowCount - 1).coerceAtLeast(0)
-                    val maxProgressValue = if (isTwoPageSpread) {
-                        maxSpreadRowIndex.toFloat()
-                    } else {
-                        maxPageValue
-                    }
-                    val currentProgressValue = if (isTwoPageSpread) {
-                        (scrubValue.roundToInt().coerceIn(0, maxPageIndex) / 2).toFloat()
-                    } else {
-                        scrubValue.coerceIn(0f, maxPageValue)
-                    }
+                    val a11y = pdfScrubberAccessibilityModel(pageCount, isTwoPageSpread)
+                    val maxProgressValue = a11y.maxProgress
+                    val currentProgressValue = pdfScrubberAccessibilityCurrent(
+                        scrubValue,
+                        pageCount,
+                        isTwoPageSpread
+                    )
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3036,65 +3095,37 @@ private fun PdfBottomScrubberBar(
                                 progressBarRangeInfo = ProgressBarRangeInfo(
                                     current = currentProgressValue,
                                     range = 0f..maxProgressValue,
-                                    steps = (maxProgressValue.roundToInt() - 1).coerceAtLeast(0)
+                                    steps = a11y.steps
                                 )
                                 setProgress { rawTarget ->
-                                    if (!rawTarget.isFinite() ||
-                                        rawTarget < 0f ||
-                                        rawTarget > maxProgressValue
-                                    ) {
-                                        return@setProgress false
-                                    }
-                                    val currentIndex = if (isTwoPageSpread) {
-                                        currentPageIndex.coerceIn(0, maxPageIndex) / 2
+                                    val target = resolvePdfScrubberSetProgressTarget(
+                                        rawTarget = rawTarget,
+                                        currentPageIndex = currentPageIndex,
+                                        pageCount = pageCount,
+                                        isTwoPageSpread = isTwoPageSpread
+                                    )
+                                    if (target == null) {
+                                        false
                                     } else {
-                                        currentPageIndex.coerceIn(0, maxPageIndex)
+                                        isScrubbing = false
+                                        onJumpToPage(target)
+                                        true
                                     }
-                                    val maxIndex = maxProgressValue.roundToInt()
-                                    val roundedTarget = rawTarget
-                                        .roundToInt()
-                                        .coerceIn(0, maxIndex)
-                                    // Accessibility sliders without steps (for example a
-                                    // two-unit range) request fractional increments. Move one
-                                    // unit in the requested direction when rounding would stay.
-                                    val targetIndex = when {
-                                        roundedTarget == currentIndex &&
-                                            rawTarget > currentIndex.toFloat() ->
-                                            (currentIndex + 1).coerceAtMost(maxIndex)
-                                        roundedTarget == currentIndex &&
-                                            rawTarget < currentIndex.toFloat() ->
-                                            (currentIndex - 1).coerceAtLeast(0)
-                                        else -> roundedTarget
-                                    }
-                                    if (targetIndex == currentIndex) {
-                                        return@setProgress false
-                                    }
-                                    val targetPage = if (isTwoPageSpread) {
-                                        (targetIndex * 2).coerceAtMost(maxPageIndex)
-                                    } else {
-                                        targetIndex
-                                    }
-                                    isScrubbing = false
-                                    onJumpToPage(targetPage)
-                                    true
                                 }
                                 customActions = listOf(
                                     CustomAccessibilityAction(previousPageLabel) {
-                                        if (displayPageIndex > 0) {
-                                            onJumpToPage(
-                                                (displayPageIndex - pageStep).coerceAtLeast(0)
-                                            )
+                                        val target = nav.previousTargetPage
+                                        if (target != null) {
+                                            onJumpToPage(target)
                                             true
                                         } else {
                                             false
                                         }
                                     },
                                     CustomAccessibilityAction(nextPageLabel) {
-                                        if (displayPageIndex + pageStep < pageCount) {
-                                            onJumpToPage(
-                                                (displayPageIndex + pageStep)
-                                                    .coerceAtMost(pageCount - 1)
-                                            )
+                                        val target = nav.nextTargetPage
+                                        if (target != null) {
+                                            onJumpToPage(target)
                                             true
                                         } else {
                                             false
@@ -3110,7 +3141,11 @@ private fun PdfBottomScrubberBar(
                                 scrubValue = raw
                             },
                             onValueChangeFinished = {
-                                val targetPage = scrubValue.roundToInt().coerceIn(0, pageCount - 1)
+                                val targetPage = resolvePdfScrubberReleaseTarget(
+                                    scrubValue = scrubValue,
+                                    pageCount = pageCount,
+                                    isTwoPageSpread = isTwoPageSpread
+                                )
                                 isScrubbing = false
                                 onJumpToPage(targetPage)
                             },

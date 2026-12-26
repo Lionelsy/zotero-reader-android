@@ -315,6 +315,7 @@
     <string name="settings_backup_choose_location">Choose where to save</string>
     <string name="settings_backup_decrypt_and_import">Decrypt and import</string>
     <string name="settings_backup_cancel">Cancel</string>
+    <string name="settings_file_picker_unavailable">No system file picker available</string>
 
     <string name="settings_account_switch_cancel">Cancel</string>
 

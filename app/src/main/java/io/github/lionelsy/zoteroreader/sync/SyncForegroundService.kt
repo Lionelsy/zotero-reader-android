@@ -104,6 +104,7 @@ class SyncForegroundService : Service() {
     override fun onDestroy() {
         observerJob?.cancel()
         serviceScope.cancel()
+        (application as? ZoteroOdApplication)?.foregroundWorkTracker?.onServiceDestroyed()
         super.onDestroy()
     }
 
@@ -245,16 +246,14 @@ class SyncForegroundService : Service() {
         private const val COMPLETION_NOTIFICATION_ID = 4102
 
         fun start(context: Context) {
-            runCatching {
-                ContextCompat.startForegroundService(
-                    context,
-                    Intent(context, SyncForegroundService::class.java)
-                )
-            }
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, SyncForegroundService::class.java)
+            )
         }
 
         fun stop(context: Context) {
-            runCatching { context.stopService(Intent(context, SyncForegroundService::class.java)) }
+            context.stopService(Intent(context, SyncForegroundService::class.java))
         }
 
         /**

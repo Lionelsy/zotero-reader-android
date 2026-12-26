@@ -36,8 +36,32 @@ internal class PdfDocumentRenderLifecycle<R : Any>(
 ) {
     private var active: R? = null
     private var generation = 0L
+    private var disposed = false
 
     val activeRenderer: R? get() = active
+
+    /**
+     * Closes the renderer still owned by this lifecycle without disposing the lifecycle: later
+     * openDocument calls keep working. It does not cancel or intercept an in-flight openDocument:
+     * if called while open()/probe() is suspended, active is still null, so the call is a no-op
+     * and the pending open still publishes Ready when it returns. Use dispose() to invalidate an
+     * in-flight open.
+     */
+    fun closeActive() {
+        val current = active ?: return
+        active = null
+        closeRenderer(current)
+    }
+
+    /**
+     * Called when the composition leaves (or the lifecycle identity changes): marks this
+     * lifecycle disposed and closes the currently active renderer, regardless of what the caller
+     * captured. Idempotent; after dispose() an openDocument call no longer starts an open.
+     */
+    fun dispose() {
+        disposed = true
+        closeActive()
+    }
 
     suspend fun openDocument(
         onLoading: () -> Unit,
@@ -47,6 +71,7 @@ internal class PdfDocumentRenderLifecycle<R : Any>(
         onError: (Throwable?) -> Unit,
         onReady: (R) -> Unit
     ) {
+        if (disposed) return
         generation++
         val attempt = generation
         val previous = active
@@ -54,7 +79,7 @@ internal class PdfDocumentRenderLifecycle<R : Any>(
         if (previous != null) closeRenderer(previous)
         onLoading()
         val result = open()
-        if (attempt != generation || !isActive()) {
+        if (disposed || attempt != generation || !isActive()) {
             result.getOrNull()?.let(closeRenderer)
             return
         }
@@ -71,7 +96,7 @@ internal class PdfDocumentRenderLifecycle<R : Any>(
         } catch (_: Throwable) {
             // Metrics are best effort; the visible page still probes on demand.
         }
-        if (attempt != generation || !isActive()) {
+        if (disposed || attempt != generation || !isActive()) {
             closeRenderer(opened)
             return
         }
