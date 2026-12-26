@@ -529,6 +529,13 @@ fun MainScreen(
     val noteScrollAnchor = rememberSaveable(saver = ListScrollAnchorSaver) { ListScrollAnchor() }
     val detailStateHolder = rememberSaveableStateHolder()
     var lastDetailItemKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val libraryResetGeneration by viewModel.libraryResetGeneration.collectAsStateWithLifecycle()
+    val detailKeyTracker = rememberSaveable(saver = DetailStateKeyTrackerSaver) { DetailStateKeyTracker() }
+    val detailRetention = remember(detailStateHolder, detailKeyTracker) {
+        DetailStateRetentionCoordinator(detailKeyTracker) { providerKey ->
+            detailStateHolder.removeState(providerKey)
+        }
+    }
 
     // ---------------------------------------------------------------------------------------------
     // Full-screen note / PDF reader focus contract
@@ -738,6 +745,12 @@ fun MainScreen(
             detailListState.scrollToItem(0)
         }
         lastDetailItemKey = key
+    }
+
+    // Apply-后同步副作用：仅当成功组合完成后运行；协调器内部对未变化的 (key, generation) 早退，
+    // 因此每次重组只做常数次比较。removeState 只对非当前 key 调用，绝不在组合函数体中调用。
+    SideEffect {
+        detailRetention.onState(selectedItemKey, libraryResetGeneration)
     }
 
     // Only the time on screen counts: a message shown when the app goes to the background is
@@ -1186,7 +1199,7 @@ fun MainScreen(
                         VerticalDivider(thickness = 1.dp, color = extended.hairlineDivider)
 
                         detailStateHolder.SaveableStateProvider(
-                            "detail_${selectedItemKey ?: "empty"}"
+                            detailStateProviderKey(selectedItemKey)
                         ) {
                             detailPaneContent(
                                 false,
@@ -1225,7 +1238,7 @@ fun MainScreen(
                             )
                             VerticalDivider(thickness = 1.dp, color = extended.hairlineDivider)
                             detailStateHolder.SaveableStateProvider(
-                                "detail_${selectedItemKey ?: "empty"}"
+                                detailStateProviderKey(selectedItemKey)
                             ) {
                                 detailPaneContent(
                                     false,
@@ -1268,7 +1281,7 @@ fun MainScreen(
                         ) { inDetail ->
                             if (inDetail) {
                                 detailStateHolder.SaveableStateProvider(
-                                    "detail_${selectedItemKey ?: "empty"}"
+                                    detailStateProviderKey(selectedItemKey)
                                 ) {
                                     detailPaneContent(true, Modifier.fillMaxSize())
                                 }

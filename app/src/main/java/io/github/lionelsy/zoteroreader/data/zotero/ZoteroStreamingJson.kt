@@ -686,13 +686,22 @@ internal class NoteStreamCapture : StrippedCharSink {
         stripOccurred = true
     }
 
-    fun finish(): StreamedNoteContent {
-        val plainScan = if (totalChars > ZoteroJsonParser.MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS.toLong()) {
-            captured.substring(0, ZoteroJsonParser.MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS)
-        } else {
-            captured.toString()
-        }
-        val plainText = ZoteroJsonParser.plainTextOfNoteHtml(plainScan)
+    /**
+     * Finalizes the captured oversized note. [checkCancelled] is forwarded to
+     * [ZoteroJsonParser.plainTextOfNoteHtml], which reads only the `captured` prefix up to
+     * [ZoteroJsonParser.MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS] (no `substring`/`toString` copy).
+     *
+     * @param checkCancelled Cooperative cancellation hook invoked at the documented checkpoints. It
+     * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
+     * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
+     * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
+     * path. Throwing any other exception is outside this contract: top-level entry and scanner
+     * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+     * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+     * The default empty hook keeps non-coroutine callers source compatible.
+     */
+    fun finish(checkCancelled: () -> Unit = {}): StreamedNoteContent {
+        val plainText = ZoteroJsonParser.plainTextOfNoteHtml(captured, checkCancelled)
         val title = ZoteroJsonParser.extractNoteTitle(plainText)
         val prefix = if (stripOccurred) ZoteroJsonParser.OVERSIZED_BASE64_NOTICE_HTML else ""
         val noticeBytes = ZoteroJsonParser.utf8ByteLength(ZoteroJsonParser.OVERSIZED_NOTE_TRUNCATED_NOTICE_HTML)
@@ -744,12 +753,34 @@ internal data class StreamedNoteContent(
  * (bounded by [StreamParseLimits.maxElementTextChars]) and enforces a per-element node budget
  * ([StreamParseLimits.maxElementNodes]). Oversized note strings are reduced in place to `""` and
  * handed to the caller as [StreamedNoteContent].
+ *
+ * @param checkCancelled Cooperative cancellation hook invoked at the documented checkpoints. It
+ * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
+ * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
+ * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
+ * path. Throwing any other exception is outside this contract: top-level entry and scanner
+ * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+ * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+ * The default empty hook keeps non-coroutine callers source compatible.
  */
 internal class ZoteroItemsBatchScanner(
     private val source: CharSource,
     private val limits: StreamParseLimits,
-    private val onElement: (JsonElement, StreamedNoteContent?) -> Unit = { _, _ -> }
+    private val onElement: (JsonElement, StreamedNoteContent?) -> Unit = { _, _ -> },
+    private val checkCancelled: () -> Unit = {}
 ) {
+    /**
+     * Source-compatible constructor for the legacy
+     * `ZoteroItemsBatchScanner(source, limits) { element, streamedNote -> ... }` call shape:
+     * a trailing lambda binds to the last constructor parameter, so the legacy shape needs the
+     * element callback last and the default empty cancellation hook.
+     */
+    constructor(
+        source: CharSource,
+        limits: StreamParseLimits,
+        onElement: (JsonElement, StreamedNoteContent?) -> Unit
+    ) : this(source, limits, onElement, {})
+
     private enum class Role { Root, Data, Generic }
 
     private var pushback = -1
@@ -860,6 +891,7 @@ internal class ZoteroItemsBatchScanner(
     }
 
     private fun finishElement() {
+        checkCancelled()
         val raw = elementRaw.toString()
         if (raw.length > maxReducedElementChars) maxReducedElementChars = raw.length
         val element = ZoteroJsonParser.json.parseToJsonElement(raw)
@@ -869,6 +901,7 @@ internal class ZoteroItemsBatchScanner(
     }
 
     fun scan(): StreamParseStats {
+        checkCancelled()
         skipAllWhitespaceRoot()
         if (peek() < 0) return snapshotStats()
         when (peek()) {
@@ -1166,11 +1199,26 @@ internal class ZoteroItemsBatchScanner(
      * exceed 1,000,000, the raw value is reduced in place to `""`, the decoded prefix is replayed
      * through [StreamingBase64Stripper] into [NoteStreamCapture], and the streamed fields are
      * returned for `parseNote(..., streamedNote)`.
+     *
+     * Cooperative cancellation: [checkCancelled] runs at entry and after every
+     * [ZoteroJsonParser.SCAN_CHECKPOINT_INTERVAL_CHARS] reads inside this note string (all reads
+     * go through the local per-note reader, including `\uXXXX` escape digits).
      */
     private fun parseNoteString(): StreamedNoteContent? {
+        checkCancelled()
+        var pendingSteps = 0
+        fun readNextForNote(): Int {
+            val c = readNext()
+            pendingSteps++
+            if (pendingSteps == ZoteroJsonParser.SCAN_CHECKPOINT_INTERVAL_CHARS) {
+                pendingSteps = 0
+                checkCancelled()
+            }
+            return c
+        }
         val noteRawStart = elementRaw.length
         appendRaw('"')
-        if (readNext() != '"'.code) fail()
+        if (readNextForNote() != '"'.code) fail()
 
         var rawBuilder: StringBuilder? = StringBuilder(1024)
         var decodedBytes = 0
@@ -1180,7 +1228,7 @@ internal class ZoteroItemsBatchScanner(
         var oversized = false
 
         while (true) {
-            val c = readNext()
+            val c = readNextForNote()
             if (c < 0) fail()
             if (c == '"'.code) {
                 if (!oversized) appendRaw('"')
@@ -1190,7 +1238,7 @@ internal class ZoteroItemsBatchScanner(
             val decoded: Char
             if (c == '\\'.code) {
                 if (!oversized) appendRaw('\\')
-                val esc = readNext()
+                val esc = readNextForNote()
                 if (esc < 0) fail()
                 decoded = when (esc) {
                     '"'.code -> { if (!oversized) appendRaw('"'); '"' }
@@ -1203,7 +1251,7 @@ internal class ZoteroItemsBatchScanner(
                     't'.code -> { if (!oversized) appendRaw('t'); '\t' }
                     'u'.code -> {
                         if (!oversized) appendRaw('u')
-                        readHex4AndAppendRawIf(!oversized)
+                        readHex4AndAppendRawIf(!oversized) { readNextForNote() }
                     }
                     else -> fail()
                 }
@@ -1246,7 +1294,7 @@ internal class ZoteroItemsBatchScanner(
         val finishedCapture = capture!!
         val finishedStripper = stripper!!
         finishedStripper.finish()
-        val streamed = finishedCapture.finish()
+        val streamed = finishedCapture.finish(checkCancelled)
         if (finishedCapture.maxCaptureChars > maxNoteCaptureChars) {
             maxNoteCaptureChars = finishedCapture.maxCaptureChars
         }
@@ -1256,11 +1304,11 @@ internal class ZoteroItemsBatchScanner(
         return streamed
     }
 
-    private fun readHex4AndAppendRawIf(appendRawChars: Boolean): Char {
+    private fun readHex4AndAppendRawIf(appendRawChars: Boolean, read: () -> Int): Char {
         var value = 0
         var i = 0
         while (i < 4) {
-            val h = readNext()
+            val h = read()
             if (h < 0) fail()
             val d = hexValue(h)
             if (d < 0) fail()

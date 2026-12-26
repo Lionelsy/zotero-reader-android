@@ -9,6 +9,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -31,6 +33,13 @@ internal class LibraryUiPointers(
     val pdfSwitchProgress = MutableStateFlow<PdfSwitchProgress?>(null)
     val failedPdfSwitchKeys = MutableStateFlow<Set<String>>(emptySet())
     val selectedItemKey = MutableStateFlow<String?>(null)
+    /**
+     * Monotonic signal that a whole-library reset committed: advanced exactly once at the end of
+     * [resetSelectionAndReaderSession] and [resetForClearAll]. Not saved across process death;
+     * the UI keys its detail saved-state clean-up on a change of this value.
+     */
+    private val _resetGeneration = MutableStateFlow(0L)
+    val resetGeneration: StateFlow<Long> = _resetGeneration.asStateFlow()
     val openNoteTarget = MutableStateFlow<NoteViewerTarget?>(null)
     val openNoteLoading = MutableStateFlow<NoteLoadingTarget?>(null)
     val prefetchState = MutableStateFlow<CollectionPrefetchState?>(null)
@@ -44,6 +53,11 @@ internal class LibraryUiPointers(
     /** Hydrates the sort choice from persisted preferences without writing it back. */
     fun hydrateSortOrder(order: ItemSortOrder) {
         sortOrderState.hydrate(order)
+    }
+
+    /** Advances [resetGeneration] by exactly 1; called only at the end of a whole-library reset. */
+    internal fun advanceResetGeneration() {
+        _resetGeneration.update { it + 1L }
     }
 
     var activePrefetchJob: Job? = null
@@ -87,6 +101,9 @@ internal class LibraryUiPointers(
         localCopyMismatchPrompt.value = null
         // There is no failed attempt to replay after the library was wiped.
         lastRequestedFullSync = null
+        // Advance only after every pointer has been dropped: the UI cleans its detail saved state
+        // for the keys tracked before this reset.
+        advanceResetGeneration()
     }
 
     /**
@@ -114,6 +131,7 @@ internal class LibraryUiPointers(
         sortOrderState.resetForClearAll()
         // There is no failed attempt to replay after the library was wiped.
         lastRequestedFullSync = null
+        advanceResetGeneration()
     }
 
     /** The writers joined by "clear all data" are over for good: drop their handles. */

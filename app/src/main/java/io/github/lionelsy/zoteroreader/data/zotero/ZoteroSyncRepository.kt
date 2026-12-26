@@ -271,11 +271,12 @@ class ZoteroSyncRepository internal constructor(
     /**
      * Streaming items parser used by `fetchItemsBatch` and `fetchTopItems`. `internal` mutable so
      * tests can inject a parser failure without crafting a giant response body; production keeps
-     * the default streaming scanner.
+     * the default streaming scanner. The third argument is the cooperative cancellation hook the
+     * repository wires to `currentCoroutineContext().ensureActive()`.
      */
     @Volatile
-    internal var itemsBatchParser: (Reader, StreamParseLimits) -> ParsedItemsBatch =
-        { r, l -> ZoteroJsonParser.parseItemsBatchStreaming(r, l) }
+    internal var itemsBatchParser: (Reader, StreamParseLimits, () -> Unit) -> ParsedItemsBatch =
+        { r, l, check -> ZoteroJsonParser.parseItemsBatchStreaming(r, l, checkCancelled = check) }
 
     private val requestGate = Mutex()
     private var lastRequestAtNanos = 0L
@@ -2090,7 +2091,7 @@ class ZoteroSyncRepository internal constructor(
                             checkActive = { ctx.ensureActive() }
                         ) { reader ->
                             perfTrace("sync.parse_items") {
-                                parser(reader, limits.streamParseLimits())
+                                parser(reader, limits.streamParseLimits(), { ctx.ensureActive() })
                             }
                         }
                     }
@@ -2158,7 +2159,7 @@ class ZoteroSyncRepository internal constructor(
                                 checkActive = { ctx.ensureActive() }
                             ) { reader ->
                                 perfTrace("sync.parse_items") {
-                                    parser(reader, limits.streamParseLimits())
+                                    parser(reader, limits.streamParseLimits(), { ctx.ensureActive() })
                                 }
                             }
                         }

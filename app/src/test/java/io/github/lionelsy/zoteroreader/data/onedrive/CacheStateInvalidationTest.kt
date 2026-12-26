@@ -98,6 +98,9 @@ class CacheStateInvalidationTest {
         val key = "STALE001"
         val staleFile = cacheFile(key, "Paper.pdf")
         metadata.putAttachment(cachedAttachment(key, staleFile))
+        // Sync commits the DB invalidation before this callback: simulate the post-sync cleared
+        // pointer so the fixture matches the production ordering.
+        metadata.clearAttachmentCache(key)
 
         val deleted = cacheManager.removeStaleCachePaths(listOf(staleFile.absolutePath))
 

@@ -1053,6 +1053,71 @@ internal class ActiveOperation(
 }
 
 /**
+ * What one attachment's latest row says about a canonical cache path. Shared by the orphan
+ * recheck in [PdfCacheEvictor.evictWithOutcome] and by [PdfCacheManager.removeStaleCachePaths]:
+ * both ask the same question — does the key's latest row still vouch for this file? — and must
+ * answer it the same way.
+ */
+internal sealed interface LiveCachePointer {
+    /** Row missing, tombstoned or without a pointer: nothing to protect. */
+    object None : LiveCachePointer
+
+    /** A live, non-blank pointer that cannot be canonicalized: cannot prove the path is safe. */
+    object Unresolvable : LiveCachePointer
+
+    /** A live pointer resolved to [canonicalPath]. */
+    data class Resolved(val canonicalPath: String) : LiveCachePointer
+
+    /** Whether the pointer may still reference [canonicalTargetPath] (conservative for [Unresolvable]). */
+    fun mayReference(canonicalTargetPath: String): Boolean = when (this) {
+        None -> false
+        Unresolvable -> true
+        is Resolved -> canonicalPath == canonicalTargetPath
+    }
+}
+
+/** Result of one best-effort row lookup: [Failed] is an ordinary read error, not "no row". */
+internal sealed interface RowRead {
+    data class Found(val row: AttachmentEntity?) : RowRead
+    object Failed : RowRead
+}
+
+/** Canonical path or null when the file system refuses to resolve it (symlink loop, etc.). */
+internal fun canonicalPathOrNull(file: File): String? =
+    try {
+        file.canonicalFile.path
+    } catch (_: Exception) {
+        null
+    }
+
+/** Maps a latest row through [LiveCachePointer]; tombstoned rows and blank pointers are [None]. */
+internal fun liveCachePointerOf(row: AttachmentEntity?): LiveCachePointer {
+    val live = row?.takeIf { !it.isDeleted } ?: return LiveCachePointer.None
+    val path = live.localCachePath
+    if (path.isNullOrBlank()) return LiveCachePointer.None
+    val canonical = canonicalPathOrNull(File(path)) ?: return LiveCachePointer.Unresolvable
+    return LiveCachePointer.Resolved(canonical)
+}
+
+/**
+ * Reads one attachment row for a deletion decision. Cancellation and `Error` propagate unchanged;
+ * any other failure becomes [RowRead.Failed] so the caller skips the deletion conservatively
+ * instead of mistaking the failure for "no row".
+ */
+internal suspend fun readRowSafely(
+    metadataStore: AttachmentCacheMetadataStore,
+    attachmentKey: String
+): RowRead = try {
+    RowRead.Found(metadataStore.getAttachmentByKey(attachmentKey))
+} catch (ce: CancellationException) {
+    throw ce
+} catch (e: Error) {
+    throw e
+} catch (_: Exception) {
+    RowRead.Failed
+}
+
+/**
  * Minimal persistence facade used by [OneDriveFileManager] and [PdfCacheManager].
  * Production delegates directly to Room's [LibraryDao]; pure JVM unit tests can plug in
  * a lightweight in-memory implementation without Robolectric.
@@ -1069,6 +1134,24 @@ internal interface AttachmentCacheMetadataStore {
     )
     suspend fun updateAttachmentLastOpened(attachmentKey: String, lastOpenedAt: Long)
     suspend fun clearAttachmentCache(attachmentKey: String)
+
+    /**
+     * Clears the cache pointer columns only while the row still records exactly [expectedPath]
+     * (raw string equality, matching the SQL conditional UPDATE). Returns the number of rows
+     * affected (0 or 1).
+     *
+     * In-memory stores inherit this default: read the row with [getAttachmentByKey], compare
+     * [AttachmentEntity.localCachePath] with [expectedPath], then call [clearAttachmentCache].
+     * Room delegates to `LibraryDao.clearAttachmentCacheIfPathMatches` in one conditional UPDATE,
+     * so a pointer another writer changed after the caller's read is never wiped.
+     */
+    suspend fun clearAttachmentCacheIfPathMatches(attachmentKey: String, expectedPath: String): Int {
+        val row = getAttachmentByKey(attachmentKey) ?: return 0
+        if (row.localCachePath != expectedPath) return 0
+        clearAttachmentCache(attachmentKey)
+        return 1
+    }
+
     suspend fun clearAllAttachmentCaches()
     suspend fun refreshItemAttachmentFlags(itemKey: String)
     suspend fun refreshAllItemAttachmentFlags()
@@ -1098,6 +1181,11 @@ internal class RoomAttachmentCacheMetadataStore(
 
     override suspend fun clearAttachmentCache(attachmentKey: String) =
         dao.clearAttachmentCache(attachmentKey)
+
+    override suspend fun clearAttachmentCacheIfPathMatches(
+        attachmentKey: String,
+        expectedPath: String
+    ): Int = dao.clearAttachmentCacheIfPathMatches(attachmentKey, expectedPath)
 
     override suspend fun clearAllAttachmentCaches() = dao.clearAllAttachmentCaches()
 
@@ -1194,10 +1282,12 @@ internal object PdfCacheEvictor {
 
     /**
      * What one eviction pass actually did. [evictedKeys] is the set of tracked attachments whose
-     * cache file was deleted; [clearedMissingKeys] had a DB pointer to a file that no longer
-     * exists and had its pointer reconciled. Both sets must have their in-memory
-     * [DownloadState.Cached] entries invalidated, otherwise a list/detail badge could keep claiming
-     * "已离线" for a file that is gone.
+     * cache file was deleted; [clearedMissingKeys] had its cache pointer reconciled because the
+     * file it named no longer exists — either a row that already pointed at a missing file when
+     * the pass read the rows, or a row that a concurrent commit wrote for an orphan file the pass
+     * deleted just before noticing it. Both sets must have their in-memory
+     * [DownloadState.Cached] entries invalidated, otherwise a list/detail badge could keep
+     * claiming "已离线" for a file that is gone.
      */
     data class EvictionOutcome(
         val evictedCount: Int,
@@ -1331,6 +1421,16 @@ internal object PdfCacheEvictor {
      * orphan it never got to protect. When a pass has to delete, the rows are read once more as
      * well: a download that committed while the pass was reading and scanning is over by then, so
      * the active keys cannot vouch for its file any more, only its row can.
+     *
+     * Orphan deletion repeats that idea per file. After the rows have been read once more into
+     * [committedMeanwhile], every orphan candidate is checked against its own key's latest row
+     * (one primary-key lookup) and the active keys are refreshed only after that read. A live row
+     * whose pointer still canonicalizes to the file protects it; a row that cannot be
+     * canonicalized, or a lookup that fails, cannot prove the file is safe and leaves it alone
+     * too. If the row was written between that check and the delete, the file is gone by then:
+     * the delete is reconciled by reading the row once more and clearing it only while it still
+     * names the deleted path and no new file has appeared there, reporting the key in
+     * [EvictionOutcome.clearedMissingKeys] when the path-conditioned clear affected a row.
      */
     suspend fun evictWithOutcome(
         cacheRootDir: File,
@@ -1446,17 +1546,28 @@ internal object PdfCacheEvictor {
             .toSet()
 
         // Evict unreferenced orphan files first, skipping what sits in a key directory an
-        // operation in flight owns (the file may be its next tracked copy).
+        // operation in flight owns (the file may be its next tracked copy). Each orphan is
+        // rechecked against its own key's latest row right before deletion: a download that
+        // committed while this pass was reading and scanning has already unregistered its
+        // operation, so only its row can still vouch for the file. The active-key snapshot is
+        // refreshed after that read, and a file deleted just before its row appeared is
+        // reconciled below instead of leaving a dangling pointer behind.
         for (orphan in orphanFiles) {
             if (totalBytes <= limitBytes) break
             if (orphan.path in committedMeanwhile) continue
+            val orphanKey = orphan.parentFile?.name ?: continue
+            val read = readRowSafely(metadataStore, orphanKey)
+            if (read !is RowRead.Found) continue
+            if (liveCachePointerOf(read.row).mayReference(orphan.path)) continue
             refreshActiveKeys()
             if (ownedByAnOperation(orphan)) continue
+            if (!orphan.exists() || !orphan.isFile) continue
             val size = orphan.length()
             if (orphan.delete()) {
                 totalBytes = (totalBytes - size).coerceAtLeast(0L)
                 evictedCount++
                 pruneEmptyParentDir(cacheRootDir, orphan.parentFile)
+                reconcileOrphanDeletedWhileReferenced(metadataStore, orphanKey, orphan, clearedMissingKeys)
             }
         }
 
@@ -1490,6 +1601,45 @@ internal object PdfCacheEvictor {
         } finally {
             // A finished pass satisfies the gate; a cancelled/failed one must not look like a scan.
             if (completed) gate.recordScan() else gate.recordFailedScan()
+        }
+    }
+
+    /**
+     * A row that was written for [orphanKey] between its pre-delete recheck and the delete can
+     * still point at the file that was just removed. Clear it only while it still targets that
+     * exact canonical path, the path-conditioned clear reports an affected row, and no new file
+     * has appeared at the same path (a concurrent re-commit would own that file). The key is
+     * reported in [clearedMissingKeys] only when a row was actually cleared, so the caller can
+     * drop its `Cached` state without guessing.
+     *
+     * A failed lookup or an ordinary failure of the conditional clear is contained here: the
+     * next eviction pass or the offline-truth probe reconciles the pointer instead. Cancellation
+     * and `Error` propagate unchanged.
+     */
+    private suspend fun reconcileOrphanDeletedWhileReferenced(
+        metadataStore: AttachmentCacheMetadataStore,
+        orphanKey: String,
+        orphan: File,
+        clearedMissingKeys: MutableSet<String>
+    ) {
+        val read = readRowSafely(metadataStore, orphanKey)
+        if (read !is RowRead.Found) return
+        val row = read.row ?: return
+        val rawPath = row.localCachePath
+        if (row.isDeleted || rawPath.isNullOrBlank()) return
+        if (canonicalPathOrNull(File(rawPath)) != orphan.path) return
+        if (orphan.exists()) return
+        val cleared = try {
+            metadataStore.clearAttachmentCacheIfPathMatches(orphanKey, rawPath)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Error) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (cleared != null && cleared > 0) {
+            clearedMissingKeys.add(orphanKey)
         }
     }
 
@@ -3113,7 +3263,7 @@ class OneDriveFileManager internal constructor(
                     activeAttachmentKeys = { activeOperationKeys().toSet() }
                 )
                 outcome?.let {
-                    invalidateCachedStates(it.evictedKeys)
+                    invalidateCachedStates(it.evictedKeys + it.clearedMissingKeys)
                     if (it.evictedCount > 0 || it.clearedMissingKeys.isNotEmpty()) {
                         invalidateNoteImageState()
                     }
@@ -4561,7 +4711,7 @@ class OneDriveFileManager internal constructor(
                 // Evicted files must not keep a `Cached` badge. The just-downloaded key is
                 // protected and therefore never in `evictedKeys`.
                 outcome?.let {
-                    invalidateCachedStates(it.evictedKeys)
+                    invalidateCachedStates(it.evictedKeys + it.clearedMissingKeys)
                     if (it.evictedCount > 0 || it.clearedMissingKeys.isNotEmpty()) {
                         invalidateNoteImageState()
                     }
