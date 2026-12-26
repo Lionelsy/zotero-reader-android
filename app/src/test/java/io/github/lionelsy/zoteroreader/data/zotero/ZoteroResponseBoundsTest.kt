@@ -1734,7 +1734,7 @@ class ZoteroResponseBoundsTest {
         repo: ZoteroSyncRepository,
         failWhen: (String) -> Throwable?
     ) {
-        repo.itemsBatchParser = { reader, _ ->
+        repo.itemsBatchParser = { reader, _, _ ->
             val text = reader.readText()
             failWhen(text)?.let { throw it }
             ZoteroJsonParser.parseItemsBatch(text)
@@ -1742,7 +1742,7 @@ class ZoteroResponseBoundsTest {
     }
 
     private fun resetBoundsParser(repo: ZoteroSyncRepository) {
-        repo.itemsBatchParser = { reader, limits ->
+        repo.itemsBatchParser = { reader, limits, _ ->
             ZoteroJsonParser.parseItemsBatchStreaming(reader, limits)
         }
     }
@@ -2775,7 +2775,7 @@ class ZoteroResponseBoundsTest {
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             val repo = harness.newRepository()
-            repo.itemsBatchParser = { reader, _ ->
+            repo.itemsBatchParser = { reader, _, _ ->
                 val text = reader.readText()
                 entered.countDown()
                 release.await(5, TimeUnit.SECONDS)

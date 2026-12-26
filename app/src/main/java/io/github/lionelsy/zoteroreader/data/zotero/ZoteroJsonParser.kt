@@ -49,6 +49,12 @@ object ZoteroJsonParser {
     internal const val MAX_STORED_NOTE_HTML_CHARS = 1_000_000
     private const val MIN_INLINE_BASE64_STRIP_LENGTH = 64
     private const val MAX_DATA_URI_HEADER_CHARS = 96
+    private const val DATA_PREFIX_LENGTH = 5
+    private const val BASE64_MARKER_LENGTH = 8
+    private const val DATA_PREFIX = "data:"
+    private const val BASE64_MARKER = ";base64,"
+    /** Input-access interval between cooperative cancellation checkpoints (access-step driven). */
+    internal const val SCAN_CHECKPOINT_INTERVAL_CHARS = 8192
     // Language-neutral markers: the reader localizes them when displaying the note, so a stored
     // row never freezes the current UI language into its content.
     internal const val OVERSIZED_BASE64_NOTICE_HTML =
@@ -61,18 +67,6 @@ object ZoteroJsonParser {
     private val CITATION_KEY_EXTRA_REGEX = Regex("""(?i)^citation\s*key\s*:\s*(.+)$""")
     private val DOI_EXTRA_REGEX = Regex("""(?i)^doi\s*:\s*(.+)$""")
 
-    private val SCRIPT_STYLE_COMMENT_REGEX = Regex(
-        """(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<!--.*?-->"""
-    )
-    private val BR_OR_HR_REGEX = Regex("""(?i)<(?:br|hr)\s*/?>""")
-    private val BLOCK_OPEN_REGEX = Regex(
-        """(?i)<(?:p|div|h[1-6]|li|tr|blockquote|pre|section|article|header|footer|ul|ol|table)\b[^>]*>"""
-    )
-    private val BLOCK_CLOSE_REGEX = Regex(
-        """(?i)</(?:p|div|h[1-6]|li|tr|blockquote|pre|section|article|header|footer|ul|ol|table)>"""
-    )
-    private val TABLE_CELL_CLOSE_REGEX = Regex("""(?i)</(?:td|th)>""")
-    private val ANY_HTML_TAG_REGEX = Regex("""<[^>]+>""")
     private val HTML_ENTITY_REGEX = Regex("""&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z][a-zA-Z0-9]*));""")
     private val HORIZONTAL_WHITESPACE_REGEX = Regex("""[ \t\u00A0\u200B\uFEFF]+""")
 
@@ -286,7 +280,8 @@ object ZoteroJsonParser {
     /**
      * Same as [parseItemsBatch], with the inline-base64 stripper a note's HTML goes through passed
      * in. Production uses [stripInlineBase64DataUris]; a test can pass a counting wrapper to prove
-     * each note is scanned once.
+     * each note is scanned once. All `stripInlineBase64` lambdas passed through `parseItemsBatch`/
+     * `BatchAccumulator` must let `CancellationException` and `Error` through unchanged.
      */
     internal fun parseItemsBatch(
         jsonString: String,
@@ -301,15 +296,39 @@ object ZoteroJsonParser {
         jsonString: String,
         stripInlineBase64: (String) -> String = { ZoteroJsonParser.stripInlineBase64DataUris(it) },
         seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams()
+    ): ParsedItemsBatch =
+        parseItemsBatch(jsonString, stripInlineBase64, seams, checkCancelled = {})
+
+    /**
+     * Same as the three-argument overload, with the cooperative cancellation hook invoked at the
+     * documented checkpoints (start, before and after the whole-tree parse, and per element/note
+     * in [BatchAccumulator] and [parseNote]).
+     *
+     * @param checkCancelled Cooperative cancellation hook invoked at the documented checkpoints. It
+     * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
+     * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
+     * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
+     * path. Throwing any other exception escapes record-level isolation and is not treated as a
+     * record parse failure. The one-, two- and three-argument overloads delegate here with an
+     * empty hook, keeping non-coroutine callers source compatible.
+     */
+    internal fun parseItemsBatch(
+        jsonString: String,
+        stripInlineBase64: (String) -> String,
+        seams: ZoteroItemRecordSeams,
+        checkCancelled: () -> Unit
     ): ParsedItemsBatch {
+        checkCancelled()
         if (jsonString.isBlank()) return ParsedItemsBatch()
+        checkCancelled()
         val root = json.parseToJsonElement(jsonString)
+        checkCancelled()
         val elements: List<JsonElement> = when (root) {
             is JsonArray -> root
             is JsonObject -> listOf(root)
             else -> emptyList()
         }
-        val accumulator = BatchAccumulator(stripInlineBase64, seams)
+        val accumulator = BatchAccumulator(stripInlineBase64, seams, checkCancelled)
         for (element in elements) accumulator.addElement(element)
         return accumulator.build()
     }
@@ -320,18 +339,40 @@ object ZoteroJsonParser {
      * Bodies of at most `limits.fullBufferThresholdChars` characters are delegated to the legacy
      * whole-tree parser (stats are all zero on that path); larger bodies are scanned element by
      * element with bounded per-element text and node budgets.
+     *
+     * @param checkCancelled Cooperative cancellation hook invoked at the documented checkpoints. It
+     * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
+     * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
+     * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
+     * path. Throwing any other exception escapes record-level isolation and is not treated as a
+     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
      */
     internal fun parseItemsBatchStreaming(
         reader: Reader,
         limits: StreamParseLimits = StreamParseLimits(),
-        seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams()
-    ): ParsedItemsBatch = parseItemsBatchStreamingWithStats(reader, limits, seams).batch
+        seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams(),
+        checkCancelled: () -> Unit = {}
+    ): ParsedItemsBatch =
+        parseItemsBatchStreamingWithStats(reader, limits, seams, checkCancelled).batch
 
+    /**
+     * Streaming entry point that also reports [StreamParseStats]. It owns the single entry
+     * checkpoint of the streaming path ([parseItemsBatchStreaming] only delegates).
+     *
+     * @param checkCancelled Cooperative cancellation hook invoked at the documented checkpoints. It
+     * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
+     * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
+     * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
+     * path. Throwing any other exception escapes record-level isolation and is not treated as a
+     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     */
     internal fun parseItemsBatchStreamingWithStats(
         reader: Reader,
         limits: StreamParseLimits,
-        seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams()
+        seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams(),
+        checkCancelled: () -> Unit = {}
     ): StreamingParseOutcome {
+        checkCancelled()
         require(limits.fullBufferThresholdChars >= 0) { "fullBufferThresholdChars must be >= 0" }
         val threshold = limits.fullBufferThresholdChars
         val source: CharSource
@@ -340,6 +381,7 @@ object ZoteroJsonParser {
             val chunk = CharArray(8192)
             var eof = false
             while (prefix.length <= threshold) {
+                checkCancelled()
                 val want = minOf(
                     chunk.size.toLong(),
                     threshold.toLong() + 1L - prefix.length.toLong()
@@ -353,7 +395,12 @@ object ZoteroJsonParser {
             }
             if (eof && prefix.length <= threshold) {
                 return StreamingParseOutcome(
-                    parseItemsBatch(prefix.toString(), ::stripInlineBase64DataUris, seams),
+                    parseItemsBatch(
+                        prefix.toString(),
+                        ::stripInlineBase64DataUris,
+                        seams,
+                        checkCancelled
+                    ),
                     StreamParseStats()
                 )
             }
@@ -361,10 +408,14 @@ object ZoteroJsonParser {
         } else {
             source = ReplayCharSource("", reader)
         }
-        val accumulator = BatchAccumulator(::stripInlineBase64DataUris, seams)
-        val scanner = ZoteroItemsBatchScanner(source, limits) { element, streamedNote ->
-            accumulator.addElement(element, streamedNote)
-        }
+        val strip = { html: String -> stripInlineBase64DataUrisCore(html, checkCancelled) ?: html }
+        val accumulator = BatchAccumulator(strip, seams, checkCancelled)
+        val scanner = ZoteroItemsBatchScanner(
+            source,
+            limits,
+            onElement = { element, streamedNote -> accumulator.addElement(element, streamedNote) },
+            checkCancelled = checkCancelled
+        )
         val stats = scanner.scan()
         return StreamingParseOutcome(accumulator.build(), stats)
     }
@@ -515,13 +566,23 @@ object ZoteroJsonParser {
         )
     }
 
+    /**
+     * @param checkCancelled Cooperative cancellation hook invoked at the documented checkpoints. It
+     * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
+     * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
+     * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
+     * path. Throwing any other exception escapes record-level isolation and is not treated as a
+     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     */
     internal fun parseNote(
         key: String,
         version: Long,
         data: JsonObject,
         stripInlineBase64: (String) -> String,
-        streamedNote: StreamedNoteContent? = null
+        streamedNote: StreamedNoteContent? = null,
+        checkCancelled: () -> Unit = {}
     ): NoteEntity {
+        checkCancelled()
         val parentItemKey = parseParentKey(data["parentItem"])
         val dateAdded = data.optString("dateAdded")
         val dateModified = data.optString("dateModified").ifEmpty { dateAdded }
@@ -543,10 +604,11 @@ object ZoteroJsonParser {
         }
         // Branch B: identical to the legacy whole-string implementation.
         val rawHtml = data.optRawString("note")
+        checkCancelled()
         // Strip inline base64 once per note: the stripped HTML feeds plainText and, for an
         // oversized raw note, the stored HTML as well (previously a huge note was scanned twice).
         val strippedHtml = stripInlineBase64(rawHtml)
-        val plainText = plainTextOfNoteHtml(strippedHtml)
+        val plainText = plainTextOfNoteHtml(strippedHtml, checkCancelled)
         val title = extractNoteTitle(plainText)
         val htmlContent = sanitizeStoredNoteHtml(rawHtml, strippedHtml)
 
@@ -669,30 +731,35 @@ object ZoteroJsonParser {
      * Converts Zotero HTML note markup into clean, readable multi-line plain text
      * suitable for FTS4 indexing and note previews.
      *
-     * Strips inline `data:...;base64,...` blobs in linear O(n) time before applying
-     * HTML-tag regexes and bounds the result to [MAX_NOTE_PLAIN_TEXT_CHARS] to avoid
-     * OOM and CursorWindow overflow on multi-megabyte notes.
+     * Scans at most [MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS] UTF-16 code units in one linear pass with a
+     * single-pass HTML scanner (no backtracking regex): closed script/style elements, comments and
+     * declarations are skipped; unclosed script/style/comments are skipped to the scan end; an
+     * unclosed tag (or unterminated quote) keeps the remainder as literal text; a bare `<` stays
+     * literal; `<br>`/`<hr>`, block open/close tags become newlines and `</td>`/`</th>` a space.
+     * Entities are decoded once after tag removal. The result is truncated on a code-point boundary
+     * to [MAX_NOTE_PLAIN_TEXT_UTF8_BYTES] (200,000) UTF-8 bytes to bound SQLite CursorWindow rows.
      */
     fun htmlToPlainText(html: String): String =
         plainTextOfNoteHtml(stripInlineBase64DataUris(html))
 
-    /** [htmlToPlainText] for HTML whose inline base64 was already stripped. */
-    internal fun plainTextOfNoteHtml(strippedHtml: String): String {
-        if (strippedHtml.isBlank()) return ""
-
-        val withoutBase64 = strippedHtml
-        val scanInput = if (withoutBase64.length > MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS) {
-            withoutBase64.substring(0, MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS)
-        } else {
-            withoutBase64
-        }
-
-        var text = SCRIPT_STYLE_COMMENT_REGEX.replace(scanInput, "")
-        text = BR_OR_HR_REGEX.replace(text, "\n")
-        text = TABLE_CELL_CLOSE_REGEX.replace(text, " ")
-        text = BLOCK_CLOSE_REGEX.replace(text, "\n")
-        text = BLOCK_OPEN_REGEX.replace(text, "\n")
-        text = ANY_HTML_TAG_REGEX.replace(text, "")
+    /**
+     * [htmlToPlainText] for HTML whose inline base64 was already stripped.
+     *
+     * @param checkCancelled Cooperative cancellation hook invoked at the documented checkpoints. It
+     * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
+     * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
+     * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
+     * path. Throwing any other exception escapes record-level isolation and is not treated as a
+     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     */
+    internal fun plainTextOfNoteHtml(
+        strippedHtml: CharSequence,
+        checkCancelled: () -> Unit = {}
+    ): String {
+        checkCancelled()
+        val end = minOf(strippedHtml.length, MAX_HTML_SCAN_FOR_PLAIN_TEXT_CHARS)
+        val scanner = NoteHtmlPlainTextScanner(strippedHtml, end, checkCancelled)
+        var text = scanner.scan()
         text = decodeHtmlEntities(text)
         text = text.replace("\r\n", "\n").replace('\r', '\n')
 
@@ -756,48 +823,118 @@ object ZoteroJsonParser {
     }
 
     /**
-     * Linear-time O(n) scanner that strips inline `data:<mime>;base64,<payload>` URIs
-     * (when payload length >= 64 chars) without regex backtracking on multi-megabyte inputs.
+     * Bounded linear scanner that strips inline `data:<mime>;base64,<payload>` URIs (payload length
+     * >= 64 chars, marker start strictly before searchFrom + [MAX_DATA_URI_HEADER_CHARS]) with no
+     * regex and no unbounded backward search. Returns the original [input] reference when nothing was
+     * stripped; otherwise a new String. [stripInlineBase64DataUrisCore] is the single CharSequence
+     * implementation (length/charAt only) used by tests and streaming callers.
      */
-    internal fun stripInlineBase64DataUris(input: String): String {
-        if (input.length < MIN_INLINE_BASE64_STRIP_LENGTH + 13) return input
-        val firstHit = input.indexOf("data:", ignoreCase = true)
-        if (firstHit < 0) return input
+    internal fun stripInlineBase64DataUris(input: String): String =
+        stripInlineBase64DataUrisCore(input) ?: input
 
-        val out = StringBuilder(minOf(input.length, 65_536))
+    /**
+     * Single CharSequence implementation of [stripInlineBase64DataUris]; returns null when nothing
+     * was stripped (the String wrapper then returns the original reference). Reads only via
+     * `length`/`input[index]` (no `toString`/`subSequence` on the input) and calls [checkCancelled]
+     * once at entry and after every [SCAN_CHECKPOINT_INTERVAL_CHARS] character reads; the output is
+     * built only with `StringBuilder.append(Char)`.
+     *
+     * @param checkCancelled Cooperative cancellation hook invoked at the documented checkpoints. It
+     * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
+     * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
+     * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
+     * path. Throwing any other exception escapes record-level isolation and is not treated as a
+     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     */
+    internal fun stripInlineBase64DataUrisCore(
+        input: CharSequence,
+        checkCancelled: () -> Unit = {}
+    ): String? {
+        checkCancelled()
+        val len = input.length
+        if (len < MIN_INLINE_BASE64_STRIP_LENGTH + 13) return null
+
+        var steps = 0
+        val out = StringBuilder(minOf(len, 65_536))
+        // The only input read entry point: read first, then count the step, so a checkpoint at
+        // steps % SCAN_CHECKPOINT_INTERVAL_CHARS == 0 observes cs.gets == steps. For any normal
+        // completion: calls == 1 + cs.gets / 8192 and the k-th callback (k >= 2) sees
+        // cs.gets == (k - 1) * 8192; adjacent callbacks are exactly 8192 accesses apart.
+        fun readAt(index: Int): Char {
+            val ch = input[index]
+            steps++
+            if (steps % SCAN_CHECKPOINT_INTERVAL_CHARS == 0) checkCancelled()
+            return ch
+        }
+        fun findDataPrefix(from: Int): Int {
+            if (from < 0) return -1
+            val lastStart = len - DATA_PREFIX_LENGTH
+            var p = from
+            while (p <= lastStart) {
+                var matched = 0
+                while (matched < DATA_PREFIX_LENGTH) {
+                    val ch = readAt(p + matched)
+                    if (!ch.equals(DATA_PREFIX[matched], ignoreCase = true)) break
+                    matched++
+                }
+                if (matched == DATA_PREFIX_LENGTH) return p
+                p++
+            }
+            return -1
+        }
+        fun matchBase64MarkerAt(start: Int): Boolean {
+            if (start + BASE64_MARKER_LENGTH > len) return false
+            for (k in 0 until BASE64_MARKER_LENGTH) {
+                val ch = readAt(start + k)
+                if (!ch.equals(BASE64_MARKER[k], ignoreCase = true)) return false
+            }
+            return true
+        }
+        fun appendInputRange(from: Int, to: Int) {
+            var k = from
+            while (k < to) {
+                out.append(readAt(k))
+                k++
+            }
+        }
+
+        val firstHit = findDataPrefix(0)
+        if (firstHit < 0) return null
+
         var cursor = 0
         var searchFrom = firstHit
-        val len = input.length
-
         while (searchFrom >= 0 && searchFrom < len) {
             val headerEndLimit = minOf(len, searchFrom + MAX_DATA_URI_HEADER_CHARS)
-            val base64Marker = input.indexOf(";base64,", startIndex = searchFrom + 5, ignoreCase = true)
-            if (base64Marker < 0 || base64Marker >= headerEndLimit ||
-                hasDataUriHeaderBreak(input, searchFrom + 5, base64Marker)
-            ) {
-                searchFrom = input.indexOf("data:", startIndex = searchFrom + 5, ignoreCase = true)
+            var base64Marker = -1
+            var p = searchFrom + DATA_PREFIX_LENGTH
+            while (p < headerEndLimit) {
+                val c = readAt(p)
+                if (isDataUriHeaderBreakChar(c)) break
+                if (c == ';' && matchBase64MarkerAt(p)) {
+                    base64Marker = p
+                    break
+                }
+                p++
+            }
+            if (base64Marker < 0) {
+                searchFrom = findDataPrefix(searchFrom + DATA_PREFIX_LENGTH)
                 continue
             }
-
-            val payloadStart = base64Marker + 8
+            val payloadStart = base64Marker + BASE64_MARKER_LENGTH
             var payloadEnd = payloadStart
-            while (payloadEnd < len && isBase64PayloadChar(input[payloadEnd])) {
+            while (payloadEnd < len) {
+                val ch = readAt(payloadEnd)
+                if (!isBase64PayloadChar(ch)) break
                 payloadEnd++
             }
-            val payloadLength = payloadEnd - payloadStart
-            if (payloadLength >= MIN_INLINE_BASE64_STRIP_LENGTH) {
-                out.append(input, cursor, searchFrom)
+            if (payloadEnd - payloadStart >= MIN_INLINE_BASE64_STRIP_LENGTH) {
+                appendInputRange(cursor, searchFrom)
                 cursor = payloadEnd
-                searchFrom = input.indexOf("data:", startIndex = payloadEnd, ignoreCase = true)
-            } else {
-                searchFrom = input.indexOf("data:", startIndex = payloadEnd, ignoreCase = true)
             }
+            searchFrom = findDataPrefix(payloadEnd)
         }
-
-        if (cursor == 0) return input
-        if (cursor < len) {
-            out.append(input, cursor, len)
-        }
+        if (cursor == 0) return null
+        if (cursor < len) appendInputRange(cursor, len)
         return out.toString()
     }
 
@@ -1050,10 +1187,21 @@ internal class ZoteroItemRecordSeams(
  * Accumulates one batch from decoded elements (whole-tree and streaming paths share this state
  * machine). Every legacy catching block here uses [runCatchingRecord] so OOM, cancellation and
  * both size-bound exceptions propagate instead of turning into silent parse failures.
+ *
+ * All `stripInlineBase64` lambdas passed through `parseItemsBatch`/`BatchAccumulator` must let
+ * `CancellationException` and `Error` through unchanged.
+ *
+ * @param checkCancelled Cooperative cancellation hook invoked at the documented checkpoints. It
+ * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
+ * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
+ * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
+ * path. Throwing any other exception escapes record-level isolation and is not treated as a
+ * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
  */
 internal class BatchAccumulator(
     private val stripInlineBase64: (String) -> String,
-    private val seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams()
+    private val seams: ZoteroItemRecordSeams = ZoteroItemRecordSeams(),
+    private val checkCancelled: () -> Unit = {}
 ) {
     private val items = mutableListOf<ItemEntity>()
     private val itemKeysForRelations = LinkedHashSet<String>()
@@ -1078,6 +1226,7 @@ internal class BatchAccumulator(
     }
 
     fun addElement(element: JsonElement, streamedNote: StreamedNoteContent? = null) {
+        checkCancelled()
         rawCount++
         val envelope = runCatchingRecord { seams.decodeEnvelope(element) }
         // Fall back to the raw object so a partially malformed `data` block still yields
@@ -1130,7 +1279,7 @@ internal class BatchAccumulator(
             }
             "note" -> {
                 val parsed = runCatchingRecord {
-                    ZoteroJsonParser.parseNote(key, version, data, stripInlineBase64, streamedNote)
+                    ZoteroJsonParser.parseNote(key, version, data, stripInlineBase64, streamedNote, checkCancelled)
                 }
                 if (parsed != null) notes.add(parsed) else markParseFailure(key, version)
             }
@@ -1172,14 +1321,14 @@ internal class BatchAccumulator(
 }
 
 /**
- * Isolation helper: fatal and size-bound failures are rethrown unchanged so callers can cancel,
- * split the range, or route OutOfMemoryError to the existing sync error path; any other throwable
- * yields null so the record is reported as a parse failure.
+ * Isolation helper: fatal (`Error`, `CancellationException`) and size-bound failures are rethrown
+ * unchanged so callers can cancel, split the range, or route OutOfMemoryError to the existing sync
+ * error path; any other throwable yields null so the record is reported as a parse failure.
  */
 internal inline fun <T> runCatchingRecord(block: () -> T): T? =
     try {
         block()
-    } catch (e: OutOfMemoryError) {
+    } catch (e: Error) {
         throw e
     } catch (e: CancellationException) {
         throw e
@@ -1190,3 +1339,280 @@ internal inline fun <T> runCatchingRecord(block: () -> T): T? =
     } catch (t: Throwable) {
         null
     }
+
+private enum class TagReplacement { NONE, NEWLINE, SPACE }
+
+/**
+ * Single-pass linear scanner behind [ZoteroJsonParser.plainTextOfNoteHtml].
+ *
+ * Every input read goes through [readAt], which reads the character first, then counts the step
+ * and calls the cooperative cancellation hook once per
+ * [ZoteroJsonParser.SCAN_CHECKPOINT_INTERVAL_CHARS] steps; look-ahead, classification, whitespace
+ * and literal re-reads all go through it, so the checkpoint formula is exact.
+ */
+private class NoteHtmlPlainTextScanner(
+    private val input: CharSequence,
+    private val end: Int,
+    private val checkCancelled: () -> Unit
+) {
+    private val out = StringBuilder(minOf(end, 65_536))
+    private var i = 0
+    private var steps = 0
+
+    /**
+     * The only input read entry point (access-step-driven checkpoints): read first, then count
+     * the step, matching CountingCharSequence.get's gets++ order; once every
+     * [ZoteroJsonParser.SCAN_CHECKPOINT_INTERVAL_CHARS] steps call [checkCancelled]. All
+     * look-ahead/classification/whitespace/literal re-reads must go through this function or the
+     * exact `calls == 1 + cs.gets / 8192` formula breaks.
+     */
+    private fun readAt(index: Int): Char {
+        val ch = input[index]
+        steps++
+        if (steps % ZoteroJsonParser.SCAN_CHECKPOINT_INTERVAL_CHARS == 0) checkCancelled()
+        return ch
+    }
+
+    fun scan(): String {
+        while (i < end) {
+            val ch = readAt(i)
+            if (ch != '<') {
+                out.append(ch)
+                i++
+                continue
+            }
+            scanMarkup()
+        }
+        return out.toString()
+    }
+
+    private fun scanMarkup() {
+        if (i + 1 >= end) {
+            out.append('<')
+            i++
+            return
+        }
+        when (val c1 = readAt(i + 1)) {
+            '!' -> {
+                if (i + 3 < end && readAt(i + 2) == '-' && readAt(i + 3) == '-') {
+                    i = skipComment(i)
+                } else {
+                    val gt = findFirstGt(start = i + 2, quoteAware = false)
+                    if (gt < 0) appendLiteralToEnd(i) else i = gt + 1
+                }
+            }
+            '?' -> {
+                val gt = findFirstGt(start = i + 2, quoteAware = false)
+                if (gt < 0) appendLiteralToEnd(i) else i = gt + 1
+            }
+            '/' -> {
+                if (i + 2 < end && isAsciiLetter(readAt(i + 2))) {
+                    val gt = findFirstGt(start = i + 1, quoteAware = true)
+                    if (gt < 0) {
+                        appendLiteralToEnd(i)
+                    } else {
+                        when (classifyEndTag(i, gt)) {
+                            TagReplacement.NEWLINE -> out.append('\n')
+                            TagReplacement.SPACE -> out.append(' ')
+                            TagReplacement.NONE -> Unit
+                        }
+                        i = gt + 1
+                    }
+                } else {
+                    out.append('<')
+                    i++
+                }
+            }
+            else -> {
+                if (isAsciiLetter(c1)) {
+                    val rawName = rawTextElementNameAt(i)
+                    val gt = findFirstGt(start = i + 1, quoteAware = true)
+                    if (gt < 0) {
+                        appendLiteralToEnd(i)
+                    } else if (rawName != null) {
+                        val closeAfter = findRawTextClose(start = gt + 1, name = rawName)
+                        i = if (closeAfter < 0) end else closeAfter
+                    } else {
+                        when (classifyStartTag(i, gt)) {
+                            TagReplacement.NEWLINE -> out.append('\n')
+                            TagReplacement.SPACE -> out.append(' ')
+                            TagReplacement.NONE -> Unit
+                        }
+                        i = gt + 1
+                    }
+                } else {
+                    out.append('<')
+                    i++
+                }
+            }
+        }
+    }
+
+    /** quoteAware=false: first '>' (declarations); true: '>' inside matched quotes does not close. */
+    private fun findFirstGt(start: Int, quoteAware: Boolean): Int {
+        var p = start
+        var quote = '\u0000'
+        while (p < end) {
+            val c = readAt(p)
+            if (!quoteAware) {
+                if (c == '>') return p
+            } else if (quote != '\u0000') {
+                if (c == quote) quote = '\u0000'
+            } else if (c == '\'' || c == '"') {
+                quote = c
+            } else if (c == '>') {
+                return p
+            }
+            p++
+        }
+        return -1
+    }
+
+    /** `<!-->` and `<!--->` close immediately; otherwise look for `-->` or `--!>`; else skip to end. */
+    private fun skipComment(start: Int): Int {
+        var p = start + 4
+        if (p < end) {
+            if (readAt(p) == '>') return p + 1
+            if (readAt(p) == '-' && p + 1 < end && readAt(p + 1) == '>') {
+                return p + 2
+            }
+        }
+        while (p < end) {
+            if (readAt(p) == '-' && p + 1 < end && readAt(p + 1) == '-') {
+                val c2 = if (p + 2 < end) readAt(p + 2) else '\u0000'
+                if (c2 == '>') return p + 3
+                if (c2 == '!' && p + 3 < end && readAt(p + 3) == '>') return p + 4
+            }
+            p++
+        }
+        return end
+    }
+
+    /** Raw-text elements are only script/style; the character after the name must be '>', '/' or Java whitespace. */
+    private fun rawTextElementNameAt(start: Int): String? {
+        for (name in RAW_TEXT_ELEMENT_NAMES) {
+            val boundary = start + 1 + name.length
+            if (boundary < end &&
+                matchesAsciiIgnoreCase(start + 1, name) &&
+                isRawTextNameBoundary(readAt(boundary))
+            ) return name
+        }
+        return null
+    }
+
+    /** Finds `</name` + Java whitespace* + `>`; returns the index after '>' or -1 when unclosed. */
+    private fun findRawTextClose(start: Int, name: String): Int {
+        var p = start
+        while (p < end) {
+            if (readAt(p) == '<' && p + 1 < end && readAt(p + 1) == '/') {
+                val nameStart = p + 2
+                if (matchesAsciiIgnoreCase(nameStart, name)) {
+                    var q = nameStart + name.length
+                    while (q < end && isJavaRegexSpace(readAt(q))) q++
+                    if (q < end && readAt(q) == '>') return q + 1
+                }
+            }
+            p++
+        }
+        return -1
+    }
+
+    /** Literal branch for an unclosed tag/declaration: emit [start, end) as literal text and stop scanning. */
+    private fun appendLiteralToEnd(start: Int) {
+        var p = start
+        while (p < end) {
+            out.append(readAt(p))
+            p++
+        }
+        i = end
+    }
+
+    /** Priority: br/hr shape -> newline; block open -> newline; anything else -> nothing. */
+    private fun classifyStartTag(start: Int, gt: Int): TagReplacement = when {
+        isBrOrHrShape(start, gt) -> TagReplacement.NEWLINE
+        isBlockOpenTag(start, gt) -> TagReplacement.NEWLINE
+        else -> TagReplacement.NONE
+    }
+
+    /** Exact block close -> newline; exact `</td>`/`</th>` -> space; anything else -> nothing. */
+    private fun classifyEndTag(start: Int, gt: Int): TagReplacement {
+        val nameStart = start + 2
+        if (nameStart >= gt) return TagReplacement.NONE
+        val first = asciiLower(readAt(nameStart))
+        for (keyword in blockKeywordsFor(first)) {
+            if (matchesExactKeyword(nameStart, gt, keyword)) return TagReplacement.NEWLINE
+        }
+        if (gt == nameStart + 2 && first == 't') {
+            val second = asciiLower(readAt(nameStart + 1))
+            if (second == 'd' || second == 'h') return TagReplacement.SPACE
+        }
+        return TagReplacement.NONE
+    }
+
+    /** ASCII-only case-insensitive compare; every character read goes through [readAt]. */
+    private fun matchesAsciiIgnoreCase(start: Int, keyword: String, limit: Int = end): Boolean {
+        if (start + keyword.length > limit) return false
+        for (k in keyword.indices) if (asciiLower(readAt(start + k)) != keyword[k]) return false
+        return true
+    }
+
+    private fun matchesExactKeyword(nameStart: Int, gt: Int, keyword: String): Boolean {
+        if (nameStart + keyword.length != gt) return false
+        for (k in keyword.indices) if (asciiLower(readAt(nameStart + k)) != keyword[k]) return false
+        return true
+    }
+
+    // D6 `\b` replication: boundary = start + 1 + keyword.length; the keyword must end at or
+    // before '>', and a following character (before '>') must not be an ASCII word char.
+    private fun isBlockOpenTag(start: Int, gt: Int): Boolean {
+        val first = asciiLower(readAt(start + 1))
+        for (keyword in blockKeywordsFor(first)) {
+            val boundary = start + 1 + keyword.length
+            if (boundary > gt) continue
+            if (!matchesAsciiIgnoreCase(start + 1, keyword, limit = gt)) continue
+            if (boundary == gt || !isAsciiWordChar(readAt(boundary))) return true
+        }
+        return false
+    }
+
+    // Equivalent to the legacy `(?i)<(?:br|hr)\s*/?>` shape (case-insensitive).
+    private fun isBrOrHrShape(start: Int, gt: Int): Boolean {
+        val first = asciiLower(readAt(start + 1))
+        val second = asciiLower(readAt(start + 2))
+        val isBr = first == 'b' && second == 'r'
+        val isHr = first == 'h' && second == 'r'
+        if (!isBr && !isHr) return false
+        var p = start + 3
+        while (p < gt && isJavaRegexSpace(readAt(p))) p++
+        if (p < gt && readAt(p) == '/') p++
+        return p == gt
+    }
+}
+
+private fun isAsciiLetter(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z'
+private fun isAsciiWordChar(c: Char): Boolean = isAsciiLetter(c) || c in '0'..'9' || c == '_'
+private fun asciiLower(c: Char): Char = if (c in 'A'..'Z') (c + 32) else c
+
+/** Java regex `\s` set: space, \t, \n, \r, U+000B, \f; excludes Unicode whitespace such as NBSP. */
+private fun isJavaRegexSpace(c: Char): Boolean =
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u000B' || c == '\u000C'
+
+private fun isRawTextNameBoundary(c: Char): Boolean = c == '>' || c == '/' || isJavaRegexSpace(c)
+
+private fun blockKeywordsFor(first: Char): Array<String> = when (first) {
+    'p' -> arrayOf("pre", "p")
+    'd' -> arrayOf("div")
+    'h' -> arrayOf("header", "h1", "h2", "h3", "h4", "h5", "h6")
+    'l' -> arrayOf("li")
+    't' -> arrayOf("table", "tr")
+    'b' -> arrayOf("blockquote")
+    's' -> arrayOf("section")
+    'a' -> arrayOf("article")
+    'f' -> arrayOf("footer")
+    'u' -> arrayOf("ul")
+    'o' -> arrayOf("ol")
+    else -> EMPTY_KEYWORDS
+}
+
+private val RAW_TEXT_ELEMENT_NAMES = arrayOf("script", "style")
+private val EMPTY_KEYWORDS = emptyArray<String>()

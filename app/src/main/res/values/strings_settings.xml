@@ -315,6 +315,7 @@
     <string name="settings_backup_decrypt_and_import">解密并导入</string>
     <string name="settings_backup_cancel">取消</string>
     <string name="settings_file_picker_unavailable">未找到可用的系统文件选择器</string>
+    <string name="settings_backup_export_interrupted">备份导出已中断，请重新输入密码并导出</string>
 
     <string name="settings_account_switch_cancel">取消</string>
 

@@ -1794,6 +1794,8 @@ class MainViewModel(
 
     private val _selectedItemKey: MutableStateFlow<String?> get() = pointers.selectedItemKey
     val selectedItemKey: StateFlow<String?> = pointers.selectedItemKey.asStateFlow()
+    /** Monotonic library-reset signal for bounded detail saved-state clean-up (P2-10). */
+    val libraryResetGeneration: StateFlow<Long> = pointers.resetGeneration
     val selectionMode: StateFlow<Boolean> = pointers.listSelection.selectionMode
     val selectedItemKeys: StateFlow<Set<String>> = pointers.listSelection.selectedItemKeys
 

@@ -4363,6 +4363,25 @@ private fun ConfigBackupDialogHost(
         val pass = pendingExportPassphrase
         val withProgress = exportChoice.consumePending()
         pendingExportPassphrase = null
+        when (backupExportPickerAction(hasUri = uri != null, hasPassphrase = pass != null)) {
+            BackupExportPickerAction.Ignore -> {
+                pass?.fill('\u0000')
+                return@rememberLauncherForActivityResult
+            }
+            BackupExportPickerAction.CleanupInterrupted -> {
+                val targetUri = uri
+                if (targetUri != null) {
+                    handleInterruptedBackupExport(
+                        runAction = runAction,
+                        onFeedback = { onFeedback(strings[R.string.settings_backup_export_interrupted]) },
+                        deleteDocument = { deleteCreatedEmptyBackupDocument(context, targetUri) }
+                    )
+                }
+                return@rememberLauncherForActivityResult
+            }
+            BackupExportPickerAction.Export -> Unit
+        }
+        // Export 分支保证 uri 与 pass 均非空；保留原守卫给出编译期非空并防御意外状态。
         if (uri == null || pass == null) {
             pass?.fill('\u0000')
             return@rememberLauncherForActivityResult

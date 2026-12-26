@@ -456,7 +456,7 @@ class ZoteroSyncBatchResilienceTest {
     }
 
     private fun installParser(repo: ZoteroSyncRepository, failWhen: (String) -> Throwable?) {
-        repo.itemsBatchParser = { reader, _ ->
+        repo.itemsBatchParser = { reader, _, _ ->
             val text = reader.readText()
             failWhen(text)?.let { throw it }
             ZoteroJsonParser.parseItemsBatch(text)
@@ -464,7 +464,7 @@ class ZoteroSyncBatchResilienceTest {
     }
 
     private fun resetParser(repo: ZoteroSyncRepository) {
-        repo.itemsBatchParser = { reader, limits ->
+        repo.itemsBatchParser = { reader, limits, _ ->
             ZoteroJsonParser.parseItemsBatchStreaming(reader, limits)
         }
     }

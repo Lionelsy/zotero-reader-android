@@ -1,13 +1,16 @@
 package io.github.lionelsy.zoteroreader.ui.settings
 
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.system.Os
 import android.system.OsConstants
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupDocumentIo
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupExistingContent
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupTargetUntouchedException
+import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -92,5 +95,64 @@ internal fun writeBackupDescriptor(descriptor: ParcelFileDescriptor, bytes: Byte
         if (OsConstants.S_ISREG(mode.toInt())) {
             fileDescriptor.sync()
         }
+    }
+}
+
+/**
+ * Thin Android adapter around [deleteCreatedEmptyBackupDocumentCore]: maps platform calls
+ * (`DocumentsContract.isDocumentUri`, a metadata query returning [BackupDocumentMetadata], and
+ * `DocumentsContract.deleteDocument`) to the pure-JVM core, which owns every decision/exception
+ * rule. Blocking: call only on an IO dispatcher (e.g. inside `withContext(Dispatchers.IO)`),
+ * never on the main thread. Never logs the URI, file name or exception message. Returns true only
+ * when the document looked like a freshly created empty document and
+ * `DocumentsContract.deleteDocument` reported success; every other case returns false.
+ */
+internal fun deleteCreatedEmptyBackupDocument(
+    context: Context,
+    uri: Uri,
+    nowMillis: Long = System.currentTimeMillis()
+): Boolean {
+    return try {
+        val resolver = context.contentResolver
+        deleteCreatedEmptyBackupDocumentCore(
+            isDocumentUri = DocumentsContract.isDocumentUri(context, uri),
+            queryMetadata = {
+                val projection = arrayOf(
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                    DocumentsContract.Document.COLUMN_FLAGS
+                )
+                val cursor = resolver.query(uri, projection, null, null, null)
+                if (cursor == null) {
+                    null
+                } else {
+                    cursor.use { c ->
+                        if (!c.moveToFirst()) {
+                            null
+                        } else {
+                            val sizeIndex = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                            val modifiedIndex = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                            val flagsIndex = c.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
+                            val flags = if (flagsIndex >= 0 && !c.isNull(flagsIndex)) c.getInt(flagsIndex) else null
+                            BackupDocumentMetadata(
+                                sizeBytes = if (sizeIndex >= 0 && !c.isNull(sizeIndex)) c.getLong(sizeIndex) else null,
+                                lastModifiedMillis = if (modifiedIndex >= 0 && !c.isNull(modifiedIndex)) c.getLong(modifiedIndex) else null,
+                                supportsDelete = flags?.let {
+                                    (it and DocumentsContract.Document.FLAG_SUPPORTS_DELETE) != 0
+                                }
+                            )
+                        }
+                    }
+                }
+            },
+            deleteDocument = { DocumentsContract.deleteDocument(resolver, uri) },
+            nowMillis = nowMillis
+        )
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (e: Error) {
+        throw e
+    } catch (_: Exception) {
+        false
     }
 }
