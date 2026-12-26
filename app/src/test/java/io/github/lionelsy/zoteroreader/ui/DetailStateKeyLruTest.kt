@@ -484,13 +484,11 @@ class DetailStateKeyLruTest {
             pointers.resetGeneration.value
         )
 
-        // Compile/type wiring check: MainViewModel exposes the pointer's read-only flow as-is.
+        // Compile-time type wiring check only: this assignment verifies that MainViewModel
+        // exposes the pointer's read-only flow as-is; there is no runtime assertion here.
+        @Suppress("UNUSED_VARIABLE")
         val libraryResetGenerationAccessor: (MainViewModel) -> StateFlow<Long> =
             MainViewModel::libraryResetGeneration
-        assertNotNull(
-            "MainViewModel must expose libraryResetGeneration: StateFlow<Long>",
-            libraryResetGenerationAccessor
-        )
     }
 
     @Test

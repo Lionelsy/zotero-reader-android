@@ -246,6 +246,12 @@ class ZoteroJsonParserLinearPlainTextTest {
         assertPlainText(" ".repeat(500_000) + "a", "")
         assertPlainText(" ".repeat(499_999) + "a", "a")
         assertPlainText("a".repeat(500_000), "a".repeat(200_000))
+        // Surrogate-pair boundary: the 500,000-code-unit scan window ends after the high
+        // surrogate, which must be preserved as-is rather than completed or dropped.
+        assertEquals(
+            "a\uD83D",
+            ZoteroJsonParser.plainTextOfNoteHtml("<x>".repeat(166_666) + "a\uD83D\uDE00z")
+        )
     }
 
     @Test

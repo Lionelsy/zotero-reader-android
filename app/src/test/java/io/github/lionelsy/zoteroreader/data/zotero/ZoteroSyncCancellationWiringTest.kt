@@ -836,7 +836,7 @@ class ZoteroSyncCancellationWiringTest {
                 assertTrue("paths=${pathLog.paths}", pathLog.paths.any { it.endsWith("/items/top") })
                 assertEquals(1, pathLog.paths.count { it.endsWith("/items/top") })
                 assertEquals(
-                    "no main-loop /items data request after top cancellation",
+                    "only the initial /items versions request may remain after top cancellation",
                     1,
                     pathLog.paths.count { it.endsWith("/items") }
                 )

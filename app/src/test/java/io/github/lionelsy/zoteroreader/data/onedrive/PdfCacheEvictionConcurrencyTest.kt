@@ -1,6 +1,5 @@
 package io.github.lionelsy.zoteroreader.data.onedrive
 
-import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import java.io.File
 import java.io.IOException
@@ -22,7 +21,6 @@ import org.junit.rules.TemporaryFolder
  * existing [AttachmentCacheMetadataStore] methods are used.
  */
 class PdfCacheEvictionConcurrencyTest {
-    private val strings = ResourceFileAppStrings()
     @get:Rule val tempFolder = TemporaryFolder()
     private lateinit var cacheDir: File
     private lateinit var metadata: FakeAttachmentCacheMetadataStore

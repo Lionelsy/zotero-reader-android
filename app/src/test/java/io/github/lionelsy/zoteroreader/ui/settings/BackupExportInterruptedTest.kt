@@ -586,7 +586,7 @@ class BackupExportInterruptedTest {
         for (failure in swallowFailures) {
             var feedbackCalls = 0
             var deleteCalls = 0
-            val result: Unit = runSynchronously(
+            runSynchronously(
                 onFeedback = { feedbackCalls++ },
                 ioDispatcher = Dispatchers.Unconfined,
                 deleteDocument = {
@@ -594,22 +594,30 @@ class BackupExportInterruptedTest {
                     throw failure
                 }
             )
-            assertSame(Unit, result)
             assertEquals("${failure::class.java.simpleName} must not change the feedback count", 1, feedbackCalls)
             assertEquals("${failure::class.java.simpleName} still attempts delete exactly once", 1, deleteCalls)
         }
 
-        // deleteDocument returning false (with the default IO dispatcher) is also silent.
+        // deleteDocument returning false (with the default IO dispatcher) is also silent and runs
+        // off the caller thread.
+        val callerThread = Thread.currentThread()
+        var deleteThread: Thread? = null
         var falseFeedbackCalls = 0
         var falseDeleteCalls = 0
-        val falseResult: Unit = runSynchronously(
+        runSynchronously(
             onFeedback = { falseFeedbackCalls++ },
             deleteDocument = {
+                deleteThread = Thread.currentThread()
                 falseDeleteCalls++
                 false
             }
         )
-        assertSame(Unit, falseResult)
+        assertNotNull("deleteDocument must run on the default IO dispatcher", deleteThread)
+        assertNotEquals(
+            "default ioDispatcher must not run deleteDocument on the caller thread",
+            callerThread,
+            deleteThread
+        )
         assertEquals("delete=false must still show feedback exactly once", 1, falseFeedbackCalls)
         assertEquals("delete=false still attempts delete exactly once", 1, falseDeleteCalls)
 

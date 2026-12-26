@@ -585,8 +585,9 @@ class PdfCacheManager internal constructor(
      * the window in which a concurrent commit can slip through, but it cannot close it — a commit
      * that registers and finishes after the read is not in the snapshot (see the residual
      * interleaving in the design notes). A fresh commit or an
-     * active key skips the whole path without touching the file, the digest memo, empty
-     * directories, the download-state invalidator or the note-image revision. A tombstoned row
+     * active key skips the whole path: this method does not touch the file, the digest memo, empty
+     * directories, the download-state invalidator or the note-image revision (the sync callback
+     * advances the note-image revision after this method returns). A tombstoned row
      * (`isDeleted`) is treated as invalidated, not as a fresh commit. A missing file still
      * contributes its key to the invalidation set so a dangling `Cached` state is dropped.
      *

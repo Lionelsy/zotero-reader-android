@@ -695,8 +695,10 @@ internal class NoteStreamCapture : StrippedCharSink {
      * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
      * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
      * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
-     * path. Throwing any other exception escapes record-level isolation and is not treated as a
-     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     * path. Throwing any other exception is outside this contract: top-level entry and scanner
+     * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+     * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+     * The default empty hook keeps non-coroutine callers source compatible.
      */
     fun finish(checkCancelled: () -> Unit = {}): StreamedNoteContent {
         val plainText = ZoteroJsonParser.plainTextOfNoteHtml(captured, checkCancelled)
@@ -756,8 +758,10 @@ internal data class StreamedNoteContent(
  * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
  * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
  * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
- * path. Throwing any other exception escapes record-level isolation and is not treated as a
- * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+ * path. Throwing any other exception is outside this contract: top-level entry and scanner
+ * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+ * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+ * The default empty hook keeps non-coroutine callers source compatible.
  */
 internal class ZoteroItemsBatchScanner(
     private val source: CharSource,

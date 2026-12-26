@@ -308,8 +308,10 @@ object ZoteroJsonParser {
      * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
      * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
      * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
-     * path. Throwing any other exception escapes record-level isolation and is not treated as a
-     * record parse failure. The one-, two- and three-argument overloads delegate here with an
+     * path. Throwing any other exception is outside this contract: top-level entry and scanner
+     * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+     * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+     * The one-, two- and three-argument overloads delegate here with an
      * empty hook, keeping non-coroutine callers source compatible.
      */
     internal fun parseItemsBatch(
@@ -344,8 +346,10 @@ object ZoteroJsonParser {
      * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
      * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
      * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
-     * path. Throwing any other exception escapes record-level isolation and is not treated as a
-     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     * path. Throwing any other exception is outside this contract: top-level entry and scanner
+     * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+     * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+     * The default empty hook keeps non-coroutine callers source compatible.
      */
     internal fun parseItemsBatchStreaming(
         reader: Reader,
@@ -363,8 +367,10 @@ object ZoteroJsonParser {
      * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
      * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
      * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
-     * path. Throwing any other exception escapes record-level isolation and is not treated as a
-     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     * path. Throwing any other exception is outside this contract: top-level entry and scanner
+     * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+     * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+     * The default empty hook keeps non-coroutine callers source compatible.
      */
     internal fun parseItemsBatchStreamingWithStats(
         reader: Reader,
@@ -571,8 +577,10 @@ object ZoteroJsonParser {
      * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
      * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
      * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
-     * path. Throwing any other exception escapes record-level isolation and is not treated as a
-     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     * path. Throwing any other exception is outside this contract: top-level entry and scanner
+     * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+     * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+     * The default empty hook keeps non-coroutine callers source compatible.
      */
     internal fun parseNote(
         key: String,
@@ -749,8 +757,10 @@ object ZoteroJsonParser {
      * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
      * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
      * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
-     * path. Throwing any other exception escapes record-level isolation and is not treated as a
-     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     * path. Throwing any other exception is outside this contract: top-level entry and scanner
+     * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+     * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+     * The default empty hook keeps non-coroutine callers source compatible.
      */
     internal fun plainTextOfNoteHtml(
         strippedHtml: CharSequence,
@@ -843,8 +853,10 @@ object ZoteroJsonParser {
      * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
      * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
      * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
-     * path. Throwing any other exception escapes record-level isolation and is not treated as a
-     * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+     * path. Throwing any other exception is outside this contract: top-level entry and scanner
+     * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+     * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+     * The default empty hook keeps non-coroutine callers source compatible.
      */
     internal fun stripInlineBase64DataUrisCore(
         input: CharSequence,
@@ -1195,8 +1207,10 @@ internal class ZoteroItemRecordSeams(
  * must only throw [kotlinx.coroutines.CancellationException] or an [Error]; a
  * [CancellationException] propagates unchanged and is never recorded in failedParseKeys or
  * turned into a partial batch, and an [Error] propagates like the existing OutOfMemoryError
- * path. Throwing any other exception escapes record-level isolation and is not treated as a
- * record parse failure. The default empty hook keeps non-coroutine callers source compatible.
+ * path. Throwing any other exception is outside this contract: top-level entry and scanner
+ * checkpoints propagate it, while a checkpoint inside `parseNote` invoked from
+ * `BatchAccumulator` is caught by `runCatchingRecord` and handled as a record parse failure.
+ * The default empty hook keeps non-coroutine callers source compatible.
  */
 internal class BatchAccumulator(
     private val stripInlineBase64: (String) -> String,
