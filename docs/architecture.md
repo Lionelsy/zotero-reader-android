@@ -324,7 +324,7 @@ CI 的 `check.yml` 在每次 push/PR 上跑 `:app:testDebugUnitTest :app:lintRel
 - **FTS 分页重建与修复**：`FtsRebuildPagingBehaviorTest`、`FtsRebuildEngineTest`、`FtsRebuildPaginationSqlTest`、`FtsRepairAfterInterruptTest` 与共享支持文件 `FtsTestSupport`（独立 oracle 与夹具）守 100/25/32 分页、500 键删除块与 25 父条目批次、32,000 码点笔记上限、SQLite `BINARY` 排序与 keyset 推进、notes 页 `rowid` 严格前进守卫、规范化输入允许重复与拼接不去重，以及重建失败后同轮不重试、收尾修复的取消与固定诊断语义。
 - **同步有界读取、流式解析与拆批**：`ZoteroResponseBoundsTest`、`ZoteroStreamingParserTest`、`ZoteroItemVersionsDeletedStreamingTest`、`ZoteroJsonParserOomPropagationTest`、`ZoteroApiStreamingTest`、`ZoteroSyncBatchResilienceTest` 与共享支持文件 `ZoteroTestFixtures` 守 7 档上限与分块读取、`@Streaming` 与错误体拦截器、items 扫描器的字符/节点/深度预算与超长笔记流式剥离捕获、versions/deleted 扁平解析与阈值委托、`runCatchingRecord` 与解析缝的异常传播、批次二分拆分/单 key 跳过/共享重试墙钟、unidentified 合成键与水位不变量，以及缓存失效回调的异常边界。
 
-上一批新增的 17 个测试类与 2 个共享支持文件（共 19 个新测试文件）全部是行为测试，没有新增只读源码文本的静态/规则测试；既有测试只改了 `ZoteroSyncRepositoryTest` 与 `LibraryDatabaseAndQueryStressTest` 两处夹具（断言未改），仪器测试没有新增。本批新增 25 个测试类与 1 个共享支持文件（共 26 个新测试文件），同样全部是行为测试，没有新增只读源码文本的静态/规则测试；既有 JVM 测试未改动，仪器测试的用例数不变，只把 `SettingsDiagnosticsUiTest` 的一处等待改为有界 `waitUntil`。
+上一批新增的 17 个测试类与 2 个共享支持文件（共 19 个新测试文件）全部是行为测试，没有新增只读源码文本的静态/规则测试；既有测试只改了 `ZoteroSyncRepositoryTest` 与 `LibraryDatabaseAndQueryStressTest` 两处夹具（断言未改），仪器测试没有新增。本批新增 25 个测试类与 1 个共享支持文件（共 26 个新测试文件），同样全部是行为测试，没有新增只读源码文本的静态/规则测试；既有 JVM 测试未改动，仪器测试的用例数不变，只把 `SettingsDiagnosticsUiTest` 的一处等待改为有界 `waitUntil`，并让 `StartupWiringInstrumentedTest` 改走生产批量脱敏入口 `extraSecretsForDisplay()` + `sanitizeForDisplay(raw, secrets)`。
 
 其中一批 `*ContractTest` 只读源码文本，证明的是“文件里写了什么”，不是运行时行为。新行为多数只有 JVM 测试；PR 中要区分“JVM 通过”“仪器测试编译通过”和“设备实测”三种证据，设备项没跑就标未覆盖。
 

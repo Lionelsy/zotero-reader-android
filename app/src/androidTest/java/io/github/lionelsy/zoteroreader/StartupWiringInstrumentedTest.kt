@@ -82,7 +82,8 @@ class StartupWiringInstrumentedTest {
             prefs.oneDriveOAuthState = secrets[4]
 
             val sanitized = SafeCrashRecorder.sanitizeForDisplay(
-                "diagnostic failure mentioning " + secrets.joinToString(" and ")
+                "diagnostic failure mentioning " + secrets.joinToString(" and "),
+                SafeCrashRecorder.extraSecretsForDisplay()
             )
             for (secret in secrets) {
                 assertFalse(
