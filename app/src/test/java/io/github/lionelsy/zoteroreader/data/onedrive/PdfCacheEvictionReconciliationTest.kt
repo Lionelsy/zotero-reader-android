@@ -538,8 +538,6 @@ class PdfCacheEvictionReconciliationTest {
         private val revision = MutableStateFlow(0L)
         override val noteImageRevision: StateFlow<Long> = revision
         val invalidated = mutableListOf<String>()
-        var invalidateNoteStateCalls = 0
-            private set
 
         override suspend fun ensureCachedAttachment(attachment: AttachmentEntity): Result<File> =
             Result.failure(IllegalStateException("not used"))
@@ -549,7 +547,6 @@ class PdfCacheEvictionReconciliationTest {
         override fun invalidateCachedStates(attachmentKeys: Collection<String>) { invalidated += attachmentKeys }
         override fun dropUnreadableCachedStates() = Unit
         override fun invalidateNoteImageState() {
-            invalidateNoteStateCalls++
             revision.update { it + 1L }
         }
     }

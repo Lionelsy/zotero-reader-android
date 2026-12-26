@@ -142,14 +142,11 @@ private class CancelOnFirstReadInterceptor(
     private val shouldWrap: (Request) -> Boolean,
     private val onFirstRead: () -> Unit
 ) : Interceptor {
-    val wrappedRequests = AtomicInteger(0)
-
     override fun intercept(chain: Interceptor.Chain): OkHttpResponse {
         val request = chain.request()
         val response = chain.proceed(request)
         if (!shouldWrap(request)) return response
         val original = response.body ?: return response
-        wrappedRequests.incrementAndGet()
         val fired = AtomicBoolean(false)
         val wrapped = object : ResponseBody() {
             override fun contentType(): MediaType? = original.contentType()
@@ -177,7 +174,6 @@ private class CancelOnEofInterceptor(
     private val shouldWrap: (Request) -> Boolean,
     private val onEof: () -> Unit
 ) : Interceptor {
-    val wrappedRequests = AtomicInteger(0)
     private val fired = AtomicBoolean(false)
 
     override fun intercept(chain: Interceptor.Chain): OkHttpResponse {
@@ -185,7 +181,6 @@ private class CancelOnEofInterceptor(
         val response = chain.proceed(request)
         if (!shouldWrap(request)) return response
         val original = response.body ?: return response
-        wrappedRequests.incrementAndGet()
         val wrapped = object : ResponseBody() {
             override fun contentType(): MediaType? = original.contentType()
             override fun contentLength(): Long = original.contentLength()
