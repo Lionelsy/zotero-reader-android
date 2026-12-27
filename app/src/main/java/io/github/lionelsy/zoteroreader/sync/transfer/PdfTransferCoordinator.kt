@@ -439,9 +439,11 @@ class PdfTransferCoordinator(
                     return@synchronized
                 }
                 var changed = false
+                var schedulerChanged = false
                 if (batchId != null && existing.batchIds.add(batchId)) {
                     if (existing.batchId == null) existing.batchId = batchId
                     changed = true
+                    schedulerChanged = true
                 }
                 if (independentCaller && !existing.hasIndependentWaiter) {
                     existing.hasIndependentWaiter = true
@@ -451,6 +453,7 @@ class PdfTransferCoordinator(
                     existing.priority = priority
                     promotedExisting = true
                     changed = true
+                    schedulerChanged = true
                 }
                 val wasWaiting = existing.dependsOn != null
                 if (interactiveConflict && existing.state == TransferItemState.QUEUED) {
@@ -461,7 +464,7 @@ class PdfTransferCoordinator(
                     scheduler.removeQueued(existing.id)
                     followerAdmitted = scheduleEntryLocked(existing) && wasWaiting
                     changed = true
-                } else if (changed && existing.state == TransferItemState.QUEUED) {
+                } else if (schedulerChanged && existing.state == TransferItemState.QUEUED) {
                     scheduler.removeQueued(existing.id)
                     followerAdmitted = scheduleEntryLocked(existing) && wasWaiting
                 }
