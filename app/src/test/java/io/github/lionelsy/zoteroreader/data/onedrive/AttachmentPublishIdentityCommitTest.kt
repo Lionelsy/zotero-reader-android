@@ -322,6 +322,7 @@ class AttachmentPublishIdentityCommitTest {
         var onClearIfPathMatches: (suspend (attachmentKey: String, expectedPath: String) -> Int)? = null
         var onUpdateAttachmentLastOpened: (suspend (attachmentKey: String, lastOpenedAt: Long) -> Unit)? = null
         var onRefreshItemAttachmentFlags: (suspend (itemKey: String) -> Unit)? = null
+        var onClearAttachmentCache: (suspend (attachmentKey: String) -> Unit)? = null
 
         suspend fun forwardUpdateIfIdentityMatches(args: UpdateIdentityArguments): Int =
             delegate.updateAttachmentCacheIfIdentityMatches(
@@ -375,8 +376,14 @@ class AttachmentPublishIdentityCommitTest {
             }
         }
 
-        override suspend fun clearAttachmentCache(attachmentKey: String) =
-            delegate.clearAttachmentCache(attachmentKey)
+        override suspend fun clearAttachmentCache(attachmentKey: String) {
+            val hook = onClearAttachmentCache
+            if (hook != null) {
+                hook(attachmentKey)
+            } else {
+                delegate.clearAttachmentCache(attachmentKey)
+            }
+        }
 
         override suspend fun clearAttachmentCacheIfPathMatches(
             attachmentKey: String,
@@ -1605,6 +1612,60 @@ class AttachmentPublishIdentityCommitTest {
         assertEquals("the reservation must be released", 59L, budget.remainingBytes)
         assertNull("no state may remain", manager.downloadStates.value[key])
         assertTrue("no notice may be posted", manager.cacheNotices.value.isEmpty())
+    }
+
+    @Test
+    fun refreshedResolutionRefusesOldGenerationBytesWhenRowIsReplacedDuringInvalidation() = runBlocking {
+        val keyDir = File(cacheDir, key).apply { mkdirs() }
+        val wrongName = File(keyDir, "Other.pdf").apply { writeBytes(otherBytes) }
+        val oldDefault = File(keyDir, "Paper.pdf").apply { writeBytes(bytes) }
+        val firstRow = defaultRow().copy(
+            filename = "Paper.pdf",
+            md5 = md5Of(bytes),
+            version = 1L,
+            localCachePath = wrongName.absolutePath,
+            remoteETag = "\"etag-old\"",
+            cachedSizeBytes = bytes.size.toLong()
+        )
+        val replacementRow = defaultRow().copy(
+            filename = "Paper.pdf",
+            md5 = md5Of(otherBytes),
+            version = 2L,
+            localCachePath = null,
+            remoteETag = null,
+            cachedSizeBytes = 0L
+        )
+        metadata.putAttachment(firstRow)
+        val store = DelegatingStore(metadata)
+        manager = newManager(store)
+        store.onClearAttachmentCache = { attachmentKey ->
+            // The in-process sync replaces the row with the newer version while the targeted
+            // invalidation is suspended; the clear then applies to the newer row's cache columns.
+            metadata.putAttachment(replacementRow)
+            store.delegate.clearAttachmentCache(attachmentKey)
+        }
+        enqueueGraphDownload(
+            name = "Paper.pdf",
+            payload = otherBytes,
+            etagJson = "\\\"etag-v2\\\"",
+            downloadPath = "/download/v2"
+        )
+
+        val result = manager.ensureCachedAttachmentForReader(firstRow)
+
+        assertTrue("the new version must download cleanly: ${result.exceptionOrNull()}", result.isSuccess)
+        assertArrayEquals(
+            "the reader must open the new generation bytes",
+            otherBytes,
+            result.getOrThrow().readBytes()
+        )
+        val current = currentRow(metadata)
+        assertEquals(2L, current.version)
+        assertEquals(md5Of(otherBytes), current.md5)
+        assertEquals(oldDefault.absolutePath, current.localCachePath)
+        assertArrayEquals(otherBytes, oldDefault.readBytes())
+        assertEquals("exactly the v2 metadata and download may be requested", 2, server.requestCount)
+        assertFalse("the old wrong-name file must have been invalidated", wrongName.exists())
     }
 
     private companion object {

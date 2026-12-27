@@ -129,6 +129,8 @@ private class TopChunkState(
     var sizeLimitDiagRecorded: Boolean = false
     var memoryLimitDiagRecorded: Boolean = false
     var deferredMinVersion: Long? = null
+    /** Lowest listed version of a deferred key still above the run's floor, across sub-batches. */
+    var deferredAboveFloorMinVersion: Long? = null
 }
 
 /** Why a single-key leaf was skipped instead of fetched. */
@@ -786,11 +788,15 @@ class ZoteroSyncRepository internal constructor(
                     parseFailureCounts.remove(key)
                     return
                 }
-                if (topChunk.firstVersion <= floorLibraryVersion) {
+                val deferredAboveFloorMin = topChunk.deferredAboveFloorMinVersion
+                    ?.takeIf { it > floorLibraryVersion }
+                if (topChunk.firstVersion <= floorLibraryVersion && deferredAboveFloorMin == null) {
                     // A full re-fetch replayed a record at or below the floor: the floor may never
                     // move backwards, so surface it as skipped instead of pretending it healed. Any
                     // earlier pending count for this key is closed too: it has just been accounted
-                    // for as skipped and must not pin pendingExists or the replay baseline.
+                    // for as skipped and must not pin pendingExists or the replay baseline. A chunk
+                    // that also defers a key above the floor must not take this shortcut: that key
+                    // still needs the pending attempts and cap below.
                     if (quarantinedParseKeys.add(key)) run.skippedParse += count
                     parseFailureCounts.remove(key)
                     return
@@ -802,7 +808,13 @@ class ZoteroSyncRepository internal constructor(
                 } else {
                     run.pendingParse += count
                     if (!suppressFailureCap) {
-                        val cap = (topChunk.firstVersion - 1L).coerceAtLeast(floorLibraryVersion)
+                        val cap = when {
+                            topChunk.firstVersion > floorLibraryVersion ->
+                                (topChunk.firstVersion - 1L).coerceAtLeast(floorLibraryVersion)
+                            deferredAboveFloorMin != null ->
+                                (deferredAboveFloorMin - 1L).coerceAtLeast(floorLibraryVersion)
+                            else -> floorLibraryVersion
+                        }
                         parseFailureCap = minOf(parseFailureCap ?: Long.MAX_VALUE, cap)
                     }
                 }
@@ -849,6 +861,30 @@ class ZoteroSyncRepository internal constructor(
                     probeInput.copy(persistedVersions = persistedVersions),
                     floorLibraryVersion
                 )
+                // Deferred keys must be known before completion runs so a floor-crossing chunk
+                // cannot take the below-floor early exit while a deferred key above the floor is
+                // still pending. The chunk-level record also covers a deferred key from an earlier
+                // sub-batch when the completing sub-batch does not list it again.
+                if (decision.deferredKeys.isNotEmpty()) {
+                    val deferredMin = entries
+                        .filter { it.key in decision.deferredKeys }
+                        .minOfOrNull { it.value }
+                    if (deferredMin != null) {
+                        topChunk.deferredMinVersion = minOf(
+                            topChunk.deferredMinVersion ?: Long.MAX_VALUE,
+                            deferredMin
+                        )
+                    }
+                    val deferredAboveFloorMin = entries
+                        .filter { it.key in decision.deferredKeys && it.value > floorLibraryVersion }
+                        .minOfOrNull { it.value }
+                    if (deferredAboveFloorMin != null) {
+                        topChunk.deferredAboveFloorMinVersion = minOf(
+                            topChunk.deferredAboveFloorMinVersion ?: Long.MAX_VALUE,
+                            deferredAboveFloorMin
+                        )
+                    }
+                }
                 // Unidentified completion runs before persistence so its synthetic failure cap can
                 // honour a deferred key from an earlier sub-batch of this chunk.
                 if (completing) applyUnidentifiedCompletion(topChunk, suppressFailureCap = decision.suppressSyntheticFailureCap && topChunk.deferredMinVersion == null)
@@ -885,27 +921,22 @@ class ZoteroSyncRepository internal constructor(
                 if (decision.uncoveredCap != null) {
                     uncoveredItemCap = minOf(uncoveredItemCap ?: Long.MAX_VALUE, decision.uncoveredCap)
                 }
-                if (decision.deferredKeys.isNotEmpty()) {
-                    val deferredMin = entries
-                        .filter { it.key in decision.deferredKeys }
-                        .minOfOrNull { it.value }
-                    if (deferredMin != null) {
-                        topChunk.deferredMinVersion = minOf(
-                            topChunk.deferredMinVersion ?: Long.MAX_VALUE,
-                            deferredMin
-                        )
-                    }
-                }
                 // Bound the watermark only for records that have NOT yet exhausted their
                 // failure budget. A permanently malformed key is quarantined after
                 // PARSE_FAILURE_SKIP_THRESHOLD runs and no longer pins the whole library.
+                val requestedExpectedByKey = entries.associate { it.key to it.value }
                 var unquarantinedFailureMin: Long? = null
                 for (failedKey in failedKeys) {
-                    // A missing version still belongs to this segment; cap on its lowest version.
+                    // A missing version still belongs to this segment; the key's own listed
+                    // version is the floor decision and cap basis, never another key's version.
+                    val listedExpected = requestedExpectedByKey[failedKey]
                     val failedVersion = batch.failedParseVersions[failedKey]
                         ?.takeIf { it > 0L }
+                        ?: listedExpected
                         ?: entries.first().value
-                    if (failedVersion <= floorLibraryVersion) {
+                    val atOrBelowFloor = failedVersion <= floorLibraryVersion &&
+                        (listedExpected == null || listedExpected <= floorLibraryVersion)
+                    if (atOrBelowFloor) {
                         if (quarantinedParseKeys.add(failedKey)) run.skippedParse += 1
                     } else {
                         val attempts = (parseFailureCounts[failedKey] ?: 0) + 1
@@ -914,9 +945,13 @@ class ZoteroSyncRepository internal constructor(
                             if (quarantinedParseKeys.add(failedKey)) run.skippedParse += 1
                         } else {
                             run.pendingParse += 1
+                            // Pin on the lower of the reported and listed versions so a stale
+                            // malformed record can neither advance past its listed version nor
+                            // weaken the existing cap for a current failure.
+                            val pinVersion = minOf(failedVersion, listedExpected ?: failedVersion)
                             unquarantinedFailureMin = unquarantinedFailureMin
-                                ?.let { minOf(it, failedVersion) }
-                                ?: failedVersion
+                                ?.let { minOf(it, pinVersion) }
+                                ?: pinVersion
                         }
                     }
                 }
@@ -944,15 +979,21 @@ class ZoteroSyncRepository internal constructor(
                     ?: uncappedCheckpoint
                 // An unidentified record in a committed prefix of a split chunk holds this
                 // segment's local checkpoint below the chunk's first version until completion
-                // accounts for it; the global counters change only at completion.
+                // accounts for it; the global counters change only at completion. A floor-crossing
+                // chunk with a deferred key above the floor uses that deferred key's version
+                // instead, because the floor already sits above the chunk's first version.
+                val deferredAboveFloorMin = topChunk.deferredAboveFloorMinVersion
+                    ?.takeIf { it > floorLibraryVersion }
                 if (!completing &&
                     topChunk.unidentifiedCount > 0 &&
-                    topChunk.firstVersion > floorLibraryVersion
+                    (topChunk.firstVersion > floorLibraryVersion || deferredAboveFloorMin != null)
                 ) {
-                    checkpoint = minOf(
-                        checkpoint,
+                    val localCap = if (topChunk.firstVersion > floorLibraryVersion) {
                         (topChunk.firstVersion - 1L).coerceAtLeast(floorLibraryVersion)
-                    )
+                    } else {
+                        (deferredAboveFloorMin!! - 1L).coerceAtLeast(floorLibraryVersion)
+                    }
+                    checkpoint = minOf(checkpoint, localCap)
                 }
                 checkpoint = ZoteroRangeCoveragePolicy.safeCheckpoint(
                     checkpoint,
@@ -1122,14 +1163,18 @@ class ZoteroSyncRepository internal constructor(
                     if (remaining == null) ceiling else minOf(remaining - 1L, ceiling)
                 )
                 var checkpoint = parseFailureCap?.let { minOf(uncapped, it) } ?: uncapped
+                val deferredAboveFloorMin = topChunk.deferredAboveFloorMinVersion
+                    ?.takeIf { it > floorLibraryVersion }
                 if (!completing &&
                     topChunk.unidentifiedCount > 0 &&
-                    topChunk.firstVersion > floorLibraryVersion
+                    (topChunk.firstVersion > floorLibraryVersion || deferredAboveFloorMin != null)
                 ) {
-                    checkpoint = minOf(
-                        checkpoint,
+                    val localCap = if (topChunk.firstVersion > floorLibraryVersion) {
                         (topChunk.firstVersion - 1L).coerceAtLeast(floorLibraryVersion)
-                    )
+                    } else {
+                        (deferredAboveFloorMin!! - 1L).coerceAtLeast(floorLibraryVersion)
+                    }
+                    checkpoint = minOf(checkpoint, localCap)
                 }
                 checkpoint = ZoteroRangeCoveragePolicy.safeCheckpoint(
                     checkpoint,
@@ -2763,7 +2808,7 @@ class ZoteroSyncRepository internal constructor(
             if (code == HTTP_NOT_MODIFIED && hintTooLong) {
                 // A 304 is a success for callers: never let a ceiling-breaking Backoff become a
                 // silent "not modified" and leave the run apparently healthy.
-                if (activeResponse != null) closeResponseQuietly(activeResponse)
+                closeResponseQuietly(activeResponse)
                 throw ZoteroServerHintTooLongException(
                     strings[R.string.data_zotero_sync_cooldown_too_long]
                 )

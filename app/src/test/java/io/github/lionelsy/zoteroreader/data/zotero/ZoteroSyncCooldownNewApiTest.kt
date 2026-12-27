@@ -33,13 +33,9 @@ class ZoteroSyncCooldownNewApiTest {
                 val hint = ZoteroServerHintTooLongException("hint")
                 val base = ZoteroSyncException("base", java.io.IOException("cause"))
 
-                assertTrue(long is ZoteroSyncException)
-                assertTrue(long is java.io.IOException)
                 assertEquals(120L, long.remainingSeconds)
                 assertEquals("cool", long.message)
-                assertTrue(rate is ZoteroSyncException)
                 assertEquals("limited", rate.message)
-                assertTrue(hint is ZoteroSyncException)
                 assertEquals("hint", hint.message)
                 assertEquals("base", base.message)
                 assertEquals("cause", base.cause?.message)

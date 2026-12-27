@@ -816,6 +816,277 @@ class ZoteroSyncMissingItemNewApiTest {
         }
     }
 
+    @Test
+    fun floorCrossingForceFullSyncDefersKeyAboveFloorAndDoesNotAdvancePastIt() {
+        val h = SyncTestHarness()
+        h.setUpCredentials()
+        try {
+            runBlocking {
+                h.dao.upsertSyncState(
+                    SyncStateEntity(
+                        id = SyncStateEntity.SINGLETON_ID,
+                        libraryVersion = 10L,
+                        lastCollectionVersion = 10L,
+                        lastSyncTimestamp = 1_741_000_000_000L
+                    )
+                )
+                val versionOf = mapOf("K0" to 9L, "K1" to 15L)
+                h.server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        nonItemResponse(request, 15, versionOf)?.let { return it }
+                        val url = request.requestUrl
+                        if (url?.encodedPath?.endsWith("/items") == true) {
+                            val requested = itemBatchKeys(request)
+                            return if (requested == listOf("K0", "K1")) {
+                                jsonResponse(15, "[" + minimalItemJson("K0", 9) + ",{}]")
+                            } else {
+                                jsonResponse(
+                                    15,
+                                    batchBody(requested.map { it to versionOf.getValue(it).toInt() })
+                                )
+                            }
+                        }
+                        return MockResponse().setResponseCode(400).setBody("unexpected request")
+                    }
+                }
+                val repo = h.newRepository()
+                val result = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = true) }
+                assertTrue("floor-crossing deferred run must succeed: ${result.exceptionOrNull()}", result.isSuccess)
+                val outcome = result.getOrThrow()
+                assertEquals("watermark must stay below the deferred key", 14L, outcome.toVersion)
+                assertEquals(14L, h.dao.getSyncState()?.libraryVersion)
+                assertEquals(1, outcome.papersChanged)
+                assertEquals(1, outcome.pendingParseCount)
+                assertEquals(0, outcome.skippedParseCount)
+                assertEquals(0, outcome.pendingUncoveredCount)
+                assertEquals(setOf("K0"), h.dao.items.keys)
+                assertEquals(mapOf("__unidentified_K0_K1" to 1), h.prefs.parseFailureCounts)
+
+                val second = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = false) }
+                assertTrue("next run must heal the deferred key: ${second.exceptionOrNull()}", second.isSuccess)
+                val outcome2 = second.getOrThrow()
+                assertEquals(14L, outcome2.fromVersion)
+                assertEquals(15L, outcome2.toVersion)
+                assertEquals(15L, h.dao.getSyncState()?.libraryVersion)
+                assertEquals(setOf("K0", "K1"), h.dao.items.keys)
+                assertEquals(0, outcome2.pendingParseCount)
+                assertEquals(0, outcome2.skippedParseCount)
+                assertEquals(emptyMap<String, Int>(), h.prefs.parseFailureCounts)
+            }
+        } finally {
+            h.close()
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun floorCrossingSplitPrefixDefersKeyAboveFloorBeforeCompletion() {
+        val h = SyncTestHarness()
+        h.setUpCredentials()
+        try {
+            runBlocking {
+                h.dao.upsertSyncState(
+                    SyncStateEntity(
+                        id = SyncStateEntity.SINGLETON_ID,
+                        libraryVersion = 10L,
+                        lastCollectionVersion = 10L,
+                        lastSyncTimestamp = 1_741_000_000_000L
+                    )
+                )
+                val versionOf = mapOf("K0" to 9L, "K1" to 15L, "K2" to 20L, "K3" to 25L)
+                val log = RecordingRequestsInterceptor()
+                h.server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        nonItemResponse(request, 25, versionOf)?.let { return it }
+                        val url = request.requestUrl
+                        if (url?.encodedPath?.endsWith("/items") == true) {
+                            val requested = itemBatchKeys(request)
+                            val body = if (requested == listOf("K0", "K1")) {
+                                "[" + minimalItemJson("K0", 9) + ",{}]"
+                            } else {
+                                batchBody(requested.map { it to versionOf.getValue(it).toInt() })
+                            }
+                            return jsonResponse(25, body)
+                        }
+                        return MockResponse().setResponseCode(400).setBody("unexpected request")
+                    }
+                }
+                val repo = h.newRepository(client = clientWith(log))
+                installParser(repo) { text ->
+                    if (text.contains("\"key\":\"K0\"") && text.contains("\"key\":\"K3\"")) {
+                        ResponseTooLargeException(1L, 2L, "items_batch")
+                    } else {
+                        null
+                    }
+                }
+                val result = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = true) }
+                assertTrue("floor-crossing split run must succeed: ${result.exceptionOrNull()}", result.isSuccess)
+                val outcome = result.getOrThrow()
+                assertEquals("committed prefix watermark must stay below K1@15", 14L, outcome.toVersion)
+                assertEquals(14L, h.dao.getSyncState()?.libraryVersion)
+                assertEquals(1, outcome.pendingParseCount)
+                assertEquals(0, outcome.skippedParseCount)
+                assertEquals(setOf("K0", "K2", "K3"), h.dao.items.keys)
+                assertEquals(mapOf("__unidentified_K0_K3" to 1), h.prefs.parseFailureCounts)
+                assertEquals(
+                    listOf(listOf("K0", "K1", "K2", "K3"), listOf("K0", "K1"), listOf("K2", "K3")),
+                    log.itemKeyRequests
+                )
+
+                val second = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = false) }
+                assertTrue("next run must heal K1 and finish: ${second.exceptionOrNull()}", second.isSuccess)
+                val outcome2 = second.getOrThrow()
+                assertEquals(14L, outcome2.fromVersion)
+                assertEquals(25L, outcome2.toVersion)
+                assertEquals(25L, h.dao.getSyncState()?.libraryVersion)
+                assertEquals(setOf("K0", "K1", "K2", "K3"), h.dao.items.keys)
+                assertEquals(0, outcome2.pendingParseCount)
+                assertEquals(emptyMap<String, Int>(), h.prefs.parseFailureCounts)
+            }
+        } finally {
+            h.close()
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun staleMalformedRecordBelowFloorWithHigherListedVersionKeepsWatermark() {
+        val h = SyncTestHarness()
+        h.setUpCredentials()
+        try {
+            runBlocking {
+                h.dao.upsertSyncState(
+                    SyncStateEntity(
+                        id = SyncStateEntity.SINGLETON_ID,
+                        libraryVersion = 11L,
+                        lastCollectionVersion = 11L,
+                        lastSyncTimestamp = 1_741_000_000_000L
+                    )
+                )
+                val repo = h.newRepository()
+                h.server.enqueue(jsonResponse(12, "[]"))
+                h.server.enqueue(emptyDeletedResponse(12))
+                h.server.enqueue(jsonResponse(12, versionsBody(mapOf("A" to 12L))))
+                h.server.enqueue(jsonResponse(12, """{"key":"A","version":11}"""))
+
+                val result = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = false) }
+                assertTrue("stale malformed run must succeed: ${result.exceptionOrNull()}", result.isSuccess)
+                val outcome = result.getOrThrow()
+                assertEquals("watermark must not cross the listed version", 11L, outcome.toVersion)
+                assertEquals(11L, h.dao.getSyncState()?.libraryVersion)
+                assertEquals(1, outcome.pendingParseCount)
+                assertEquals(0, outcome.skippedParseCount)
+                assertEquals(0, outcome.pendingUncoveredCount)
+                assertEquals(0, outcome.papersChanged)
+                assertTrue(h.dao.items.isEmpty())
+                assertEquals(mapOf("A" to 1), h.prefs.parseFailureCounts)
+
+                h.server.enqueue(jsonResponse(12, "[]"))
+                h.server.enqueue(emptyDeletedResponse(12))
+                h.server.enqueue(jsonResponse(12, versionsBody(mapOf("A" to 12L))))
+                h.server.enqueue(jsonResponse(12, batchBody(listOf("A" to 12))))
+
+                val second = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = false) }
+                assertTrue("healed run must succeed: ${second.exceptionOrNull()}", second.isSuccess)
+                val outcome2 = second.getOrThrow()
+                assertEquals(11L, outcome2.fromVersion)
+                assertEquals(12L, outcome2.toVersion)
+                assertEquals(12L, h.dao.getSyncState()?.libraryVersion)
+                assertEquals(setOf("A"), h.dao.items.keys)
+                assertEquals(0, outcome2.pendingParseCount)
+                assertEquals(emptyMap<String, Int>(), h.prefs.parseFailureCounts)
+            }
+        } finally {
+            h.close()
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun floorCrossingMalformedRecordWithoutVersionKeepsListedVersionCap() {
+        val h = SyncTestHarness()
+        h.setUpCredentials()
+        try {
+            runBlocking {
+                h.dao.upsertSyncState(
+                    SyncStateEntity(
+                        id = SyncStateEntity.SINGLETON_ID,
+                        libraryVersion = 10L,
+                        lastCollectionVersion = 10L,
+                        lastSyncTimestamp = 1_741_000_000_000L
+                    )
+                )
+                val repo = h.newRepository()
+                h.server.enqueue(jsonResponse(13, "[]"))
+                h.server.enqueue(emptyDeletedResponse(13))
+                h.server.enqueue(jsonResponse(13, versionsBody(mapOf("K0" to 9L, "A" to 13L))))
+                h.server.enqueue(
+                    jsonResponse(13, "[" + minimalItemJson("K0", 9) + ",{\"key\":\"A\",\"data\":{}}]")
+                )
+
+                val result = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = true) }
+                assertTrue("floor-crossing malformed run must succeed: ${result.exceptionOrNull()}", result.isSuccess)
+                val outcome = result.getOrThrow()
+                assertEquals("listed A@13 must cap the watermark at 12", 12L, outcome.toVersion)
+                assertEquals(12L, h.dao.getSyncState()?.libraryVersion)
+                assertEquals(1, outcome.pendingParseCount)
+                assertEquals(0, outcome.skippedParseCount)
+                assertEquals(1, outcome.papersChanged)
+                assertEquals(setOf("K0"), h.dao.items.keys)
+                assertEquals(mapOf("A" to 1), h.prefs.parseFailureCounts)
+
+                h.server.enqueue(jsonResponse(13, "[]"))
+                h.server.enqueue(emptyDeletedResponse(13))
+                h.server.enqueue(jsonResponse(13, versionsBody(mapOf("A" to 13L))))
+                h.server.enqueue(jsonResponse(13, batchBody(listOf("A" to 13))))
+
+                val second = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = false) }
+                assertTrue("healed run must succeed: ${second.exceptionOrNull()}", second.isSuccess)
+                val outcome2 = second.getOrThrow()
+                assertEquals(12L, outcome2.fromVersion)
+                assertEquals(13L, outcome2.toVersion)
+                assertEquals(13L, h.dao.getSyncState()?.libraryVersion)
+                assertEquals(setOf("K0", "A"), h.dao.items.keys)
+                assertEquals(0, outcome2.pendingParseCount)
+                assertEquals(emptyMap<String, Int>(), h.prefs.parseFailureCounts)
+            }
+        } finally {
+            h.close()
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
+    @Test
+    fun missingItemRecordsOneFixedUncoveredDiagnostic() {
+        val h = SyncTestHarness()
+        h.setUpCredentials()
+        try {
+            runBlocking {
+                val repo = h.newRepository()
+                h.server.enqueue(jsonResponse(12, "[]"))
+                h.server.enqueue(emptyDeletedResponse(12))
+                h.server.enqueue(jsonResponse(12, versionsBody(mapOf("A" to 11L, "B" to 12L))))
+                h.server.enqueue(jsonResponse(12, batchBody(listOf("A" to 11))))
+
+                val result = withTimeout(5_000L) { repo.syncLibraryWithResult(forceFullSync = false) }
+                assertTrue("missing-item run must succeed: ${result.exceptionOrNull()}", result.isSuccess)
+                val diagnostics = SafeCrashRecorder.getRecentNonFatals().filter {
+                    it.contains("zotero_sync_uncovered_items")
+                }
+                assertEquals(1, diagnostics.size)
+                assertTrue(
+                    "fixed diagnostic message missing: $diagnostics",
+                    diagnostics.single().contains(
+                        "IllegalStateException: requested items were not covered by the response"
+                    )
+                )
+            }
+        } finally {
+            h.close()
+            SafeCrashRecorder.clearRecentNonFatalsForTest()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Split-scenario helpers (private to this file; baseline test helpers untouched)
     // -------------------------------------------------------------------------

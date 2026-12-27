@@ -318,6 +318,13 @@ class PdfCacheManager internal constructor(
     internal var cacheLimitProvider: () -> Long = { prefs.cacheLimitBytes }
 
     /**
+     * Test-only observation point invoked between the producer's closed-batch check and
+     * [PdfTransferCoordinator.enqueue]; production leaves it null. It is deliberately
+     * non-suspending so the enqueue loop keeps no suspension point.
+     */
+    internal var beforeBatchEnqueueForTest: ((attachmentKey: String) -> Unit)? = null
+
+    /**
      * Per-PDF estimate used by [planPrefetch] for attachments without a recorded size. Ten
      * megabytes is a deliberately conservative approximation: the preflight warns early rather
      * than promising a precise download total.
@@ -1491,6 +1498,7 @@ class PdfCacheManager internal constructor(
                 onProgress(completed.incrementAndGet(), total, key)
                 continue
             }
+            beforeBatchEnqueueForTest?.invoke(key)
             val handle = coordinator.enqueue(
                 attachment = target.attachment,
                 kind = TransferKind.TRANSLATION_BATCH,
@@ -1579,7 +1587,23 @@ class PdfCacheManager internal constructor(
                 }
             } else {
                 val failure = result.exceptionOrNull()
+                val rejectedBySourceFailure = handle.rejectedBySourceFailureClose &&
+                    (failure is DownloadCancelledException || failure is CancellationException)
                 when {
+                    // A producer that saw the batch open just before enqueue can still receive a
+                    // rejected handle after a source-stopping close wins the admission lock. The
+                    // handle carries the lock-time rejection reason, so that unqueued target is
+                    // classified exactly like the closed-batch pre-check branch above.
+                    rejectedBySourceFailure -> {
+                        if (failedKeys.add(key)) {
+                            failureByKey[key] = TransferSourceStoppedException(
+                                key,
+                                IllegalStateException("Transfer batch admission closed after source failure")
+                            )
+                            onItemState(TranslationItemProgress(target.itemKey, key, TranslationItemState.FAILED))
+                        }
+                        stoppedBySourceFailure = true
+                    }
                     failure is PrefetchBudgetExceededException -> {
                         if (skippedOverLimit.add(key)) {
                             onItemState(

@@ -4160,6 +4160,36 @@ class OneDriveFileManager internal constructor(
         dbRow.localCachePath?.takeIf { it.isNotBlank() }?.let { candidatePaths.add(it) }
         candidatePaths.add(File(File(cacheRootDir, safeKey), expectedLocalName).absolutePath)
 
+        // Targeted invalidation clears the row's cache columns and may suspend while an in-process
+        // sync replaces the row. Continue only when the refreshed row still describes the same
+        // identity and derived expectations; otherwise old candidate bytes must not be judged
+        // against a newer generation and published under its identity.
+        suspend fun refreshSnapshotAfterInvalidation(): Boolean {
+            val refreshed = (readRowSafely(metadataStore, safeKey) as? RowRead.Found)?.row
+            if (refreshed == null || refreshed.isDeleted) return false
+            val refreshedName = refreshed.filename.trim()
+            if (refreshedName.isEmpty() || refreshedName != expectedName) return false
+            val refreshedLocalName = OneDrivePathEncoder.sanitizeLocalFilename(
+                filename = refreshedName,
+                fallbackKey = safeKey,
+                isPdf = refreshed.isPdf()
+            )
+            val refreshedMd5 = firstValidMd5Hex(refreshed.md5)
+            val refreshedAccepted = parseAcceptedMd5Mismatch(refreshed.remoteETag)
+                ?.takeIf { refreshedMd5 != null && it.zoteroMd5.equals(refreshedMd5, ignoreCase = true) }
+            val identityChanged = refreshed.version != dbRow.version ||
+                refreshed.filename != dbRow.filename ||
+                refreshedLocalName != expectedLocalName ||
+                normalizePublishMd5(refreshed.md5) != normalizePublishMd5(dbRow.md5) ||
+                refreshedMd5 != expectedMd5 ||
+                refreshedAccepted != acceptedMismatch ||
+                (refreshed.localCachePath != null && refreshed.localCachePath != dbRow.localCachePath)
+            if (identityChanged) return false
+            dbRow = refreshed
+            resolutionIdentity = publishIdentityOf(safeKey, refreshed, clearEpoch.get())
+            return true
+        }
+
         val visitedCanonicalPaths = HashSet<String>()
         for (rawPath in candidatePaths) {
             ensureOperationActive(operation, safeKey)
@@ -4199,20 +4229,15 @@ class OneDriveFileManager internal constructor(
                         targetedInvalidateCachedFile(safeKey, dbRow, File(rawPath), "key_dir_mismatch")
                         // B-04-1 / W1E-04-H1: invalidation cleared the row's cache columns; rebuild
                         // the resolution snapshot from the latest row so openCachedFile does not
-                        // see a stale snapshot with cache columns vs a CLEARED row.
-                        val refreshed = (readRowSafely(metadataStore, safeKey) as? RowRead.Found)?.row
-                        if (refreshed == null || refreshed.isDeleted) return CachedResolution.Miss
-                        dbRow = refreshed
-                        resolutionIdentity = publishIdentityOf(safeKey, refreshed, clearEpoch.get())
+                        // see a stale snapshot with cache columns vs a CLEARED row, and refuse to
+                        // continue if the row's identity changed while invalidation suspended.
+                        if (!refreshSnapshotAfterInvalidation()) return CachedResolution.Miss
                     }
                     // Name verification comes first: an unknown MD5 must not resurrect a wrong file.
                     CachedCandidateRejection.NOT_NAME_EVIDENCE -> {
                         Log.w(TAG, "Cached file name does not match the expected attachment; invalidating it")
                         targetedInvalidateCachedFile(safeKey, dbRow, File(rawPath), "name_mismatch")
-                        val refreshed = (readRowSafely(metadataStore, safeKey) as? RowRead.Found)?.row
-                        if (refreshed == null || refreshed.isDeleted) return CachedResolution.Miss
-                        dbRow = refreshed
-                        resolutionIdentity = publishIdentityOf(safeKey, refreshed, clearEpoch.get())
+                        if (!refreshSnapshotAfterInvalidation()) return CachedResolution.Miss
                     }
                     CachedCandidateRejection.NOT_READABLE,
                     CachedCandidateRejection.OUTSIDE_CACHE_ROOT,

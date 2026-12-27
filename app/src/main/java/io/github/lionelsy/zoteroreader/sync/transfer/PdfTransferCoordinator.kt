@@ -40,7 +40,13 @@ class TransferHandle internal constructor(
     val transferId: String,
     val attachmentKey: String,
     val result: Deferred<Result<File>>,
-    private val coordinator: PdfTransferCoordinator? = null
+    private val coordinator: PdfTransferCoordinator? = null,
+    /**
+     * True when this handle was rejected at enqueue because the batch had already been closed by
+     * a source-stopping failure. The rejection reason is fixed under the coordinator lock so a
+     * producer can classify an admission race exactly instead of inferring it from later state.
+     */
+    internal val rejectedBySourceFailureClose: Boolean = false
 ) {
     /** Explicit user cancellation of this item; distinct from merely dropping the waiter. */
     fun cancelItem(): Boolean = coordinator?.cancelItem(transferId) ?: false
@@ -372,7 +378,11 @@ class PdfTransferCoordinator(
             val closedBatchId = batchId?.takeIf { isBatchAdmissionClosedLocked(it) }
             if (closedBatchId != null) {
                 leaseToClose = sharedLease
-                rejected = rejectedHandle(normalizedKey, DownloadCancelledException(normalizedKey))
+                rejected = rejectedHandle(
+                    normalizedKey,
+                    DownloadCancelledException(normalizedKey),
+                    rejectedBySourceFailureClose = isBatchClosedBySourceFailureLocked(closedBatchId)
+                )
                 return@synchronized
             }
             val independentCaller = batchId == null || kind == TransferKind.READER_OPEN || kind == TransferKind.REDOWNLOAD || kind == TransferKind.EXTERNAL_OPEN
@@ -998,10 +1008,11 @@ class PdfTransferCoordinator(
 
     /** Read-only, lock-protected: true when [batchId] was first closed by a source failure (B-05-1). */
     fun isBatchClosedBySourceFailure(batchId: String): Boolean =
-        synchronized(lock) {
-            batches[batchId]?.let { it.closeReason == BatchCloseReason.SOURCE_STOPPED }
-                ?: (closedBatchTombstones[batchId] == BatchCloseReason.SOURCE_STOPPED)
-        }
+        synchronized(lock) { isBatchClosedBySourceFailureLocked(batchId) }
+
+    private fun isBatchClosedBySourceFailureLocked(batchId: String): Boolean =
+        batches[batchId]?.let { it.closeReason == BatchCloseReason.SOURCE_STOPPED }
+            ?: (closedBatchTombstones[batchId] == BatchCloseReason.SOURCE_STOPPED)
 
     /** Suspends until [batchId] is cancelled or its record is absent; returns at once when already cut. */
     suspend fun awaitBatchCancelled(batchId: String) {
@@ -1644,14 +1655,19 @@ class PdfTransferCoordinator(
         }
     }
 
-    private fun rejectedHandle(attachmentKey: String, error: Throwable): TransferHandle {
+    private fun rejectedHandle(
+        attachmentKey: String,
+        error: Throwable,
+        rejectedBySourceFailureClose: Boolean = false
+    ): TransferHandle {
         val deferred = CompletableDeferred<Result<File>>()
         deferred.complete(Result.failure(error))
         return TransferHandle(
             transferId = "rejected-${nextId.incrementAndGet()}",
             attachmentKey = attachmentKey,
             result = deferred,
-            coordinator = this
+            coordinator = this,
+            rejectedBySourceFailureClose = rejectedBySourceFailureClose
         )
     }
 
