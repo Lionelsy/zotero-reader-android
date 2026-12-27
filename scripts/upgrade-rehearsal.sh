@@ -7,8 +7,10 @@
 #   2. 在基线包里写入可识别的已读状态、PDF 断点页码、离线 PDF 缓存；
 #   3. 用 adb install -r 原位安装候选包；
 #   4. 在可读取应用私有数据时（debuggable 包或 root adb）对 Room DB 与
-#      files/pdf_cache 做前后快照并逐项 diff；不可读取时降级为人工记录/核对，
-#      并明确标 notCovered；
+#      files/pdf_cache 做前后快照并逐项 diff；先在 install -r 后取 post-install
+#      快照，再在离线且禁用自动同步的条件下首次启动候选包、等待进程与 Room
+#      初始化后 force-stop 取 post-first-launch 快照，允许 schema user_version
+#      合法递增并核对数据无丢失；不可读取时降级为人工记录/核对，并明确标 notCovered；
 #   5. 覆盖旧 Debug 用户风险：验证 debug 证书包无法被候选包覆盖（预期失败），
 #      以及卸载会永久删除本地数据（破坏性，必须显式授权）。
 #
@@ -48,6 +50,7 @@ DB_NAME="zotero_od.db"
 PDF_CACHE_DIR="pdf_cache"
 GENERAL_PREFS_NAME="zotero_od_general_prefs"
 SECRET_PREFS_NAME="zotero_od_secure_secrets"
+SECRET_CONTAINER_NAME="zotero_reader_secure_secrets_v2.bin"
 
 BASELINE_APK=""
 CANDIDATE_APK=""
@@ -76,6 +79,7 @@ RECORD_RESULTS=0
 PRE_RESULT=""
 PRE_NOTE=""
 UPG_INSTALLED=0
+FIRST_LAUNCH_PID=""
 DBG01_RESULT=""
 CASE_RESULT=""
 PROMPT_VALUE=""
@@ -122,7 +126,7 @@ upgrade-rehearsal.sh — 同签名原位升级演练（手动检查提示器 + �
 
 CASE：
   PRE-01  主机侧：包名/签名/版本序预检
-  UPG-01  同签名原位升级（install -r）与 Room DB/pdf_cache 快照 diff
+  UPG-01  同签名原位升级（install -r）与首次启动后 Room DB/pdf_cache 快照 diff
   UPG-02  升级后冷启动、已读/页码/离线 PDF/凭据人工核对
   DBG-01  旧 Debug 包 → 候选包：预期签名冲突且旧数据不变
   DBG-02  卸载旧 Debug 包：数据不可恢复风险确认（破坏性）
@@ -448,15 +452,148 @@ find $target -type f -exec sh -c 'for f do h=\$(sha256sum "\$f" 2>/dev/null | cu
 EOS
 )"
   if [[ "$mode" == "run-as" ]]; then
-    adb_cmd exec-out "run-as $PACKAGE sh -c $(shquote "$script")" 2>/dev/null || true
+    adb_cmd exec-out "run-as $PACKAGE sh -c $(shquote "$script")"
   elif [[ "$mode" == "root" ]]; then
-    adb_cmd exec-out "sh -c $(shquote "$script")" 2>/dev/null || true
+    adb_cmd exec-out "sh -c $(shquote "$script")"
+  else
+    return 1
   fi
 }
 
 # ---------------------------------------------------------------------------
 # 快照与对比
 # ---------------------------------------------------------------------------
+
+# Prints "v2 legacy" with yes/no for the two credential-container probes, or fails (1) when
+# access.txt lacks either field (an older/incomplete snapshot must not be treated as preserved).
+read_credential_presence() {
+  local access="$1" v2 legacy
+  [[ -f "$access" ]] || return 1
+  v2="$(sed -n 's/^v2_secret_container_present=//p' "$access" | head -n 1)"
+  legacy="$(sed -n 's/^legacy_secret_prefs_present=//p' "$access" | head -n 1)"
+  case "$v2" in yes|no) ;; *) return 1 ;; esac
+  case "$legacy" in yes|no) ;; *) return 1 ;; esac
+  printf '%s %s\n' "$v2" "$legacy"
+}
+
+# check_credentials_preserved <pre_access.txt> <post_access.txt> install|first-launch
+# 0 preserved; 1 a previously present credential container disappeared; 2 evidence incomplete.
+# On first launch the legacy shared_prefs XML may migrate into the v2 no_backup container, so a
+# legacy-only baseline may pass with legacy=no only if v2=yes. The v2 container itself may never
+# disappear, and install -r before any launch must preserve both probes unchanged.
+check_credentials_preserved() {
+  local pre="$1" post="$2" phase="$3" pre_values post_values pre_v2 pre_legacy post_v2 post_legacy
+  pre_values="$(read_credential_presence "$pre")" || return 2
+  post_values="$(read_credential_presence "$post")" || return 2
+  read -r pre_v2 pre_legacy <<<"$pre_values"
+  read -r post_v2 post_legacy <<<"$post_values"
+  case "$phase" in
+    install)
+      if [[ "$pre_v2" == "yes" && "$post_v2" != "yes" ]]; then return 1; fi
+      if [[ "$pre_legacy" == "yes" && "$post_legacy" != "yes" ]]; then return 1; fi
+      ;;
+    first-launch)
+      if [[ "$pre_v2" == "yes" && "$post_v2" != "yes" ]]; then return 1; fi
+      if [[ "$pre_legacy" == "yes" && "$post_legacy" != "yes" && "$post_v2" != "yes" ]]; then
+        return 1
+      fi
+      ;;
+    *) return 2 ;;
+  esac
+  return 0
+}
+
+# Prints enabled | disabled | disabled-absent | unknown for the installed package's general prefs.
+general_prefs_auto_sync_state() {
+  local mode="$1" xml
+  if [[ "$mode" == "none" ]]; then
+    echo "unknown"
+    return 0
+  fi
+  if ! app_file_exists "$mode" "shared_prefs/$GENERAL_PREFS_NAME.xml"; then
+    echo "disabled-absent"
+    return 0
+  fi
+  xml="$(app_cat "$mode" "shared_prefs/$GENERAL_PREFS_NAME.xml" 2>/dev/null || true)"
+  if [[ -z "$xml" ]]; then
+    echo "unknown"
+    return 0
+  fi
+  if printf '%s\n' "$xml" | grep -F 'name="auto_sync_enabled"' | grep -qF 'value="true"'; then
+    echo "enabled"
+  else
+    echo "disabled"
+  fi
+}
+
+# Prints complete | unavailable | unknown. Only complete snapshots prove every PDF hash was read.
+snapshot_pdf_hash_status() {
+  local dir="$1"
+  if grep -q '^UNAVAILABLE' "$dir/pdf-files.tsv" 2>/dev/null; then
+    echo "unavailable"
+    return 1
+  fi
+  if [[ -f "$dir/access.txt" ]]; then
+    if grep -qx 'pdf_hash=unavailable' "$dir/access.txt"; then
+      echo "unavailable"
+      return 1
+    fi
+    if grep -qx 'pdf_hash=complete' "$dir/access.txt"; then
+      echo "complete"
+      return 0
+    fi
+  fi
+  echo "unknown"
+  return 1
+}
+
+# Prints the numeric user_version in a snapshot's schema.txt; fails when missing/invalid.
+snapshot_schema_version() {
+  local dir="$1" value
+  [[ -f "$dir/schema.txt" ]] || return 1
+  value="$(sed -n 's/^user_version=//p' "$dir/schema.txt" | head -n 1)"
+  case "$value" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$value"
+}
+
+# write_schema_evolution <pre_dir> <post_install_dir> <post_first_launch_dir> <out_file>
+# 0 unchanged or legally increased (after >= before); 1 schema regression (after < before);
+# 2 schema.txt missing/invalid in before or after snapshot. post_install is recorded for context.
+write_schema_evolution() {
+  local pre_dir="$1" post_install_dir="$2" post_first_dir="$3" out="$4"
+  local before after post_install delta result rc=0
+  before="$(snapshot_schema_version "$pre_dir" || true)"
+  post_install="$(snapshot_schema_version "$post_install_dir" || true)"
+  after="$(snapshot_schema_version "$post_first_dir" || true)"
+  {
+    printf 'schema_before=%s\n' "${before:-unreadable}"
+    printf 'schema_post_install=%s\n' "${post_install:-unreadable}"
+    printf 'schema_after=%s\n' "${after:-unreadable}"
+  } > "$out"
+  if [[ -z "$before" || -z "$after" ]]; then
+    printf 'schema_evolution=unreadable\n' >> "$out"
+    return 2
+  fi
+  before=$((10#$before))
+  after=$((10#$after))
+  delta=$((after - before))
+  if [[ "$after" -lt "$before" ]]; then
+    result="decreased"
+    rc=1
+  elif [[ "$after" -gt "$before" ]]; then
+    result="increased"
+  else
+    result="unchanged"
+  fi
+  {
+    printf 'schema_delta=%s\n' "$delta"
+    printf 'schema_evolution=%s\n' "$result"
+  } >> "$out"
+  return "$rc"
+}
+
 snapshot_app_data() {
   local phase="$1"
   local dir="$EVIDENCE_DIR/snapshots/$phase"
@@ -494,10 +631,15 @@ snapshot_app_data() {
   fi
 
   app_list_dir "$mode" "shared_prefs" > "$dir/shared-prefs.txt" 2>/dev/null || true
-  if app_file_exists "$mode" "shared_prefs/$SECRET_PREFS_NAME.xml"; then
-    printf 'secret_prefs_present=yes\n' >> "$dir/access.txt"
+  if app_file_exists "$mode" "no_backup/$SECRET_CONTAINER_NAME"; then
+    printf 'v2_secret_container_present=yes\n' >> "$dir/access.txt"
   else
-    printf 'secret_prefs_present=no\n' >> "$dir/access.txt"
+    printf 'v2_secret_container_present=no\n' >> "$dir/access.txt"
+  fi
+  if app_file_exists "$mode" "shared_prefs/$SECRET_PREFS_NAME.xml"; then
+    printf 'legacy_secret_prefs_present=yes\n' >> "$dir/access.txt"
+  else
+    printf 'legacy_secret_prefs_present=no\n' >> "$dir/access.txt"
   fi
   if app_file_exists "$mode" "shared_prefs/$GENERAL_PREFS_NAME.xml"; then
     printf 'general_prefs_present=yes\n' >> "$dir/access.txt"
@@ -511,12 +653,28 @@ snapshot_app_data() {
   else
     prefix="/data/data/$PACKAGE/files/"
   fi
-  pdf_manifest "$mode" \
-    | awk -F '\t' -v p="$prefix" 'BEGIN { OFS="\t" } NF >= 3 { $3 = substr($3, length(p) + 1); print }' \
-    > "$dir/pdf-files.tsv"
+  : > "$dir/pdf-files.tsv"
+  : > "$dir/pdf-files.raw"
+  : > "$dir/pdf-manifest.err"
+  local manifest_rc=0
+  pdf_manifest "$mode" > "$dir/pdf-files.raw" 2>>"$dir/pdf-manifest.err" || manifest_rc=$?
+  awk -F '\t' -v p="$prefix" 'BEGIN { OFS="\t" } NF >= 3 { $3 = substr($3, length(p) + 1); print }' \
+    "$dir/pdf-files.raw" > "$dir/pdf-files.tsv"
+  rm -f "$dir/pdf-files.raw"
 
+  local pdf_hash_reason=""
   if grep -q '^UNAVAILABLE' "$dir/pdf-files.tsv" 2>/dev/null; then
+    pdf_hash_reason="unavailable-hash"
+  elif [[ "$manifest_rc" -ne 0 ]]; then
+    pdf_hash_reason="manifest-failed"
+  elif [[ -s "$dir/pdf-manifest.err" ]]; then
+    pdf_hash_reason="manifest-error"
+  fi
+  if [[ -n "$pdf_hash_reason" ]]; then
     printf 'pdf_hash=unavailable\n' >> "$dir/access.txt"
+    printf 'pdf_hash_reason=%s\n' "$pdf_hash_reason" >> "$dir/access.txt"
+  else
+    printf 'pdf_hash=complete\n' >> "$dir/access.txt"
   fi
 
   if have python3; then
@@ -570,7 +728,10 @@ try:
             f.write("%s=%s\n" % (key, cur.execute(sql).fetchone()[0]))
 
     dump("read-items.tsv",
-         cur.execute("SELECT key, lastReadAt FROM items WHERE isRead=1 ORDER BY key").fetchall(),
+         cur.execute(
+             "SELECT key, isRead, COALESCE(lastReadAt, '') FROM items "
+             "WHERE isRead=1 OR lastReadAt IS NOT NULL ORDER BY key"
+         ).fetchall(),
          True)
     dump("read-titles.tsv",
          cur.execute("SELECT key, title FROM items WHERE isRead=1 ORDER BY key").fetchall(),
@@ -607,10 +768,21 @@ compare_snapshots() {
   local pre="$1" post="$2" out="$3" f any_diff=0
   : > "$out"
 
-  for f in counts.txt read-items.tsv page-progress.tsv cached-pdfs.tsv pdf-files.tsv; do
+  for f in schema.txt counts.txt read-items.tsv page-progress.tsv cached-pdfs.tsv pdf-files.tsv; do
     if [[ ! -f "$pre/$f" || ! -f "$post/$f" ]]; then
       printf 'MISSING\t%s\n' "$f" >> "$out"
       return 2
+    fi
+  done
+
+  # A missing/partial PDF hash (no sha256sum or unreadable cache files) or a manifest error means
+  # this snapshot pair cannot support a pass: return 3 so callers record notCovered.
+  local dir status
+  for dir in "$pre" "$post"; do
+    status="$(snapshot_pdf_hash_status "$dir" || true)"
+    if [[ "$status" != "complete" ]]; then
+      printf 'INCOMPLETE\tpdf_hash_%s\n' "$status" >> "$out"
+      return 3
     fi
   done
 
@@ -692,7 +864,7 @@ record_result() {
 case_title() {
   case "$1" in
     PRE-01) echo "主机侧：包名/签名/版本序预检" ;;
-    UPG-01) echo "同签名原位升级 install -r 与数据快照 diff" ;;
+    UPG-01) echo "同签名原位升级 install -r 与首次启动后数据快照 diff" ;;
     UPG-02) echo "升级后冷启动、已读/页码/离线 PDF/凭据核对" ;;
     DBG-01) echo "旧 Debug 包 → 候选包：预期签名冲突且旧数据不变" ;;
     DBG-02) echo "卸载旧 Debug 包：数据不可恢复风险确认（破坏性）" ;;
@@ -703,7 +875,7 @@ case_title() {
 case_requires() {
   case "$1" in
     PRE-01) echo "两个已签名 APK + aapt/apksigner（缺失则 notCovered）" ;;
-    UPG-01) echo "adb 设备；baseline.versionCode < candidate；种子数据" ;;
+    UPG-01) echo "adb 设备；baseline.versionCode < candidate；种子数据；离线+自动同步关闭的首次启动" ;;
     UPG-02) echo "UPG-01 已安装候选；交互式执行者" ;;
     DBG-01) echo "--debug-apk + --allow-destructive-uninstall" ;;
     DBG-02) echo "DBG-01 pass + --allow-destructive-uninstall" ;;
@@ -726,13 +898,21 @@ EOF
       cat <<'EOF'
 1. 确认设备 API >= 26；同包名应用未安装（否则需 --uninstall-first，破坏性）。
 2. adb install <baseline.apk>；校验 pm list packages 与 dumpsys versionCode。
-3. 启动基线包，播种数据：同步至少 1 篇带 PDF 的文献；打开 PDF 翻到第 N 页（N>=2）；
+3. 启动基线包，播种数据：同步至少 1 篇带 PDF 的文献；标记一条已读，另选一条标记已读后再
+   标记未读（保留 lastReadAt 时间戳）；打开 PDF 翻到第 N 页（N>=2）；关闭自动同步；
    确认 files/pdf_cache 中落盘；返回列表。
-4. force-stop 后快照 Room DB（zotero_od.db + -wal + -shm）与 files/pdf_cache。
+4. force-stop 后快照 Room DB（zotero_od.db + -wal + -shm）与 files/pdf_cache，并探测
+   no_backup/zotero_reader_secure_secrets_v2.bin 与 shared_prefs/zotero_od_secure_secrets.xml。
 5. 校验种子：items_read>=1、lastReadPage>0 的附件>=1、localCachePath 非空>=1、
    pdf_cache 文件>=1；不足记 notCovered。
 6. adb install -r <candidate.apk>；记录退出码与完整输出。
-7. 校验 dumpsys versionCode == candidate；force-stop 后再次快照，逐文件 diff。
+7. 校验 dumpsys versionCode == candidate；force-stop 后再次快照 post-install，逐文件 diff。
+8. 保留 post-install 快照；在飞行模式（离线）且设置中自动同步关闭的条件下首次启动候选包，
+   等待进程启动并完成 Room 初始化后 force-stop，取 post-first-launch 快照。
+9. 记录 schema_before → schema_after（允许 user_version 合法递增而非硬判失败）；核对
+   counts.txt、read-items.tsv（key,isRead,lastReadAt）、page-progress.tsv、cached-pdfs.tsv、
+   pdf-files.tsv 无丢失；凭据同时按 v2 容器与 legacy prefs 探测。
+10. pdf_hash=unavailable 或权限不足导致哈希覆盖不完整时显式记 notCovered，不得判 pass。
 EOF
       ;;
     UPG-02)
@@ -779,8 +959,12 @@ EOF
       cat <<'EOF'
 - baseline 安装成功；candidate install -r 退出码 0，无 INSTALL_FAILED_*。
 - 安装后 versionCode 为候选值，包仍存在。
-- counts.txt / read-items.tsv / page-progress.tsv / cached-pdfs.tsv / pdf-files.tsv
-  与升级前逐字节一致（F9/F10）。
+- counts.txt / read-items.tsv（含已读与保留 lastReadAt 的未读条目）/ page-progress.tsv /
+  cached-pdfs.tsv / pdf-files.tsv 在 post-install 与 post-first-launch 两次快照均无丢失。
+- 首次启动后 schema user_version 不得回退；合法递增记录在 schema-evolution.txt，不硬判失败。
+- 凭据探测记录 v2_secret_container_present 与 legacy_secret_prefs_present；已有凭据不得消失
+  （legacy XML 可在首次启动迁入 v2 容器）。
+- pdf_hash=unavailable / 权限不足：显式降级 notCovered，不得判 pass。
 - 快照不可读（非 debuggable 且无 root）：notCovered，不写成 pass（F8）。
 EOF
       ;;
@@ -811,7 +995,7 @@ EOF
 case_failure() {
   case "$1" in
     PRE-01) echo "F1 包名不一致 / F2 版本序不递增 / F3 签名不一致或未签名" ;;
-    UPG-01) echo "F4 baseline 安装失败 / F5 candidate install -r 非 0 / F6 版本不符 / F9 DB 状态变化 / F10 PDF 缺失或哈希变化" ;;
+    UPG-01) echo "F4 baseline 安装失败 / F5 candidate install -r 非 0 / F6 版本不符 / F9 DB 状态或 schema 回退 / F10 PDF 缺失或哈希变化 / F18 凭据容器消失（pdf_hash=unavailable 等覆盖不足记 notCovered）" ;;
     UPG-02) echo "F11 崩溃 / F12 已读丢失 / F13 页码丢失 / F14 离线 PDF 打不开 / F18 凭据丢失" ;;
     DBG-01) echo "F15 debug 包意外可被覆盖 / F16 失败安装改动了旧数据" ;;
     DBG-02) echo "F17 卸载后包或数据仍存在" ;;
@@ -881,6 +1065,21 @@ write_report() {
     if [[ -f "$EVIDENCE_DIR/snapshot-diff.txt" ]]; then
       printf '\n## 快照 diff\n\n```diff\n'
       cat "$EVIDENCE_DIR/snapshot-diff.txt"
+      printf '```\n'
+    fi
+    if [[ -f "$EVIDENCE_DIR/snapshot-diff-first-launch.txt" ]]; then
+      printf '\n## 首次启动后快照 diff\n\n```diff\n'
+      cat "$EVIDENCE_DIR/snapshot-diff-first-launch.txt"
+      printf '```\n'
+    fi
+    if [[ -f "$EVIDENCE_DIR/schema-evolution.txt" ]]; then
+      printf '\n## Schema 演进\n\n```text\n'
+      cat "$EVIDENCE_DIR/schema-evolution.txt"
+      printf '```\n'
+    fi
+    if [[ -f "$EVIDENCE_DIR/first-launch-condition.txt" ]]; then
+      printf '\n## 首次启动条件\n\n```text\n'
+      cat "$EVIDENCE_DIR/first-launch-condition.txt"
       printf '```\n'
     fi
     printf '\n## 未覆盖 / 不得声称\n\n'
@@ -1031,6 +1230,44 @@ launch_app() {
 crash_count() {
   adb_shell logcat -d -b crash -v threadtime 2>/dev/null \
     | grep -c "$PACKAGE" 2>/dev/null || true
+}
+
+# Starts the candidate for its very first launch. Unlike launch_app it does not sleep a fixed
+# time: wait_for_first_launch_room below waits for the process and the Room database instead.
+launch_first_launch_candidate() {
+  local out
+  adb_shell am force-stop "$PACKAGE" >/dev/null 2>&1 || true
+  out="$(adb_shell am start -W -n "$PACKAGE/$MAIN_ACTIVITY" 2>&1)" || true
+  printf '%s\n' "$out" | tee "$EVIDENCE_DIR/first-launch.txt"
+  if printf '%s' "$out" | grep -qi 'Error:'; then
+    return 1
+  fi
+  return 0
+}
+
+# Waits until the package process is running and the Room database is readable, then leaves a
+# short settle window for first-launch Room initialization before the caller force-stops.
+wait_for_first_launch_room() {
+  local mode="$1"
+  local timeout="${UPGRADE_FIRST_LAUNCH_TIMEOUT_SECONDS:-30}"
+  local settle="${UPGRADE_FIRST_LAUNCH_SETTLE_SECONDS:-3}"
+  local waited=0 pid
+  if [[ "$mode" == "none" ]]; then
+    return 1
+  fi
+  while [[ "$waited" -lt "$timeout" ]]; do
+    pid="$(adb_shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' || true)"
+    if [[ -n "$pid" ]] && app_file_exists "$mode" "databases/$DB_NAME"; then
+      FIRST_LAUNCH_PID="$pid"
+      if [[ "$settle" -gt 0 ]]; then
+        sleep "$settle"
+      fi
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -1221,9 +1458,11 @@ run_upg_01() {
 请在设备上完成：
   1) 设置 → Zotero 文库：填入只读测试 Key，立即同步至少 1 篇带 PDF 的文献；
   2) 打开该条目，详情页点「标记已读」（item.isRead=1）；
+     另选一条标记已读后再点「标记未读」，保留 lastReadAt 时间戳（用于阅读状态快照）；
   3) 打开 PDF，翻到第 N 页（N>=2，0-based 会写成 lastReadPage=N-1），返回列表；
   4) 确认 PDF 已落盘到应用私有 files/pdf_cache/（OneDrive 下载或本地镜像均可）；
-  5) 不要清除数据、不要重新登录、不要卸载。
+  5) 在设置中保持「自动同步」关闭（默认关闭；如已开启请先关闭）；
+  6) 不要清除数据、不要重新登录、不要卸载。
 EOF
   if [[ ! -t 0 ]]; then
     record_result UPG-01 "notCovered" "non-interactive：无法播种并确认"
@@ -1286,30 +1525,144 @@ EOF
   fi
   UPG_INSTALLED=1
 
+  # --- Original post-install snapshot (before the candidate has ever been launched). ---
+  local coverage_reasons=""
   if snapshot_app_data "post-install"; then
     append_retention "post-install"
-    local pre_secret="" post_secret=""
-    if [[ -f "$EVIDENCE_DIR/snapshots/pre-upgrade/access.txt" ]]; then
-      pre_secret="$(sed -n 's/^secret_prefs_present=//p' "$EVIDENCE_DIR/snapshots/pre-upgrade/access.txt" | head -n 1)"
-    fi
-    post_secret="$(sed -n 's/^secret_prefs_present=//p' "$EVIDENCE_DIR/snapshots/post-install/access.txt" | head -n 1)"
-    if [[ "$pre_secret" == "yes" && "$post_secret" != "yes" ]]; then
-      record_result UPG-01 "fail" "F18 升级后加密凭据容器消失（shared_prefs/$SECRET_PREFS_NAME.xml）"
+    local cred_rc=0
+    check_credentials_preserved \
+      "$EVIDENCE_DIR/snapshots/pre-upgrade/access.txt" \
+      "$EVIDENCE_DIR/snapshots/post-install/access.txt" "install" || cred_rc=$?
+    if [[ "$cred_rc" -eq 1 ]]; then
+      record_result UPG-01 "fail" "F18 升级后加密凭据容器消失（no_backup/$SECRET_CONTAINER_NAME 或 shared_prefs/$SECRET_PREFS_NAME.xml）"
       return
+    elif [[ "$cred_rc" -eq 2 ]]; then
+      coverage_reasons="${coverage_reasons}凭据存在性证据不完整；"
     fi
     local cmp_rc=0
     compare_snapshots "$EVIDENCE_DIR/snapshots/pre-upgrade" "$EVIDENCE_DIR/snapshots/post-install" \
       "$EVIDENCE_DIR/snapshot-diff.txt" || cmp_rc=$?
-    if [[ "$cmp_rc" -eq 0 ]]; then
-      record_result UPG-01 "pass" "install -r 成功；DB/已读/页码/pdf_cache 快照一致"
-    elif [[ "$cmp_rc" -eq 1 ]]; then
+    if [[ "$cmp_rc" -eq 1 ]]; then
       record_result UPG-01 "fail" "F9/F10 快照有差异，见 snapshot-diff.txt"
-    else
-      record_result UPG-01 "notCovered" "F8 快照不完整，无法比较"
+      return
+    elif [[ "$cmp_rc" -eq 3 ]]; then
+      coverage_reasons="${coverage_reasons}install 后 PDF 哈希不可用或权限不完整（pdf_hash=unavailable，见 snapshots/post-install/access.txt）；"
+    elif [[ "$cmp_rc" -ne 0 ]]; then
+      coverage_reasons="${coverage_reasons}install 后快照不完整（MISSING，见 snapshot-diff.txt）；"
     fi
   else
     record_result UPG-01 "notCovered" \
       "F8 install -r 与版本校验通过；候选非 debuggable 且无 root，DB 级 diff 不可用"
+    return
+  fi
+
+  # --- New post-first-launch snapshot (offline + auto-sync disabled, Room migration allowed). ---
+  echo
+  echo "== UPG-01 候选包首次启动（离线 + 禁用自动同步）=="
+  local data_mode auto_sync_state
+  data_mode="$(data_access_mode)"
+  auto_sync_state="$(general_prefs_auto_sync_state "$data_mode")"
+  if [[ "$auto_sync_state" == "enabled" || "$auto_sync_state" == "unknown" ]]; then
+    record_result UPG-01 "notCovered" \
+      "首次启动条件未满足：自动同步状态=$auto_sync_state；请确认设置中自动同步已关闭后重跑（未取 post-first-launch 快照）"
+    return
+  fi
+  cat <<'EOF'
+首次启动候选包会执行 Room 迁移。请先完成：
+  1) 打开飞行模式（或断开 Wi-Fi/移动数据），确认设备处于离线状态；
+  2) 确认应用设置中「自动同步」仍处于关闭状态（默认关闭）；
+  3) 不要清除数据、不要卸载。
+EOF
+  if [[ ! -t 0 ]]; then
+    record_result UPG-01 "notCovered" "non-interactive：无法确认离线/禁用自动同步后首次启动（未取 post-first-launch 快照）"
+    return
+  fi
+  printf '确认设备离线且自动同步已关闭后按 Enter，脚本将启动候选包并等待 Room 初始化...'
+  read -r _ || true
+  local airplane_mode
+  airplane_mode="$(adb_shell settings get global airplane_mode_on 2>/dev/null | tr -d '\r' || true)"
+  local offline_evidence="operator-attested"
+  if [[ "$airplane_mode" == "1" ]]; then
+    offline_evidence="airplane-mode-on"
+  else
+    echo "提示：未检测到飞行模式=1；将按执行者确认的离线状态记录（operator-attested）。"
+  fi
+  {
+    printf 'phase=post-first-launch\n'
+    printf 'network_offline=%s\n' "$offline_evidence"
+    printf 'auto_sync_state=%s\n' "$auto_sync_state"
+    printf 'timestamp_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$EVIDENCE_DIR/first-launch-condition.txt"
+
+  if ! launch_first_launch_candidate; then
+    record_result UPG-01 "fail" "F11 候选包首次启动失败"
+    return
+  fi
+  FIRST_LAUNCH_PID=""
+  if ! wait_for_first_launch_room "$data_mode"; then
+    record_result UPG-01 "notCovered" \
+      "首次启动后未能确认进程与 Room 数据库就绪（timeout）；未取 post-first-launch 快照"
+    return
+  fi
+  {
+    printf 'process_seen=yes\n'
+    printf 'process_pid=%s\n' "${FIRST_LAUNCH_PID:-unknown}"
+    printf 'room_db_readable=yes\n'
+  } >> "$EVIDENCE_DIR/first-launch-condition.txt"
+  adb_shell am force-stop "$PACKAGE" >/dev/null 2>&1 || true
+
+  if snapshot_app_data "post-first-launch"; then
+    append_retention "post-first-launch"
+    cred_rc=0
+    check_credentials_preserved \
+      "$EVIDENCE_DIR/snapshots/pre-upgrade/access.txt" \
+      "$EVIDENCE_DIR/snapshots/post-first-launch/access.txt" "first-launch" || cred_rc=$?
+    if [[ "$cred_rc" -eq 1 ]]; then
+      record_result UPG-01 "fail" "F18 首次启动后加密凭据容器消失（v2 容器与 legacy prefs 均不存在）"
+      return
+    elif [[ "$cred_rc" -eq 2 ]]; then
+      coverage_reasons="${coverage_reasons}首次启动后凭据存在性证据不完整；"
+    fi
+
+    local schema_rc=0
+    write_schema_evolution \
+      "$EVIDENCE_DIR/snapshots/pre-upgrade" \
+      "$EVIDENCE_DIR/snapshots/post-install" \
+      "$EVIDENCE_DIR/snapshots/post-first-launch" \
+      "$EVIDENCE_DIR/schema-evolution.txt" || schema_rc=$?
+    local schema_before schema_after
+    schema_before="$(snapshot_schema_version "$EVIDENCE_DIR/snapshots/pre-upgrade" || true)"
+    schema_after="$(snapshot_schema_version "$EVIDENCE_DIR/snapshots/post-first-launch" || true)"
+    if [[ "$schema_rc" -eq 1 ]]; then
+      record_result UPG-01 "fail" "F9 首次启动后 schema user_version 回退（${schema_before} -> ${schema_after}）"
+      return
+    elif [[ "$schema_rc" -eq 2 ]]; then
+      coverage_reasons="${coverage_reasons}首次启动后 schema.txt 缺失或非法；"
+    fi
+
+    local first_cmp_rc=0
+    compare_snapshots "$EVIDENCE_DIR/snapshots/pre-upgrade" \
+      "$EVIDENCE_DIR/snapshots/post-first-launch" \
+      "$EVIDENCE_DIR/snapshot-diff-first-launch.txt" || first_cmp_rc=$?
+    if [[ "$first_cmp_rc" -eq 1 ]]; then
+      record_result UPG-01 "fail" "F9/F10 首次启动后快照有差异，见 snapshot-diff-first-launch.txt"
+      return
+    elif [[ "$first_cmp_rc" -eq 3 ]]; then
+      coverage_reasons="${coverage_reasons}首次启动后 PDF 哈希不可用或权限不完整（pdf_hash=unavailable）；"
+    elif [[ "$first_cmp_rc" -ne 0 ]]; then
+      coverage_reasons="${coverage_reasons}首次启动后快照不完整（MISSING）；"
+    fi
+
+    if [[ -n "$coverage_reasons" ]]; then
+      record_result UPG-01 "notCovered" \
+        "覆盖不完整，降级 notCovered：${coverage_reasons}（install -r 与首次启动快照未发现差异）"
+    else
+      record_result UPG-01 "pass" \
+        "install -r 与首次启动后一致（schema ${schema_before:-?}→${schema_after:-?}）；DB/已读/未读时间戳/页码/pdf_cache 无丢失"
+    fi
+  else
+    record_result UPG-01 "notCovered" \
+      "F8 首次启动后快照不可读，无法验证迁移后数据（install -r 快照结果：${coverage_reasons:-通过}）"
   fi
 }
 
@@ -1472,8 +1825,11 @@ EOF
   local cmp_rc=0
   compare_snapshots "$EVIDENCE_DIR/snapshots/pre-debug" "$EVIDENCE_DIR/snapshots/post-debug" \
     "$EVIDENCE_DIR/snapshot-diff-debug.txt" || cmp_rc=$?
-  if [[ "$cmp_rc" -ne 0 ]]; then
+  if [[ "$cmp_rc" -eq 1 ]]; then
     record_result DBG-01 "fail" "F16 失败安装改动了旧 Debug 数据，见 snapshot-diff-debug.txt"
+    return
+  elif [[ "$cmp_rc" -ne 0 ]]; then
+    record_result DBG-01 "notCovered" "F8/pdf_hash 覆盖不完整，无法证明失败安装未改动旧数据（见 snapshot-diff-debug.txt）"
     return
   fi
 
@@ -1583,6 +1939,12 @@ run_case() {
 # ---------------------------------------------------------------------------
 # 参数解析
 # ---------------------------------------------------------------------------
+# Offline tests source this file to exercise the snapshot/compare/version helpers without running
+# the CLI; only the executable entry point continues below.
+if [[ "${UPGRADE_REHEARSAL_LIB_ONLY:-0}" == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --list)
