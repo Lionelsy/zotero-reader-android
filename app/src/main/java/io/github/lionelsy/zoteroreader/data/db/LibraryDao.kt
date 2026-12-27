@@ -792,6 +792,18 @@ abstract class LibraryDao {
         lastOpenedAt: Long = 0L
     )
 
+    @Query(UPDATE_ATTACHMENT_CACHE_IF_IDENTITY_MATCHES_SQL)
+    abstract suspend fun updateAttachmentCacheIfIdentityMatches(
+        attachmentKey: String,
+        localCachePath: String?,
+        remoteETag: String?,
+        cachedSizeBytes: Long,
+        lastOpenedAt: Long = 0L,
+        expectedVersion: Long,
+        expectedFilename: String,
+        expectedMd5: String
+    ): Int
+
     @Query(
         """
         UPDATE attachments
@@ -2093,6 +2105,26 @@ abstract class LibraryDao {
               AND i.deleted = 0 AND i.isTrashed = 0
             GROUP BY i.`key`
             ORDER BY MAX(a.lastOpenedAt) DESC, i.dateModified DESC
+        """
+
+        /**
+         * Exact statement behind [updateAttachmentCacheIfIdentityMatches]. Updates the cache pointer
+         * only while the row still has the identity the download captured: live (isDeleted = 0),
+         * same version, same filename and the same MD5 normalised to lowercase (null/blank collapse
+         * to ""). Kept as a `const` so the sqlite-jdbc test can run the same SQL on a real SQLite
+         * engine.
+         */
+        internal const val UPDATE_ATTACHMENT_CACHE_IF_IDENTITY_MATCHES_SQL = """
+            UPDATE attachments
+            SET localCachePath = :localCachePath,
+                remoteETag = :remoteETag,
+                cachedSizeBytes = :cachedSizeBytes,
+                lastOpenedAt = CASE WHEN :lastOpenedAt > 0 THEN :lastOpenedAt ELSE lastOpenedAt END
+            WHERE `key` = :attachmentKey
+              AND isDeleted = 0
+              AND version = :expectedVersion
+              AND filename = :expectedFilename
+              AND LOWER(TRIM(COALESCE(md5, ''))) = :expectedMd5
         """
     }
 }

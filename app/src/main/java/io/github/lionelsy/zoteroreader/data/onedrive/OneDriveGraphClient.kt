@@ -903,7 +903,8 @@ class OneDriveGraphClient(
         partFile: File,
         handle: ActiveDownloadHandle,
         forceContentEndpoint: Boolean = false,
-        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit
+        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit,
+        prefetchReservation: PrefetchBudgetReservation? = null
     ): Long {
         val candidatePreSigned = item.downloadUrl?.trim()
         val hasPreAuthUrl = !forceContentEndpoint && isUsablePreSignedDownloadUrl(candidatePreSigned)
@@ -965,6 +966,9 @@ class OneDriveGraphClient(
                             val read = input.read(buffer)
                             if (read == -1) break
                             if (read > 0) {
+                                if (prefetchReservation != null && !prefetchReservation.reserve(read.toLong())) {
+                                    throw PrefetchBudgetExceededException(handle.attachmentKey)
+                                }
                                 output.write(buffer, 0, read)
                                 bytesRead += read
                                 val nowMs = System.nanoTime() / 1_000_000L

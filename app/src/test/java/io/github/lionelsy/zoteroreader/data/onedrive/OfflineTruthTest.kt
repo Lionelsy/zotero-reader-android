@@ -133,9 +133,19 @@ class OfflineTruthTest {
         val prefs = AppPreferences.createForTesting(strings = strings).apply {
             localStorageMirrorPath = mirrorDir.absolutePath
         }
+        val metadata = FakeAttachmentCacheMetadataStore().apply {
+            putAttachment(
+                AttachmentEntity(
+                    key = "MISSING1",
+                    parentItemKey = "ITEM1",
+                    filename = "NotThere.pdf",
+                    contentType = "application/pdf"
+                )
+            )
+        }
         val manager = OneDriveFileManager(
             cacheRootDir = cacheDir,
-            metadataStore = FakeAttachmentCacheMetadataStore(),
+            metadataStore = metadata,
             prefs = prefs,
             authService = FakeOneDriveAuthService(),
             okHttpClient = OkHttpClient(),
@@ -170,9 +180,19 @@ class OfflineTruthTest {
         val prefs = AppPreferences.createForTesting(strings = strings).apply {
             localStorageMirrorPath = mirrorDir.absolutePath
         }
+        val metadata = FakeAttachmentCacheMetadataStore().apply {
+            putAttachment(
+                AttachmentEntity(
+                    key = key,
+                    parentItemKey = "ITEM1",
+                    filename = "Paper.pdf",
+                    contentType = "application/pdf"
+                )
+            )
+        }
         val manager = OneDriveFileManager(
             cacheRootDir = cacheDir,
-            metadataStore = FakeAttachmentCacheMetadataStore(),
+            metadataStore = metadata,
             prefs = prefs,
             authService = FakeOneDriveAuthService(),
             okHttpClient = OkHttpClient(),

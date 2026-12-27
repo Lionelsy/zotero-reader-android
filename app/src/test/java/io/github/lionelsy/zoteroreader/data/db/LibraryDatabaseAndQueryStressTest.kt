@@ -1828,6 +1828,32 @@ class LibraryDatabaseAndQueryStressTest {
             lastOpenedAt: Long
         ) = Unit
 
+        override suspend fun updateAttachmentCacheIfIdentityMatches(
+            attachmentKey: String,
+            localCachePath: String?,
+            remoteETag: String?,
+            cachedSizeBytes: Long,
+            lastOpenedAt: Long,
+            expectedVersion: Long,
+            expectedFilename: String,
+            expectedMd5: String
+        ): Int = synchronized(attachments) {
+            val existing = attachments[attachmentKey] ?: return@synchronized 0
+            if (existing.isDeleted) return@synchronized 0
+            if (existing.version != expectedVersion) return@synchronized 0
+            if (existing.filename != expectedFilename) return@synchronized 0
+            val normalizedExpected = io.github.lionelsy.zoteroreader.data.onedrive.normalizePublishMd5(expectedMd5)
+            val normalizedStored = io.github.lionelsy.zoteroreader.data.onedrive.normalizePublishMd5(existing.md5)
+            if (normalizedStored != normalizedExpected) return@synchronized 0
+            attachments[attachmentKey] = existing.copy(
+                localCachePath = localCachePath,
+                remoteETag = remoteETag,
+                cachedSizeBytes = cachedSizeBytes,
+                lastOpenedAt = if (lastOpenedAt > 0L) lastOpenedAt else existing.lastOpenedAt
+            )
+            1
+        }
+
         override suspend fun updateAttachmentLastOpened(attachmentKey: String, lastOpenedAt: Long) = Unit
 
         override suspend fun updateReadProgress(

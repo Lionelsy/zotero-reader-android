@@ -17,6 +17,7 @@ import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import io.github.lionelsy.zoteroreader.sync.transfer.PdfTransferCoordinator
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferBatchState
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferCancelReason
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferHandle
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferKind
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferPriority
@@ -31,12 +32,16 @@ import io.github.lionelsy.zoteroreader.ui.pdf.TranslationSkipReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -1387,20 +1392,24 @@ class PdfCacheManager internal constructor(
             // Dropping the prefetch coroutine must stop the app-scoped coordinator work too; the
             // cache wipe / cancelAllPrefetchesAndAwait caller waits for done and expects idle.
             coordinator.cancelBatch(batchId)
+            finishBatch()
             withContext(NonCancellable) {
                 withTimeoutOrNull(DEFAULT_PREFETCH_QUIESCE_TIMEOUT_MS) {
                     coordinator.queue.first { snapshot ->
                         val batchState = snapshot.batches.firstOrNull { it.id == batchId }?.state
-                        (batchState == null || batchState == TransferBatchState.CANCELLED) &&
-                            snapshot.items.none {
-                                it.belongsToBatch(batchId) &&
-                                    (it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING)
-                            }
+                        val batchIsTerminal = batchState == null ||
+                            batchState == TransferBatchState.CANCELLED ||
+                            batchState == TransferBatchState.COMPLETED ||
+                            batchState == TransferBatchState.COMPLETED_WITH_FAILURES
+                        batchIsTerminal && snapshot.items.none {
+                            it.belongsToBatch(batchId) &&
+                                (it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING)
+                        }
                     }
                     true
                 }
             }
-            finishBatch()
+            finishBatch() // idempotent (AtomicBoolean)
             throw ce
         } finally {
             finishBatch()
@@ -1456,9 +1465,33 @@ class PdfCacheManager internal constructor(
         val completed = java.util.concurrent.atomic.AtomicInteger(0)
         var stoppedBySourceFailure = false
 
-        val handles = targets.map { target ->
+        val resolvedInResolver = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val handles = ArrayList<Pair<TranslationAttachmentTarget, TransferHandle>>(total)
+        for (target in targets) {
             val key = target.attachment.key
-            coordinator.enqueue(
+            // A-05-1: cancellation of the producer must unwind through the outer catch (cancelBatch +
+            // quiesce + finishBatch + rethrow), never be swallowed as a per-target "continue".
+            currentCoroutineContext().ensureActive()
+            if (coordinator.isBatchClosed(batchId)) {
+                if (coordinator.isBatchClosedBySourceFailure(batchId)) {
+                    // B-05-1: closed by source failure -> unqueued targets count as failed + stopped.
+                    failedKeys += key
+                    failureByKey[key] = TransferSourceStoppedException(
+                        key,
+                        IllegalStateException("Transfer batch admission closed after source failure")
+                    )
+                    stoppedBySourceFailure = true
+                    onItemState(TranslationItemProgress(target.itemKey, key, TranslationItemState.FAILED))
+                } else {
+                    // Closed by cancel / finalize / normal completion: reuse reports cancelled, 0 downloads,
+                    // no failure or stoppedBySourceFailure flag.
+                    cancelledKeys += key
+                    onItemState(TranslationItemProgress(target.itemKey, key, TranslationItemState.CANCELLED))
+                }
+                onProgress(completed.incrementAndGet(), total, key)
+                continue
+            }
+            val handle = coordinator.enqueue(
                 attachment = target.attachment,
                 kind = TransferKind.TRANSLATION_BATCH,
                 priority = TransferPriority.USER_BATCH,
@@ -1481,10 +1514,7 @@ class PdfCacheManager internal constructor(
                         resolverBlock()
                     }
                     if (result.isSuccess) {
-                        val file = result.getOrThrow()
-                        resolved[key] = file to (
-                            provenance?.lastResolutionSource(key) ?: AttachmentResolutionSource.CACHE
-                            )
+                        resolvedInResolver += key
                         onItemState(TranslationItemProgress(target.itemKey, key, TranslationItemState.SUCCEEDED))
                     } else {
                         val failure = result.exceptionOrNull()
@@ -1523,14 +1553,16 @@ class PdfCacheManager internal constructor(
                     result
                 }
             )
+            handles += target to handle
         }
-        handles.forEachIndexed { index, handle ->
-            val target = targets[index]
+        handles.forEach { (target, handle) ->
             val key = target.attachment.key
-            val result = try {
-                handle.result.await()
-            } catch (ce: CancellationException) {
-                throw ce
+            val result = awaitBatchResultOrCut(handle, coordinator, batchId)
+            if (result == null) {
+                cancelledKeys += key
+                onItemState(TranslationItemProgress(target.itemKey, key, TranslationItemState.CANCELLED))
+                onProgress(completed.incrementAndGet(), total, key)
+                return@forEach
             }
             if (result.isSuccess) {
                 val file = result.getOrNull()
@@ -1539,7 +1571,11 @@ class PdfCacheManager internal constructor(
                         file to (provenance?.lastResolutionSource(key) ?: AttachmentResolutionSource.CACHE)
                     ) == null
                 ) {
-                    onItemState(TranslationItemProgress(target.itemKey, key, TranslationItemState.SUCCEEDED))
+                    if (!resolvedInResolver.remove(key)) {
+                        onItemState(TranslationItemProgress(target.itemKey, key, TranslationItemState.SUCCEEDED))
+                    }
+                } else {
+                    resolvedInResolver.remove(key)
                 }
             } else {
                 val failure = result.exceptionOrNull()
@@ -1580,6 +1616,7 @@ class PdfCacheManager internal constructor(
             }
             onProgress(completed.incrementAndGet(), total, key)
         }
+        currentCoroutineContext().ensureActive()
         val failures = failureByKey.values.toList()
         val lastFailure = failures.firstOrNull {
             it is OneDriveAuthException ||
@@ -1616,6 +1653,32 @@ class PdfCacheManager internal constructor(
             Result.failure(safeFailure)
         } else {
             Result.success(report)
+        }
+    }
+
+    private suspend fun awaitBatchResultOrCut(
+        handle: TransferHandle,
+        coordinator: PdfTransferCoordinator,
+        batchId: String
+    ): Result<File>? {
+        if (handle.result.isCompleted) return handle.result.await()
+        currentCoroutineContext().ensureActive()
+        if (coordinator.isBatchCancelled(batchId)) return null
+        return coroutineScope {
+            val cut = CompletableDeferred<Unit>()
+            val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.awaitBatchCancelled(batchId)
+                cut.complete(Unit)
+            }
+            try {
+                val raced: Result<File>? = select {
+                    handle.result.onAwait { it }
+                    cut.onAwait { null }
+                }
+                if (raced == null && handle.result.isCompleted) handle.result.await() else raced
+            } finally {
+                watcher.cancel()
+            }
         }
     }
 

@@ -46,11 +46,14 @@ class OrphanPartSweepTest {
         prefs = AppPreferences.createForTesting(strings = strings)
     }
 
-    private fun newManager(graphBaseUrl: String? = null): OneDriveFileManager =
+    private fun newManager(
+        graphBaseUrl: String? = null,
+        metadataStore: FakeAttachmentCacheMetadataStore = FakeAttachmentCacheMetadataStore()
+    ): OneDriveFileManager =
         if (graphBaseUrl == null) {
             OneDriveFileManager(
                 cacheRootDir = cacheDir,
-                metadataStore = FakeAttachmentCacheMetadataStore(),
+                metadataStore = metadataStore,
                 prefs = prefs,
                 authService = FakeOneDriveAuthService(),
                 okHttpClient = OkHttpClient(),
@@ -59,7 +62,7 @@ class OrphanPartSweepTest {
         } else {
             OneDriveFileManager(
                 cacheRootDir = cacheDir,
-                metadataStore = FakeAttachmentCacheMetadataStore(),
+                metadataStore = metadataStore,
                 prefs = prefs,
                 authService = FakeOneDriveAuthService(),
                 okHttpClient = OkHttpClient(),
@@ -135,7 +138,11 @@ class OrphanPartSweepTest {
         }
         server.start()
         try {
-            val manager = newManager(graphBaseUrl = server.url("/").toString())
+            val metadata = FakeAttachmentCacheMetadataStore().apply { putAttachment(attachment(key)) }
+            val manager = newManager(
+                graphBaseUrl = server.url("/").toString(),
+                metadataStore = metadata
+            )
             val download = launch(Dispatchers.IO) { manager.ensureCachedAttachment(attachment(key)) }
             assertTrue("the download must reach the resolver", entered.await(5, TimeUnit.SECONDS))
 
