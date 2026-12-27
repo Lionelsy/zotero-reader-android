@@ -58,5 +58,16 @@ jobs:
       - name: License check script fixture tests
         run: bash scripts/tests/license-check-test.sh
 
-      - name: Run JVM unit tests and release lint
-        run: ./gradlew :app:testDebugUnitTest :app:lintRelease --no-daemon --stacktrace
+      # Version parsing/tag/artifact metadata checks used by release.yml. Offline fixtures, no
+      # Gradle, Docker or build output. Run on every push so the release gate cannot rot.
+      - name: Version consistency script fixture tests
+        run: bash scripts/tests/check-version-consistency-test.sh
+
+      # Offline tests for the upgrade rehearsal script: real bash syntax check, snapshot/compare,
+      # credential-container presence, schema evolution and PRE-01 version checks with mocked
+      # device data. No emulator, adb or APK needed.
+      - name: Upgrade rehearsal script tests
+        run: bash scripts/tests/upgrade-rehearsal-test.sh
+
+      - name: Run JVM unit tests, release lint, and build androidTest
+        run: ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleDebugAndroidTest --no-daemon --stacktrace
