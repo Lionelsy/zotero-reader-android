@@ -22,7 +22,6 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -194,7 +193,7 @@ class TranslationBatchCancellationBoundaryTest {
         }
     }
 
-    private fun TestScope.newFixture(coordinatorScope: CoroutineScope = backgroundScope): Fixture {
+    private fun TestScope.newFixture(): Fixture {
         val cacheDir = tempFolder.root.canonicalFile
         val cacheRootDir = cacheDir
         val strings = ResourceFileAppStrings()
@@ -210,7 +209,7 @@ class TranslationBatchCancellationBoundaryTest {
         )
         val recording = RecordingBatchPrefetchService(real)
         return Fixture(
-            scope = coordinatorScope,
+            scope = backgroundScope,
             scheduler = testScheduler,
             cacheDir = cacheDir,
             cacheRootDir = cacheRootDir,
@@ -1022,56 +1021,6 @@ class TranslationBatchCancellationBoundaryTest {
             assertTrue("an all-failed reuse wraps into SafeDownloadException, was $failure", failure is SafeDownloadException)
             assertFalse("a source-failure close must not be reported as cancellation", failure is DownloadCancelledException)
             val batch = coordinator.queue.value.batches.single { it.id == "b-src" }
-            assertEquals(TransferBatchState.COMPLETED_WITH_FAILURES, batch.state)
-            assertTrue(batch.shouldNotifyCompletion)
-            assertTrue(coordinator.notices.value.isEmpty())
-            assertSettled()
-        }
-    }
-
-    @Test
-    fun sourceFailureWinningBetweenClosedCheckAndEnqueueClassifiesRejectedTargetAsFailed() = runTest {
-        val coordinatorScope = CoroutineScope(Dispatchers.Unconfined)
-        val f = newFixture(coordinatorScope)
-        with(f) {
-            val targets = targetsFor("R0000001", "R0000002")
-            targets.forEach { metadata.putAttachment(it.attachment) }
-            // The hook closes the batch by a real source-stopping resolver failure right after the
-            // producer's isBatchClosed check returned false and before its enqueue takes the lock.
-            manager.beforeBatchEnqueueForTest = { key ->
-                if (key == "R0000001") {
-                    coordinator.enqueue(
-                        attachment = pdfAttachment("STOP0002"),
-                        kind = TransferKind.TRANSLATION_BATCH,
-                        priority = TransferPriority.USER_BATCH,
-                        batchId = "b-race",
-                        resolver = { Result.failure(OneDriveAuthException("expired")) }
-                    )
-                }
-            }
-            val result = manager.prefetchTranslationBatch(
-                batchRequest(targets).copy(batchId = "b-race"),
-                onProgress = { _, _, _ -> },
-                onItemState = { recording.itemStates += it }
-            )
-            runCurrent()
-
-            assertTrue(recording.calls.isEmpty())
-            assertEquals(0, server.requestCount)
-            targets.forEach { targetItem ->
-                val key = targetItem.attachment.key
-                val events = recording.itemStates.filter { it.attachmentKey == key }
-                assertEquals(1, events.size)
-                assertEquals(TranslationItemState.FAILED, events.single().state)
-            }
-            assertTrue("an all-failed admission race must settle as failure: $result", result.isFailure)
-            val failure = result.exceptionOrNull()
-            assertTrue("expected SafeDownloadException, was $failure", failure is SafeDownloadException)
-            assertFalse(
-                "a source-failure close must not be reported as cancellation",
-                failure is DownloadCancelledException
-            )
-            val batch = coordinator.queue.value.batches.single { it.id == "b-race" }
             assertEquals(TransferBatchState.COMPLETED_WITH_FAILURES, batch.state)
             assertTrue(batch.shouldNotifyCompletion)
             assertTrue(coordinator.notices.value.isEmpty())

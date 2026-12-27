@@ -247,6 +247,7 @@ class ZoteroCollectionDriftTest {
         h.setUpCredentials()
         try {
             runBlocking {
+                SafeCrashRecorder.clearRecentNonFatalsForTest()
                 val collectionCalls = AtomicInteger(0)
                 val dispatcher = DriftRecordingDispatcher { request ->
                     when {
@@ -278,6 +279,12 @@ class ZoteroCollectionDriftTest {
                 assertEquals(keysC2ToC101.toSet(), h.dao.collections.keys)
                 assertEquals(100, h.dao.collections.size)
                 assertEquals(12L, outcome.toVersion)
+                assertEquals(
+                    0,
+                    SafeCrashRecorder.getRecentNonFatals().count {
+                        it.contains("zotero_collections_pagination_incomplete")
+                    }
+                )
             }
         } finally {
             h.close()
@@ -751,6 +758,7 @@ class ZoteroCollectionDriftTest {
         h.setUpCredentials()
         try {
             runBlocking {
+                SafeCrashRecorder.clearRecentNonFatalsForTest()
                 val collectionCalls = AtomicInteger(0)
                 val dispatcher = DriftRecordingDispatcher { request ->
                     when {
@@ -789,6 +797,12 @@ class ZoteroCollectionDriftTest {
                 assertEquals(12L, h.dao.getSyncState()?.lastCollectionVersion)
                 assertNotNull(h.dao.collections["C101"])
                 assertTrue(h.dao.collections.keys.containsAll(keysC2ToC101.toSet()))
+                assertEquals(
+                    0,
+                    SafeCrashRecorder.getRecentNonFatals().count {
+                        it.contains("zotero_collections_pagination_incomplete")
+                    }
+                )
             }
         } finally {
             h.close()

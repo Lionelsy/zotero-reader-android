@@ -1,20 +1,36 @@
 package io.github.lionelsy.zoteroreader.sync.transfer
 
+import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadCancelledException
+import io.github.lionelsy.zoteroreader.data.onedrive.FakeAttachmentCacheMetadataStore
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthException
+import io.github.lionelsy.zoteroreader.data.onedrive.PdfCacheManager
+import io.github.lionelsy.zoteroreader.data.onedrive.SafeDownloadException
+import io.github.lionelsy.zoteroreader.data.onedrive.TranslationAttachmentTarget
+import io.github.lionelsy.zoteroreader.data.onedrive.TranslationBatchExecutionRequest
+import io.github.lionelsy.zoteroreader.data.onedrive.TranslationItemProgress
+import io.github.lionelsy.zoteroreader.data.onedrive.TranslationItemState
+import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.sync.MaintenanceGate
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationEvidence
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormat
+import io.github.lionelsy.zoteroreader.ui.pdf.TranslationSelectionPolicy
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -24,7 +40,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /**
  * DESIGN-B §5.2.2 batch closure matrix for [PdfTransferCoordinator]: read-only batch closure
@@ -33,6 +51,9 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PdfTransferCoordinatorBatchClosureTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private fun pdfAttachment(key: String): AttachmentEntity = AttachmentEntity(
         key = key,
@@ -1049,5 +1070,97 @@ class PdfTransferCoordinatorBatchClosureTest {
         assertFalse(coordinator.isBatchClosedBySourceFailure("b-src-r"))
         assertFalse(coordinator.isBatchClosed("b-src-r"))
         fixture.assertQuiescent()
+    }
+
+    @Test
+    fun sourceFailureWinningBetweenClosedCheckAndEnqueueClassifiesRejectedTargetAsFailed() = runTest {
+        val strings = ResourceFileAppStrings()
+        val prefs = AppPreferences.createForTesting(strings = strings)
+        val metadata = FakeAttachmentCacheMetadataStore()
+        val gate = MaintenanceGate()
+        var starts = 0
+        var stops = 0
+        val tracker = ForegroundWorkTracker(
+            startService = { starts++ },
+            stopService = { stops++ }
+        )
+        val fakeService = FakeFileService()
+        val coordinatorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val coordinator = PdfTransferCoordinator(
+                scope = coordinatorScope,
+                fileServiceProvider = { fakeService },
+                maintenanceGate = gate,
+                workTracker = tracker
+            )
+            val manager = PdfCacheManager(
+                cacheRootDir = tempFolder.newFolder("cache"),
+                metadataStore = metadata,
+                prefs = prefs,
+                fileService = fakeService,
+                strings = strings,
+                transferCoordinator = coordinator
+            ).apply { ioDispatcher = StandardTestDispatcher(testScheduler) }
+            val targets = listOf("R0000001", "R0000002").map { key ->
+                val attachment = pdfAttachment(key)
+                metadata.putAttachment(attachment)
+                TranslationAttachmentTarget(
+                    itemKey = attachment.parentItemKey ?: "ITEM_$key",
+                    itemTitle = "Paper $key",
+                    attachment = attachment,
+                    evidence = TranslationEvidence.FILENAME_MARKER,
+                    format = TranslationFormat.MONO
+                )
+            }
+            val itemStates = mutableListOf<TranslationItemProgress>()
+            // The hook closes the batch by a real source-stopping resolver failure right after the
+            // producer's isBatchClosed check returned false and before its enqueue takes the lock.
+            manager.beforeBatchEnqueueForTest = { key ->
+                if (key == "R0000001") {
+                    coordinator.enqueue(
+                        attachment = pdfAttachment("STOP0002"),
+                        kind = TransferKind.TRANSLATION_BATCH,
+                        priority = TransferPriority.USER_BATCH,
+                        batchId = "b-race",
+                        resolver = { Result.failure(OneDriveAuthException("expired")) }
+                    )
+                }
+            }
+            val result = manager.prefetchTranslationBatch(
+                TranslationBatchExecutionRequest(
+                    targets = targets,
+                    policy = TranslationSelectionPolicy(),
+                    batchId = "b-race"
+                ),
+                onProgress = { _, _, _ -> },
+                onItemState = { itemStates += it }
+            )
+            runCurrent()
+
+            assertTrue("no resolver should run after the batch closes", fakeService.keys.isEmpty())
+            targets.forEach { targetItem ->
+                val key = targetItem.attachment.key
+                val events = itemStates.filter { it.attachmentKey == key }
+                assertEquals(1, events.size)
+                assertEquals(TranslationItemState.FAILED, events.single().state)
+            }
+            assertTrue("an all-failed admission race must settle as failure: $result", result.isFailure)
+            val failure = result.exceptionOrNull()
+            assertTrue("expected SafeDownloadException, was $failure", failure is SafeDownloadException)
+            assertFalse(
+                "a source-failure close must not be reported as cancellation",
+                failure is DownloadCancelledException
+            )
+            val batch = coordinator.queue.value.batches.single { it.id == "b-race" }
+            assertEquals(TransferBatchState.COMPLETED_WITH_FAILURES, batch.state)
+            assertTrue(batch.shouldNotifyCompletion)
+            assertTrue(coordinator.notices.value.isEmpty())
+            assertTrue("prefetch must be idle", manager.awaitPrefetchIdle(500L))
+            assertEquals("no shared maintenance lease may leak", 0, gate.activeSharedCount)
+            assertEquals(starts, stops)
+            assertEquals(AppWorkSnapshot(), tracker.snapshot.value)
+        } finally {
+            coordinatorScope.cancel()
+        }
     }
 }
