@@ -1,3 +1,4 @@
+import org.gradle.api.tasks.PathSensitivity
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
@@ -166,10 +167,37 @@ kotlin {
 // MigratedResourceValuesTest freezes the Chinese value of every resource. A deliberate wording
 // change brings its fixture along: -PrewriteI18nFixtures rewrites the fixtures from the current
 // resources (see CONTRIBUTING.md, 界面文案); nothing else reads that property.
+//
+// Several JVM tests read repository files directly through java.io.File instead of classpath
+// resources: resource XML, production sources, privacy/license texts, i18n fixtures, contracts,
+// workflows and schemas. Gradle does not know about those reads unless they are declared inputs,
+// so a wording change in strings_*.xml could leave :app:testDebugUnitTest UP-TO-DATE and skip the
+// checks ("中文资源修改可能绕过本地检查"). PathSensitivity.RELATIVE keeps the cache relocatable;
+// only existing read-only sources are listed, never app/build output directories.
 tasks.withType<Test>().configureEach {
     if (project.hasProperty("rewriteI18nFixtures")) {
         systemProperty("i18n.rewriteFixtures", "true")
     }
+    inputs.files(
+        fileTree("src/main/res") { include("values*/**") },
+        file("src/main/java"),
+        file("src/main/AndroidManifest.xml"),
+        file("src/main/assets"),
+        file("src/test/resources/i18n"),
+        file("schemas"),
+        rootProject.file("PRIVACY.md"),
+        rootProject.file("LICENSE"),
+        rootProject.file("NOTICE"),
+        rootProject.file("third_party/licenses"),
+        rootProject.file("version.properties"),
+        rootProject.file(".github/workflows"),
+        rootProject.file("docs/decisions.md"),
+        rootProject.file("app/build.gradle.kts"),
+        rootProject.file("docker-build.sh"),
+        rootProject.file("docker/Dockerfile")
+    )
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+        .withPropertyName("jvmUnitTestDirectFileInputs")
 }
 
 ksp {
