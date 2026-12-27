@@ -68,7 +68,9 @@ data class SyncOutcome(
     /** Records whose parse failed this run and will be retried on the next sync. */
     val pendingParseCount: Int = 0,
     /** Re-fetched records already applied earlier, excluded from change counts. */
-    val replayedDuplicateCount: Int = 0
+    val replayedDuplicateCount: Int = 0,
+    /** Requested detail keys this run could not cover; the watermark is held below them. */
+    val pendingUncoveredCount: Int = 0
 )
 
 /**
@@ -126,6 +128,7 @@ private class TopChunkState(
     var unidentifiedCount: Int = 0
     var sizeLimitDiagRecorded: Boolean = false
     var memoryLimitDiagRecorded: Boolean = false
+    var deferredMinVersion: Long? = null
 }
 
 /** Why a single-key leaf was skipped instead of fetched. */
@@ -139,6 +142,9 @@ private enum class SkipKind { OOM, SIZE_LIMIT }
 internal fun outerSyncDiagnosticTag(e: Throwable): String = when (e) {
     is ResponseTooLargeException -> "ZoteroSync:ResponseTooLargeException"
     is RecordTooLargeException -> "ZoteroSync:RecordTooLargeException"
+    is ZoteroLongCooldownException,
+    is ZoteroRateLimitedException,
+    is ZoteroServerHintTooLongException -> "ZoteroSync:ZoteroSyncException"
     else -> "ZoteroSync:${e.javaClass.simpleName}"
 }
 
@@ -267,6 +273,10 @@ class ZoteroSyncRepository internal constructor(
      */
     @Volatile
     internal var responseLimits: SyncResponseLimits = SyncResponseLimits()
+
+    /** Page cap for collection pagination; production keeps the full bound. */
+    @Volatile
+    internal var maxCollectionPages: Int = MAX_COLLECTION_PAGES
 
     /**
      * Streaming items parser used by `fetchItemsBatch` and `fetchTopItems`. `internal` mutable so
@@ -618,10 +628,18 @@ class ZoteroSyncRepository internal constructor(
             if (collectionsResult.collections.isNotEmpty()) {
                 libraryDao.upsertCollections(collectionsResult.collections)
             }
-            newCollectionVersion = (
-                collectionsResult.headerVersion
-                    ?: maxOf(floorCollectionVersion, collectionsResult.maxCollectionVersion)
-                ).coerceAtLeast(floorCollectionVersion)
+            val persistedCollectionFloor = maxOf(
+                floorCollectionVersion,
+                libraryDao.getSyncState()?.lastCollectionVersion ?: 0L
+            )
+            newCollectionVersion = if (collectionsResult.complete) {
+                (
+                    collectionsResult.headerVersion
+                        ?: maxOf(persistedCollectionFloor, collectionsResult.maxCollectionVersion)
+                    ).coerceAtLeast(persistedCollectionFloor)
+            } else {
+                persistedCollectionFloor
+            }
 
             // 2. /deleted — unconditional and BEFORE any item batch.
             //    Its Last-Modified-Version is an upper bound for every later checkpoint; running
@@ -641,6 +659,7 @@ class ZoteroSyncRepository internal constructor(
             itemCeiling = deletedResult.headerVersion
             run.toVersion = itemCeiling ?: floorLibraryVersion
             val deletedData = deletedResult.deleted
+            val confirmedDeletedItemKeys: Set<String> = deletedData.items.toSet()
             if (deletedData.collections.isNotEmpty() || deletedData.items.isNotEmpty()) {
                 run.deleted = deletedData.collections.size + deletedData.items.size
                 val invalidated = applyRemoteDeletions(
@@ -739,7 +758,10 @@ class ZoteroSyncRepository internal constructor(
                     )
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: Error) {
+                    throw e
                 } catch (t: Throwable) {
+                    if (isTopPrefetchPropagatingFailure(t)) throw t
                     // A server that does not expose /items/top, or a transient failure, must not
                     // fail the sync: the normal key loop is sufficient and still starts below.
                     SafeCrashRecorder.recordNonFatal("zotero_top_first", t)
@@ -750,8 +772,13 @@ class ZoteroSyncRepository internal constructor(
             // A malformed record must not be silently skipped past: the checkpoint is held below
             // the lowest failed version so the next sync re-fetches it after the payload heals.
             var parseFailureCap: Long? = null
+            // Requested detail keys the response did not cover pin the checkpoint for the run.
+            var uncoveredItemCap: Long? = null
 
-            fun applyUnidentifiedCompletion(topChunk: TopChunkState) {
+            fun applyUnidentifiedCompletion(
+                topChunk: TopChunkState,
+                suppressFailureCap: Boolean = false
+            ) {
                 val key = topChunk.unidentifiedKey
                 completedTopChunkKeys.add(key)
                 val count = topChunk.unidentifiedCount
@@ -774,8 +801,10 @@ class ZoteroSyncRepository internal constructor(
                     if (quarantinedParseKeys.add(key)) run.skippedParse += count
                 } else {
                     run.pendingParse += count
-                    val cap = (topChunk.firstVersion - 1L).coerceAtLeast(floorLibraryVersion)
-                    parseFailureCap = minOf(parseFailureCap ?: Long.MAX_VALUE, cap)
+                    if (!suppressFailureCap) {
+                        val cap = (topChunk.firstVersion - 1L).coerceAtLeast(floorLibraryVersion)
+                        parseFailureCap = minOf(parseFailureCap ?: Long.MAX_VALUE, cap)
+                    }
                 }
             }
 
@@ -784,12 +813,12 @@ class ZoteroSyncRepository internal constructor(
                 end: Int,
                 batch: ParsedItemsBatch,
                 skippedMaxVersion: Long,
-                topChunk: TopChunkState
+                topChunk: TopChunkState,
+                noContentStatus: Boolean = false
             ) {
                 val entries = sortedKeys.subList(start, end)
                 val completing = end == topChunk.end
                 topChunk.unidentifiedCount += batch.unidentifiedParseFailureCount
-                if (completing) applyUnidentifiedCompletion(topChunk)
                 if (batch.maxVersion > maxItemVersion) {
                     maxItemVersion = batch.maxVersion
                 }
@@ -798,6 +827,36 @@ class ZoteroSyncRepository internal constructor(
                 if (skippedMaxVersion > maxItemVersion) {
                     maxItemVersion = skippedMaxVersion
                 }
+                // Coverage classification needs the response summary, the failure list and the
+                // persisted versions of candidate keys only; a fully covered batch reads no DAO.
+                val requested = entries.map { RequestedKeyVersion(it.key, it.value) }
+                val failedKeys = batch.failedParseKeys.distinct()
+                val failedKeySet = failedKeys.toSet()
+                val responseRecords = ZoteroRangeCoveragePolicy.responseRecordSummary(batch)
+                val probeInput = RangeCoverageInput(
+                    requested = requested,
+                    responseRecords = responseRecords,
+                    failedParseKeys = failedKeySet,
+                    unidentifiedFailureCount = batch.unidentifiedParseFailureCount,
+                    prefetchedVersions = persistedTopVersions,
+                    confirmedDeletedKeys = confirmedDeletedItemKeys,
+                    persistedVersions = emptyMap(),
+                    legacyNoContent = noContentStatus
+                )
+                val lookupKeys = ZoteroRangeCoveragePolicy.keysNeedingPersistedLookup(probeInput)
+                val persistedVersions = loadLocalPersistedVersions(lookupKeys)
+                val decision = ZoteroRangeCoveragePolicy.classify(
+                    probeInput.copy(persistedVersions = persistedVersions),
+                    floorLibraryVersion
+                )
+                // Unidentified completion runs before persistence so its synthetic failure cap can
+                // honour a deferred key from an earlier sub-batch of this chunk.
+                if (completing) applyUnidentifiedCompletion(topChunk, suppressFailureCap = decision.suppressSyntheticFailureCap && topChunk.deferredMinVersion == null)
+                val effectiveBatch = ZoteroRangeCoveragePolicy.filterStaleEntities(
+                    batch,
+                    decision.staleKeys,
+                    decision.duplicateOrMixedKeys
+                )
                 // Counters describe PERSISTED data only: they move after the batch transaction
                 // succeeds. A disk/database failure must not report a batch that was never saved.
                 val processedAfterChunk = run.processedCount + entries.size
@@ -811,11 +870,35 @@ class ZoteroSyncRepository internal constructor(
                         minOf(remainingMinVersion - 1L, ceiling)
                     }
                 )
+                // Run-level coverage state: uncovered keys pin the watermark, deferred keys only
+                // guard this chunk's synthetic failure cap, and the diagnostic is recorded once.
+                if (decision.actionableUncoveredKeys.isNotEmpty()) {
+                    run.pendingUncovered += decision.actionableUncoveredKeys.size
+                    if (!run.uncoveredDiagnosticRecorded) {
+                        run.uncoveredDiagnosticRecorded = true
+                        recordSyncDiagnostic(
+                            "zotero_sync_uncovered_items",
+                            "requested items were not covered by the response"
+                        )
+                    }
+                }
+                if (decision.uncoveredCap != null) {
+                    uncoveredItemCap = minOf(uncoveredItemCap ?: Long.MAX_VALUE, decision.uncoveredCap)
+                }
+                if (decision.deferredKeys.isNotEmpty()) {
+                    val deferredMin = entries
+                        .filter { it.key in decision.deferredKeys }
+                        .minOfOrNull { it.value }
+                    if (deferredMin != null) {
+                        topChunk.deferredMinVersion = minOf(
+                            topChunk.deferredMinVersion ?: Long.MAX_VALUE,
+                            deferredMin
+                        )
+                    }
+                }
                 // Bound the watermark only for records that have NOT yet exhausted their
                 // failure budget. A permanently malformed key is quarantined after
                 // PARSE_FAILURE_SKIP_THRESHOLD runs and no longer pins the whole library.
-                val failedKeys = batch.failedParseKeys.distinct()
-                val failedKeySet = failedKeys.toSet()
                 var unquarantinedFailureMin: Long? = null
                 for (failedKey in failedKeys) {
                     // A missing version still belongs to this segment; cap on its lowest version.
@@ -837,9 +920,18 @@ class ZoteroSyncRepository internal constructor(
                         }
                     }
                 }
-                // A key that parsed successfully this run starts a fresh failure streak.
-                for (key in entries.map { it.key }) {
-                    if (key !in failedKeySet) parseFailureCounts.remove(key)
+                // A key that parsed successfully this run starts a fresh failure streak; keys that
+                // remain uncovered keep their old streak so a later retry still counts attempts.
+                for (verdict in decision.verdicts) {
+                    val cleared = when (verdict.coverage) {
+                        RangeKeyCoverage.RESPONSE_COVERED,
+                        RangeKeyCoverage.PREFETCHED_COVERED,
+                        RangeKeyCoverage.PERSISTED_COVERED,
+                        RangeKeyCoverage.TOMBSTONE_CONFIRMED,
+                        RangeKeyCoverage.LEGACY_NO_CONTENT -> true
+                        else -> false
+                    }
+                    if (cleared && verdict.key !in failedKeySet) parseFailureCounts.remove(verdict.key)
                 }
                 val failureMin = unquarantinedFailureMin
                 if (failureMin != null) {
@@ -862,6 +954,11 @@ class ZoteroSyncRepository internal constructor(
                         (topChunk.firstVersion - 1L).coerceAtLeast(floorLibraryVersion)
                     )
                 }
+                checkpoint = ZoteroRangeCoveragePolicy.safeCheckpoint(
+                    checkpoint,
+                    uncoveredItemCap,
+                    floorLibraryVersion
+                )
 
                 // A re-fetched record at or below the applied-through baseline and not one of
                 // the records still pending repair was already persisted in an earlier run:
@@ -873,25 +970,25 @@ class ZoteroSyncRepository internal constructor(
                 // replay.
                 val replayedBaseline = run.appliedThroughBaseline
                 val persistedItemVersions = if (replayedBaseline > 0L) {
-                    libraryDao.getItemsByKeysChunked(batch.items.map { it.key })
+                    libraryDao.getItemsByKeysChunked(effectiveBatch.items.map { it.key })
                         .associate { it.key to it.version }
                 } else {
                     emptyMap()
                 }
                 val persistedNoteVersions = if (replayedBaseline > 0L) {
-                    libraryDao.getNoteVersionsByKeysChunked(batch.notes.map { it.key })
+                    libraryDao.getNoteVersionsByKeysChunked(effectiveBatch.notes.map { it.key })
                         .associate { it.key to it.version }
                 } else {
                     emptyMap()
                 }
                 val persistedAttachmentVersions = if (replayedBaseline > 0L) {
-                    libraryDao.getAttachmentsByKeysChunked(batch.attachments.map { it.key })
+                    libraryDao.getAttachmentsByKeysChunked(effectiveBatch.attachments.map { it.key })
                         .associate { it.key to it.version }
                 } else {
                     emptyMap()
                 }
                 val persistedAnnotationVersions = if (replayedBaseline > 0L) {
-                    libraryDao.getAnnotationVersionsByKeysChunked(batch.annotations.map { it.key })
+                    libraryDao.getAnnotationVersionsByKeysChunked(effectiveBatch.annotations.map { it.key })
                         .associate { it.key to it.version }
                 } else {
                     emptyMap()
@@ -907,33 +1004,33 @@ class ZoteroSyncRepository internal constructor(
                         key !in pendingParseKeysAtStart &&
                         persistedVersion != null &&
                         persistedVersion >= version
-                val replayedItems = batch.items.count {
+                val replayedItems = effectiveBatch.items.count {
                     isReplayedDuplicate(it.key, it.version, persistedItemVersions[it.key])
                 }
-                val replayedNotes = batch.notes.count {
+                val replayedNotes = effectiveBatch.notes.count {
                     isReplayedDuplicate(it.key, it.version, persistedNoteVersions[it.key])
                 }
-                val replayedAttachments = batch.attachments.count {
+                val replayedAttachments = effectiveBatch.attachments.count {
                     isReplayedDuplicate(it.key, it.version, persistedAttachmentVersions[it.key])
                 }
-                val replayedAnnotations = batch.annotations.count {
+                val replayedAnnotations = effectiveBatch.annotations.count {
                     isReplayedDuplicate(it.key, it.version, persistedAnnotationVersions[it.key])
                 }
                 // A record the /items/top pre-read already persisted and counted in this run is
                 // written again only when its version advanced; it must not be counted twice.
-                val newItems = batch.items.filterNot {
+                val newItems = effectiveBatch.items.filterNot {
                     it.key in persistedTopVersions ||
                         isReplayedDuplicate(it.key, it.version, persistedItemVersions[it.key])
                 }
-                val newNotes = batch.notes.filterNot {
+                val newNotes = effectiveBatch.notes.filterNot {
                     it.key in persistedTopVersions ||
                         isReplayedDuplicate(it.key, it.version, persistedNoteVersions[it.key])
                 }
-                val newAttachments = batch.attachments.filterNot {
+                val newAttachments = effectiveBatch.attachments.filterNot {
                     it.key in persistedTopVersions ||
                         isReplayedDuplicate(it.key, it.version, persistedAttachmentVersions[it.key])
                 }
-                val newAnnotations = batch.annotations.filterNot {
+                val newAnnotations = effectiveBatch.annotations.filterNot {
                     it.key in persistedTopVersions ||
                         isReplayedDuplicate(it.key, it.version, persistedAnnotationVersions[it.key])
                 }
@@ -944,23 +1041,23 @@ class ZoteroSyncRepository internal constructor(
                 // written right after can never run ahead of the data it vouches for. Incremental
                 // runs also refresh the touched FTS rows there; a full sync skips that and records
                 // the pending rebuild in the same transaction, to rebuild once after the loop.
-                val hasBatchPayload = batch.items.isNotEmpty() ||
-                    batch.itemKeysForRelations.isNotEmpty() ||
-                    batch.collectionRefs.isNotEmpty() ||
-                    batch.tags.isNotEmpty() ||
-                    batch.attachments.isNotEmpty() ||
-                    batch.notes.isNotEmpty() ||
-                    batch.annotations.isNotEmpty()
+                val hasBatchPayload = effectiveBatch.items.isNotEmpty() ||
+                    effectiveBatch.itemKeysForRelations.isNotEmpty() ||
+                    effectiveBatch.collectionRefs.isNotEmpty() ||
+                    effectiveBatch.tags.isNotEmpty() ||
+                    effectiveBatch.attachments.isNotEmpty() ||
+                    effectiveBatch.notes.isNotEmpty() ||
+                    effectiveBatch.annotations.isNotEmpty()
                 val invalidatedPaths = if (hasBatchPayload) {
                     perfTraceSuspend("sync.persist_batch") {
                         libraryDao.persistSyncBatchAndMaintainDerivedState(
-                            items = batch.items,
-                            itemKeysForRelations = batch.itemKeysForRelations,
-                            collectionRefs = batch.collectionRefs,
-                            tags = batch.tags,
-                            attachments = batch.attachments,
-                            notes = batch.notes,
-                            annotations = batch.annotations,
+                            items = effectiveBatch.items,
+                            itemKeysForRelations = effectiveBatch.itemKeysForRelations,
+                            collectionRefs = effectiveBatch.collectionRefs,
+                            tags = effectiveBatch.tags,
+                            attachments = effectiveBatch.attachments,
+                            notes = effectiveBatch.notes,
+                            annotations = effectiveBatch.annotations,
                             maintainFts = !isFullSync
                         )
                     }
@@ -982,10 +1079,10 @@ class ZoteroSyncRepository internal constructor(
                 run.toVersion = checkpoint
                 // Only now is the segment durably persisted, so it is safe to report it.
                 val batchAppliedVersion = listOf(
-                    batch.items.maxOfOrNull { it.version } ?: 0L,
-                    batch.notes.maxOfOrNull { it.version } ?: 0L,
-                    batch.attachments.maxOfOrNull { it.version } ?: 0L,
-                    batch.annotations.maxOfOrNull { it.version } ?: 0L
+                    effectiveBatch.items.maxOfOrNull { it.version } ?: 0L,
+                    effectiveBatch.notes.maxOfOrNull { it.version } ?: 0L,
+                    effectiveBatch.attachments.maxOfOrNull { it.version } ?: 0L,
+                    effectiveBatch.annotations.maxOfOrNull { it.version } ?: 0L
                 ).maxOrNull() ?: 0L
                 if (batchAppliedVersion > run.maxAppliedVersion) {
                     run.maxAppliedVersion = batchAppliedVersion
@@ -1034,6 +1131,11 @@ class ZoteroSyncRepository internal constructor(
                         (topChunk.firstVersion - 1L).coerceAtLeast(floorLibraryVersion)
                     )
                 }
+                checkpoint = ZoteroRangeCoveragePolicy.safeCheckpoint(
+                    checkpoint,
+                    uncoveredItemCap,
+                    floorLibraryVersion
+                )
                 if (quarantinedParseKeys.add(failedKey)) run.skippedParse += 1
                 parseFailureCounts.remove(failedKey)
                 for (entry in entries) if (entry.key != failedKey) parseFailureCounts.remove(entry.key)
@@ -1077,7 +1179,7 @@ class ZoteroSyncRepository internal constructor(
                     return
                 }
                 var failure: Throwable? = null
-                var fetched: ParsedItemsBatch? = null
+                var fetched: FetchedItemsBatch? = null
                 try {
                     fetched = fetchItemsBatch(userId, apiKey, keysToFetch, topChunk.retryBudget)
                 } catch (e: CancellationException) {
@@ -1091,7 +1193,7 @@ class ZoteroSyncRepository internal constructor(
                 }
                 val batch = fetched
                 if (batch != null) {
-                    commitFetchedRange(start, end, batch, skippedMaxVersion, topChunk)
+                    commitFetchedRange(start, end, batch.batch, skippedMaxVersion, topChunk, noContentStatus = batch.noContentStatus)
                     return
                 }
                 // Check cancellation before any split or skip: cancellation wins over a
@@ -1165,18 +1267,29 @@ class ZoteroSyncRepository internal constructor(
                 floorLibraryVersion,
                 itemCeiling ?: maxOf(floorLibraryVersion, maxItemVersion)
             )
-            // If a record failed to parse, never let the run's final "successful" watermark jump
-            // over it: the held checkpoint is what makes the next sync retry that record.
-            val finalLibraryVersion = parseFailureCap
-                ?.let { cap -> minOf(uncappedFinalLibraryVersion, cap) }
-                ?: uncappedFinalLibraryVersion
+            // If a record failed to parse or a requested key was not covered, never let the run's
+            // final "successful" watermark jump over it: the held checkpoint is what makes the
+            // next sync retry.
+            val finalCombinedCap = minOfNullable(parseFailureCap, uncoveredItemCap)
+            val finalLibraryVersion = ZoteroRangeCoveragePolicy.safeCheckpoint(
+                uncappedFinalLibraryVersion,
+                finalCombinedCap,
+                floorLibraryVersion
+            )
             // A split chunk may already have durably committed a clean left segment whose
-            // checkpoint is above a later parse-failure cap (for example an unidentified record
-            // in the right half). The final state write is a monotonic merge like
-            // [advanceWatermarks]: it may not move the persisted watermark backwards, while the
-            // run's reported toVersion still names the conservative cap that forces a refetch.
-            val persistedBeforeFinalCommit = libraryDao.getSyncState()?.libraryVersion ?: 0L
-            val finalPersistedLibraryVersion = maxOf(persistedBeforeFinalCommit, finalLibraryVersion)
+            // checkpoint is above a later parse-failure or coverage cap (for example an
+            // unidentified record in the right half). The final state write is a monotonic merge
+            // like [advanceWatermarks]: it may not move the persisted watermark backwards, while
+            // the run's reported toVersion still names the conservative cap that forces a refetch.
+            val persistedBeforeFinalCommit = libraryDao.getSyncState()
+            val finalPersistedLibraryVersion = maxOf(
+                persistedBeforeFinalCommit?.libraryVersion ?: 0L,
+                finalLibraryVersion
+            )
+            val finalPersistedCollectionVersion = maxOf(
+                persistedBeforeFinalCommit?.lastCollectionVersion ?: 0L,
+                newCollectionVersion
+            )
             val totalActiveItems = libraryDao.countActiveItems()
             // A routine run does not finish a pending full pull (the user has to drop it, see
             // [ZoteroSyncService.abandonPendingFullRefetch]), so it leaves that pull's error on
@@ -1189,7 +1302,7 @@ class ZoteroSyncRepository internal constructor(
                     id = SyncStateEntity.SINGLETON_ID,
                     libraryVersion = finalPersistedLibraryVersion,
                     lastSyncTimestamp = now,
-                    lastCollectionVersion = newCollectionVersion,
+                    lastCollectionVersion = finalPersistedCollectionVersion,
                     lastError = if (fullRefetchPending) {
                         strings[R.string.data_zotero_sync_full_refetch_unfinished]
                     } else {
@@ -1226,7 +1339,8 @@ class ZoteroSyncRepository internal constructor(
                     retryAttempt = 0,
                     retryDelaySeconds = 0,
                     fromVersion = run.fromVersion,
-                    toVersion = finalLibraryVersion
+                    toVersion = finalLibraryVersion,
+                    pendingUncoveredCount = run.pendingUncovered
                 )
             )
             // The run is committed from here on; only now is it safe to prune stale synthetic keys.
@@ -1246,7 +1360,8 @@ class ZoteroSyncRepository internal constructor(
                     changedTotal = run.totalCount,
                     fromVersion = run.fromVersion,
                     toVersion = finalLibraryVersion,
-                    totalActiveItems = totalActiveItems
+                    totalActiveItems = totalActiveItems,
+                    pendingUncoveredCount = run.pendingUncovered
                 )
             )
         } catch (e: CancellationException) {
@@ -1364,7 +1479,8 @@ class ZoteroSyncRepository internal constructor(
                     retryAttempt = 0,
                     retryDelaySeconds = 0,
                     fromVersion = run.fromVersion,
-                    toVersion = latestState.libraryVersion
+                    toVersion = latestState.libraryVersion,
+                    pendingUncoveredCount = run.pendingUncovered
                 )
             )
             // Boundary exceptions get fixed tags so code shrinking cannot change the crash ring's
@@ -1570,6 +1686,8 @@ class ZoteroSyncRepository internal constructor(
         var deleted = 0
         var skippedParse = 0
         var pendingParse = 0
+        var pendingUncovered = 0
+        var uncoveredDiagnosticRecorded = false
         var replayedDuplicates = 0
         var maxAppliedVersion = appliedThroughBaseline
         var toVersion = 0L
@@ -1617,7 +1735,8 @@ class ZoteroSyncRepository internal constructor(
                 retryAttempt = 0,
                 retryDelaySeconds = 0,
                 fromVersion = run.fromVersion,
-                toVersion = run.toVersion
+                toVersion = run.toVersion,
+                pendingUncoveredCount = run.pendingUncovered
             )
         )
     }
@@ -1680,7 +1799,8 @@ class ZoteroSyncRepository internal constructor(
         } else {
             strings.format(R.string.data_zotero_sync_breakdown_wrapper, breakdown)
         }
-        val updated = (run.totalCount - run.replayedDuplicates - run.pendingParse - run.skippedParse)
+        val pendingUncovered = run.pendingUncovered
+        val updated = (run.totalCount - run.replayedDuplicates - run.pendingParse - run.skippedParse - run.pendingUncovered)
             .coerceAtLeast(0)
         val deletionSuffix = if (run.deleted > 0) {
             strings.plural(
@@ -1702,27 +1822,27 @@ class ZoteroSyncRepository internal constructor(
         }
         val pendingSuffix = pendingParseSuffix(run)
         return when {
-            updated == 0 && run.deleted == 0 && run.pendingParse == 0 &&
+            pendingUncovered == 0 && updated == 0 && run.deleted == 0 && run.pendingParse == 0 &&
                 run.skippedParse == 0 -> strings[R.string.data_zotero_sync_library_up_to_date]
-            updated == 0 && run.deleted == 0 && run.pendingParse == 0 ->
+            pendingUncovered == 0 && updated == 0 && run.deleted == 0 && run.pendingParse == 0 ->
                 strings.plural(
                     R.plurals.data_zotero_sync_completed_with_skipped,
                     run.skippedParse,
                     formatCount(run.skippedParse)
                 )
-            updated == 0 && run.deleted == 0 && run.skippedParse == 0 ->
+            pendingUncovered == 0 && updated == 0 && run.deleted == 0 && run.skippedParse == 0 ->
                 strings.plural(
                     R.plurals.data_zotero_sync_completed_with_pending,
                     run.pendingParse,
                     formatCount(run.pendingParse)
                 )
-            updated == 0 && run.deleted == 0 ->
+            pendingUncovered == 0 && updated == 0 && run.deleted == 0 ->
                 strings.plural(
                     R.plurals.data_zotero_sync_completed_with_skipped,
                     run.skippedParse,
                     formatCount(run.skippedParse)
                 ) + pendingSuffix
-            updated == 0 ->
+            pendingUncovered == 0 && updated == 0 ->
                 strings.plural(
                     R.plurals.data_zotero_sync_completed_with_deleted,
                     run.deleted,
@@ -1756,6 +1876,21 @@ class ZoteroSyncRepository internal constructor(
     // -------------------------------------------------------------------------
     // Incremental derived-data helpers
     // -------------------------------------------------------------------------
+
+    /** Highest locally persisted version per candidate key across the four entity tables. */
+    private suspend fun loadLocalPersistedVersions(keys: List<String>): Map<String, Long> {
+        if (keys.isEmpty()) return emptyMap()
+        val result = HashMap<String, Long>(keys.size * 2)
+        fun merge(key: String, version: Long) {
+            val existing = result[key]
+            if (existing == null || version > existing) result[key] = version
+        }
+        for (item in libraryDao.getItemsByKeysChunked(keys)) merge(item.key, item.version)
+        for (record in libraryDao.getNoteVersionsByKeysChunked(keys)) merge(record.key, record.version)
+        for (attachment in libraryDao.getAttachmentsByKeysChunked(keys)) merge(attachment.key, attachment.version)
+        for (record in libraryDao.getAnnotationVersionsByKeysChunked(keys)) merge(record.key, record.version)
+        return result
+    }
 
     /** Monotonic watermark merge: never move a version backwards. */
     private suspend fun advanceWatermarks(libraryVersion: Long, collectionVersion: Long) {
@@ -1910,14 +2045,62 @@ class ZoteroSyncRepository internal constructor(
         since: Long,
         run: SyncRunState
     ): CollectionsFetchResult {
-        val accumulated = mutableListOf<CollectionEntity>()
-        var offset = 0
-        var pagesFetched = 0
-        var headerVersion: Long? = null
-        var maxCollectionVersion = 0L
+        val extraRetries = minOf(
+            retryPolicy.maxRetries.coerceAtLeast(0),
+            COLLECTION_DRIFT_EXTRA_RETRIES
+        )
+        val pageCap = maxCollectionPages.coerceAtLeast(1)
+        var attempt = 0
+        var last: CollectionsAttemptResult? = null
+        while (attempt <= extraRetries) {
+            if (attempt > 0) {
+                awaitRequestSlot()
+                val waitMs = (retryPolicy.minDelayMs * attempt)
+                    .coerceAtLeast(0L)
+                    .coerceAtMost(retryPolicy.maxDelayMs.coerceAtLeast(0L))
+                if (waitMs > 0L) delay(waitMs)
+            }
+            last = fetchCollectionsRoundOnce(userId, apiKey, since, run, pageCap)
+            if (last.complete) {
+                return CollectionsFetchResult(
+                    collections = last.collections,
+                    headerVersion = last.observedHeaderVersion,
+                    maxCollectionVersion = last.maxCollectionVersion,
+                    complete = true,
+                    termination = last.termination,
+                    attempts = attempt + 1
+                )
+            }
+            attempt++
+        }
+        val finalAttempt = last!!
+        recordSyncDiagnostic(
+            "zotero_collections_pagination_incomplete",
+            "collection pagination incomplete: ${finalAttempt.termination.diagnosticLabel()}"
+        )
+        return CollectionsFetchResult(
+            collections = finalAttempt.collections,
+            headerVersion = finalAttempt.observedHeaderVersion,
+            maxCollectionVersion = finalAttempt.maxCollectionVersion,
+            complete = false,
+            termination = finalAttempt.termination,
+            attempts = attempt
+        )
+    }
 
-        while (pagesFetched < MAX_COLLECTION_PAGES) {
-            pagesFetched++
+    private suspend fun fetchCollectionsRoundOnce(
+        userId: String,
+        apiKey: String,
+        since: Long,
+        run: SyncRunState,
+        pageCap: Int
+    ): CollectionsAttemptResult {
+        val accumulated = ArrayList<CollectionEntity>()
+        var maxCollectionVersion = 0L
+        var state = ZoteroCollectionPaginationPolicy.initial(pageCap)
+        var finished: CollectionPaginationStep.Finished? = null
+        while (finished == null) {
+            val offset = state.nextOffset
             val limits = responseLimits
             val ctx = currentCoroutineContext()
             val outcome = executeWithRetryAndRead(
@@ -1946,59 +2129,81 @@ class ZoteroSyncRepository internal constructor(
                             )
                         }
                     }
-                    Triple(
-                        ZoteroJsonParser.parseCollectionsPage(text),
-                        pageHeaderVersion,
-                        totalResults
+                    CollectionPagePayload(
+                        parsedPage = ZoteroJsonParser.parseCollectionsPage(text),
+                        headerVersion = pageHeaderVersion,
+                        totalResults = totalResults
                     )
                 }
             )
+            val observation: CollectionPageObservation
+            var payload: CollectionPagePayload? = null
             if (outcome is RetryOutcome.Unread && outcome.response.code() == HTTP_NOT_MODIFIED) {
                 outcome.response.errorBody()?.close()
-                if (headerVersion == null) {
-                    headerVersion = outcome.response.lastModifiedVersion()
+                observation = CollectionPageObservation(
+                    offset = offset,
+                    rawCount = 0,
+                    validKeys = emptyList(),
+                    headerVersion = outcome.response.lastModifiedVersion(),
+                    totalResults = null,
+                    notModified = true
+                )
+            } else {
+                val pageRead = when (outcome) {
+                    is RetryOutcome.Value -> outcome.value
+                    is RetryOutcome.Unread -> throwForUnsuccessfulResponse(outcome.response)
                 }
-                break
+                payload = pageRead
+                val parsed = pageRead.parsedPage
+                observation = CollectionPageObservation(
+                    offset = offset,
+                    rawCount = parsed.rawCount,
+                    validKeys = parsed.collections.map { it.key },
+                    headerVersion = pageRead.headerVersion,
+                    totalResults = pageRead.totalResults
+                )
             }
-            val pageRead = when (outcome) {
-                is RetryOutcome.Value -> outcome.value
-                is RetryOutcome.Unread -> throwForUnsuccessfulResponse(outcome.response)
+            val parsedPayload = payload
+            if (parsedPayload != null) {
+                val parsed = parsedPayload.parsedPage
+                if (parsed.collections.isNotEmpty()) accumulated.addAll(parsed.collections)
+                if (parsed.maxVersion > maxCollectionVersion) {
+                    maxCollectionVersion = parsed.maxVersion
+                }
+                if (parsed.rawCount > 0) {
+                    emitProgress(
+                        run = run,
+                        stage = SyncStage.FETCHING_COLLECTIONS,
+                        message = strings[R.string.data_zotero_sync_fetching_collections_page],
+                        currentCount = accumulated.size,
+                        totalCount = parsedPayload.totalResults ?: accumulated.size
+                    )
+                }
             }
-            val parsedPage = pageRead.first
-            val pageHeaderVersion = pageRead.second
-            if (headerVersion == null && pageHeaderVersion != null) {
-                headerVersion = pageHeaderVersion
-            }
-            if (parsedPage.maxVersion > maxCollectionVersion) {
-                maxCollectionVersion = parsedPage.maxVersion
-            }
-            if (parsedPage.rawCount == 0) {
-                break
-            }
-
-            accumulated.addAll(parsedPage.collections)
-            offset += parsedPage.rawCount
-            val totalResults = pageRead.third
-            emitProgress(
-                run = run,
-                stage = SyncStage.FETCHING_COLLECTIONS,
-                message = strings[R.string.data_zotero_sync_fetching_collections_page],
-                currentCount = accumulated.size,
-                totalCount = totalResults ?: accumulated.size
-            )
-
-            val reachedTotal = totalResults != null && offset >= totalResults
-            val reachedLastPage = totalResults == null &&
-                parsedPage.rawCount < ZoteroApiConstants.COLLECTION_PAGE_SIZE
-            if (reachedTotal || reachedLastPage) {
-                break
+            when (val step = ZoteroCollectionPaginationPolicy.observe(
+                state = state,
+                page = observation,
+                pageLimit = ZoteroApiConstants.COLLECTION_PAGE_SIZE
+            )) {
+                is CollectionPaginationStep.Continue -> state = step.state
+                is CollectionPaginationStep.Finished -> {
+                    state = step.state
+                    finished = step
+                }
             }
         }
-
-        return CollectionsFetchResult(
+        val done = finished!!
+        return CollectionsAttemptResult(
             collections = accumulated,
-            headerVersion = headerVersion,
-            maxCollectionVersion = maxCollectionVersion
+            maxCollectionVersion = maxCollectionVersion,
+            observedHeaderVersion = done.state.targetHeaderVersion,
+            termination = done.termination,
+            complete = done.completed,
+            defects = done.defects,
+            pagesFetched = done.state.pagesFetched,
+            distinctKeyCount = done.state.seenKeys.size,
+            expectedTotal = done.state.expectedTotal,
+            nextOffset = done.state.nextOffset
         )
     }
 
@@ -2056,12 +2261,17 @@ class ZoteroSyncRepository internal constructor(
         }
     }
 
+    private data class FetchedItemsBatch(
+        val batch: ParsedItemsBatch,
+        val noContentStatus: Boolean
+    )
+
     private suspend fun fetchItemsBatch(
         userId: String,
         apiKey: String,
         keys: List<String>,
         retryBudget: ChunkRetryBudget = ChunkRetryBudget(retryPolicy, nanoTime)
-    ): ParsedItemsBatch {
+    ): FetchedItemsBatch {
         val limits = responseLimits
         val parser = itemsBatchParser
         val ctx = currentCoroutineContext()
@@ -2079,19 +2289,28 @@ class ZoteroSyncRepository internal constructor(
                 )
             },
             read = { response ->
-                val body = response.body()
-                if (body == null) {
-                    ParsedItemsBatch()
+                val status = response.code()
+                if (status == HTTP_NO_CONTENT) {
+                    response.body()?.close()
+                    FetchedItemsBatch(ParsedItemsBatch(), noContentStatus = true)
                 } else {
-                    body.use { b ->
-                        readBoundedChars(
-                            body = b,
-                            maxBytes = limits.itemsBatchBytes,
-                            endpoint = "items_batch",
-                            checkActive = { ctx.ensureActive() }
-                        ) { reader ->
-                            perfTrace("sync.parse_items") {
-                                parser(reader, limits.streamParseLimits(), { ctx.ensureActive() })
+                    val body = response.body()
+                    if (body == null) {
+                        FetchedItemsBatch(ParsedItemsBatch(), noContentStatus = false)
+                    } else {
+                        body.use { b ->
+                            readBoundedChars(
+                                body = b,
+                                maxBytes = limits.itemsBatchBytes,
+                                endpoint = "items_batch",
+                                checkActive = { ctx.ensureActive() }
+                            ) { reader ->
+                                perfTrace("sync.parse_items") {
+                                    FetchedItemsBatch(
+                                        parser(reader, limits.streamParseLimits(), { ctx.ensureActive() }),
+                                        noContentStatus = false
+                                    )
+                                }
                             }
                         }
                     }
@@ -2306,15 +2525,31 @@ class ZoteroSyncRepository internal constructor(
     private suspend fun awaitRequestSlot() {
         val policy = retryPolicy
         var cooldownWaitNanos = 0L
+        var servedPauseDeadline = 0L
+        var longRemainingSeconds = 0L
         val waitMs = requestGate.withLock {
             val now = nanoTime()
+            longRemainingSeconds = remainingLongServerHintSecondsLocked(now)
+            if (longRemainingSeconds > 0L) {
+                return@withLock 0L
+            }
             val earliest = maxOf(
                 lastRequestAtNanos + policy.minRequestIntervalMs * MS_TO_NS,
                 pausedUntilNanos
             )
             lastRequestAtNanos = maxOf(now, earliest)
+            servedPauseDeadline = pausedUntilNanos
             cooldownWaitNanos = if (pausedUntilNanos > now) pausedUntilNanos - now else 0L
             (earliest - now) / MS_TO_NS
+        }
+        if (longRemainingSeconds > 0L) {
+            val seconds = longRemainingSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val cooldownMessage = strings.plural(
+                R.plurals.data_zotero_sync_cooldown_remaining,
+                seconds,
+                formatCount(seconds)
+            )
+            throw ZoteroLongCooldownException(longRemainingSeconds, cooldownMessage)
         }
         if (cooldownWaitNanos > 0L) {
             // A stage line emitted after the response replaced the overlay; keep the
@@ -2324,10 +2559,36 @@ class ZoteroSyncRepository internal constructor(
         if (waitMs > 0L) {
             delay(waitMs)
         }
+        if (cooldownWaitNanos > 0L || waitMs > 0L) {
+            // Normal completion only: a cancelled delay skips this block, leaving the pause and
+            // the reserved last-request slot for the re-entering caller.
+            requestGate.withLock {
+                val afterWait = nanoTime()
+                if (cooldownWaitNanos > 0L &&
+                    (pausedUntilNanos == servedPauseDeadline || pausedUntilNanos <= afterWait)
+                ) {
+                    pausedUntilNanos = 0L
+                }
+                if (lastRequestAtNanos > afterWait) {
+                    lastRequestAtNanos = afterWait
+                }
+            }
+        }
         if (cooldownWaitNanos > 0L) {
             // The wait is over; the next request may show its stage line again.
             _syncProgress.value = baseProgress
         }
+    }
+
+    /** Whole seconds left on the remembered long cooldown (requestGate held), rounded up. */
+    private fun remainingLongServerHintSecondsLocked(now: Long): Long {
+        val deadline = longServerHintUntilNanos ?: return 0L
+        val remainingNanos = deadline - now
+        if (remainingNanos <= 0L) {
+            longServerHintUntilNanos = null
+            return 0L
+        }
+        return (remainingNanos - 1L) / (1_000L * MS_TO_NS) + 1L
     }
 
     /** Remembers a server hint beyond the accepted ceiling so the next run cannot hit early. */
@@ -2349,13 +2610,43 @@ class ZoteroSyncRepository internal constructor(
 
     /** Whole seconds left on the remembered long cooldown, rounded up; 0 once it has elapsed. */
     private suspend fun remainingLongServerHintSeconds(): Long = requestGate.withLock {
-        val deadline = longServerHintUntilNanos ?: return@withLock 0L
-        val remainingNanos = deadline - nanoTime()
-        if (remainingNanos <= 0L) {
-            longServerHintUntilNanos = null
-            0L
-        } else {
-            (remainingNanos - 1L) / (1_000L * MS_TO_NS) + 1L
+        remainingLongServerHintSecondsLocked(nanoTime())
+    }
+
+    private data class ShortHintPause(val deadlineNanos: Long)
+
+    /**
+     * Records a server hint at or below the accepted ceiling as a pause before the next request.
+     * Returns the pause this call owns only when it becomes the active deadline; an existing later
+     * deadline is left intact and returns null so a shorter wait never clears it.
+     */
+    private suspend fun rememberShortServerHint(seconds: Long): ShortHintPause? {
+        if (seconds <= 0L) return null
+        val nanosPerSecond = 1_000L * MS_TO_NS
+        val durationNanos = seconds.coerceAtMost(Long.MAX_VALUE / nanosPerSecond) * nanosPerSecond
+        return requestGate.withLock {
+            val now = nanoTime()
+            val deadline = if (now > Long.MAX_VALUE - durationNanos) {
+                Long.MAX_VALUE
+            } else {
+                now + durationNanos
+            }
+            if (deadline >= pausedUntilNanos) {
+                pausedUntilNanos = deadline
+                ShortHintPause(deadline)
+            } else {
+                null
+            }
+        }
+    }
+
+    /** Clears a short pause that a completed wait already covered, unless a newer pause replaced it. */
+    private suspend fun clearServedShortHintPause(pause: ShortHintPause?) {
+        if (pause == null) return
+        requestGate.withLock {
+            if (pausedUntilNanos == pause.deadlineNanos) {
+                pausedUntilNanos = 0L
+            }
         }
     }
 
@@ -2412,10 +2703,11 @@ class ZoteroSyncRepository internal constructor(
                     if (successBackoff > retryBudget.policy.maxServerHintSeconds) {
                         rememberLongServerHint(successBackoff)
                         closeResponseQuietly(response)
-                        throw ZoteroSyncException(strings[R.string.data_zotero_sync_cooldown_too_long])
+                        throw ZoteroServerHintTooLongException(
+                            strings[R.string.data_zotero_sync_cooldown_too_long]
+                        )
                     }
-                    val cooldownMs = successBackoff * 1_000L
-                    requestGate.withLock { pausedUntilNanos = nanoTime() + cooldownMs * MS_TO_NS }
+                    rememberShortServerHint(successBackoff)
                 }
                 try {
                     return RetryOutcome.Value(read(response))
@@ -2460,9 +2752,22 @@ class ZoteroSyncRepository internal constructor(
             val policy = retryBudget.policy
             val hintTooLong = hintSeconds != null && hintSeconds > policy.maxServerHintSeconds
             if (hintTooLong) rememberLongServerHint(hintSeconds)
+            val shortHintPause = if (hintSeconds != null && !hintTooLong) {
+                rememberShortServerHint(hintSeconds)
+            } else {
+                null
+            }
             // The first failure starts the chunk's wall-clock retry budget, including failures
             // that are not retried so a single node matches the previous timing exactly.
             retryBudget.noteFailure()
+            if (code == HTTP_NOT_MODIFIED && hintTooLong) {
+                // A 304 is a success for callers: never let a ceiling-breaking Backoff become a
+                // silent "not modified" and leave the run apparently healthy.
+                if (activeResponse != null) closeResponseQuietly(activeResponse)
+                throw ZoteroServerHintTooLongException(
+                    strings[R.string.data_zotero_sync_cooldown_too_long]
+                )
+            }
             val retryIndex = retryBudget.retriesUsedCount
             val budgetExhausted = retryBudget.budgetExhausted()
             if (!retryable || retryIndex >= policy.maxRetries || hintTooLong || budgetExhausted) {
@@ -2513,6 +2818,7 @@ class ZoteroSyncRepository internal constructor(
             emitRetryOverlay(retryIndex + 1, waitMs, text)
             retryBudget.consumeRetry()
             delay(waitMs)
+            clearServedShortHintPause(shortHintPause)
         }
     }
 
@@ -2522,6 +2828,11 @@ class ZoteroSyncRepository internal constructor(
      */
     private fun throwForUnsuccessfulResponse(response: Response<ResponseBody>): Nothing {
         val code = response.code()
+        val hintSeconds = when (code) {
+            HTTP_TOO_MANY_REQUESTS, HTTP_SERVICE_UNAVAILABLE ->
+                response.retryAfterSeconds() ?: response.backoffSeconds()
+            else -> response.backoffSeconds()
+        }
         response.errorBody()?.close()
         val message = when (code) {
             401, 403 -> strings[R.string.data_zotero_sync_http_unauthorized]
@@ -2530,8 +2841,23 @@ class ZoteroSyncRepository internal constructor(
             in 500..599 -> strings[R.string.data_zotero_sync_http_server_unavailable]
             else -> strings[R.string.data_zotero_sync_http_request_failed]
         }
-        throw ZoteroSyncException(message)
+        when {
+            code == HTTP_TOO_MANY_REQUESTS -> throw ZoteroRateLimitedException(message)
+            hintSeconds != null && hintSeconds > retryPolicy.maxServerHintSeconds ->
+                throw ZoteroServerHintTooLongException(message)
+            else -> throw ZoteroSyncException(message)
+        }
     }
+
+    /**
+     * Failures that must abort the run instead of being swallowed as a best-effort `/items/top`
+     * omission: cancellation/Errors are handled before this predicate, and these three signals
+     * mean the server asked the client to stop now, not that the endpoint is unavailable.
+     */
+    private fun isTopPrefetchPropagatingFailure(t: Throwable): Boolean =
+        t is ZoteroLongCooldownException ||
+            t is ZoteroRateLimitedException ||
+            t is ZoteroServerHintTooLongException
 
     private fun buildSafeSyncErrorMessage(
         e: Throwable,
@@ -2570,10 +2896,32 @@ class ZoteroSyncRepository internal constructor(
         }
     }
 
+    private data class CollectionsAttemptResult(
+        val collections: List<CollectionEntity>,
+        val maxCollectionVersion: Long,
+        val observedHeaderVersion: Long?,
+        val termination: CollectionPageTermination,
+        val complete: Boolean,
+        val defects: Set<CollectionPageTermination>,
+        val pagesFetched: Int,
+        val distinctKeyCount: Int,
+        val expectedTotal: Int?,
+        val nextOffset: Int
+    )
+
     private data class CollectionsFetchResult(
         val collections: List<CollectionEntity>,
         val headerVersion: Long?,
-        val maxCollectionVersion: Long
+        val maxCollectionVersion: Long,
+        val complete: Boolean,
+        val termination: CollectionPageTermination,
+        val attempts: Int
+    )
+
+    private data class CollectionPagePayload(
+        val parsedPage: ParsedCollectionsPage,
+        val headerVersion: Long?,
+        val totalResults: Int?
     )
 
     private data class ItemVersionsRead(
@@ -2598,11 +2946,13 @@ class ZoteroSyncRepository internal constructor(
 
     companion object {
         private const val HTTP_NOT_MODIFIED = 304
+        private const val HTTP_NO_CONTENT = 204
         private const val HTTP_TOO_MANY_REQUESTS = 429
         private const val HTTP_SERVICE_UNAVAILABLE = 503
         private val RETRYABLE_HTTP_CODES = setOf(429, 500, 502, 503, 504)
         private const val MS_TO_NS = 1_000_000L
         private const val MAX_COLLECTION_PAGES = 1_000
+        private const val COLLECTION_DRIFT_EXTRA_RETRIES = 2
         private const val TOP_ITEM_PAGE_SIZE = 100
         private const val MAX_TOP_PAGES = 1_000
 
@@ -2666,7 +3016,23 @@ internal data class SyncRetryPolicy(
     val maxRetryBudgetMs: Long = 180_000L
 )
 
-class ZoteroSyncException(
+open class ZoteroSyncException(
     message: String,
     cause: Throwable? = null
 ) : IOException(message, cause)
+
+/** Internal marker: a server hint above the ceiling; remembered in memory for all entries. */
+internal class ZoteroLongCooldownException(
+    val remainingSeconds: Long,
+    message: String
+) : ZoteroSyncException(message)
+
+/** Internal marker: a 429 exhausted its retry budget or arrived with a long hint. */
+internal class ZoteroRateLimitedException(
+    message: String
+) : ZoteroSyncException(message)
+
+/** Internal marker: a success/304/error response carried a hint above the accepted ceiling. */
+internal class ZoteroServerHintTooLongException(
+    message: String
+) : ZoteroSyncException(message)

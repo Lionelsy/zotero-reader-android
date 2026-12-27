@@ -232,7 +232,9 @@ data class SyncProgress(
     /** Library version (the next `since`) this run started from. */
     val fromVersion: Long = 0L,
     /** Target library version while running; final version once COMPLETED. */
-    val toVersion: Long = 0L
+    val toVersion: Long = 0L,
+    /** Requested detail keys this run could not cover; the watermark was held below them. */
+    val pendingUncoveredCount: Int = 0
 ) {
     /**
      * [currentCount] excluding records re-fetched but already applied in an earlier run

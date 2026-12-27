@@ -6041,6 +6041,9 @@ class ZoteroSyncRepositoryTest {
         var failNextUpsertSyncStateWith: Throwable? = null
         var failUpsertSyncStateWhen: ((SyncStateEntity) -> Boolean)? = null
 
+        /** One-shot failure thrown at the start of getSyncState(); consumed on first use. */
+        var failNextGetSyncStateWith: Throwable? = null
+
         /** Simulates cancellation right after a batch transaction commits, before callers resume. */
         var cancelAfterPersistCommit: Boolean = false
 
@@ -6959,7 +6962,13 @@ class ZoteroSyncRepositoryTest {
 
         override fun observeSyncState(): Flow<SyncStateEntity?> = flowOf(syncState)
 
-        override suspend fun getSyncState(): SyncStateEntity? = syncState
+        override suspend fun getSyncState(): SyncStateEntity? {
+            failNextGetSyncStateWith?.let { failure ->
+                failNextGetSyncStateWith = null
+                throw failure
+            }
+            return syncState
+        }
 
         override suspend fun upsertSyncState(state: SyncStateEntity) {
             val failure = failNextUpsertSyncStateWith

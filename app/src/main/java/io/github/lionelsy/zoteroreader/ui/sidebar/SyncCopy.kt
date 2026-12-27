@@ -225,34 +225,35 @@ object SyncCopy {
     ): String {
         val pending = progress.pendingParseCount.coerceAtLeast(0)
         val skipped = progress.skippedParseCount.coerceAtLeast(0)
+        val pendingUncovered = progress.pendingUncoveredCount.coerceAtLeast(0)
         val deletedCount = progress.deletedCount
-        val updated = (progress.effectiveTotalCount - pending - skipped).coerceAtLeast(0)
+        val updated = (progress.effectiveTotalCount - pending - skipped - pendingUncovered).coerceAtLeast(0)
         val updatedTotal = UiCopy.formatCount(updated)
         val deleted = UiCopy.formatCount(deletedCount)
         val deletionSuffix = deletionSuffix(progress, strings)
         val skippedSuffix = skippedParseSuffix(progress, strings)
         val pendingSuffix = pendingParseSuffix(progress, strings)
         return when {
-            updated <= 0 && deletedCount <= 0 && pending <= 0 && skipped <= 0 ->
+            pendingUncovered == 0 && updated <= 0 && deletedCount <= 0 && pending <= 0 && skipped <= 0 ->
                 strings[R.string.sidebar_sync_copy_up_to_date]
             // A skip-only run is not "up to date": the warning must survive.
-            updated <= 0 && deletedCount <= 0 && pending <= 0 -> strings.plural(
+            pendingUncovered == 0 && updated <= 0 && deletedCount <= 0 && pending <= 0 -> strings.plural(
                 R.plurals.sidebar_sync_copy_completion_skipped_parse,
                 skipped,
                 UiCopy.formatCount(skipped)
             )
-            updated <= 0 && deletedCount <= 0 && skipped <= 0 -> strings.plural(
+            pendingUncovered == 0 && updated <= 0 && deletedCount <= 0 && skipped <= 0 -> strings.plural(
                 R.plurals.sidebar_sync_copy_completion_pending_parse,
                 pending,
                 UiCopy.formatCount(pending)
             )
-            updated <= 0 && deletedCount <= 0 -> strings.plural(
+            pendingUncovered == 0 && updated <= 0 && deletedCount <= 0 -> strings.plural(
                 R.plurals.sidebar_sync_copy_completion_skipped_parse,
                 skipped,
                 UiCopy.formatCount(skipped)
             ) + pendingSuffix
             // A deletion-only run still changed the local library; "已是最新" would hide it.
-            updated <= 0 -> strings.plural(
+            pendingUncovered == 0 && updated <= 0 -> strings.plural(
                 R.plurals.sidebar_sync_copy_completion_deleted,
                 deletedCount,
                 deleted
