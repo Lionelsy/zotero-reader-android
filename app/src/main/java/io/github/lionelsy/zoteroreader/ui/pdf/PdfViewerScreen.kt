@@ -3819,6 +3819,7 @@ private fun DefaultSplitStudyNotesPane(
                     bodyForSelected != null -> {
                         NoteWebView(
                             htmlContent = resolveSafeNoteHtml(bodyForSelected.htmlContent, bodyForSelected.plainText),
+                            noteKey = note.key,
                             onOpenExternalUrl = onOpenExternalUrl,
                             isCompactPreview = false,
                             usePaperBackground = true,

@@ -1,6 +1,8 @@
 package io.github.lionelsy.zoteroreader.ui.sidebar
 
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
+import io.github.lionelsy.zoteroreader.data.db.SearchQueryClassification
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
@@ -239,6 +241,9 @@ object FirstRunGuideCopy {
     }
 }
 
+/** Which shared search-query limit, if any, the applied query exceeds. */
+enum class SearchLimitNotice { None, TooLong, TooManyWords }
+
 object UiCopy {
     /**
      * Time of day through the locale in effect for each call. Deliberately not a cached field:
@@ -328,6 +333,15 @@ object UiCopy {
     /** Title/subtitle pair for an empty list view. [subtitle] is omitted when null. */
     data class EmptyStateCopy(val title: String, val subtitle: String? = null)
 
+    /** Maps an applied (trimmed, debounced) query to the explicit limit state; never truncates. */
+    fun searchLimitNotice(appliedSearchQuery: String): SearchLimitNotice =
+        when (LibraryQueryHelpers.classifySearchQuery(appliedSearchQuery)) {
+            SearchQueryClassification.Empty,
+            is SearchQueryClassification.Valid -> SearchLimitNotice.None
+            is SearchQueryClassification.OverLimitChars -> SearchLimitNotice.TooLong
+            is SearchQueryClassification.OverLimitTerms -> SearchLimitNotice.TooManyWords
+        }
+
     /**
      * Empty-state copy for the current filter, keeping the distinction between "not configured
      * yet", "configured but never synced" and "synced but empty". `hasEverSynced == null` means the
@@ -338,8 +352,24 @@ object UiCopy {
         isSearching: Boolean,
         hasZoteroConfigured: Boolean,
         hasEverSynced: Boolean?,
-        strings: AppStrings
+        strings: AppStrings,
+        searchLimit: SearchLimitNotice = SearchLimitNotice.None
     ): EmptyStateCopy {
+        when (searchLimit) {
+            SearchLimitNotice.TooLong -> return EmptyStateCopy(
+                strings.format(
+                    R.string.sidebar_ui_copy_search_limit_chars,
+                    LibraryQueryHelpers.MAX_LIKE_QUERY_LENGTH.toString()
+                )
+            )
+            SearchLimitNotice.TooManyWords -> return EmptyStateCopy(
+                strings.format(
+                    R.string.sidebar_ui_copy_search_limit_terms,
+                    LibraryQueryHelpers.MAX_FTS_TOKENS.toString()
+                )
+            )
+            SearchLimitNotice.None -> Unit
+        }
         val searchSubtitle = when (filter) {
             is NavigationFilter.AllNotes -> strings[R.string.sidebar_ui_copy_empty_search_subtitle_notes]
             else -> strings[R.string.sidebar_ui_copy_empty_search_subtitle_generic]

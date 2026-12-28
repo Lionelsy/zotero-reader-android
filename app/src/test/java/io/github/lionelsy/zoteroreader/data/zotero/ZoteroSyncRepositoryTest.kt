@@ -6463,8 +6463,11 @@ class ZoteroSyncRepositoryTest {
             )
         }
 
-        override fun observeItemListRowsByTag(tag: String): Flow<List<ItemListRow>> {
-            val keys = itemTags.values.filter { it.tag == tag }.map { it.itemKey }.toSet()
+        override fun observeItemListRowsByTag(tag: String, includeAutomatic: Boolean): Flow<List<ItemListRow>> {
+            val keys = itemTags.values
+                .filter { it.tag == tag && (includeAutomatic || !it.isAutomatic) }
+                .map { it.itemKey }
+                .toSet()
             return flowOf(
                 items.values
                     .filter { it.key in keys && !it.deleted && !it.isTrashed }

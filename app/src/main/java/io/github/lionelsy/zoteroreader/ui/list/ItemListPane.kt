@@ -115,6 +115,7 @@ import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.StartupRuntimeState
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCard
+import io.github.lionelsy.zoteroreader.ui.sidebar.SearchLimitNotice
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
@@ -219,9 +220,14 @@ fun ItemListPane(
     val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
     val isNotesView = activeFilter is NavigationFilter.AllNotes
+    val searchLimit = UiCopy.searchLimitNotice(appliedSearchQuery)
     // The label belongs to a search only: rows from the previous term can still be on screen for
     // a frame after the query is cleared, so the query gates the map instead of the map alone.
-    val matchedAuthors = if (appliedSearchQuery.isBlank()) emptyMap() else searchMatchedAuthors
+    val matchedAuthors = if (appliedSearchQuery.isBlank() || searchLimit != SearchLimitNotice.None) {
+        emptyMap()
+    } else {
+        searchMatchedAuthors
+    }
     // "Recently Read" is preordered by recency and applyOrder never re-sorts it: a sort menu there
     // would only move the list to its top. Search results are sorted, so the choice comes back.
     val sortChoiceAvailable = offersSortChoice(activeFilter, appliedSearchQuery)
@@ -234,7 +240,8 @@ fun ItemListPane(
         isSearching = appliedSearchQuery.isNotBlank(),
         hasZoteroConfigured = hasZoteroConfigured,
         hasEverSynced = hasEverSynced,
-        strings = strings
+        strings = strings,
+        searchLimit = searchLimit
     )
 
     Column(
@@ -275,7 +282,7 @@ fun ItemListPane(
         FilterContextBar(
             activeFilter = activeFilter,
             searchQuery = appliedSearchQuery,
-            resultCount = if (contentLoaded) (if (isNotesView) notes.size else items.size) else null,
+            resultCount = if (contentLoaded && searchLimit == SearchLimitNotice.None) (if (isNotesView) notes.size else items.size) else null,
             onClearFilter = onClearFilterToAll,
             onSearchWholeLibrary = onSearchWholeLibrary
         )

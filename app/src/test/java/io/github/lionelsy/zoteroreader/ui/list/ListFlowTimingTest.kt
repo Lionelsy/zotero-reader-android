@@ -78,10 +78,10 @@ class ListFlowTimingTest {
         assertEquals(listOf("", "hello", ""), values)
 
         // 200-character cap is applied before the query reaches FTS/LIKE.
-        source.value = "x".repeat(300)
+        source.value = "x".repeat(SEARCH_MAX_CHARS + 100)
         advanceTimeBy(250)
         runCurrent()
-        assertEquals("x".repeat(SEARCH_MAX_CHARS), values.last())
+        assertEquals("x".repeat(SEARCH_MAX_CHARS + 100), values.last())
         assertEquals(4, values.size)
     }
 

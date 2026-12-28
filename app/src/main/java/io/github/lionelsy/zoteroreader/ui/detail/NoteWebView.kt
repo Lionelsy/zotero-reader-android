@@ -95,6 +95,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.util.Locale
@@ -147,7 +148,12 @@ fun NoteWebView(
      * instance supplies it; tests and previews can inject a fake without touching production
      * wiring. The service is only ever asked for local bytes and never triggers a download.
      */
-    noteImageService: NoteImageLocalService? = null
+    noteImageService: NoteImageLocalService? = null,
+    /**
+     * Stable note identity for per-note degradation/retry state. `null` (tests, previews) falls
+     * back to [htmlContent]; production calls pass the note key.
+     */
+    noteKey: String? = null
 ) {
     val isDark = resolveNoteDarkTheme(darkThemeOverride, LocalDarkTheme.current)
     val effectiveFontScale = fontScale ?: LocalDensity.current.fontScale
@@ -159,7 +165,8 @@ fun NoteWebView(
     val appDependencies = remember(context) {
         context.applicationContext as? AppDependencies
     }
-    val effectiveImageService = noteImageService ?: if (noteRawHtmlMayReferenceImages(htmlContent)) {
+    val rawHtmlMayReferenceImages = remember(htmlContent) { noteRawHtmlMayReferenceImages(htmlContent) }
+    val effectiveImageService = noteImageService ?: if (rawHtmlMayReferenceImages) {
         appDependencies?.noteImages
     } else {
         null
@@ -197,9 +204,30 @@ fun NoteWebView(
         imageRevision = imageRevision,
         refreshTick = refreshTick
     )
+    val effectiveNoteKey = effectiveNoteKeyFor(noteKey, htmlContent)
+    var degradedPlainText by remember(effectiveNoteKey, htmlContent) { mutableStateOf<String?>(null) }
+    var plainTextFailed by remember(effectiveNoteKey, htmlContent) { mutableStateOf(false) }
+    var plainTextPending by remember(effectiveNoteKey, htmlContent) { mutableStateOf(false) }
+    var renderEpoch by remember(effectiveNoteKey, htmlContent) { mutableIntStateOf(0) }
+    var webViewInitFailed by remember(effectiveNoteKey, htmlContent) { mutableStateOf(false) }
+    var retryState by remember(effectiveNoteKey, htmlContent) { mutableStateOf(NoteWebViewRetryState()) }
+    var rebuildGeneration by remember(effectiveNoteKey, htmlContent) { mutableIntStateOf(0) }
+    val legacyPlainTextController = remember(effectiveNoteKey, htmlContent) { NoteLegacyPlainTextBuildController() }
+    val legacyPlainTextStateHolder = remember(effectiveNoteKey, htmlContent) {
+        mutableStateOf<NoteLegacyPlainTextBuildState>(NoteLegacyPlainTextBuildState.Idle)
+    }
+    LaunchedEffect(legacyPlainTextController) {
+        legacyPlainTextController.state.collect { legacyPlainTextStateHolder.value = it }
+    }
+    val legacyPlainTextState = legacyPlainTextStateHolder.value
+    val showingOomPlainText = plainTextPending || degradedPlainText != null
+    val degradationFlags = noteRenderDegradationFlags(
+        webViewInitFailed, plainTextPending, degradedPlainText, plainTextFailed
+    )
+    val richRenderAllowed = noteRichRenderAllowed(degradationFlags)
     var resolvedInlineImages by remember(htmlContent, imageStateIdentity) {
         mutableStateOf(
-            if (effectiveImageService == null || !noteRawHtmlMayReferenceImages(htmlContent)) {
+            if (effectiveImageService == null || !rawHtmlMayReferenceImages) {
                 NoteResolvedInlineImages.EMPTY
             } else {
                 null
@@ -207,18 +235,13 @@ fun NoteWebView(
         )
     }
     val session = remember { NoteRenderSession() }
-    LaunchedEffect(htmlContent, imageStateIdentity, strings) {
-        if (resolvedInlineImages == null) {
-            val resolutionToken = session.beginImageResolution(imageStateIdentity)
-            val resolved = resolveNoteInlineImagesForRender(
-                rawHtml = htmlContent,
-                imageService = effectiveImageService,
-                strings = strings
-            )
-            if (session.isCurrentImageResolution(resolutionToken, imageStateIdentity)) {
-                resolvedInlineImages = resolved
-            }
-        }
+    LaunchedEffect(htmlContent, imageStateIdentity, strings, degradationFlags) {
+        if (resolvedInlineImages != null) return@LaunchedEffect
+        val resolved = resolveNoteInlineImagesForView(
+            htmlContent, rawHtmlMayReferenceImages, effectiveImageService, strings,
+            degradationFlags, session, imageStateIdentity
+        ) ?: return@LaunchedEffect
+        resolvedInlineImages = resolved
     }
     val currentInlineImages = resolvedInlineImages
     val renderKey = currentInlineImages?.let { resolved ->
@@ -231,12 +254,8 @@ fun NoteWebView(
             imageFingerprint = resolved.fingerprint
         )
     }
-    var degradedPlainText by remember(htmlContent, imageStateIdentity) { mutableStateOf<String?>(null) }
-    var plainTextFailed by remember(htmlContent, imageStateIdentity) { mutableStateOf(false) }
-    var plainTextPending by remember(htmlContent, imageStateIdentity) { mutableStateOf(false) }
-    var renderEpoch by remember(htmlContent, imageStateIdentity) { mutableIntStateOf(0) }
-    val renderStart = remember(imageStateIdentity, renderKey, renderEpoch) {
-        renderKey?.let { session.beginRender(imageStateIdentity, it) }
+    val renderStart = remember(imageStateIdentity, renderKey, renderEpoch, richRenderAllowed) {
+        if (!richRenderAllowed) null else renderKey?.let { session.beginRender(imageStateIdentity, it) }
     }
     var lastReadyDocument by remember(imageStateIdentity) { mutableStateOf<Ready?>(null) }
     var lastDisplayedDocument by remember(imageStateIdentity) { mutableStateOf<NoteDocumentSnapshot?>(null) }
@@ -270,7 +289,6 @@ fun NoteWebView(
     }
     val styledDocument = styledDocumentSnapshot.html
     val styledDocumentContentHash = styledDocumentSnapshot.contentHash
-    val showingOomPlainText = plainTextPending || degradedPlainText != null
     fun currentUiState() = NoteRenderUiState(
         lastReadyDocument = lastReadyDocument,
         lastDisplayedDocument = lastDisplayedDocument,
@@ -306,8 +324,10 @@ fun NoteWebView(
         renderStart,
         currentInlineImages,
         renderEpoch,
-        plainTextPending
+        plainTextPending,
+        degradationFlags
     ) {
+        if (!richRenderAllowed) return@LaunchedEffect
         if (plainTextPending || degradedPlainText != null) return@LaunchedEffect
         val key = renderKey ?: return@LaunchedEffect
         when (val start = renderStart) {
@@ -335,7 +355,7 @@ fun NoteWebView(
             }
         }
     }
-    LaunchedEffect(plainTextPending, htmlContent, imageStateIdentity) {
+    LaunchedEffect(plainTextPending, effectiveNoteKey, htmlContent, strings, renderEpoch) {
         if (!plainTextPending) return@LaunchedEffect
         val key = noteRenderKeyFor(
             rawHtml = htmlContent,
@@ -349,12 +369,13 @@ fun NoteWebView(
         applyPublication(routeLoadOutOfMemoryPlainTextBuilt(currentUiState(), result))
     }
 
-    var webViewInitFailed by remember { mutableStateOf(false) }
-    // Retries are capped so a renderer that dies on every rebuild cannot loop. The generation
-    // counter is part of the AndroidView key: it makes a rebuild happen even when the failure
-    // state and the document are unchanged.
-    var retryState by remember { mutableStateOf(NoteWebViewRetryState()) }
-    var rebuildGeneration by remember { mutableIntStateOf(0) }
+    LaunchedEffect(webViewInitFailed, showingOomPlainText, effectiveNoteKey, htmlContent, strings, legacyPlainTextController) {
+        if (webViewInitFailed && !showingOomPlainText) {
+            legacyPlainTextController.submit(this, effectiveNoteKey, htmlContent, strings)
+        } else {
+            legacyPlainTextController.reset()
+        }
+    }
 
     // For inline compact previews inside LazyColumn, auto-size tightly to rendered content height
     // (capped at 420dp) so short notes have zero dead whitespace and never trap outer scrolling.
@@ -381,7 +402,7 @@ fun NoteWebView(
         }
     }
 
-    if (webViewInitFailed || showingOomPlainText) {
+    if (webViewInitFailed || showingOomPlainText || plainTextFailed) {
         NotePlainTextFallbackView(
             rawHtml = htmlContent,
             isCompactPreview = isCompactPreview,
@@ -400,11 +421,13 @@ fun NoteWebView(
                     retryState = retryState.afterRetryRequested()
                     rebuildGeneration += 1
                     webViewInitFailed = false
+                    legacyPlainTextController.reset()
                 }
             },
-            plainTextOverride = if (plainTextPending) null else degradedPlainText,
-            plainTextPending = plainTextPending,
-            modifier = modifier
+            modifier = modifier,
+            renderState = currentUiState(),
+            legacyState = legacyPlainTextState,
+            webViewInitFailed = webViewInitFailed
         )
         return
     }
@@ -415,7 +438,7 @@ fun NoteWebView(
         modifier
     }
 
-    key(rebuildGeneration) {
+    key(effectiveNoteKey, htmlContent, rebuildGeneration) {
         AndroidView(
             modifier = effectiveModifier,
             factory = { context ->
@@ -835,23 +858,33 @@ private fun NotePlainTextFallbackView(
     retryPlan: NoteWebViewRetryPlan,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
-    plainTextOverride: String? = null,
-    plainTextPending: Boolean = false
+    renderState: NoteRenderUiState = NoteRenderUiState(),
+    legacyState: NoteLegacyPlainTextBuildState = NoteLegacyPlainTextBuildState.Idle,
+    webViewInitFailed: Boolean = false
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     val emptyNoteText = stringResource(R.string.reader_note_web_view_empty_note)
+    val loadFailedText = stringResource(R.string.reader_note_plain_text_load_failed)
     val strings = rememberAppStrings()
-    val plainText: String? = remember(
+    val viewState = remember(
         rawHtml,
-        emptyNoteText,
-        strings,
-        plainTextOverride,
-        plainTextPending
+        webViewInitFailed,
+        renderState.plainTextPending,
+        renderState.plainTextFailed,
+        renderState.degradedPlainText,
+        legacyState,
+        retryPlan,
+        strings
     ) {
-        resolveNotePlainTextBody(plainTextOverride, plainTextPending, emptyNoteText) {
-            htmlToSafePlainTextFallback(rawHtml, strings)
-        }
+        classifyNotePlainTextFallback(rawHtml, webViewInitFailed, renderState, legacyState, retryPlan, strings)
+    }
+    val bodyText: String? = when (viewState) {
+        NotePlainTextFallbackViewState.Pending,
+        is NotePlainTextFallbackViewState.LoadFailed -> null
+        NotePlainTextFallbackViewState.Empty -> emptyNoteText
+        is NotePlainTextFallbackViewState.PlainText -> viewState.text
+        is NotePlainTextFallbackViewState.PartialPreview -> viewState.text
     }
     val containerBg = if (usePaperBackground) extended.notePaperSurface else colors.surface
     val scrollState = rememberScrollState()
@@ -871,29 +904,38 @@ private fun NotePlainTextFallbackView(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = colors.surfaceVariant.copy(alpha = 0.65f),
-            border = BorderStroke(1.dp, extended.hairlineDivider),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+        if (viewState !is NotePlainTextFallbackViewState.LoadFailed) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = colors.surfaceVariant.copy(alpha = 0.65f),
+                border = BorderStroke(1.dp, extended.hairlineDivider),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Info,
-                    contentDescription = null,
-                    tint = colors.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp)
-                )
-                Text(
-                    text = stringResource(R.string.reader_note_web_view_plain_text_fallback_notice),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = null,
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.reader_note_web_view_plain_text_fallback_notice),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant
+                    )
+                }
             }
+        }
+        if (viewState is NotePlainTextFallbackViewState.LoadFailed) {
+            Text(
+                text = loadFailedText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.onSurface
+            )
         }
         if (retryPlan.canRetry) {
             // Retrying rebuilds the WebView with its rich layout. The 48dp minimum keeps the
@@ -916,10 +958,10 @@ private fun NotePlainTextFallbackView(
                 )
             }
         }
-        if (plainText != null) {
+        if (bodyText != null) {
             SelectionContainer {
                 Text(
-                    text = plainText,
+                    text = bodyText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurface
                 )
@@ -1482,6 +1524,7 @@ fun FullScreenNoteReader(
 
         NoteWebView(
             htmlContent = resolveSafeNoteHtml(note.htmlContent, note.plainText),
+            noteKey = note.key,
             onOpenExternalUrl = onOpenExternalUrl,
             isCompactPreview = false,
             usePaperBackground = true,
@@ -1493,59 +1536,34 @@ fun FullScreenNoteReader(
     }
 }
 
-internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings): String {
-    val visibleHtml = rawHtml.take(MAX_FALLBACK_PLAIN_CHARS)
-    val sanitized = sanitizeNoteHtmlWithImages(
-        rawHtml = visibleHtml,
-        strings = strings,
-        emitImageFallbacks = true
-    ).html
+internal fun htmlToSafePlainTextFallback(rawHtml: String, strings: AppStrings, checkActive: () -> Unit = {}): String {
+    val visibleHtml = if (rawHtml.length > MAX_FALLBACK_PLAIN_CHARS) rawHtml.take(MAX_FALLBACK_PLAIN_CHARS) else rawHtml
+    checkActive()
+    val sanitized = sanitizeNoteHtmlWithImages(rawHtml = visibleHtml, strings = strings, emitImageFallbacks = true).html
+    checkActive()
     val text = localizeNoteNotices(sanitized, strings, plainText = true)
         .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
         .replace(Regex("""</(?:p|div|li|h[1-6]|blockquote|tr)>""", RegexOption.IGNORE_CASE), "\n")
         .let { stripped -> stripNoteHtmlTagsForPlainText(stripped) }
-        .replace("&nbsp;", " ", ignoreCase = true)
-        .replace("&lt;", "<", ignoreCase = true)
-        .replace("&gt;", ">", ignoreCase = true)
-        .replace("&quot;", "\"", ignoreCase = true)
-        .replace("&#39;", "'", ignoreCase = true)
-        .replace("&amp;", "&", ignoreCase = true)
-        .replace(Regex("""\n{3,}"""), "\n\n")
-        .trim()
-    // The parser appends the truncation notice to the very end of the stored note, which on a
-    // large note lies beyond this fallback's bounded prefix. Keep that sentence instead of
-    // dropping it with the tail; there is nothing to append when the prefix already showed it.
-    val trailingNotices = noteNoticeSentencesMissedBy(visibleHtml, rawHtml, strings)
-    if (trailingNotices.isEmpty()) return text
-    return (listOf(text).filter { it.isNotEmpty() } + trailingNotices).joinToString("\n\n")
+        .replace("&nbsp;", " ", ignoreCase = true).replace("&lt;", "<", ignoreCase = true)
+        .replace("&gt;", ">", ignoreCase = true).replace("&quot;", "\"", ignoreCase = true)
+        .replace("&#39;", "'", ignoreCase = true).replace("&amp;", "&", ignoreCase = true)
+        .replace(Regex("""\n{3,}"""), "\n\n").trim()
+    checkActive()
+    val trailingNotices = noteNoticeSentencesMissedBy(text, visibleHtml, rawHtml, strings)
+    val partialNotice = if (noteRawHtmlIsPartiallyPreviewed(rawHtml)) strings[R.string.reader_note_plain_text_partial_preview_notice] else null
+    val notices = if (partialNotice != null) trailingNotices + partialNotice else trailingNotices
+    if (notices.isEmpty()) return text
+    return (listOf(text).filter { it.isNotEmpty() } + notices).joinToString("\n\n")
 }
-
-// Older versions stored these Chinese sentences inside NoteEntity.htmlContent. They are matched
-// only to replace them with the current UI language on display; no new row ever contains them.
-private const val LEGACY_OVERSIZED_INLINE_IMAGES_HTML =
-    "<p><em>（部分超大内嵌图片已省略以保障移动端稳定显示）</em></p>" // not-ui-text: 只用于识别旧版本存库的提示，显示文案来自字符串资源
-private const val LEGACY_NOTE_TRUNCATED_END_HTML =
-    "<p><em>（笔记内容过大，已安全截断尾部以保障移动端稳定显示）</em></p>" // not-ui-text: 只用于识别旧版本存库的提示，显示文案来自字符串资源
-
-/** One notice the parser may store in `htmlContent`, with its older Chinese form and copy. */
-private class StoredNoteNotice(
-    val marker: String,
-    val legacyHtml: String,
-    val textResId: Int
-)
-
-private val STORED_NOTE_NOTICES = listOf(
-    StoredNoteNotice(
-        NoteStoredNotice.OVERSIZED_INLINE_IMAGES_MARKER,
-        LEGACY_OVERSIZED_INLINE_IMAGES_HTML,
-        R.string.reader_note_oversized_inline_images_notice
-    ),
-    StoredNoteNotice(
-        NoteStoredNotice.TRUNCATED_END_MARKER,
-        LEGACY_NOTE_TRUNCATED_END_HTML,
-        R.string.reader_note_oversized_truncated_notice
-    )
-)
+internal fun noteRawHtmlHasStoredTruncationNotice(rawHtml: String): Boolean {
+    val framing = splitStoredNoticeBoundary(rawHtml)
+    return framing.suffixKind == StoredNoteNoticeKind.TRUNCATED_END ||
+        rawHtml.endsWith(NoteStoredNotice.TRUNCATED_END_MARKER) ||
+        rawHtml.endsWith(LEGACY_NOTE_TRUNCATED_END_HTML)
+}
+internal fun noteRawHtmlIsPartiallyPreviewed(rawHtml: String): Boolean =
+    rawHtml.length > MAX_FALLBACK_PLAIN_CHARS && !noteRawHtmlHasStoredTruncationNotice(rawHtml)
 
 /**
  * Replaces the language-neutral markers stored in [NoteEntity.htmlContent] — and the Chinese
@@ -1579,17 +1597,20 @@ internal fun localizeNoteNotices(
  * shown twice.
  */
 private fun noteNoticeSentencesMissedBy(
+    displayedText: String,
     visiblePrefix: String,
     full: String,
     strings: AppStrings
 ): List<String> {
     if (full.length <= visiblePrefix.length) return emptyList()
+    val framing = splitStoredNoticeBoundary(full)
     return STORED_NOTE_NOTICES
         .filter { notice ->
-            val stored = full.contains(notice.marker) || full.contains(notice.legacyHtml)
-            val shown = visiblePrefix.contains(notice.marker) ||
-                visiblePrefix.contains(notice.legacyHtml)
-            stored && !shown
+            val stored = framing.suffixKind == notice.kind ||
+                full.endsWith(notice.marker) ||
+                full.endsWith(notice.legacyHtml)
+            val copy = noteNoticeCopy(notice.textResId, strings, plainText = true)
+            stored && !displayedText.contains(copy)
         }
         .map { noteNoticeCopy(it.textResId, strings, plainText = true) }
 }

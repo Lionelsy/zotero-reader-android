@@ -112,6 +112,8 @@
     <string name="sidebar_ui_copy_empty_collection_title">No items in this collection yet</string>
     <string name="sidebar_ui_copy_empty_tag_search_title">No matching items found</string>
     <string name="sidebar_ui_copy_empty_tag_title">No items under this tag yet</string>
+    <string name="sidebar_ui_copy_search_limit_chars">Search is too long: use at most %1$s characters, then search again</string>
+    <string name="sidebar_ui_copy_search_limit_terms">Too many search words: use at most %1$s words, then search again</string>
 
     <!-- SyncCopy: sync state, progress and completion messages. -->
     <string name="sidebar_sync_copy_up_to_date">Up to date</string>

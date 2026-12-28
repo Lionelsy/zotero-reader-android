@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui.list
 
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
+import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
@@ -11,8 +12,12 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transform
 
-/** Mirrors `LibraryQueryHelpers.buildLikePattern`'s 200-character cap. */
-internal const val SEARCH_MAX_CHARS = 200
+/**
+ * Upper bound for the trimmed search query in UTF-16 chars, the same limit
+ * [LibraryQueryHelpers.classifySearchQuery] enforces. It is an over-limit threshold now, not a
+ * truncation: queries past it reach the classifier intact and are rejected explicitly.
+ */
+internal const val SEARCH_MAX_CHARS = LibraryQueryHelpers.MAX_LIKE_QUERY_LENGTH
 
 /** Trailing debounce for typing. Empty queries bypass it entirely (see [applySearchDebounce]). */
 internal const val SEARCH_DEBOUNCE_MILLIS = 250L
@@ -21,17 +26,16 @@ internal const val SEARCH_DEBOUNCE_MILLIS = 250L
 internal const val SYNC_LIST_SAMPLE_MILLIS = 500L
 
 /**
- * Normalizes search input (trim + length cap), drops consecutive duplicates, then debounces.
+ * Normalizes search input (trim only, never truncated), drops consecutive duplicates, then debounces.
+ * Edits after character 200 therefore still produce a new value; length and word limits are
+ * classified by `LibraryQueryHelpers.classifySearchQuery` downstream.
  *
- * An empty query resolves with a 0 ms timeout: `debounceInternal` waits for the timeout even for
- * the very first element, so a fixed timeout would also delay the cold-start emission and the
- * instant "clear search" path. Note that `debounce` (not `throttleLatest`, which does not exist in
- * kotlinx-coroutines 1.9.0) is the right operator here: it must skip intermediate keystrokes.
+ * An empty query resolves with a 0 ms timeout (unchanged: cold start and "clear search" are immediate).
  */
 @OptIn(FlowPreview::class)
 internal fun Flow<String>.applySearchDebounce(
     debounceMillis: Long = SEARCH_DEBOUNCE_MILLIS
-): Flow<String> = map { query -> query.trim().take(SEARCH_MAX_CHARS) }
+): Flow<String> = map { query -> query.trim() }
     .distinctUntilChanged()
     .debounce { query -> if (query.isEmpty()) 0L else debounceMillis }
 

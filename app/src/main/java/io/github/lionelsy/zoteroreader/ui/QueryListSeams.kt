@@ -4,6 +4,7 @@ import io.github.lionelsy.zoteroreader.data.db.CreatorNames
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.db.ItemSearchListRow
 import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
+import io.github.lionelsy.zoteroreader.data.db.SearchQueryClassification
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.ui.list.Preordered
 import io.github.lionelsy.zoteroreader.ui.list.RowsSnapshot
@@ -27,26 +28,30 @@ internal fun noteSummariesForQueryFlow(
     allNotes: () -> Flow<List<NoteSummaryRow>>,
     searchNotes: (String) -> Flow<List<NoteSummaryRow>>,
     onError: (String, Throwable) -> Unit
-): Flow<List<NoteSummaryRow>> {
-    if (query.isEmpty()) {
-        return allNotes().catch { e ->
+): Flow<List<NoteSummaryRow>> =
+    when (val classification = LibraryQueryHelpers.classifySearchQuery(query)) {
+        SearchQueryClassification.Empty -> allNotes().catch { e ->
             onError("flow_all_notes", e)
             emit(emptyList())
         }
-    }
-    val split = LibraryQueryHelpers.splitSearchTerms(query)
-    if (split.exceedsLimit) return flowOf(emptyList())
-    val searches = split.terms.map { term ->
-        searchNotes(LibraryQueryHelpers.buildLikePattern(term)).catch { e ->
-            onError("flow_note_search", e)
-            emit(emptyList())
+        is SearchQueryClassification.OverLimitChars,
+        is SearchQueryClassification.OverLimitTerms -> flowOf(emptyList())
+        is SearchQueryClassification.Valid -> {
+            val searches = classification.tokens.map { term ->
+                searchNotes(LibraryQueryHelpers.buildLikePattern(term)).catch { e ->
+                    onError("flow_note_search", e)
+                    emit(emptyList())
+                }
+            }
+            if (searches.size <= 1) {
+                searches.firstOrNull() ?: flowOf(emptyList())
+            } else {
+                combine(searches) { results ->
+                    LibraryQueryHelpers.intersectByKey(results.toList()) { it.key }
+                }
+            }
         }
     }
-    if (searches.size <= 1) return searches.firstOrNull() ?: flowOf(emptyList())
-    return combine(searches) { results ->
-        LibraryQueryHelpers.intersectByKey(results.toList()) { it.key }
-    }
-}
 
 /**
  * One LIKE pass per whitespace-separated word, intersected by item key. SQLite still receives one
@@ -89,18 +94,16 @@ internal fun searchItemsCombinedFlow(
     onError: (String, Throwable) -> Unit,
     onAuthorHits: (String, Map<String, String>) -> Unit
 ): Flow<List<ItemListRow>> {
-    val safeQuery = query.trim()
-    val split = LibraryQueryHelpers.splitSearchTerms(safeQuery)
-    if (split.exceedsLimit) return flowOf(emptyList())
+    val classification = LibraryQueryHelpers.classifySearchQuery(query)
+    if (classification !is SearchQueryClassification.Valid) return flowOf(emptyList())
+    val safeQuery = classification.normalizedQuery
     val ftsQuery = LibraryQueryHelpers.buildFtsMatchQuery(safeQuery)
-    val likeFlow: Flow<List<ItemSearchListRow>> = likeRowsForTermsFlow(split.terms, searchLike, onError)
-    val snapshotFlow: Flow<SearchRowsSnapshot> = if (ftsQuery.isBlank()) {
+    val ftsExceedsTokenCap = LibraryQueryHelpers.ftsMatchQueryTruncatesTokens(safeQuery)
+    val likeFlow: Flow<List<ItemSearchListRow>> = likeRowsForTermsFlow(classification.tokens, searchLike, onError)
+    val snapshotFlow: Flow<SearchRowsSnapshot> = if (ftsQuery.isBlank() || ftsExceedsTokenCap) {
         likeFlow.map { likeResults -> searchRowsSnapshot(likeResults, emptyList(), safeQuery) }
     } else {
-        val ftsFlow = searchFts(ftsQuery).catch { e ->
-            onError("search_fts", e)
-            emit(emptyList())
-        }
+        val ftsFlow = searchFts(ftsQuery).catch { e -> onError("search_fts", e); emit(emptyList()) }
         combine(ftsFlow, likeFlow) { ftsResults, likeResults ->
             searchRowsSnapshot(likeResults, ftsResults, safeQuery)
         }
@@ -154,17 +157,25 @@ internal fun scopedSearchRowsFlow(
     query: String,
     searchItems: (String) -> Flow<List<ItemListRow>>,
     viewRows: (NavigationFilter, String) -> Flow<RowsSnapshot>
-): Flow<RowsSnapshot> =
-    if (!isSearchScopedToView(filter)) {
-        searchItems(query).map { rows -> RowsSnapshot(rows, Preordered.NONE) }
+): Flow<RowsSnapshot> {
+    val searchQuery = when (val classification = LibraryQueryHelpers.classifySearchQuery(query)) {
+        is SearchQueryClassification.OverLimitChars,
+        is SearchQueryClassification.OverLimitTerms ->
+            return flowOf(RowsSnapshot(emptyList(), Preordered.NONE))
+        SearchQueryClassification.Empty -> ""
+        is SearchQueryClassification.Valid -> classification.normalizedQuery
+    }
+    return if (!isSearchScopedToView(filter)) {
+        searchItems(searchQuery).map { rows -> RowsSnapshot(rows, Preordered.NONE) }
     } else {
         combine(
-            searchItems(query),
+            searchItems(searchQuery),
             viewRows(filter, SCOPED_VIEW_ROWS_QUERY)
         ) { hits, view ->
             RowsSnapshot(intersectSearchWithView(hits, view.rows), Preordered.NONE)
         }
     }
+}
 
 /**
  * Applies a list selection in the order the UI depends on: the search term first, then the view,

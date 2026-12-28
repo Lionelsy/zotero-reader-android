@@ -28,6 +28,7 @@ import io.github.lionelsy.zoteroreader.data.db.LastReadAtWriteCoalescer
 import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteLoadResult
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.db.TagWithCount
@@ -95,13 +96,17 @@ import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.list.ContinueReadingPolicy
 import io.github.lionelsy.zoteroreader.ui.list.ListLoadGate
+import io.github.lionelsy.zoteroreader.ui.list.ListRowsScope
 import io.github.lionelsy.zoteroreader.ui.list.ListSource
 import io.github.lionelsy.zoteroreader.ui.list.Preordered
 import io.github.lionelsy.zoteroreader.ui.list.RowsSnapshot
 import io.github.lionelsy.zoteroreader.ui.list.applySearchDebounce
+import io.github.lionelsy.zoteroreader.ui.list.applyShowAutoTagsPreference
 import io.github.lionelsy.zoteroreader.ui.list.asSnapshot
 import io.github.lionelsy.zoteroreader.ui.list.intersectSearchWithView
 import io.github.lionelsy.zoteroreader.ui.list.isSearchScopedToView
+import io.github.lionelsy.zoteroreader.ui.list.itemListRowsFlow
+import io.github.lionelsy.zoteroreader.ui.list.itemListRowsFor
 import io.github.lionelsy.zoteroreader.ui.list.resolveListSource
 import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
 import io.github.lionelsy.zoteroreader.ui.list.toDismissal
@@ -2234,6 +2239,13 @@ class MainViewModel(
         onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    /**
+     * The sidebar "show automatic tags" switch as a distinct stream, so the tag list is
+     * re-subscribed exactly when it flips and not on every unrelated settings snapshot (A2).
+     */
+    private val showAutoTagsFlow: Flow<Boolean> =
+        settings.map { it.showAutoTags }.distinctUntilChanged()
+
     // One per-item metadata query feeds both list badges. Previously the note-count map and the
     // manual-tag map each ran their own full-table scan, so a sync batch invalidated both and the
     // two projections could briefly disagree within a frame.
@@ -2285,12 +2297,17 @@ class MainViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     /**
-     * Debounced, trimmed, 200-char-capped search term. Empty queries bypass the debounce so the
-     * first frame and the "clear search" action take effect immediately.
+     * Debounced, trimmed search term (full length: length and word limits are classified by
+     * LibraryQueryHelpers.classifySearchQuery, never silently truncated). Empty queries bypass
+     * the debounce so the first frame and the "clear search" action take effect immediately.
      */
     private val debouncedSearchQueryFlow: Flow<String> = _searchQuery.applySearchDebounce()
 
-    /** Search term actually applied to the list (used for the breadcrumb/empty-state wording). */
+    /**
+     * Search term actually applied to the list (used for the breadcrumb/empty-state wording).
+     * Carries the full trimmed query; over-limit queries are classified by the list pane's
+     * UiCopy.searchLimitNotice from this same value and show the explicit limit state instead of rows.
+     */
     val appliedSearchQuery: StateFlow<String> = debouncedSearchQueryFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
 
@@ -2318,62 +2335,59 @@ class MainViewModel(
      * list (a rotation, a fold, coming back from settings) is not a new query, so it must not put
      * the pane back behind the skeleton; a real filter/search change is and does.
      */
-    private val lastItemsQueryKey = ListLoadResetTracker<ListQueryKey>()
+    private val lastItemsQueryKey = ListLoadResetTracker<ListRowsScope>()
     private val lastNotesQueryKey = ListLoadResetTracker<ListQueryKey>()
 
     /**
      * Every emission pairs the rows with the [ListQueryKey] they were loaded for, so the two can
-     * never reach the UI apart (see [DisplayedList]).
+     * never reach the UI apart (see [DisplayedList]). [ListRowsScope] is the load-gate key so
+     * flipping "show automatic tags" on a tag view shows the skeleton once; the saved key and
+     * scroll anchor stay on the same list. [ListRowsScope.includeAutomatic] is the effective
+     * value, so the switch only restarts rows in tag views. Any effective flip fires
+     * `onAutoTagScopeChanged`, which drops the list selection and pending batch confirmation —
+     * also when the preference is changed outside [setShowAutoTags] (e.g. a config backup
+     * restore); [setShowAutoTags] keeps its synchronous clear, idempotent with this callback.
      */
-    private val keyedFilteredItems: Flow<Pair<ListQueryKey, RowsSnapshot>> = combine(
-        _navigationFilter,
-        debouncedSearchQueryFlow
-    ) { filter, query -> ListQueryKey(filter, query) }
-        .flatMapLatest { key ->
-            // While the new query runs, the previous list's rows and count must not be shown under
-            // the new filter's title: the gate shows the skeleton until this query has emitted.
-            lastItemsQueryKey.begin(key) { _itemsLoaded.value = false }
-            listRowsFor(resolveListSource(key.filter, key.query), key.filter, key.query)
-                .catch { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_filtered_items", e)
-                    emitSnackbar(deps.strings[R.string.viewmodel_library_load_failed])
-                    emit(RowsSnapshot(emptyList(), Preordered.NONE))
-                }
-                .map { snapshot -> key to snapshot }
+    private val keyedFilteredItems: Flow<Pair<ListQueryKey, RowsSnapshot>> = itemListRowsFlow(
+        navigationFilter = _navigationFilter,
+        debouncedQuery = debouncedSearchQueryFlow,
+        showAutoTags = showAutoTagsFlow,
+        onScopeStart = { scope -> lastItemsQueryKey.begin(scope) { _itemsLoaded.value = false } },
+        rowsFor = { scope ->
+            listRowsFor(
+                source = resolveListSource(scope.key.filter, scope.key.query),
+                filter = scope.key.filter,
+                query = scope.key.query,
+                includeAutomatic = scope.includeAutomatic
+            )
+        },
+        onError = { e ->
+            SafeCrashRecorder.recordNonFatal("flow_filtered_items", e)
+            emitSnackbar(deps.strings[R.string.viewmodel_library_load_failed])
+        },
+        onAutoTagScopeChanged = {
+            viewModelScope.launch(safeCoroutineHandler) {
+                pointers.listSelection.clear()
+                dismissBatchConfirm()
+            }
         }
+    )
 
     private fun listRowsFor(
         source: ListSource,
         filter: NavigationFilter,
-        query: String
+        query: String,
+        includeAutomatic: Boolean
     ): Flow<RowsSnapshot> = daoFlow { dao ->
-        when (source) {
-            ListSource.NOTES -> flowOf(RowsSnapshot(emptyList(), Preordered.NONE))
-            ListSource.SEARCH -> scopedSearchRowsFlow(
-                filter = filter,
-                query = query,
-                searchItems = { searchTerm -> searchItemsCombined(dao, searchTerm) },
-                viewRows = { viewFilter, viewQuery ->
-                    listRowsFor(resolveListSource(viewFilter, viewQuery), viewFilter, viewQuery)
-                }
-            )
-            ListSource.ALL ->
-                dao.observeAllItemListRows().asSnapshot(source, syncRunning)
-            ListSource.UNREAD ->
-                dao.observeUnreadItemListRows().asSnapshot(source, syncRunning)
-            ListSource.RECENTLY_READ ->
-                dao.observeRecentlyReadItemListRows(limit = 50).asSnapshot(source, syncRunning)
-            ListSource.CACHED_OFFLINE ->
-                dao.observeCachedItemListRows().asSnapshot(source, syncRunning)
-            ListSource.COLLECTION ->
-                dao.observeItemListRowsByCollectionRecursive(
-                    (filter as NavigationFilter.Collection).collectionKey
-                ).asSnapshot(source, syncRunning)
-            ListSource.TAG ->
-                dao.observeItemListRowsByTag(
-                    (filter as NavigationFilter.Tag).tag
-                ).asSnapshot(source, syncRunning)
-        }
+        itemListRowsFor(
+            dao = dao,
+            source = source,
+            filter = filter,
+            query = query,
+            includeAutomatic = includeAutomatic,
+            syncRunning = syncRunning,
+            searchItems = { searchTerm -> searchItemsCombined(dao, searchTerm) }
+        )
     }
 
     /**
@@ -2419,9 +2433,10 @@ class MainViewModel(
      * unreachable. A non-empty query now runs [LibraryDao.searchNoteSummaries], which matches
      * `notes.plainText` (plus note title / parent item title) in SQLite and still selects only the
      * 500-character preview. Multiple whitespace-separated words must all match (one SQL pass per
-     * word, intersected by note key), mirroring the item list. A query with more words than
-     * [LibraryQueryHelpers.MAX_FTS_TOKENS] shows no rows: like the item search's LIKE side, it is
-     * not truncated and does not run one scan per word.
+     * word, intersected by note key), mirroring the item list. A query over
+     * [LibraryQueryHelpers.classifySearchQuery]'s limits (more than 200 trimmed chars or more than
+     * [LibraryQueryHelpers.MAX_FTS_TOKENS] words) shows no rows and runs no SQL; the list pane
+     * shows the shared limit notice.
      */
     private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> =
         daoFlow { dao ->
@@ -3438,12 +3453,24 @@ class MainViewModel(
     suspend fun loadNoteSafely(noteKey: String): NoteEntity? {
         if (noteKey.isBlank()) return null
         return withContext(Dispatchers.IO) {
-            runCatching { libraryDao.loadNoteSafely(noteKey, deps.strings) }
+            val result = runCatching { libraryDao.loadNoteSafelyOutcome(noteKey, deps.strings) }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
                     SafeCrashRecorder.recordNonFatal("load_note_safely", error)
                 }
                 .getOrNull()
+            when (result) {
+                is NoteLoadResult.Loaded -> result.note
+                NoteLoadResult.MissingOrDeleted -> null
+                NoteLoadResult.RetryExhausted -> {
+                    SafeCrashRecorder.recordNonFatal(
+                        "load_note_safely_retry_exhausted",
+                        IllegalStateException("note snapshot retry exhausted")
+                    )
+                    null
+                }
+                null -> null
+            }
         }
     }
 
@@ -5804,7 +5831,15 @@ class MainViewModel(
 
     fun setShowAutoTags(enabled: Boolean) {
         if (rejectWhileBusy()) return
-        prefs.showAutoTags = enabled
+        applyShowAutoTagsPreference(
+            previous = prefs.showAutoTags,
+            requested = enabled,
+            writePreference = { prefs.showAutoTags = it },
+            onScopeChanged = {
+                pointers.listSelection.clear()
+                dismissBatchConfirm()
+            }
+        )
     }
 
     /** Optional A-tier silent incremental sync switch; default off. */
@@ -6224,7 +6259,9 @@ class MainViewModel(
     /**
      * FTS stays one MATCH query on the full query (its tokenizer already requires every word),
      * unless the query needs more tokens than one MATCH may carry: then the per-word LIKE
-     * intersection is the whole search. The word cap is checked once, before either side runs.
+     * intersection is the whole search. The shared classification
+     * ([LibraryQueryHelpers.classifySearchQuery]) is checked once, before either side runs;
+     * over-limit queries run neither FTS nor LIKE.
      */
     private fun searchItemsCombined(
         dao: LibraryDao,

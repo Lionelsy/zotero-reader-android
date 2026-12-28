@@ -650,6 +650,39 @@ object LibraryQueryHelpers {
         return SearchTermSplit(terms, exceedsLimit = false)
     }
 
+    /**
+     * Classifies [rawQuery] once for the UI limit notice and both search chains. The trimmed query
+     * is never truncated: more than [MAX_LIKE_QUERY_LENGTH] chars is [SearchQueryClassification.OverLimitChars];
+     * otherwise the words are split with the same rules as [splitSearchTerms], and more than
+     * [MAX_FTS_TOKENS] distinct words is [OverLimitTerms]. [Valid.tokens] are the deduplicated words to
+     * search and [Valid.normalizedQuery] is the trimmed query.
+     */
+    fun classifySearchQuery(rawQuery: String): SearchQueryClassification {
+        val trimmed = rawQuery.trim()
+        if (trimmed.isEmpty()) return SearchQueryClassification.Empty
+        if (trimmed.length > MAX_LIKE_QUERY_LENGTH) {
+            return SearchQueryClassification.OverLimitChars(trimmed)
+        }
+        val split = splitSearchTerms(trimmed)
+        if (split.exceedsLimit) {
+            return SearchQueryClassification.OverLimitTerms(trimmed)
+        }
+        return SearchQueryClassification.Valid(tokens = split.terms, normalizedQuery = trimmed)
+    }
+
+    /**
+     * True when [buildFtsMatchQuery] would cut any emitted token to [MAX_FTS_TOKEN_LENGTH]. Uses
+     * the same unsafe-character token splitting as [buildFtsMatchQuery], so a long
+     * whitespace-delimited word made only of short punctuation-separated pieces is not truncated.
+     */
+    fun ftsMatchQueryTruncatesTokens(rawQuery: String): Boolean {
+        val bounded = rawQuery.trim().take(MAX_RAW_QUERY_SCAN_CHARS)
+        if (bounded.isEmpty()) return false
+        return FTS_UNSAFE_REGEX.split(bounded).any { part ->
+            part.trim().length > MAX_FTS_TOKEN_LENGTH
+        }
+    }
+
     /** The same separators as a regex `\s+`, checked character by character. */
     private fun isQueryTermSeparator(ch: Char): Boolean =
         ch == ' ' || ch == '\t' || ch == '\n' || ch == '\u000B' || ch == '\u000C' || ch == '\r'
@@ -670,4 +703,18 @@ object LibraryQueryHelpers {
             seen.add(rowKey) && remainingKeys.all { rowKey in it }
         }
     }
+}
+
+/**
+ * The single classification of a search query shared by the debounce chain, both query chains and
+ * the list empty state. A query is never silently truncated: the over-limit variants run no SQL.
+ */
+sealed interface SearchQueryClassification {
+    data object Empty : SearchQueryClassification
+    data class Valid(
+        val tokens: List<String>,
+        val normalizedQuery: String
+    ) : SearchQueryClassification
+    data class OverLimitChars(val normalizedQuery: String) : SearchQueryClassification
+    data class OverLimitTerms(val normalizedQuery: String) : SearchQueryClassification
 }
