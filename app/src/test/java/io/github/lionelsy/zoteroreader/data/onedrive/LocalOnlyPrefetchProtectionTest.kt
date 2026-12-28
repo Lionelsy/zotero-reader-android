@@ -147,6 +147,7 @@ class LocalOnlyPrefetchProtectionTest {
         val reading = metadata.seedCachedCopy(cacheDir, "READING1", openedAt = 1_000L)
         val other = metadata.seedCachedCopy(cacheDir, "OTHER01", openedAt = 5_000L)
         manager.cacheLimitProvider = { 150L }
+        metadata.putAttachment(pdfAttachment("NEW00001"))
 
         val result = manager.ensureLocalMirrorForPrefetch(
             pdfAttachment("NEW00001"),

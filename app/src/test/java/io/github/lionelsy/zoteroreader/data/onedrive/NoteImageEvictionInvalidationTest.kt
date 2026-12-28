@@ -244,6 +244,7 @@ class NoteImageEvictionInvalidationTest {
         server.enqueuePdfDownload(1)
         manager.cacheLimitProvider = { PREFETCH_TEST_PDF_BYTES.toLong() }
         val before = manager.noteImageRevision.value
+        metadata.putAttachment(pdfAttachment("NEW00001"))
 
         val result = manager.ensureCachedAttachmentForReader(pdfAttachment("NEW00001"))
 
@@ -275,6 +276,7 @@ class NoteImageEvictionInvalidationTest {
         server.enqueuePdfDownload(1)
         manager.cacheLimitProvider = { 10_000L }
         val before = manager.noteImageRevision.value
+        metadata.putAttachment(pdfAttachment("NEW00001"))
 
         val result = manager.ensureCachedAttachmentForReader(pdfAttachment("NEW00001"))
 
@@ -301,6 +303,7 @@ class NoteImageEvictionInvalidationTest {
         val other = seedCached(cacheDir, metadata, "OTHER01", openedAt = 5_000L)
         manager.cacheLimitProvider = { PREFETCH_TEST_PDF_BYTES.toLong() }
         val before = manager.noteImageRevision.value
+        metadata.putAttachment(pdfAttachment("NEW00001"))
 
         val result = manager.ensureLocalMirrorAttachment(pdfAttachment("NEW00001"))
 
@@ -331,6 +334,7 @@ class NoteImageEvictionInvalidationTest {
         manager.safDocumentAccess = safDocumentAccess(ByteArray(PREFETCH_TEST_PDF_BYTES) { 0x25 })
         manager.cacheLimitProvider = { 10_000L }
         val before = manager.noteImageRevision.value
+        metadata.putAttachment(pdfAttachment("NEW00001"))
 
         val result = manager.ensureLocalMirrorAttachment(pdfAttachment("NEW00001"))
 

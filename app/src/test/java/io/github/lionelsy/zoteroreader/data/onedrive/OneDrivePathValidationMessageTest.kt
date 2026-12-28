@@ -67,7 +67,8 @@ class OneDrivePathValidationMessageTest {
 
     private fun newManager(
         strings: AppStrings,
-        basePath: String = "Zotero/storage"
+        basePath: String = "Zotero/storage",
+        metadataStore: FakeAttachmentCacheMetadataStore = FakeAttachmentCacheMetadataStore()
     ): OneDriveFileManager {
         val cacheDir = newCacheDir()
         val prefs = AppPreferences.createForTesting(strings = strings).apply {
@@ -75,7 +76,7 @@ class OneDrivePathValidationMessageTest {
         }
         return OneDriveFileManager(
             cacheRootDir = cacheDir,
-            metadataStore = FakeAttachmentCacheMetadataStore(),
+            metadataStore = metadataStore,
             prefs = prefs,
             authService = FakeOneDriveAuthService(),
             okHttpClient = OkHttpClient.Builder()
@@ -130,7 +131,6 @@ class OneDrivePathValidationMessageTest {
     fun invalidFilenameReportsLocalizedMessageWithoutNetwork() = runBlocking {
         for ((language, strings) in languages()) {
             for (filename in listOf("Bad/Name.pdf", "Bad\\Name.pdf")) {
-                val manager = newManager(strings)
                 val key = "BADFILE1"
                 val attachment = AttachmentEntity(
                     key = key,
@@ -138,6 +138,8 @@ class OneDrivePathValidationMessageTest {
                     filename = filename,
                     contentType = "application/pdf"
                 )
+                val store = FakeAttachmentCacheMetadataStore().apply { putAttachment(attachment) }
+                val manager = newManager(strings, metadataStore = store)
 
                 val result = manager.ensureCachedAttachment(attachment)
 
@@ -174,7 +176,6 @@ class OneDrivePathValidationMessageTest {
                 // A non-empty filename reaches buildDirectItemUrl; an empty filename reaches
                 // buildChildrenUrl. Both catches must localize the invalid base path.
                 for (filename in listOf("Paper.pdf", "")) {
-                    val manager = newManager(strings, basePath = basePath)
                     val key = "BADPATH1"
                     val attachment = AttachmentEntity(
                         key = key,
@@ -182,6 +183,8 @@ class OneDrivePathValidationMessageTest {
                         filename = filename,
                         contentType = "application/pdf"
                     )
+                    val store = FakeAttachmentCacheMetadataStore().apply { putAttachment(attachment) }
+                    val manager = newManager(strings, basePath = basePath, metadataStore = store)
 
                     val result = manager.ensureCachedAttachment(attachment)
 
@@ -204,7 +207,6 @@ class OneDrivePathValidationMessageTest {
     @Test
     fun invalidAttachmentKeyReportsLocalizedMessageWithoutNetwork() = runBlocking {
         for ((language, strings) in languages()) {
-            val manager = newManager(strings)
             val key = "../etc"
             val attachment = AttachmentEntity(
                 key = key,
@@ -212,6 +214,8 @@ class OneDrivePathValidationMessageTest {
                 filename = "Paper.pdf",
                 contentType = "application/pdf"
             )
+            val store = FakeAttachmentCacheMetadataStore().apply { putAttachment(attachment) }
+            val manager = newManager(strings, metadataStore = store)
 
             val result = manager.ensureCachedAttachment(attachment)
 

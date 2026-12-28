@@ -33,7 +33,10 @@ class OneDriveInvalidKeyEntryPointsTest {
         "english" to EnglishTestStrings()
     )
 
-    private fun newManager(strings: AppStrings): OneDriveFileManager {
+    private fun newManager(
+        strings: AppStrings,
+        metadataStore: FakeAttachmentCacheMetadataStore = FakeAttachmentCacheMetadataStore()
+    ): OneDriveFileManager {
         val index = folderIndex
         folderIndex += 1
         val cacheDir: File = tempFolder.newFolder("pdf_cache_$index")
@@ -42,7 +45,7 @@ class OneDriveInvalidKeyEntryPointsTest {
         }
         return OneDriveFileManager(
             cacheRootDir = cacheDir,
-            metadataStore = FakeAttachmentCacheMetadataStore(),
+            metadataStore = metadataStore,
             prefs = prefs,
             authService = FakeOneDriveAuthService(),
             strings = strings
@@ -60,14 +63,32 @@ class OneDriveInvalidKeyEntryPointsTest {
                 contentType = "application/pdf"
             )
 
-            val localOnlyManager = newManager(strings)
+            val localOnlyStore = FakeAttachmentCacheMetadataStore().apply {
+                putAttachment(
+                    AttachmentEntity(
+                        key = "../etc",
+                        filename = "Paper.pdf",
+                        contentType = "application/pdf"
+                    )
+                )
+            }
+            val localOnlyManager = newManager(strings, metadataStore = localOnlyStore)
             val localOnly = localOnlyManager.ensureLocalMirrorAttachment(attachment)
             assertEquals("$language local-only", expected, localOnly.exceptionOrNull()?.message)
 
             val unverified = localOnlyManager.openUnverifiedLocalCopy(attachment)
             assertEquals("$language unverified copy", expected, unverified.exceptionOrNull()?.message)
 
-            val redownloadManager = newManager(strings)
+            val redownloadStore = FakeAttachmentCacheMetadataStore().apply {
+                putAttachment(
+                    AttachmentEntity(
+                        key = "../etc",
+                        filename = "Paper.pdf",
+                        contentType = "application/pdf"
+                    )
+                )
+            }
+            val redownloadManager = newManager(strings, metadataStore = redownloadStore)
             val redownload = redownloadManager.redownloadAttachment(attachment)
             val failure = redownload.exceptionOrNull()
             assertEquals("$language redownload", expected, failure?.message)

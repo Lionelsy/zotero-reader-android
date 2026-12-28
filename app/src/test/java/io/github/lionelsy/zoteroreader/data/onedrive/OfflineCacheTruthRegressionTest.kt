@@ -50,13 +50,17 @@ class OfflineCacheTruthRegressionTest {
         server.shutdown()
     }
 
-    private fun manager(cacheDir: File, mirrorPath: String?): OneDriveFileManager {
+    private fun manager(
+        cacheDir: File,
+        mirrorPath: String?,
+        metadataStore: FakeAttachmentCacheMetadataStore = FakeAttachmentCacheMetadataStore()
+    ): OneDriveFileManager {
         val prefs = AppPreferences.createForTesting(strings = strings).apply {
             if (mirrorPath != null) localStorageMirrorPath = mirrorPath
         }
         return OneDriveFileManager(
             cacheRootDir = cacheDir,
-            metadataStore = FakeAttachmentCacheMetadataStore(),
+            metadataStore = metadataStore,
             prefs = prefs,
             authService = FakeOneDriveAuthService(),
             okHttpClient = OkHttpClient(),
@@ -114,7 +118,8 @@ class OfflineCacheTruthRegressionTest {
             parentFile?.mkdirs()
             writeBytes(ByteArray(0))
         }
-        val manager = manager(cacheDir, mirrorDir.absolutePath)
+        val metadata = FakeAttachmentCacheMetadataStore().apply { putAttachment(attachment(key)) }
+        val manager = manager(cacheDir, mirrorDir.absolutePath, metadataStore = metadata)
 
         assertFalse("a zero-byte file is not offline", isOfflineTruth(emptyMirror.absolutePath))
         assertFalse(OneDriveFileManager.isReadableLocalFile(emptyMirror))
@@ -138,7 +143,8 @@ class OfflineCacheTruthRegressionTest {
             parentFile?.mkdirs()
             writeBytes("%PDF-1.7 real".toByteArray())
         }
-        val manager = manager(cacheDir, mirrorDir.absolutePath)
+        val metadata = FakeAttachmentCacheMetadataStore().apply { putAttachment(attachment(key)) }
+        val manager = manager(cacheDir, mirrorDir.absolutePath, metadataStore = metadata)
 
         val resolved = manager.ensureLocalMirrorAttachment(attachment(key))
         assertTrue(resolved.isSuccess)
@@ -158,7 +164,8 @@ class OfflineCacheTruthRegressionTest {
     fun mirrorRootThatIsARegularFileIsUnreadableAndNeverFallsBackToGraph() = runBlocking {
         val cacheDir = tempFolder.newFolder("cache_root_file")
         val rootAsFile = tempFolder.newFile("not_a_folder")
-        val manager = manager(cacheDir, rootAsFile.absolutePath)
+        val metadata = FakeAttachmentCacheMetadataStore().apply { putAttachment(attachment("ROOT01")) }
+        val manager = manager(cacheDir, rootAsFile.absolutePath, metadataStore = metadata)
 
         val result = manager.ensureLocalMirrorAttachment(attachment("ROOT01"))
         assertTrue(result.isFailure)

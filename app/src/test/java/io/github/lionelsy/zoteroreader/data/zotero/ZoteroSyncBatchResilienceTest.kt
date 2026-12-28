@@ -1702,7 +1702,7 @@ class ZoteroSyncBatchResilienceTest {
     }
 
     @Test
-    fun topPrefetchOomIsBestEffortAndMainLoopSplits() = runBlocking {
+    fun topPrefetchOomPropagatesWithoutBestEffortFallback() = runBlocking {
         SafeCrashRecorder.clearRecentNonFatalsForTest()
         val keys = (0 until 500).map { "P" + it.toString().padStart(4, '0') }
         val versionOf: Map<String, Long> = keys.mapIndexed { index, key -> key to (index + 1).toLong() }.toMap()
@@ -1739,25 +1739,40 @@ class ZoteroSyncBatchResilienceTest {
             }
             try {
                 val result = withTimeout(5_000L) { repo.syncLibraryWithResult(false) }
-                assertTrue("top OOM must stay best-effort: ${result.exceptionOrNull()}", result.isSuccess)
-                val outcome = result.getOrThrow()
-                assertEquals(500, outcome.papersChanged)
-                assertEquals(0, outcome.skippedParseCount)
-                assertEquals(0, outcome.pendingParseCount)
-                assertEquals(500L, harness.dao.getSyncState()?.libraryVersion)
-                assertEquals(500, harness.dao.items.size)
+                val userFacing = harness.strings.format(
+                    R.string.data_zotero_sync_failed,
+                    harness.strings[R.string.data_zotero_sync_retry_later]
+                )
+                assertTrue("top OOM must propagate: $result", result.isFailure)
+                assertEquals(userFacing, result.exceptionOrNull()?.message)
+                assertTrue(
+                    "propagating top OOM must not fall back to main-loop detail requests: ${log.itemKeyRequests}",
+                    log.itemKeyRequests.isEmpty()
+                )
                 assertEquals(1, topRequests.get())
-                val expectedItemRequests = listOf(
-                    keys.take(50),
-                    keys.subList(0, 25),
-                    keys.subList(25, 50)
-                ) + keys.drop(50).chunked(50)
-                assertEquals(expectedItemRequests, log.itemKeyRequests)
+                assertTrue(harness.dao.items.isEmpty())
+                assertEquals(0L, harness.dao.getSyncState()?.libraryVersion)
+                assertEquals(
+                    harness.strings[R.string.data_zotero_sync_retry_later],
+                    harness.dao.getSyncState()?.lastError
+                )
+                val progress = repo.syncProgress.value
+                assertEquals(SyncStage.ERROR, progress.stage)
+                assertEquals(userFacing, progress.message)
+                assertEquals(userFacing, progress.errorMessage)
                 val diags = SafeCrashRecorder.getRecentNonFatals()
-                assertTrue("top OOM must be recorded best-effort, got: $diags", diags.any { it.contains("zotero_top_first") })
-                assertTrue(diags.any { it.contains("zotero_sync_batch_split") })
+                assertTrue(
+                    "expected the outer OOM diagnostic tag, got: $diags",
+                    diags.any { it.contains("ZoteroSync:OutOfMemoryError") }
+                )
+                assertTrue(
+                    "propagating OOM must not record zotero_top_first, got: $diags",
+                    diags.none { it.contains("zotero_top_first") }
+                )
+                assertTrue(diags.none { it.contains("zotero_sync_batch_split") })
                 assertTrue(diags.none { it.contains("zotero_item_skipped_") })
                 assertTrue(diags.none { it.contains("P0000") || it.contains("P0049") || it.contains("SENTINEL") })
+                assertTrue(harness.prefs.parseFailureCounts.isEmpty())
             } finally {
                 resetParser(repo)
             }
@@ -3020,7 +3035,7 @@ class ZoteroSyncBatchResilienceTest {
                         val body = when (requested) {
                             listOf("K0", "K1") -> batchBody(listOf("K0" to 10, "K1" to 11))
                             listOf("K2", "K3") -> if (unidentifiedRight.get()) {
-                                "[{}]"
+                                "[{}, {}]"
                             } else {
                                 batchBody(listOf("K2" to 12, "K3" to 13))
                             }
@@ -3049,7 +3064,7 @@ class ZoteroSyncBatchResilienceTest {
             val (first, log1) = runRound()
             assertTrue("round 1 must succeed: ${first.exceptionOrNull()}", first.isSuccess)
             val outcome1 = first.getOrThrow()
-            assertEquals(1, outcome1.pendingParseCount)
+            assertEquals(2, outcome1.pendingParseCount)
             assertEquals(0, outcome1.skippedParseCount)
             assertEquals(9L, outcome1.toVersion)
             assertEquals(11L, harness.dao.getSyncState()?.libraryVersion)
@@ -3061,7 +3076,7 @@ class ZoteroSyncBatchResilienceTest {
             assertTrue("round 2 must succeed: ${second.exceptionOrNull()}", second.isSuccess)
             val outcome2 = second.getOrThrow()
             assertEquals("round 2 refetches only the right half (since=11)", listOf(listOf("K2", "K3")), log2.itemKeyRequests)
-            assertEquals(1, outcome2.pendingParseCount)
+            assertEquals(2, outcome2.pendingParseCount)
             assertEquals(0, outcome2.skippedParseCount)
             assertEquals(11L, outcome2.toVersion)
             assertEquals(11L, harness.dao.getSyncState()?.libraryVersion)
@@ -3076,7 +3091,7 @@ class ZoteroSyncBatchResilienceTest {
             assertTrue("round 3 must succeed: ${third.exceptionOrNull()}", third.isSuccess)
             val outcome3 = third.getOrThrow()
             assertEquals(listOf(listOf("K2", "K3")), log3.itemKeyRequests)
-            assertEquals(1, outcome3.pendingParseCount)
+            assertEquals(2, outcome3.pendingParseCount)
             assertEquals(11L, outcome3.toVersion)
             assertEquals("attempts accumulate on the drifted key", mapOf(driftedTopKey to 2), harness.prefs.parseFailureCounts)
             assertEquals(11L, harness.prefs.parseFailureAppliedThroughVersion)
@@ -3119,7 +3134,7 @@ class ZoteroSyncBatchResilienceTest {
                         val requested = itemBatchKeys(request)
                         val body = when (requested) {
                             listOf("K0", "K1") -> batchBody(listOf("K0" to 10, "K1" to 11))
-                            listOf("K2", "K3") -> "[{}]"
+                            listOf("K2", "K3") -> "[{}, {}]"
                             else -> batchBody(requested.map { it to versionOf.getValue(it).toInt() })
                         }
                         return jsonResponse(13, body)
@@ -3147,24 +3162,24 @@ class ZoteroSyncBatchResilienceTest {
 
             val log1 = OomOnRequestInterceptor { false }
             val outcome1 = runRound(log1)
-            assertEquals(1, outcome1.pendingParseCount)
+            assertEquals(2, outcome1.pendingParseCount)
             assertEquals(mapOf(initialTopKey to 1), harness.prefs.parseFailureCounts)
             assertEquals(listOf(keys, listOf("K0", "K1"), listOf("K2", "K3")), log1.itemKeyRequests)
 
             val outcome2 = runRound(OomOnRequestInterceptor { false })
-            assertEquals(1, outcome2.pendingParseCount)
+            assertEquals(2, outcome2.pendingParseCount)
             assertEquals(mapOf(driftedTopKey to 1), harness.prefs.parseFailureCounts)
             assertEquals(11L, harness.dao.getSyncState()?.libraryVersion)
 
             val outcome3 = runRound(OomOnRequestInterceptor { false })
-            assertEquals(1, outcome3.pendingParseCount)
+            assertEquals(2, outcome3.pendingParseCount)
             assertEquals(mapOf(driftedTopKey to 2), harness.prefs.parseFailureCounts)
 
             val log4 = OomOnRequestInterceptor { false }
             val outcome4 = runRound(log4)
             assertEquals(listOf(listOf("K2", "K3")), log4.itemKeyRequests)
             assertEquals("third attempt on the drifted key quarantines it", 0, outcome4.pendingParseCount)
-            assertEquals(1, outcome4.skippedParseCount)
+            assertEquals(2, outcome4.skippedParseCount)
             assertEquals(13L, outcome4.toVersion)
             assertEquals(13L, harness.dao.getSyncState()?.libraryVersion)
             assertEquals(mapOf(driftedTopKey to 3), harness.prefs.parseFailureCounts)

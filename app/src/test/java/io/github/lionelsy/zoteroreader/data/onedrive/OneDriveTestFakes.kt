@@ -122,6 +122,44 @@ internal class FakeAttachmentCacheMetadataStore : AttachmentCacheMetadataStore {
         )
     }
 
+    override suspend fun updateAttachmentCacheIfIdentityMatches(
+        attachmentKey: String,
+        localCachePath: String?,
+        remoteETag: String?,
+        cachedSizeBytes: Long,
+        lastOpenedAt: Long,
+        expectedVersion: Long,
+        expectedFilename: String,
+        expectedMd5: String?
+    ): Int = synchronized(attachments) {
+        val current = attachments[attachmentKey] ?: return@synchronized 0
+        if (current.isDeleted) return@synchronized 0
+        if (current.version != expectedVersion) return@synchronized 0
+        if (current.filename != expectedFilename) return@synchronized 0
+        if (normalizePublishMd5(current.md5) != normalizePublishMd5(expectedMd5)) return@synchronized 0
+        attachments[attachmentKey] = current.copy(
+            localCachePath = localCachePath,
+            remoteETag = remoteETag,
+            cachedSizeBytes = cachedSizeBytes,
+            lastOpenedAt = if (lastOpenedAt > 0L) lastOpenedAt else current.lastOpenedAt
+        )
+        1
+    }
+
+    override suspend fun clearAttachmentCacheIfPathMatches(
+        attachmentKey: String,
+        expectedPath: String
+    ): Int = synchronized(attachments) {
+        val current = attachments[attachmentKey] ?: return@synchronized 0
+        if (current.localCachePath != expectedPath) return@synchronized 0
+        attachments[attachmentKey] = current.copy(
+            localCachePath = null,
+            remoteETag = null,
+            cachedSizeBytes = 0L
+        )
+        1
+    }
+
     override suspend fun clearAllAttachmentCaches() {
         attachments.keys.forEach { key ->
             attachments[key]?.let { att ->

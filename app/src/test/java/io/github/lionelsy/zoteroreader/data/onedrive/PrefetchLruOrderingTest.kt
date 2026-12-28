@@ -118,6 +118,7 @@ class PrefetchLruOrderingTest {
         val read2 = metadata.seedCachedCopy(cacheDir, "READ0002", openedAt = 2_000L)
         val read3 = metadata.seedCachedCopy(cacheDir, "READ0003", openedAt = 3_000L)
         val downloads = (1..6).map { pdfAttachment("NEW00000$it") }
+        downloads.forEach(metadata::putAttachment)
         metadata.collectionPdfMap["COL1"] = listOf(pdfAttachment("READ0002")) + downloads
         repeat(6) { index -> server.enqueuePdfDownload(index) }
         // 3 read + 6 prefetched copies = 900 bytes: four have to go.
@@ -182,6 +183,7 @@ class PrefetchLruOrderingTest {
         val reading = metadata.seedCachedCopy(cacheDir, "READING1", openedAt = 1_000L)
         val other = metadata.seedCachedCopy(cacheDir, "OTHER01", openedAt = 5_000L)
         val downloads = (1..3).map { pdfAttachment("NEW00000$it") }
+        downloads.forEach(metadata::putAttachment)
         metadata.collectionPdfMap["COL1"] = downloads
         repeat(3) { index -> server.enqueuePdfDownload(index) }
         // The two read copies alone (200 bytes) exceed the limit, so evicting every never-opened

@@ -152,6 +152,7 @@ class SafMirrorStagingContractTest {
     fun aMismatchingSafCopyBecomesATypedLocalFolderFailureAndCommitsNothing() = runBlocking {
         val expectedMd5 = md5Of(cachedBytes)
         val attachment = pdfAttachment("KEY00001").copy(md5 = expectedMd5)
+        metadata.putAttachment(attachment)
         var opens = 0
         manager.safDocumentAccess = fakeAccess(
             bytes = freshBytes,
@@ -205,6 +206,7 @@ class SafMirrorStagingContractTest {
     fun safPrefetchPublishesLocalCopyProgressAndConvergesToCachedOnSuccess() = runBlocking {
         manager.progressStateIntervalMs = 0L
         val attachment = pdfAttachment("KEY00001")
+        metadata.putAttachment(attachment)
         var stateDuringOpen: DownloadState? = null
         manager.safDocumentAccess = fakeAccess(
             bytes = freshBytes,
@@ -231,6 +233,7 @@ class SafMirrorStagingContractTest {
         manager.progressStateIntervalMs = 0L
         val expectedMd5 = md5Of(cachedBytes)
         val attachment = pdfAttachment("KEY00001").copy(md5 = expectedMd5)
+        metadata.putAttachment(attachment)
         var stateDuringOpen: DownloadState? = null
         manager.safDocumentAccess = fakeAccess(
             bytes = freshBytes,

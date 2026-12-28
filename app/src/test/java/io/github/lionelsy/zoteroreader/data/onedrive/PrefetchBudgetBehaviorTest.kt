@@ -165,6 +165,7 @@ class PrefetchBudgetBehaviorTest {
         safManager.cacheLimitProvider = { 300L }
         val attachments = (1..3).map { index -> pdfAttachment("MIR0000$index") }
         safMetadata.collectionPdfMap["COL1"] = attachments
+        attachments.forEach(safMetadata::putAttachment)
 
         val result = safManager.prefetchCollectionWithReport(
             collectionKey = "COL1",
