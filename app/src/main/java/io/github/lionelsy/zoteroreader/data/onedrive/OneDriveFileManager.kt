@@ -22,6 +22,8 @@ import io.github.lionelsy.zoteroreader.domain.NoteImageLocalSourceResult
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearIncompleteException
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearReport
 import io.github.lionelsy.zoteroreader.domain.isValidNoteImageAttachmentKey
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.SafeUserMessageException
@@ -709,6 +711,7 @@ interface BudgetedPrefetchFileResolver : PrefetchFileResolver {
 interface UnverifiedLocalCopyWiper {
     /** Deletes every staged "仍打开" copy and returns the number of files removed. */
     suspend fun clearUnverifiedLocalCopies(): Int
+    suspend fun clearUnverifiedLocalCopiesWithReport(): PdfCacheClearReport = PdfCacheClearReport(deletedFileCount = clearUnverifiedLocalCopies())
 }
 
 /**
@@ -1777,12 +1780,10 @@ internal object PdfCacheEvictor {
             val isChild = current.path.startsWith(canonicalRoot.path + File.separator)
             if (!isChild) break
             val children = current.listFiles()
-            if (children != null && children.isEmpty()) {
-                current.delete()
-                current = current.parentFile
-            } else {
-                break
-            }
+            if (children != null && children.all { CacheOwnership.isOwnershipMarker(it) }) {
+                if (!children.all { it.delete() }) break
+                if (current.delete()) current = current.parentFile else break
+            } else break
         }
     }
 }
@@ -1925,6 +1926,8 @@ class OneDriveFileManager internal constructor(
     internal var clock: () -> Long = { System.currentTimeMillis() }
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
     internal var cacheLimitProvider: () -> Long = { prefs.cacheLimitBytes }
+    internal var unverifiedCopyLister: (File) -> Array<File>? = { it.listFiles() }
+    internal var unverifiedCopyDeleter: (File) -> Boolean = { it.delete() }
 
     /**
      * Test seam for free space on the cache volume, in bytes. `null` leaves the real volume's
@@ -2700,28 +2703,15 @@ class OneDriveFileManager internal constructor(
      * cache wipe, so these files do not outlive "清除全部数据" just because they are not cache
      * state. The directory itself is removed too; the next "仍打开" recreates it.
      */
-    override suspend fun clearUnverifiedLocalCopies(): Int = withContext(ioDispatcher) {
-        val root = unverifiedCopyDir
-        if (!root.exists() || !root.isDirectory) return@withContext 0
-        var deleted = 0
-        for (child in root.listFiles().orEmpty()) {
-            deleted += deleteUnverifiedCopyRecursively(child)
-        }
-        runCatching { root.delete() }
-        deleted
+    override suspend fun clearUnverifiedLocalCopies(): Int {
+        val report = clearUnverifiedLocalCopiesWithReport()
+        if (!report.isComplete) throw PdfCacheClearIncompleteException(report)
+        return report.deletedFileCount
     }
-
-    private fun deleteUnverifiedCopyRecursively(target: File): Int {
-        var count = 0
-        if (target.isDirectory) {
-            target.listFiles()?.forEach { child ->
-                count += deleteUnverifiedCopyRecursively(child)
-            }
-            target.delete()
-        } else if (target.isFile && target.delete()) {
-            count++
-        }
-        return count
+    override suspend fun clearUnverifiedLocalCopiesWithReport(): PdfCacheClearReport = withContext(ioDispatcher) {
+        val root = unverifiedCopyDir
+        if (!root.exists() && !Files.isSymbolicLink(root.toPath())) return@withContext PdfCacheClearReport()
+        deleteRecursivelyCountingRegularFiles(root, unverifiedCopyLister, unverifiedCopyDeleter, countsAsCachedFile = { true })
     }
 
     override suspend fun redownloadAttachment(attachment: AttachmentEntity): Result<File> {
@@ -3280,6 +3270,7 @@ class OneDriveFileManager internal constructor(
             for (sibling in siblings) {
                 try {
                     if (!sibling.isFile || Files.isSymbolicLink(sibling.toPath())) continue
+                    if (CacheOwnership.isOwnershipMarker(sibling)) continue
                     val canonicalSibling = canonicalPathOrNull(sibling) ?: continue
                     if (File(canonicalSibling).parentFile?.path != canonicalAttachmentDir) continue
                     if (canonicalSibling.endsWith(".part", ignoreCase = true)) continue
@@ -3507,6 +3498,7 @@ class OneDriveFileManager internal constructor(
         }.getOrNull() ?: return null
 
         val expectedMd5 = firstValidMd5Hex(dbRow.md5)
+        val ownership = CacheOwnership.rule(prefs)
 
         // The app-private copy a stage would displace. Only a readable file inside this
         // attachment's own key directory counts; anything else is not this attachment's to protect.
@@ -3515,7 +3507,7 @@ class OneDriveFileManager internal constructor(
             ?.let { path ->
                 runCatching { OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(path)) }.getOrNull()
             }
-            ?.takeIf { isInsideAttachmentKeyDir(safeKey, it) && isReadableLocalFile(it) }
+            ?.takeIf { isInsideAttachmentKeyDir(safeKey, it) && isReadableLocalFile(it) && ownership.allows(it, attachmentDir, dbRow.localCachePath) }
         val existingIsRemoteDownload = existingCopy != null && isRemoteDownloadStamp(dbRow.remoteETag)
 
         if (decideMirrorStage(
@@ -3535,6 +3527,7 @@ class OneDriveFileManager internal constructor(
         val alreadyFresh = targetFile.exists() &&
             targetFile.isFile &&
             targetFile.canRead() &&
+            ownership.allows(targetFile, attachmentDir, dbRow.localCachePath) &&
             targetFile.length() == matchedDoc.sizeBytes &&
             (matchedDoc.lastModified <= 0L || targetFile.lastModified() >= matchedDoc.lastModified) &&
             (expectedMd5 == null ||
@@ -3595,6 +3588,7 @@ class OneDriveFileManager internal constructor(
                 when (safMirrorStageOutcomeAction(stage)) {
                     SafMirrorStageAction.COMMIT -> {
                         safCommittedTarget = targetFile
+                        CacheOwnership.ensureMarker(attachmentDir, prefs)
                     }
                     SafMirrorStageAction.THROW_COPY_MISMATCH -> {
                         Log.w(TAG, "Local mirror copy contradicts Zotero's checksum; not staging it")
@@ -4190,6 +4184,7 @@ class OneDriveFileManager internal constructor(
             return true
         }
 
+        val ownership = CacheOwnership.rule(prefs)
         val visitedCanonicalPaths = HashSet<String>()
         for (rawPath in candidatePaths) {
             ensureOperationActive(operation, safeKey)
@@ -4201,7 +4196,7 @@ class OneDriveFileManager internal constructor(
 
             // One shared name/path/key-directory verification for every cache hit (also used by
             // the offline-badge probe), so the reader and the badge cannot disagree.
-            when (val check = inspectCachedCandidate(dbRow, cacheRootDir, rawPath)) {
+            when (val check = inspectCachedCandidate(dbRow, cacheRootDir, rawPath, ownership = ownership, recordedCachePath = dbRow.localCachePath)) {
                 is CachedCandidateCheck.Usable -> {
                     val actualMd5 = if (expectedMd5 == null) null else cachedFileMd5(check.file, operation, safeKey)
                     when {
@@ -4241,7 +4236,8 @@ class OneDriveFileManager internal constructor(
                     }
                     CachedCandidateRejection.NOT_READABLE,
                     CachedCandidateRejection.OUTSIDE_CACHE_ROOT,
-                    CachedCandidateRejection.HIDDEN_OR_PART -> Unit
+                    CachedCandidateRejection.HIDDEN_OR_PART,
+                    CachedCandidateRejection.FOREIGN_OWNER -> Unit
                 }
             }
         }
@@ -4489,6 +4485,7 @@ class OneDriveFileManager internal constructor(
             fallbackKey = safeKey,
             isPdf = attachment.isPdf()
         )
+        val ownership = CacheOwnership.rule(prefs)
         val candidatePaths = ArrayList<String>(3)
         dbRow.localCachePath?.takeIf { it.isNotBlank() }?.let(candidatePaths::add)
         attachment.localCachePath?.takeIf { it.isNotBlank() }?.let(candidatePaths::add)
@@ -4503,7 +4500,7 @@ class OneDriveFileManager internal constructor(
                 OneDrivePathEncoder.ensureWithinDirectory(cacheRootDir, File(rawPath))
             }.getOrNull()?.path ?: continue
             if (!visitedCanonicalPaths.add(canonicalPath)) continue
-            val check = inspectCachedCandidate(attachment, cacheRootDir, rawPath)
+            val check = inspectCachedCandidate(dbRow, cacheRootDir, rawPath, ownership = ownership, recordedCachePath = dbRow.localCachePath)
             if (check !is CachedCandidateCheck.Usable) continue
             val file = check.file
             if (maxBytes >= 0L && file.length() > maxBytes) {
@@ -5140,6 +5137,7 @@ class OneDriveFileManager internal constructor(
             partFile = null
             operation.partFile = null
             committedTarget = targetFile
+            CacheOwnership.ensureMarker(resolvedAttachmentDir, prefs)
             // A freshly written file must never be validated against a memo entry for an older copy.
             invalidateCachedDigest(targetFile.absolutePath)
             onDownloadCommitCheckpoint?.invoke(DownloadCommitCheckpoint.FILE_REPLACED)

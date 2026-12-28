@@ -12,6 +12,8 @@ import io.github.lionelsy.zoteroreader.domain.CacheStats
 import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearIncompleteException
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearReport
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
 import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import io.github.lionelsy.zoteroreader.sync.transfer.PdfTransferCoordinator
@@ -161,7 +163,8 @@ internal enum class CachedCandidateRejection {
     OUTSIDE_CACHE_ROOT,
     OUTSIDE_KEY_DIR,
     HIDDEN_OR_PART,
-    NOT_NAME_EVIDENCE
+    NOT_NAME_EVIDENCE,
+    FOREIGN_OWNER
 }
 
 internal sealed interface CachedCandidateCheck {
@@ -185,7 +188,9 @@ internal fun inspectCachedCandidate(
     attachment: AttachmentEntity,
     cacheRootDir: File,
     rawPath: String?,
-    probe: LocalCacheFileProbe = RealLocalCacheFileProbe
+    probe: LocalCacheFileProbe = RealLocalCacheFileProbe,
+    ownership: CacheOwnershipChecker? = null,
+    recordedCachePath: String? = attachment.localCachePath
 ): CachedCandidateCheck {
     val path = rawPath?.takeIf { it.isNotBlank() }
         ?: return CachedCandidateCheck.Rejected(CachedCandidateRejection.NOT_READABLE)
@@ -211,6 +216,9 @@ internal fun inspectCachedCandidate(
     // Contract §6.3: only this attachment's own key directory may back its cache hit.
     if (file.path != keyDir.path && !file.path.startsWith(keyDir.path + File.separator)) {
         return CachedCandidateCheck.Rejected(CachedCandidateRejection.OUTSIDE_KEY_DIR)
+    }
+    if (!(ownership?.allows(file, keyDir, recordedCachePath) ?: true)) {
+        return CachedCandidateCheck.Rejected(CachedCandidateRejection.FOREIGN_OWNER)
     }
     val expectedName = attachment.filename.trim()
     if (expectedName.isEmpty()) {
@@ -242,14 +250,16 @@ internal fun inspectCachedCandidate(
 fun isOfflineTruth(
     attachment: AttachmentEntity,
     cacheRootDir: File?,
-    probe: LocalCacheFileProbe = RealLocalCacheFileProbe
+    probe: LocalCacheFileProbe = RealLocalCacheFileProbe,
+    ownership: CacheOwnershipChecker? = null
 ): Boolean {
     val root = cacheRootDir ?: return false
     return inspectCachedCandidate(
         attachment = attachment,
         cacheRootDir = root,
         rawPath = attachment.localCachePath,
-        probe = probe
+        probe = probe,
+        ownership = ownership
     ) is CachedCandidateCheck.Usable
 }
 
@@ -316,6 +326,8 @@ class PdfCacheManager internal constructor(
 
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
     internal var cacheLimitProvider: () -> Long = { prefs.cacheLimitBytes }
+    internal var cacheFileLister: (File) -> Array<File>? = { it.listFiles() }
+    internal var cacheFileDeleter: (File) -> Boolean = { it.delete() }
 
     /**
      * Test-only observation point invoked between the producer's closed-batch check and
@@ -437,7 +449,7 @@ class PdfCacheManager internal constructor(
     }
 
     override fun isCachedFileUsable(attachment: AttachmentEntity): Boolean =
-        isOfflineTruth(attachment, cacheRootDir)
+        isOfflineTruth(attachment, cacheRootDir, ownership = CacheOwnership.rule(prefs))
 
     override suspend fun removeAttachmentCache(attachmentKey: String): Boolean = withContext(ioDispatcher) {
         val safeKey = runCatching {
@@ -470,40 +482,28 @@ class PdfCacheManager internal constructor(
 
             val removed = PdfCacheEvictor.evictionMutex.withLock {
                 val existing = metadataStore.getAttachmentByKey(safeKey)
-                var removedAny = false
 
                 val keyDir = runCatching {
                     OneDrivePathEncoder.canonicalKeyDirectory(cacheRootDir, safeKey)
                 }.getOrNull()
 
                 val recordedPath = existing?.localCachePath
-                if (!recordedPath.isNullOrBlank()) {
-                    val target = resolveRealCacheFileUnderKeyDir(recordedPath, safeKey)
-                    if (target != null && target.exists() && target.delete()) {
-                        removedAny = true
-                        PdfCacheEvictor.pruneEmptyParentDir(cacheRootDir, target.parentFile)
+                val target = recordedPath?.takeIf { it.isNotBlank() }
+                    ?.let { resolveRealCacheFileUnderKeyDir(it, safeKey) }?.takeIf { it.exists() }
+                val removalReport = (target?.let { deleteRecursivelyCountingRegularFiles(it, cacheFileLister, cacheFileDeleter) }
+                    ?: PdfCacheClearReport()) +
+                    if (keyDir != null && keyDir.exists()) deleteRecursivelyCountingRegularFiles(keyDir, cacheFileLister, cacheFileDeleter)
+                    else PdfCacheClearReport()
+                var removedAny = false
+                if (removalReport.isComplete) {
+                    if (!recordedPath.isNullOrBlank() || removalReport.deletedFileCount > 0) {
+                        metadataStore.clearAttachmentCache(safeKey); existing?.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }; removedAny = true
                     }
-                }
-
-                if (keyDir != null && keyDir.exists()) {
-                    val deletedFiles = deleteRecursivelyCountingRegularFiles(keyDir)
-                    if (deletedFiles > 0) {
-                        removedAny = true
+                    (fileService as? CachedDigestMemoInvalidator)?.let { inv ->
+                        recordedPath?.takeIf { it.isNotBlank() }?.let(inv::invalidateCachedDigest); keyDir?.let(inv::invalidateCachedDigestsUnder)
                     }
+                    (fileService as? DownloadStateSynchronizer)?.invalidateCachedStates(listOf(safeKey))
                 }
-
-                if (!recordedPath.isNullOrBlank() || removedAny) {
-                    metadataStore.clearAttachmentCache(safeKey)
-                    existing?.parentItemKey?.let { metadataStore.refreshItemAttachmentFlags(it) }
-                    removedAny = true
-                }
-                // Deleted files must not keep a memoized MD5 verification for a later re-download.
-                (fileService as? CachedDigestMemoInvalidator)?.let { invalidator ->
-                    recordedPath?.takeIf { it.isNotBlank() }?.let(invalidator::invalidateCachedDigest)
-                    keyDir?.let(invalidator::invalidateCachedDigestsUnder)
-                }
-
-                (fileService as? DownloadStateSynchronizer)?.invalidateCachedStates(listOf(safeKey))
                 removedAny
             }
             if (removed) {
@@ -519,7 +519,7 @@ class PdfCacheManager internal constructor(
         }
     }
 
-    override suspend fun clearAllCache(): Int = withContext(ioDispatcher) {
+    override suspend fun clearAllCacheWithReport(): PdfCacheClearReport = withContext(ioDispatcher) {
         val quiescer = fileService as? DownloadQuiescer
         // Freeze new download/SAF-copy work and make every in-flight operation cancellable BEFORE
         // deleting files or clearing metadata. This prevents a download that returns after the wipe
@@ -544,30 +544,35 @@ class PdfCacheManager internal constructor(
             }
 
             PdfCacheEvictor.evictionMutex.withLock {
-                var deletedCount = 0
-                // Snapshot every key that currently has a cache pointer (or a published state) so
-                // the in-memory `Cached` states are dropped even if their files were already gone.
+                var report = PdfCacheClearReport()
                 val affectedKeys = LinkedHashSet<String>()
                 metadataStore.getCachedAttachmentsOrderByLru().forEach { affectedKeys.add(it.key) }
                 affectedKeys.addAll(fileService.downloadStates.value.keys)
-                if (cacheRootDir.exists() && cacheRootDir.isDirectory) {
-                    val children = cacheRootDir.listFiles().orEmpty()
-                    for (child in children) {
-                        deletedCount += deleteRecursivelyCountingRegularFiles(child)
+                val root = cacheRootDir
+                when {
+                    !root.exists() && !Files.isSymbolicLink(root.toPath()) -> Unit
+                    Files.isSymbolicLink(root.toPath()) || !root.isDirectory ->
+                        report += PdfCacheClearReport(enumerationFailureCount = 1)
+                    else -> {
+                        val children = try { cacheFileLister(root) } catch (ce: CancellationException) { throw ce }
+                            catch (e: Error) { throw e } catch (_: Throwable) { null }
+                        if (children == null) report += PdfCacheClearReport(enumerationFailureCount = 1)
+                        else for (child in children) report += deleteRecursivelyCountingRegularFiles(child, cacheFileLister, cacheFileDeleter)
                     }
                 }
-                // "仍打开" copies live outside files/pdf_cache/ on purpose, but they are still
-                // local PDF bytes; a wipe must not leave them behind. The service owns their
-                // directory and the count, so this class keeps only the ordering and the lock.
-                deletedCount += (fileService as? UnverifiedLocalCopyWiper)
-                    ?.clearUnverifiedLocalCopies()
-                    ?: 0
-                metadataStore.clearAllAttachmentCaches()
-                metadataStore.refreshAllItemAttachmentFlags()
-                (fileService as? CachedDigestMemoInvalidator)?.invalidateAllCachedDigests()
-                (fileService as? DownloadStateSynchronizer)?.invalidateCachedStates(affectedKeys)
-                Log.i(TAG, "Cleared PDF cache ($deletedCount file(s) deleted)")
-                deletedCount
+                report += try {
+                    (fileService as? UnverifiedLocalCopyWiper)?.clearUnverifiedLocalCopiesWithReport() ?: PdfCacheClearReport()
+                } catch (ce: CancellationException) { throw ce } catch (e: Error) { throw e } catch (_: Throwable) { PdfCacheClearReport(failedDeletionCount = 1) }
+                if (report.isComplete) {
+                    // Durable BEFORE the DB cache columns / offline flags are cleared. An incomplete
+                    // clear never bumps it, so same-account residuals stay usable until a retry succeeds.
+                    prefs.cacheGeneration = prefs.cacheGeneration + 1L
+                    metadataStore.clearAllAttachmentCaches(); metadataStore.refreshAllItemAttachmentFlags()
+                    (fileService as? CachedDigestMemoInvalidator)?.invalidateAllCachedDigests()
+                    (fileService as? DownloadStateSynchronizer)?.invalidateCachedStates(affectedKeys)
+                    Log.i(TAG, "Cleared PDF cache (${report.deletedFileCount} file(s) deleted)")
+                } else Log.w(TAG, "PDF cache clear incomplete (deleted=${report.deletedFileCount}, failed=${report.failedDeletionCount}, unenumerable=${report.enumerationFailureCount})")
+                report
             }
         } finally {
             try {
@@ -578,6 +583,12 @@ class PdfCacheManager internal constructor(
                 notifyNoteImageInvalidation()
             }
         }
+    }
+
+    override suspend fun clearAllCache(): Int {
+        val report = clearAllCacheWithReport()
+        if (!report.isComplete) throw PdfCacheClearIncompleteException(report)
+        return report.deletedFileCount
     }
 
     /**
@@ -720,7 +731,8 @@ class PdfCacheManager internal constructor(
                 val candidate = inspectCachedCandidate(
                     attachment = attachment,
                     cacheRootDir = cacheRootDir,
-                    rawPath = attachment.localCachePath
+                    rawPath = attachment.localCachePath,
+                    ownership = CacheOwnership.rule(prefs)
                 )
                 if (candidate is CachedCandidateCheck.Usable) {
                     alreadyCachedCount++
@@ -1030,7 +1042,8 @@ class PdfCacheManager internal constructor(
                 val candidate = inspectCachedCandidate(
                     attachment = attachment,
                     cacheRootDir = cacheRootDir,
-                    rawPath = attachment.localCachePath
+                    rawPath = attachment.localCachePath,
+                    ownership = CacheOwnership.rule(prefs)
                 )
                 if (candidate is CachedCandidateCheck.Usable) return true
                 if (directMirrorRoot != null) {
@@ -1793,24 +1806,6 @@ class PdfCacheManager internal constructor(
             OneDrivePathEncoder.ensureWithinDirectory(keyDir, rawFile)
         }.getOrNull() ?: return null
         return target.takeIf { it.path == File(keyDir, rawFile.name).path }
-    }
-
-    private fun deleteRecursivelyCountingRegularFiles(target: File): Int {
-        if (Files.isSymbolicLink(target.toPath())) return 0
-        var count = 0
-        if (target.isDirectory) {
-            target.listFiles()?.forEach { child ->
-                count += deleteRecursivelyCountingRegularFiles(child)
-            }
-            target.delete()
-        } else if (target.isFile) {
-            val countsAsCachedFile = !target.name.startsWith(".") &&
-                !target.name.endsWith(".part", ignoreCase = true)
-            if (target.delete() && countsAsCachedFile) {
-                count++
-            }
-        }
-        return count
     }
 
     companion object {

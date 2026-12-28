@@ -31,6 +31,7 @@ import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.db.TagWithCount
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupException
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportOutcome
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
@@ -70,6 +71,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.ContinueReadingSession
 import io.github.lionelsy.zoteroreader.data.prefs.StartupUiSeed
 import io.github.lionelsy.zoteroreader.data.prefs.StoredContinueReadingDismissal
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
+import io.github.lionelsy.zoteroreader.domain.AccountSwitchCleanupReport
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckFailure
@@ -80,6 +82,7 @@ import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.OneDriveClientIdUpdate
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
@@ -119,8 +122,10 @@ import io.github.lionelsy.zoteroreader.ui.pdf.switchedPdfSession
 import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
 import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionRunner
+import io.github.lionelsy.zoteroreader.ui.settings.OneDriveConfigSaveResult
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
+import io.github.lionelsy.zoteroreader.ui.settings.applyOneDriveConfigSave
 import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
 import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmState
@@ -3044,13 +3049,18 @@ class MainViewModel(
 
     /** User-initiated cancel; keeps tokens of an already signed-in account. */
     fun cancelOneDriveSignIn() {
-        clearOneDriveSignInPendingUi()
-        val attemptEpoch = nextOneDriveSignInAttemptEpoch()
-        viewModelScope.launch(safeCoroutineHandler) {
-            writeOneDriveSignInAttemptAt(0L, attemptEpoch)
-            withContext(Dispatchers.IO) { oneDriveAuth.cancelPendingOAuthSession() }
-            emitSnackbar(deps.strings[R.string.viewmodel_onedrive_sign_in_cancelled])
-        }
+        // Capture the pending attempt id and clear the waiting UI synchronously, before anything
+        // can suspend: a cancel resuming after a newer sign-in began must not cancel that newer
+        // attempt, and only a cancel that actually matched shows "cancelled".
+        OneDriveSignInCancel.begin(
+            scope = viewModelScope,
+            auth = oneDriveAuth,
+            clearPendingUi = { clearOneDriveSignInPendingUi() },
+            nextAttemptEpoch = { nextOneDriveSignInAttemptEpoch() },
+            writeAttemptMarker = { value, expectedEpoch -> writeOneDriveSignInAttemptAt(value, expectedEpoch) },
+            onCancelled = { emitSnackbar(deps.strings[R.string.viewmodel_onedrive_sign_in_cancelled]) },
+            coroutineContext = safeCoroutineHandler
+        )
     }
 
     /**
@@ -5352,17 +5362,22 @@ class MainViewModel(
 
     fun saveOneDriveConfig(clientId: String, basePath: String, localMirrorPath: String) {
         if (rejectWhileBusy()) return
-        prefs.oneDriveClientId = clientId.trim().ifEmpty { null }
-        prefs.oneDriveBasePath = basePath
-        val plan = planOneDriveConfigSave(
-            clientId = clientId,
-            localMirrorPath = localMirrorPath,
-            previousPath = prefs.localStorageMirrorPath
-        )
-        plan.folderHandOff?.let { updateLocalMirrorPath(it) }
-        // The save's own line, always after the folder hand-off. A changed folder also reports its
-        // probe outcome from updateLocalMirrorPath, so that save shows the probe line plus this one.
-        emitSnackbar(deps.strings[plan.ownFeedbackRes])
+        launchClearableWriter(name = "onedrive-config-save") {
+            if (rejectWhileBusy()) return@launchClearableWriter
+            when (val result = applyOneDriveConfigSave(oneDriveAuth, prefs, clientId, basePath, localMirrorPath)) {
+                is OneDriveConfigSaveResult.Saved -> {
+                    result.plan.folderHandOff?.let { updateLocalMirrorPath(it) }
+                    emitSnackbar(deps.strings[result.plan.ownFeedbackRes])
+                }
+                is OneDriveConfigSaveResult.Failed -> when (result.outcome) {
+                    OneDriveClientIdUpdate.NOT_SUPPORTED -> SafeCrashRecorder.recordNonFatal(
+                        "onedrive_config_save",
+                        UnsupportedOperationException("configured client id updates are not supported")
+                    )
+                    else -> emitSnackbar(deps.strings[R.string.settings_onedrive_client_id_change_clear_failed])
+                }
+            }
+        }
     }
 
     /**
@@ -5501,7 +5516,6 @@ class MainViewModel(
                 IllegalArgumentException(deps.strings[R.string.viewmodel_onedrive_client_id_required])
             )
         }
-        prefs.oneDriveClientId = trimmed
         // First sign-in: no `prompt` so the sole signed-in Microsoft account is reused without
         // an extra account picker. Re-authorization keeps `prompt=select_account` so switching
         // accounts is explicit instead of silently reusing the browser's current session.
@@ -5512,8 +5526,9 @@ class MainViewModel(
             oneDriveAuth.buildAuthorizeIntent(trimmed)
         }
         if (result.isFailure) return result
-        // The client-id and PKCE writes above are only useful for a sign-in that may still run:
-        // a clear-all or config-backup action that started meanwhile must not get this intent.
+        // The client-id, PKCE and issued-client writes above are made by auth.applyAuthorize and
+        // are only useful for a sign-in that may still run: a clear-all or config-backup action
+        // that started meanwhile must not get this intent.
         return signInIntentBlockedFailure(startedEpoch) ?: result
     }
 
@@ -5616,7 +5631,7 @@ class MainViewModel(
             endOneDriveSignInPendingNow()
             oneDriveAuth.signOut()
         },
-        clearPreviousAccountData = { dropPreviousAccountLocalData() },
+        clearPreviousAccountData = { val report = dropPreviousAccountLocalData(); if (!report.isComplete) throw ConfigBackupException(importCleanupIncompleteMessage(report, deps.strings)) },
         strings = deps.strings
     )
 
@@ -5719,11 +5734,11 @@ class MainViewModel(
      * a backup from another Zotero account is applied. Runs only after the user confirmed the
      * switch, and mirrors what the repository does when a foreign Key is saved.
      */
-    private suspend fun dropPreviousAccountLocalData() {
+    private suspend fun dropPreviousAccountLocalData(): AccountSwitchCleanupReport {
         // Hold the sync repository's mutex for the whole wipe: a sync already in flight finishes
         // first, so its watermark and rows cannot land after the clear, and no sync can start from
         // this ViewModel while the config-backup action is busy.
-        zoteroSync.withSyncLock {
+        return zoteroSync.withSyncLock {
             // The user has agreed to the wipe: drop every pointer into the old library before its rows
             // go, on the main dispatcher the reader coordinator is documented for, so no frame shows a
             // selection whose item is gone and no late reader request republishes a deleted file.
@@ -5740,7 +5755,7 @@ class MainViewModel(
                 },
                 // The sync state row is gone, and with it the error this record described.
                 clearPendingFullRefetch = { prefs.lastSyncFailureWasFullRefetch = false },
-                clearPdfCache = { pdfCache.clearAllCache() }
+                clearPdfCache = { pdfCache.clearAllCacheWithReport() }
             )
         }
     }
@@ -5853,11 +5868,15 @@ class MainViewModel(
                         )
                     }
                 }
-                val deleted = pdfCache.clearAllCache()
+                val report = pdfCache.clearAllCacheWithReport()
                 refreshCacheStats()
-                emitSnackbar(
-                    deps.strings.plural(R.plurals.viewmodel_pdf_cache_cleared, deleted, deleted)
-                )
+                if (report.isComplete) {
+                    emitSnackbar(
+                        deps.strings.plural(R.plurals.viewmodel_pdf_cache_cleared, report.deletedFileCount, report.deletedFileCount)
+                    )
+                } else {
+                    emitSnackbar(deps.strings[R.string.viewmodel_pdf_cache_clear_failed])
+                }
             } finally {
                 token?.close()
                 lease?.close()

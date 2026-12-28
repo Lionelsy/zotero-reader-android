@@ -1,7 +1,9 @@
 package io.github.lionelsy.zoteroreader.data.zotero
 
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.domain.AccountSwitchCleanupReport
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.CleanupStep
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 
 /**
@@ -92,6 +94,10 @@ internal object ZoteroAccountSwitchCopy {
             irrecoverable(strings)
         )
 
+    fun keySaveFailedCleanupIncomplete(report: AccountSwitchCleanupReport, strings: AppStrings): String =
+        strings.format(R.string.data_zotero_account_switch_key_save_failed_cleanup_incomplete,
+            report.failedSteps().joinToString(strings[R.string.viewmodel_clear_problem_separator]) { cleanupStepLabel(it, strings) })
+
     /**
      * [restored] is what this particular backup brings back, e.g. `Zotero Key、阅读偏好`, so the
      * dialog never promises an OneDrive login the backup does not contain.
@@ -166,4 +172,10 @@ internal object ZoteroAccountSwitchCopy {
             statusLabel,
             clearedLocalData(strings)
         )
+}
+
+internal fun cleanupStepLabel(step: CleanupStep, strings: AppStrings): String = when (step) {
+    CleanupStep.LIBRARY_ROWS -> strings[R.string.viewmodel_clear_step_clear_library]
+    CleanupStep.PDF_CACHE -> strings[R.string.viewmodel_clear_step_clear_pdf_cache]
+    CleanupStep.STAGED_PROGRESS -> strings[R.string.viewmodel_clear_step_discard_staged_progress]
 }

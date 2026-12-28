@@ -41,7 +41,11 @@ import io.github.lionelsy.zoteroreader.data.db.legacyCompareSqliteBinary
 import io.github.lionelsy.zoteroreader.data.db.legacySqliteSubstr
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.GeneralPrefsStore
+import io.github.lionelsy.zoteroreader.data.prefs.GeneralPrefsWrite
 import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
+import io.github.lionelsy.zoteroreader.domain.AccountSwitchCleanupReport
+import io.github.lionelsy.zoteroreader.domain.CleanupFailureReason
+import io.github.lionelsy.zoteroreader.domain.CleanupStepOutcome
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.domain.SyncStage
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
@@ -78,6 +82,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -129,6 +134,222 @@ class ZoteroSyncRepositoryTest {
         topFirstEnabled = topFirstEnabled,
         strings = strings
     )
+
+    @Test
+    fun saveVerifiedApiKey_cleanupIncompletePdfOnly_failsWithPdfLabelAndKeepsOldIdentity() = runBlocking {
+        prefs.zoteroApiKey = "old-key"
+        prefs.zoteroUserId = "123456"
+        prefs.zoteroUsername = "Old"
+        prefs.zoteroReadOnlyVerified = false
+        var cleanupCalls = 0
+        val repo = ZoteroSyncRepository(
+            libraryDao = dao,
+            prefs = prefs,
+            okHttpClient = OkHttpClient(),
+            baseUrl = server.url("/").toString(),
+            clock = { fakeNow },
+            strings = strings,
+            onAccountSwitched = {
+                cleanupCalls++
+                AccountSwitchCleanupReport(
+                    libraryRows = CleanupStepOutcome.Completed,
+                    pdfCache = CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED),
+                    stagedProgress = CleanupStepOutcome.Completed
+                )
+            }
+        )
+        val info = ZoteroKeyInfo(
+            key = "new-key",
+            userId = "222222",
+            username = "New",
+            canReadLibrary = true,
+            readOnlyVerified = true
+        )
+
+        val result = repo.saveVerifiedApiKey(info, "123456")
+
+        assertTrue("an incomplete cleanup must fail the save: $result", result.isFailure)
+        val error = result.exceptionOrNull()
+        assertTrue("the failure must be a ZoteroSyncException: $error", error is ZoteroSyncException)
+        val message = error!!.message.orEmpty()
+        val pdfLabel = strings[R.string.viewmodel_clear_step_clear_pdf_cache]
+        val stagedLabel = strings[R.string.viewmodel_clear_step_discard_staged_progress]
+        assertEquals(
+            strings.format(R.string.data_zotero_account_switch_key_save_failed_cleanup_incomplete, pdfLabel),
+            message
+        )
+        assertTrue(
+            "the message must name the PDF cache step: $message",
+            message.contains(pdfLabel)
+        )
+        assertFalse(
+            "the message must not name the staged progress step: $message",
+            message.contains(stagedLabel)
+        )
+        assertEquals("123456", prefs.zoteroUserId)
+        assertEquals("old-key", prefs.zoteroApiKey)
+        assertEquals("Old", prefs.zoteroUsername)
+        assertFalse(prefs.zoteroReadOnlyVerified)
+        assertEquals(1, cleanupCalls)
+    }
+
+    @Test
+    fun saveVerifiedApiKey_cleanupIncompleteStagedOnly_failsWithStagedLabel() = runBlocking {
+        prefs.zoteroApiKey = "old-key"
+        prefs.zoteroUserId = "123456"
+        prefs.zoteroUsername = "Old"
+        prefs.zoteroReadOnlyVerified = false
+        var cleanupCalls = 0
+        val repo = ZoteroSyncRepository(
+            libraryDao = dao,
+            prefs = prefs,
+            okHttpClient = OkHttpClient(),
+            baseUrl = server.url("/").toString(),
+            clock = { fakeNow },
+            strings = strings,
+            onAccountSwitched = {
+                cleanupCalls++
+                AccountSwitchCleanupReport(
+                    libraryRows = CleanupStepOutcome.Completed,
+                    pdfCache = CleanupStepOutcome.Completed,
+                    stagedProgress = CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED)
+                )
+            }
+        )
+        val info = ZoteroKeyInfo(
+            key = "new-key",
+            userId = "222222",
+            username = "New",
+            canReadLibrary = true,
+            readOnlyVerified = true
+        )
+
+        val result = repo.saveVerifiedApiKey(info, "123456")
+
+        assertTrue("an incomplete cleanup must fail the save: $result", result.isFailure)
+        val error = result.exceptionOrNull()
+        assertTrue("the failure must be a ZoteroSyncException: $error", error is ZoteroSyncException)
+        val message = error!!.message.orEmpty()
+        val pdfLabel = strings[R.string.viewmodel_clear_step_clear_pdf_cache]
+        val stagedLabel = strings[R.string.viewmodel_clear_step_discard_staged_progress]
+        assertEquals(
+            strings.format(R.string.data_zotero_account_switch_key_save_failed_cleanup_incomplete, stagedLabel),
+            message
+        )
+        assertTrue(
+            "the message must name the staged progress step: $message",
+            message.contains(stagedLabel)
+        )
+        assertFalse(
+            "the message must not name the PDF cache step: $message",
+            message.contains(pdfLabel)
+        )
+        assertEquals("123456", prefs.zoteroUserId)
+        assertEquals("old-key", prefs.zoteroApiKey)
+        assertEquals("Old", prefs.zoteroUsername)
+        assertFalse(prefs.zoteroReadOnlyVerified)
+        assertEquals(1, cleanupCalls)
+    }
+
+    @Test
+    fun saveVerifiedApiKey_cleanupFailure_leavesOldIdentityAndRetrySucceeds() = runBlocking {
+        prefs.zoteroApiKey = "old-key"
+        prefs.zoteroUserId = "123456"
+        prefs.zoteroUsername = "Old"
+        prefs.zoteroReadOnlyVerified = false
+        var cleanupCalls = 0
+        val repo = ZoteroSyncRepository(
+            libraryDao = dao,
+            prefs = prefs,
+            okHttpClient = OkHttpClient(),
+            baseUrl = server.url("/").toString(),
+            clock = { fakeNow },
+            strings = strings,
+            onAccountSwitched = {
+                cleanupCalls++
+                if (cleanupCalls == 1) {
+                    AccountSwitchCleanupReport(
+                        libraryRows = CleanupStepOutcome.Completed,
+                        pdfCache = CleanupStepOutcome.Failed(CleanupFailureReason.ENUMERATION_FAILED),
+                        stagedProgress = CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED)
+                    )
+                } else {
+                    AccountSwitchCleanupReport(
+                        libraryRows = CleanupStepOutcome.Completed,
+                        pdfCache = CleanupStepOutcome.Completed,
+                        stagedProgress = CleanupStepOutcome.AlreadyClean
+                    )
+                }
+            }
+        )
+        val info = ZoteroKeyInfo(
+            key = "new-key",
+            userId = "222222",
+            username = "New",
+            canReadLibrary = true,
+            readOnlyVerified = true
+        )
+
+        val first = repo.saveVerifiedApiKey(info, "123456")
+
+        assertTrue("the first save with incomplete cleanup must fail: $first", first.isFailure)
+        assertEquals("123456", prefs.zoteroUserId)
+        assertEquals("old-key", prefs.zoteroApiKey)
+        assertEquals("Old", prefs.zoteroUsername)
+        assertFalse(prefs.zoteroReadOnlyVerified)
+        assertEquals(1, cleanupCalls)
+
+        val second = repo.saveVerifiedApiKey(info, "123456")
+
+        assertEquals(
+            Result.success(ZoteroKeySaveOutcome.Saved(info, switchedAccount = true)),
+            second
+        )
+        assertEquals("new-key", prefs.zoteroApiKey)
+        assertEquals("222222", prefs.zoteroUserId)
+        assertEquals("New", prefs.zoteroUsername)
+        assertTrue(prefs.zoteroReadOnlyVerified)
+        assertEquals(2, cleanupCalls)
+    }
+
+    @Test
+    fun saveVerifiedApiKey_errorFromCleanup_isRethrownAndKeepsOldIdentity() {
+        prefs.zoteroApiKey = "old-key"
+        prefs.zoteroUserId = "123456"
+        prefs.zoteroUsername = "Old"
+        prefs.zoteroReadOnlyVerified = false
+        var cleanupCalls = 0
+        val repo = ZoteroSyncRepository(
+            libraryDao = dao,
+            prefs = prefs,
+            okHttpClient = OkHttpClient(),
+            baseUrl = server.url("/").toString(),
+            clock = { fakeNow },
+            strings = strings,
+            onAccountSwitched = {
+                cleanupCalls++
+                throw AssertionError("boom")
+            }
+        )
+        val info = ZoteroKeyInfo(
+            key = "new-key",
+            userId = "222222",
+            username = "New",
+            canReadLibrary = true,
+            readOnlyVerified = true
+        )
+
+        val error = assertThrows(AssertionError::class.java) {
+            runBlocking { repo.saveVerifiedApiKey(info, "123456") }
+        }
+
+        assertEquals("boom", error.message)
+        assertEquals(1, cleanupCalls)
+        assertEquals("123456", prefs.zoteroUserId)
+        assertEquals("old-key", prefs.zoteroApiKey)
+        assertEquals("Old", prefs.zoteroUsername)
+        assertFalse(prefs.zoteroReadOnlyVerified)
+    }
 
     @Test
     fun zoteroApi_declaresOnlyGetEndpointsAndInterceptorBlocksMutatingMethods() {
@@ -910,7 +1131,7 @@ class ZoteroSyncRepositoryTest {
             baseUrl = server.url("/").toString(),
             clock = { fakeNow },
             strings = strings,
-            onAccountSwitched = { cacheCleared++ }
+            onAccountSwitched = { cacheCleared++; AccountSwitchCleanupReport() }
         )
 
         // Slow first collections response keeps syncLibrary holding syncMutex while validate starts.
@@ -1113,7 +1334,7 @@ class ZoteroSyncRepositoryTest {
             baseUrl = server.url("/").toString(),
             clock = { fakeNow },
             strings = strings,
-            onAccountSwitched = { cacheCleared++ }
+            onAccountSwitched = { cacheCleared++; AccountSwitchCleanupReport() }
         )
         fun keyJson(userId: Int, username: String) =
             """{"key":"SAME-$userId","userID":$userId,"username":"$username","access":{"user":{"library":true,"write":false}}}"""
@@ -1182,7 +1403,7 @@ class ZoteroSyncRepositoryTest {
             baseUrl = server.url("/").toString(),
             clock = { fakeNow },
             strings = strings,
-            onAccountSwitched = { cacheCleared++ }
+            onAccountSwitched = { cacheCleared++; AccountSwitchCleanupReport() }
         )
         // Like a full disk: the first statement of the clear transaction fails, so Room rolls
         // back and every row of the previous account is still there.
@@ -1219,7 +1440,7 @@ class ZoteroSyncRepositoryTest {
             baseUrl = server.url("/").toString(),
             clock = { fakeNow },
             strings = strings,
-            onAccountSwitched = { cacheCleared++ }
+            onAccountSwitched = { cacheCleared++; AccountSwitchCleanupReport() }
         )
         // The wipe and the cache clear succeed; writing the account that goes with the Key then
         // fails (one string write still goes through: the parse-failure counts).
@@ -1252,6 +1473,15 @@ class ZoteroSyncRepositoryTest {
                 stringWritesBeforeFailure = remaining - 1
             }
             backing.putString(key, value)
+        }
+
+        override fun writeDurably(write: GeneralPrefsWrite): Boolean = try {
+            write.strings.forEach { (k, v) -> if (v == null) backing.removeKeys(k) else putString(k, v) }
+            write.booleans.forEach { (k, v) -> if (v == null) backing.removeKeys(k) else putBoolean(k, v) }
+            write.longs.forEach { (k, v) -> if (v == null) backing.removeKeys(k) else putLong(k, v) }
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

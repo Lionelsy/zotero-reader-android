@@ -405,6 +405,8 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
 
     override val isHardwareBackedPersistent: Boolean = true
 
+    override val supportsAtomicBatchWrites: Boolean = true
+
     override val isInsideSecureHardware: Boolean
         get() = currentHardwareStatus().insideSecureHardware
 
@@ -442,6 +444,32 @@ internal class KeystoreSecretStore @JvmOverloads constructor(
                 values[key] = SecretBatchValue.Number(value)
             }
             SecretBatchResult(values)
+        }
+    }
+
+    override fun writeBatch(batch: SecretWriteBatch): SecretBatchCommitOutcome {
+        return synchronized(lock) {
+            cleanupPendingGenerationKey()
+            val entries = loadEntries().toMutableMap()
+            applyMutations(entries, batch.mutations)
+            persist(entries)
+            SecretBatchCommitOutcome.PERSISTED
+        }
+    }
+
+    private fun applyMutations(entries: MutableMap<String, SecretEntry>, mutations: List<SecretMutation>) {
+        mutations.forEach { mutation ->
+            when (mutation) {
+                is SecretMutation.PutString -> when (val value = mutation.value) {
+                    null -> entries.remove(mutation.key)
+                    else -> entries[mutation.key] = SecretEntry.Text(value)
+                }
+                is SecretMutation.PutLong -> when (val value = mutation.value) {
+                    null -> entries.remove(mutation.key)
+                    else -> entries[mutation.key] = SecretEntry.Number(value)
+                }
+                is SecretMutation.Remove -> entries.remove(mutation.key)
+            }
         }
     }
 

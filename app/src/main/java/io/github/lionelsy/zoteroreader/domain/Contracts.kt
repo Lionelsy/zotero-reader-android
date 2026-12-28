@@ -384,6 +384,46 @@ enum class OneDriveSignOut {
 }
 
 /**
+ * Result of applying a configured OneDrive Azure application (client) ID in the auth layer (see
+ * [OneDriveAuthService.applyConfiguredClientId]). It describes only the auth-layer configuration
+ * and session outcome; callers write the base path only on a successful value.
+ */
+enum class OneDriveClientIdUpdate {
+    /** No session material, the normalized config is already exact-equal and no issued ID exists: nothing written. */
+    UNCHANGED,
+
+    /** No session material; the config was saved and any stale issued ID was durably cleared. */
+    SAVED_NO_SESSION,
+
+    /** Config saved; the session belongs to the same app: material and pending PKCE kept (legacy issued recorded). */
+    SAVED_SESSION_KEPT,
+
+    /** Config saved; the old session was confirmed cleared (old issued durably cleared or new issued recorded). */
+    SAVED_SESSION_ENDED,
+
+    /**
+     * Quarantined state (`oneDriveSessionQuarantined`) saved the config only (when the normalized
+     * request differs from the current config). Old session material was neither read nor cleared
+     * and marker/issued/apply-pending are untouched; the account stays signed out, and only a
+     * fresh sign-in whose callback commits `PERSISTED` clears the quarantine and restores sign-in.
+     * Callers treat it as saved and show no clear-failure notice.
+     */
+    SAVED_SIGN_IN_REQUIRED,
+
+    /**
+     * Either the clear had started/parked or could not be confirmed (clear failure, issued persist
+     * failure after clearing): config and issued ID are restored, the account is signed out, and
+     * the old session must not be described as intact; or a zero-write preflight failed (read
+     * health unknown, stale issued removal failed, legacy same-app issuance record failed): the
+     * previous `accountState` is kept and nothing was written. Both are retryable.
+     */
+    FAILED_SESSION_CLEAR,
+
+    /** Default placeholder for older implementations; callers treat it as a failure. */
+    NOT_SUPPORTED
+}
+
+/**
  * Why an incoming `zoterood://oauth/callback` link was NOT accepted for an active sign-in.
  * Pure classification: never carries URL fragments, `code`, or `state` values, so it is safe
  * for breadcrumbs (`name`) and for mapping to static user-facing messages.
@@ -413,6 +453,22 @@ enum class OAuthCallbackRejection {
  */
 interface OneDriveAuthService {
     val accountState: StateFlow<OneDriveAccountInfo>
+
+    /**
+     * Applies a configured Azure application (client) ID in the auth layer; [clientId] may be
+     * `null` or blank (saving the path clears the configured ID). The result describes only the
+     * auth-layer config and session outcome; callers write the base path only on a successful
+     * value. [OneDriveClientIdUpdate.SAVED_SIGN_IN_REQUIRED] saves the config only (if changed)
+     * while quarantined: old session material was neither read nor cleared, the account stays
+     * signed out, and only a fresh sign-in whose callback commits `PERSISTED` clears the
+     * quarantine and restores sign-in. [OneDriveClientIdUpdate.FAILED_SESSION_CLEAR]: when the
+     * clear had started/parked or could not be confirmed, config and issued ID are restored and
+     * the account is signed out; when a zero-write preflight failed, the previous [accountState]
+     * is kept and nothing is written; both are retryable. The default keeps older
+     * implementations working.
+     */
+    suspend fun applyConfiguredClientId(clientId: String?): OneDriveClientIdUpdate =
+        OneDriveClientIdUpdate.NOT_SUPPORTED
 
     /**
      * Generates a PKCE S256 code verifier/challenge and CSRF state token, stores them in
@@ -536,14 +592,37 @@ interface OneDriveAuthService {
     fun oauthCallbackRejection(redirectUri: Uri): OAuthCallbackRejection?
 
     /**
-     * User-initiated cancel of a pending sign-in: clears ONLY the transient PKCE verifier,
-     * CSRF state and timestamp. Access/refresh tokens of an already signed-in account are kept
-     * (this is not a sign-out) unless their Client ID is no longer the configured one.
-     *
-     * An authorization-code exchange that already consumed the verifier and is waiting on the
-     * token endpoint is invalidated too, so it cannot complete the sign-in the user cancelled.
+     * Process-local identity of the pending OAuth attempt, or `0` when none is pending (or not
+     * yet observed). A restored session gets one when `hasActiveOAuthSession` first observes it;
+     * the id survives the code exchange until commit or discard. Pure memory read: safe on the
+     * main thread; never persisted, never logged.
+     */
+    fun pendingOAuthAttemptId(): Long = 0L
+
+    /**
+     * User-initiated cancel: clears ONLY the transient PKCE verifier, CSRF state and timestamp;
+     * tokens of a signed-in account are kept (not a sign-out) unless their Client ID changed.
+     * Legacy zero-argument form cancels whichever attempt is pending when the call runs
+     * (including a restored session not yet observed). With nothing pending it is a no-op: no
+     * storage write, no generation change (outside the existing Client ID binding reconciliation).
+     * An exchange that already consumed the verifier and is waiting on the token endpoint is
+     * invalidated too.
      */
     fun cancelPendingOAuthSession()
+
+    /**
+     * Cancels the pending OAuth attempt only while it is still [attemptId]. Returns true only
+     * when this call cancelled that matching attempt; a stale/unknown id (including 0) returns
+     * false. Beyond the existing Client ID binding reconciliation (a changed configured ID still
+     * invalidates the stored session), a mismatch writes nothing, clears no PKCE and bumps no
+     * generation. The default keeps implementations that override only the zero-argument form
+     * working.
+     */
+    fun cancelPendingOAuthSession(attemptId: Long): Boolean {
+        if (attemptId <= 0L || pendingOAuthAttemptId() != attemptId) return false
+        cancelPendingOAuthSession()
+        return true
+    }
 
     /**
      * Same as [buildAuthorizeIntent] but forces `prompt=select_account` so re-authorizing or
@@ -671,6 +750,8 @@ interface PdfCacheService {
      * Returns the number of deleted files.
      */
     suspend fun clearAllCache(): Int
+
+    suspend fun clearAllCacheWithReport(): PdfCacheClearReport = PdfCacheClearReport(deletedFileCount = clearAllCache())
 
     /**
      * Removes specific invalidated cache file paths (confined strictly within `files/pdf_cache/`)

@@ -7,6 +7,8 @@ import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearIncompleteException
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearReport
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -667,21 +669,227 @@ class PdfCacheManagerTest {
         assertEquals(512L, stats.totalBytes)
     }
 
+    @Test
+    fun clearAllCacheWithReport_reportsUnenumerableRootAndChildDir_andRetrySucceeds() = runBlocking {
+        prefs.zoteroUserId = "111"
+        val file = createCachedAttachment(key = "ATT00001", itemKey = "ITEM1", sizeBytes = 400, lastOpenedAt = 1_000L, filename = "Paper.pdf")
+        val row = requireNotNull(metadataStore.getAttachmentByKey("ATT00001"))
+        CacheOwnership.ensureMarker(file.parentFile, prefs)
+
+        cacheManager.cacheFileLister = { dir -> if (dir == cacheDir) null else dir.listFiles() }
+
+        val r1 = cacheManager.clearAllCacheWithReport()
+
+        assertEquals(0, r1.deletedFileCount)
+        assertEquals(1, r1.enumerationFailureCount)
+        assertEquals(0, r1.failedDeletionCount)
+        assertFalse(r1.isComplete)
+        assertTrue(file.exists())
+        assertNotNull(metadataStore.getAttachmentByKey("ATT00001")?.localCachePath)
+        assertEquals(0L, prefs.cacheGeneration)
+        assertTrue(cacheManager.isCachedFileUsable(row))
+        val legacyFailure1 = runCatching { cacheManager.clearAllCache() }.exceptionOrNull()
+        assertTrue(legacyFailure1 is PdfCacheClearIncompleteException)
+        assertEquals(r1, (legacyFailure1 as PdfCacheClearIncompleteException).report)
+
+        cacheManager.cacheFileLister = { dir -> if (dir.name == "ATT00001") null else dir.listFiles() }
+
+        val r2 = cacheManager.clearAllCacheWithReport()
+
+        assertEquals(0, r2.deletedFileCount)
+        assertEquals(1, r2.enumerationFailureCount)
+        assertFalse(r2.isComplete)
+        assertTrue(file.exists())
+        assertNotNull(metadataStore.getAttachmentByKey("ATT00001")?.localCachePath)
+        assertEquals(0L, prefs.cacheGeneration)
+        assertTrue(cacheManager.isCachedFileUsable(row))
+        val legacyFailure2 = runCatching { cacheManager.clearAllCache() }.exceptionOrNull()
+        assertTrue(legacyFailure2 is PdfCacheClearIncompleteException)
+        assertEquals(1, (legacyFailure2 as PdfCacheClearIncompleteException).report.enumerationFailureCount)
+
+        cacheManager.cacheFileLister = { it.listFiles() }
+
+        val r3 = cacheManager.clearAllCacheWithReport()
+
+        assertTrue(r3.isComplete)
+        assertEquals(1, r3.deletedFileCount)
+        assertEquals(0, r3.enumerationFailureCount)
+        assertEquals(0, r3.failedDeletionCount)
+        assertFalse(file.exists())
+        assertNull(metadataStore.getAttachmentByKey("ATT00001")?.localCachePath)
+        assertEquals(1L, prefs.cacheGeneration)
+        assertFalse(cacheManager.isCachedFileUsable(row))
+
+        assertTrue(cacheDir.delete())
+
+        val r4 = cacheManager.clearAllCacheWithReport()
+
+        assertTrue(r4.isComplete)
+        assertEquals(0, r4.deletedFileCount)
+        assertEquals(0, r4.enumerationFailureCount)
+        assertEquals(0, r4.failedDeletionCount)
+        assertEquals(2L, prefs.cacheGeneration)
+        assertEquals(0, cacheManager.clearAllCache())
+    }
+
+    @Test
+    fun incompleteClearKeepsSameAccountOfflineTruth_andRetryBumpsGeneration() = runBlocking {
+        prefs.zoteroUserId = "111"
+        val file = createCachedAttachment(key = "ATT_M3", itemKey = "ITEM_M3", sizeBytes = 400, lastOpenedAt = 1_000L, filename = "Paper.pdf")
+        CacheOwnership.ensureMarker(file.parentFile, prefs)
+        val row = requireNotNull(metadataStore.getAttachmentByKey("ATT_M3"))
+        cacheManager.cacheFileLister = { dir -> if (dir == cacheDir) null else dir.listFiles() }
+
+        val r1 = cacheManager.clearAllCacheWithReport()
+
+        assertFalse(r1.isComplete)
+        assertEquals(0L, prefs.cacheGeneration)
+        assertEquals(file.absolutePath, metadataStore.getAttachmentByKey("ATT_M3")?.localCachePath)
+        assertTrue(file.exists())
+        assertTrue(cacheManager.isCachedFileUsable(row))
+        assertTrue(isOfflineTruth(row, cacheDir, ownership = CacheOwnership.rule(prefs)))
+
+        prefs.zoteroUserId = "222"
+
+        assertFalse(cacheManager.isCachedFileUsable(row))
+        assertFalse(isOfflineTruth(row, cacheDir, ownership = CacheOwnership.rule(prefs)))
+
+        prefs.zoteroUserId = "111"
+        cacheManager.cacheFileLister = { it.listFiles() }
+
+        val r2 = cacheManager.clearAllCacheWithReport()
+
+        assertTrue(r2.isComplete)
+        assertEquals(1L, prefs.cacheGeneration)
+        assertNull(metadataStore.getAttachmentByKey("ATT_M3")?.localCachePath)
+        assertFalse(file.exists())
+
+        val newFile = createCachedAttachment(key = "ATT_M3_NEW", itemKey = "ITEM_M3_NEW", sizeBytes = 300, lastOpenedAt = 2_000L, filename = "Paper.pdf")
+        CacheOwnership.ensureMarker(newFile.parentFile, prefs)
+
+        val token = requireNotNull(CacheOwnership.currentToken(prefs))
+        assertTrue(token.startsWith("v1:"))
+        assertTrue(token.endsWith(":1"))
+        assertEquals(token, File(newFile.parentFile, CacheOwnership.MARKER_FILE_NAME).readText())
+        assertTrue(cacheManager.isCachedFileUsable(requireNotNull(metadataStore.getAttachmentByKey("ATT_M3_NEW"))))
+    }
+
+    @Test
+    fun clearAllCacheWithReport_reportsSingleFileDeleteFailure_andLegacyClearThrows() = runBlocking {
+        prefs.zoteroUserId = "111"
+        val file = createCachedAttachment(key = "ATT00002", itemKey = "ITEM2", sizeBytes = 400, lastOpenedAt = 200L, filename = "Paper.pdf")
+        val row = requireNotNull(metadataStore.getAttachmentByKey("ATT00002"))
+        CacheOwnership.ensureMarker(file.parentFile, prefs)
+        cacheManager.cacheFileDeleter = { target ->
+            target.canonicalFile != file.canonicalFile && target.delete()
+        }
+
+        val r1 = cacheManager.clearAllCacheWithReport()
+
+        assertEquals(0, r1.deletedFileCount)
+        assertTrue(r1.failedDeletionCount >= 1)
+        assertFalse(r1.isComplete)
+        assertTrue(file.exists())
+        assertNotNull(metadataStore.getAttachmentByKey("ATT00002")?.localCachePath)
+        assertEquals(0L, prefs.cacheGeneration)
+        assertTrue(cacheManager.isCachedFileUsable(row))
+        val legacyFailure = runCatching { cacheManager.clearAllCache() }.exceptionOrNull()
+        assertTrue(legacyFailure is PdfCacheClearIncompleteException)
+        assertTrue((legacyFailure as PdfCacheClearIncompleteException).report.failedDeletionCount >= 1)
+
+        cacheManager.cacheFileDeleter = { it.delete() }
+
+        val r2 = cacheManager.clearAllCacheWithReport()
+
+        assertTrue(r2.isComplete)
+        assertEquals(0, r2.failedDeletionCount)
+        assertEquals(1, r2.deletedFileCount)
+        assertFalse(file.exists())
+        assertNull(metadataStore.getAttachmentByKey("ATT00002")?.localCachePath)
+        assertEquals(1L, prefs.cacheGeneration)
+    }
+
+    @Test
+    fun clearAllCacheWithReport_countsUnverifiedCopyFailures() = runBlocking {
+        val cached = createCachedAttachment(key = "CACHE2", itemKey = "ITEMC", sizeBytes = 100, lastOpenedAt = 1L)
+        val base = StubOneDriveFileService(cacheDir)
+        var legacyCalls = 0
+        var withReportCalls = 0
+        var unverifiedReport = PdfCacheClearReport(deletedFileCount = 1, failedDeletionCount = 1)
+        val fileService = object : OneDriveFileService by base, UnverifiedLocalCopyWiper {
+            override suspend fun clearUnverifiedLocalCopies(): Int {
+                legacyCalls++
+                return 0
+            }
+
+            override suspend fun clearUnverifiedLocalCopiesWithReport(): PdfCacheClearReport {
+                withReportCalls++
+                return unverifiedReport
+            }
+        }
+        val manager = PdfCacheManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadataStore,
+            prefs = prefs,
+            fileService = fileService,
+            strings = strings
+        )
+
+        val r1 = manager.clearAllCacheWithReport()
+
+        assertEquals(1, withReportCalls)
+        assertEquals(0, legacyCalls)
+        assertEquals(2, r1.deletedFileCount)
+        assertTrue(r1.failedDeletionCount >= 1)
+        assertFalse(r1.isComplete)
+        assertFalse(cached.exists())
+        assertNotNull(metadataStore.getAttachmentByKey("CACHE2")?.localCachePath)
+        assertEquals(0L, prefs.cacheGeneration)
+
+        unverifiedReport = PdfCacheClearReport(deletedFileCount = 2)
+
+        assertEquals(2, manager.clearAllCache())
+        assertEquals(2, withReportCalls)
+        assertNull(metadataStore.getAttachmentByKey("CACHE2")?.localCachePath)
+        assertEquals(1L, prefs.cacheGeneration)
+    }
+
+    @Test
+    fun removeAttachmentCache_reportsIncompleteDeletion_andKeepsPointerUntilRetry() = runBlocking {
+        val file = createCachedAttachment(key = "KEYREM", itemKey = "ITEMREM", sizeBytes = 300, lastOpenedAt = 100L)
+        cacheManager.cacheFileDeleter = { target ->
+            target.canonicalFile != file.canonicalFile && target.delete()
+        }
+
+        assertFalse(cacheManager.removeAttachmentCache("KEYREM"))
+        assertTrue(file.exists())
+        assertNotNull(metadataStore.getAttachmentByKey("KEYREM")?.localCachePath)
+        assertFalse("ITEMREM" in metadataStore.refreshedItemKeys)
+
+        cacheManager.cacheFileDeleter = { it.delete() }
+
+        assertTrue(cacheManager.removeAttachmentCache("KEYREM"))
+        assertFalse(file.exists())
+        assertNull(metadataStore.getAttachmentByKey("KEYREM")?.localCachePath)
+        assertTrue("ITEMREM" in metadataStore.refreshedItemKeys)
+    }
+
     private fun createCachedAttachment(
         key: String,
         itemKey: String,
         sizeBytes: Int,
-        lastOpenedAt: Long
+        lastOpenedAt: Long,
+        filename: String = "$key.pdf"
     ): File {
         val dir = File(cacheDir, key).apply { mkdirs() }
-        val file = File(dir, "$key.pdf").apply {
+        val file = File(dir, filename).apply {
             writeBytes(ByteArray(sizeBytes) { 0x25 })
         }
         metadataStore.putAttachment(
             AttachmentEntity(
                 key = key,
                 parentItemKey = itemKey,
-                filename = "$key.pdf",
+                filename = filename,
                 contentType = "application/pdf",
                 localCachePath = file.absolutePath,
                 cachedSizeBytes = sizeBytes.toLong(),

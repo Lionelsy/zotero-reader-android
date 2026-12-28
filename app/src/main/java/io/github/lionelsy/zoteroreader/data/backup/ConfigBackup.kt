@@ -3,11 +3,13 @@ package io.github.lionelsy.zoteroreader.data.backup
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
+import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveClientIdBinding
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.CredentialWriteState
 import io.github.lionelsy.zoteroreader.data.prefs.ImportCredentialSnapshot
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.prefs.ParkedDiscardResult
+import io.github.lionelsy.zoteroreader.data.prefs.SecretBatchCommitOutcome
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchPolicy
 import io.github.lionelsy.zoteroreader.domain.AppStrings
@@ -332,6 +334,8 @@ open class ConfigBackupException(message: String, cause: Throwable? = null) : Ex
 
 internal class ConfigBackupStorageLostException(message: String) : ConfigBackupException(message)
 
+internal class ConfigBackupCaptureIncompleteException : ConfigBackupException("Saved credentials could not be read completely")
+
 object ConfigBackupManager {
     /** Version 2 adds the optional [ConfigBackupPayload.progress] section. */
     const val SCHEMA_VERSION = 2
@@ -360,39 +364,46 @@ object ConfigBackupManager {
         prefs: AppPreferences,
         nowMillis: Long = System.currentTimeMillis(),
         progress: ReadingProgressConfigBackup? = null
-    ): ConfigBackupPayload = ConfigBackupPayload(
-        schemaVersion = SCHEMA_VERSION,
-        exportedAtEpochMillis = nowMillis,
-        appPackage = APP_PACKAGE,
-        zotero = ZoteroConfigBackup(
-            apiKey = prefs.zoteroApiKey?.takeIf { it.isNotBlank() },
-            userId = prefs.zoteroUserId?.takeIf { it.isNotBlank() },
-            username = prefs.zoteroUsername?.takeIf { it.isNotBlank() },
-            readOnlyVerified = prefs.zoteroReadOnlyVerified
-        ),
-        oneDrive = OneDriveConfigBackup(
-            clientId = prefs.oneDriveClientId?.takeIf { it.isNotBlank() },
-            basePath = prefs.oneDriveBasePath,
-            refreshToken = prefs.oneDriveRefreshToken?.takeIf { it.isNotBlank() },
-            accountEmail = prefs.oneDriveAccountEmail?.takeIf { it.isNotBlank() },
-            accountDisplayName = prefs.oneDriveAccountDisplayName?.takeIf { it.isNotBlank() }
-        ),
-        preferences = PreferencesConfigBackup(
-            cacheLimitBytes = prefs.cacheLimitBytes,
-            showAutoTags = prefs.showAutoTags,
-            // An unchosen tint keeps the legacy flag out of the file when it is only the default,
-            // so the restoring device keeps deriving the paper from its own theme default.
-            pdfNightInvert = if (prefs.pdfPaperTint == null && !prefs.pdfNightInvert) {
-                null
-            } else {
-                prefs.pdfNightInvert
-            },
-            pdfPaperTint = prefs.pdfPaperTint?.name,
-            pdfKeepScreenOn = prefs.pdfKeepScreenOn,
-            pdfSmartFitEnabled = prefs.pdfSmartFitEnabled
-        ),
-        progress = progress
-    )
+    ): ConfigBackupPayload {
+        val zoteroSnapshot = prefs.readZoteroIdentitySnapshot()
+        val oneDriveSnapshot = prefs.readOneDriveSessionSnapshot()
+        if (!zoteroSnapshot.complete || !oneDriveSnapshot.complete) throw ConfigBackupCaptureIncompleteException()
+        val oneDriveClientId = prefs.oneDriveClientId?.takeIf { it.isNotBlank() }
+        val issued = oneDriveSnapshot.issuerClientId
+        return ConfigBackupPayload(
+            schemaVersion = SCHEMA_VERSION,
+            exportedAtEpochMillis = nowMillis,
+            appPackage = APP_PACKAGE,
+            zotero = ZoteroConfigBackup(
+                apiKey = zoteroSnapshot.apiKey?.takeIf { it.isNotBlank() },
+                userId = zoteroSnapshot.userId?.takeIf { it.isNotBlank() },
+                username = zoteroSnapshot.username?.takeIf { it.isNotBlank() },
+                readOnlyVerified = zoteroSnapshot.readOnlyVerified
+            ),
+            oneDrive = OneDriveConfigBackup(
+                clientId = prefs.oneDriveClientId?.takeIf { it.isNotBlank() },
+                basePath = prefs.oneDriveBasePath,
+                refreshToken = OneDriveClientIdBinding.sessionValueIfConsistent(issued, oneDriveClientId, oneDriveSnapshot.refreshToken)?.takeIf { it.isNotBlank() },
+                accountEmail = OneDriveClientIdBinding.sessionValueIfConsistent(issued, oneDriveClientId, oneDriveSnapshot.accountEmail)?.takeIf { it.isNotBlank() },
+                accountDisplayName = OneDriveClientIdBinding.sessionValueIfConsistent(issued, oneDriveClientId, oneDriveSnapshot.accountDisplayName)?.takeIf { it.isNotBlank() }
+            ),
+            preferences = PreferencesConfigBackup(
+                cacheLimitBytes = prefs.cacheLimitBytes,
+                showAutoTags = prefs.showAutoTags,
+                // An unchosen tint keeps the legacy flag out of the file when it is only the default,
+                // so the restoring device keeps deriving the paper from its own theme default.
+                pdfNightInvert = if (prefs.pdfPaperTint == null && !prefs.pdfNightInvert) {
+                    null
+                } else {
+                    prefs.pdfNightInvert
+                },
+                pdfPaperTint = prefs.pdfPaperTint?.name,
+                pdfKeepScreenOn = prefs.pdfKeepScreenOn,
+                pdfSmartFitEnabled = prefs.pdfSmartFitEnabled
+            ),
+            progress = progress
+        )
+    }
 
     /**
      * The optional progress section, built from the local library rows. Rows and key sets are
@@ -509,6 +520,9 @@ object ConfigBackupManager {
                 // the old account's watermark and rows. Clear the old account fields first, write
                 // the new Key and prove it reached durable storage (CP-Z1), then write the new
                 // identity with userId last (CP-Z2).
+                journal.zoteroApplyPendingTouched = true
+                journal.zoteroApplyPendingTrue = prefs.setZoteroIdentityApplyPendingDurably("true")
+                if (!journal.zoteroApplyPendingTrue) throw ConfigBackupStorageLostException(lostMessage)
                 journal.identityFields += IdentityField.USER_ID
                 prefs.zoteroUserId = null
                 journal.identityFields += IdentityField.USERNAME
@@ -543,6 +557,9 @@ object ConfigBackupManager {
                 if (!prefs.allCredentialWritesPersisted) {
                     throw ConfigBackupStorageLostException(lostMessage)
                 }
+                journal.oneDriveApplyPendingTouched = true
+                journal.oneDriveApplyPendingTrue = prefs.setOneDriveSessionApplyPendingDurably("true")
+                if (!journal.oneDriveApplyPendingTrue) throw ConfigBackupStorageLostException(lostMessage)
                 journal.oneDriveGeneral += OneDriveGeneralField.CLIENT_ID
                 prefs.oneDriveClientId = oneDrive?.clientId
                 journal.oneDriveGeneral += OneDriveGeneralField.BASE_PATH
@@ -557,8 +574,9 @@ object ConfigBackupManager {
                 journal.credentialKeys += AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN
                 prefs.oneDriveRefreshToken = oneDrive?.refreshToken
                 requirePersisted(prefs, AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN, lostMessage)
-                journal.oneDriveGeneral += OneDriveGeneralField.SCOPE_STATUS
+                journal.credentialKeys += AppPreferences.SECRET_ONEDRIVE_SCOPE_STATUS
                 prefs.oneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED
+                requirePersisted(prefs, AppPreferences.SECRET_ONEDRIVE_SCOPE_STATUS, lostMessage)
                 journal.credentialKeys += AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL
                 prefs.oneDriveAccountEmail = oneDrive?.accountEmail
                 requirePersisted(prefs, AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL, lostMessage)
@@ -569,7 +587,18 @@ object ConfigBackupManager {
                 if (!prefs.allCredentialWritesPersisted) {
                     throw ConfigBackupStorageLostException(lostMessage)
                 }
-            } else if (oneDrive != null && snap.oneDriveRefreshToken.isNullOrBlank()) {
+                journal.oneDriveOrigin = true
+                val origin = prefs.sealOneDriveSessionOrigin(oneDrive?.clientId)
+                if (origin != SecretBatchCommitOutcome.PERSISTED || !prefs.allCredentialWritesPersisted) {
+                    throw ConfigBackupStorageLostException(lostMessage)
+                }
+            } else if (
+                oneDrive != null &&
+                snap.oneDriveAccessToken.isNullOrBlank() &&
+                snap.oneDriveRefreshToken.isNullOrBlank() &&
+                snap.oneDriveAccountEmail.isNullOrBlank() &&
+                snap.oneDriveAccountDisplayName.isNullOrBlank()
+            ) {
                 // CP-O1': a signed-out backup can still carry the Azure app ID/path. Only apply it
                 // when there is no live session: changing the Client ID under an existing refresh
                 // token would pair credentials issued by another Azure application. The decision
@@ -640,6 +669,20 @@ object ConfigBackupManager {
             if (!prefs.allCredentialWritesPersisted) {
                 throw ConfigBackupStorageLostException(lostMessage)
             }
+            if (journal.zoteroApplyPendingTouched) {
+                journal.zoteroApplyPendingTrue = false
+                if (!prefs.setZoteroIdentityApplyPendingDurably(snap.zoteroIdentityApplyPending)) {
+                    throw ConfigBackupStorageLostException(lostMessage)
+                }
+                journal.zoteroApplyPendingTrue = snap.zoteroIdentityApplyPending != null
+            }
+            if (journal.oneDriveApplyPendingTouched) {
+                journal.oneDriveApplyPendingTrue = false
+                if (!prefs.setOneDriveSessionApplyPendingDurably(snap.oneDriveSessionApplyPending)) {
+                    throw ConfigBackupStorageLostException(lostMessage)
+                }
+                journal.oneDriveApplyPendingTrue = snap.oneDriveSessionApplyPending != null
+            }
             return ConfigBackupApplyReport(
                 restoredZotero = restoredZotero,
                 restoredOneDrive = restoredOneDrive,
@@ -671,13 +714,14 @@ object ConfigBackupManager {
         AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN,
         AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
         AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN,
+        AppPreferences.SECRET_ONEDRIVE_SCOPE_STATUS,
         AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL,
         AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
     )
 
     private enum class IdentityField { USERNAME, READ_ONLY, USER_ID }
 
-    private enum class OneDriveGeneralField { CLIENT_ID, BASE_PATH, SCOPE_STATUS }
+    private enum class OneDriveGeneralField { CLIENT_ID, BASE_PATH }
 
     private enum class PreferenceField { CACHE_LIMIT, SHOW_AUTO_TAGS, PDF, KEEP_SCREEN_ON, SMART_FIT }
 
@@ -687,6 +731,11 @@ object ConfigBackupManager {
         val identityFields: LinkedHashSet<IdentityField> = LinkedHashSet()
         val oneDriveGeneral: LinkedHashSet<OneDriveGeneralField> = LinkedHashSet()
         val preferenceFields: LinkedHashSet<PreferenceField> = LinkedHashSet()
+        var oneDriveOrigin = false
+        var zoteroApplyPendingTouched = false
+        var oneDriveApplyPendingTouched = false
+        var zoteroApplyPendingTrue = false
+        var oneDriveApplyPendingTrue = false
     }
 
     private fun requirePersisted(prefs: AppPreferences, key: String, lostMessage: String) {
@@ -698,7 +747,8 @@ object ConfigBackupManager {
     private fun restorePersistedCredential(
         prefs: AppPreferences,
         key: String,
-        snap: ImportCredentialSnapshot
+        snap: ImportCredentialSnapshot,
+        legacyFormat: Boolean
     ) {
         when (key) {
             AppPreferences.SECRET_ZOTERO_API_KEY -> prefs.zoteroApiKey = snap.zoteroApiKey
@@ -708,6 +758,11 @@ object ConfigBackupManager {
                 prefs.oneDriveTokenExpiresAt = snap.oneDriveTokenExpiresAt
             AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN ->
                 prefs.oneDriveRefreshToken = snap.oneDriveRefreshToken
+            AppPreferences.SECRET_ONEDRIVE_SCOPE_STATUS -> {
+                if (!prefs.restoreOneDriveScopeForRollback(snap.oneDriveScopeStatus, legacyFormat)) {
+                    throw IllegalStateException("config backup rollback: oneDrive scope restore failed")
+                }
+            }
             AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL ->
                 prefs.oneDriveAccountEmail = snap.oneDriveAccountEmail
             AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME ->
@@ -721,6 +776,7 @@ object ConfigBackupManager {
             AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN -> prefs.oneDriveAccessToken = null
             AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT -> prefs.oneDriveTokenExpiresAt = 0L
             AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN -> prefs.oneDriveRefreshToken = null
+            AppPreferences.SECRET_ONEDRIVE_SCOPE_STATUS -> prefs.clearOneDriveScopeForRollback()
             AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL -> prefs.oneDriveAccountEmail = null
             AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME ->
                 prefs.oneDriveAccountDisplayName = null
@@ -740,17 +796,39 @@ object ConfigBackupManager {
         journal: ImportWriteJournal,
         failures: MutableList<Throwable>
     ) {
-        fun step(@Suppress("UNUSED_PARAMETER") label: String, block: () -> Unit) {
+        fun step(@Suppress("UNUSED_PARAMETER") label: String, block: () -> Unit): Boolean {
             try {
                 block()
             } catch (t: Throwable) {
                 failures += t
+                return false
             }
+            return true
         }
 
         val touched = CREDENTIAL_ROLLBACK_ORDER.filter { it in journal.credentialKeys }
         val discarded = mutableSetOf<String>()
         val unremovableParked = mutableSetOf<String>()
+
+        // Rollback starts by making sure both apply-pending markers are durably "true": a
+        // half-rolled-back identity must never look healthy to the next launch. A marker apply
+        // already set to "true" is left untouched.
+        if (journal.zoteroApplyPendingTouched && !journal.zoteroApplyPendingTrue) {
+            val restored = step("rollback:applyMarker#1") {
+                if (!prefs.setZoteroIdentityApplyPendingDurably("true")) {
+                    throw IllegalStateException("config backup rollback: apply marker restore failed")
+                }
+            }
+            if (restored) journal.zoteroApplyPendingTrue = true
+        }
+        if (journal.oneDriveApplyPendingTouched && !journal.oneDriveApplyPendingTrue) {
+            val restored = step("rollback:applyMarker#2") {
+                if (!prefs.setOneDriveSessionApplyPendingDurably("true")) {
+                    throw IllegalStateException("config backup rollback: apply marker restore failed")
+                }
+            }
+            if (restored) journal.oneDriveApplyPendingTrue = true
+        }
 
         // Phase 1a: discard every parked write first, so a later restore setter's replay cannot
         // push another touched key's parked removal or new value onto the disk. Discarding only
@@ -778,6 +856,7 @@ object ConfigBackupManager {
         }
 
         // Phase 1b: per-key rollback by the key's current write state.
+        val legacyFormat = !snap.oneDriveSessionScopePresent && snap.oneDriveSessionCommitId == null
         touched.forEachIndexed { index, key ->
             val number = index + 1
             val state = prefs.credentialWriteState(key)
@@ -788,7 +867,7 @@ object ConfigBackupManager {
                 }
                 state == CredentialWriteState.PERSISTED &&
                     !isDegradedNow(prefs, touched) -> step("restore:credential#$number") {
-                    restorePersistedCredential(prefs, key, snap)
+                    restorePersistedCredential(prefs, key, snap, legacyFormat)
                 }
                 // PERSISTED while degraded: do not write the snapshot back into memory or disk;
                 // the unified memory clear below removes every touched credential.
@@ -812,16 +891,34 @@ object ConfigBackupManager {
             degraded = isDegradedNow(prefs, touched)
         }
 
-        // OneDrive general fields: client id and base path return to the snapshot; when degraded
-        // the scope stays UNVERIFIED because the old tokens are gone.
+        // OneDrive general fields: client id and base path return to the snapshot. The session
+        // scope is restored through the snapshot credential branch in Phase 1b (or cleared with
+        // the credentials when degraded), so it no longer has a general-field branch here.
         if (OneDriveGeneralField.CLIENT_ID in journal.oneDriveGeneral) {
             step("restore:oneDriveGeneral#1") { prefs.oneDriveClientId = snap.oneDriveClientId }
         }
         if (OneDriveGeneralField.BASE_PATH in journal.oneDriveGeneral) {
             step("restore:oneDriveGeneral#2") { prefs.oneDriveBasePath = snap.oneDriveBasePath }
         }
-        if (OneDriveGeneralField.SCOPE_STATUS in journal.oneDriveGeneral && !degraded) {
-            step("restore:oneDriveGeneral#3") { prefs.oneDriveScopeStatus = snap.oneDriveScopeStatus }
+
+        // The session's issuer record returns to the snapshot after the general fields. Only a
+        // fully persisted restore proves the origin is back; when degraded the old session is gone,
+        // so only the plain issued record is restored best effort.
+        if (journal.oneDriveOrigin) {
+            if (!degraded) {
+                step("restore:oneDriveOrigin#1") {
+                    val origin = prefs.restoreOneDriveSessionOrigin(
+                        snap.oneDriveIssuedClientId,
+                        snap.oneDriveSessionCommitId,
+                        snap.oneDriveSessionCommitPending
+                    )
+                    if (origin != SecretBatchCommitOutcome.PERSISTED) {
+                        throw IllegalStateException("config backup rollback: oneDrive origin restore failed")
+                    }
+                }
+            } else {
+                runCatching { prefs.oneDriveIssuedClientId = snap.oneDriveIssuedClientId }
+            }
         }
 
         // Preferences are restored the same way whether or not the store degraded.
@@ -869,7 +966,8 @@ object ConfigBackupManager {
         if (degradedAfterRestore) {
             // The unified clear above already ran when the store was degraded before any setter;
             // only a degradation that happened during the restores can have moved a parked old
-            // value into the memory fallback after that first clear.
+            // value into the memory fallback after that first clear. The touched scope credential
+            // is cleared by the same pass (clearOneDriveScopeForRollback), so no old scope remains.
             if (!degraded) {
                 touched.forEachIndexed { index, key ->
                     step("clear:credential#${index + 1}") {
@@ -877,12 +975,23 @@ object ConfigBackupManager {
                     }
                 }
             }
-            if (
-                OneDriveGeneralField.SCOPE_STATUS in journal.oneDriveGeneral &&
-                prefs.oneDriveScopeStatus != OneDriveScopeStatus.UNVERIFIED
-            ) {
-                step("degrade:oneDriveGeneral#3") {
-                    prefs.oneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED
+        }
+
+        // Only a rollback that fully succeeded without degrading may restore the apply-pending
+        // markers to their snapshot values. Otherwise both stay "true" so the next launch enters
+        // Zotero recovery / OneDrive quarantine instead of trusting a half-rolled-back identity.
+        val rollbackClean = failures.isEmpty() && !degradedAfterRestore
+        if (journal.zoteroApplyPendingTouched && rollbackClean) {
+            step("rollback:applyMarker#3") {
+                if (!prefs.setZoteroIdentityApplyPendingDurably(snap.zoteroIdentityApplyPending)) {
+                    throw IllegalStateException("config backup rollback: apply marker restore failed")
+                }
+            }
+        }
+        if (journal.oneDriveApplyPendingTouched && rollbackClean) {
+            step("rollback:applyMarker#4") {
+                if (!prefs.setOneDriveSessionApplyPendingDurably(snap.oneDriveSessionApplyPending)) {
+                    throw IllegalStateException("config backup rollback: apply marker restore failed")
                 }
             }
         }

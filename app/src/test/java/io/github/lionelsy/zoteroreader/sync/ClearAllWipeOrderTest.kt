@@ -4,6 +4,8 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.SecretWipeResult
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearIncompleteException
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearReport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -265,5 +267,18 @@ class ClearAllWipeOrderTest {
             run.calls
         )
         assertTrue("a cancelled wipe is not a failed one", run.nonFatals.isEmpty())
+    }
+
+    @Test
+    fun incompletePdfCacheClearIsReportedAsFailedStep_andLibraryCredentialsStillClear() = runTest {
+        val (outcome, run) = wipe(
+            Steps(clearPdfCache = { throw PdfCacheClearIncompleteException(PdfCacheClearReport(failedDeletionCount = 1)) })
+        )
+
+        assertEquals(everything, run.calls)
+        assertEquals(listOf(strings[R.string.viewmodel_clear_step_clear_pdf_cache]), outcome.failedSteps)
+        assertEquals(0, outcome.clearedFiles)
+        assertFalse(outcome.isComplete)
+        assertTrue("clear_all_clear_pdf_cache" in run.nonFatals)
     }
 }

@@ -137,6 +137,7 @@
         <item quantity="one">Offline cache cleared (%1$s file removed)</item>
         <item quantity="other">Offline cache cleared (%1$s files removed)</item>
     </plurals>
+    <string name="viewmodel_pdf_cache_clear_failed">The offline cache wasn\'t cleared completely, so some files may remain on the device. Try again.</string>
 
     <!-- Clear all data -->
     <string name="viewmodel_clear_aborted_writers">Clearing was aborted: background tasks couldn\'t be stopped. Try again, or restart the app and clear again.</string>
@@ -154,6 +155,7 @@
     <string name="viewmodel_clear_credentials_may_remain">Credentials may still remain on disk</string>
     <string name="viewmodel_clear_step_clear_pdf_cache">Clear offline cache</string>
     <string name="viewmodel_clear_step_clear_library">Clear local library</string>
+    <string name="viewmodel_clear_step_discard_staged_progress">Clear staged reading progress</string>
     <plurals name="viewmodel_clear_suffix_pdfs">
         <item quantity="one">, and removed %1$s offline PDF</item>
         <item quantity="other">, and removed %1$s offline PDFs</item>

@@ -8,12 +8,16 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.CredentialRemoval
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.prefs.OneDriveSessionMaterialState
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveStartupSeed
+import io.github.lionelsy.zoteroreader.data.prefs.SecretBatchCommitOutcome
+import io.github.lionelsy.zoteroreader.data.prefs.SecretReadHealth
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
 import io.github.lionelsy.zoteroreader.domain.OAuthConstants
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.OneDriveClientIdUpdate
 import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.SafeUserMessageException
@@ -159,6 +163,20 @@ class OneDriveAuthManager(
     private var clientIdBindingKnown: Boolean = false
 
     /**
+     * True when a Client ID change was started but the old session could not be confirmed cleared.
+     * Reads, refreshes, authorizations and saves stay fail-closed until a successful confirmation,
+     * commit, adopted restore or explicit sign-out resets it. Guarded by [pkceLock].
+     */
+    private var sessionClearUnconfirmed: Boolean = false
+
+    /**
+     * Normalized Client ID of a brand-new authorization attempt started while the stored session
+     * is quarantined; only that attempt may pass the quarantine gate on callback. Guarded by
+     * [pkceLock]. Never persisted and never logged.
+     */
+    private var quarantineReloginClientId: String? = null
+
+    /**
      * Bumped whenever the stored session is cleared, a new authorization attempt starts, or a
      * pending sign-in is cancelled. Token exchanges and refreshes capture it before their
      * network call and discard the response when it changed, so a late response can never
@@ -177,6 +195,17 @@ class OneDriveAuthManager(
      * Guarded by [pkceLock].
      */
     private var tokenGeneration: Long = 0L
+
+    /**
+     * Process-local identity of the pending OAuth authorization attempt, or 0 when none is
+     * pending. Written only under [pkceLock]; [@Volatile] because [pendingOAuthAttemptId] is a
+     * pure memory read callable from the main thread. Never persisted and never logged.
+     */
+    @Volatile
+    private var activeOAuthAttemptId: Long = 0L
+
+    /** Monotonic allocator for [activeOAuthAttemptId]; guarded by [pkceLock]. */
+    private var lastOAuthAttemptId: Long = 0L
 
     /** The seed is usable only while no secret changed since it was derived. */
     private fun currentStartupSeed(): OneDriveStartupSeed? =
@@ -198,12 +227,10 @@ class OneDriveAuthManager(
             // First, before the stored session can be used or refreshed: a grant wider than the
             // requested read-only scopes is dropped even when an earlier version kept it.
             val dropped = dropOverbroadStoredGrantLocked(seed)
-            // Bind credentials restored from a previous process to the Client ID configured at
-            // startup. A later settings save then compares against this value and invalidates.
-            if (hasSessionMaterialLocked(if (dropped) null else seed)) {
-                boundClientId = effectiveClientIdLocked()
-                clientIdBindingKnown = true
-            }
+            // Reconcile credentials restored from a previous process with the Client ID and the
+            // durable issuer record at startup. A later settings save then compares against this
+            // binding and invalidates; uncertain states stay fail-closed and signed out.
+            reconcileStoredBindingAtStartupLocked(if (dropped) null else seed)
         }
     }
 
@@ -212,12 +239,28 @@ class OneDriveAuthManager(
     }.getOrDefault(false)
 
     override fun hasActiveOAuthSession(): Boolean = synchronized(pkceLock) {
-        syncClientBindingLocked()
+        if (syncClientBindingLocked() != ClientBindingSyncResult.SYNCED &&
+            !quarantineReloginAttemptLocked()
+        ) {
+            return@synchronized false
+        }
+        if (effectiveClientIdLocked() == null && prefs.oneDriveIssuedClientId == null) {
+            return@synchronized false
+        }
         val state = prefs.oneDriveOAuthState
         val createdAt = prefs.oneDriveOAuthStateCreatedAt
         if (state.isNullOrBlank() || createdAt <= 0L) return@synchronized false
         val elapsed = clock() - createdAt
-        elapsed in -MAX_CLOCK_SKEW_MS..OAUTH_SESSION_TTL_MS
+        if (elapsed !in -MAX_CLOCK_SKEW_MS..OAUTH_SESSION_TTL_MS) {
+            // H2-07: past TTL and never consumed, so no exchange can be in flight: retire the
+            // id in memory only; nothing is written while polling.
+            activeOAuthAttemptId = 0L
+            return@synchronized false
+        }
+        // H2-07: observing a restored pending session gives it an identity so a later cancel
+        // can name it.
+        ensureActiveOAuthAttemptIdLocked()
+        true
     }
 
     override fun isValidPendingOAuthCallback(redirectUri: Uri): Boolean {
@@ -271,14 +314,21 @@ class OneDriveAuthManager(
         return synchronized(pkceLock) {
             // A Client ID change invalidates the pending PKCE session before it is inspected,
             // so a callback started for the previous Azure application can never be accepted.
-            syncClientBindingLocked()
+            if (syncClientBindingLocked() != ClientBindingSyncResult.SYNCED &&
+                !quarantineReloginAttemptLocked()
+            ) {
+                return@synchronized OAuthCallbackRejection.NO_SESSION
+            }
+            if (effectiveClientIdLocked() == null && prefs.oneDriveIssuedClientId == null) {
+                return@synchronized OAuthCallbackRejection.NO_SESSION
+            }
             val expectedState = prefs.oneDriveOAuthState
             val createdAt = prefs.oneDriveOAuthStateCreatedAt
             if (expectedState.isNullOrBlank() || createdAt <= 0L) {
                 return@synchronized OAuthCallbackRejection.NO_SESSION
             }
             if (!hasActiveOAuthSession()) {
-                clearTransientPkceState()
+                discardPendingPkceLocked()
                 return@synchronized OAuthCallbackRejection.EXPIRED
             }
             if (PkceHelper.constantTimeEquals(expectedState, returnedState)) {
@@ -344,10 +394,23 @@ class OneDriveAuthManager(
             // the requested ID with the material already on disk so "save settings, then sign
             // in" behaves exactly like a direct sign-in with a new ID: old tokens/profile/pending
             // PKCE are discarded before the new authorize URL is built.
-            applyAuthorizeClientIdLocked(trimmedClientId)
+            if (!applyAuthorizeClientIdLocked(trimmedClientId)) {
+                throw OneDriveAuthException(
+                    message = strings[R.string.settings_onedrive_client_id_change_clear_failed],
+                    oauthError = "session_clear_unconfirmed",
+                    requiresReauth = false
+                )
+            }
             prefs.oneDrivePkceCodeVerifier = session.codeVerifier
             prefs.oneDriveOAuthState = session.state
             prefs.oneDriveOAuthStateCreatedAt = createdAt
+            // Every authorization attempt -- first sign-in, re-authorization or "switch browser"
+            // -- gets a fresh identity; a cancel captured for the previous attempt cannot match it.
+            lastOAuthAttemptId += 1L
+            activeOAuthAttemptId = lastOAuthAttemptId
+            // Option A (W1F-C2A-M1): only a brand-new attempt started while isolated may carry
+            // the callback through the quarantine gate; non-isolated builds clear any stale flag.
+            quarantineReloginClientId = if (prefs.oneDriveSessionQuarantined) trimmedClientId else null
             // A new authorization attempt invalidates any exchange still in flight for a
             // previous attempt (even for the same Client ID, e.g. switching accounts).
             sessionGeneration++
@@ -403,21 +466,49 @@ class OneDriveAuthManager(
         return handleAuthCallbackUrl(extracted)
     }
 
+    override fun pendingOAuthAttemptId(): Long = activeOAuthAttemptId
+
     override fun cancelPendingOAuthSession() {
+        var cancelled = false
         synchronized(pkceLock) {
             // A Client ID change while a callback is in flight invalidates the stored session
             // before the pending PKCE material is dropped.
             syncClientBindingLocked()
-            // Access/refresh tokens of a signed-in account survive a plain cancel; they are discarded here
-            // only when their issuing Client ID is no longer configured. They are also cleared if a refresh
-            // of those same tokens was already in flight and the token endpoint subsequently rejects it
-            // (e.g. invalid_grant): tokenGeneration is unchanged by cancelling a pending PKCE session, so
-            // the rejection guard clears only the token set and never this generation or a later PKCE.
-            clearTransientPkceState()
-            // Invalidates an exchange that already consumed the verifier and is waiting on the
-            // token endpoint, so it cannot complete a sign-in the user just cancelled.
-            sessionGeneration++
+            // Legacy zero-argument call: cancel whichever attempt is pending right now; a restored
+            // session not yet observed gets an id here. With nothing pending this is a no-op.
+            if (activeOAuthAttemptId == 0L && pendingOAuthSessionMaterialLocked()) {
+                activeOAuthAttemptId = ++lastOAuthAttemptId
+            }
+            cancelled = cancelPendingOAuthSessionLocked(activeOAuthAttemptId)
         }
+        if (cancelled) logPendingOAuthCancelled()
+    }
+
+    override fun cancelPendingOAuthSession(attemptId: Long): Boolean {
+        var cancelled = false
+        synchronized(pkceLock) {
+            syncClientBindingLocked()
+            cancelled = cancelPendingOAuthSessionLocked(attemptId)
+        }
+        if (cancelled) logPendingOAuthCancelled()
+        return cancelled
+    }
+
+    /**
+     * Cancels the pending attempt only when [attemptId] matches it. Signed-in tokens survive a
+     * plain cancel; a Client ID change clears them via [syncClientBindingLocked] beforehand.
+     * Caller must hold [pkceLock].
+     */
+    private fun cancelPendingOAuthSessionLocked(attemptId: Long): Boolean {
+        if (attemptId <= 0L || activeOAuthAttemptId != attemptId) return false
+        discardPendingPkceLocked()
+        // Invalidates an exchange that already consumed the verifier and is waiting on the
+        // token endpoint, so it cannot complete a sign-in the user just cancelled.
+        sessionGeneration++
+        return true
+    }
+
+    private fun logPendingOAuthCancelled() {
         runCatching { Log.i(TAG, "OneDrive pending sign-in cancelled by user") }
     }
 
@@ -457,11 +548,16 @@ class OneDriveAuthManager(
                 var callbackClientId: String? = null
                 var callbackGeneration = 0L
                 var bindingInvalidatedBeforeCallback = false
+                var consumedAttemptId = 0L
+                try {
                 val consumption: PkceConsumptionResult = synchronized(pkceLock) {
                     // A Client ID changed after the PKCE session was issued invalidates that
                     // session: the callback would otherwise exchange a code for an app the user
                     // no longer configured.
-                    bindingInvalidatedBeforeCallback = syncClientBindingLocked()
+                    bindingInvalidatedBeforeCallback =
+                        (syncClientBindingLocked() != ClientBindingSyncResult.SYNCED &&
+                            !quarantineReloginAttemptLocked()) ||
+                            (effectiveClientIdLocked() == null && prefs.oneDriveIssuedClientId == null)
                     val expectedState = prefs.oneDriveOAuthState
                     if (!PkceHelper.constantTimeEquals(expectedState, returnedState)) {
                         PkceConsumptionResult.InvalidState
@@ -471,10 +567,13 @@ class OneDriveAuthManager(
                         val now = clock()
                         val elapsed = now - createdAt
                         if (createdAt <= 0L || elapsed > OAUTH_SESSION_TTL_MS || elapsed < -MAX_CLOCK_SKEW_MS) {
-                            clearTransientPkceState()
+                            discardPendingPkceLocked()
                             PkceConsumptionResult.Expired
                         } else {
                             // State and TTL verified: consume PKCE verifier, CSRF state, and timestamp atomically.
+                            // Keep the attempt identity through the code exchange; a matching
+                            // cancel must still invalidate it until commit or discard.
+                            consumedAttemptId = ensureActiveOAuthAttemptIdLocked()
                             clearTransientPkceState()
                             // Snapshot the client ID and generation this exchange belongs to. The
                             // commit below refuses to write tokens/profile if either changed while
@@ -578,44 +677,67 @@ class OneDriveAuthManager(
                 // sign-in while either network call was in flight discards the whole result.
                 val profile = fetchUserProfile(tokenResponse.accessToken)
                 var committedInfo: OneDriveAccountInfo? = null
+                var commitFailure: SecretBatchCommitOutcome? = null
                 val committed = refreshMutex.withLock {
                     synchronized(pkceLock) {
                         // Reconcile first: if settings changed the Client ID while the exchange
                         // was in flight, this clears the stale session and bumps the generation.
-                        val invalidatedDuringExchange = syncClientBindingLocked()
+                        val invalidatedDuringExchange =
+                            syncClientBindingLocked() != ClientBindingSyncResult.SYNCED &&
+                                !quarantineReloginAttemptLocked()
                         if (invalidatedDuringExchange ||
                             sessionGeneration != callbackGeneration ||
                             !clientIdsMatch(effectiveClientIdLocked(), clientId)
                         ) {
                             false
                         } else {
-                            // Always clear prior account identity and overwrite refresh_token
-                            // unconditionally on re-authorization so switching accounts never
-                            // leaves stale profile/refresh data.
-                            prefs.oneDriveAccountDisplayName = null
-                            prefs.oneDriveAccountEmail = null
-                            prefs.oneDriveAccessToken = tokenResponse.accessToken
-                            prefs.oneDriveRefreshToken = tokenResponse.refreshToken?.ifBlank { null }
-                            prefs.oneDriveTokenExpiresAt = expiresAtMillis
-                            // Verified read-only or unverified, never WRITE_DETECTED: a broader
-                            // grant was already refused by executeTokenRequest.
-                            prefs.oneDriveScopeStatus = validatedToken.scopeStatus
-                            if (profile != null) {
-                                prefs.oneDriveAccountDisplayName = profile.displayName
-                                prefs.oneDriveAccountEmail = profile.effectiveEmail
+                            val outcome = prefs.commitOneDriveAuthorization(
+                                accessToken = tokenResponse.accessToken,
+                                refreshToken = tokenResponse.refreshToken?.ifBlank { null },
+                                expiresAtMillis = expiresAtMillis,
+                                scopeStatus = validatedToken.scopeStatus,
+                                accountEmail = profile?.effectiveEmail,
+                                accountDisplayName = profile?.displayName,
+                                issuerClientId = clientId
+                            )
+                            if (outcome == SecretBatchCommitOutcome.PERSISTED) {
+                                // A completed sign-in is a new token set: invalidate snapshots taken before it.
+                                tokenGeneration++
+                                boundClientId = clientId
+                                clientIdBindingKnown = true
+                                sessionClearUnconfirmed = false
+                                if (releaseOAuthAttemptIdLocked(consumedAttemptId)) {
+                                    quarantineReloginClientId = null
+                                }
+                                val info = readAccountStateFromPrefs()
+                                _accountState.value = info
+                                committedInfo = info
+                                true
+                            } else {
+                                commitFailure = outcome
+                                false
                             }
-                            // A completed sign-in is a new token set: invalidate snapshots taken before it.
-                            tokenGeneration++
-                            boundClientId = clientId
-                            clientIdBindingKnown = true
-                            val info = readAccountStateFromPrefs()
-                            _accountState.value = info
-                            committedInfo = info
-                            true
                         }
                     }
                 }
                 if (!committed) {
+                    val outcome = commitFailure
+                    if (outcome != null) {
+                        runCatching { Log.w(TAG, "OneDrive OAuth commit failed: ${outcome.name}") }
+                        val requiresReauth = outcome == SecretBatchCommitOutcome.PARTIAL_UNKNOWN ||
+                            outcome == SecretBatchCommitOutcome.STORAGE_DEGRADED
+                        if (requiresReauth) {
+                            _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+                        }
+                        return@withContext Result.failure(
+                            OneDriveAuthException(
+                                message = strings[R.string.data_onedrive_auth_sign_in_verification_failed],
+                                oauthError = "credential_commit_failed",
+                                requiresReauth = requiresReauth,
+                                cause = null
+                            )
+                        )
+                    }
                     runCatching {
                         Log.w(TAG, "OneDrive OAuth result discarded: session changed during exchange")
                     }
@@ -631,6 +753,15 @@ class OneDriveAuthManager(
                 val updatedInfo = committedInfo ?: readAccountStateFromPrefs()
                 runCatching { Log.i(TAG, "OneDrive OAuth sign-in completed") }
                 Result.success(updatedInfo)
+                } finally {
+                    if (consumedAttemptId != 0L) {
+                        synchronized(pkceLock) {
+                            if (releaseOAuthAttemptIdLocked(consumedAttemptId)) {
+                                quarantineReloginClientId = null
+                            }
+                        }
+                    }
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -672,29 +803,80 @@ class OneDriveAuthManager(
                     // scopes: it is dropped here and never returned or refreshed, even when the
                     // access token still looks fresh.
                     var overbroadStoredGrant = false
+                    var blockedByUncertainState = false
                     val snapshot = synchronized(pkceLock) {
-                        if (syncClientBindingLocked()) {
-                            null
-                        } else if (dropOverbroadStoredGrantLocked()) {
-                            overbroadStoredGrant = true
-                            null
+                        if (sessionClearUnconfirmed && canConfirmSessionClearedLocked()) {
+                            sessionClearUnconfirmed = false
+                        }
+                        val quarantined = prefs.oneDriveSessionQuarantined
+                        val health = if (quarantined) {
+                            SecretReadHealth.UNKNOWN
                         } else {
-                            TokenSnapshot(
-                                clientId = effectiveClientIdLocked(),
-                                accessToken = prefs.oneDriveAccessToken,
-                                refreshToken = prefs.oneDriveRefreshToken,
-                                expiresAt = prefs.oneDriveTokenExpiresAt,
-                                generation = sessionGeneration,
-                                tokenGeneration = tokenGeneration
-                            )
+                            prefs.secretReadHealth()
+                        }
+                        val blocked = quarantined ||
+                            health != SecretReadHealth.HEALTHY ||
+                            prefs.hasParkedSecretWrites ||
+                            sessionClearUnconfirmed
+                        val bindingResult = if (blocked) {
+                            blockedByUncertainState = true
+                            ClientBindingSyncResult.UNCERTAIN
+                        } else {
+                            syncClientBindingLocked()
+                        }
+                        when (bindingResult) {
+                            ClientBindingSyncResult.UNCERTAIN -> {
+                                blockedByUncertainState = true
+                                null
+                            }
+                            ClientBindingSyncResult.INVALIDATED -> null
+                            ClientBindingSyncResult.SYNCED -> {
+                                if (dropOverbroadStoredGrantLocked()) {
+                                    overbroadStoredGrant = true
+                                    null
+                                } else {
+                                    val built = TokenSnapshot(
+                                        clientId = effectiveClientIdLocked(),
+                                        accessToken = prefs.oneDriveAccessToken,
+                                        refreshToken = prefs.oneDriveRefreshToken,
+                                        expiresAt = prefs.oneDriveTokenExpiresAt,
+                                        generation = sessionGeneration,
+                                        tokenGeneration = tokenGeneration
+                                    )
+                                    val postQuarantined = prefs.oneDriveSessionQuarantined
+                                    val postHealth = if (postQuarantined) {
+                                        SecretReadHealth.UNKNOWN
+                                    } else {
+                                        prefs.secretReadHealth()
+                                    }
+                                    if (postHealth != SecretReadHealth.HEALTHY ||
+                                        prefs.hasParkedSecretWrites ||
+                                        postQuarantined ||
+                                        sessionClearUnconfirmed
+                                    ) {
+                                        // The snapshot reads themselves hit a transient failure / parked write.
+                                        blockedByUncertainState = true
+                                        null
+                                    } else {
+                                        built
+                                    }
+                                }
+                            }
                         }
                     }
                     if (snapshot == null) {
                         return@withLock Result.failure(
-                            if (overbroadStoredGrant) {
-                                scopeTooBroadException(strings)
-                            } else {
-                                OneDriveAuthException(
+                            when {
+                                overbroadStoredGrant -> scopeTooBroadException(strings)
+                                blockedByUncertainState -> {
+                                    _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+                                    OneDriveAuthException(
+                                        message = strings[R.string.data_onedrive_auth_state_check_failed_relogin],
+                                        oauthError = "auth_unavailable",
+                                        requiresReauth = true
+                                    )
+                                }
+                                else -> OneDriveAuthException(
                                     message = strings[R.string.data_onedrive_auth_client_id_changed_open_settings],
                                     oauthError = "client_id_changed",
                                     requiresReauth = true
@@ -702,12 +884,27 @@ class OneDriveAuthManager(
                             }
                         )
                     }
-
                     val clientId = snapshot.clientId
                     val currentToken = snapshot.accessToken
                     val refreshToken = snapshot.refreshToken
                     val expiresAt = snapshot.expiresAt
                     val now = clock()
+                    val legacyMaterialWithoutOwner = clientId.isNullOrEmpty() &&
+                        prefs.oneDriveIssuedClientId == null &&
+                        (!currentToken.isNullOrBlank() ||
+                            !refreshToken.isNullOrBlank() ||
+                            !prefs.oneDriveAccountEmail.isNullOrBlank() ||
+                            !prefs.oneDriveAccountDisplayName.isNullOrBlank())
+                    if (legacyMaterialWithoutOwner) {
+                        _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+                        return@withLock Result.failure(
+                            OneDriveAuthException(
+                                message = strings[R.string.data_onedrive_auth_one_drive_not_configured_requires_reauth],
+                                oauthError = "not_configured",
+                                requiresReauth = true
+                            )
+                        )
+                    }
 
                     if (clientId.isNullOrEmpty() &&
                         currentToken.isNullOrBlank() &&
@@ -727,6 +924,9 @@ class OneDriveAuthManager(
                         !currentToken.isNullOrBlank() &&
                         now + REFRESH_BUFFER_MILLIS < expiresAt
                     ) {
+                        if (!_accountState.value.isSignedIn) {
+                            _accountState.value = readAccountStateFromPrefs()
+                        }
                         return@withLock Result.success(currentToken)
                     }
 
@@ -782,11 +982,13 @@ class OneDriveAuthManager(
                             // Test-only seam; production leaves it null. Invoked outside pkceLock
                             // so a test can commit newer tokens without lock re-entry.
                             beforeRefreshCommitForTest?.invoke()
+                            var commitFailure: SecretBatchCommitOutcome? = null
                             val committed = synchronized(pkceLock) {
                                 // A Client ID change while the refresh was on the wire clears the
                                 // old session and bumps the generation; a new authorization
                                 // attempt or a sign-out bumps it too. Never write either result.
-                                val invalidatedDuringRefresh = syncClientBindingLocked()
+                                val invalidatedDuringRefresh =
+                                    syncClientBindingLocked() != ClientBindingSyncResult.SYNCED
                                 if (invalidatedDuringRefresh ||
                                     sessionGeneration != refreshGeneration ||
                                     tokenGeneration != snapshot.tokenGeneration ||
@@ -794,33 +996,58 @@ class OneDriveAuthManager(
                                 ) {
                                     false
                                 } else {
-                                    prefs.oneDriveAccessToken = response.accessToken
-                                    if (!response.refreshToken.isNullOrBlank()) {
-                                        prefs.oneDriveRefreshToken = response.refreshToken
+                                    val outcome = prefs.commitOneDriveRefresh(
+                                        accessToken = response.accessToken,
+                                        refreshToken = response.refreshToken?.takeIf { it.isNotBlank() },
+                                        expiresAtMillis = newExpiresAt,
+                                        scopeStatus = validated.scopeStatus,
+                                        issuerClientId = clientId
+                                    )
+                                    if (outcome == SecretBatchCommitOutcome.PERSISTED) {
+                                        tokenGeneration++
+                                        boundClientId = clientId
+                                        clientIdBindingKnown = true
+                                        sessionClearUnconfirmed = false
+                                        _accountState.value = readAccountStateFromPrefs()
+                                        true
+                                    } else {
+                                        commitFailure = outcome
+                                        false
                                     }
-                                    prefs.oneDriveTokenExpiresAt = newExpiresAt
-                                    // Verified read-only or unverified, never WRITE_DETECTED: a
-                                    // broader grant never reaches this branch (it fails above as
-                                    // "sign in again" and the session is cleared).
-                                    prefs.oneDriveScopeStatus = validated.scopeStatus
-                                    tokenGeneration++
-                                    boundClientId = clientId
-                                    clientIdBindingKnown = true
-                                    _accountState.value = readAccountStateFromPrefs()
-                                    true
                                 }
                             }
                             if (!committed) {
-                                runCatching {
-                                    Log.w(TAG, "OneDrive token refresh discarded: session changed while refreshing")
-                                }
-                                Result.failure(
-                                    OneDriveAuthException(
-                                        message = strings[R.string.data_onedrive_auth_state_changed_relogin],
-                                        oauthError = "session_invalidated",
-                                        requiresReauth = true
+                                val outcome = commitFailure
+                                if (outcome != null) {
+                                    runCatching { Log.w(TAG, "OneDrive refresh commit failed: ${outcome.name}") }
+                                    val requiresReauth = outcome == SecretBatchCommitOutcome.PARTIAL_UNKNOWN ||
+                                        outcome == SecretBatchCommitOutcome.STORAGE_DEGRADED
+                                    if (requiresReauth) {
+                                        _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+                                    }
+                                    Result.failure(
+                                        OneDriveAuthException(
+                                            message = strings[R.string.data_onedrive_auth_state_check_failed_relogin],
+                                            oauthError = if (outcome == SecretBatchCommitOutcome.PARTIAL_UNKNOWN) {
+                                                "session_invalidated"
+                                            } else {
+                                                "credential_commit_failed"
+                                            },
+                                            requiresReauth = requiresReauth
+                                        )
                                     )
-                                )
+                                } else {
+                                    runCatching {
+                                        Log.w(TAG, "OneDrive token refresh discarded: session changed while refreshing")
+                                    }
+                                    Result.failure(
+                                        OneDriveAuthException(
+                                            message = strings[R.string.data_onedrive_auth_state_changed_relogin],
+                                            oauthError = "session_invalidated",
+                                            requiresReauth = true
+                                        )
+                                    )
+                                }
                             } else {
                                 runCatching { Log.d(TAG, "OneDrive access token refreshed successfully") }
                                 Result.success(response.accessToken)
@@ -909,6 +1136,8 @@ class OneDriveAuthManager(
                         wasSurviving = prefs.savedSecretsMaySurviveWipe
                         val removal = if (removalForGood) signOutLocked() else {
                             endSessionLocked()
+                            sessionClearUnconfirmed = false
+                            quarantineReloginClientId = null
                             CredentialRemoval.PERSISTED
                         }
                         when (removal) {
@@ -933,6 +1162,8 @@ class OneDriveAuthManager(
                     tokenGeneration++
                     boundClientId = effectiveClientIdLocked()
                     clientIdBindingKnown = true
+                    activeOAuthAttemptId = 0L
+                    quarantineReloginClientId = null
                 }
                 _accountState.value = OneDriveAccountInfo(isSignedIn = false)
                 when {
@@ -996,16 +1227,24 @@ class OneDriveAuthManager(
         displayName: String?
     ) {
         synchronized(pkceLock) {
-            prefs.oneDriveAccessToken = accessToken
-            if (!refreshToken.isNullOrBlank()) prefs.oneDriveRefreshToken = refreshToken
-            prefs.oneDriveTokenExpiresAt = expiresAt
-            prefs.oneDriveScopeStatus = scopeStatus
-            if (email != null) prefs.oneDriveAccountEmail = email
-            prefs.oneDriveAccountDisplayName = displayName
-            tokenGeneration++
-            boundClientId = clientId
-            clientIdBindingKnown = true
-            _accountState.value = readAccountStateFromPrefs()
+            val oldRefresh = prefs.oneDriveRefreshToken
+            val oldEmail = prefs.oneDriveAccountEmail
+            val outcome = prefs.commitOneDriveAuthorization(
+                accessToken = accessToken,
+                refreshToken = refreshToken?.ifBlank { null } ?: oldRefresh,
+                expiresAtMillis = expiresAt,
+                scopeStatus = scopeStatus,
+                accountEmail = email ?: oldEmail,
+                accountDisplayName = displayName,
+                issuerClientId = clientId
+            )
+            if (outcome == SecretBatchCommitOutcome.PERSISTED) {
+                tokenGeneration++
+                boundClientId = clientId
+                clientIdBindingKnown = true
+                sessionClearUnconfirmed = false
+                _accountState.value = readAccountStateFromPrefs()
+            }
         }
     }
 
@@ -1036,11 +1275,53 @@ class OneDriveAuthManager(
             // not write its result over the restored credentials.
             sessionGeneration++
             tokenGeneration++
-            boundClientId = effectiveClientIdLocked()
-            clientIdBindingKnown = true
+            activeOAuthAttemptId = 0L
+            quarantineReloginClientId = null
+            sessionClearUnconfirmed = false
+            val configuredClientId = effectiveClientIdLocked()
+            val quarantined = prefs.oneDriveSessionQuarantined
+            val healthy = !quarantined && prefs.secretReadHealth() == SecretReadHealth.HEALTHY
+            val issuedRecorded = when {
+                quarantined -> true
+                !healthy -> false
+                else -> {
+                    val desired = if (hasTokenOrProfileMaterialLocked()) configuredClientId else null
+                    prefs.oneDriveIssuedClientId == desired ||
+                        prefs.persistOneDriveIssuedClientIdDurably(desired)
+                }
+            }
+            boundClientId = if (quarantined) prefs.oneDriveIssuedClientId ?: configuredClientId else configuredClientId
+            clientIdBindingKnown = issuedRecorded
         }
         refreshAccountStateFromPrefs()
         restored
+    }
+
+    private fun ensureActiveOAuthAttemptIdLocked(): Long {
+        if (activeOAuthAttemptId == 0L) {
+            lastOAuthAttemptId += 1L
+            activeOAuthAttemptId = lastOAuthAttemptId
+        }
+        return activeOAuthAttemptId
+    }
+
+    private fun releaseOAuthAttemptIdLocked(attemptId: Long): Boolean {
+        if (attemptId != 0L && activeOAuthAttemptId == attemptId) {
+            activeOAuthAttemptId = 0L
+            return true
+        }
+        return false
+    }
+
+    private fun pendingOAuthSessionMaterialLocked(): Boolean =
+        !prefs.oneDrivePkceCodeVerifier.isNullOrBlank() ||
+            !prefs.oneDriveOAuthState.isNullOrBlank() ||
+            prefs.oneDriveOAuthStateCreatedAt > 0L
+
+    private fun discardPendingPkceLocked() {
+        clearTransientPkceState()
+        activeOAuthAttemptId = 0L
+        quarantineReloginClientId = null
     }
 
     private fun clearTransientPkceState() {
@@ -1052,16 +1333,14 @@ class OneDriveAuthManager(
 
     /** Configured Azure application ID, normalized. Caller must hold [pkceLock]. */
     private fun effectiveClientIdLocked(): String? =
-        prefs.oneDriveClientId?.trim()?.ifEmpty { null }
+        OneDriveClientIdBinding.normalize(prefs.oneDriveClientId)
 
     /**
      * Azure client IDs are GUIDs and therefore case-insensitive. A settings save that only
      * changes casing must not be treated as switching to another application.
      */
-    private fun clientIdsMatch(first: String?, second: String?): Boolean {
-        if (first == null || second == null) return first == null && second == null
-        return first.equals(second, ignoreCase = true)
-    }
+    private fun clientIdsMatch(first: String?, second: String?): Boolean =
+        OneDriveClientIdBinding.equivalent(first, second)
 
     /** Any persisted artifact whose lifetime is tied to one Azure application. */
     private fun hasSessionMaterialLocked(seed: OneDriveStartupSeed? = null): Boolean {
@@ -1074,6 +1353,67 @@ class OneDriveAuthManager(
             !prefs.oneDriveOAuthState.isNullOrBlank() ||
             prefs.oneDriveOAuthStateCreatedAt > 0L
     }
+
+    private fun reconcileStoredBindingAtStartupLocked(seed: OneDriveStartupSeed?) {
+        val configuredClientId = effectiveClientIdLocked()
+        val issuedClientId = prefs.oneDriveIssuedClientId
+        if (prefs.oneDriveSessionQuarantined ||
+            prefs.hasParkedSecretWrites ||
+            prefs.secretReadHealth() != SecretReadHealth.HEALTHY
+        ) {
+            boundClientId = issuedClientId ?: configuredClientId
+            clientIdBindingKnown = false
+            _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+            return
+        }
+        val hasMaterial = hasSessionMaterialLocked(seed)
+        if (prefs.hasParkedSecretWrites ||
+            prefs.secretReadHealth() != SecretReadHealth.HEALTHY
+        ) {
+            boundClientId = issuedClientId ?: configuredClientId
+            clientIdBindingKnown = false
+            _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+            return
+        }
+        if (!hasMaterial) {
+            if (issuedClientId != null && !prefs.persistOneDriveIssuedClientIdDurably(null)) {
+                boundClientId = issuedClientId
+                clientIdBindingKnown = false
+            }
+            return
+        }
+        if (issuedClientId != null) {
+            if (clientIdsMatch(issuedClientId, configuredClientId)) {
+                boundClientId = configuredClientId
+                clientIdBindingKnown = true
+                return
+            }
+            val cleared = clearSessionForClientChangeLocked(issuedClientId)
+            boundClientId = if (cleared) configuredClientId else issuedClientId
+            clientIdBindingKnown = true
+            return
+        }
+        if (configuredClientId != null) {
+            // Legacy/unknown provenance: trust current config once and record it durably.
+            if (prefs.persistOneDriveIssuedClientIdDurably(configuredClientId)) {
+                boundClientId = configuredClientId
+                clientIdBindingKnown = true
+            } else {
+                boundClientId = null
+                clientIdBindingKnown = false
+            }
+            return
+        }
+        // No issued record and no configured ID: persisted material has no attributable owner.
+        boundClientId = null
+        clientIdBindingKnown = false
+    }
+
+    private fun hasTokenOrProfileMaterialLocked(): Boolean =
+        !prefs.oneDriveAccessToken.isNullOrBlank() ||
+            !prefs.oneDriveRefreshToken.isNullOrBlank() ||
+            !prefs.oneDriveAccountEmail.isNullOrBlank() ||
+            !prefs.oneDriveAccountDisplayName.isNullOrBlank()
 
     /**
      * Ends the session the way the app does it on its own; [signOutLocked] is the user's way.
@@ -1089,7 +1429,11 @@ class OneDriveAuthManager(
      * cannot read them back, see [AppPreferences.signOutOneDriveSession]; what that came to is
      * returned. Caller must hold [pkceLock].
      */
-    private fun signOutLocked(): CredentialRemoval = endingSession { prefs.signOutOneDriveSession() }
+    private fun signOutLocked(): CredentialRemoval {
+        val result = endingSession { prefs.signOutOneDriveSession() }
+        sessionClearUnconfirmed = false
+        return result
+    }
 
     /**
      * The part both ways share. The generation bump happens in `finally` so even a storage failure
@@ -1102,14 +1446,90 @@ class OneDriveAuthManager(
         tokenGeneration++
         boundClientId = effectiveClientIdLocked()
         clientIdBindingKnown = true
+        activeOAuthAttemptId = 0L
+        quarantineReloginClientId = null
         _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+    }
+
+    /**
+     * G8/G15 confirmation predicate: the old session may be treated as gone only when the
+     * secret store is healthy and every removal is persisted/confirmed.
+     */
+    private fun canConfirmSessionClearedLocked(): Boolean =
+        !hasSessionMaterialLocked() &&
+            !prefs.hasParkedSecretWrites &&
+            !prefs.savedSecretsMaySurviveWipe &&
+            (!prefs.isSecureStorageAvailable || prefs.allCredentialWritesPersisted) &&
+            prefs.secretReadHealth() == SecretReadHealth.HEALTHY
+
+    private fun confirmedMaterialStateLocked(): OneDriveSessionMaterialState {
+        if (prefs.oneDriveSessionQuarantined) return OneDriveSessionMaterialState.UNKNOWN
+        if (sessionClearUnconfirmed) {
+            if (!canConfirmSessionClearedLocked()) return OneDriveSessionMaterialState.UNKNOWN
+            sessionClearUnconfirmed = false
+            return OneDriveSessionMaterialState.NONE
+        }
+        val state = prefs.oneDriveSessionMaterialState()
+        if (state == OneDriveSessionMaterialState.UNKNOWN) return state
+        if (prefs.oneDriveSessionQuarantined ||
+            prefs.hasParkedSecretWrites ||
+            prefs.secretReadHealth() != SecretReadHealth.HEALTHY
+        ) {
+            return OneDriveSessionMaterialState.UNKNOWN
+        }
+        return state
+    }
+
+    /** Durably restores the issued record after a failed change; falls back in-memory + nonfatal. */
+    private fun restoreIssuedClientIdLocked(issuedClientId: String?): Boolean {
+        if (prefs.persistOneDriveIssuedClientIdDurably(issuedClientId)) return true
+        // Disk write failed: keep this process fail-closed with the in-memory value.
+        runCatching { prefs.oneDriveIssuedClientId = issuedClientId }
+        SafeCrashRecorder.recordNonFatal(
+            "onedrive_client_id_change",
+            IOException("issued client id restore was not durable")
+        )
+        return false
+    }
+
+    /**
+     * Shared by reconcile/startup, syncClientBindingLocked, applyAuthorizeClientIdLocked and
+     * applyConfiguredClientIdLocked: ends the old session under pkceLock and confirms it via
+     * canConfirmSessionClearedLocked. On any failure/cancellation the issued record is restored
+     * durably, the state stays fail-closed, and false is returned.
+     */
+    private fun clearSessionForClientChangeLocked(issuedBefore: String?): Boolean {
+        val cleared = try {
+            endSessionLocked()
+            canConfirmSessionClearedLocked()
+        } catch (ce: CancellationException) {
+            restoreIssuedClientIdLocked(issuedBefore)
+            sessionClearUnconfirmed = true
+            throw ce
+        } catch (t: Throwable) {
+            SafeCrashRecorder.recordNonFatal("onedrive_client_id_change", t)
+            false
+        }
+        if (!cleared) {
+            restoreIssuedClientIdLocked(issuedBefore)
+            sessionClearUnconfirmed = true
+            return false
+        }
+        sessionClearUnconfirmed = false
+        return true
+    }
+
+    /** Signs the account out for FAILED_SESSION_CLEAR paths where clearing has started, is parked, or could not be confirmed (W1F-C2A-L1 / W1H-07-M1). */
+    private fun failSessionClearLocked(): OneDriveClientIdUpdate {
+        _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+        return OneDriveClientIdUpdate.FAILED_SESSION_CLEAR
     }
 
     /**
      * Clears only the persisted token set and account identity (see [AppPreferences.clearOneDriveTokens])
      * and invalidates refresh snapshots through [tokenGeneration]. Leaves [sessionGeneration], the
-     * Client ID binding and any pending PKCE/sign-in-attempt bookkeeping untouched, so a pending
-     * re-authorization survives. Caller must hold [pkceLock].
+     * Client ID binding and any pending PKCE/sign-in-attempt bookkeeping (including its attempt
+     * identity) untouched, so a pending re-authorization survives. Caller must hold [pkceLock].
      */
     private fun clearTokenSessionLocked() {
         try {
@@ -1137,7 +1557,8 @@ class OneDriveAuthManager(
             !prefs.oneDriveAccessToken.isNullOrBlank() ||
                 !prefs.oneDriveRefreshToken.isNullOrBlank()
         }
-        if (!hasTokens || prefs.oneDriveScopeStatus != OneDriveScopeStatus.WRITE_DETECTED) {
+        val scope = seed?.oneDriveScopeStatus ?: prefs.oneDriveScopeStatus
+        if (!hasTokens || scope != OneDriveScopeStatus.WRITE_DETECTED) {
             return false
         }
         clearTokenSessionLocked()
@@ -1147,65 +1568,275 @@ class OneDriveAuthManager(
         return true
     }
 
-    /**
-     * Reconciles persisted credentials with the currently configured Client ID. Returns true
-     * when a change invalidated the stored session. Caller must hold [pkceLock].
-     */
-    private fun syncClientBindingLocked(): Boolean {
+    private enum class ClientBindingSyncResult { SYNCED, INVALIDATED, UNCERTAIN }
+
+    private fun quarantineReloginAttemptLocked(): Boolean =
+        prefs.oneDriveSessionQuarantined &&
+            quarantineReloginClientId != null &&
+            OneDriveClientIdBinding.equivalent(quarantineReloginClientId, effectiveClientIdLocked())
+
+    private fun syncClientBindingLocked(): ClientBindingSyncResult {
         val configuredClientId = effectiveClientIdLocked()
+        val issuedClientId = prefs.oneDriveIssuedClientId
+        if (sessionClearUnconfirmed && canConfirmSessionClearedLocked()) {
+            sessionClearUnconfirmed = false
+        }
+        val health = if (prefs.oneDriveSessionQuarantined) {
+            SecretReadHealth.UNKNOWN
+        } else {
+            // Probing here replays parked removals / clears a stale transient error when the
+            // store recovered; quarantine skips probing so no secret work happens while isolated.
+            prefs.secretReadHealth()
+        }
+        if (health != SecretReadHealth.HEALTHY ||
+            prefs.hasParkedSecretWrites ||
+            sessionClearUnconfirmed
+        ) {
+            boundClientId = issuedClientId ?: configuredClientId
+            clientIdBindingKnown = false
+            return ClientBindingSyncResult.UNCERTAIN
+        }
         // Fast path: the configured ID is unchanged since the last observation. Only the
         // plaintext general preference is read, so token lookups that happen for every Graph
         // request do not decrypt the whole secret store.
         if (clientIdBindingKnown && clientIdsMatch(boundClientId, configuredClientId)) {
-            return false
+            if (OneDriveClientIdBinding.sessionBelongsToConfigured(issuedClientId, configuredClientId)) {
+                return ClientBindingSyncResult.SYNCED
+            }
         }
-        if (!hasSessionMaterialLocked()) {
+        val hasMaterial = hasSessionMaterialLocked()
+        val postHealth = if (prefs.oneDriveSessionQuarantined) {
+            SecretReadHealth.UNKNOWN
+        } else {
+            prefs.secretReadHealth()
+        }
+        if (prefs.hasParkedSecretWrites || postHealth != SecretReadHealth.HEALTHY) {
+            boundClientId = issuedClientId ?: configuredClientId
+            clientIdBindingKnown = false
+            return ClientBindingSyncResult.UNCERTAIN
+        }
+        if (!hasMaterial) {
+            if (issuedClientId != null && !prefs.persistOneDriveIssuedClientIdDurably(null)) {
+                boundClientId = issuedClientId
+                clientIdBindingKnown = false
+                return ClientBindingSyncResult.UNCERTAIN
+            }
             boundClientId = configuredClientId
             clientIdBindingKnown = true
-            return false
+            return ClientBindingSyncResult.SYNCED
+        }
+        if (issuedClientId == null && configuredClientId == null) {
+            boundClientId = null
+            clientIdBindingKnown = false
+            return ClientBindingSyncResult.SYNCED
         }
         if (!clientIdBindingKnown) {
             // Legacy/unknown provenance (for example material restored before this manager
             // observed it): the currently configured ID is the only candidate.
+            if (issuedClientId == null || clientIdsMatch(issuedClientId, configuredClientId)) {
+                if (issuedClientId == null && configuredClientId != null &&
+                    !prefs.persistOneDriveIssuedClientIdDurably(configuredClientId)
+                ) {
+                    boundClientId = null
+                    clientIdBindingKnown = false
+                    return ClientBindingSyncResult.UNCERTAIN
+                }
+                boundClientId = configuredClientId
+                clientIdBindingKnown = true
+                return ClientBindingSyncResult.SYNCED
+            }
+        }
+        val issuedBefore = issuedClientId
+        val previousBinding = issuedBefore ?: boundClientId.takeIf { clientIdBindingKnown }
+        if (clearSessionForClientChangeLocked(issuedBefore)) {
             boundClientId = configuredClientId
             clientIdBindingKnown = true
-            return false
+        } else {
+            boundClientId = previousBinding
+            clientIdBindingKnown = previousBinding != null
         }
-        endSessionLocked()
-        return true
+        return ClientBindingSyncResult.INVALIDATED
     }
 
     /**
      * Applies [requestedClientId] for a fresh authorization attempt, invalidating credentials
      * and pending PKCE state issued by a different Client ID first. Caller must hold [pkceLock].
      *
-     * Material whose issuing ID was never observed and whose configured ID is null (legacy
-     * tokens from before the Client ID was stored) cannot be attributed, so it is left alone
-     * until a successful sign-in overwrites it; a later sign-out or refresh failure clears it.
+     * Returns false when the previous session could not be confirmed cleared or the issuer record
+     * could not be persisted: no configuration, issuer record or new PKCE state is written then.
      */
     private fun applyAuthorizeClientIdLocked(requestedClientId: String): Boolean {
         val previouslyConfiguredClientId = effectiveClientIdLocked()
-        val hadKnownBinding = clientIdBindingKnown
-        val changed = if (!hasSessionMaterialLocked()) {
-            false
-        } else when {
-            hadKnownBinding -> !clientIdsMatch(boundClientId, requestedClientId)
-            // A non-null configured ID is the only candidate that could have issued the stored
-            // material, so a different requested ID means the app is being switched.
-            previouslyConfiguredClientId != null ->
-                !clientIdsMatch(previouslyConfiguredClientId, requestedClientId)
-            else -> false
+        val issuedClientId = prefs.oneDriveIssuedClientId
+        if (prefs.oneDriveSessionQuarantined) {
+            // Option A (W1F-C2A-M1): isolated state may save a new configuration and start a
+            // brand-new authorization attempt without touching old session material or evidence.
+            if (previouslyConfiguredClientId != requestedClientId) {
+                prefs.oneDriveClientId = requestedClientId
+            }
+            boundClientId = issuedClientId ?: requestedClientId
+            clientIdBindingKnown = false
+            _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+            return true
         }
-        if (changed) {
-            endSessionLocked()
+        val materialState = confirmedMaterialStateLocked()
+        if (materialState == OneDriveSessionMaterialState.UNKNOWN) return false
+        if (materialState == OneDriveSessionMaterialState.NONE) {
+            if (issuedClientId != requestedClientId &&
+                !prefs.persistOneDriveIssuedClientIdDurably(requestedClientId)
+            ) {
+                return false
+            }
+            if (previouslyConfiguredClientId != requestedClientId) {
+                prefs.oneDriveClientId = requestedClientId
+            }
+            boundClientId = requestedClientId
+            clientIdBindingKnown = true
+            sessionClearUnconfirmed = false
+            return true
+        }
+        val provenance = issuedClientId ?: when {
+            clientIdBindingKnown -> boundClientId
+            previouslyConfiguredClientId != null -> previouslyConfiguredClientId
+            else -> null
+        }
+        if (provenance != null && clientIdsMatch(provenance, requestedClientId)) {
+            if (issuedClientId == null) {
+                // Legacy attribution (G15-3): record the configured/provenance ID durably once.
+                val recordValue = previouslyConfiguredClientId ?: provenance
+                if (!prefs.persistOneDriveIssuedClientIdDurably(recordValue)) return false
+            }
+            prefs.oneDriveClientId = requestedClientId
+            boundClientId = requestedClientId
+            clientIdBindingKnown = true
+            sessionClearUnconfirmed = false
+            return true
+        }
+        val previousBinding = provenance ?: previouslyConfiguredClientId
+        val cleared = clearSessionForClientChangeLocked(issuedClientId)
+        if (!cleared) {
+            boundClientId = previousBinding
+            clientIdBindingKnown = previousBinding != null
+            return false
+        }
+        if (!prefs.persistOneDriveIssuedClientIdDurably(requestedClientId)) {
+            restoreIssuedClientIdLocked(issuedClientId)
+            boundClientId = previousBinding
+            clientIdBindingKnown = previousBinding != null
+            sessionClearUnconfirmed = true
+            return false
         }
         prefs.oneDriveClientId = requestedClientId
         boundClientId = requestedClientId
         clientIdBindingKnown = true
-        return changed
+        sessionClearUnconfirmed = false
+        return true
+    }
+
+    override suspend fun applyConfiguredClientId(clientId: String?): OneDriveClientIdUpdate =
+        withContext(ioDispatcher) {
+            refreshMutex.withLock {
+                synchronized(pkceLock) { applyConfiguredClientIdLocked(clientId) }
+            }
+        }
+
+    private fun applyConfiguredClientIdLocked(rawClientId: String?): OneDriveClientIdUpdate {
+        val requested = OneDriveClientIdBinding.normalize(rawClientId)
+        val configured = effectiveClientIdLocked()
+        val issued = prefs.oneDriveIssuedClientId
+        if (prefs.oneDriveSessionQuarantined) {
+            // Option A (W1F-C2A-M1): isolated state only saves the configuration. Old session
+            // material and marker/issued/apply-pending evidence stay untouched; the user must
+            // complete a fresh sign-in whose PERSISTED commit clears quarantine.
+            if (requested != configured) prefs.oneDriveClientId = requested
+            _accountState.value = OneDriveAccountInfo(isSignedIn = false)
+            boundClientId = issued ?: requested
+            clientIdBindingKnown = false
+            return OneDriveClientIdUpdate.SAVED_SIGN_IN_REQUIRED
+        }
+        quarantineReloginClientId = null
+        val materialState = confirmedMaterialStateLocked()
+        if (materialState == OneDriveSessionMaterialState.UNKNOWN) {
+            // Zero-write preflight failure: no clearing started; keep the previous accountState (W1H-07-M1).
+            return OneDriveClientIdUpdate.FAILED_SESSION_CLEAR
+        }
+        if (materialState == OneDriveSessionMaterialState.NONE) {
+            if (requested == configured && issued == null) return OneDriveClientIdUpdate.UNCHANGED
+            if (issued != null && !prefs.persistOneDriveIssuedClientIdDurably(null)) {
+                // Zero-write preflight failure (no session material): keep the previous accountState.
+                return OneDriveClientIdUpdate.FAILED_SESSION_CLEAR
+            }
+            if (requested != configured) prefs.oneDriveClientId = requested
+            boundClientId = requested
+            clientIdBindingKnown = true
+            sessionClearUnconfirmed = false
+            return OneDriveClientIdUpdate.SAVED_NO_SESSION
+        }
+        val provenance = issued ?: if (clientIdBindingKnown) boundClientId else configured
+        val sameApplication = if (provenance != null) {
+            clientIdsMatch(provenance, requested)
+        } else {
+            requested == null && configured == null
+        }
+        if (sameApplication) {
+            val configChanged = requested != configured
+            val recordAdded = issued == null && provenance != null
+            if (recordAdded) {
+                // Legacy attribution (G15-3): configured spelling is recorded once, durably.
+                val recordValue = configured ?: provenance
+                if (!prefs.persistOneDriveIssuedClientIdDurably(recordValue)) {
+                    // Zero-write preflight failure (existing material untouched): keep the previous accountState.
+                    return OneDriveClientIdUpdate.FAILED_SESSION_CLEAR
+                }
+            }
+            if (configChanged) prefs.oneDriveClientId = requested
+            boundClientId = requested
+            clientIdBindingKnown = true
+            sessionClearUnconfirmed = false
+            return if (configChanged || recordAdded) {
+                OneDriveClientIdUpdate.SAVED_SESSION_KEPT
+            } else {
+                OneDriveClientIdUpdate.UNCHANGED
+            }
+        }
+        val issuedBefore = issued
+        val previousBinding = issuedBefore ?: boundClientId.takeIf { clientIdBindingKnown } ?: configured
+        val cleared = clearSessionForClientChangeLocked(issuedBefore)
+        if (!cleared) {
+            boundClientId = previousBinding
+            clientIdBindingKnown = previousBinding != null
+            return failSessionClearLocked()
+        }
+        if (issuedBefore != null) {
+            if (!prefs.persistOneDriveIssuedClientIdDurably(null)) {
+                restoreIssuedClientIdLocked(issuedBefore)
+                boundClientId = previousBinding
+                clientIdBindingKnown = previousBinding != null
+                sessionClearUnconfirmed = true
+                return failSessionClearLocked()
+            }
+        } else if (requested != null) {
+            // Legacy unattributed material (G15-3): only after the old session is confirmed
+            // cleared may the new configuration/issuer be recorded.
+            if (!prefs.persistOneDriveIssuedClientIdDurably(requested)) {
+                restoreIssuedClientIdLocked(null)
+                boundClientId = previousBinding
+                clientIdBindingKnown = previousBinding != null
+                sessionClearUnconfirmed = true
+                return failSessionClearLocked()
+            }
+        }
+        prefs.oneDriveClientId = requested
+        boundClientId = requested
+        clientIdBindingKnown = true
+        sessionClearUnconfirmed = false
+        return OneDriveClientIdUpdate.SAVED_SESSION_ENDED
     }
 
     private fun readAccountStateFromPrefs(): OneDriveAccountInfo {
+        if (prefs.oneDriveSessionQuarantined) {
+            return OneDriveAccountInfo(isSignedIn = false)
+        }
         return runCatching {
             val hasTokens = !prefs.oneDriveAccessToken.isNullOrBlank() ||
                 !prefs.oneDriveRefreshToken.isNullOrBlank()
@@ -1587,4 +2218,18 @@ class OneDriveAuthManager(
             return result
         }
     }
+}
+
+internal object OneDriveClientIdBinding {
+    fun normalize(raw: String?): String? = raw?.trim()?.ifEmpty { null }
+    fun equivalent(rawFirst: String?, rawSecond: String?): Boolean {
+        val first = normalize(rawFirst)
+        val second = normalize(rawSecond)
+        if (first == null || second == null) return first == null && second == null
+        return first.equals(second, ignoreCase = true)
+    }
+    fun sessionBelongsToConfigured(issuedClientId: String?, configuredClientId: String?): Boolean =
+        issuedClientId == null || equivalent(issuedClientId, configuredClientId)
+    fun sessionValueIfConsistent(issuedClientId: String?, configuredClientId: String?, value: String?): String? =
+        value?.takeIf { it.isNotBlank() && sessionBelongsToConfigured(issuedClientId, configuredClientId) }
 }

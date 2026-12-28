@@ -207,7 +207,7 @@ private fun readLegacyXmlSafely(file: File): ByteArray {
  * It first checks the legacy XML file and its keysets without going through AndroidX/Tink, so a
  * missing or broken keyset is reported as confirmed corruption without opening the old container
  * (which could create or rewrite files). Only then does it reuse the existing legacy master key
- * and read the known keys of [AppPreferences.ALL_SECRET_KEYS] one by one; it never calls `getAll`
+ * and read the known keys of [AppPreferences.LEGACY_SECRET_KEYS] one by one; it never calls `getAll`
  * and never writes through the legacy API.
  *
  * The legacy master key alias is checked with a direct `getKey` call instead of a separate
@@ -248,7 +248,7 @@ internal class AndroidLegacySecretContainerReader @JvmOverloads constructor(
         }
         val entries = LinkedHashMap<String, SecretEntry>()
         try {
-            for (key in AppPreferences.ALL_SECRET_KEYS) {
+            for (key in AppPreferences.LEGACY_SECRET_KEYS) {
                 if (!prefs.contains(key)) continue
                 if (key in LONG_SECRET_KEYS) {
                     val value = prefs.getLong(key, 0L)

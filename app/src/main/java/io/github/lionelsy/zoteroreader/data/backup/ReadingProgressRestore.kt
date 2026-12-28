@@ -3,6 +3,11 @@ package io.github.lionelsy.zoteroreader.data.backup
 import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressAttachmentRow
 import io.github.lionelsy.zoteroreader.data.db.ReadingProgressItemRow
+import io.github.lionelsy.zoteroreader.domain.AccountSwitchCleanupReport
+import io.github.lionelsy.zoteroreader.domain.CleanupFailureReason
+import io.github.lionelsy.zoteroreader.domain.CleanupStepOutcome
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearReport
+import io.github.lionelsy.zoteroreader.domain.runCleanupStep
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -10,6 +15,7 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
 
 /**
  * The local library access the restore needs. Injected so the rules below run on the JVM with a
@@ -158,9 +164,7 @@ internal class ReadingProgressRestore(
      * Deletes the staged rows. Best effort only: the account check before every use is what keeps
      * a staging from being applied to another account.
      */
-    fun discardPending() {
-        deletePending()
-    }
+    fun discardPending(): CleanupStepOutcome = deletePending()
 
     private fun sameAccount(backupUserId: String?, currentUserId: String?): Boolean =
         sameReadingProgressAccount(backupUserId, currentUserId)
@@ -237,15 +241,22 @@ internal class ReadingProgressRestore(
         }
     }
 
-    private fun deletePending() {
-        deleteQuietly(pendingFile)
-        // A failed or interrupted write can leave the temporary file behind; it belongs to the
-        // staging being deleted and would otherwise linger with nobody to clean it up.
-        pendingFile.parentFile?.let { parent -> deleteQuietly(File(parent, "${pendingFile.name}.tmp")) }
+    private fun deletePending(): CleanupStepOutcome {
+        val main = deleteFileOutcome(pendingFile)
+        val temp = pendingFile.parentFile?.let { deleteFileOutcome(File(it, "${pendingFile.name}.tmp")) } ?: CleanupStepOutcome.AlreadyClean
+        return when {
+            main is CleanupStepOutcome.Failed -> main
+            temp is CleanupStepOutcome.Failed -> temp
+            main is CleanupStepOutcome.Completed || temp is CleanupStepOutcome.Completed -> CleanupStepOutcome.Completed
+            else -> CleanupStepOutcome.AlreadyClean
+        }
     }
-
-    private fun deleteQuietly(file: File) {
-        runCatching { if (file.exists()) file.delete() }
+    private fun deleteFileOutcome(file: File): CleanupStepOutcome = try {
+        if (!file.exists() && !Files.isSymbolicLink(file.toPath())) CleanupStepOutcome.AlreadyClean
+        else if (file.delete() || !file.exists()) CleanupStepOutcome.Completed
+        else CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED)
+    } catch (ce: CancellationException) { throw ce } catch (e: Error) { throw e } catch (_: Throwable) {
+        CleanupStepOutcome.Failed(CleanupFailureReason.IO_ERROR)
     }
 
     @Serializable
@@ -269,7 +280,7 @@ internal class ReadingProgressRestore(
 internal class ReadingProgressRestoreWiring(
     val restore: ReadingProgressRestore,
     val onSyncCompleted: suspend () -> Unit,
-    val onAccountSwitched: suspend () -> Unit
+    val onAccountSwitched: suspend () -> AccountSwitchCleanupReport
 )
 
 /**
@@ -281,7 +292,7 @@ internal fun readingProgressWiring(
     currentUserId: () -> String?,
     library: ReadingProgressStore,
     groups: ReadingProgressGroups,
-    clearPdfCache: suspend () -> Unit
+    clearPdfCache: suspend () -> PdfCacheClearReport
 ): ReadingProgressRestoreWiring {
     val restore = ReadingProgressRestore(
         pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME),
@@ -293,9 +304,10 @@ internal fun readingProgressWiring(
         restore = restore,
         onSyncCompleted = { restore.restorePendingAfterSync() },
         onAccountSwitched = {
-            clearPdfCache()
-            // The staging describes rows of the library that just went.
-            restore.discardPending()
+            val pdf = runCleanupStep { clearPdfCache().toCleanupStepOutcome() }
+            // The staging describes rows of the library that just went; attempt it even after PDF failure.
+            val staged = runCleanupStep { restore.discardPending() }
+            AccountSwitchCleanupReport(pdfCache = pdf, stagedProgress = staged)
         }
     )
 }

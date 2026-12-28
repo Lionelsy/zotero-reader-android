@@ -30,12 +30,17 @@ import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.CredentialResilienceBridge
 import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
+import io.github.lionelsy.zoteroreader.domain.AccountSwitchCleanupReport
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.CleanupFailureReason
+import io.github.lionelsy.zoteroreader.domain.CleanupStep
+import io.github.lionelsy.zoteroreader.domain.CleanupStepOutcome
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
 import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.domain.OAuthCallbackRejection
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearReport
 import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeySaveOutcome
@@ -568,10 +573,10 @@ class AccountSwitchWiringContractTest {
             mainDispatcher = mainDispatcher,
             resetSelectionAndReaderSession = { dropEvents += "reset" },
             clearLibraryRows = { dropEvents += "clear-rows" },
-            discardStagedProgress = { dropEvents += "discard-pending" },
+            discardStagedProgress = { dropEvents += "discard-pending"; CleanupStepOutcome.Completed },
             clearParseFailureCounts = { dropEvents += "clear-parse-failures" },
             clearPendingFullRefetch = { dropEvents += "clear-full-refetch" },
-            clearPdfCache = { dropEvents += "clear-pdf-cache" }
+            clearPdfCache = { dropEvents += "clear-pdf-cache"; PdfCacheClearReport() }
         )
         assertEquals(
             listOf(
@@ -747,7 +752,7 @@ class AccountSwitchWiringContractTest {
                     pinned = newPinned
                 }
             ),
-            clearPdfCache = { events += "clear-pdf-cache" }
+            clearPdfCache = { events += "clear-pdf-cache"; PdfCacheClearReport() }
         )
         val pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME)
         val progress = ReadingProgressConfigBackup(
@@ -1323,5 +1328,161 @@ class AccountSwitchWiringContractTest {
                 strings = strings
             )
         )
+    }
+
+    @Test
+    fun accountSwitch_pdfCleanupFailure_stillDiscardsStagedProgress_andReportsIndependentSteps() = runBlocking {
+        val filesDir = tempFolder.newFolder()
+        val store = FakeProgressStore()
+        val events = mutableListOf<String>()
+        val wiring = readingProgressWiring(
+            filesDir = filesDir,
+            currentUserId = { "111" },
+            library = store,
+            groups = ReadingProgressGroups(
+                collapsed = { emptySet() },
+                pinned = { emptySet() },
+                save = { _, _ -> }
+            ),
+            clearPdfCache = {
+                events += "clear-pdf-cache"
+                throw IOException("cache unavailable")
+            }
+        )
+        val pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME)
+        val unmatchedProgress = ReadingProgressConfigBackup(
+            items = listOf(ReadingProgressItem(k = "ITEM_C", r = true, t = 3_000L))
+        )
+        wiring.restore.restore(unmatchedProgress, backupUserId = "111")
+
+        val report = wiring.onAccountSwitched()
+
+        assertEquals(listOf("clear-pdf-cache"), events)
+        assertFalse("the switch must drop the staged progress even when the PDF cleanup fails", pendingFile.exists())
+        assertEquals(CleanupStepOutcome.Failed(CleanupFailureReason.UNKNOWN), report.pdfCache)
+        assertEquals(CleanupStepOutcome.Completed, report.stagedProgress)
+        assertFalse(report.isComplete)
+    }
+
+    @Test
+    fun accountSwitch_stagedCleanupFailure_isReportedIndependentlyOfPdf() = runBlocking {
+        val filesDir = tempFolder.newFolder()
+        val store = FakeProgressStore()
+        val events = mutableListOf<String>()
+        var pdfCalls = 0
+        val wiring = readingProgressWiring(
+            filesDir = filesDir,
+            currentUserId = { "111" },
+            library = store,
+            groups = ReadingProgressGroups(
+                collapsed = { emptySet() },
+                pinned = { emptySet() },
+                save = { _, _ -> }
+            ),
+            clearPdfCache = {
+                pdfCalls++
+                events += "clear-pdf-cache"
+                PdfCacheClearReport()
+            }
+        )
+        val pendingFile = File(filesDir, ReadingProgressRestore.PENDING_FILE_NAME)
+        val unmatchedProgress = ReadingProgressConfigBackup(
+            items = listOf(ReadingProgressItem(k = "ITEM_C", r = true, t = 3_000L))
+        )
+        wiring.restore.restore(unmatchedProgress, backupUserId = "111")
+        pendingFile.delete()
+        pendingFile.mkdirs()
+        File(pendingFile, "busy").writeText("x")
+
+        val first = wiring.onAccountSwitched()
+
+        assertEquals(listOf("clear-pdf-cache"), events)
+        assertEquals(CleanupStepOutcome.Completed, first.pdfCache)
+        assertEquals(CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED), first.stagedProgress)
+        assertFalse(first.isComplete)
+        assertTrue("the un-deletable staging must remain", pendingFile.exists())
+
+        File(pendingFile, "busy").delete()
+        val second = wiring.onAccountSwitched()
+
+        assertEquals(2, pdfCalls)
+        assertEquals(CleanupStepOutcome.Completed, second.pdfCache)
+        assertEquals(CleanupStepOutcome.Completed, second.stagedProgress)
+        assertTrue(second.isComplete)
+        assertFalse("the retry must drop the staging", pendingFile.exists())
+    }
+
+    @Test
+    fun dropPreviousAccountLocalDataForImport_reportsPartialCleanupWithoutSkippingOtherSteps() = runBlocking {
+        val dropEvents = mutableListOf<String>()
+        val mainDispatcher = RecordingDispatcher(dropEvents, "main-dispatch")
+        val report = dropPreviousAccountLocalDataForImport(
+            mainDispatcher = mainDispatcher,
+            resetSelectionAndReaderSession = { dropEvents += "reset" },
+            clearLibraryRows = { dropEvents += "clear-rows" },
+            discardStagedProgress = {
+                dropEvents += "discard-pending"
+                CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED)
+            },
+            clearParseFailureCounts = { dropEvents += "clear-parse-failures" },
+            clearPendingFullRefetch = { dropEvents += "clear-full-refetch" },
+            clearPdfCache = {
+                dropEvents += "clear-pdf-cache"
+                PdfCacheClearReport(failedDeletionCount = 1)
+            }
+        )
+
+        assertEquals(
+            listOf(
+                "main-dispatch",
+                "reset",
+                "clear-rows",
+                "discard-pending",
+                "clear-parse-failures",
+                "clear-full-refetch",
+                "clear-pdf-cache"
+            ),
+            dropEvents
+        )
+        assertEquals(CleanupStepOutcome.Completed, report.libraryRows)
+        assertEquals(CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED), report.pdfCache)
+        assertEquals(CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED), report.stagedProgress)
+        assertFalse(report.isComplete)
+        assertEquals(listOf(CleanupStep.PDF_CACHE, CleanupStep.STAGED_PROGRESS), report.failedSteps())
+    }
+
+    @Test
+    fun importCleanupIncompleteMessage_listsOnlyFailedSteps_withoutPaths() {
+        val report = AccountSwitchCleanupReport(
+            libraryRows = CleanupStepOutcome.Completed,
+            pdfCache = CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED),
+            stagedProgress = CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED)
+        )
+        val pdfLabel = strings[R.string.viewmodel_clear_step_clear_pdf_cache]
+        val stagedLabel = strings[R.string.viewmodel_clear_step_discard_staged_progress]
+
+        val message = importCleanupIncompleteMessage(report, strings)
+
+        assertEquals(
+            strings.format(
+                R.string.settings_backup_import_cleanup_incomplete,
+                listOf(pdfLabel, stagedLabel).joinToString(strings[R.string.viewmodel_clear_problem_separator])
+            ),
+            message
+        )
+        val onlyPdfFailed = AccountSwitchCleanupReport(
+            libraryRows = CleanupStepOutcome.Completed,
+            pdfCache = CleanupStepOutcome.Failed(CleanupFailureReason.DELETE_FAILED),
+            stagedProgress = CleanupStepOutcome.Completed
+        )
+        val onlyPdfMessage = importCleanupIncompleteMessage(onlyPdfFailed, strings)
+        assertFalse(
+            "a report with only the PDF step failed must not name the staged progress step",
+            onlyPdfMessage.contains(stagedLabel)
+        )
+        assertFalse(message.contains("/"))
+        assertFalse(message.contains("dropEvents"))
+        assertFalse(message.contains("main-dispatch"))
+        assertFalse(message.contains("cache unavailable"))
     }
 }

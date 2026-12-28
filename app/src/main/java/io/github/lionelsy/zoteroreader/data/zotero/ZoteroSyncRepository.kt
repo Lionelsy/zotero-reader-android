@@ -6,7 +6,11 @@ import io.github.lionelsy.zoteroreader.data.db.CollectionEntity
 import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.prefs.ZoteroIdentityCommitOutcome
+import io.github.lionelsy.zoteroreader.domain.AccountSwitchCleanupReport
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.CleanupFailureReason
+import io.github.lionelsy.zoteroreader.domain.CleanupStepOutcome
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.domain.SyncStage
 import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
@@ -197,7 +201,7 @@ class ZoteroSyncRepository internal constructor(
     baseUrl: String = ZoteroApiConstants.DEFAULT_BASE_URL,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val onAccountSwitched: (suspend () -> Unit)? = null,
+    private val onAccountSwitched: (suspend () -> AccountSwitchCleanupReport)? = null,
     private val onInvalidateCachedFiles: (suspend (List<String>) -> Unit)? = null,
     private val onAfterLibraryCleared: (suspend () -> Unit)? = null,
     /**
@@ -224,7 +228,7 @@ class ZoteroSyncRepository internal constructor(
         prefs: AppPreferences,
         okHttpClient: OkHttpClient = OkHttpClient(),
         baseUrl: String = ZoteroApiConstants.DEFAULT_BASE_URL,
-        onAccountSwitched: (suspend () -> Unit)? = null,
+        onAccountSwitched: (suspend () -> AccountSwitchCleanupReport)? = null,
         onInvalidateCachedFiles: (suspend (List<String>) -> Unit)? = null,
         onSyncCompleted: (suspend () -> Unit)? = null,
         strings: AppStrings
@@ -418,6 +422,8 @@ class ZoteroSyncRepository internal constructor(
                         )
                     }
                 } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Error) {
                     throw e
                 } catch (e: Throwable) {
                     // No raw cause: the message is all the caller may show, and it already says
@@ -2043,42 +2049,63 @@ class ZoteroSyncRepository internal constructor(
      * A failure is rethrown as a [ZoteroSyncException] whose message states what the failed
      * attempt left behind: either nothing was changed, or the previous account's local data was
      * already cleared and the Key was not stored.
+     *
+     * The Key and the identity are committed as one unit: the Key, userId, username and read-only
+     * flag are written in one durable commit, a failure restores the previous pair, and a
+     * quarantined store reports the storage-lost message instead.
      */
     private suspend fun persistKeyInfo(keyInfo: ZoteroKeyInfo): Boolean {
         val switchedAccount = ZoteroAccountSwitchPolicy.isAccountSwitch(prefs.zoteroUserId, keyInfo.userId)
-        // Set as soon as the previous account's rows are gone: a later failure must not claim
-        // they are still there.
         var previousAccountCleared = false
         try {
             if (switchedAccount) {
-                // One Room transaction: when this throws, every row of the previous account is
-                // still there and nothing has been written yet.
                 libraryDao.clearAllLibraryData()
                 previousAccountCleared = true
-                prefs.parseFailureCounts = emptyMap()
-                prefs.parseFailureAppliedThroughVersion = 0L
-                // The sync state row is gone, and with it the error this record described.
+                prefs.parseFailureCounts = emptyMap(); prefs.parseFailureAppliedThroughVersion = 0L
                 prefs.lastSyncFailureWasFullRefetch = false
-                runCatching { onAfterLibraryCleared?.invoke() }
-                runCatching { onAccountSwitched?.invoke() }
+                try { onAfterLibraryCleared?.invoke() } catch (ce: CancellationException) { throw ce }
+                catch (e: Error) { throw e } catch (t: Throwable) {
+                    SafeCrashRecorder.recordNonFatal("zotero_account_switch_after_clear", t)
+                }
+                val cleanupReport = (try {
+                    onAccountSwitched?.invoke() ?: AccountSwitchCleanupReport()
+                } catch (ce: CancellationException) { throw ce } catch (e: Error) { throw e } catch (_: Throwable) {
+                    AccountSwitchCleanupReport(
+                        pdfCache = CleanupStepOutcome.Failed(CleanupFailureReason.UNKNOWN),
+                        stagedProgress = CleanupStepOutcome.Failed(CleanupFailureReason.UNKNOWN)
+                    )
+                }).copy(libraryRows = CleanupStepOutcome.Completed)
+                currentCoroutineContext().ensureActive()
+                if (!cleanupReport.isComplete) {
+                    throw ZoteroSyncException(
+                        ZoteroAccountSwitchCopy.keySaveFailedCleanupIncomplete(cleanupReport, strings)
+                    )
+                }
             }
-            // A clear-all that cancelled this save while the transaction ran is about to wipe
-            // the credentials: do not write the Key back after its generation. This also re-raises
-            // a cancellation that one of the `runCatching` calls above may have swallowed.
             currentCoroutineContext().ensureActive()
-            prefs.zoteroApiKey = keyInfo.key
-            prefs.zoteroUserId = keyInfo.userId
-            prefs.zoteroUsername = keyInfo.username
-            prefs.zoteroReadOnlyVerified = keyInfo.readOnlyVerified
-        } catch (e: CancellationException) {
-            throw e
+            val outcome = prefs.commitZoteroIdentity(
+                apiKey = keyInfo.key,
+                userId = keyInfo.userId,
+                username = keyInfo.username,
+                readOnlyVerified = keyInfo.readOnlyVerified
+            )
+            when (outcome) {
+                ZoteroIdentityCommitOutcome.RECOVERY_REQUIRED ->
+                    throw ZoteroSyncException(strings[R.string.data_zotero_identity_save_failed_storage_lost])
+                ZoteroIdentityCommitOutcome.NOT_COMMITTED ->
+                    throw ZoteroSyncException(
+                        if (previousAccountCleared) ZoteroAccountSwitchCopy.keySaveFailedAfterClear(strings)
+                        else strings[R.string.data_zotero_account_switch_key_save_failed_nothing_changed]
+                    )
+                ZoteroIdentityCommitOutcome.COMMITTED -> Unit
+            }
+        } catch (e: CancellationException) { throw e
+        } catch (e: ZoteroSyncException) { throw e
+        } catch (e: Error) { throw e
         } catch (e: Throwable) {
             throw ZoteroSyncException(
-                if (previousAccountCleared) {
-                    ZoteroAccountSwitchCopy.keySaveFailedAfterClear(strings)
-                } else {
-                    strings[R.string.data_zotero_account_switch_key_save_failed_nothing_changed]
-                }
+                if (previousAccountCleared) ZoteroAccountSwitchCopy.keySaveFailedAfterClear(strings)
+                else strings[R.string.data_zotero_account_switch_key_save_failed_nothing_changed]
             )
         }
         return switchedAccount
