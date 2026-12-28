@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveClientIdBinding
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
@@ -15,9 +16,13 @@ import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+/** Degraded-store guard: attempts for one consistent OneDrive session snapshot before failing closed. */
+private const val ONE_DRIVE_SNAPSHOT_ATTEMPTS = 3
 
 /**
  * Observed Microsoft Graph OAuth scope posture for the active OneDrive token.
@@ -68,7 +73,10 @@ internal data class ImportCredentialSnapshot(
     val oneDriveAccountEmail: String?, val oneDriveAccountDisplayName: String?,
     val oneDriveClientId: String?, val oneDriveBasePath: String, val oneDriveScopeStatus: OneDriveScopeStatus,
     val cacheLimitBytes: Long, val showAutoTags: Boolean, val pdfNightInvert: Boolean,
-    val pdfPaperTint: PdfPaperTint?, val pdfKeepScreenOn: Boolean, val pdfSmartFitEnabled: Boolean
+    val pdfPaperTint: PdfPaperTint?, val pdfKeepScreenOn: Boolean, val pdfSmartFitEnabled: Boolean,
+    val oneDriveIssuedClientId: String? = null, val oneDriveSessionCommitId: String? = null,
+    val oneDriveSessionScopePresent: Boolean = false, val oneDriveSessionCommitPending: String? = null,
+    val zoteroIdentityApplyPending: String? = null, val oneDriveSessionApplyPending: String? = null
 )
 
 data class AppSettingsSnapshot(
@@ -130,7 +138,8 @@ data class OneDriveStartupSeed(
     /** False when the batch read was incomplete (transient failure or failed pending replay):
      *  missing keys were filled with defaults. Consumers must treat every field as untrusted
      *  and must not cache the seed; default true keeps legacy/test construction compatible. */
-    val complete: Boolean = true
+    val complete: Boolean = true,
+    val oneDriveScopeStatus: OneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED
 )
 
 /**
@@ -147,7 +156,10 @@ internal data class SecretSnapshotSummary(
     val oneDriveAccountEmail: String?,
     val oneDriveAccountDisplayName: String?,
     val isHardwareBackedKeystore: Boolean,
-    val isStrongBoxBackedKeystore: Boolean
+    val isStrongBoxBackedKeystore: Boolean,
+    val oneDriveScopeStatus: OneDriveScopeStatus = OneDriveScopeStatus.UNVERIFIED,
+    val oneDriveSessionQuarantined: Boolean = false,
+    val zoteroIdentityMasked: Boolean = false
 )
 
 /**
@@ -332,6 +344,41 @@ interface SecretStore {
     fun removeKeys(vararg keys: String)
 
     /**
+     * True when [writeBatch] applies every mutation as one durable commit. Stores that cannot do
+     * that keep the default false and run the batch mutation by mutation.
+     */
+    val supportsAtomicBatchWrites: Boolean get() = false
+
+    /**
+     * Applies every mutation of [batch] in order and reports how far it got. The default runs the
+     * mutations one by one (`null` values and [SecretMutation.Remove] delete the key), answers
+     * [SecretBatchCommitOutcome.PERSISTED] only when all succeeded, and turns any storage
+     * exception into [SecretBatchCommitOutcome.PARTIAL_UNKNOWN] instead of throwing.
+     */
+    fun writeBatch(batch: SecretWriteBatch): SecretBatchCommitOutcome {
+        return try {
+            batch.mutations.forEach { mutation ->
+                when (mutation) {
+                    is SecretMutation.PutString -> if (mutation.value == null) {
+                        removeKeys(mutation.key)
+                    } else {
+                        putString(mutation.key, mutation.value)
+                    }
+                    is SecretMutation.PutLong -> if (mutation.value == null) {
+                        removeKeys(mutation.key)
+                    } else {
+                        putLong(mutation.key, mutation.value)
+                    }
+                    is SecretMutation.Remove -> removeKeys(mutation.key)
+                }
+            }
+            SecretBatchCommitOutcome.PERSISTED
+        } catch (e: Exception) {
+            SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+        }
+    }
+
+    /**
      * Deletes a credential the user asked to get rid of; today that is only signing out of
      * OneDrive from Settings. It differs from [removeKeys] in two ways. The removal is written
      * through before returning, not queued. And it is not left in this process alone: a removal the
@@ -426,6 +473,7 @@ class InMemorySecretStore(
     override val strings: AppStrings
 ) : SecretStore, BatchSecretReader {
     override val isHardwareBackedPersistent: Boolean = false
+    override val supportsAtomicBatchWrites: Boolean = true
     override val isInsideSecureHardware: Boolean = false
     override val isStrongBoxBacked: Boolean = false
     private val values = ConcurrentHashMap<String, String>()
@@ -448,6 +496,32 @@ class InMemorySecretStore(
             values.remove(it)
             longs.remove(it)
         }
+    }
+
+    override fun writeBatch(batch: SecretWriteBatch): SecretBatchCommitOutcome {
+        synchronized(this) {
+            batch.mutations.forEach { mutation ->
+                when (mutation) {
+                    is SecretMutation.PutString -> if (mutation.value == null) {
+                        values.remove(mutation.key)
+                        longs.remove(mutation.key)
+                    } else {
+                        values[mutation.key] = mutation.value
+                    }
+                    is SecretMutation.PutLong -> if (mutation.value == null) {
+                        values.remove(mutation.key)
+                        longs.remove(mutation.key)
+                    } else {
+                        longs[mutation.key] = mutation.value
+                    }
+                    is SecretMutation.Remove -> {
+                        values.remove(mutation.key)
+                        longs.remove(mutation.key)
+                    }
+                }
+            }
+        }
+        return SecretBatchCommitOutcome.PERSISTED
     }
 
     override fun readBatch(request: SecretBatchRequest): SecretBatchResult {
@@ -651,6 +725,8 @@ internal class ResilientSecretStore(
     override val isHardwareBackedPersistent: Boolean
         get() = !fallbackActive && delegate.isHardwareBackedPersistent
 
+    override val supportsAtomicBatchWrites: Boolean = true
+
     override val isInsideSecureHardware: Boolean
         get() = !fallbackActive && delegate.isInsideSecureHardware
 
@@ -735,6 +811,133 @@ internal class ResilientSecretStore(
         replayPending()
     }
 
+    override fun writeBatch(batch: SecretWriteBatch): SecretBatchCommitOutcome = synchronized(lock) {
+        val wasFallback = fallbackActive
+        val replayFailed = replayPending() != null
+        if (wasFallback) {
+            memoryFallback.writeBatch(batch)
+            return SecretBatchCommitOutcome.APPLIED_VOLATILE_ONLY
+        }
+        if (fallbackActive) return SecretBatchCommitOutcome.STORAGE_DEGRADED
+        if (pending.isNotEmpty() || replayFailed) return SecretBatchCommitOutcome.NOT_PERSISTED
+        val outcome = if (delegate.supportsAtomicBatchWrites) {
+            runAtomicBatch(batch)
+        } else {
+            runNonAtomicBatch(batch)
+        }
+        if (outcome == SecretBatchCommitOutcome.PERSISTED && !delegate.isHardwareBackedPersistent) {
+            SecretBatchCommitOutcome.APPLIED_VOLATILE_ONLY
+        } else {
+            outcome
+        }
+    }
+
+    private fun runAtomicBatch(batch: SecretWriteBatch): SecretBatchCommitOutcome {
+        var failure: Exception
+        try {
+            val outcome = delegate.writeBatch(batch)
+            if (outcome == SecretBatchCommitOutcome.PERSISTED && pending.isEmpty()) transientError = null
+            return outcome
+        } catch (e: Exception) {
+            failure = e
+        }
+        if (SecretFailureClassifier.classify(failure) == SecretFailureKind.POSSIBLY_TRANSIENT) {
+            try {
+                val outcome = delegate.writeBatch(batch)
+                if (outcome == SecretBatchCommitOutcome.PERSISTED && pending.isEmpty()) transientError = null
+                return outcome
+            } catch (e: Exception) {
+                failure = e
+            }
+        }
+        return if (SecretFailureClassifier.classify(failure) == SecretFailureKind.CONFIRMED_CORRUPT) {
+            degradeToMemory(failure)
+            SecretBatchCommitOutcome.STORAGE_DEGRADED
+        } else {
+            noteTransientFailure(failure)
+            SecretBatchCommitOutcome.NOT_PERSISTED
+        }
+    }
+
+    private data class BatchSnapshot(
+        val key: String,
+        val oldString: String?,
+        val oldLong: Long
+    )
+
+    private fun runNonAtomicBatch(batch: SecretWriteBatch): SecretBatchCommitOutcome {
+        val snapshots = LinkedHashMap<String, BatchSnapshot>()
+        try {
+            batch.mutations.forEach { mutation ->
+                val key = when (mutation) {
+                    is SecretMutation.PutString -> mutation.key
+                    is SecretMutation.PutLong -> mutation.key
+                    is SecretMutation.Remove -> mutation.key
+                }
+                if (key !in snapshots) {
+                    val oldString = delegate.getString(key)
+                    val oldLong = delegate.getLong(key, ABSENT_LONG)
+                    if (oldString != null && oldLong != ABSENT_LONG) {
+                        return SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+                    }
+                    snapshots[key] = BatchSnapshot(key, oldString, oldLong)
+                }
+            }
+        } catch (e: Exception) {
+            return if (SecretFailureClassifier.classify(e) == SecretFailureKind.CONFIRMED_CORRUPT) {
+                degradeToMemory(e)
+                SecretBatchCommitOutcome.STORAGE_DEGRADED
+            } else {
+                noteTransientFailure(e)
+                SecretBatchCommitOutcome.NOT_PERSISTED
+            }
+        }
+        val applied = ArrayList<BatchSnapshot>(batch.mutations.size)
+        try {
+            batch.mutations.forEach { mutation ->
+                when (mutation) {
+                    is SecretMutation.PutString -> if (mutation.value == null) {
+                        delegate.removeKeys(mutation.key)
+                    } else {
+                        delegate.putString(mutation.key, mutation.value)
+                    }
+                    is SecretMutation.PutLong -> if (mutation.value == null) {
+                        delegate.removeKeys(mutation.key)
+                    } else {
+                        delegate.putLong(mutation.key, mutation.value)
+                    }
+                    is SecretMutation.Remove -> delegate.removeKeys(mutation.key)
+                }
+                val appliedKey = when (mutation) {
+                    is SecretMutation.PutString -> mutation.key
+                    is SecretMutation.PutLong -> mutation.key
+                    is SecretMutation.Remove -> mutation.key
+                }
+                applied += snapshots.getValue(appliedKey)
+            }
+        } catch (e: Exception) {
+            if (SecretFailureClassifier.classify(e) == SecretFailureKind.CONFIRMED_CORRUPT) {
+                degradeToMemory(e)
+                return SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            noteTransientFailure(e)
+            return try {
+                applied.asReversed().forEach { snapshot ->
+                    when {
+                        snapshot.oldString != null -> delegate.putString(snapshot.key, snapshot.oldString)
+                        snapshot.oldLong != ABSENT_LONG -> delegate.putLong(snapshot.key, snapshot.oldLong)
+                        else -> delegate.removeKeys(snapshot.key)
+                    }
+                }
+                SecretBatchCommitOutcome.NOT_PERSISTED
+            } catch (_: Exception) {
+                SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+            }
+        }
+        if (pending.isEmpty()) transientError = null
+        return SecretBatchCommitOutcome.PERSISTED
+    }
+
     /** True while at least one write or removal is parked waiting for the disk to recover. */
     internal val hasParkedWrites: Boolean
         get() = parkedWriteCount > 0
@@ -742,6 +945,10 @@ internal class ResilientSecretStore(
     /** True once the store gave up on the disk for this process (runtime downgrade). */
     internal val hasDegradedFallback: Boolean
         get() = fallbackActive
+
+    /** True while the disk store is failing transiently; cleared once every parked op was replayed. */
+    internal val hasRecordedTransientFailure: Boolean
+        get() = transientError != null
 
     /** False only when a complete clear-all cannot touch the active new container on this launch. */
     internal val isActiveContainerCoveredByClearAll: Boolean
@@ -1358,6 +1565,7 @@ internal class ResilientSecretStore(
 
     companion object {
         private const val TAG = "ResilientSecretStore"
+        private const val ABSENT_LONG = Long.MIN_VALUE
     }
 }
 
@@ -1379,6 +1587,17 @@ interface GeneralPrefsStore {
     fun putBooleanDurable(key: String, value: Boolean): Boolean {
         putBoolean(key, value)
         return true
+    }
+
+    fun putLongDurable(key: String, value: Long): Boolean { putLong(key, value); return true }
+
+    fun writeDurably(write: GeneralPrefsWrite): Boolean {
+        return try {
+            write.strings.forEach { (k, v) -> if (v == null) removeKeys(k) else putString(k, v) }
+            write.booleans.forEach { (k, v) -> if (v == null) removeKeys(k) else putBoolean(k, v) }
+            write.longs.forEach { (k, v) -> if (v == null) removeKeys(k) else putLong(k, v) }
+            true
+        } catch (e: Exception) { false }
     }
 
     fun removeKeys(vararg keys: String)
@@ -1447,6 +1666,16 @@ private class SharedPrefsGeneralStore(
     // and the one thing this value exists for is to be read by the next process.
     override fun putBooleanDurable(key: String, value: Boolean): Boolean =
         prefs.edit().putBoolean(key, value).commit()
+
+    override fun putLongDurable(key: String, value: Long): Boolean = prefs.edit().putLong(key, value).commit()
+
+    override fun writeDurably(write: GeneralPrefsWrite): Boolean {
+        val editor = prefs.edit()
+        write.strings.forEach { (k, v) -> if (v == null) editor.remove(k) else editor.putString(k, v) }
+        write.booleans.forEach { (k, v) -> if (v == null) editor.remove(k) else editor.putBoolean(k, v) }
+        write.longs.forEach { (k, v) -> if (v == null) editor.remove(k) else editor.putLong(k, v) }
+        return editor.commit()
+    }
 
     override fun removeKeys(vararg keys: String) {
         val editor = prefs.edit()
@@ -1570,12 +1799,34 @@ class AppPreferences internal constructor(
     /** Serialises recording, arming and withdrawing the import wipe marker and its flags. */
     private val pendingImportRollbackWipeLock = Any()
 
+    @Volatile
+    private var oneDriveSessionQuarantinedFlag: Boolean = false
+
+    @Volatile
+    private var zoteroIdentityRecoveryRequiredFlag: Boolean = false
+
+    @Volatile
+    private var zoteroIdentityCommitInProgressFlag: Boolean = false
+
+    /** True while saved OneDrive session evidence could not be reconciled and awaits a fresh PERSISTED commit. */
+    internal val oneDriveSessionQuarantined: Boolean
+        get() = oneDriveSessionQuarantinedFlag
+
+    /** True while a failed Zotero identity commit or unresolved import left evidence to reconcile. */
+    internal val zoteroIdentityRecoveryRequired: Boolean
+        get() = zoteroIdentityRecoveryRequiredFlag
+
+    /** True between the durable intent write and the end of a [commitZoteroIdentity] call. */
+    private val zoteroIdentityCommitInProgress: Boolean
+        get() = zoteroIdentityCommitInProgressFlag
+
     init {
         // One-time migration: account email/display name are PII and must not stay in plaintext
         // SharedPreferences. Runs before `_settingsFlow` is first read, so the snapshot already
         // sees the encrypted copies.
         migrateLegacyAccountEmail()
         migrateLegacyAccountDisplayName()
+        synchronized(secretStateLock) { reconcileStartupCommitsLocked() }
     }
 
     private data class InitialSecretRead(
@@ -1585,8 +1836,9 @@ class AppPreferences internal constructor(
     )
 
     private val initialSecretRead: InitialSecretRead = synchronized(secretStateLock) {
-        val revision = secretRevisionCounter.get()
         val read = readSnapshotBatchLocked()
+        reconcileLegacyScopeMigrationLocked(read)
+        val revision = secretRevisionCounter.get()
         InitialSecretRead(
             seed = buildOneDriveStartupSeed(revision, read.result, read.complete),
             summary = buildSecretSnapshotSummary(revision, read.result),
@@ -1711,7 +1963,7 @@ class AppPreferences internal constructor(
      */
     internal val hasParkedOneDriveSessionWrites: Boolean
         get() = (activeSecretStore as? ResilientSecretStore)
-            ?.hasParkedWritesAmong(ONEDRIVE_SESSION_SECRET_KEYS) ?: false
+            ?.hasParkedWritesAmong(ONEDRIVE_SESSION_GUARD_KEYS) ?: false
 
     /**
      * Write-time predicate: lock-free and safe on the main thread, built from volatile fields only.
@@ -1899,22 +2151,59 @@ class AppPreferences internal constructor(
         val store = activeSecretStore
         val resilient = store as? ResilientSecretStore
         val read = resilient?.readBatchForSnapshot(IMPORT_CREDENTIAL_SNAPSHOT_BATCH)
-        val complete: Boolean
+        val baseComplete: Boolean
         val stringValue: (String) -> String?
         val longValue: (String) -> Long
         if (read != null) {
             val values = read.result.values
-            complete = read.complete && canPersistCredentials
+            baseComplete = read.complete && canPersistCredentials
             stringValue = { key -> (values[key] as? SecretBatchValue.Text)?.value }
             longValue = { key -> (values[key] as? SecretBatchValue.Number)?.value ?: 0L }
         } else {
-            complete = true
-            stringValue = { key -> store.getString(key) }
-            longValue = { key -> store.getLong(key, 0L) }
+            baseComplete = true
+            stringValue = { key -> runCatching { store.getString(key) }.getOrNull() }
+            longValue = { key -> runCatching { store.getLong(key, 0L) }.getOrDefault(0L) }
+        }
+        val quarantined = oneDriveSessionQuarantined
+        val degraded = hasDegradedSecretFallback
+        val issued = readGeneralControl(KEY_ONEDRIVE_ISSUED_CLIENT_ID)
+        val marker = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
+        val odApply = readGeneralControl(KEY_ONEDRIVE_SESSION_APPLY_PENDING)
+        val pending = readZoteroPendingSnapshot()
+        val zApply = readGeneralControl(KEY_ZOTERO_IDENTITY_APPLY_PENDING)
+        val activeId = readGeneralControl(KEY_ZOTERO_IDENTITY_COMMIT_ID)
+        val zApiKey = stringValue(SECRET_ZOTERO_API_KEY)
+        val zCommitId = stringValue(SECRET_ZOTERO_IDENTITY_COMMIT_ID)
+        val zoteroMetaOk = activeId.ok && (
+            (activeId.value == null && zCommitId == null) ||
+                (activeId.value != null && activeId.value == zCommitId && !zApiKey.isNullOrBlank())
+            )
+        val complete = baseComplete &&
+            secretReadHealth() == SecretReadHealth.HEALTHY &&
+            initFailure == null &&
+            !pendingImportRollbackWipe &&
+            !degraded &&
+            !hasParkedSecretWrites &&
+            !quarantined &&
+            !zoteroIdentityRecoveryRequired &&
+            !zoteroIdentityCommitInProgress &&
+            issued.ok &&
+            marker.ok && marker.value == null &&
+            odApply.ok && odApply.value == null &&
+            zApply.ok && zApply.value == null &&
+            pending.ok && !pending.present &&
+            zoteroMetaOk
+        val scopeRaw = stringValue(SECRET_ONEDRIVE_SCOPE_STATUS)
+        val commitIdRaw = stringValue(SECRET_ONEDRIVE_SESSION_COMMIT_ID)
+        val legacyScope = runCatching { generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS) }.getOrNull()
+        val scope = when {
+            quarantined || degraded -> OneDriveScopeStatus.UNVERIFIED
+            scopeRaw != null -> OneDriveScopeStatus.fromPersisted(scopeRaw)
+            else -> OneDriveScopeStatus.fromPersisted(legacyScope)
         }
         return ImportCredentialSnapshot(
             complete = complete,
-            zoteroApiKey = stringValue(SECRET_ZOTERO_API_KEY),
+            zoteroApiKey = zApiKey,
             zoteroUserId = zoteroUserId,
             zoteroUsername = zoteroUsername,
             zoteroReadOnlyVerified = zoteroReadOnlyVerified,
@@ -1925,13 +2214,19 @@ class AppPreferences internal constructor(
             oneDriveAccountDisplayName = stringValue(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME),
             oneDriveClientId = oneDriveClientId,
             oneDriveBasePath = oneDriveBasePath,
-            oneDriveScopeStatus = oneDriveScopeStatus,
+            oneDriveScopeStatus = scope,
             cacheLimitBytes = cacheLimitBytes,
             showAutoTags = showAutoTags,
             pdfNightInvert = pdfNightInvert,
             pdfPaperTint = pdfPaperTint,
             pdfKeepScreenOn = pdfKeepScreenOn,
-            pdfSmartFitEnabled = pdfSmartFitEnabled
+            pdfSmartFitEnabled = pdfSmartFitEnabled,
+            oneDriveIssuedClientId = if (quarantined) null else OneDriveClientIdBinding.normalize(issued.value),
+            oneDriveSessionCommitId = if (quarantined) null else commitIdRaw,
+            oneDriveSessionScopePresent = scopeRaw != null,
+            oneDriveSessionCommitPending = if (marker.ok) marker.value else null,
+            zoteroIdentityApplyPending = if (zApply.ok) zApply.value else null,
+            oneDriveSessionApplyPending = if (odApply.ok) odApply.value else null
         )
     }
 
@@ -1954,7 +2249,11 @@ class AppPreferences internal constructor(
     // -------------------------------------------------------------------------
 
     var zoteroApiKey: String?
-        get() = activeSecretStore.getString(SECRET_ZOTERO_API_KEY)
+        get() = if (zoteroIdentityCommitInProgress || zoteroIdentityRecoveryRequired) {
+            null
+        } else {
+            activeSecretStore.getString(SECRET_ZOTERO_API_KEY)
+        }
         set(value) {
             mutateSecrets {
                 activeSecretStore.putString(SECRET_ZOTERO_API_KEY, value?.trim()?.ifEmpty { null })
@@ -1963,21 +2262,21 @@ class AppPreferences internal constructor(
         }
 
     var oneDriveAccessToken: String?
-        get() = activeSecretStore.getString(SECRET_ONEDRIVE_ACCESS_TOKEN)
+        get() = if (oneDriveSessionQuarantined) null else activeSecretStore.getString(SECRET_ONEDRIVE_ACCESS_TOKEN)
         set(value) {
             mutateSecrets { activeSecretStore.putString(SECRET_ONEDRIVE_ACCESS_TOKEN, value?.ifBlank { null }) }
             emitSnapshot()
         }
 
     var oneDriveRefreshToken: String?
-        get() = activeSecretStore.getString(SECRET_ONEDRIVE_REFRESH_TOKEN)
+        get() = if (oneDriveSessionQuarantined) null else activeSecretStore.getString(SECRET_ONEDRIVE_REFRESH_TOKEN)
         set(value) {
             mutateSecrets { activeSecretStore.putString(SECRET_ONEDRIVE_REFRESH_TOKEN, value?.ifBlank { null }) }
             emitSnapshot()
         }
 
     var oneDriveTokenExpiresAt: Long
-        get() = activeSecretStore.getLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, 0L)
+        get() = if (oneDriveSessionQuarantined) 0L else activeSecretStore.getLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, 0L)
         set(value) {
             mutateSecrets { activeSecretStore.putLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, value) }
             emitSnapshot()
@@ -2052,7 +2351,8 @@ class AppPreferences internal constructor(
             SECRET_ONEDRIVE_PKCE_VERIFIER,
             SECRET_ONEDRIVE_OAUTH_STATE,
             SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+            SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT
         ).mapNotNull { key -> batch.text(key)?.takeIf { it.isNotBlank() } }
     }
 
@@ -2088,6 +2388,35 @@ class AppPreferences internal constructor(
             emitSnapshot()
         }
 
+    internal var oneDriveIssuedClientId: String?
+        get() = OneDriveClientIdBinding.normalize(generalStore.getString(KEY_ONEDRIVE_ISSUED_CLIENT_ID))
+        set(value) {
+            generalStore.putString(KEY_ONEDRIVE_ISSUED_CLIENT_ID, OneDriveClientIdBinding.normalize(value))
+        }
+
+    /**
+     * Durably records (or removes) the issued Client ID. Answers false when the durable write
+     * could not be confirmed; callers must then fail closed (no config/PKCE advance).
+     */
+    internal fun persistOneDriveIssuedClientIdDurably(value: String?): Boolean =
+        synchronized(secretStateLock) {
+            val normalized = OneDriveClientIdBinding.normalize(value)
+            runCatching {
+                generalStore.writeDurably(
+                    GeneralPrefsWrite(strings = mapOf(KEY_ONEDRIVE_ISSUED_CLIENT_ID to normalized))
+                )
+            }.getOrDefault(false)
+        }
+
+    internal val oneDriveSessionIssuerClientId: String?
+        get() = if (oneDriveSessionQuarantined) null else oneDriveIssuedClientId
+
+    internal val oneDriveSessionCommitId: String?
+        get() {
+            if (oneDriveSessionQuarantined) return null
+            return runCatching { activeSecretStore.getString(SECRET_ONEDRIVE_SESSION_COMMIT_ID) }.getOrNull()
+        }
+
     var oneDriveBasePath: String
         get() = generalStore.getString(KEY_ONEDRIVE_BASE_PATH)
             ?.trim()
@@ -2116,7 +2445,7 @@ class AppPreferences internal constructor(
      * prefs. The legacy plaintext key is migrated and deleted on first construction.
      */
     var oneDriveAccountEmail: String?
-        get() = activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_EMAIL)
+        get() = if (oneDriveSessionQuarantined) null else activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_EMAIL)
         set(value) {
             mutateSecrets {
                 activeSecretStore.putString(SECRET_ONEDRIVE_ACCOUNT_EMAIL, value?.trim()?.ifEmpty { null })
@@ -2131,7 +2460,7 @@ class AppPreferences internal constructor(
      * key is migrated and deleted on first construction.
      */
     var oneDriveAccountDisplayName: String?
-        get() = activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
+        get() = if (oneDriveSessionQuarantined) null else activeSecretStore.getString(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
         set(value) {
             mutateSecrets {
                 activeSecretStore.putString(
@@ -2144,9 +2473,20 @@ class AppPreferences internal constructor(
         }
 
     var oneDriveScopeStatus: OneDriveScopeStatus
-        get() = OneDriveScopeStatus.fromPersisted(generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS))
+        get() {
+            if (oneDriveSessionQuarantined) return OneDriveScopeStatus.UNVERIFIED
+            val secret = runCatching { activeSecretStore.getString(SECRET_ONEDRIVE_SCOPE_STATUS) }.getOrNull()
+            if (secret != null) return OneDriveScopeStatus.fromPersisted(secret)
+            if (hasDegradedSecretFallback) return OneDriveScopeStatus.UNVERIFIED
+            return OneDriveScopeStatus.fromPersisted(runCatching { generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS) }.getOrNull())
+        }
         set(value) {
-            generalStore.putString(KEY_ONEDRIVE_SCOPE_STATUS, value.persistedValue)
+            mutateSecrets { activeSecretStore.putString(SECRET_ONEDRIVE_SCOPE_STATUS, value.persistedValue) }
+            if (secretWriteIsDurable(SECRET_ONEDRIVE_SCOPE_STATUS) &&
+                runCatching { generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS) }.getOrNull() != null
+            ) {
+                runCatching { generalStore.removeKeys(KEY_ONEDRIVE_SCOPE_STATUS) }
+            }
             emitSnapshot()
         }
 
@@ -2261,6 +2601,10 @@ class AppPreferences internal constructor(
             // it is gone, which is exactly what a queued write is not guaranteed to survive.
             generalStore.putBooleanDurable(KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH, value)
         }
+
+    var cacheGeneration: Long
+        get() = generalStore.getLong(KEY_CACHE_GENERATION, 0L).coerceAtLeast(0L)
+        set(value) { generalStore.putLongDurable(KEY_CACHE_GENERATION, value.coerceAtLeast(0L)) }
 
     /** The last light paper the user chose, or null when none was remembered. */
     private fun rememberedLastLightPaperTint(): PdfPaperTint? {
@@ -2466,12 +2810,32 @@ class AppPreferences internal constructor(
     }
 
     fun clearZoteroCredentials() {
-        mutateSecrets { activeSecretStore.removeKeys(SECRET_ZOTERO_API_KEY) }
+        mutateSecrets {
+            activeSecretStore.removeKeys(
+                SECRET_ZOTERO_API_KEY,
+                SECRET_ZOTERO_IDENTITY_COMMIT_ID,
+                SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT
+            )
+        }
         generalStore.removeKeys(
             KEY_ZOTERO_USER_ID,
             KEY_ZOTERO_USERNAME,
-            KEY_ZOTERO_READ_ONLY_VERIFIED
+            KEY_ZOTERO_READ_ONLY_VERIFIED,
+            KEY_ZOTERO_IDENTITY_COMMIT_ID,
+            KEY_ZOTERO_IDENTITY_PENDING_COMMIT_ID,
+            KEY_ZOTERO_IDENTITY_PENDING_OLD_COMMIT_ID,
+            KEY_ZOTERO_IDENTITY_PENDING_USER_ID,
+            KEY_ZOTERO_IDENTITY_PENDING_USERNAME,
+            KEY_ZOTERO_IDENTITY_PENDING_READ_ONLY,
+            KEY_ZOTERO_IDENTITY_PENDING_HAD_PREVIOUS_KEY,
+            KEY_ZOTERO_IDENTITY_PENDING_INTENT_READY,
+            KEY_ZOTERO_IDENTITY_APPLY_PENDING
         )
+        synchronized(secretStateLock) {
+            zoteroIdentityRecoveryRequiredFlag = false
+            zoteroIdentityCommitInProgressFlag = false
+            bumpSecretRevision()
+        }
         emitSnapshot()
     }
 
@@ -2487,7 +2851,9 @@ class AppPreferences internal constructor(
                 SECRET_ONEDRIVE_OAUTH_STATE,
                 SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
                 SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                SECRET_ONEDRIVE_SCOPE_STATUS,
+                SECRET_ONEDRIVE_SESSION_COMMIT_ID
             )
         }
         try {
@@ -2495,8 +2861,14 @@ class AppPreferences internal constructor(
                 // Legacy plaintext location from before the encrypted-email migration.
                 KEY_ONEDRIVE_ACCOUNT_EMAIL,
                 KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
-                KEY_ONEDRIVE_SCOPE_STATUS
+                KEY_ONEDRIVE_SCOPE_STATUS,
+                KEY_ONEDRIVE_ISSUED_CLIENT_ID
             )
+            val controlWriteOk = clearOneDriveCommitControlKeysDurably()
+            synchronized(secretStateLock) {
+                oneDriveSessionQuarantinedFlag = !controlWriteOk
+                if (!controlWriteOk) bumpSecretRevision()
+            }
         } finally {
             emitSnapshot()
         }
@@ -2517,7 +2889,9 @@ class AppPreferences internal constructor(
                 SECRET_ONEDRIVE_REFRESH_TOKEN,
                 SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
                 SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                SECRET_ONEDRIVE_SCOPE_STATUS,
+                SECRET_ONEDRIVE_SESSION_COMMIT_ID
             )
         }
         try {
@@ -2526,6 +2900,11 @@ class AppPreferences internal constructor(
                 KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
                 KEY_ONEDRIVE_SCOPE_STATUS
             )
+            val controlWriteOk = clearOneDriveCommitControlKeysDurably()
+            synchronized(secretStateLock) {
+                oneDriveSessionQuarantinedFlag = !controlWriteOk
+                if (!controlWriteOk) bumpSecretRevision()
+            }
         } finally {
             emitSnapshot()
         }
@@ -2555,15 +2934,23 @@ class AppPreferences internal constructor(
                     SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
                     SECRET_ONEDRIVE_PKCE_VERIFIER,
                     SECRET_ONEDRIVE_OAUTH_STATE,
-                    SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT
+                    SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+                    SECRET_ONEDRIVE_SCOPE_STATUS,
+                    SECRET_ONEDRIVE_SESSION_COMMIT_ID
                 )
             }
             generalStore.removeKeys(
                 // Legacy plaintext location from before the encrypted-email migration.
                 KEY_ONEDRIVE_ACCOUNT_EMAIL,
                 KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
-                KEY_ONEDRIVE_SCOPE_STATUS
+                KEY_ONEDRIVE_SCOPE_STATUS,
+                KEY_ONEDRIVE_ISSUED_CLIENT_ID
             )
+            val controlWriteOk = clearOneDriveCommitControlKeysDurably()
+            synchronized(secretStateLock) {
+                oneDriveSessionQuarantinedFlag = !controlWriteOk
+                if (!controlWriteOk) bumpSecretRevision()
+            }
         } finally {
             // Settings shows the snapshot, not the store. The session has ended by now, whoever
             // objects to the bookkeeping, and Settings must not go on showing the account.
@@ -2620,6 +3007,18 @@ class AppPreferences internal constructor(
             KEY_ONEDRIVE_ACCOUNT_EMAIL,
             KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
             KEY_ONEDRIVE_SCOPE_STATUS,
+            KEY_ONEDRIVE_ISSUED_CLIENT_ID,
+            KEY_ONEDRIVE_SESSION_COMMIT_PENDING,
+            KEY_ONEDRIVE_SESSION_APPLY_PENDING,
+            KEY_ZOTERO_IDENTITY_COMMIT_ID,
+            KEY_ZOTERO_IDENTITY_PENDING_COMMIT_ID,
+            KEY_ZOTERO_IDENTITY_PENDING_OLD_COMMIT_ID,
+            KEY_ZOTERO_IDENTITY_PENDING_USER_ID,
+            KEY_ZOTERO_IDENTITY_PENDING_USERNAME,
+            KEY_ZOTERO_IDENTITY_PENDING_READ_ONLY,
+            KEY_ZOTERO_IDENTITY_PENDING_HAD_PREVIOUS_KEY,
+            KEY_ZOTERO_IDENTITY_PENDING_INTENT_READY,
+            KEY_ZOTERO_IDENTITY_APPLY_PENDING,
             // Auto-sync backoff belongs to the deleted library; the on/off UI preference stays.
             KEY_AUTO_SYNC_LAST_ATTEMPT_AT,
             KEY_AUTO_SYNC_FAILURE_STREAK,
@@ -2634,6 +3033,12 @@ class AppPreferences internal constructor(
             (activeSecretStore as? ResilientSecretStore)?.isActiveContainerCoveredByClearAll ?: true
         if (wipeResult.memoryCleared && wipeResult.diskCleared && activeStoreCoversClearAll) {
             withdrawPendingImportRollbackWipeAfterSuccessfulWipe()
+        }
+        synchronized(secretStateLock) {
+            oneDriveSessionQuarantinedFlag = false
+            zoteroIdentityRecoveryRequiredFlag = false
+            zoteroIdentityCommitInProgressFlag = false
+            bumpSecretRevision()
         }
         lastSecretWipeResult = wipeResult
         emitSnapshot()
@@ -2668,11 +3073,25 @@ class AppPreferences internal constructor(
     private fun currentSecretSummary(): SecretSnapshotSummary {
         val revision = secretRevisionCounter.get()
         val cached = cachedSecretSummary.get()
-        if (cached != null && cached.credentialRevision == revision) return cached
+        if (cached != null &&
+            cached.credentialRevision == revision &&
+            cached.oneDriveSessionQuarantined == oneDriveSessionQuarantined &&
+            cached.zoteroIdentityMasked == (zoteroIdentityCommitInProgress || zoteroIdentityRecoveryRequired) &&
+            (!secretsUntrustedForPublishedAccount() ||
+                (!cached.hasOneDriveToken && cached.oneDriveAccountEmail == null && cached.oneDriveAccountDisplayName == null))
+        ) {
+            return cached
+        }
         return synchronized(secretStateLock) {
             val lockedRevision = secretRevisionCounter.get()
             val lockedCached = cachedSecretSummary.get()
-            if (lockedCached != null && lockedCached.credentialRevision == lockedRevision) {
+            if (lockedCached != null &&
+                lockedCached.credentialRevision == lockedRevision &&
+                lockedCached.oneDriveSessionQuarantined == oneDriveSessionQuarantined &&
+                lockedCached.zoteroIdentityMasked == (zoteroIdentityCommitInProgress || zoteroIdentityRecoveryRequired) &&
+                (!secretsUntrustedForPublishedAccount() ||
+                    (!lockedCached.hasOneDriveToken && lockedCached.oneDriveAccountEmail == null && lockedCached.oneDriveAccountDisplayName == null))
+            ) {
                 lockedCached
             } else {
                 val read = readSnapshotBatchLocked()
@@ -2770,6 +3189,1365 @@ class AppPreferences internal constructor(
         )
         storeSecretSummary(summary)
         publishSnapshotIfCurrent(summary, generalEpoch)
+    }
+
+    // -------------------------------------------------------------------------
+    // Commit, quarantine, strict snapshots and startup reconciliation
+    // -------------------------------------------------------------------------
+
+    private data class GeneralControlRead(val ok: Boolean, val value: String?)
+
+    private data class ZoteroPendingSnapshot(
+        val ok: Boolean,
+        val complete: Boolean,
+        val present: Boolean,
+        val commitId: String?,
+        val ready: String?,
+        val oldCommitId: String?,
+        val userId: String?,
+        val username: String?,
+        val readOnly: String?,
+        val hadPreviousKey: String?
+    )
+
+    private fun newCommitToken(): String = UUID.randomUUID().toString()
+
+    private fun normalizeClientId(value: String?): String? = value?.trim()?.ifEmpty { null }
+
+    private fun writeGeneralDurably(write: GeneralPrefsWrite): Boolean =
+        runCatching { generalStore.writeDurably(write) }.getOrDefault(false)
+
+    private fun readGeneralControl(key: String): GeneralControlRead =
+        runCatching {
+            val raw = generalStore.getString(key)
+            val value = if (key == KEY_ONEDRIVE_SESSION_COMMIT_PENDING) raw?.takeIf { it.isNotBlank() } else raw
+            GeneralControlRead(ok = true, value = value)
+        }.getOrElse { GeneralControlRead(ok = false, value = null) }
+
+    private fun bumpSecretRevision(): Long = secretRevisionCounter.incrementAndGet()
+
+    private fun secretWriteIsDurable(key: String): Boolean =
+        initFailure == null &&
+            !pendingImportRollbackWipe &&
+            !hasDegradedSecretFallback &&
+            !hasParkedSecretWrites &&
+            (activeSecretStore is InMemorySecretStore ||
+                credentialWriteState(key) == CredentialWriteState.PERSISTED)
+
+    private fun secretsUntrustedForPublishedAccount(): Boolean =
+        oneDriveSessionQuarantined ||
+            initFailure != null ||
+            hasDegradedSecretFallback ||
+            pendingImportRollbackWipe ||
+            savedSecretsMaySurviveWipe
+
+    private fun commitGateBlocked(): Boolean =
+        !(activeSecretStore is InMemorySecretStore && initFailure == null && !pendingImportRollbackWipe) &&
+            (secretReadHealth() == SecretReadHealth.UNKNOWN || !canPersistCredentials)
+
+    private fun readBatchForSummary(request: SecretBatchRequest): SnapshotBatchRead {
+        val store = activeSecretStore
+        if (store is ResilientSecretStore) return store.readBatchForSnapshot(request)
+        val reader = store as? BatchSecretReader
+        if (reader != null) return SnapshotBatchRead(reader.readBatch(request), complete = true)
+        val values = LinkedHashMap<String, SecretBatchValue>(
+            request.stringKeys.size + request.longKeys.size
+        )
+        var complete = true
+        request.stringKeys.forEach { key ->
+            values[key] = SecretBatchValue.Text(
+                runCatching { store.getString(key) }.getOrElse { complete = false; null }
+            )
+        }
+        request.longKeys.forEach { key ->
+            val default = request.longDefaults[key] ?: 0L
+            values[key] = SecretBatchValue.Number(
+                runCatching { store.getLong(key, default) }.getOrElse { complete = false; default }
+            )
+        }
+        return SnapshotBatchRead(SecretBatchResult(values), complete)
+    }
+
+    internal fun secretReadHealth(): SecretReadHealth {
+        if (initFailure != null || pendingImportRollbackWipe) return SecretReadHealth.UNKNOWN
+        val store = activeSecretStore
+        if (store is InMemorySecretStore) return SecretReadHealth.HEALTHY
+        if (store is ResilientSecretStore) {
+            if (store.hasParkedWrites || store.hasRecordedTransientFailure) {
+                runCatching { store.getString(SECRET_ONEDRIVE_ACCESS_TOKEN) }
+            }
+            val unhealthy = !store.isHardwareBackedPersistent ||
+                store.hasDegradedFallback ||
+                store.hasParkedWrites ||
+                store.hasRecordedTransientFailure ||
+                savedSecretsMaySurviveWipe
+            return if (unhealthy) SecretReadHealth.UNKNOWN else SecretReadHealth.HEALTHY
+        }
+        val unhealthy = !store.isHardwareBackedPersistent ||
+            hasParkedSecretWrites ||
+            savedSecretsMaySurviveWipe
+        return if (unhealthy) SecretReadHealth.UNKNOWN else SecretReadHealth.HEALTHY
+    }
+
+    internal fun oneDriveSessionMaterialState(): OneDriveSessionMaterialState {
+        if (secretReadHealth() == SecretReadHealth.UNKNOWN ||
+            hasParkedSecretWrites ||
+            oneDriveSessionQuarantined
+        ) {
+            return OneDriveSessionMaterialState.UNKNOWN
+        }
+        val read = readBatchForSummary(ONEDRIVE_MATERIAL_SECRET_BATCH)
+        if (!read.complete) return OneDriveSessionMaterialState.UNKNOWN
+        val values = read.result
+        val hasStringMaterial = listOf(
+            SECRET_ONEDRIVE_ACCESS_TOKEN,
+            SECRET_ONEDRIVE_REFRESH_TOKEN,
+            SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+            SECRET_ONEDRIVE_PKCE_VERIFIER,
+            SECRET_ONEDRIVE_OAUTH_STATE
+        ).any { !values.text(it).isNullOrBlank() }
+        val hasLongMaterial = listOf(
+            SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+            SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+            SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT
+        ).any { values.number(it) > 0L }
+        if (hasParkedSecretWrites ||
+            oneDriveSessionQuarantined ||
+            secretReadHealth() == SecretReadHealth.UNKNOWN
+        ) {
+            return OneDriveSessionMaterialState.UNKNOWN
+        }
+        return if (hasStringMaterial || hasLongMaterial) {
+            OneDriveSessionMaterialState.PRESENT
+        } else {
+            OneDriveSessionMaterialState.NONE
+        }
+    }
+
+    internal fun setZoteroIdentityApplyPendingDurably(value: String?): Boolean =
+        synchronized(secretStateLock) {
+            writeGeneralDurably(
+                GeneralPrefsWrite(strings = mapOf(KEY_ZOTERO_IDENTITY_APPLY_PENDING to value))
+            )
+        }
+
+    internal fun setOneDriveSessionApplyPendingDurably(value: String?): Boolean =
+        synchronized(secretStateLock) {
+            writeGeneralDurably(
+                GeneralPrefsWrite(strings = mapOf(KEY_ONEDRIVE_SESSION_APPLY_PENDING to value))
+            )
+        }
+
+    private fun readZoteroPendingSnapshot(): ZoteroPendingSnapshot {
+        var ok = true
+        fun read(key: String): String? = try {
+            generalStore.getString(key)
+        } catch (e: Exception) {
+            ok = false
+            null
+        }
+        val commitId = read(KEY_ZOTERO_IDENTITY_PENDING_COMMIT_ID)
+        val ready = read(KEY_ZOTERO_IDENTITY_PENDING_INTENT_READY)
+        val oldCommitId = read(KEY_ZOTERO_IDENTITY_PENDING_OLD_COMMIT_ID)
+        val userId = read(KEY_ZOTERO_IDENTITY_PENDING_USER_ID)
+        val username = read(KEY_ZOTERO_IDENTITY_PENDING_USERNAME)
+        val readOnly = read(KEY_ZOTERO_IDENTITY_PENDING_READ_ONLY)
+        val hadPreviousKey = read(KEY_ZOTERO_IDENTITY_PENDING_HAD_PREVIOUS_KEY)
+        val present = commitId != null
+        val complete = present &&
+            ready == commitId &&
+            (readOnly == "true" || readOnly == "false") &&
+            (hadPreviousKey == "true" || hadPreviousKey == "false")
+        return ZoteroPendingSnapshot(
+            ok = ok,
+            complete = complete,
+            present = present,
+            commitId = commitId,
+            ready = ready,
+            oldCommitId = oldCommitId,
+            userId = userId,
+            username = username,
+            readOnly = readOnly,
+            hadPreviousKey = hadPreviousKey
+        )
+    }
+
+    private fun pendingFieldsMap(prior: ZoteroPendingSnapshot): LinkedHashMap<String, String?> = linkedMapOf(
+        KEY_ZOTERO_IDENTITY_PENDING_OLD_COMMIT_ID to prior.oldCommitId,
+        KEY_ZOTERO_IDENTITY_PENDING_USER_ID to prior.userId,
+        KEY_ZOTERO_IDENTITY_PENDING_USERNAME to prior.username,
+        KEY_ZOTERO_IDENTITY_PENDING_READ_ONLY to prior.readOnly,
+        KEY_ZOTERO_IDENTITY_PENDING_HAD_PREVIOUS_KEY to prior.hadPreviousKey,
+        KEY_ZOTERO_IDENTITY_PENDING_COMMIT_ID to prior.commitId,
+        KEY_ZOTERO_IDENTITY_PENDING_INTENT_READY to prior.ready
+    )
+
+    private fun clearedZoteroPendingFields(): LinkedHashMap<String, String?> = linkedMapOf(
+        KEY_ZOTERO_IDENTITY_PENDING_OLD_COMMIT_ID to null,
+        KEY_ZOTERO_IDENTITY_PENDING_USER_ID to null,
+        KEY_ZOTERO_IDENTITY_PENDING_USERNAME to null,
+        KEY_ZOTERO_IDENTITY_PENDING_READ_ONLY to null,
+        KEY_ZOTERO_IDENTITY_PENDING_HAD_PREVIOUS_KEY to null,
+        KEY_ZOTERO_IDENTITY_PENDING_COMMIT_ID to null,
+        KEY_ZOTERO_IDENTITY_PENDING_INTENT_READY to null
+    )
+
+    private fun restoreZoteroPendingFields(prior: ZoteroPendingSnapshot): Boolean =
+        writeGeneralDurably(GeneralPrefsWrite(strings = pendingFieldsMap(prior)))
+
+    private fun clearOneDriveCommitControlKeysDurably(): Boolean {
+        val marker = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
+        val applyPending = readGeneralControl(KEY_ONEDRIVE_SESSION_APPLY_PENDING)
+        val clearing = linkedMapOf<String, String?>()
+        if (!marker.ok || marker.value != null) clearing[KEY_ONEDRIVE_SESSION_COMMIT_PENDING] = null
+        if (!applyPending.ok || applyPending.value != null) clearing[KEY_ONEDRIVE_SESSION_APPLY_PENDING] = null
+        if (clearing.isEmpty()) return true
+        return writeGeneralDurably(GeneralPrefsWrite(strings = clearing))
+    }
+
+    private fun restoreOneDriveCommitControl(
+        ownedToken: String,
+        oldMarker: String?,
+        oldIssued: String?,
+        newIssued: String
+    ): Boolean {
+        val curMarker = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
+        val curIssued = readGeneralControl(KEY_ONEDRIVE_ISSUED_CLIENT_ID)
+        val patch = linkedMapOf<String, String?>()
+        if (curMarker.ok && curMarker.value == ownedToken) {
+            patch[KEY_ONEDRIVE_SESSION_COMMIT_PENDING] = oldMarker
+            patch[KEY_ONEDRIVE_ISSUED_CLIENT_ID] = oldIssued
+        } else if (!curMarker.ok) {
+            patch[KEY_ONEDRIVE_SESSION_COMMIT_PENDING] = oldMarker
+            if (curIssued.ok) patch[KEY_ONEDRIVE_ISSUED_CLIENT_ID] = oldIssued
+        } else if (curIssued.ok && curIssued.value == newIssued && newIssued != oldIssued) {
+            patch[KEY_ONEDRIVE_ISSUED_CLIENT_ID] = oldIssued
+        }
+        if (patch.isEmpty()) return true
+        return writeGeneralDurably(GeneralPrefsWrite(strings = patch))
+    }
+
+    internal fun commitOneDriveAuthorization(
+        accessToken: String,
+        refreshToken: String?,
+        expiresAtMillis: Long,
+        scopeStatus: OneDriveScopeStatus,
+        accountEmail: String?,
+        accountDisplayName: String?,
+        issuerClientId: String?
+    ): SecretBatchCommitOutcome {
+        if (accessToken.isBlank()) return SecretBatchCommitOutcome.NOT_PERSISTED
+        val normalizedIssuer = normalizeClientId(issuerClientId) ?: return SecretBatchCommitOutcome.NOT_PERSISTED
+        val normalizedRefresh = refreshToken?.takeIf { it.isNotBlank() }
+        val normalizedEmail = accountEmail?.trim()?.ifEmpty { null }
+        val normalizedDisplayName = accountDisplayName?.trim()?.ifEmpty { null }
+        return commitOneDriveSessionBatch(normalizedIssuer) { token ->
+            SecretWriteBatch(
+                listOf(
+                    SecretMutation.PutString(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME, normalizedDisplayName),
+                    SecretMutation.PutString(SECRET_ONEDRIVE_ACCOUNT_EMAIL, normalizedEmail),
+                    SecretMutation.PutString(SECRET_ONEDRIVE_ACCESS_TOKEN, accessToken),
+                    SecretMutation.PutString(SECRET_ONEDRIVE_REFRESH_TOKEN, normalizedRefresh),
+                    SecretMutation.PutLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, expiresAtMillis),
+                    SecretMutation.PutString(SECRET_ONEDRIVE_SCOPE_STATUS, scopeStatus.persistedValue),
+                    SecretMutation.PutString(SECRET_ONEDRIVE_SESSION_COMMIT_ID, token)
+                )
+            )
+        }
+    }
+
+    internal fun commitOneDriveRefresh(
+        accessToken: String,
+        refreshToken: String?,
+        expiresAtMillis: Long,
+        scopeStatus: OneDriveScopeStatus,
+        issuerClientId: String?
+    ): SecretBatchCommitOutcome {
+        if (accessToken.isBlank()) return SecretBatchCommitOutcome.NOT_PERSISTED
+        val normalizedIssuer = normalizeClientId(issuerClientId) ?: return SecretBatchCommitOutcome.NOT_PERSISTED
+        val normalizedRefresh = refreshToken?.takeIf { it.isNotBlank() }
+        return commitOneDriveSessionBatch(normalizedIssuer) { token ->
+            val mutations = ArrayList<SecretMutation>(5)
+            mutations += SecretMutation.PutString(SECRET_ONEDRIVE_ACCESS_TOKEN, accessToken)
+            if (normalizedRefresh != null) {
+                mutations += SecretMutation.PutString(SECRET_ONEDRIVE_REFRESH_TOKEN, normalizedRefresh)
+            }
+            mutations += SecretMutation.PutLong(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT, expiresAtMillis)
+            mutations += SecretMutation.PutString(SECRET_ONEDRIVE_SCOPE_STATUS, scopeStatus.persistedValue)
+            mutations += SecretMutation.PutString(SECRET_ONEDRIVE_SESSION_COMMIT_ID, token)
+            SecretWriteBatch(mutations)
+        }
+    }
+
+    private fun commitOneDriveSessionBatch(
+        normalizedIssuer: String,
+        buildBatch: (token: String) -> SecretWriteBatch
+    ): SecretBatchCommitOutcome {
+        var emit = false
+        val result = synchronized(secretStateLock) {
+            if (commitGateBlocked()) {
+                return@synchronized SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            val oldMarkerRead = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
+            val oldIssuedRead = readGeneralControl(KEY_ONEDRIVE_ISSUED_CLIENT_ID)
+            if (!oldMarkerRead.ok || !oldIssuedRead.ok) {
+                return@synchronized SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            val oldMarker = oldMarkerRead.value?.takeIf { it.isNotBlank() }
+            val oldIssued = oldIssuedRead.value
+            val token = newCommitToken()
+            val priorQuarantine = oneDriveSessionQuarantined
+            val priorEvidence = oldMarker != null || priorQuarantine
+            val stepA = writeGeneralDurably(
+                GeneralPrefsWrite(
+                    strings = linkedMapOf(
+                        KEY_ONEDRIVE_SESSION_COMMIT_PENDING to token,
+                        KEY_ONEDRIVE_ISSUED_CLIENT_ID to normalizedIssuer
+                    )
+                )
+            )
+            if (!stepA) {
+                val restored = restoreOneDriveCommitControl(token, oldMarker, oldIssued, normalizedIssuer)
+                return@synchronized if (restored) {
+                    SecretBatchCommitOutcome.NOT_PERSISTED
+                } else {
+                    oneDriveSessionQuarantinedFlag = true
+                    bumpSecretRevision()
+                    emit = true
+                    SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+                }
+            }
+            val secretOutcome = activeSecretStore.writeBatch(buildBatch(token))
+            val outcome = when (secretOutcome) {
+                SecretBatchCommitOutcome.PERSISTED -> {
+                    oneDriveSessionQuarantinedFlag = false
+                    bumpSecretRevision()
+                    val cleanup = linkedMapOf<String, String?>(
+                        KEY_ONEDRIVE_SESSION_COMMIT_PENDING to null
+                    )
+                    val legacyScope = readGeneralControl(KEY_ONEDRIVE_SCOPE_STATUS)
+                    if (!legacyScope.ok || legacyScope.value != null) {
+                        cleanup[KEY_ONEDRIVE_SCOPE_STATUS] = null
+                    }
+                    val applyPending = readGeneralControl(KEY_ONEDRIVE_SESSION_APPLY_PENDING)
+                    if (!applyPending.ok || applyPending.value != null) {
+                        cleanup[KEY_ONEDRIVE_SESSION_APPLY_PENDING] = null
+                    }
+                    writeGeneralDurably(GeneralPrefsWrite(strings = cleanup))
+                    emit = true
+                    SecretBatchCommitOutcome.PERSISTED
+                }
+                SecretBatchCommitOutcome.APPLIED_VOLATILE_ONLY -> {
+                    oneDriveSessionQuarantinedFlag = true
+                    restoreOneDriveCommitControl(token, oldMarker, oldIssued, normalizedIssuer)
+                    bumpSecretRevision()
+                    emit = true
+                    SecretBatchCommitOutcome.STORAGE_DEGRADED
+                }
+                SecretBatchCommitOutcome.NOT_PERSISTED,
+                SecretBatchCommitOutcome.STORAGE_DEGRADED -> {
+                    val restored = restoreOneDriveCommitControl(token, oldMarker, oldIssued, normalizedIssuer)
+                    if (!restored) {
+                        oneDriveSessionQuarantinedFlag = true
+                        bumpSecretRevision()
+                        emit = true
+                        SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+                    } else {
+                        oneDriveSessionQuarantinedFlag = priorQuarantine
+                        bumpSecretRevision()
+                        emit = true
+                        secretOutcome
+                    }
+                }
+                SecretBatchCommitOutcome.PARTIAL_UNKNOWN -> {
+                    if (priorEvidence) {
+                        restoreOneDriveCommitControl(token, oldMarker, oldIssued, normalizedIssuer)
+                    }
+                    oneDriveSessionQuarantinedFlag = true
+                    bumpSecretRevision()
+                    emit = true
+                    SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+                }
+            }
+            outcome
+        }
+        if (emit) emitSnapshot()
+        return result
+    }
+
+    internal fun sealOneDriveSessionOrigin(issuerClientId: String?): SecretBatchCommitOutcome {
+        var emit = false
+        val result = synchronized(secretStateLock) {
+            if (commitGateBlocked()) {
+                return@synchronized SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            val issuer = normalizeClientId(issuerClientId)
+            val oldCommitId = try {
+                activeSecretStore.getString(SECRET_ONEDRIVE_SESSION_COMMIT_ID)
+            } catch (e: Exception) {
+                return@synchronized SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            val oldMarker = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
+            val oldIssued = readGeneralControl(KEY_ONEDRIVE_ISSUED_CLIENT_ID)
+            val legacy = readGeneralControl(KEY_ONEDRIVE_SCOPE_STATUS)
+            if (!oldMarker.ok || !oldIssued.ok) {
+                return@synchronized SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            if (oldMarker.value != null && oldMarker.value != oldCommitId) {
+                return@synchronized SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            val token = newCommitToken()
+            val control = linkedMapOf<String, String?>(
+                KEY_ONEDRIVE_SESSION_COMMIT_PENDING to null,
+                KEY_ONEDRIVE_ISSUED_CLIENT_ID to issuer
+            )
+            if ((legacy.ok && legacy.value != null) || !legacy.ok) {
+                control[KEY_ONEDRIVE_SCOPE_STATUS] = null
+            }
+            val stepOne = writeGeneralDurably(GeneralPrefsWrite(strings = control))
+            if (!stepOne) {
+                val generalRestored = writeGeneralDurably(
+                    GeneralPrefsWrite(
+                        strings = linkedMapOf(
+                            KEY_ONEDRIVE_SESSION_COMMIT_PENDING to oldMarker.value,
+                            KEY_ONEDRIVE_ISSUED_CLIENT_ID to oldIssued.value
+                        )
+                    )
+                )
+                return@synchronized if (generalRestored) {
+                    SecretBatchCommitOutcome.NOT_PERSISTED
+                } else {
+                    oneDriveSessionQuarantinedFlag = true
+                    bumpSecretRevision()
+                    emit = true
+                    SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+                }
+            }
+            val secretOutcome = activeSecretStore.writeBatch(
+                SecretWriteBatch(listOf(SecretMutation.PutString(SECRET_ONEDRIVE_SESSION_COMMIT_ID, token)))
+            )
+            val outcome = when (secretOutcome) {
+                SecretBatchCommitOutcome.PERSISTED -> {
+                    oneDriveSessionQuarantinedFlag = false
+                    bumpSecretRevision()
+                    emit = true
+                    SecretBatchCommitOutcome.PERSISTED
+                }
+                SecretBatchCommitOutcome.PARTIAL_UNKNOWN,
+                SecretBatchCommitOutcome.APPLIED_VOLATILE_ONLY -> {
+                    val reverseOk = try {
+                        activeSecretStore.writeBatch(
+                            SecretWriteBatch(
+                                listOf(SecretMutation.PutString(SECRET_ONEDRIVE_SESSION_COMMIT_ID, oldCommitId))
+                            )
+                        ) == SecretBatchCommitOutcome.PERSISTED
+                    } catch (e: Exception) {
+                        false
+                    }
+                    val generalRestored = writeGeneralDurably(
+                        GeneralPrefsWrite(
+                            strings = linkedMapOf(
+                                KEY_ONEDRIVE_SESSION_COMMIT_PENDING to oldMarker.value,
+                                KEY_ONEDRIVE_ISSUED_CLIENT_ID to oldIssued.value
+                            )
+                        )
+                    )
+                    oneDriveSessionQuarantinedFlag = true
+                    bumpSecretRevision()
+                    emit = true
+                    if (secretOutcome == SecretBatchCommitOutcome.PARTIAL_UNKNOWN || !reverseOk || !generalRestored) {
+                        SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+                    } else {
+                        SecretBatchCommitOutcome.STORAGE_DEGRADED
+                    }
+                }
+                SecretBatchCommitOutcome.NOT_PERSISTED,
+                SecretBatchCommitOutcome.STORAGE_DEGRADED -> {
+                    val generalRestored = writeGeneralDurably(
+                        GeneralPrefsWrite(
+                            strings = linkedMapOf(
+                                KEY_ONEDRIVE_SESSION_COMMIT_PENDING to oldMarker.value,
+                                KEY_ONEDRIVE_ISSUED_CLIENT_ID to oldIssued.value
+                            )
+                        )
+                    )
+                    if (generalRestored) {
+                        secretOutcome
+                    } else {
+                        oneDriveSessionQuarantinedFlag = true
+                        bumpSecretRevision()
+                        emit = true
+                        SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+                    }
+                }
+            }
+            outcome
+        }
+        if (emit) emitSnapshot()
+        return result
+    }
+
+    internal fun restoreOneDriveSessionOrigin(
+        issuerClientId: String?,
+        commitId: String?,
+        originalMarker: String? = null
+    ): SecretBatchCommitOutcome {
+        var emit = false
+        val result = synchronized(secretStateLock) {
+            if (commitGateBlocked()) {
+                return@synchronized SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            val issuer = normalizeClientId(issuerClientId)
+            val targetCommitId = commitId?.trim()?.ifEmpty { null }
+            val targetMarker = originalMarker?.trim()?.ifEmpty { null }
+            val curCommitId = try {
+                activeSecretStore.getString(SECRET_ONEDRIVE_SESSION_COMMIT_ID)
+            } catch (e: Exception) {
+                return@synchronized SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            val curMarker = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
+            val curIssued = readGeneralControl(KEY_ONEDRIVE_ISSUED_CLIENT_ID)
+            if (!curMarker.ok || !curIssued.ok) {
+                return@synchronized SecretBatchCommitOutcome.STORAGE_DEGRADED
+            }
+            val secretOutcome = activeSecretStore.writeBatch(
+                SecretWriteBatch(
+                    listOf(SecretMutation.PutString(SECRET_ONEDRIVE_SESSION_COMMIT_ID, targetCommitId))
+                )
+            )
+            when (secretOutcome) {
+                SecretBatchCommitOutcome.PERSISTED -> Unit
+                SecretBatchCommitOutcome.PARTIAL_UNKNOWN,
+                SecretBatchCommitOutcome.APPLIED_VOLATILE_ONLY -> {
+                    val reverseOk = try {
+                        activeSecretStore.writeBatch(
+                            SecretWriteBatch(
+                                listOf(SecretMutation.PutString(SECRET_ONEDRIVE_SESSION_COMMIT_ID, curCommitId))
+                            )
+                        ) == SecretBatchCommitOutcome.PERSISTED
+                    } catch (e: Exception) {
+                        false
+                    }
+                    oneDriveSessionQuarantinedFlag = true
+                    bumpSecretRevision()
+                    emit = true
+                    return@synchronized if (secretOutcome == SecretBatchCommitOutcome.PARTIAL_UNKNOWN || !reverseOk) {
+                        SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+                    } else {
+                        SecretBatchCommitOutcome.STORAGE_DEGRADED
+                    }
+                }
+                SecretBatchCommitOutcome.NOT_PERSISTED,
+                SecretBatchCommitOutcome.STORAGE_DEGRADED -> return@synchronized secretOutcome
+            }
+            val generalCommit = writeGeneralDurably(
+                GeneralPrefsWrite(
+                    strings = linkedMapOf(
+                        KEY_ONEDRIVE_SESSION_COMMIT_PENDING to targetMarker,
+                        KEY_ONEDRIVE_ISSUED_CLIENT_ID to issuer
+                    )
+                )
+            )
+            if (generalCommit) {
+                bumpSecretRevision()
+                emit = true
+                SecretBatchCommitOutcome.PERSISTED
+            } else {
+                val reverseOk = try {
+                    activeSecretStore.writeBatch(
+                        SecretWriteBatch(
+                            listOf(SecretMutation.PutString(SECRET_ONEDRIVE_SESSION_COMMIT_ID, curCommitId))
+                        )
+                    ) == SecretBatchCommitOutcome.PERSISTED
+                } catch (e: Exception) {
+                    false
+                }
+                val generalRestored = writeGeneralDurably(
+                    GeneralPrefsWrite(
+                        strings = linkedMapOf(
+                            KEY_ONEDRIVE_SESSION_COMMIT_PENDING to curMarker.value,
+                            KEY_ONEDRIVE_ISSUED_CLIENT_ID to curIssued.value
+                        )
+                    )
+                )
+                if (reverseOk && generalRestored) {
+                    SecretBatchCommitOutcome.STORAGE_DEGRADED
+                } else {
+                    oneDriveSessionQuarantinedFlag = true
+                    bumpSecretRevision()
+                    emit = true
+                    SecretBatchCommitOutcome.PARTIAL_UNKNOWN
+                }
+            }
+        }
+        if (emit) emitSnapshot()
+        return result
+    }
+
+    /**
+     * Control-plane fields read around the secret batch so the snapshot cannot mix a session
+     * issued for one Client ID with a configuration/issuer record written for another. Every
+     * field is compared before and after the secret batch; any change (including an issued-only
+     * general write that does not move a revision counter) makes the attempt restart and
+     * eventually fail closed with `complete = false`.
+     */
+    private data class OneDriveControlSnapshot(
+        val issuedOk: Boolean,
+        val issued: String?,
+        val configuredOk: Boolean,
+        val configured: String?,
+        val marker: GeneralControlRead,
+        val applyPending: GeneralControlRead,
+        val legacyScopeOk: Boolean,
+        val legacyScope: String?,
+        val quarantined: Boolean,
+        val degraded: Boolean,
+        val parked: Boolean,
+        val rollbackWipe: Boolean,
+        val secretsMaySurviveWipe: Boolean
+    )
+
+    private fun readOneDriveControlSnapshot(): OneDriveControlSnapshot {
+        val issuedRead = runCatching {
+            OneDriveClientIdBinding.normalize(generalStore.getString(KEY_ONEDRIVE_ISSUED_CLIENT_ID))
+        }
+        val configuredRead = runCatching { generalStore.getString(KEY_ONEDRIVE_CLIENT_ID) }
+        val marker = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
+        val applyPending = readGeneralControl(KEY_ONEDRIVE_SESSION_APPLY_PENDING)
+        val legacyScopeRead = runCatching { generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS) }
+        return OneDriveControlSnapshot(
+            issuedOk = issuedRead.isSuccess,
+            issued = issuedRead.getOrNull(),
+            configuredOk = configuredRead.isSuccess,
+            configured = configuredRead.getOrNull(),
+            marker = marker,
+            applyPending = applyPending,
+            legacyScopeOk = legacyScopeRead.isSuccess,
+            legacyScope = legacyScopeRead.getOrNull(),
+            quarantined = oneDriveSessionQuarantined,
+            degraded = hasDegradedSecretFallback,
+            parked = hasParkedSecretWrites,
+            rollbackWipe = pendingImportRollbackWipe,
+            secretsMaySurviveWipe = savedSecretsMaySurviveWipe
+        )
+    }
+
+    private fun buildOneDriveSessionSnapshot(
+        batchRead: SnapshotBatchRead,
+        control: OneDriveControlSnapshot
+    ): OneDriveSessionSnapshot {
+        val batch = batchRead.result
+        val issued = control.issued
+        val configured = control.configured
+        val marker = control.marker
+        val applyPending = control.applyPending
+        val quarantined = control.quarantined
+        val degraded = control.degraded
+        val scopeRaw = batch.text(SECRET_ONEDRIVE_SCOPE_STATUS)
+        val commitIdRaw = batch.text(SECRET_ONEDRIVE_SESSION_COMMIT_ID)
+        val metadataPresent = scopeRaw != null || commitIdRaw != null
+        val newFormatOk = !metadataPresent ||
+            (!scopeRaw.isNullOrBlank() && !commitIdRaw.isNullOrBlank() && issued != null)
+        val healthy = batchRead.complete &&
+            control.issuedOk &&
+            control.configuredOk &&
+            !degraded &&
+            !control.parked &&
+            initFailure == null &&
+            !control.rollbackWipe &&
+            secretReadHealth() == SecretReadHealth.HEALTHY &&
+            !quarantined &&
+            marker.ok && marker.value == null &&
+            applyPending.ok && applyPending.value == null &&
+            newFormatOk
+        val access = batch.text(SECRET_ONEDRIVE_ACCESS_TOKEN)
+        val refresh = batch.text(SECRET_ONEDRIVE_REFRESH_TOKEN)
+        val email = batch.text(SECRET_ONEDRIVE_ACCOUNT_EMAIL)
+        val displayName = batch.text(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
+        val expiresAt = batch.number(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT)
+        val scope = when {
+            quarantined || degraded -> OneDriveScopeStatus.UNVERIFIED
+            metadataPresent -> OneDriveScopeStatus.fromPersisted(scopeRaw)
+            else -> OneDriveScopeStatus.fromPersisted(
+                if (control.legacyScopeOk) control.legacyScope else null
+            )
+        }
+        val hasMaterial = !access.isNullOrBlank() || !refresh.isNullOrBlank() ||
+            !email.isNullOrBlank() || !displayName.isNullOrBlank()
+        val issuerMismatch = !quarantined && hasMaterial && issued != null &&
+            (configured.isNullOrBlank() || !issued.equals(configured.trim(), ignoreCase = true))
+        return OneDriveSessionSnapshot(
+            complete = healthy,
+            accessToken = if (quarantined || degraded) null else access,
+            refreshToken = if (quarantined || degraded) null else refresh,
+            expiresAtMillis = if (quarantined || degraded) 0L else expiresAt,
+            accountEmail = if (quarantined || degraded) null else email,
+            accountDisplayName = if (quarantined || degraded) null else displayName,
+            scopeStatus = scope,
+            issuerClientId = if (quarantined || degraded) null else issued,
+            commitId = if (quarantined || degraded) null else commitIdRaw,
+            configuredClientId = configured,
+            issuerMismatch = issuerMismatch,
+            commitPendingMarker = if (marker.ok) marker.value else null
+        )
+    }
+
+    internal fun readOneDriveSessionSnapshot(): OneDriveSessionSnapshot {
+        val request = SecretBatchRequest(
+            stringKeys = setOf(
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                SECRET_ONEDRIVE_SCOPE_STATUS,
+                SECRET_ONEDRIVE_SESSION_COMMIT_ID
+            ),
+            longKeys = setOf(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT)
+        )
+        repeat(ONE_DRIVE_SNAPSHOT_ATTEMPTS) {
+            val beforeControl = readOneDriveControlSnapshot()
+            val beforeRevision = secretRevisionCounter.get()
+            val batchRead = readBatchForSummary(request)
+            val afterRevision = secretRevisionCounter.get()
+            val afterControl = readOneDriveControlSnapshot()
+            if (beforeControl == afterControl && beforeRevision == afterRevision) {
+                return buildOneDriveSessionSnapshot(batchRead, afterControl)
+            }
+        }
+        return OneDriveSessionSnapshot(
+            complete = false,
+            accessToken = null,
+            refreshToken = null,
+            expiresAtMillis = 0L,
+            accountEmail = null,
+            accountDisplayName = null,
+            scopeStatus = OneDriveScopeStatus.UNVERIFIED,
+            issuerClientId = null,
+            commitId = null,
+            configuredClientId = null,
+            issuerMismatch = false,
+            commitPendingMarker = null
+        )
+    }
+
+    internal fun readZoteroIdentitySnapshot(): ZoteroIdentitySnapshot {
+        val request = SecretBatchRequest(
+            stringKeys = setOf(SECRET_ZOTERO_API_KEY, SECRET_ZOTERO_IDENTITY_COMMIT_ID)
+        )
+        val batchRead = if (activeSecretStore is ResilientSecretStore) {
+            (activeSecretStore as ResilientSecretStore).readBatchForSnapshot(request)
+        } else {
+            readBatchForSummary(request)
+        }
+        val batch = batchRead.result
+        val apiKey = batch.text(SECRET_ZOTERO_API_KEY)
+        val secretCommitId = batch.text(SECRET_ZOTERO_IDENTITY_COMMIT_ID)
+        val activeIdRead = runCatching { generalStore.getString(KEY_ZOTERO_IDENTITY_COMMIT_ID) }
+        val activeIdOk = activeIdRead.isSuccess
+        val activeId = activeIdRead.getOrNull()
+        val pending = readZoteroPendingSnapshot()
+        val applyPending = readGeneralControl(KEY_ZOTERO_IDENTITY_APPLY_PENDING)
+        val activeUserId = runCatching { generalStore.getString(KEY_ZOTERO_USER_ID) }.getOrNull()
+        val activeUsername = runCatching { generalStore.getString(KEY_ZOTERO_USERNAME) }.getOrNull()
+        val activeReadOnly = runCatching { generalStore.getBoolean(KEY_ZOTERO_READ_ONLY_VERIFIED, false) }
+            .getOrDefault(false)
+        val mask = zoteroIdentityCommitInProgress || zoteroIdentityRecoveryRequired
+        val metaOk = activeIdOk && (
+            (activeId == null && secretCommitId == null) ||
+                (activeId != null && activeId == secretCommitId && !apiKey.isNullOrBlank())
+            )
+        val complete = batchRead.complete &&
+            !hasDegradedSecretFallback &&
+            !hasParkedSecretWrites &&
+            initFailure == null &&
+            !pendingImportRollbackWipe &&
+            secretReadHealth() == SecretReadHealth.HEALTHY &&
+            !mask &&
+            pending.ok && !pending.present &&
+            applyPending.ok && applyPending.value == null &&
+            metaOk
+        return ZoteroIdentitySnapshot(
+            complete = complete,
+            apiKey = if (mask) null else apiKey,
+            userId = activeUserId,
+            username = activeUsername,
+            readOnlyVerified = activeReadOnly,
+            pendingCommitId = if (pending.ok) pending.commitId else null,
+            recoveryRequired = zoteroIdentityRecoveryRequired,
+            applyPending = !(applyPending.ok && applyPending.value == null)
+        )
+    }
+
+    internal fun commitZoteroIdentity(
+        apiKey: String,
+        userId: String?,
+        username: String?,
+        readOnlyVerified: Boolean
+    ): ZoteroIdentityCommitOutcome {
+        val normApiKey = apiKey.trim()
+        if (normApiKey.isEmpty()) return ZoteroIdentityCommitOutcome.NOT_COMMITTED
+        val normUserId = userId?.trim()?.ifEmpty { null }
+        val normUsername = username?.trim()?.ifEmpty { null }
+        var emit = false
+        val result = synchronized(secretStateLock) {
+            var inProgressSet = false
+            try {
+                if (commitGateBlocked() || zoteroIdentityCommitInProgress) {
+                    return@synchronized ZoteroIdentityCommitOutcome.NOT_COMMITTED
+                }
+                val pendingSnapshot = readZoteroPendingSnapshot()
+                if (!pendingSnapshot.ok) {
+                    return@synchronized ZoteroIdentityCommitOutcome.NOT_COMMITTED
+                }
+                val oldUserIdRead = runCatching { generalStore.getString(KEY_ZOTERO_USER_ID) }
+                val oldUsernameRead = runCatching { generalStore.getString(KEY_ZOTERO_USERNAME) }
+                val oldReadOnlyRead = runCatching { generalStore.getBoolean(KEY_ZOTERO_READ_ONLY_VERIFIED, false) }
+                val oldActiveIdRead = runCatching { generalStore.getString(KEY_ZOTERO_IDENTITY_COMMIT_ID) }
+                if (oldUserIdRead.isFailure || oldUsernameRead.isFailure ||
+                    oldReadOnlyRead.isFailure || oldActiveIdRead.isFailure
+                ) {
+                    return@synchronized ZoteroIdentityCommitOutcome.NOT_COMMITTED
+                }
+                val oldUserId = oldUserIdRead.getOrNull()
+                val oldUsername = oldUsernameRead.getOrNull()
+                val oldReadOnly = oldReadOnlyRead.getOrDefault(false)
+                val oldActiveId = oldActiveIdRead.getOrNull()
+                val oldApiKeyRead = runCatching {
+                    activeSecretStore.getString(SECRET_ZOTERO_API_KEY)?.takeIf { it.isNotBlank() }
+                }
+                val oldSecretCommitIdRead = runCatching {
+                    activeSecretStore.getString(SECRET_ZOTERO_IDENTITY_COMMIT_ID)
+                }
+                if (oldApiKeyRead.isFailure || oldSecretCommitIdRead.isFailure) {
+                    return@synchronized ZoteroIdentityCommitOutcome.NOT_COMMITTED
+                }
+                val oldApiKey = oldApiKeyRead.getOrNull()
+                val oldSecretCommitId = oldSecretCommitIdRead.getOrNull()
+                val priorPending = pendingSnapshot
+                val priorRecovery = zoteroIdentityRecoveryRequired
+                val priorPendingPresent = pendingSnapshot.present
+                val priorHealthy = (oldActiveId == null && oldSecretCommitId == null) ||
+                    (oldActiveId != null && oldActiveId == oldSecretCommitId && oldApiKey != null)
+                val priorHasLiveEvidence = priorPendingPresent || priorRecovery
+                val priorPrevious: String?
+                if (priorHasLiveEvidence) {
+                    val priorPreviousRead = runCatching {
+                        activeSecretStore.getString(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT)
+                    }
+                    if (priorPreviousRead.isFailure) {
+                        return@synchronized ZoteroIdentityCommitOutcome.NOT_COMMITTED
+                    }
+                    priorPrevious = priorPreviousRead.getOrNull()?.takeIf { it.isNotBlank() }
+                } else {
+                    val removed = runCatching {
+                        activeSecretStore.removeKeys(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT)
+                    }
+                    val verified = if (removed.isSuccess) {
+                        runCatching { activeSecretStore.getString(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT) }
+                    } else {
+                        null
+                    }
+                    val preDeleteOk = !hasParkedSecretWrites &&
+                        removed.isSuccess &&
+                        verified != null &&
+                        verified.isSuccess &&
+                        verified.getOrNull() == null
+                    if (!preDeleteOk) {
+                        return@synchronized ZoteroIdentityCommitOutcome.NOT_COMMITTED
+                    }
+                    priorPrevious = null
+                }
+
+                zoteroIdentityCommitInProgressFlag = true
+                inProgressSet = true
+                bumpSecretRevision()
+
+                val commitId = newCommitToken()
+                val intent = linkedMapOf(
+                    KEY_ZOTERO_IDENTITY_PENDING_OLD_COMMIT_ID to oldSecretCommitId,
+                    KEY_ZOTERO_IDENTITY_PENDING_USER_ID to normUserId,
+                    KEY_ZOTERO_IDENTITY_PENDING_USERNAME to normUsername,
+                    KEY_ZOTERO_IDENTITY_PENDING_READ_ONLY to readOnlyVerified.toString(),
+                    KEY_ZOTERO_IDENTITY_PENDING_HAD_PREVIOUS_KEY to (oldApiKey != null).toString(),
+                    KEY_ZOTERO_IDENTITY_PENDING_COMMIT_ID to commitId,
+                    KEY_ZOTERO_IDENTITY_PENDING_INTENT_READY to commitId
+                )
+                val intentWritten = writeGeneralDurably(GeneralPrefsWrite(strings = intent))
+                if (!intentWritten) {
+                    val cleanupOk = restoreZoteroPendingFields(priorPending)
+                    zoteroIdentityRecoveryRequiredFlag = if (!cleanupOk) {
+                        true
+                    } else {
+                        priorRecovery || !priorHealthy || priorPendingPresent
+                    }
+                    emit = true
+                    return@synchronized if (zoteroIdentityRecoveryRequiredFlag) {
+                        ZoteroIdentityCommitOutcome.RECOVERY_REQUIRED
+                    } else {
+                        ZoteroIdentityCommitOutcome.NOT_COMMITTED
+                    }
+                }
+
+                val batch = SecretWriteBatch(
+                    listOf(
+                        SecretMutation.PutString(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT, oldApiKey),
+                        SecretMutation.PutString(SECRET_ZOTERO_API_KEY, normApiKey),
+                        SecretMutation.PutString(SECRET_ZOTERO_IDENTITY_COMMIT_ID, commitId)
+                    )
+                )
+                val secretOutcome = activeSecretStore.writeBatch(batch)
+                bumpSecretRevision()
+                val restorableRecovery = priorHealthy && !priorRecovery && !priorPendingPresent
+                fun finishFailure(cleanupOk: Boolean): ZoteroIdentityCommitOutcome {
+                    zoteroIdentityRecoveryRequiredFlag = !(cleanupOk && restorableRecovery)
+                    emit = true
+                    return if (zoteroIdentityRecoveryRequiredFlag) {
+                        ZoteroIdentityCommitOutcome.RECOVERY_REQUIRED
+                    } else {
+                        ZoteroIdentityCommitOutcome.NOT_COMMITTED
+                    }
+                }
+                val previousRestore: SecretMutation = if (priorPrevious != null) {
+                    SecretMutation.PutString(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT, priorPrevious)
+                } else {
+                    SecretMutation.Remove(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT)
+                }
+                when (secretOutcome) {
+                    SecretBatchCommitOutcome.PERSISTED -> {
+                        val commitGeneral = linkedMapOf<String, String?>(
+                            KEY_ZOTERO_USER_ID to normUserId,
+                            KEY_ZOTERO_USERNAME to normUsername,
+                            KEY_ZOTERO_IDENTITY_COMMIT_ID to commitId,
+                            KEY_ZOTERO_IDENTITY_APPLY_PENDING to null
+                        )
+                        commitGeneral.putAll(clearedZoteroPendingFields())
+                        val committed = writeGeneralDurably(
+                            GeneralPrefsWrite(
+                                strings = commitGeneral,
+                                booleans = mapOf(KEY_ZOTERO_READ_ONLY_VERIFIED to readOnlyVerified)
+                            )
+                        )
+                        if (committed) {
+                            runCatching {
+                                activeSecretStore.removeKeys(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT)
+                            }
+                            zoteroIdentityRecoveryRequiredFlag = false
+                            bumpSecretRevision()
+                            emit = true
+                            ZoteroIdentityCommitOutcome.COMMITTED
+                        } else {
+                            val restoreActive = linkedMapOf<String, String?>(
+                                KEY_ZOTERO_USER_ID to oldUserId,
+                                KEY_ZOTERO_USERNAME to oldUsername,
+                                KEY_ZOTERO_IDENTITY_COMMIT_ID to oldActiveId
+                            )
+                            restoreActive.putAll(pendingFieldsMap(priorPending))
+                            val generalRestored = writeGeneralDurably(
+                                GeneralPrefsWrite(
+                                    strings = restoreActive,
+                                    booleans = mapOf(KEY_ZOTERO_READ_ONLY_VERIFIED to oldReadOnly)
+                                )
+                            )
+                            val secretRestored = try {
+                                activeSecretStore.writeBatch(
+                                    SecretWriteBatch(
+                                        listOf(
+                                            SecretMutation.PutString(SECRET_ZOTERO_API_KEY, oldApiKey),
+                                            SecretMutation.PutString(SECRET_ZOTERO_IDENTITY_COMMIT_ID, oldSecretCommitId),
+                                            previousRestore
+                                        )
+                                    )
+                                ) == SecretBatchCommitOutcome.PERSISTED
+                            } catch (e: Exception) {
+                                false
+                            }
+                            val pendingRestored = if (generalRestored) {
+                                true
+                            } else {
+                                restoreZoteroPendingFields(priorPending)
+                            }
+                            finishFailure(generalRestored && secretRestored && pendingRestored)
+                        }
+                    }
+                    SecretBatchCommitOutcome.NOT_PERSISTED -> {
+                        val cleanupOk = restoreZoteroPendingFields(priorPending)
+                        finishFailure(cleanupOk)
+                    }
+                    SecretBatchCommitOutcome.APPLIED_VOLATILE_ONLY -> {
+                        val secretReverseOk = try {
+                            val reverseOutcome = activeSecretStore.writeBatch(
+                                SecretWriteBatch(
+                                    listOf(
+                                        SecretMutation.PutString(SECRET_ZOTERO_API_KEY, oldApiKey),
+                                        SecretMutation.PutString(SECRET_ZOTERO_IDENTITY_COMMIT_ID, oldSecretCommitId),
+                                        previousRestore
+                                    )
+                                )
+                            )
+                            reverseOutcome == SecretBatchCommitOutcome.PERSISTED ||
+                                reverseOutcome == SecretBatchCommitOutcome.APPLIED_VOLATILE_ONLY
+                        } catch (e: Exception) {
+                            false
+                        }
+                        val pendingRestoreOk = restoreZoteroPendingFields(priorPending)
+                        finishFailure(secretReverseOk && pendingRestoreOk)
+                    }
+                    SecretBatchCommitOutcome.STORAGE_DEGRADED -> {
+                        restoreZoteroPendingFields(priorPending)
+                        zoteroIdentityRecoveryRequiredFlag = true
+                        emit = true
+                        ZoteroIdentityCommitOutcome.RECOVERY_REQUIRED
+                    }
+                    SecretBatchCommitOutcome.PARTIAL_UNKNOWN -> {
+                        val secretRestoreOk = try {
+                            activeSecretStore.writeBatch(
+                                SecretWriteBatch(
+                                    listOf(
+                                        SecretMutation.PutString(SECRET_ZOTERO_API_KEY, oldApiKey),
+                                        SecretMutation.PutString(SECRET_ZOTERO_IDENTITY_COMMIT_ID, oldSecretCommitId),
+                                        previousRestore
+                                    )
+                                )
+                            ) == SecretBatchCommitOutcome.PERSISTED
+                        } catch (e: Exception) {
+                            false
+                        }
+                        val pendingRestoreOk = restoreZoteroPendingFields(priorPending)
+                        finishFailure(secretRestoreOk && pendingRestoreOk)
+                    }
+                }
+            } finally {
+                if (inProgressSet) {
+                    zoteroIdentityCommitInProgressFlag = false
+                    bumpSecretRevision()
+                    emit = true
+                }
+            }
+        }
+        if (emit) emitSnapshot()
+        return result
+    }
+
+    private fun reconcileStartupCommitsLocked() {
+        val odApply = readGeneralControl(KEY_ONEDRIVE_SESSION_APPLY_PENDING)
+        if (!odApply.ok || odApply.value != null) {
+            oneDriveSessionQuarantinedFlag = true
+        } else {
+            reconcileOneDriveCommitMarkerLocked()
+        }
+        val zApply = readGeneralControl(KEY_ZOTERO_IDENTITY_APPLY_PENDING)
+        if (!zApply.ok || zApply.value != null) {
+            zoteroIdentityRecoveryRequiredFlag = true
+        } else {
+            reconcileZoteroIdentityLocked()
+        }
+    }
+
+    private fun readbackEmpty(sessionKeys: Array<String>): Boolean {
+        val longKeys = setOf(
+            SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+            SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+            SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT
+        )
+        val stringKeys = sessionKeys.filter { it !in longKeys }.toSet()
+        val read = readBatchForSummary(
+            SecretBatchRequest(stringKeys = stringKeys, longKeys = longKeys)
+        )
+        if (!read.complete) return false
+        return read.result.values.all { (key, value) ->
+            when (value) {
+                is SecretBatchValue.Text -> value.value == null
+                is SecretBatchValue.Number -> key in longKeys && value.value == 0L
+            }
+        }
+    }
+
+    private fun reconcileOneDriveCommitMarkerLocked() {
+        val marker = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
+        if (!marker.ok) {
+            oneDriveSessionQuarantinedFlag = true
+            return
+        }
+        if (marker.value == null) return
+        if (secretReadHealth() == SecretReadHealth.UNKNOWN || initFailure != null) {
+            oneDriveSessionQuarantinedFlag = true
+            return
+        }
+        val read = readBatchForSummary(RECONCILE_ONEDRIVE_SESSION_BATCH)
+        if (!read.complete || hasDegradedSecretFallback || hasParkedSecretWrites) {
+            oneDriveSessionQuarantinedFlag = true
+            return
+        }
+        val batch = read.result
+        val commitIdRaw = batch.text(SECRET_ONEDRIVE_SESSION_COMMIT_ID)
+        val legacy = readGeneralControl(KEY_ONEDRIVE_SCOPE_STATUS)
+        val applyPending = readGeneralControl(KEY_ONEDRIVE_SESSION_APPLY_PENDING)
+        if (commitIdRaw == marker.value) {
+            val cleanup = linkedMapOf<String, String?>(
+                KEY_ONEDRIVE_SESSION_COMMIT_PENDING to null
+            )
+            if (!legacy.ok || legacy.value != null) cleanup[KEY_ONEDRIVE_SCOPE_STATUS] = null
+            if (!applyPending.ok || applyPending.value != null) {
+                cleanup[KEY_ONEDRIVE_SESSION_APPLY_PENDING] = null
+            }
+            writeGeneralDurably(GeneralPrefsWrite(strings = cleanup))
+            oneDriveSessionQuarantinedFlag = false
+            return
+        }
+        val access = batch.text(SECRET_ONEDRIVE_ACCESS_TOKEN)
+        val refresh = batch.text(SECRET_ONEDRIVE_REFRESH_TOKEN)
+        val email = batch.text(SECRET_ONEDRIVE_ACCOUNT_EMAIL)
+        val displayName = batch.text(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME)
+        val expires = batch.number(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT)
+        val scopeRaw = batch.text(SECRET_ONEDRIVE_SCOPE_STATUS)
+        val materialAbsent = access.isNullOrBlank() && refresh.isNullOrBlank() &&
+            email.isNullOrBlank() && displayName.isNullOrBlank() && expires == 0L
+        val metadataResidue = commitIdRaw != null || scopeRaw != null
+        if (materialAbsent && !metadataResidue) {
+            val cleanup = linkedMapOf<String, String?>(
+                KEY_ONEDRIVE_SESSION_COMMIT_PENDING to null
+            )
+            if (!applyPending.ok || applyPending.value != null) {
+                cleanup[KEY_ONEDRIVE_SESSION_APPLY_PENDING] = null
+            }
+            val ok = writeGeneralDurably(GeneralPrefsWrite(strings = cleanup))
+            oneDriveSessionQuarantinedFlag = !ok
+            return
+        }
+        val sessionKeys = arrayOf(
+            SECRET_ONEDRIVE_ACCESS_TOKEN,
+            SECRET_ONEDRIVE_REFRESH_TOKEN,
+            SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+            SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
+            SECRET_ONEDRIVE_PKCE_VERIFIER,
+            SECRET_ONEDRIVE_OAUTH_STATE,
+            SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+            SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+            SECRET_ONEDRIVE_SCOPE_STATUS,
+            SECRET_ONEDRIVE_SESSION_COMMIT_ID
+        )
+        val removed = runCatching { activeSecretStore.removeKeys(*sessionKeys) }
+        val secretCleanupOk = removed.isSuccess &&
+            initFailure == null &&
+            !hasParkedSecretWrites &&
+            !hasDegradedSecretFallback &&
+            readbackEmpty(sessionKeys)
+        if (!secretCleanupOk) {
+            oneDriveSessionQuarantinedFlag = true
+            return
+        }
+        bumpSecretRevision()
+        val cleared = writeGeneralDurably(
+            GeneralPrefsWrite(
+                strings = linkedMapOf(
+                    KEY_ONEDRIVE_SESSION_COMMIT_PENDING to null,
+                    KEY_ONEDRIVE_ISSUED_CLIENT_ID to null,
+                    KEY_ONEDRIVE_ACCOUNT_EMAIL to null,
+                    KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME to null,
+                    KEY_ONEDRIVE_SCOPE_STATUS to null,
+                    KEY_ONEDRIVE_SESSION_APPLY_PENDING to null
+                )
+            )
+        )
+        oneDriveSessionQuarantinedFlag = !cleared
+    }
+
+    private fun reconcileZoteroIdentityLocked() {
+        val pending = readZoteroPendingSnapshot()
+        if (!pending.ok) {
+            zoteroIdentityRecoveryRequiredFlag = true
+            return
+        }
+        if (pending.present) {
+            if (!pending.complete) {
+                zoteroIdentityRecoveryRequiredFlag = true
+                return
+            }
+            if (initFailure != null) {
+                zoteroIdentityRecoveryRequiredFlag = true
+                return
+            }
+            val secretRead = readBatchForSummary(ZOTERO_RECONCILE_SECRET_BATCH)
+            if (!secretRead.complete || hasDegradedSecretFallback || hasParkedSecretWrites) {
+                zoteroIdentityRecoveryRequiredFlag = true
+                return
+            }
+            val apiKey = secretRead.result.text(SECRET_ZOTERO_API_KEY)
+            val previousKey = secretRead.result.text(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT)
+            val secretCommitId = secretRead.result.text(SECRET_ZOTERO_IDENTITY_COMMIT_ID)
+            if (secretCommitId == pending.commitId && !apiKey.isNullOrBlank()) {
+                val promote = linkedMapOf<String, String?>(
+                    KEY_ZOTERO_USER_ID to pending.userId,
+                    KEY_ZOTERO_USERNAME to pending.username,
+                    KEY_ZOTERO_IDENTITY_COMMIT_ID to pending.commitId,
+                    KEY_ZOTERO_IDENTITY_APPLY_PENDING to null
+                )
+                promote.putAll(clearedZoteroPendingFields())
+                val promoted = writeGeneralDurably(
+                    GeneralPrefsWrite(
+                        strings = promote,
+                        booleans = mapOf(KEY_ZOTERO_READ_ONLY_VERIFIED to (pending.readOnly == "true"))
+                    )
+                )
+                if (promoted) {
+                    runCatching { activeSecretStore.removeKeys(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT) }
+                    zoteroIdentityRecoveryRequiredFlag = false
+                } else {
+                    zoteroIdentityRecoveryRequiredFlag = true
+                }
+                return
+            }
+            if (pending.hadPreviousKey == "true") {
+                if (previousKey == null) {
+                    zoteroIdentityRecoveryRequiredFlag = true
+                    return
+                }
+                val restoreOutcome = try {
+                    activeSecretStore.writeBatch(
+                        SecretWriteBatch(
+                            listOf(
+                                SecretMutation.PutString(SECRET_ZOTERO_API_KEY, previousKey),
+                                SecretMutation.PutString(SECRET_ZOTERO_IDENTITY_COMMIT_ID, pending.oldCommitId),
+                                SecretMutation.Remove(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT)
+                            )
+                        )
+                    )
+                } catch (e: Exception) {
+                    null
+                }
+                if (restoreOutcome == SecretBatchCommitOutcome.PERSISTED &&
+                    writeGeneralDurably(GeneralPrefsWrite(strings = clearedZoteroPendingFields()))
+                ) {
+                    zoteroIdentityRecoveryRequiredFlag = false
+                } else {
+                    zoteroIdentityRecoveryRequiredFlag = true
+                }
+                return
+            }
+            val activeIdRead = readGeneralControl(KEY_ZOTERO_IDENTITY_COMMIT_ID)
+            val currentActiveId = activeIdRead.value
+            val gateOk = activeIdRead.ok &&
+                pending.oldCommitId == null &&
+                currentActiveId == null &&
+                (secretCommitId == null || secretCommitId == pending.commitId)
+            if (!gateOk) {
+                zoteroIdentityRecoveryRequiredFlag = true
+                return
+            }
+            val clearOutcome = try {
+                activeSecretStore.writeBatch(
+                    SecretWriteBatch(
+                        listOf(
+                            SecretMutation.PutString(SECRET_ZOTERO_API_KEY, null),
+                            SecretMutation.PutString(SECRET_ZOTERO_IDENTITY_COMMIT_ID, null),
+                            SecretMutation.Remove(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT)
+                        )
+                    )
+                )
+            } catch (e: Exception) {
+                null
+            }
+            if (clearOutcome == SecretBatchCommitOutcome.PERSISTED &&
+                writeGeneralDurably(GeneralPrefsWrite(strings = clearedZoteroPendingFields()))
+            ) {
+                zoteroIdentityRecoveryRequiredFlag = false
+            } else {
+                zoteroIdentityRecoveryRequiredFlag = true
+            }
+            return
+        }
+        val activeIdRead = readGeneralControl(KEY_ZOTERO_IDENTITY_COMMIT_ID)
+        if (!activeIdRead.ok) {
+            zoteroIdentityRecoveryRequiredFlag = true
+            return
+        }
+        val currentActiveId = activeIdRead.value ?: return
+        if (initFailure != null) {
+            zoteroIdentityRecoveryRequiredFlag = true
+            return
+        }
+        val secretRead = readBatchForSummary(ZOTERO_RECONCILE_SECRET_BATCH)
+        if (!secretRead.complete || hasDegradedSecretFallback || hasParkedSecretWrites) {
+            zoteroIdentityRecoveryRequiredFlag = true
+            return
+        }
+        val apiKey = secretRead.result.text(SECRET_ZOTERO_API_KEY)
+        val secretCommitId = secretRead.result.text(SECRET_ZOTERO_IDENTITY_COMMIT_ID)
+        val previousKey = secretRead.result.text(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT)
+        if (secretCommitId == currentActiveId && !apiKey.isNullOrBlank()) {
+            if (previousKey != null) {
+                runCatching { activeSecretStore.removeKeys(SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT) }
+            }
+            zoteroIdentityRecoveryRequiredFlag = false
+        } else {
+            zoteroIdentityRecoveryRequiredFlag = true
+        }
+    }
+
+    private fun reconcileLegacyScopeMigrationLocked(read: SnapshotBatchRead) {
+        if (!read.complete || oneDriveSessionQuarantined) return
+        val odApply = readGeneralControl(KEY_ONEDRIVE_SESSION_APPLY_PENDING)
+        if (!odApply.ok || odApply.value != null) return
+        val marker = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
+        if (!marker.ok || marker.value != null) return
+        val scopeRaw = read.result.text(SECRET_ONEDRIVE_SCOPE_STATUS)
+        val commitIdRaw = read.result.text(SECRET_ONEDRIVE_SESSION_COMMIT_ID)
+        if (scopeRaw == null || commitIdRaw != null) return
+        val prevLegacy = runCatching { generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS) }.getOrNull()
+        val legacyWritten = writeGeneralDurably(
+            GeneralPrefsWrite(strings = mapOf(KEY_ONEDRIVE_SCOPE_STATUS to scopeRaw))
+        )
+        if (!legacyWritten) {
+            writeGeneralDurably(GeneralPrefsWrite(strings = mapOf(KEY_ONEDRIVE_SCOPE_STATUS to prevLegacy)))
+            oneDriveSessionQuarantinedFlag = true
+            return
+        }
+        val removed = runCatching { activeSecretStore.removeKeys(SECRET_ONEDRIVE_SCOPE_STATUS) }
+        val verified = if (removed.isSuccess) {
+            runCatching { activeSecretStore.getString(SECRET_ONEDRIVE_SCOPE_STATUS) }
+        } else {
+            null
+        }
+        val migrated = removed.isSuccess &&
+            !hasParkedSecretWrites &&
+            verified != null &&
+            verified.isSuccess &&
+            verified.getOrNull() == null
+        if (migrated) {
+            bumpSecretRevision()
+        } else {
+            writeGeneralDurably(GeneralPrefsWrite(strings = mapOf(KEY_ONEDRIVE_SCOPE_STATUS to prevLegacy)))
+            oneDriveSessionQuarantinedFlag = true
+        }
+    }
+
+    internal fun clearOneDriveScopeForRollback() {
+        synchronized(secretStateLock) {
+            activeSecretStore.removeKeys(SECRET_ONEDRIVE_SCOPE_STATUS)
+        }
+        writeGeneralDurably(GeneralPrefsWrite(strings = mapOf(KEY_ONEDRIVE_SCOPE_STATUS to null)))
+        bumpSecretRevision()
+    }
+
+    internal fun restoreOneDriveScopeForRollback(status: OneDriveScopeStatus, legacyFormat: Boolean): Boolean {
+        return if (legacyFormat) {
+            val legacyWritten = writeGeneralDurably(
+                GeneralPrefsWrite(strings = mapOf(KEY_ONEDRIVE_SCOPE_STATUS to status.persistedValue))
+            )
+            synchronized(secretStateLock) {
+                runCatching { activeSecretStore.removeKeys(SECRET_ONEDRIVE_SCOPE_STATUS) }
+            }
+            if (legacyWritten) {
+                bumpSecretRevision()
+                emitSnapshot()
+            }
+            legacyWritten
+        } else {
+            oneDriveScopeStatus = status
+            true
+        }
     }
 
     private fun migrateLegacyAccountEmail() {
@@ -2940,6 +4718,20 @@ class AppPreferences internal constructor(
         val hasAccess = !access.isNullOrBlank()
         val hasRefresh = !refresh.isNullOrBlank()
         val hasTokens = hasAccess || hasRefresh
+        val scope = startupScopeStatus(batch)
+        // A seed stamped with an older revision (a downgrade raced this read) can never pass
+        // OneDriveAuthManager.currentStartupSeed(): keep its pre-downgrade account snapshot for the
+        // in-memory seed only, while every current/published seed of an untrusted store signs out.
+        val account = if (secretsUntrustedForPublishedAccount() && secretRevisionCounter.get() == revision) {
+            OneDriveAccountInfo(isSignedIn = false)
+        } else {
+            OneDriveAccountInfo(
+                isSignedIn = hasTokens,
+                displayName = if (hasTokens) displayName else null,
+                email = if (hasTokens) email else null,
+                expiresAtMillis = if (hasTokens) batch.number(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT) else 0L
+            )
+        }
         return OneDriveStartupSeed(
             credentialRevision = revision,
             hasAccessToken = hasAccess,
@@ -2950,13 +4742,20 @@ class AppPreferences internal constructor(
                 !pkce.isNullOrBlank() ||
                 !oauthState.isNullOrBlank() ||
                 oauthStateCreatedAt > 0L,
-            account = OneDriveAccountInfo(
-                isSignedIn = hasTokens,
-                displayName = if (hasTokens) displayName else null,
-                email = if (hasTokens) email else null,
-                expiresAtMillis = if (hasTokens) batch.number(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT) else 0L
-            ),
-            complete = complete
+            account = account,
+            complete = complete,
+            oneDriveScopeStatus = scope
+        )
+    }
+
+    private fun startupScopeStatus(batch: SecretBatchResult): OneDriveScopeStatus {
+        if (oneDriveSessionQuarantined || hasDegradedSecretFallback) {
+            return OneDriveScopeStatus.UNVERIFIED
+        }
+        val scopeRaw = batch.text(SECRET_ONEDRIVE_SCOPE_STATUS)
+        if (scopeRaw != null) return OneDriveScopeStatus.fromPersisted(scopeRaw)
+        return OneDriveScopeStatus.fromPersisted(
+            runCatching { generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS) }.getOrNull()
         )
     }
 
@@ -2965,7 +4764,11 @@ class AppPreferences internal constructor(
         batch: SecretBatchResult
     ): SecretSnapshotSummary {
         val apiKey = batch.text(SECRET_ZOTERO_API_KEY)
+        val quarantined = oneDriveSessionQuarantined
+        val accountUntrusted = secretsUntrustedForPublishedAccount()
+        val zoteroMasked = zoteroIdentityCommitInProgress || zoteroIdentityRecoveryRequired
         val maskedKey = when {
+            zoteroMasked -> ""
             apiKey.isNullOrEmpty() -> ""
             apiKey.length <= 4 -> "••••"
             else -> "••••••${apiKey.takeLast(4)}"
@@ -2974,14 +4777,17 @@ class AppPreferences internal constructor(
         val refresh = batch.text(SECRET_ONEDRIVE_REFRESH_TOKEN)
         return SecretSnapshotSummary(
             credentialRevision = revision,
-            hasZoteroApiKey = !apiKey.isNullOrBlank(),
+            hasZoteroApiKey = !zoteroMasked && !apiKey.isNullOrBlank(),
             maskedZoteroApiKey = maskedKey,
-            hasOneDriveToken = !access.isNullOrBlank() || !refresh.isNullOrBlank(),
-            oneDriveAccountEmail = batch.text(SECRET_ONEDRIVE_ACCOUNT_EMAIL),
-            oneDriveAccountDisplayName = batch.text(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME),
+            hasOneDriveToken = if (accountUntrusted) false else (!access.isNullOrBlank() || !refresh.isNullOrBlank()),
+            oneDriveAccountEmail = if (accountUntrusted) null else batch.text(SECRET_ONEDRIVE_ACCOUNT_EMAIL),
+            oneDriveAccountDisplayName = if (accountUntrusted) null else batch.text(SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME),
             // Read activeSecretStore directly to avoid a forward property-initializer reference.
             isHardwareBackedKeystore = activeSecretStore.isInsideSecureHardware,
-            isStrongBoxBackedKeystore = activeSecretStore.isStrongBoxBacked
+            isStrongBoxBackedKeystore = activeSecretStore.isStrongBoxBacked,
+            oneDriveScopeStatus = startupScopeStatus(batch),
+            oneDriveSessionQuarantined = quarantined,
+            zoteroIdentityMasked = zoteroMasked
         )
     }
 
@@ -3007,7 +4813,7 @@ class AppPreferences internal constructor(
             isSecureStorageAvailable = isSecureStorageAvailable,
             isHardwareBackedKeystore = summary.isHardwareBackedKeystore,
             secureStorageError = secureStorageError,
-            oneDriveScopeStatus = oneDriveScopeStatus,
+            oneDriveScopeStatus = summary.oneDriveScopeStatus,
             isStrongBoxBackedKeystore = summary.isStrongBoxBackedKeystore,
             themeMode = themeMode,
             autoSyncEnabled = autoSyncEnabled,
@@ -3082,6 +4888,10 @@ class AppPreferences internal constructor(
         internal const val SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT = "onedrive_sign_in_attempt_at"
         internal const val SECRET_ONEDRIVE_ACCOUNT_EMAIL = "onedrive_account_email"
         internal const val SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME = "onedrive_account_display_name"
+        internal const val SECRET_ONEDRIVE_SCOPE_STATUS = "onedrive_scope_status"
+        internal const val SECRET_ONEDRIVE_SESSION_COMMIT_ID = "onedrive_session_commit_id"
+        internal const val SECRET_ZOTERO_IDENTITY_COMMIT_ID = "zotero_identity_commit_id"
+        internal const val SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT = "zotero_api_key_previous_commit"
 
         /**
          * Exhaustive list of secret keys used by [clearAllSecrets]. The blanket store wipe also
@@ -3089,6 +4899,27 @@ class AppPreferences internal constructor(
          * step stays auditable and a regression is caught during review.
          */
         internal val ALL_SECRET_KEYS = arrayOf(
+            SECRET_ZOTERO_API_KEY,
+            SECRET_ONEDRIVE_ACCESS_TOKEN,
+            SECRET_ONEDRIVE_REFRESH_TOKEN,
+            SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+            SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT,
+            SECRET_ONEDRIVE_PKCE_VERIFIER,
+            SECRET_ONEDRIVE_OAUTH_STATE,
+            SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+            SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+            SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+            SECRET_ONEDRIVE_SCOPE_STATUS,
+            SECRET_ONEDRIVE_SESSION_COMMIT_ID,
+            SECRET_ZOTERO_IDENTITY_COMMIT_ID,
+            SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT
+        )
+
+        /**
+         * Secret keys the legacy `EncryptedSharedPreferences` container may still hold. The
+         * legacy reader only reads these, so new-format keys never change the migrated count.
+         */
+        internal val LEGACY_SECRET_KEYS = arrayOf(
             SECRET_ZOTERO_API_KEY,
             SECRET_ONEDRIVE_ACCESS_TOKEN,
             SECRET_ONEDRIVE_REFRESH_TOKEN,
@@ -3113,6 +4944,51 @@ class AppPreferences internal constructor(
             SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
         )
 
+        internal val ONEDRIVE_SESSION_GUARD_KEYS: Set<String> =
+            ONEDRIVE_SESSION_SECRET_KEYS + SECRET_ONEDRIVE_SCOPE_STATUS
+
+        private val ONEDRIVE_MATERIAL_SECRET_BATCH = SecretBatchRequest(
+            stringKeys = setOf(
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                SECRET_ONEDRIVE_PKCE_VERIFIER,
+                SECRET_ONEDRIVE_OAUTH_STATE
+            ),
+            longKeys = setOf(
+                SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+                SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+                SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT
+            )
+        )
+
+        private val RECONCILE_ONEDRIVE_SESSION_BATCH = SecretBatchRequest(
+            stringKeys = setOf(
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                SECRET_ONEDRIVE_PKCE_VERIFIER,
+                SECRET_ONEDRIVE_OAUTH_STATE,
+                SECRET_ONEDRIVE_SCOPE_STATUS,
+                SECRET_ONEDRIVE_SESSION_COMMIT_ID
+            ),
+            longKeys = setOf(
+                SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+                SECRET_ONEDRIVE_OAUTH_STATE_CREATED_AT,
+                SECRET_ONEDRIVE_SIGN_IN_ATTEMPT_AT
+            )
+        )
+
+        private val ZOTERO_RECONCILE_SECRET_BATCH = SecretBatchRequest(
+            stringKeys = setOf(
+                SECRET_ZOTERO_API_KEY,
+                SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT,
+                SECRET_ZOTERO_IDENTITY_COMMIT_ID
+            )
+        )
+
         internal val STARTUP_SECRET_BATCH = SecretBatchRequest(
             stringKeys = setOf(
                 SECRET_ZOTERO_API_KEY,
@@ -3121,7 +4997,9 @@ class AppPreferences internal constructor(
                 SECRET_ONEDRIVE_PKCE_VERIFIER,
                 SECRET_ONEDRIVE_OAUTH_STATE,
                 SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                SECRET_ONEDRIVE_SCOPE_STATUS,
+                SECRET_ONEDRIVE_SESSION_COMMIT_ID
             ),
             longKeys = setOf(
                 SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
@@ -3137,7 +5015,8 @@ class AppPreferences internal constructor(
                 SECRET_ONEDRIVE_PKCE_VERIFIER,
                 SECRET_ONEDRIVE_OAUTH_STATE,
                 SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                SECRET_ZOTERO_API_KEY_PREVIOUS_COMMIT
             )
         )
 
@@ -3147,7 +5026,10 @@ class AppPreferences internal constructor(
                 SECRET_ONEDRIVE_ACCESS_TOKEN,
                 SECRET_ONEDRIVE_REFRESH_TOKEN,
                 SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                SECRET_ONEDRIVE_SCOPE_STATUS,
+                SECRET_ONEDRIVE_SESSION_COMMIT_ID,
+                SECRET_ZOTERO_IDENTITY_COMMIT_ID
             ),
             longKeys = setOf(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT)
         )
@@ -3155,12 +5037,25 @@ class AppPreferences internal constructor(
         internal const val KEY_ZOTERO_USER_ID = "zotero_user_id"
         internal const val KEY_ZOTERO_USERNAME = "zotero_username"
         internal const val KEY_ZOTERO_READ_ONLY_VERIFIED = "zotero_read_only_verified"
+        internal const val KEY_ZOTERO_IDENTITY_COMMIT_ID = "zotero_identity_commit_id"
+        internal const val KEY_ZOTERO_IDENTITY_PENDING_COMMIT_ID = "zotero_identity_pending_commit_id"
+        internal const val KEY_ZOTERO_IDENTITY_PENDING_OLD_COMMIT_ID = "zotero_identity_pending_old_commit_id"
+        internal const val KEY_ZOTERO_IDENTITY_PENDING_USER_ID = "zotero_identity_pending_user_id"
+        internal const val KEY_ZOTERO_IDENTITY_PENDING_USERNAME = "zotero_identity_pending_username"
+        internal const val KEY_ZOTERO_IDENTITY_PENDING_READ_ONLY = "zotero_identity_pending_read_only"
+        internal const val KEY_ZOTERO_IDENTITY_PENDING_HAD_PREVIOUS_KEY = "zotero_identity_pending_had_previous_key"
+        internal const val KEY_ZOTERO_IDENTITY_PENDING_INTENT_READY = "zotero_identity_pending_intent_ready"
+        internal const val KEY_ZOTERO_IDENTITY_APPLY_PENDING = "zotero_identity_apply_pending"
         internal const val KEY_PARSE_FAILURE_COUNTS = "zotero_parse_failure_counts"
         internal const val KEY_PARSE_FAILURE_APPLIED_THROUGH_VERSION =
             "zotero_parse_failure_applied_through_version"
         internal const val KEY_LAST_SYNC_FAILURE_WAS_FULL_REFETCH = "zotero_last_sync_failure_was_full_refetch"
+        internal const val KEY_CACHE_GENERATION = "zotero_cache_generation"
         internal const val KEY_ONEDRIVE_CLIENT_ID = "onedrive_client_id"
+        internal const val KEY_ONEDRIVE_ISSUED_CLIENT_ID = "onedrive_issued_client_id"
         internal const val KEY_ONEDRIVE_BASE_PATH = "onedrive_base_path"
+        internal const val KEY_ONEDRIVE_SESSION_COMMIT_PENDING = "onedrive_session_commit_pending"
+        internal const val KEY_ONEDRIVE_SESSION_APPLY_PENDING = "onedrive_session_apply_pending"
         internal const val KEY_LOCAL_STORAGE_MIRROR_PATH = "local_storage_mirror_path"
         internal const val KEY_ONEDRIVE_ACCOUNT_EMAIL = "onedrive_account_email"
         internal const val KEY_ONEDRIVE_ACCOUNT_DISPLAY_NAME = "onedrive_account_display_name"

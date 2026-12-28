@@ -357,6 +357,7 @@ class OneDrivePastedCallbackTest {
 
     @Test
     fun cancelPendingOAuthSession_clearsPkceStateButKeepsTokens() {
+        prefs.oneDriveClientId = "client-cancel"
         prefs.oneDriveAccessToken = "existing-access"
         prefs.oneDriveRefreshToken = "existing-refresh"
         authManager.buildAuthorizeUrl("client-cancel").getOrThrow()

@@ -31,6 +31,7 @@ import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.db.TagWithCount
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupException
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportOutcome
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportPlan
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupManager
@@ -70,6 +71,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.ContinueReadingSession
 import io.github.lionelsy.zoteroreader.data.prefs.StartupUiSeed
 import io.github.lionelsy.zoteroreader.data.prefs.StoredContinueReadingDismissal
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchCopy
+import io.github.lionelsy.zoteroreader.domain.AccountSwitchCleanupReport
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckFailure
@@ -80,6 +82,7 @@ import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.OneDriveClientIdUpdate
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.OneDriveSignOut
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
@@ -119,13 +122,14 @@ import io.github.lionelsy.zoteroreader.ui.pdf.switchedPdfSession
 import io.github.lionelsy.zoteroreader.ui.sidebar.CollectionExpansion
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
 import io.github.lionelsy.zoteroreader.ui.settings.ConfigBackupActionRunner
+import io.github.lionelsy.zoteroreader.ui.settings.OneDriveConfigSaveResult
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
+import io.github.lionelsy.zoteroreader.ui.settings.applyOneDriveConfigSave
 import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
 import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmState
 import io.github.lionelsy.zoteroreader.ui.transfer.translationBatchSummary
-import io.github.lionelsy.zoteroreader.sync.ClearAllAbort
 import io.github.lionelsy.zoteroreader.sync.MaintenanceGate
 import io.github.lionelsy.zoteroreader.sync.ClearAllDataOwner
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
@@ -1701,6 +1705,7 @@ class MainViewModel(
     private var startupSettingsArrived = !deferredRuntime
     private var startupOwnerBound = !deferredRuntime
     private var startupAccountArrived = !deferredRuntime
+    private val startupObserverGate = StartupObserverGate()
 
     private data class BoundRuntime(
         val prefs: AppPreferences,
@@ -1766,19 +1771,19 @@ class MainViewModel(
     // Core Navigation, Filter, Search & UI Overlay State
     // -------------------------------------------------------------------------
 
-    private val _navigationFilter = MutableStateFlow<NavigationFilter>(NavigationFilter.AllItems)
-    val navigationFilter: StateFlow<NavigationFilter> = _navigationFilter.asStateFlow()
+    private val _navigationFilter: MutableStateFlow<NavigationFilter> get() = pointers.navigationFilter
+    val navigationFilter: StateFlow<NavigationFilter> = pointers.navigationFilter.asStateFlow()
 
-    private val _searchQuery = MutableStateFlow("")
-    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+    private val _searchQuery: MutableStateFlow<String> get() = pointers.searchQuery
+    val searchQuery: StateFlow<String> = pointers.searchQuery.asStateFlow()
 
     // The order the user picked survives process death; the preference reads back the default
     // when nothing is stored or the stored name is unknown.
     private val _sortOrder: MutableStateFlow<ItemSortOrder> get() = pointers.sortOrder
     val sortOrder: StateFlow<ItemSortOrder> = pointers.sortOrder.asStateFlow()
 
-    private val _tagFilterQuery = MutableStateFlow("")
-    val tagFilterQuery: StateFlow<String> = _tagFilterQuery.asStateFlow()
+    private val _tagFilterQuery: MutableStateFlow<String> get() = pointers.tagFilterQuery
+    val tagFilterQuery: StateFlow<String> = pointers.tagFilterQuery.asStateFlow()
 
     // Effective expansion is derived from the persisted collapsed/pinned sets plus the tree's
     // default top-level expansion, so the sidebar survives process death and newly synced
@@ -2064,6 +2069,18 @@ class MainViewModel(
      * too.
      */
     val isClearingAllData: StateFlow<Boolean> = clearAllHandoff.isClearingAllData
+
+    /**
+     * True while the note of an unfinished wipe stays on disk: the next launch wipes again, so
+     * config imports and library syncs are refused until it is gone.
+     */
+    private val clearAllNoteUnresolved: StateFlow<Boolean> = clearAllHandoff.pendingNoteUnresolved
+
+    /** Drops a selection write-back captured under a stale reset generation or during a clear. */
+    private val selectionWriteback = SelectionWritebackGate(
+        currentResetGeneration = { pointers.resetGeneration.value },
+        clearingNow = { isClearingAllData.value }
+    )
 
     /**
      * Owns the full-screen note open path: a newer request invalidates and cancels the previous
@@ -2553,14 +2570,24 @@ class MainViewModel(
         },
         onLoaded = { result ->
             result.fold(
-                onSuccess = ::bindStartupRuntime,
-                onFailure = { error ->
-                    SafeCrashRecorder.recordNonFatal("viewmodel_startup_runtime", error)
-                    emitSnackbar(deps.strings[R.string.viewmodel_coroutine_recovered])
-                }
+                onSuccess = { bound ->
+                    try {
+                        bindStartupRuntime(bound)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (error: Throwable) {
+                        handleStartupRuntimeFailure(error)
+                        throw error
+                    }
+                },
+                onFailure = { error -> handleStartupRuntimeFailure(error) }
             )
         }
     )
+
+    val startupRuntimeState: StateFlow<StartupRuntimeState> =
+        if (deferredRuntime) runtimeBinder.state
+        else MutableStateFlow(StartupRuntimeState.READY).asStateFlow()
 
     init {
         if (deferredRuntime) {
@@ -2591,77 +2618,118 @@ class MainViewModel(
         boundSyncController = bound.syncController
         boundTransferCoordinator = bound.transferCoordinator
         boundMaintenanceGate = bound.maintenanceGate
-        clearAllHandoff.bindOwner(bound.clearAllOwner, viewModelScope)
-        startupOwnerBound = true
-
-        // Publish the DAO last so DAO-backed projections observe a fully bound prefs/auth graph
-        // when their first query runs.
+        // Publish the DAO last so DAO-backed projections observe a fully bound prefs/auth graph.
         libraryDaoSlot.value = bound.libraryDao
         _runtimeReady.value = true
         hydrateContinueReadingFromPrefs(bound.prefs)
-        observeContinueReadingValidity()
+        val registrationComplete = startupObserverGate.runSteps(startupObserverSteps(bound))
+        check(registrationComplete && startupObserverGate.isComplete) {
+            "startup observers incomplete"
+        }
+        snackbarQueue.removeTopic(STARTUP_FAILURE_TOPIC)
+        maybeFinishStartup()
+    }
 
-        viewModelScope.launch(safeCoroutineHandler) {
-            bound.prefs.settingsFlow.collect { snapshot ->
-                settingsSlot?.value = snapshot
-                if (!startupSettingsArrived) {
-                    startupSettingsArrived = true
-                    hydrateStartupPreferences(bound.prefs)
-                }
-                maybeFinishStartup()
-            }
-        }
-        viewModelScope.launch(safeCoroutineHandler) {
-            bound.zoteroSync.syncProgress.collect { progress ->
-                syncProgressSlot?.value = progress
-            }
-        }
-        viewModelScope.launch(safeCoroutineHandler) {
-            bound.oneDriveAuth.accountState.collect { account ->
-                oneDriveAccountSlot?.value = account
-                if (!startupAccountArrived) {
-                    startupAccountArrived = true
+    private fun startupObserverSteps(bound: BoundRuntime): List<Pair<String, () -> Unit>> = listOf(
+        "bind-owner" to {
+            clearAllHandoff.bindOwner(bound.clearAllOwner, viewModelScope)
+            startupOwnerBound = true
+        },
+        "continue-reading-validity" to { observeContinueReadingValidity() },
+        "collect-settings" to {
+            viewModelScope.launch(safeCoroutineHandler) {
+                bound.prefs.settingsFlow.collect { snapshot ->
+                    settingsSlot?.value = snapshot
+                    if (!startupSettingsArrived) {
+                        startupSettingsArrived = true
+                        hydrateStartupPreferences(bound.prefs)
+                    }
                     maybeFinishStartup()
                 }
             }
-        }
-        viewModelScope.launch(safeCoroutineHandler) {
-            bound.oneDriveFiles.downloadStates.collect { states ->
-                downloadStatesSlot?.value = states
+        },
+        "collect-sync-progress" to {
+            viewModelScope.launch(safeCoroutineHandler) {
+                bound.zoteroSync.syncProgress.collect { progress ->
+                    syncProgressSlot?.value = progress
+                }
             }
-        }
-        viewModelScope.launch(safeCoroutineHandler) {
-            downloadWaitNoticesOf(bound.oneDriveFiles).collect { notices ->
-                downloadWaitNoticesSlot?.value = notices
+        },
+        "collect-account-state" to {
+            viewModelScope.launch(safeCoroutineHandler) {
+                bound.oneDriveAuth.accountState.collect { account ->
+                    oneDriveAccountSlot?.value = account
+                    if (!startupAccountArrived) {
+                        startupAccountArrived = true
+                        maybeFinishStartup()
+                    }
+                }
             }
-        }
-        viewModelScope.launch(safeCoroutineHandler) {
-            bound.transferCoordinator.queue.collect { snapshot ->
-                transferQueueSlot.value = snapshot
+        },
+        "collect-download-states" to {
+            viewModelScope.launch(safeCoroutineHandler) {
+                bound.oneDriveFiles.downloadStates.collect { states ->
+                    downloadStatesSlot?.value = states
+                }
             }
-        }
-        viewModelScope.launch(safeCoroutineHandler) {
-            bound.transferCoordinator.notices.collect { notices ->
-                if (notices.isNotEmpty()) {
-                    notices.forEach { notice ->
-                        if (bound.transferCoordinator.consumeNotice(notice.id)) {
-                            emitSnackbar(transferCancelNoticeMessage(notice, deps.strings))
+        },
+        "collect-download-wait-notices" to {
+            viewModelScope.launch(safeCoroutineHandler) {
+                downloadWaitNoticesOf(bound.oneDriveFiles).collect { notices ->
+                    downloadWaitNoticesSlot?.value = notices
+                }
+            }
+        },
+        "collect-transfer-queue" to {
+            viewModelScope.launch(safeCoroutineHandler) {
+                bound.transferCoordinator.queue.collect { snapshot ->
+                    transferQueueSlot.value = snapshot
+                }
+            }
+        },
+        "collect-transfer-notices" to {
+            viewModelScope.launch(safeCoroutineHandler) {
+                bound.transferCoordinator.notices.collect { notices ->
+                    if (notices.isNotEmpty()) {
+                        notices.forEach { notice ->
+                            if (bound.transferCoordinator.consumeNotice(notice.id)) {
+                                emitSnackbar(transferCancelNoticeMessage(notice, deps.strings))
+                            }
                         }
                     }
                 }
             }
-        }
-        application.onAppStartupReadyForAutoSync()
+        },
+        "auto-sync-arm" to { application.onAppStartupReadyForAutoSync() },
+        "cache-notices" to { observeCacheNotices() },
+        "sync-cancellation-notices" to { observeSyncCancellationNotices() },
+        "oauth-callback-results" to { observeOAuthCallbackResults() },
+        "clear-all-wipe" to { observeClearAllWipe() },
+        "restore-onedrive-sign-in" to { restoreOneDriveSignInPendingState() },
+        "refresh-local-folder-status" to { refreshLocalFolderStatus() },
+        "refresh-offline-truth" to { refreshOfflineTruth() },
+        "mirror-path-changes" to { observeMirrorPathChanges(bound.prefs) }
+    )
 
-        observeCacheNotices()
-        observeSyncCancellationNotices()
-        observeOAuthCallbackResults()
-        observeClearAllWipe()
-        restoreOneDriveSignInPendingState()
-        refreshLocalFolderStatus()
-        refreshOfflineTruth()
-        observeMirrorPathChanges(bound.prefs)
-        maybeFinishStartup()
+    private fun handleStartupRuntimeFailure(error: Throwable) {
+        SafeCrashRecorder.recordNonFatal("viewmodel_startup_runtime", error)
+        emitStartupFailureNotice()
+    }
+
+    private fun emitStartupFailureNotice() {
+        snackbarQueue.removeTopic(STARTUP_FAILURE_TOPIC)
+        snackbarQueue.enqueue(
+            StartupGatePolicy.startupFailureNotice(
+                message = deps.strings[R.string.viewmodel_startup_load_failed],
+                retryLabel = deps.strings[R.string.viewmodel_action_retry],
+                onRetry = ::retryStartupRuntime
+            )
+        )
+    }
+
+    fun retryStartupRuntime() {
+        if (!StartupGatePolicy.canRetryStartup(deferredRuntime, runtimeBinder.state.value)) return
+        runtimeBinder.retry()
     }
 
     private fun hydrateStartupPreferences(prefs: AppPreferences) {
@@ -2772,32 +2840,43 @@ class MainViewModel(
             return
         }
         val dao = libraryDaoSlot.value ?: return
+        val startedGeneration = selectionWriteback.capture()
         viewModelScope.launch(safeCoroutineHandler) {
-            val core = withContext(Dispatchers.IO) {
-                runCatching { dao.getItemCoreDetails(session.itemKey) }.getOrNull()
-            }
-            withContext(Dispatchers.Main.immediate) {
-                if (_continueReadingSession.value?.itemKey != session.itemKey || isClearingAllData.value) {
-                    return@withContext
+            selectionWriteback.run(
+                startedGeneration = startedGeneration,
+                read = {
+                    withContext(Dispatchers.IO) {
+                        runCatching { dao.getItemCoreDetails(session.itemKey) }.getOrNull()
+                    }
+                },
+                commit = { core ->
+                    withContext(Dispatchers.Main.immediate) {
+                        // Re-check inside the main continuation: admission and the write must be one
+                        // main-thread step even if a caller's read resumes on another dispatcher.
+                        if (!selectionWriteback.canCommit(startedGeneration)) return@withContext
+                        if (_continueReadingSession.value?.itemKey != session.itemKey) {
+                            return@withContext
+                        }
+                        if (core == null) {
+                            clearContinueReadingForLibraryReset()
+                            return@withContext
+                        }
+                        selectItem(session.itemKey)
+                        val pdfs = pdfAttachmentsForCore(core)
+                        val attachment = pdfs.firstOrNull { it.key == session.attachmentKey }
+                        if (attachment == null) {
+                            clearContinueReadingForLibraryReset()
+                            return@withContext
+                        }
+                        openAttachmentInReader(
+                            item = core.item,
+                            attachment = attachment,
+                            allPdfAttachments = pdfs,
+                            initialPageOverride = session.pageIndex
+                        )
+                    }
                 }
-                if (core == null) {
-                    clearContinueReadingForLibraryReset()
-                    return@withContext
-                }
-                selectItem(session.itemKey)
-                val pdfs = pdfAttachmentsForCore(core)
-                val attachment = pdfs.firstOrNull { it.key == session.attachmentKey }
-                if (attachment == null) {
-                    clearContinueReadingForLibraryReset()
-                    return@withContext
-                }
-                openAttachmentInReader(
-                    item = core.item,
-                    attachment = attachment,
-                    allPdfAttachments = pdfs,
-                    initialPageOverride = session.pageIndex
-                )
-            }
+            )
         }
     }
 
@@ -2814,8 +2893,16 @@ class MainViewModel(
 
     private fun maybeFinishStartup() {
         if (!deferredRuntime) return
-        if (!startupSettingsArrived || !startupOwnerBound || !startupAccountArrived) return
-        if (isClearingAllData.value) return
+        if (startupRuntimeState.value == StartupRuntimeState.FAILED) return
+        if (!StartupGatePolicy.canMarkSettingsLoaded(
+                settingsArrived = startupSettingsArrived,
+                ownerBound = startupOwnerBound,
+                accountArrived = startupAccountArrived,
+                isClearing = isClearingAllData.value,
+                registrationComplete = startupObserverGate.isComplete,
+                state = startupRuntimeState.value
+            )
+        ) return
         _settingsLoaded.value = true
     }
 
@@ -3044,13 +3131,18 @@ class MainViewModel(
 
     /** User-initiated cancel; keeps tokens of an already signed-in account. */
     fun cancelOneDriveSignIn() {
-        clearOneDriveSignInPendingUi()
-        val attemptEpoch = nextOneDriveSignInAttemptEpoch()
-        viewModelScope.launch(safeCoroutineHandler) {
-            writeOneDriveSignInAttemptAt(0L, attemptEpoch)
-            withContext(Dispatchers.IO) { oneDriveAuth.cancelPendingOAuthSession() }
-            emitSnackbar(deps.strings[R.string.viewmodel_onedrive_sign_in_cancelled])
-        }
+        // Capture the pending attempt id and clear the waiting UI synchronously, before anything
+        // can suspend: a cancel resuming after a newer sign-in began must not cancel that newer
+        // attempt, and only a cancel that actually matched shows "cancelled".
+        OneDriveSignInCancel.begin(
+            scope = viewModelScope,
+            auth = oneDriveAuth,
+            clearPendingUi = { clearOneDriveSignInPendingUi() },
+            nextAttemptEpoch = { nextOneDriveSignInAttemptEpoch() },
+            writeAttemptMarker = { value, expectedEpoch -> writeOneDriveSignInAttemptAt(value, expectedEpoch) },
+            onCancelled = { emitSnackbar(deps.strings[R.string.viewmodel_onedrive_sign_in_cancelled]) },
+            coroutineContext = safeCoroutineHandler
+        )
     }
 
     /**
@@ -3151,11 +3243,14 @@ class MainViewModel(
                 origin = FilterSelectionOrigin.DETAIL_PANE_CHIP
             )
         )
-        // Jumping to a nested collection (e.g. from a paper's collection chip) must reveal its
-        // ancestor chain in the sidebar, including ancestors the user had collapsed before.
+        // Jumping to a nested collection reveals its ancestor chain; a reset while the lookup is
+        // in flight makes the expansion stale, so it must not write the old account's keys into
+        // the preserved collapsed/pinned preferences.
+        val startedGeneration = selectionWriteback.capture()
         viewModelScope.launch(safeCoroutineHandler) {
             val allCollections = runCatching { libraryDao.getAllCollections() }
                 .getOrDefault(emptyList())
+            if (!selectionWriteback.canCommit(startedGeneration)) return@launch
             if (allCollections.isEmpty()) return@launch
             val byKey = allCollections.associateBy { it.key }
             val ancestors = LinkedHashSet<String>()
@@ -3272,7 +3367,18 @@ class MainViewModel(
 
     /** Opens Settings and asks it to reveal the relevant card/field (key guide, OneDrive, …). */
     fun openSettingsFor(focus: SettingsFocus) {
-        if (deferredRuntime && !settingsLoaded.value) return
+        when (StartupGatePolicy.settingsDecision(
+            deferred = deferredRuntime,
+            settingsLoaded = settingsLoaded.value,
+            state = startupRuntimeState.value
+        )) {
+            StartupSettingsDecision.OPEN -> Unit
+            StartupSettingsDecision.WAIT -> return
+            StartupSettingsDecision.SHOW_FAILURE -> {
+                emitStartupFailureNotice()
+                return
+            }
+        }
         // Settings is drawn below the full-screen PDF overlay; close the reader first so a
         // "go to settings" action from an attachment error is actually visible.
         dismissBatchConfirm()
@@ -5220,7 +5326,7 @@ class MainViewModel(
     }
 
     fun syncLibrary(forceFullSync: Boolean = false) {
-        if (rejectWhileBusy()) return
+        if (rejectWhileBusyForSync()) return
         if (syncProgress.value.isRunning) return
         if (!settings.value.hasZoteroApiKey) {
             emitSnackbar(deps.strings[R.string.viewmodel_zotero_key_missing])
@@ -5315,6 +5421,7 @@ class MainViewModel(
      * Android runtime.
      */
     fun retryFailedSync() {
+        if (deferredRuntime && boundPrefs == null) return
         syncLibrary(
             forceFullSync = resolveSyncRetryMode(
                 lastRequestedFullSync = lastRequestedFullSync,
@@ -5352,17 +5459,22 @@ class MainViewModel(
 
     fun saveOneDriveConfig(clientId: String, basePath: String, localMirrorPath: String) {
         if (rejectWhileBusy()) return
-        prefs.oneDriveClientId = clientId.trim().ifEmpty { null }
-        prefs.oneDriveBasePath = basePath
-        val plan = planOneDriveConfigSave(
-            clientId = clientId,
-            localMirrorPath = localMirrorPath,
-            previousPath = prefs.localStorageMirrorPath
-        )
-        plan.folderHandOff?.let { updateLocalMirrorPath(it) }
-        // The save's own line, always after the folder hand-off. A changed folder also reports its
-        // probe outcome from updateLocalMirrorPath, so that save shows the probe line plus this one.
-        emitSnackbar(deps.strings[plan.ownFeedbackRes])
+        launchClearableWriter(name = "onedrive-config-save") {
+            if (rejectWhileBusy()) return@launchClearableWriter
+            when (val result = applyOneDriveConfigSave(oneDriveAuth, prefs, clientId, basePath, localMirrorPath)) {
+                is OneDriveConfigSaveResult.Saved -> {
+                    result.plan.folderHandOff?.let { updateLocalMirrorPath(it) }
+                    emitSnackbar(deps.strings[result.plan.ownFeedbackRes])
+                }
+                is OneDriveConfigSaveResult.Failed -> when (result.outcome) {
+                    OneDriveClientIdUpdate.NOT_SUPPORTED -> SafeCrashRecorder.recordNonFatal(
+                        "onedrive_config_save",
+                        UnsupportedOperationException("configured client id updates are not supported")
+                    )
+                    else -> emitSnackbar(deps.strings[R.string.settings_onedrive_client_id_change_clear_failed])
+                }
+            }
+        }
     }
 
     /**
@@ -5501,7 +5613,6 @@ class MainViewModel(
                 IllegalArgumentException(deps.strings[R.string.viewmodel_onedrive_client_id_required])
             )
         }
-        prefs.oneDriveClientId = trimmed
         // First sign-in: no `prompt` so the sole signed-in Microsoft account is reused without
         // an extra account picker. Re-authorization keeps `prompt=select_account` so switching
         // accounts is explicit instead of silently reusing the browser's current session.
@@ -5512,8 +5623,9 @@ class MainViewModel(
             oneDriveAuth.buildAuthorizeIntent(trimmed)
         }
         if (result.isFailure) return result
-        // The client-id and PKCE writes above are only useful for a sign-in that may still run:
-        // a clear-all or config-backup action that started meanwhile must not get this intent.
+        // The client-id, PKCE and issued-client writes above are made by auth.applyAuthorize and
+        // are only useful for a sign-in that may still run: a clear-all or config-backup action
+        // that started meanwhile must not get this intent.
         return signInIntentBlockedFailure(startedEpoch) ?: result
     }
 
@@ -5568,9 +5680,9 @@ class MainViewModel(
                 ConfigBackupManager.encode(payload, passphrase, deps.strings)
             },
             readProgress = {
-                ConfigBackupManager.readingProgress(
-                    items = libraryDao.getItemsWithReadTimestamps(),
-                    attachments = libraryDao.getAttachmentsWithReadingPosition(),
+                application.readingProgressRestore.exportProgress(
+                    items = { libraryDao.getItemsWithReadTimestamps() },
+                    attachments = { libraryDao.getAttachmentsWithReadingPosition() },
                     collapsedCollectionKeys = prefs.collapsedCollectionKeys,
                     pinnedCollectionKeys = prefs.pinnedCollectionKeys
                 )
@@ -5616,7 +5728,7 @@ class MainViewModel(
             endOneDriveSignInPendingNow()
             oneDriveAuth.signOut()
         },
-        clearPreviousAccountData = { dropPreviousAccountLocalData() },
+        clearPreviousAccountData = { val report = dropPreviousAccountLocalData(); if (!report.isComplete) throw ConfigBackupException(importCleanupIncompleteMessage(report, deps.strings)) },
         strings = deps.strings
     )
 
@@ -5711,7 +5823,8 @@ class MainViewModel(
         oneDriveSignInBuilding = oneDriveSignInIntentInFlight.get(),
         // Credential writes must be able to reach disk; pure-preference backups are refused too
         // for one uniform, pre-decrypt entry decision.
-        credentialsPersistable = { prefs.canPersistCredentials }
+        credentialsPersistable = { prefs.canPersistCredentials },
+        clearAllNoteUnresolved = clearAllNoteUnresolved.value
     )
 
     /**
@@ -5719,11 +5832,11 @@ class MainViewModel(
      * a backup from another Zotero account is applied. Runs only after the user confirmed the
      * switch, and mirrors what the repository does when a foreign Key is saved.
      */
-    private suspend fun dropPreviousAccountLocalData() {
+    private suspend fun dropPreviousAccountLocalData(): AccountSwitchCleanupReport {
         // Hold the sync repository's mutex for the whole wipe: a sync already in flight finishes
         // first, so its watermark and rows cannot land after the clear, and no sync can start from
         // this ViewModel while the config-backup action is busy.
-        zoteroSync.withSyncLock {
+        return zoteroSync.withSyncLock {
             // The user has agreed to the wipe: drop every pointer into the old library before its rows
             // go, on the main dispatcher the reader coordinator is documented for, so no frame shows a
             // selection whose item is gone and no late reader request republishes a deleted file.
@@ -5740,15 +5853,17 @@ class MainViewModel(
                 },
                 // The sync state row is gone, and with it the error this record described.
                 clearPendingFullRefetch = { prefs.lastSyncFailureWasFullRefetch = false },
-                clearPdfCache = { pdfCache.clearAllCache() }
+                clearPdfCache = { pdfCache.clearAllCacheWithReport() }
             )
         }
     }
 
     /**
      * Drops every pointer into the current library: the selected item, the reader session, the
-     * open note and the collection prefetch. For an account switch, which has no clear-all
-     * generation of its own, this is the equivalent of the pointer resets in [clearAllCredentials]
+     * open note, the collection prefetch and the shared list filters (navigation filter, search
+     * term and sidebar tag filter go back to All Items and empty strings; `resetGeneration`
+     * advances so in-flight selection write-backs are dropped). For an account switch, which
+     * has no clear-all generation of its own, this is the equivalent of the pointer resets in [clearAllCredentials]
      * plus the in-flight teardown of [closePdfReader]: `readerCoordinator.reset()` is what keeps an
      * open or switch that is still running from publishing a session for a file that is about to be
      * deleted.
@@ -5767,6 +5882,7 @@ class MainViewModel(
         clearContinueReadingForLibraryReset()
     }
 
+    /** Same shared-pointer drop for "clear all data"; the list filters go back to defaults too. */
     private fun resetLibraryPointersForClearAll() {
         noteOpenSession.reset()
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
@@ -5853,11 +5969,15 @@ class MainViewModel(
                         )
                     }
                 }
-                val deleted = pdfCache.clearAllCache()
+                val report = pdfCache.clearAllCacheWithReport()
                 refreshCacheStats()
-                emitSnackbar(
-                    deps.strings.plural(R.plurals.viewmodel_pdf_cache_cleared, deleted, deleted)
-                )
+                if (report.isComplete) {
+                    emitSnackbar(
+                        deps.strings.plural(R.plurals.viewmodel_pdf_cache_cleared, report.deletedFileCount, report.deletedFileCount)
+                    )
+                } else {
+                    emitSnackbar(deps.strings[R.string.viewmodel_pdf_cache_clear_failed])
+                }
             } finally {
                 token?.close()
                 lease?.close()
@@ -5908,70 +6028,25 @@ class MainViewModel(
      * credentials still on disk.
      */
     private fun reportClearAllOutcome(outcome: ClearAllWipeOutcome) {
-        when {
-            // The wipe itself failed instead of reporting, so nothing is known about what it did.
-            outcome.unexpectedFailure ->
-                emitSnackbar(deps.strings[R.string.viewmodel_coroutine_recovered])
+        val notice = clearAllOutcomeNotice(outcome, deps.strings)
+        if (notice.refreshStats) refreshCacheStats()
+        enqueueClearAllNotice(notice)
+    }
 
-            outcome.aborted != null -> emitSnackbar(
-                when (outcome.aborted) {
-                    ClearAllAbort.WRITERS -> deps.strings[R.string.viewmodel_clear_aborted_writers]
-                    ClearAllAbort.TRANSFERS -> deps.strings[R.string.viewmodel_clear_aborted_transfers]
-                    ClearAllAbort.SYNC -> deps.strings[R.string.viewmodel_clear_aborted_sync]
-                    ClearAllAbort.OAUTH_CALLBACKS -> deps.strings[R.string.viewmodel_clear_aborted_oauth]
-                    ClearAllAbort.MAINTENANCE -> deps.strings[R.string.viewmodel_clear_aborted_maintenance]
-                }
+    /**
+     * Shows [notice]. Any older note-remains warning is withdrawn first, so a stale "the next launch
+     * wipes again" line can neither outlive a successful retry nor stand in front of its result.
+     */
+    private fun enqueueClearAllNotice(notice: ClearAllOutcomeNotice) {
+        snackbarQueue.removeTopic(CLEAR_ALL_NOTE_REMAINS_TOPIC)
+        snackbarQueue.enqueue(
+            UiSnackbar(
+                message = notice.message,
+                persistent = notice.persistent,
+                mustRead = notice.mustRead,
+                topic = notice.topic
             )
-
-            else -> {
-                refreshCacheStats()
-                // The next launch runs the wipe again when the note remains, and the user is the
-                // only one who can keep sign-ins and syncs out of its way until then. That warning
-                // is part of the result message itself, so it can neither hide the failure details
-                // behind it nor be dismissed without them.
-                val note = if (outcome.noteRemains) deps.strings[R.string.viewmodel_clear_note_remains] else null
-                val result = when {
-                    !outcome.isComplete -> {
-                        val problems = buildList {
-                            addAll(outcome.failedSteps)
-                            outcome.credentialFailure?.let {
-                                add(deps.strings.format(R.string.viewmodel_clear_problem_credentials, it))
-                            }
-                        }
-                        deps.strings.format(
-                            R.string.viewmodel_clear_incomplete,
-                            problems.joinToString(deps.strings[R.string.viewmodel_clear_problem_separator])
-                        )
-                    }
-
-                    outcome.resumed -> deps.strings[R.string.viewmodel_clear_resumed_complete]
-
-                    else -> {
-                        val suffix = if (outcome.clearedFiles > 0) {
-                            deps.strings.plural(
-                                R.plurals.viewmodel_clear_suffix_pdfs,
-                                outcome.clearedFiles,
-                                outcome.clearedFiles
-                            )
-                        } else {
-                            ""
-                        }
-                        deps.strings.format(R.string.viewmodel_clear_success, suffix)
-                    }
-                }
-                if (!outcome.isComplete || note != null) {
-                    snackbarQueue.enqueue(
-                        UiSnackbar(
-                            message = if (note == null) result else result + "\n\n" + note,
-                            persistent = true,
-                            mustRead = true
-                        )
-                    )
-                } else {
-                    emitSnackbar(result)
-                }
-            }
-        }
+        )
     }
 
     /**
@@ -5984,15 +6059,33 @@ class MainViewModel(
     private fun observeClearAllWipe() {
         viewModelScope.launch(safeCoroutineHandler) {
             // The queue keeps what is reported before the UI observes it, so there is nothing to wait for.
-            clearAllHandoff.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
+            val outcome = clearAllHandoff.takeUnreportedOutcome()
+            if (outcome != null) {
+                reportClearAllOutcome(outcome)
+            } else if (clearAllHandoff.startupResumeRefused && clearAllHandoff.pendingNoteUnresolved.value) {
+                // The start-up resume was refused and produced no outcome: without this persistent
+                // warning the user would never learn the next launch wipes again.
+                enqueueClearAllNotice(clearAllUnsettledNoteNotice(deps.strings))
+            }
             var wasRunning = clearAllHandoff.isClearingAllData.value
+            var wasNoteUnresolved = clearAllHandoff.pendingNoteUnresolved.value
             maybeFinishStartup()
-            clearAllHandoff.isClearingAllData.collect { running ->
-                if (wasRunning && !running) {
-                    clearAllHandoff.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
+            launch {
+                clearAllHandoff.isClearingAllData.collect { running ->
+                    if (wasRunning && !running) {
+                        clearAllHandoff.takeUnreportedOutcome()?.let(::reportClearAllOutcome)
+                    }
+                    wasRunning = running
+                    maybeFinishStartup()
                 }
-                wasRunning = running
-                maybeFinishStartup()
+            }
+            launch {
+                clearAllHandoff.pendingNoteUnresolved.collect { unresolved ->
+                    if (wasNoteUnresolved && !unresolved) {
+                        snackbarQueue.removeTopic(CLEAR_ALL_NOTE_REMAINS_TOPIC)
+                    }
+                    wasNoteUnresolved = unresolved
+                }
             }
         }
     }
@@ -6003,22 +6096,30 @@ class MainViewModel(
     }
 
     /**
-     * Entry-point gate for every action that can start a writer: explains why the action must wait
-     * while a clear-all or a config-backup action is running, or returns null when it may proceed.
+     * Entry-point gate for every action that can start a writer: a clear-all, an owed wipe note
+     * (only when [blockOnUnresolvedClearNote] asks; config imports ask via [configImportBlockReason]),
+     * a running config-backup action, or a start-up runtime that failed or is still loading.
      */
-    private fun writeBlockReason(): String? {
-        if (deferredRuntime && !settingsLoaded.value) {
-            return deps.strings[R.string.viewmodel_clearing_in_progress]
-        }
-        return WriteOperationGate.blockReason(
+    private fun writeBlockReason(blockOnUnresolvedClearNote: Boolean = false): String? =
+        StartupGatePolicy.writeBlockReason(
+            deferred = deferredRuntime,
+            settingsLoaded = settingsLoaded.value,
+            state = startupRuntimeState.value,
             isClearing = isClearingAllData.value,
             configBackupBusy = configBackupBusy.value,
-            strings = deps.strings
+            strings = deps.strings,
+            clearAllNoteUnresolved = blockOnUnresolvedClearNote && clearAllNoteUnresolved.value
         )
-    }
 
     private fun rejectWhileBusy(): Boolean {
         val reason = writeBlockReason() ?: return false
+        emitSnackbar(reason)
+        return true
+    }
+
+    /** Same gate for starting a library sync, also refused while a wipe note is owed. */
+    private fun rejectWhileBusyForSync(): Boolean {
+        val reason = writeBlockReason(blockOnUnresolvedClearNote = true) ?: return false
         emitSnackbar(reason)
         return true
     }

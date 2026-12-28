@@ -9,13 +9,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * P2-13 compile-red test (red-newapi): references `AppPreferences.clearOneDriveTokens()`, which
- * does not exist on the baseline.
- *
- * It pins the token-only cleanup contract: exactly the token half of `clearOneDriveSession()`'s
- * removal set (5 secret keys + 3 legacy general keys) is cleared, the secret revision advances,
- * a snapshot is published, and the pending re-authorization (PKCE + sign-in attempt + Client ID +
- * base path) survives untouched.
+ * Token-only cleanup contract: pins exactly the token half of `clearOneDriveSession()`'s removal
+ * set (7 secret keys: the 5 token/identity keys plus scope status and session commit id, and the
+ * 3 legacy plaintext general keys) as cleared, the secret revision as advancing, a snapshot as
+ * published, and the pending re-authorization (PKCE + sign-in attempt + Client ID + base path)
+ * and issued Client ID as surviving untouched. `clearOneDriveSession()` additionally removes the
+ * issued Client ID, the pending commit control keys and the PKCE/attempt bookkeeping.
  */
 class OneDriveClearTokensContractTest {
 
@@ -27,7 +26,9 @@ class OneDriveClearTokensContractTest {
         AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN,
         AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
         AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-        AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME
+        AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+        AppPreferences.SECRET_ONEDRIVE_SCOPE_STATUS,
+        AppPreferences.SECRET_ONEDRIVE_SESSION_COMMIT_ID
     )
 
     private val expectedLegacyGeneralKeys = setOf(
@@ -57,7 +58,7 @@ class OneDriveClearTokensContractTest {
         prefs.clearOneDriveTokens()
 
         assertEquals(
-            "clearOneDriveTokens must remove exactly the 5 token/identity secret keys",
+            "clearOneDriveTokens must remove exactly the 7 token/metadata secret keys",
             expectedTokenSecretKeys,
             fixture.fake.removeKeyCalls.flatten().toSet()
         )
@@ -83,6 +84,7 @@ class OneDriveClearTokensContractTest {
         assertEquals(now, prefs.oneDriveOAuthStateCreatedAt)
         assertEquals(now, prefs.oneDriveSignInAttemptAt)
         assertEquals("client-a", prefs.oneDriveClientId)
+        assertEquals("client-a", prefs.oneDriveIssuedClientId)
         assertEquals("Zotero/Custom", prefs.oneDriveBasePath)
 
         assertTrue("a secret mutation must advance secretRevision", prefs.secretRevision > revisionBefore)
@@ -126,8 +128,8 @@ class OneDriveClearTokensContractTest {
             sessionSecretRemoved - tokenSecretRemoved
         )
         assertEquals(
-            "both methods remove the same 3 legacy plaintext general keys",
-            expectedLegacyGeneralKeys,
+            "clearOneDriveTokens removes the 3 legacy plaintext general keys; clearOneDriveSession also drops the issued Client ID",
+            expectedLegacyGeneralKeys + AppPreferences.KEY_ONEDRIVE_ISSUED_CLIENT_ID,
             sessionGeneralRemoved
         )
 
@@ -136,11 +138,13 @@ class OneDriveClearTokensContractTest {
         assertEquals("state-value", tokenFixture.prefs.oneDriveOAuthState)
         assertEquals(now, tokenFixture.prefs.oneDriveOAuthStateCreatedAt)
         assertEquals(now, tokenFixture.prefs.oneDriveSignInAttemptAt)
+        assertEquals("client-a", tokenFixture.prefs.oneDriveIssuedClientId)
         assertNull(sessionFixture.prefs.oneDrivePkceCodeVerifier)
         assertNull(sessionFixture.prefs.oneDriveOAuthState)
         assertEquals(0L, sessionFixture.prefs.oneDriveOAuthStateCreatedAt)
         assertEquals(0L, sessionFixture.prefs.oneDriveSignInAttemptAt)
         assertNotNull(tokenFixture.prefs.oneDriveClientId)
+        assertNull(sessionFixture.prefs.oneDriveIssuedClientId)
     }
 
     private fun newSeededFixture(): ClearTokensFixture {
@@ -153,6 +157,7 @@ class OneDriveClearTokensContractTest {
         )
         prefs.oneDriveClientId = "client-a"
         prefs.oneDriveBasePath = "Zotero/Custom"
+        prefs.oneDriveIssuedClientId = "client-a"
         prefs.oneDriveAccessToken = "access-token"
         prefs.oneDriveRefreshToken = "refresh-token"
         prefs.oneDriveTokenExpiresAt = now + 3_600_000L

@@ -2,10 +2,12 @@ package io.github.lionelsy.zoteroreader.ui
 
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
+import io.github.lionelsy.zoteroreader.sync.ClearAllDataController
 import io.github.lionelsy.zoteroreader.sync.ClearAllDataOwner
 import io.github.lionelsy.zoteroreader.sync.ClearAllPendingMarker
 import io.github.lionelsy.zoteroreader.sync.ClearAllStart
 import io.github.lionelsy.zoteroreader.sync.ClearAllWipeOutcome
+import io.github.lionelsy.zoteroreader.sync.asClearAllDataOwner
 import io.github.lionelsy.zoteroreader.sync.clearAllLocalLibraryData
 import io.github.lionelsy.zoteroreader.sync.startClearAllOnProcessStart
 import kotlinx.coroutines.CompletableDeferred
@@ -48,6 +50,10 @@ class ClearAllOwnershipContractTest {
     private class FakeOwner : ClearAllDataOwner {
         private val running = MutableStateFlow(false)
         override val isRunning: StateFlow<Boolean> = running
+        private val unresolved = MutableStateFlow(false)
+        override val pendingNoteUnresolved: StateFlow<Boolean> = unresolved
+        private val resumeResult = MutableStateFlow<ClearAllStart?>(null)
+        override val startupResumeResult: StateFlow<ClearAllStart?> = resumeResult
 
         var startResult: ClearAllStart = ClearAllStart.STARTED
         var startCalls = 0
@@ -69,6 +75,14 @@ class ClearAllOwnershipContractTest {
 
         fun setRunning(value: Boolean) {
             running.value = value
+        }
+
+        fun setPendingNoteUnresolved(value: Boolean) {
+            unresolved.value = value
+        }
+
+        fun setStartupResumeResult(value: ClearAllStart?) {
+            resumeResult.value = value
         }
     }
 
@@ -368,5 +382,153 @@ class ClearAllOwnershipContractTest {
         val outcome = controller.takeUnreportedOutcome()
         assertEquals(ClearAllWipeOutcome(clearedFiles = 1).copy(resumed = true), outcome)
         assertNull(controller.takeUnreportedOutcome())
+    }
+
+    @Test
+    fun handoffExposesPendingNoteUnresolvedSeparatelyFromRunning_andClearRetryStarts() {
+        val harness = HandoffHarness()
+        val owner = harness.owner
+        val handoff = harness.handoff
+
+        assertSame(owner.pendingNoteUnresolved, handoff.pendingNoteUnresolved)
+        assertSame(owner.startupResumeResult, handoff.startupResumeResult)
+        assertFalse(handoff.startupResumeRefused)
+
+        owner.setStartupResumeResult(ClearAllStart.PENDING_FLAG_NOT_SAVED)
+        assertTrue(handoff.startupResumeRefused)
+        owner.setStartupResumeResult(null)
+        assertFalse(handoff.startupResumeRefused)
+
+        owner.setPendingNoteUnresolved(true)
+        assertTrue(handoff.pendingNoteUnresolved.value)
+        assertFalse(handoff.isClearingAllData.value)
+
+        handoff.clearAllCredentials()
+
+        assertEquals("the wipe is handed to the application owner", 1, owner.startCalls)
+        assertEquals(
+            listOf(ResourceFileAppStrings()[R.string.viewmodel_clearing_in_progress]),
+            harness.messages
+        )
+        assertEquals(
+            listOf("bump-epoch", "end-sign-in", "cancel-oauth", "reset-pointers"),
+            harness.events
+        )
+        owner.setRunning(false)
+        assertFalse(handoff.isClearingAllData.value)
+        assertTrue("an owed note stays unresolved after the run ends", handoff.pendingNoteUnresolved.value)
+    }
+
+    @Test
+    fun bindOwnerMirrorsPendingNoteUnresolvedAndStartupResume_whenOwnerIsDeferred() = runTest {
+        val owner = FakeOwner()
+        val handoff = ClearAllHandoff(
+            owner = null,
+            clearableWriters = ClearAllWriters(),
+            cancelDownload = {},
+            onWritersStopped = {},
+            forgetStoppedWriters = {},
+            refusedMessage = { ResourceFileAppStrings()[R.string.viewmodel_clear_start_refused] },
+            inProgressMessage = { ResourceFileAppStrings()[R.string.viewmodel_clearing_in_progress] },
+            maintenanceBusyMessage = { ResourceFileAppStrings()[R.string.viewmodel_clear_aborted_maintenance] },
+            bumpClearEpoch = {},
+            endOneDriveSignIn = {},
+            cancelOAuthCallbacks = {},
+            resetLibraryPointers = {},
+            emitSnackbar = {},
+            ownerProvider = { owner }
+        )
+
+        assertFalse(handoff.pendingNoteUnresolved.value)
+        assertNull(handoff.startupResumeResult.value)
+        assertFalse(handoff.startupResumeRefused)
+
+        owner.setPendingNoteUnresolved(true)
+        owner.setStartupResumeResult(ClearAllStart.BUSY_MAINTENANCE)
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+
+        handoff.bindOwner(owner, scope)
+        runCurrent()
+
+        assertTrue(handoff.pendingNoteUnresolved.value)
+        assertEquals(ClearAllStart.BUSY_MAINTENANCE, handoff.startupResumeResult.value)
+        assertTrue(handoff.startupResumeRefused)
+
+        owner.setPendingNoteUnresolved(false)
+        owner.setStartupResumeResult(ClearAllStart.STARTED)
+        runCurrent()
+
+        assertFalse(handoff.pendingNoteUnresolved.value)
+        assertEquals(ClearAllStart.STARTED, handoff.startupResumeResult.value)
+        assertFalse(handoff.startupResumeRefused)
+
+        handoff.bindOwner(owner, scope)
+        runCurrent()
+
+        assertFalse(handoff.pendingNoteUnresolved.value)
+        assertEquals(ClearAllStart.STARTED, handoff.startupResumeResult.value)
+        assertFalse(handoff.startupResumeRefused)
+
+        scope.cancel()
+        runCurrent()
+    }
+
+    @Test
+    fun resumeRejectedOwner_isUnresolvedAndRefusedWhileNotRunningThroughHandoff() = runTest {
+        val marker = FakeMarker(initial = true)
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val rejected = ClearAllDataController(
+            scope = scope,
+            pending = marker,
+            wipe = { ClearAllWipeOutcome() },
+            acquireStartLease = { null }
+        )
+        val rejectedHandoff = ClearAllHandoff(
+            owner = rejected.asClearAllDataOwner(),
+            clearableWriters = ClearAllWriters(),
+            cancelDownload = {},
+            onWritersStopped = {},
+            forgetStoppedWriters = {},
+            refusedMessage = { ResourceFileAppStrings()[R.string.viewmodel_clear_start_refused] },
+            inProgressMessage = { ResourceFileAppStrings()[R.string.viewmodel_clearing_in_progress] },
+            maintenanceBusyMessage = { ResourceFileAppStrings()[R.string.viewmodel_clear_aborted_maintenance] },
+            bumpClearEpoch = {},
+            endOneDriveSignIn = {},
+            cancelOAuthCallbacks = {},
+            resetLibraryPointers = {},
+            emitSnackbar = {}
+        )
+
+        assertFalse(rejectedHandoff.isClearingAllData.value)
+        assertTrue(rejectedHandoff.pendingNoteUnresolved.value)
+        assertEquals(ClearAllStart.BUSY_MAINTENANCE, rejectedHandoff.startupResumeResult.value)
+        assertTrue(rejectedHandoff.startupResumeRefused)
+
+        val resumed = ClearAllDataController(
+            scope = scope,
+            pending = marker,
+            wipe = { ClearAllWipeOutcome() }
+        )
+        val resumedHandoff = ClearAllHandoff(
+            owner = resumed.asClearAllDataOwner(),
+            clearableWriters = ClearAllWriters(),
+            cancelDownload = {},
+            onWritersStopped = {},
+            forgetStoppedWriters = {},
+            refusedMessage = { ResourceFileAppStrings()[R.string.viewmodel_clear_start_refused] },
+            inProgressMessage = { ResourceFileAppStrings()[R.string.viewmodel_clearing_in_progress] },
+            maintenanceBusyMessage = { ResourceFileAppStrings()[R.string.viewmodel_clear_aborted_maintenance] },
+            bumpClearEpoch = {},
+            endOneDriveSignIn = {},
+            cancelOAuthCallbacks = {},
+            resetLibraryPointers = {},
+            emitSnackbar = {}
+        )
+        runCurrent()
+
+        assertFalse(resumedHandoff.pendingNoteUnresolved.value)
+        assertEquals(ClearAllStart.STARTED, resumedHandoff.startupResumeResult.value)
+        assertFalse(resumedHandoff.startupResumeRefused)
+        assertFalse(marker.isSet)
     }
 }

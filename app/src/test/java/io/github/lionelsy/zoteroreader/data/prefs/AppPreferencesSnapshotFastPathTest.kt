@@ -42,6 +42,7 @@ class AppPreferencesSnapshotFastPathTest {
         private val getStringCounter = AtomicInteger(0)
         private val getLongCounter = AtomicInteger(0)
         private val putStringCounter = AtomicInteger(0)
+        private val putStringKeyCounters = ConcurrentHashMap<String, AtomicInteger>()
         private val putLongCounter = AtomicInteger(0)
         private val removeKeysCounter = AtomicInteger(0)
         private val clearAllCounter = AtomicInteger(0)
@@ -51,6 +52,7 @@ class AppPreferencesSnapshotFastPathTest {
         val getStringCalls: Int get() = getStringCounter.get()
         val getLongCalls: Int get() = getLongCounter.get()
         val putStringCalls: Int get() = putStringCounter.get()
+        fun putStringCallsFor(key: String): Int = putStringKeyCounters[key]?.get() ?: 0
         val putLongCalls: Int get() = putLongCounter.get()
         val removeKeysCalls: Int get() = removeKeysCounter.get()
         val clearAllCalls: Int get() = clearAllCounter.get()
@@ -103,6 +105,7 @@ class AppPreferencesSnapshotFastPathTest {
             getStringCounter.set(0)
             getLongCounter.set(0)
             putStringCounter.set(0)
+            putStringKeyCounters.clear()
             putLongCounter.set(0)
             removeKeysCounter.set(0)
             clearAllCounter.set(0)
@@ -118,6 +121,7 @@ class AppPreferencesSnapshotFastPathTest {
 
         override fun putString(key: String, value: String?) {
             putStringCounter.incrementAndGet()
+            putStringKeyCounters.getOrPut(key) { AtomicInteger(0) }.incrementAndGet()
             if (failIo) throw IOException("secret store unavailable")
             if (value == null) stringValues.remove(key) else stringValues[key] = value
         }
@@ -361,12 +365,6 @@ class AppPreferencesSnapshotFastPathTest {
 
         writeAndAssertNoReads { prefs.localStorageMirrorPath = "content://mirror" }
         assertEquals("content://mirror", prefs.settingsFlow.value.localStorageMirrorPath)
-
-        writeAndAssertNoReads { prefs.oneDriveScopeStatus = OneDriveScopeStatus.VERIFIED_READ_ONLY }
-        assertEquals(
-            OneDriveScopeStatus.VERIFIED_READ_ONLY,
-            prefs.settingsFlow.value.oneDriveScopeStatus
-        )
     }
 
     // ---------------------------------------------------------------------------------------
@@ -425,9 +423,19 @@ class AppPreferencesSnapshotFastPathTest {
         assertPublishReadsAtMostOneBatch(store) {
             prefs.oneDriveAccountDisplayName = "Again"
         }
+        val scopePutStringBefore = store.putStringCallsFor(AppPreferences.SECRET_ONEDRIVE_SCOPE_STATUS)
         assertPublishReadsAtMostOneBatch(store) {
             prefs.oneDriveScopeStatus = OneDriveScopeStatus.VERIFIED_READ_ONLY
         }
+        assertEquals(
+            "the scope setter writes the secret scope key exactly once",
+            scopePutStringBefore + 1,
+            store.putStringCallsFor(AppPreferences.SECRET_ONEDRIVE_SCOPE_STATUS)
+        )
+        assertEquals(
+            OneDriveScopeStatus.VERIFIED_READ_ONLY,
+            prefs.settingsFlow.value.oneDriveScopeStatus
+        )
         assertPublishReadsAtMostOneBatch(store) { prefs.clearOneDriveSession() }
         assertFalse(prefs.settingsFlow.value.hasOneDriveToken)
         assertNull(prefs.settingsFlow.value.oneDriveAccountEmail)
@@ -929,7 +937,10 @@ class AppPreferencesSnapshotFastPathTest {
             "oneDriveAccountEmail" to String::class.java,
             "oneDriveAccountDisplayName" to String::class.java,
             "isHardwareBackedKeystore" to java.lang.Boolean.TYPE,
-            "isStrongBoxBackedKeystore" to java.lang.Boolean.TYPE
+            "isStrongBoxBackedKeystore" to java.lang.Boolean.TYPE,
+            "oneDriveScopeStatus" to OneDriveScopeStatus::class.java,
+            "oneDriveSessionQuarantined" to java.lang.Boolean.TYPE,
+            "zoteroIdentityMasked" to java.lang.Boolean.TYPE
         )
         assertEquals(expected, fields)
     }

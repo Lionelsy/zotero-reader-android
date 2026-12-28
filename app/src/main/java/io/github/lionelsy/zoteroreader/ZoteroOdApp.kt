@@ -25,6 +25,7 @@ import io.github.lionelsy.zoteroreader.data.zotero.ZoteroSyncRepository
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.AppUpdateService
+import io.github.lionelsy.zoteroreader.domain.CleanupStepOutcome
 import io.github.lionelsy.zoteroreader.domain.ExternalPdfOpenerService
 import io.github.lionelsy.zoteroreader.domain.NoteImageAttachmentMetadataSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLimits
@@ -182,7 +183,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
             prefs = prefs,
             syncController = syncController,
             maintenanceGate = maintenanceGate,
-            clearAllRunning = { clearAllData.isRunning.value },
+            clearAllRunning = { clearAllData.blocksNewWork },
             otherMaintenanceActive = { auxiliaryMaintenanceDepth.get() > 0 },
             loadSyncState = { database.libraryDao().getSyncState() },
             now = { System.currentTimeMillis() },
@@ -254,7 +255,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
                                         database.libraryDao().clearAllLibraryData()
                                     },
                                     // The staged progress belongs to the library that just went.
-                                    discardStagedProgress = { readingProgressRestore.discardPending() },
+                                    discardStagedProgress = { val outcome = readingProgressRestore.discardPending(); if (outcome is CleanupStepOutcome.Failed) SafeCrashRecorder.recordNonFatal("clear_all_discard_staged_progress", IllegalStateException("staged reading progress cleanup failed: ${outcome.reason}")) },
                                     checkpoint = { database.walCheckpointTruncate() },
                                     vacuum = { database.vacuum() }
                                 )
@@ -284,6 +285,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
                 }
             },
             onUnexpectedFailure = { SafeCrashRecorder.recordNonFatal("clear_all_unexpected", it) },
+            onNoteClearFailure = { SafeCrashRecorder.recordNonFatal("clear_all_note_clear", it) },
             acquireStartLease = {
                 maintenanceGate.tryAcquireExclusive()?.let { lease -> { lease.close() } }
             }
@@ -498,7 +500,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
                     prefs.pinnedCollectionKeys = pinned
                 }
             ),
-            clearPdfCache = { pdfCache.clearAllCache() }
+            clearPdfCache = { pdfCache.clearAllCacheWithReport() }
         )
     }
 
@@ -510,10 +512,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
             database = database,
             prefs = prefs,
             okHttpClient = zoteroOkHttpClient,
-            onAccountSwitched = {
-                readingProgressRestoreWiring.onAccountSwitched()
-                oneDriveFileManager.invalidateNoteImageState()
-            },
+            onAccountSwitched = { val report = readingProgressRestoreWiring.onAccountSwitched(); oneDriveFileManager.invalidateNoteImageState(); report.copy(noteImageStateInvalidated = true) },
             onInvalidateCachedFiles = { paths ->
                 pdfCache.removeStaleCachePaths(paths)
                 oneDriveFileManager.invalidateNoteImageState()

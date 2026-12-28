@@ -82,6 +82,7 @@ import io.github.lionelsy.zoteroreader.ui.CollectionPrefetchState
 import io.github.lionelsy.zoteroreader.ui.CollectionTreeNode
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.SidebarCounts
+import io.github.lionelsy.zoteroreader.ui.StartupRuntimeState
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.theme.EditorialSerif
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
@@ -114,7 +115,9 @@ fun LibrarySidebar(
     // footer action. The host must not wire this to a plain incremental sync.
     onRetrySync: (() -> Unit)? = null,
     listState: LazyListState = rememberLazyListState(),
-    settingsLoaded: Boolean = true
+    settingsLoaded: Boolean = true,
+    startupState: StartupRuntimeState = StartupRuntimeState.READY,
+    onRetryStartup: (() -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
@@ -122,7 +125,14 @@ fun LibrarySidebar(
     // One resolved status object drives both the header dot/caption and the footer, so the two
     // can never disagree about whether a sync is running or failed. Before the runtime binding
     // lands, a neutral placeholder replaces every credential-derived conclusion.
-    val syncStatus = if (!settingsLoaded) {
+    val startupFailed = startupState == StartupRuntimeState.FAILED
+    val syncStatus = if (startupFailed) {
+        SyncStatusPresentation(
+            isRunning = false,
+            role = SyncDotRole.ERROR,
+            headline = strings[R.string.viewmodel_startup_load_failed]
+        )
+    } else if (!settingsLoaded) {
         SyncStatusPresentation(
             isRunning = syncProgress.isRunning,
             role = if (syncProgress.isRunning) SyncDotRole.RUNNING else SyncDotRole.READY,
@@ -241,6 +251,7 @@ fun LibrarySidebar(
                 item(key = "static_collections_empty") {
                     Text(
                         text = when {
+                            startupFailed -> stringResource(R.string.viewmodel_startup_load_failed)
                             !settingsLoaded -> stringResource(R.string.startup_ui_preparing)
                             hasZoteroConfigured -> stringResource(R.string.sidebar_library_collections_empty_configured)
                             else -> stringResource(R.string.sidebar_library_collections_empty_unconfigured)
@@ -371,7 +382,9 @@ fun LibrarySidebar(
             syncStatus = syncStatus,
             onOpenSettings = onOpenSettings,
             onRetrySync = onRetrySync,
-            settingsLoaded = settingsLoaded
+            settingsLoaded = settingsLoaded,
+            startupFailed = startupFailed,
+            onRetryStartup = onRetryStartup
         )
     }
 }
@@ -873,11 +886,14 @@ private fun SidebarFooter(
     syncStatus: SyncStatusPresentation,
     onOpenSettings: () -> Unit,
     onRetrySync: (() -> Unit)? = null,
-    settingsLoaded: Boolean = true
+    settingsLoaded: Boolean = true,
+    startupFailed: Boolean = false,
+    onRetryStartup: (() -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val strings = rememberAppStrings()
     val lastSyncLabel = when {
+        startupFailed -> strings[R.string.viewmodel_startup_load_failed]
         !settingsLoaded -> strings[R.string.startup_ui_preparing]
         syncStatus.isRunning -> syncStatus.headline
         (syncState?.lastSyncTimestamp ?: 0L) > 0L ->
@@ -915,7 +931,16 @@ private fun SidebarFooter(
                 )
             }
         }
-        if (syncStatus.role == SyncDotRole.ERROR && onRetrySync != null) {
+        if (startupFailed && onRetryStartup != null) {
+            TextButton(onClick = onRetryStartup) {
+                Text(
+                    text = stringResource(R.string.viewmodel_action_retry),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.primary
+                )
+            }
+        }
+        if (!startupFailed && syncStatus.role == SyncDotRole.ERROR && onRetrySync != null) {
             TextButton(onClick = onRetrySync) {
                 Text(
                     text = stringResource(R.string.action_retry),

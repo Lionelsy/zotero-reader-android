@@ -49,6 +49,7 @@
 
     <!-- Generic recovery notice and list/detail load failures -->
     <string name="viewmodel_coroutine_recovered">Something went wrong, but it\'s been recovered. If this keeps happening, check the diagnostics in Settings.</string>
+    <string name="viewmodel_startup_load_failed">App startup didn\'t finish. Try again.</string>
     <string name="viewmodel_library_load_failed">Couldn\'t load the item list. Reopen the app.</string>
     <string name="viewmodel_item_details_unavailable">The details for this item can\'t be read right now. Select it again.</string>
 
@@ -137,6 +138,7 @@
         <item quantity="one">Offline cache cleared (%1$s file removed)</item>
         <item quantity="other">Offline cache cleared (%1$s files removed)</item>
     </plurals>
+    <string name="viewmodel_pdf_cache_clear_failed">The offline cache wasn\'t cleared completely, so some files may remain on the device. Try again.</string>
 
     <!-- Clear all data -->
     <string name="viewmodel_clear_aborted_writers">Clearing was aborted: background tasks couldn\'t be stopped. Try again, or restart the app and clear again.</string>
@@ -154,6 +156,7 @@
     <string name="viewmodel_clear_credentials_may_remain">Credentials may still remain on disk</string>
     <string name="viewmodel_clear_step_clear_pdf_cache">Clear offline cache</string>
     <string name="viewmodel_clear_step_clear_library">Clear local library</string>
+    <string name="viewmodel_clear_step_discard_staged_progress">Clear staged reading progress</string>
     <plurals name="viewmodel_clear_suffix_pdfs">
         <item quantity="one">, and removed %1$s offline PDF</item>
         <item quantity="other">, and removed %1$s offline PDFs</item>

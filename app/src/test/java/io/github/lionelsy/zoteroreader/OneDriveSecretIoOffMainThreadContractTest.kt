@@ -105,19 +105,22 @@ class OneDriveSecretIoOffMainThreadContractTest {
 
         val syncBuilder = functionBlock(viewModel, "private fun buildOneDriveSignInIntent(")
         val firstGateCheck = syncBuilder.indexOf("signInIntentBlockedFailure(startedEpoch)")
-        val clientIdWrite = syncBuilder.indexOf("prefs.oneDriveClientId = trimmed")
         val authWrite = syncBuilder.indexOf("oneDriveAuth.")
         val lastGateCheck = syncBuilder.lastIndexOf("signInIntentBlockedFailure(startedEpoch)")
+        assertFalse(
+            "authorize builder must not write Client ID outside auth",
+            syncBuilder.contains("prefs.oneDriveClientId")
+        )
         assertTrue(
-            "the authorize builder must check the gate before rewriting credentials",
-            firstGateCheck in 0 until clientIdWrite
+            "gate before auth write",
+            firstGateCheck in 0 until authWrite
         )
         assertTrue(
             "the authorize builder must write credentials through the auth manager",
-            authWrite > clientIdWrite
+            authWrite >= 0
         )
         assertTrue(
-            "the authorize builder must re-check the gate after rewriting credentials",
+            "gate re-check after auth write",
             lastGateCheck > authWrite
         )
         val blockedFailure = functionBlock(viewModel, "private fun signInIntentBlockedFailure(")
@@ -171,6 +174,32 @@ class OneDriveSecretIoOffMainThreadContractTest {
         assertTrue(
             "the pasted callback snackbars must still be emitted from the ViewModel coroutine",
             pasted.contains("OAuthPasteResult.Busy")
+        )
+
+        val cancelSignIn = functionBlock(viewModel, "fun cancelOneDriveSignIn(")
+        assertTrue(
+            "cancel must freeze the pending attempt through the helper entry point",
+            cancelSignIn.contains("OneDriveSignInCancel.begin(")
+        )
+        assertTrue(
+            "cancel must clear the redirect-window marker through the off-main helper",
+            cancelSignIn.contains("writeOneDriveSignInAttemptAt(")
+        )
+        assertTrue(
+            "cancel must launch in viewModelScope",
+            cancelSignIn.contains("scope = viewModelScope")
+        )
+        assertFalse(
+            "cancel must not call the auth cancel directly",
+            cancelSignIn.contains("cancelPendingOAuthSession(")
+        )
+        assertFalse(
+            "cancel must not assign the attempt marker directly",
+            cancelSignIn.contains("prefs.oneDriveSignInAttemptAt")
+        )
+        assertFalse(
+            "cancel must not launch its own coroutine",
+            cancelSignIn.contains("viewModelScope.launch")
         )
     }
 

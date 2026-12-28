@@ -477,6 +477,7 @@ fun MainScreen(
     // MainScreen plus all three pane lambdas.
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
+    val startupState by viewModel.startupRuntimeState.collectAsStateWithLifecycle()
     val activeFilter by viewModel.navigationFilter.collectAsStateWithLifecycle()
     val selectedItemKey by viewModel.selectedItemKey.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettings.collectAsStateWithLifecycle()
@@ -825,7 +826,9 @@ fun MainScreen(
                 },
                 listState = sidebarListState,
                 modifier = Modifier.fillMaxSize(),
-                settingsLoaded = settingsLoaded
+                settingsLoaded = settingsLoaded,
+                startupState = startupState,
+                onRetryStartup = viewModel::retryStartupRuntime
             )
         }
 
@@ -980,6 +983,8 @@ fun MainScreen(
                 syncState = syncState,
                 syncStateLoaded = syncStateLoaded,
                 settingsLoaded = settingsLoaded,
+                startupState = startupState,
+                onRetryStartup = viewModel::retryStartupRuntime,
                 selectionMode = selectionMode,
                 selectedItemKeys = selectedItemKeys,
                 onOpenSelectionMode = { viewModel.enterSelectionMode() },

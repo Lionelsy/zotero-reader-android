@@ -272,8 +272,13 @@ class ConfigBackupCredentialGateTest {
             f.general.stringWrites.none { it.second == "bob" || it.second == "222" }
         )
         assertEquals(
-            "the user id must be the last identity field written",
+            "the user id must be the last identity field written before apply marker restore",
             "putString:zotero_user_id=111",
+            f.general.writeLog.dropLast(1).last()
+        )
+        assertEquals(
+            "the durable apply marker must be restored only after the identity",
+            "removeKeys:${AppPreferences.KEY_ZOTERO_IDENTITY_APPLY_PENDING}",
             f.general.writeLog.last()
         )
         assertOldOneDriveTuple(

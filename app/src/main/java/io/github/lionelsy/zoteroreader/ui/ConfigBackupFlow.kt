@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui
 
 import io.github.lionelsy.zoteroreader.R
+import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupCaptureIncompleteException
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupException
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportEffects
 import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupImportOutcome
@@ -11,8 +12,13 @@ import io.github.lionelsy.zoteroreader.data.backup.ConfigBackupPayload
 import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressConfigBackup
 import io.github.lionelsy.zoteroreader.data.backup.ReadingProgressRestore
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
+import io.github.lionelsy.zoteroreader.data.zotero.cleanupStepLabel
+import io.github.lionelsy.zoteroreader.domain.AccountSwitchCleanupReport
 import io.github.lionelsy.zoteroreader.domain.AppStrings
+import io.github.lionelsy.zoteroreader.domain.CleanupStepOutcome
 import io.github.lionelsy.zoteroreader.domain.OneDriveAuthService
+import io.github.lionelsy.zoteroreader.domain.PdfCacheClearReport
+import io.github.lionelsy.zoteroreader.domain.runCleanupStep
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +61,29 @@ internal object ConfigImportGate {
         !credentialsPersistable() ->
             strings[R.string.viewmodel_config_import_blocked_secure_storage]
         else -> null
+    }
+
+    fun blockReason(
+        isClearing: Boolean,
+        syncRunning: Boolean,
+        keyValidation: ZoteroKeyValidationUiState,
+        oneDriveSignInPending: Boolean,
+        strings: AppStrings,
+        oneDriveSignInBuilding: Boolean,
+        credentialsPersistable: () -> Boolean,
+        clearAllNoteUnresolved: Boolean
+    ): String? {
+        if (isClearing) return strings[R.string.viewmodel_clearing_in_progress]
+        if (clearAllNoteUnresolved) return strings[R.string.viewmodel_clear_note_remains]
+        return blockReason(
+            isClearing = false,
+            syncRunning = syncRunning,
+            keyValidation = keyValidation,
+            oneDriveSignInPending = oneDriveSignInPending,
+            strings = strings,
+            oneDriveSignInBuilding = oneDriveSignInBuilding,
+            credentialsPersistable = credentialsPersistable
+        )
     }
 }
 
@@ -141,21 +170,20 @@ internal class ConfigBackupImportFlow(
  * sync watermarks, parse-failure counts and the PDF cache follow.
  */
 internal suspend fun dropPreviousAccountLocalDataForImport(
-    mainDispatcher: CoroutineDispatcher,
-    resetSelectionAndReaderSession: () -> Unit,
-    clearLibraryRows: suspend () -> Unit,
-    discardStagedProgress: () -> Unit,
-    clearParseFailureCounts: () -> Unit,
-    clearPendingFullRefetch: () -> Unit,
-    clearPdfCache: suspend () -> Unit
-) {
+    mainDispatcher: CoroutineDispatcher, resetSelectionAndReaderSession: () -> Unit, clearLibraryRows: suspend () -> Unit,
+    discardStagedProgress: () -> CleanupStepOutcome, clearParseFailureCounts: () -> Unit,
+    clearPendingFullRefetch: () -> Unit, clearPdfCache: suspend () -> PdfCacheClearReport
+): AccountSwitchCleanupReport {
     withContext(mainDispatcher) { resetSelectionAndReaderSession() }
     clearLibraryRows()
-    discardStagedProgress()
-    clearParseFailureCounts()
-    clearPendingFullRefetch()
-    clearPdfCache()
+    val staged = runCleanupStep { discardStagedProgress() }
+    clearParseFailureCounts(); clearPendingFullRefetch()
+    val pdf = runCleanupStep { clearPdfCache().toCleanupStepOutcome() }
+    return AccountSwitchCleanupReport(libraryRows = CleanupStepOutcome.Completed, pdfCache = pdf, stagedProgress = staged)
 }
+internal fun importCleanupIncompleteMessage(report: AccountSwitchCleanupReport, strings: AppStrings): String =
+    strings.format(R.string.settings_backup_import_cleanup_incomplete,
+        report.failedSteps().joinToString(strings[R.string.viewmodel_clear_problem_separator]) { cleanupStepLabel(it, strings) })
 
 /**
  * One backup export, with the three steps injected so a JVM test can observe what reaches the
@@ -179,7 +207,15 @@ internal class ConfigBackupExport(
         withContext(workDispatcher) {
             runCatching {
                 val progress = if (includeReadingProgress) captureReadingProgress() else null
-                encode(capture(progress))
+                val payload = try {
+                    capture(progress)
+                } catch (e: ConfigBackupCaptureIncompleteException) {
+                    throw ConfigBackupException(
+                        strings[R.string.settings_backup_credentials_incomplete],
+                        e
+                    )
+                }
+                encode(payload)
             }
         }
 

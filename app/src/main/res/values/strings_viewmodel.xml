@@ -42,6 +42,7 @@
 
     <!-- 通用恢复提示与列表/详情加载失败 -->
     <string name="viewmodel_coroutine_recovered">出了点问题，已恢复；若反复出现请到「设置」查看诊断信息</string>
+    <string name="viewmodel_startup_load_failed">应用启动未完成，请重试</string>
     <string name="viewmodel_library_load_failed">文献列表加载失败，请重新打开 App</string>
     <string name="viewmodel_item_details_unavailable">这篇文献的详情暂时读不出来，请重新点选</string>
 
@@ -129,6 +130,7 @@
     <plurals name="viewmodel_pdf_cache_cleared">
         <item quantity="other">已清空离线缓存（共移除 %1$s 个文件）</item>
     </plurals>
+    <string name="viewmodel_pdf_cache_clear_failed">未能完全清空离线缓存，部分文件可能仍在设备上，请重试</string>
 
     <!-- 清除全部数据 -->
     <string name="viewmodel_clear_aborted_writers">清除已中止：无法停止后台任务，请重试或重启 App 后再清除</string>
@@ -146,6 +148,7 @@
     <string name="viewmodel_clear_credentials_may_remain">凭据可能仍残留在磁盘</string>
     <string name="viewmodel_clear_step_clear_pdf_cache">清空离线缓存</string>
     <string name="viewmodel_clear_step_clear_library">清空本地文库</string>
+    <string name="viewmodel_clear_step_discard_staged_progress">清理暂存阅读进度</string>
     <plurals name="viewmodel_clear_suffix_pdfs">
         <item quantity="other">，并清理 %1$s 个离线 PDF</item>
     </plurals>

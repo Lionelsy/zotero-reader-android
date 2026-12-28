@@ -28,7 +28,9 @@ enum class AutoSyncDecision {
     SKIP_RUNNING,
     SKIP_CLOCK_SKEW,
     SKIP_NOT_DUE,
-    SKIP_BACKOFF
+    SKIP_BACKOFF,
+    /** The foreground generation changed (left the foreground or a newer foreground event). */
+    SKIP_FOREGROUND_CHANGED
 }
 
 /**

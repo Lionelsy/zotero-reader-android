@@ -161,6 +161,87 @@ class ConfigImportGateWiringContractTest {
         )
     }
 
+    @Test
+    fun clearAllNoteGateIsPinnedAcrossTheViewModelAndTheApp() {
+        val viewModel = stripComments(
+            sourceAt("java/io/github/lionelsy/zoteroreader/ui/MainViewModel.kt")
+        )
+
+        val reasonBlock = callBlock(viewModel, "fun configImportBlockReason()")
+        assertTrue(
+            "configImportBlockReason must pass the unresolved clear-all note to the gate; " +
+                "block=$reasonBlock",
+            reasonBlock.contains("clearAllNoteUnresolved = clearAllNoteUnresolved.value")
+        )
+        assertTrue(
+            "configImportBlockReason must keep passing the real write-time predicate; " +
+                "block=$reasonBlock",
+            reasonBlock.contains("credentialsPersistable = { prefs.canPersistCredentials }")
+        )
+        assertTrue(
+            "the ViewModel must mirror the handoff's pendingNoteUnresolved flow as " +
+                "clearAllNoteUnresolved; viewModel=$viewModel",
+            viewModel.contains(
+                "private val clearAllNoteUnresolved: StateFlow<Boolean> = " +
+                    "clearAllHandoff.pendingNoteUnresolved"
+            )
+        )
+
+        val syncStart = functionBlock(viewModel, "fun syncLibrary(")
+            .trim().removePrefix("{").trimStart()
+        assertTrue(
+            "syncLibrary must refuse on an unresolved clear-all note as its first statement " +
+                "so a manual sync cannot rewrite the library; body=$syncStart",
+            syncStart.startsWith("if (rejectWhileBusyForSync()) return")
+        )
+        val rejectSyncBody = functionBlock(viewModel, "private fun rejectWhileBusyForSync(): Boolean")
+        assertTrue(
+            "rejectWhileBusyForSync must ask writeBlockReason to block on the unresolved " +
+                "clear-all note; body=$rejectSyncBody",
+            rejectSyncBody.contains("writeBlockReason(blockOnUnresolvedClearNote = true)")
+        )
+
+        val observer = functionBlock(viewModel, "private fun observeClearAllWipe()")
+        assertTrue(
+            "observeClearAllWipe must inspect clearAllHandoff.startupResumeRefused when no " +
+                "outcome arrived; body=$observer",
+            observer.contains("clearAllHandoff.startupResumeRefused")
+        )
+        assertTrue(
+            "observeClearAllWipe must read clearAllHandoff.pendingNoteUnresolved.value; " +
+                "body=$observer",
+            observer.contains("clearAllHandoff.pendingNoteUnresolved.value")
+        )
+        assertTrue(
+            "observeClearAllWipe must enqueue the unsettled-note warning when start-up resume " +
+                "was refused; body=$observer",
+            observer.contains("clearAllUnsettledNoteNotice(deps.strings)")
+        )
+        assertTrue(
+            "observeClearAllWipe must withdraw the note-remains warning by topic; body=$observer",
+            observer.contains("snackbarQueue.removeTopic(CLEAR_ALL_NOTE_REMAINS_TOPIC)")
+        )
+
+        val app = stripComments(
+            sourceAt("java/io/github/lionelsy/zoteroreader/ZoteroOdApp.kt")
+        )
+        assertTrue(
+            "auto-sync must consult the controller's blocksNewWork (running or unresolved note)",
+            app.contains("clearAllRunning = { clearAllData.blocksNewWork }")
+        )
+        assertFalse(
+            "auto-sync must no longer look only at isRunning, which lets it write under an " +
+                "unresolved note",
+            app.contains("clearAllRunning = { clearAllData.isRunning.value }")
+        )
+        assertTrue(
+            "the app must route marker-clear failures to a fixed non-fatal diagnostics tag",
+            app.contains(
+                "onNoteClearFailure = { SafeCrashRecorder.recordNonFatal(\"clear_all_note_clear\", it) }"
+            )
+        )
+    }
+
     /**
      * Removes comments in two string-aware passes: block comments first (so a `//` inside a KDoc
      * cannot truncate the block), then line comments. Newlines inside removed comments are kept so
