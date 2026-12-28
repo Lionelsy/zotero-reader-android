@@ -16,8 +16,9 @@ import kotlinx.coroutines.launch
 /**
  * Every UI value that points into the current library, plus the jobs and pending sync state that
  * belong to it. Both the account-switch reset and "clear all data" drop these so the two paths
- * stay in step; the OneDrive browser label is cleared only by "clear all data", because a Zotero
- * account switch does not end the Microsoft sign-in.
+ * stay in step; that includes the list's navigation filter, search term and sidebar tag filter,
+ * which go back to All Items and empty strings. The OneDrive browser label is cleared only by
+ * "clear all data", because a Zotero account switch does not end the Microsoft sign-in.
  *
  * Free of Android types, so a JVM test can drive both reset entry points and assert every pointer,
  * the prefetch cancellation and the preserved OneDrive label.
@@ -33,6 +34,12 @@ internal class LibraryUiPointers(
     val pdfSwitchProgress = MutableStateFlow<PdfSwitchProgress?>(null)
     val failedPdfSwitchKeys = MutableStateFlow<Set<String>>(emptySet())
     val selectedItemKey = MutableStateFlow<String?>(null)
+
+    /** The list view, search term and sidebar tag filter; both library resets restore defaults. */
+    val navigationFilter = MutableStateFlow<NavigationFilter>(NavigationFilter.AllItems)
+    val searchQuery = MutableStateFlow("")
+    val tagFilterQuery = MutableStateFlow("")
+
     /**
      * Monotonic signal that a whole-library reset committed: advanced exactly once at the end of
      * [resetSelectionAndReaderSession] and [resetForClearAll]. Not saved across process death;
@@ -58,6 +65,13 @@ internal class LibraryUiPointers(
     /** Advances [resetGeneration] by exactly 1; called only at the end of a whole-library reset. */
     internal fun advanceResetGeneration() {
         _resetGeneration.update { it + 1L }
+    }
+
+    /** Restores the default view, search and tag filter; ordered like applyListSelectionState. */
+    private fun resetListViewState() {
+        searchQuery.value = ""
+        navigationFilter.value = NavigationFilter.AllItems
+        tagFilterQuery.value = ""
     }
 
     var activePrefetchJob: Job? = null
@@ -95,6 +109,7 @@ internal class LibraryUiPointers(
         // No reading session survives the wipe: drop a pending pause write instead of letting it
         // race the items/attachments delete.
         cancelLastReadAtWrites()
+        resetListViewState()
         selectedItemKey.value = null
         openNoteTarget.value = null
         openNoteLoading.value = null
@@ -123,6 +138,7 @@ internal class LibraryUiPointers(
         keyValidation.value = ZoteroKeyValidationUiState.Idle
         localCopyMismatchPrompt.value = null
         oneDriveAuthBrowserLabel.value = null
+        resetListViewState()
         selectedItemKey.value = null
         openNoteTarget.value = null
         openNoteLoading.value = null
@@ -145,7 +161,9 @@ internal class LibraryUiPointers(
  * The ViewModel's side of "clear all data": the wipe belongs to the application-scoped owner, and
  * this class only hands over the ViewModel's own writer stopper and resets UI state after the
  * owner has answered. It keeps no clearing flag of its own ([isClearingAllData] is the owner's
- * flow) and no credential wipe: the one credential wipe lives in `runClearAllWipe`.
+ * flow) and no credential wipe: the one credential wipe lives in `runClearAllWipe`. It also
+ * mirrors the owner's `pendingNoteUnresolved` and `startupResumeResult` flows, so the ViewModel
+ * can show the persistent warning when a start-up resume was refused without an outcome.
  */
 internal class ClearAllHandoff(
     private val owner: ClearAllDataOwner? = null,
@@ -165,7 +183,11 @@ internal class ClearAllHandoff(
 ) {
     private var resolvedOwner: ClearAllDataOwner? = owner
     private val deferredClearingState = MutableStateFlow(false)
+    private val deferredPendingNoteUnresolved = MutableStateFlow(false)
+    private val deferredStartupResumeResult = MutableStateFlow<ClearAllStart?>(null)
     private var ownerCollector: Job? = null
+    private var noteOwnerCollector: Job? = null
+    private var resumeOwnerCollector: Job? = null
 
     /**
      * The clearing state is the application's, so a ViewModel recreated mid-wipe is locked too.
@@ -174,14 +196,36 @@ internal class ClearAllHandoff(
      */
     val isClearingAllData: StateFlow<Boolean> = owner?.isRunning ?: deferredClearingState
 
+    /** True while the on-disk clear-all note is still owed (owner's flow, or deferred mirror). */
+    val pendingNoteUnresolved: StateFlow<Boolean> = owner?.pendingNoteUnresolved ?: deferredPendingNoteUnresolved
+
+    /** The process-start resume result, or null when no note was owed (owner's flow, or mirror). */
+    val startupResumeResult: StateFlow<ClearAllStart?> =
+        owner?.startupResumeResult ?: deferredStartupResumeResult
+
+    /** True when the process-start resume was refused; the persistent warning is still owed. */
+    val startupResumeRefused: Boolean
+        get() = startupResumeResult.value == ClearAllStart.BUSY_MAINTENANCE ||
+            startupResumeResult.value == ClearAllStart.PENDING_FLAG_NOT_SAVED
+
     /** Attaches the application-owned controller once the deferred startup runtime resolves it. */
     fun bindOwner(owner: ClearAllDataOwner, scope: CoroutineScope) {
         if (this.owner != null) return
         resolvedOwner = owner
         deferredClearingState.value = owner.isRunning.value
+        deferredPendingNoteUnresolved.value = owner.pendingNoteUnresolved.value
+        deferredStartupResumeResult.value = owner.startupResumeResult.value
         ownerCollector?.cancel()
         ownerCollector = scope.launch {
             owner.isRunning.collect { deferredClearingState.value = it }
+        }
+        noteOwnerCollector?.cancel()
+        noteOwnerCollector = scope.launch {
+            owner.pendingNoteUnresolved.collect { deferredPendingNoteUnresolved.value = it }
+        }
+        resumeOwnerCollector?.cancel()
+        resumeOwnerCollector = scope.launch {
+            owner.startupResumeResult.collect { deferredStartupResumeResult.value = it }
         }
     }
 
@@ -190,6 +234,8 @@ internal class ClearAllHandoff(
         val provided = ownerProvider?.invoke() ?: return null
         resolvedOwner = provided
         deferredClearingState.value = provided.isRunning.value
+        deferredPendingNoteUnresolved.value = provided.pendingNoteUnresolved.value
+        deferredStartupResumeResult.value = provided.startupResumeResult.value
         return provided
     }
 

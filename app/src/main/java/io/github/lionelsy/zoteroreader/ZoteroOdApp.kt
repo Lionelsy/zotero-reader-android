@@ -183,7 +183,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
             prefs = prefs,
             syncController = syncController,
             maintenanceGate = maintenanceGate,
-            clearAllRunning = { clearAllData.isRunning.value },
+            clearAllRunning = { clearAllData.blocksNewWork },
             otherMaintenanceActive = { auxiliaryMaintenanceDepth.get() > 0 },
             loadSyncState = { database.libraryDao().getSyncState() },
             now = { System.currentTimeMillis() },
@@ -285,6 +285,7 @@ class ZoteroOdApplication : Application(), AppDependencies {
                 }
             },
             onUnexpectedFailure = { SafeCrashRecorder.recordNonFatal("clear_all_unexpected", it) },
+            onNoteClearFailure = { SafeCrashRecorder.recordNonFatal("clear_all_note_clear", it) },
             acquireStartLease = {
                 maintenanceGate.tryAcquireExclusive()?.let { lease -> { lease.close() } }
             }

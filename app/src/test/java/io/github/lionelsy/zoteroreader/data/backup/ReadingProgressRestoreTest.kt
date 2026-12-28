@@ -7,6 +7,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -61,6 +62,99 @@ class ReadingProgressRestoreTest {
                 }
             )
         )
+    }
+
+    @Test
+    fun healthReexportPending() = runBlocking {
+        val original = sampleProgress(collapsedKeys = emptyList(), pinnedKeys = emptyList())
+        restore.restore(original, "111")
+        assertTrue(pendingFile.isFile)
+        val stagedBefore = pendingFile.readBytes()
+        val exported = ConfigBackupManager.readingProgress(emptyList(), emptyList(), collapsed, pinned)
+        println("inPending=${original.items.size}+${original.attachments.size} inExport=${exported.items.size}+${exported.attachments.size}")
+        restore.restore(exported, "111")
+        assertTrue("staging lost after reimporting an empty export", pendingFile.isFile)
+        assertArrayEquals(stagedBefore, pendingFile.readBytes())
+        val staged = stagedProgress()
+        assertEquals("111", staged.userId)
+        assertEquals(listOf("ITEM_A", "ITEM_B", "ITEM_C"), staged.itemKeys)
+        assertEquals(listOf("ATT_A", "ATT_B"), staged.attachmentKeys)
+    }
+
+    @Test
+    fun emptyProgressSectionFromTheSameAccountKeepsTheExistingStaging() = runBlocking {
+        restore.restore(sampleProgress(), "111")
+        val savesBefore = groupSaves
+        val stagedBefore = pendingFile.readBytes()
+
+        val report = restore.restore(
+            ReadingProgressConfigBackup(collapsedCollectionKeys = listOf("C3")),
+            "111"
+        )
+
+        assertEquals(ReadingProgressRestoreReport.Applied(0, 0), report)
+        assertTrue("staging must survive an empty progress section", pendingFile.isFile)
+        assertArrayEquals(stagedBefore, pendingFile.readBytes())
+        assertEquals("the empty section still saves the group state once", savesBefore + 1, groupSaves)
+        assertEquals(setOf("C2", "C3"), collapsed)
+        assertEquals(setOf("P2"), pinned)
+        assertTrue(store.itemWrites.isEmpty())
+        assertTrue(store.attachmentWrites.isEmpty())
+    }
+
+    @Test
+    fun emptyProgressSectionWithThrowingGroupSaveReportsFailedAndKeepsTheStaging() = runBlocking {
+        restore.restore(sampleProgress(), "111")
+        val before = pendingFile.readBytes()
+        val failing = ReadingProgressRestore(
+            pendingFile = pendingFile,
+            currentUserId = { "111" },
+            library = store,
+            groups = ReadingProgressGroups(
+                collapsed = { collapsed },
+                pinned = { pinned },
+                save = { _, _ -> throw IllegalStateException("group store failed") }
+            )
+        )
+        var applied = 0
+
+        val report = failing.restore(
+            ReadingProgressConfigBackup(collapsedCollectionKeys = listOf("C3")),
+            "111"
+        ) { _, _ -> applied++ }
+
+        assertEquals(ReadingProgressRestoreReport.Failed, report)
+        assertTrue(pendingFile.isFile)
+        assertArrayEquals(before, pendingFile.readBytes())
+        assertEquals(1, groupSaves)
+        assertEquals(0, applied)
+        assertEquals(setOf("C2"), collapsed)
+        assertEquals(setOf("P2"), pinned)
+    }
+
+    @Test
+    fun aNewImportWithRowsStillReplacesTheStaging_andMatchingEveryLocalRowClearsIt() = runBlocking {
+        restore.restore(sampleProgress(), "111")
+        val newer = sampleProgress(
+            items = listOf(ReadingProgressItem(k = "ITEM_NEW", r = true, t = 42L)),
+            attachments = emptyList()
+        )
+
+        restore.restore(newer, "111")
+
+        val staged = stagedProgress()
+        assertEquals(listOf("ITEM_NEW"), staged.itemKeys)
+        assertEquals(emptyList<String>(), staged.attachmentKeys)
+
+        store.items["ITEM_NEW"] = ReadingProgressItemRow("ITEM_NEW", isRead = false, lastReadAt = 0L)
+        val report = restore.restore(newer, "111")
+
+        assertFalse("everything matched: the staging goes away", pendingFile.exists())
+        assertEquals(
+            ReadingProgressItemRow("ITEM_NEW", isRead = true, lastReadAt = 42L),
+            store.items["ITEM_NEW"]
+        )
+        assertEquals(ReadingProgressRestoreReport.Applied(), report)
     }
 
     // -------------------------------------------------------------------------

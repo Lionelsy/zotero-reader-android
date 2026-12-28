@@ -42,6 +42,7 @@
 
     <!-- 通用恢复提示与列表/详情加载失败 -->
     <string name="viewmodel_coroutine_recovered">出了点问题，已恢复；若反复出现请到「设置」查看诊断信息</string>
+    <string name="viewmodel_startup_load_failed">应用启动未完成，请重试</string>
     <string name="viewmodel_library_load_failed">文献列表加载失败，请重新打开 App</string>
     <string name="viewmodel_item_details_unavailable">这篇文献的详情暂时读不出来，请重新点选</string>
 

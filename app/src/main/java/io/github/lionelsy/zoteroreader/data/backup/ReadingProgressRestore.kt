@@ -49,6 +49,19 @@ internal class ReadingProgressGroups(
     val save: (collapsed: Set<String>, pinned: Set<String>) -> Unit
 )
 
+internal enum class StagedProgressReadFailure {
+    NOT_REGULAR_FILE,
+    TOO_LARGE,
+    UNREADABLE,
+    MALFORMED,
+    INVALID_ROWS
+}
+
+internal class StagedProgressReadException(
+    val failure: StagedProgressReadFailure,
+    cause: Throwable? = null
+) : IOException("staged reading progress could not be read: $failure", cause)
+
 /**
  * Restores the optional reading progress of an imported configuration backup.
  *
@@ -69,8 +82,8 @@ internal class ReadingProgressGroups(
  *   carries the account ID, written through a temporary file and a rename. It is not a database
  *   table and not in the cache directory: clearing the cache must not drop it. The whole progress
  *   is staged before any row is written, so a failure part-way still keeps the rows it did not
- *   reach. A corrupt or unreadable file counts as none;
- * - a new import's progress replaces the staging; a backup without progress never touches it;
+ *   reach. For the backfill (`readPending`) a corrupt or unreadable file counts as none; export reads strictly through `pendingForExport` and rejects it;
+ * - a new import's progress replaces the staging only when it carries rows; an empty section and a backup without progress never touch it;
  * - after a successful sync the same pass runs again and deletes exactly the matched keys. Only
  *   when nothing is left does the file go away; a sync that wrote some rows never empties it.
  *
@@ -83,7 +96,11 @@ internal class ReadingProgressRestore(
     private val pendingFile: File,
     private val currentUserId: () -> String?,
     private val library: ReadingProgressStore,
-    private val groups: ReadingProgressGroups
+    private val groups: ReadingProgressGroups,
+    /** Size seam for [pendingForExport]; production reads [File.length]. */
+    private val stagedLength: (File) -> Long = { it.length() },
+    /** Text seam for [pendingForExport]; production calls [File.readText]. */
+    private val stagedText: (File) -> String = { it.readText() }
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -110,6 +127,12 @@ internal class ReadingProgressRestore(
                 ReadingProgressRestoreReport.ForeignAccount
             } else {
                 val wanted = wantedRows(backupUserId.orEmpty().trim(), progress)
+                // An empty progress section carries no rows and must not erase an earlier staging:
+                // apply only its sidebar group state and leave the staged file untouched.
+                if (wanted.items.isEmpty() && wanted.attachments.isEmpty()) {
+                    applyGroups(progress, onGroupsApplied)
+                    return ReadingProgressRestoreReport.Applied()
+                }
                 // Stage every row before the library is touched. A write that fails part-way then
                 // still leaves the rows it never reached in the file, and the next sync matches
                 // the already written ones against the library instead of applying them twice.
@@ -165,6 +188,78 @@ internal class ReadingProgressRestore(
      * a staging from being applied to another account.
      */
     fun discardPending(): CleanupStepOutcome = deletePending()
+
+    /**
+     * The staged rows an export may carry: read strictly and only for the configured account.
+     * Absence, a blank owner or another account is null; anything that exists but cannot be
+     * trusted throws [StagedProgressReadException]. Read-only; ignores the `.tmp` sibling.
+     */
+    fun pendingForExport(): ReadingProgressConfigBackup? {
+        if (!pendingFile.exists()) return null
+        if (!pendingFile.isFile) {
+            throw StagedProgressReadException(StagedProgressReadFailure.NOT_REGULAR_FILE)
+        }
+        val length = try {
+            stagedLength(pendingFile)
+        } catch (e: Exception) {
+            throw StagedProgressReadException(StagedProgressReadFailure.UNREADABLE, e)
+        }
+        if (length > ConfigBackupManager.MAX_BACKUP_BYTES.toLong()) {
+            throw StagedProgressReadException(StagedProgressReadFailure.TOO_LARGE)
+        }
+        val text = try {
+            stagedText(pendingFile)
+        } catch (e: Exception) {
+            throw StagedProgressReadException(StagedProgressReadFailure.UNREADABLE, e)
+        }
+        val pending = try {
+            json.decodeFromString<PendingReadingProgress>(text)
+        } catch (e: Exception) {
+            throw StagedProgressReadException(StagedProgressReadFailure.MALFORMED, e)
+        }
+        // Blank owners and another account are both "not ours": ignore, never fail, never delete.
+        if (!sameAccount(pending.userId, currentUserId())) return null
+        return validatedExportRows(pending)
+    }
+
+    private fun validatedExportRows(pending: PendingReadingProgress): ReadingProgressConfigBackup {
+        val itemKeys = HashSet<String>()
+        val itemsValid = pending.items.all { item ->
+            item.k.isNotBlank() && item.t > 0L && itemKeys.add(item.k)
+        }
+        val attachmentKeys = HashSet<String>()
+        val attachmentsValid = pending.attachments.all { attachment ->
+            attachment.k.isNotBlank() &&
+                attachment.p > 0 &&
+                attachment.n >= 0 &&
+                attachmentKeys.add(attachment.k)
+        }
+        if (!itemsValid || !attachmentsValid) {
+            throw StagedProgressReadException(StagedProgressReadFailure.INVALID_ROWS)
+        }
+        return ReadingProgressConfigBackup(
+            items = pending.items.sortedBy { it.k },
+            attachments = pending.attachments.sortedBy { it.k }
+        )
+    }
+
+    suspend fun exportProgress(
+        items: suspend () -> List<ReadingProgressItemRow>,
+        attachments: suspend () -> List<ReadingProgressAttachmentRow>,
+        collapsedCollectionKeys: Set<String>,
+        pinnedCollectionKeys: Set<String>
+    ): ReadingProgressConfigBackup {
+        // Read the staging first: the sync backfill writes library rows before shrinking or
+        // deleting the file, so this order cannot miss a row moving from staging into the library.
+        val pending = pendingForExport()
+        return ConfigBackupManager.mergeReadingProgress(
+            items = items(),
+            attachments = attachments(),
+            collapsedCollectionKeys = collapsedCollectionKeys,
+            pinnedCollectionKeys = pinnedCollectionKeys,
+            pending = pending
+        )
+    }
 
     private fun sameAccount(backupUserId: String?, currentUserId: String?): Boolean =
         sameReadingProgressAccount(backupUserId, currentUserId)

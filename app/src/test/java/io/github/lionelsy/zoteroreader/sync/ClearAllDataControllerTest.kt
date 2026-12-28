@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.sync
 
 import android.content.SharedPreferences
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
@@ -15,6 +16,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -40,10 +42,20 @@ class ClearAllDataControllerTest {
         /** How many removals the disk refuses before it accepts one. */
         var clearRefusals = 0
 
+        /** How many removals throw before the store behaves again. */
+        var clearThrows: Int = 0
+
+        /** When true, reading the note throws, like a corrupted preferences file. */
+        var isSetThrows = false
+
         /** Every write, in order: proves the note exists before the wipe starts. */
         val writes = mutableListOf<String>()
 
-        override val isSet: Boolean get() = flag
+        override val isSet: Boolean
+            get() {
+                if (isSetThrows) throw IllegalStateException("marker store unreadable")
+                return flag
+            }
 
         override fun mark(): Boolean {
             writes += "mark"
@@ -54,6 +66,10 @@ class ClearAllDataControllerTest {
 
         override fun clear(): Boolean {
             writes += "clear"
+            if (clearThrows > 0) {
+                clearThrows--
+                throw IllegalStateException("marker store failed")
+            }
             if (!writable) return false
             // As with the real store, a refused write leaves the note as it was on disk.
             if (clearRefusals > 0) {
@@ -492,5 +508,345 @@ class ClearAllDataControllerTest {
                 applyCount++
             }
         }
+    }
+
+    @Test
+    fun pendingNoteUnresolvedTracksRunning_andClearsOnlyAfterNoteRemoved() = runTest {
+        val marker = FakeMarker()
+        val gate = CompletableDeferred<Unit>()
+        val controller = ClearAllDataController(
+            scope = this,
+            pending = marker,
+            wipe = {
+                gate.await()
+                ClearAllWipeOutcome()
+            }
+        )
+
+        assertFalse(controller.pendingNoteUnresolved.value)
+        assertFalse(controller.blocksNewWork)
+        assertNull(controller.startupResumeResult.value)
+
+        assertEquals(ClearAllStart.STARTED, controller.start())
+        assertTrue("the note is owed the moment the wipe starts", controller.pendingNoteUnresolved.value)
+
+        runCurrent()
+        assertTrue(controller.isRunning.value)
+        assertTrue(controller.pendingNoteUnresolved.value)
+        assertTrue(controller.blocksNewWork)
+
+        gate.complete(Unit)
+        runCurrent()
+        assertFalse(controller.isRunning.value)
+        assertFalse(controller.pendingNoteUnresolved.value)
+        assertFalse(controller.blocksNewWork)
+        val outcome = controller.takeUnreportedOutcome()
+        assertTrue("the outcome reports the note is gone", outcome?.noteRemains == false)
+    }
+
+    @Test
+    fun abortedWipeWithUnremovableNote_keepsUnresolved_andNextProcessResumesOnce() = runTest {
+        val marker = FakeMarker()
+        val controller = ClearAllDataController(
+            scope = this,
+            pending = marker,
+            wipe = {
+                marker.writable = false
+                ClearAllWipeOutcome(aborted = ClearAllAbort.WRITERS)
+            }
+        )
+        controller.start()
+        runCurrent()
+
+        assertFalse(controller.isRunning.value)
+        assertTrue(controller.pendingNoteUnresolved.value)
+        assertTrue(controller.blocksNewWork)
+        assertTrue(marker.flag)
+        val outcome = controller.takeUnreportedOutcome()
+        assertEquals(ClearAllAbort.WRITERS, outcome?.aborted)
+        assertTrue(outcome?.noteRemains == true)
+
+        marker.writable = true
+        val nextProcess = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val second = ClearAllDataController(
+            scope = nextProcess,
+            pending = marker,
+            wipe = { ClearAllWipeOutcome() }
+        )
+        assertTrue(second.pendingNoteUnresolved.value)
+        assertTrue(second.isRunning.value)
+        assertEquals(ClearAllStart.STARTED, second.startupResumeResult.value)
+        assertFalse(second.startupResumeRefused)
+
+        runCurrent()
+        assertFalse(second.pendingNoteUnresolved.value)
+        assertFalse(marker.flag)
+        val secondOutcome = second.takeUnreportedOutcome()
+        assertTrue(secondOutcome?.resumed == true)
+        assertTrue(secondOutcome?.noteRemains == false)
+    }
+
+    @Test
+    fun resumeRefusedByMaintenanceBusy_leavesUnresolvedTrueWithoutOutcome_andExposesTheRefusal() = runTest {
+        val marker = FakeMarker().apply { flag = true }
+        val controller = ClearAllDataController(
+            scope = this,
+            pending = marker,
+            wipe = { ClearAllWipeOutcome() },
+            acquireStartLease = { null }
+        )
+
+        assertFalse(controller.isRunning.value)
+        assertTrue(controller.pendingNoteUnresolved.value)
+        assertTrue(controller.blocksNewWork)
+        assertEquals(ClearAllStart.BUSY_MAINTENANCE, controller.startupResumeResult.value)
+        assertTrue(controller.startupResumeRefused)
+        assertNull(controller.takeUnreportedOutcome())
+        assertTrue(marker.flag)
+        assertTrue(marker.writes.isEmpty())
+    }
+
+    @Test
+    fun resumeRefusedWhenNoteCannotBeRewritten_leavesUnresolvedTrue() = runTest {
+        val marker = FakeMarker().apply {
+            flag = true
+            writable = false
+        }
+        val controller = ClearAllDataController(
+            scope = this,
+            pending = marker,
+            wipe = { ClearAllWipeOutcome() }
+        )
+
+        assertFalse(controller.isRunning.value)
+        assertTrue(controller.pendingNoteUnresolved.value)
+        assertEquals(ClearAllStart.PENDING_FLAG_NOT_SAVED, controller.startupResumeResult.value)
+        assertTrue(controller.startupResumeRefused)
+        assertNull(controller.takeUnreportedOutcome())
+        assertTrue(marker.flag)
+        assertEquals(listOf("mark"), marker.writes)
+    }
+
+    @Test
+    fun normalAbortWithNoteRemoved_leavesUnresolvedFalse_andNextProcessWipesNothing() = runTest {
+        val marker = FakeMarker()
+        val controller = ClearAllDataController(
+            scope = this,
+            pending = marker,
+            wipe = { ClearAllWipeOutcome(aborted = ClearAllAbort.SYNC) }
+        )
+        controller.start()
+        runCurrent()
+
+        val outcome = controller.takeUnreportedOutcome()
+        assertTrue(outcome?.noteRemains == false)
+        assertFalse(controller.pendingNoteUnresolved.value)
+        assertFalse(marker.flag)
+        assertFalse(controller.blocksNewWork)
+
+        var wipes = 0
+        val nextProcess = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val second = ClearAllDataController(
+            scope = nextProcess,
+            pending = marker,
+            wipe = {
+                wipes++
+                ClearAllWipeOutcome()
+            }
+        )
+        runCurrent()
+        assertEquals(0, wipes)
+        assertFalse(second.pendingNoteUnresolved.value)
+        assertNull(second.startupResumeResult.value)
+    }
+
+    @Test
+    fun interruptedWipe_keepsUnresolvedTrueUntilResumedWipeSucceeds() = runTest {
+        val marker = FakeMarker()
+        val firstProcess = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val first = ClearAllDataController(
+            scope = firstProcess,
+            pending = marker,
+            wipe = { awaitCancellation() }
+        )
+        assertEquals(ClearAllStart.STARTED, first.start())
+        runCurrent()
+        assertTrue(first.isRunning.value)
+
+        firstProcess.cancel()
+        runCurrent()
+
+        assertTrue(marker.flag)
+        assertFalse(first.isRunning.value)
+        assertTrue(first.pendingNoteUnresolved.value)
+        assertNull(first.takeUnreportedOutcome())
+
+        val secondProcess = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val second = ClearAllDataController(
+            scope = secondProcess,
+            pending = marker,
+            wipe = { ClearAllWipeOutcome() }
+        )
+        assertTrue(second.pendingNoteUnresolved.value)
+        assertEquals(ClearAllStart.STARTED, second.startupResumeResult.value)
+        runCurrent()
+        assertFalse(second.pendingNoteUnresolved.value)
+        assertFalse(marker.flag)
+    }
+
+    @Test
+    fun noteClearFailureHookSeesThrow_andOutcomeStillReportsNoteRemains() = runTest {
+        val marker = FakeMarker().apply { clearThrows = 1 }
+        val failures = mutableListOf<Throwable>()
+        val controller = ClearAllDataController(
+            scope = this,
+            pending = marker,
+            wipe = {
+                marker.writable = false
+                ClearAllWipeOutcome(clearedFiles = 3)
+            },
+            onNoteClearFailure = { failures += it }
+        )
+
+        assertEquals(ClearAllStart.STARTED, controller.start())
+        runCurrent()
+
+        assertEquals(1, failures.size)
+        assertEquals(3, marker.writes.count { it == "clear" })
+        val outcome = controller.takeUnreportedOutcome()
+        assertEquals(3, outcome?.clearedFiles)
+        assertTrue(outcome?.noteRemains == true)
+        assertTrue(controller.pendingNoteUnresolved.value)
+        assertTrue(marker.flag)
+    }
+
+    @Test
+    fun adapterExposesPendingNoteUnresolved_andBlocksNewWork() = runTest {
+        val marker = FakeMarker()
+        val controller = ClearAllDataController(
+            scope = this,
+            pending = marker,
+            wipe = {
+                marker.writable = false
+                ClearAllWipeOutcome(aborted = ClearAllAbort.WRITERS)
+            }
+        )
+        val owner = controller.asClearAllDataOwner()
+
+        assertSame(controller.pendingNoteUnresolved, owner.pendingNoteUnresolved)
+        assertSame(controller.startupResumeResult, owner.startupResumeResult)
+
+        controller.start()
+        runCurrent()
+
+        assertFalse(owner.isRunning.value)
+        assertTrue(owner.pendingNoteUnresolved.value)
+        assertTrue(controller.blocksNewWork)
+    }
+
+    @Test
+    fun startupResumeRefused_isExposedAndUnreadableMarkerFailsClosed() = runTest {
+        // 1. A note that is owed, refused by another maintenance holder.
+        val busyMarker = FakeMarker().apply { flag = true }
+        val busy = ClearAllDataController(
+            scope = this,
+            pending = busyMarker,
+            wipe = { ClearAllWipeOutcome() },
+            acquireStartLease = { null }
+        )
+        assertEquals(ClearAllStart.BUSY_MAINTENANCE, busy.startupResumeResult.value)
+        assertTrue(busy.startupResumeRefused)
+        assertTrue(busy.pendingNoteUnresolved.value)
+        assertFalse(busy.isRunning.value)
+        assertNull(busy.takeUnreportedOutcome())
+
+        // 2. A note that is owed but cannot be rewritten.
+        val unwritableMarker = FakeMarker().apply {
+            flag = true
+            writable = false
+        }
+        val unwritable = ClearAllDataController(
+            scope = this,
+            pending = unwritableMarker,
+            wipe = { ClearAllWipeOutcome() }
+        )
+        assertEquals(ClearAllStart.PENDING_FLAG_NOT_SAVED, unwritable.startupResumeResult.value)
+        assertTrue(unwritable.startupResumeRefused)
+        assertEquals(listOf("mark"), unwritableMarker.writes)
+
+        // 3. No note was owed.
+        val idle = ClearAllDataController(
+            scope = this,
+            pending = FakeMarker(),
+            wipe = { ClearAllWipeOutcome() }
+        )
+        assertNull(idle.startupResumeResult.value)
+        assertFalse(idle.startupResumeRefused)
+
+        // 4. An unreadable note fails closed: treated as owed, refused by the busy lease.
+        val unreadable = ClearAllDataController(
+            scope = this,
+            pending = FakeMarker().apply { isSetThrows = true },
+            wipe = { ClearAllWipeOutcome() },
+            acquireStartLease = { null }
+        )
+        assertTrue(unreadable.pendingNoteUnresolved.value)
+        assertTrue(unreadable.blocksNewWork)
+        assertEquals(ClearAllStart.BUSY_MAINTENANCE, unreadable.startupResumeResult.value)
+        assertTrue(unreadable.startupResumeRefused)
+    }
+
+    @Test
+    fun cancelledWipeWithUnreadableMarkerStaysUnresolvedWithoutEscaping() = runTest {
+        val marker = FakeMarker().apply { flag = true }
+        val unexpectedFailures = mutableListOf<Throwable>()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val controller = ClearAllDataController(
+            scope = scope,
+            pending = marker,
+            wipe = {
+                marker.isSetThrows = true
+                awaitCancellation()
+            },
+            onUnexpectedFailure = { unexpectedFailures += it }
+        )
+        runCurrent()
+
+        scope.cancel()
+        runCurrent()
+
+        assertFalse(controller.isRunning.value)
+        assertTrue(controller.pendingNoteUnresolved.value)
+        assertTrue(controller.blocksNewWork)
+        assertNull(controller.takeUnreportedOutcome())
+        assertTrue(unexpectedFailures.isEmpty())
+    }
+
+    @Test
+    fun resumedAbortedWipeWithUnremovableNote_keepsResumedAbortedAndNoteRemains() = runTest {
+        val marker = FakeMarker().apply { flag = true }
+        val controller = ClearAllDataController(
+            scope = this,
+            pending = marker,
+            wipe = {
+                marker.writable = false
+                ClearAllWipeOutcome(aborted = ClearAllAbort.WRITERS)
+            }
+        )
+
+        assertEquals(ClearAllStart.STARTED, controller.startupResumeResult.value)
+        assertFalse(controller.startupResumeRefused)
+
+        runCurrent()
+
+        val outcome = controller.takeUnreportedOutcome()
+        assertEquals(
+            ClearAllWipeOutcome(aborted = ClearAllAbort.WRITERS, resumed = true, noteRemains = true),
+            outcome
+        )
+        assertFalse(outcome?.isComplete ?: true)
+        assertTrue(controller.pendingNoteUnresolved.value)
+        assertFalse(controller.isRunning.value)
+        assertTrue(marker.flag)
     }
 }

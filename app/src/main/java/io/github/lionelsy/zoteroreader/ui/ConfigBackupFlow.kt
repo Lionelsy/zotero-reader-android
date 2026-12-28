@@ -62,6 +62,29 @@ internal object ConfigImportGate {
             strings[R.string.viewmodel_config_import_blocked_secure_storage]
         else -> null
     }
+
+    fun blockReason(
+        isClearing: Boolean,
+        syncRunning: Boolean,
+        keyValidation: ZoteroKeyValidationUiState,
+        oneDriveSignInPending: Boolean,
+        strings: AppStrings,
+        oneDriveSignInBuilding: Boolean,
+        credentialsPersistable: () -> Boolean,
+        clearAllNoteUnresolved: Boolean
+    ): String? {
+        if (isClearing) return strings[R.string.viewmodel_clearing_in_progress]
+        if (clearAllNoteUnresolved) return strings[R.string.viewmodel_clear_note_remains]
+        return blockReason(
+            isClearing = false,
+            syncRunning = syncRunning,
+            keyValidation = keyValidation,
+            oneDriveSignInPending = oneDriveSignInPending,
+            strings = strings,
+            oneDriveSignInBuilding = oneDriveSignInBuilding,
+            credentialsPersistable = credentialsPersistable
+        )
+    }
 }
 
 /**

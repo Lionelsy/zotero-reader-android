@@ -112,6 +112,7 @@ import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.CollectionPrefetchState
 import io.github.lionelsy.zoteroreader.ui.NavigationFilter
+import io.github.lionelsy.zoteroreader.ui.StartupRuntimeState
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCard
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
@@ -210,7 +211,9 @@ fun ItemListPane(
     onDismissContinueReading: () -> Unit = {},
     // Bottom inset reserved for the docked transfer bars so the last list row can scroll clear
     // of them. Only scrollable content padding grows; the viewport itself is not squeezed.
-    bottomContentInset: Dp = 0.dp
+    bottomContentInset: Dp = 0.dp,
+    startupState: StartupRuntimeState = StartupRuntimeState.READY,
+    onRetryStartup: (() -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
@@ -278,20 +281,32 @@ fun ItemListPane(
         )
 
         // Slim Sync / Prefetch Progress Strip
-        SyncBannerHost(
-            syncProgress = syncProgress,
-            syncState = syncState,
-            prefetchState = prefetchState,
-            onCancelPrefetch = onCancelPrefetch,
-            onRetrySync = onRetrySync,
-            onCancelSync = onCancelSync,
-            onAbandonSync = onAbandonSync
-        )
+        // Hidden while startup failed: the strip also carries the persisted-error retry, and the
+        // list pane must offer exactly one startup retry (StartupFailureBody) in that state.
+        if (startupState != StartupRuntimeState.FAILED) {
+            SyncBannerHost(
+                syncProgress = syncProgress,
+                syncState = syncState,
+                prefetchState = prefetchState,
+                onCancelPrefetch = onCancelPrefetch,
+                onRetrySync = onRetrySync,
+                onCancelSync = onCancelSync,
+                onAbandonSync = onAbandonSync
+            )
+        }
 
         HorizontalDivider(thickness = 0.5.dp, color = extended.hairlineDivider)
 
         // Main Content Area
         when {
+            startupState == StartupRuntimeState.FAILED && onRetryStartup != null -> {
+                StartupFailureBody(
+                    message = stringResource(R.string.viewmodel_startup_load_failed),
+                    retryLabel = stringResource(R.string.viewmodel_action_retry),
+                    onRetry = onRetryStartup,
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                )
+            }
             // Cold start: show a static skeleton until the projection backing this view has
             // emitted once, so the first frame never flashes "welcome"/"no items yet". The same
             // skeleton covers the short gap before settings/account binding lands, because the
@@ -1726,6 +1741,30 @@ private fun EmptyListState(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun StartupFailureBody(
+    message: String,
+    retryLabel: String,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = modifier.padding(horizontal = 24.dp, vertical = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = message,
+            color = colors.error,
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        TextButton(onClick = onRetry) { Text(retryLabel) }
     }
 }
 

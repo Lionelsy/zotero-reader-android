@@ -49,6 +49,7 @@
 
     <!-- Generic recovery notice and list/detail load failures -->
     <string name="viewmodel_coroutine_recovered">Something went wrong, but it\'s been recovered. If this keeps happening, check the diagnostics in Settings.</string>
+    <string name="viewmodel_startup_load_failed">App startup didn\'t finish. Try again.</string>
     <string name="viewmodel_library_load_failed">Couldn\'t load the item list. Reopen the app.</string>
     <string name="viewmodel_item_details_unavailable">The details for this item can\'t be read right now. Select it again.</string>
 

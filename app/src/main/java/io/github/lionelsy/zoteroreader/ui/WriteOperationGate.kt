@@ -14,9 +14,11 @@ internal object WriteOperationGate {
     fun blockReason(
         isClearing: Boolean,
         configBackupBusy: Boolean,
-        strings: AppStrings
+        strings: AppStrings,
+        clearAllNoteUnresolved: Boolean = false
     ): String? = when {
         isClearing -> strings[R.string.viewmodel_clearing_in_progress]
+        clearAllNoteUnresolved -> strings[R.string.viewmodel_clear_note_remains]
         configBackupBusy -> strings[R.string.viewmodel_config_backup_in_progress]
         else -> null
     }

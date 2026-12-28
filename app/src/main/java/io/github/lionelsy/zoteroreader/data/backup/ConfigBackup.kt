@@ -426,6 +426,47 @@ object ConfigBackupManager {
         pinnedCollectionKeys = pinnedCollectionKeys.filter { it.isNotBlank() }.sorted()
     )
 
+    /**
+     * The progress section for an export: the local rows plus the same-account staged rows an
+     * earlier import still owes. Local rows with effective values win per key; staged rows fill
+     * the keys the library has no effective progress for. Pure; [pending] is expected to have
+     * passed `pendingForExport`, and the filters below are defensive for direct callers.
+     */
+    internal fun mergeReadingProgress(
+        items: List<ReadingProgressItemRow>,
+        attachments: List<ReadingProgressAttachmentRow>,
+        collapsedCollectionKeys: Set<String>,
+        pinnedCollectionKeys: Set<String>,
+        pending: ReadingProgressConfigBackup? = null
+    ): ReadingProgressConfigBackup {
+        val local = readingProgress(items, attachments, collapsedCollectionKeys, pinnedCollectionKeys)
+        if (pending == null || (pending.items.isEmpty() && pending.attachments.isEmpty())) {
+            return local
+        }
+        val mergedItems = LinkedHashMap<String, ReadingProgressItem>()
+        pending.items
+            .filter { it.k.isNotBlank() && it.t > 0L }
+            .distinctBy { it.k }
+            .forEach { mergedItems[it.k] = it }
+        local.items
+            .filter { it.t > 0L }
+            .forEach { mergedItems[it.k] = it }
+        val mergedAttachments = LinkedHashMap<String, ReadingProgressAttachment>()
+        pending.attachments
+            .filter { it.k.isNotBlank() && it.p > 0 && it.n >= 0 }
+            .distinctBy { it.k }
+            .forEach { mergedAttachments[it.k] = it }
+        local.attachments
+            .filter { it.p > 0 }
+            .forEach { mergedAttachments[it.k] = it }
+        return ReadingProgressConfigBackup(
+            items = mergedItems.values.sortedBy { it.k },
+            attachments = mergedAttachments.values.sortedBy { it.k },
+            collapsedCollectionKeys = local.collapsedCollectionKeys,
+            pinnedCollectionKeys = local.pinnedCollectionKeys
+        )
+    }
+
     fun encode(
         payload: ConfigBackupPayload,
         passphrase: CharArray,

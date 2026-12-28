@@ -226,17 +226,38 @@ internal interface ClearAllDataOwner {
     /** True from the moment the note is on disk until the wipe has run to its end. */
     val isRunning: StateFlow<Boolean>
 
+    /**
+     * True while the note that says a wipe is owed stays on disk: running, unremoved, or a
+     * start-up resume refused by the maintenance lease or a note that could not be written.
+     */
+    val pendingNoteUnresolved: StateFlow<Boolean> get() = isRunning
+
+    /**
+     * The result of resuming an owed note at process start, or null when no note was owed.
+     * Owners that do not model start-up resume report null.
+     */
+    val startupResumeResult: StateFlow<ClearAllStart?> get() = noStartupResume
+
     /** Starts a wipe; [stopWriters] runs first, in the wipe's own scope. */
     fun start(stopWriters: suspend () -> Unit = {}): ClearAllStart
 
     /** The outcome of the wipe that has not been shown yet, and forgets it; null when none. */
     fun takeUnreportedOutcome(): ClearAllWipeOutcome?
+
+    companion object {
+        /** Shared all-null flow for owners that do not model a start-up resume. */
+        internal val noStartupResume: StateFlow<ClearAllStart?> = MutableStateFlow(null)
+    }
 }
 
 /** Adapts the public controller to the internal owner view without exposing the interface publicly. */
 internal fun ClearAllDataController.asClearAllDataOwner(): ClearAllDataOwner =
     object : ClearAllDataOwner {
         override val isRunning: StateFlow<Boolean> get() = this@asClearAllDataOwner.isRunning
+        override val pendingNoteUnresolved: StateFlow<Boolean>
+            get() = this@asClearAllDataOwner.pendingNoteUnresolved
+        override val startupResumeResult: StateFlow<ClearAllStart?>
+            get() = this@asClearAllDataOwner.startupResumeResult
         override fun start(stopWriters: suspend () -> Unit): ClearAllStart =
             this@asClearAllDataOwner.start(stopWriters)
         override fun takeUnreportedOutcome(): ClearAllWipeOutcome? =
@@ -271,7 +292,9 @@ class ClearAllDataController(
      * effect is touched. Returns the matching release action, or null when another maintenance
      * operation holds the gate. Defaults to an always-succeeds no-op for JVM tests.
      */
-    private val acquireStartLease: () -> (() -> Unit)? = { {} }
+    private val acquireStartLease: () -> (() -> Unit)? = { {} },
+    /** Diagnoses a note removal that threw; a diagnostic failure never escapes. */
+    private val onNoteClearFailure: (Throwable) -> Unit = {}
 ) {
     private val lock = Any()
     private var current: Job? = null
@@ -279,11 +302,30 @@ class ClearAllDataController(
 
     private val _isRunning = MutableStateFlow(false)
 
+    /** An unreadable note counts as owed: fail closed, never as "nothing to resume". */
+    private val initiallyPending = runCatching { pending.isSet }.getOrDefault(true)
+    private val _pendingNoteUnresolved = MutableStateFlow(initiallyPending)
+    private val _startupResumeResult = MutableStateFlow<ClearAllStart?>(null)
+
     /** True from the moment the note is on disk until the wipe has run to its end. */
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
+    /** True while the note that says a wipe is owed stays on disk (running, unremoved, or refused resume). */
+    val pendingNoteUnresolved: StateFlow<Boolean> = _pendingNoteUnresolved.asStateFlow()
+
+    /** True while a wipe runs or while its note stays behind so the next launch wipes again. */
+    val blocksNewWork: Boolean get() = _isRunning.value || _pendingNoteUnresolved.value
+
+    /** The result of resuming an owed note at process start; null when no note was owed. */
+    val startupResumeResult: StateFlow<ClearAllStart?> = _startupResumeResult.asStateFlow()
+
+    /** True when the process-start resume was refused and the owed note is still on disk. */
+    val startupResumeRefused: Boolean
+        get() = _startupResumeResult.value == ClearAllStart.BUSY_MAINTENANCE ||
+            _startupResumeResult.value == ClearAllStart.PENDING_FLAG_NOT_SAVED
+
     init {
-        if (pending.isSet) resume()
+        if (initiallyPending) resume()
     }
 
     /**
@@ -293,7 +335,9 @@ class ClearAllDataController(
      */
     fun start(stopWriters: suspend () -> Unit = {}): ClearAllStart = start(stopWriters, resumed = false)
 
-    private fun resume() = start(stopWriters = {}, resumed = true)
+    private fun resume() {
+        _startupResumeResult.value = start(stopWriters = {}, resumed = true)
+    }
 
     private fun start(stopWriters: suspend () -> Unit, resumed: Boolean): ClearAllStart {
         var launched: Job? = null
@@ -309,6 +353,7 @@ class ClearAllDataController(
                 releaseLease()
                 return ClearAllStart.PENDING_FLAG_NOT_SAVED
             }
+            _pendingNoteUnresolved.value = true
             val released = AtomicBoolean(false)
             fun releaseOnce() {
                 if (released.compareAndSet(false, true)) releaseLease()
@@ -327,7 +372,7 @@ class ClearAllDataController(
                         // The wipe reports every failure it knows as an outcome; anything else is a
                         // fault in the wipe itself. Record it and let the ViewModel say that something
                         // went wrong, instead of crashing the process.
-                        onUnexpectedFailure(t)
+                        notifyUnexpectedFailure(t)
                         ClearAllWipeOutcome(unexpectedFailure = true)
                     }
                     finish(outcome.copy(resumed = resumed))
@@ -364,12 +409,18 @@ class ClearAllDataController(
     private fun finish(outcome: ClearAllWipeOutcome) {
         var removed = false
         for (attempt in 1..CLEAR_ALL_NOTE_CLEAR_ATTEMPTS) {
-            removed = pending.clear()
+            removed = try {
+                pending.clear()
+            } catch (t: Throwable) {
+                notifyNoteClearFailure(t)
+                false
+            }
             if (removed) break
         }
         synchronized(lock) {
             current = null
             unreported = outcome.copy(noteRemains = !removed)
+            _pendingNoteUnresolved.value = !removed
             _isRunning.value = false
         }
     }
@@ -379,10 +430,27 @@ class ClearAllDataController(
      * so the next launch runs the wipe again. Nobody is told, because there is nobody left to tell.
      */
     private fun onInterrupted(cause: Throwable?) {
+        // Fail closed: an unreadable marker is treated as still on disk, so the gate stays shut.
+        val stillOnDisk = runCatching { pending.isSet }.getOrDefault(true)
         synchronized(lock) {
             current = null
+            _pendingNoteUnresolved.value = stillOnDisk
             _isRunning.value = false
         }
-        if (cause != null && cause !is CancellationException) onUnexpectedFailure(cause)
+        if (cause != null && cause !is CancellationException) notifyUnexpectedFailure(cause)
+    }
+
+    private fun notifyUnexpectedFailure(t: Throwable) {
+        try {
+            onUnexpectedFailure(t)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun notifyNoteClearFailure(t: Throwable) {
+        try {
+            onNoteClearFailure(t)
+        } catch (_: Throwable) {
+        }
     }
 }
