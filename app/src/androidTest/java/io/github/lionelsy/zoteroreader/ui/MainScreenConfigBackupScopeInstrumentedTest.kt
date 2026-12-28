@@ -89,8 +89,9 @@ class MainScreenConfigBackupScopeInstrumentedTest {
         var gate: CountDownLatch? = null
 
         override val strings: AppStrings get() = delegate.strings
-        override val isHardwareBackedPersistent: Boolean
-            get() = delegate.isHardwareBackedPersistent
+        // Model a healthy persistent store so H2-02's export completeness gate allows the
+        // gated export to finish once [gate] is released.
+        override val isHardwareBackedPersistent: Boolean = true
 
         override fun getString(key: String): String? {
             gate?.await(10, TimeUnit.SECONDS)
