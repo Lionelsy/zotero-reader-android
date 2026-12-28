@@ -8,6 +8,70 @@ internal fun pdfRowForPage(pageIndex: Int, pageCount: Int, isTwoPageSpread: Bool
     return row.coerceIn(0, PdfSplitLayoutPolicy.maxRowIndex(isTwoPageSpread, pageCount))
 }
 
+internal fun resolveProgrammaticModeCenteredRow(
+    centeredRowIndex: Int,
+    programmaticAnchorPageIndex: Int,
+    pageCount: Int,
+    layoutMode: Boolean
+): Int = if (programmaticAnchorPageIndex in 0 until pageCount) {
+    pdfRowForPage(programmaticAnchorPageIndex, pageCount, layoutMode)
+} else {
+    centeredRowIndex
+}
+internal fun shouldReleaseProgrammaticAnchorForListMove(
+    programmaticScrollInFlight: Boolean,
+    anchorActive: Boolean,
+    oldIndex: Int,
+    oldOffset: Int,
+    newIndex: Int,
+    newOffset: Int
+): Boolean = anchorActive && !programmaticScrollInFlight && (oldIndex != newIndex || oldOffset != newOffset)
+
+internal data class ProgrammaticScrollReleaseOutcome(
+    val pendingSettledPositions: List<Pair<Int, Int>>,
+    val releaseAnchor: Boolean
+)
+/**
+ * Decides one snapshotFlow list-move observation. While a programmatic scroll is in flight the
+ * anchor is never released; an emission that matches a recorded programmatic settle position
+ * consumes that position (and any earlier pending positions conflated past it) even while in
+ * flight. Once no programmatic scroll is in flight, an unmatched emission clears pending
+ * positions and releases the anchor only when [shouldReleaseProgrammaticAnchorForListMove] says a
+ * real list move happened while an anchor was active.
+ */
+internal fun resolveProgrammaticListMove(
+    programmaticScrollInFlight: Boolean,
+    pendingSettledPositions: List<Pair<Int, Int>>,
+    anchorActive: Boolean,
+    oldIndex: Int,
+    oldOffset: Int,
+    newIndex: Int,
+    newOffset: Int
+): ProgrammaticScrollReleaseOutcome {
+    val position = newIndex to newOffset
+    val matchIndex = pendingSettledPositions.indexOf(position)
+    if (matchIndex >= 0) {
+        return ProgrammaticScrollReleaseOutcome(
+            pendingSettledPositions = pendingSettledPositions.drop(matchIndex + 1),
+            releaseAnchor = false
+        )
+    }
+    if (programmaticScrollInFlight) {
+        return ProgrammaticScrollReleaseOutcome(pendingSettledPositions, releaseAnchor = false)
+    }
+    return ProgrammaticScrollReleaseOutcome(
+        pendingSettledPositions = emptyList(),
+        releaseAnchor = shouldReleaseProgrammaticAnchorForListMove(
+            programmaticScrollInFlight = false,
+            anchorActive = anchorActive,
+            oldIndex = oldIndex,
+            oldOffset = oldOffset,
+            newIndex = newIndex,
+            newOffset = newOffset
+        )
+    )
+}
+
 internal data class PdfLandingScrollPlan<R : Any>(
     val rendererToken: R,
     val destinationPage: Int,   // D (already clamped by resolvePdfViewerLanding)
@@ -74,9 +138,52 @@ internal class PdfViewerScrollCoordinator<R : Any>(initialMode: Boolean) {
     private var pendingJump: JumpRecord<R>? = null
     private var settledRenderer: R? = null
     private var nextId: Long = 0L
+    private var activeProgrammaticAnchorPage: Int = -1
 
     fun activeRendererToken(): R? = activeRenderer
     fun settledRendererToken(): R? = settledRenderer
+
+    fun programmaticAnchorPageIndex(): Int = activeProgrammaticAnchorPage
+
+    /** 激活的程序化锚点页仍存在时返回 true（供快照释放判定）；释放/清锚后 false。 */
+    fun hasActiveAnchor(): Boolean = activeProgrammaticAnchorPage != -1
+
+    /** 真实用户拖动/惯性/捏合/缩放平移开始：释放程序化锚点。幂等。 */
+    fun onUserScrollStarted() {
+        activeProgrammaticAnchorPage = -1
+    }
+
+    /** 当前有效页：激活的程序化锚点在文档内时优先于居中行。 */
+    fun currentPageIndex(
+        centeredRowIndex: Int,
+        pageCount: Int,
+        isTwoPageSpread: Boolean,
+        anchorPageIndex: Int = -1
+    ): Int = resolveCurrentPageIndex(
+        centeredRowIndex = centeredRowIndex,
+        pageCount = pageCount,
+        isTwoPageSpread = isTwoPageSpread,
+        anchorPageIndex = anchorPageIndex,
+        programmaticAnchorPageIndex = activeProgrammaticAnchorPage
+    )
+
+    /**
+     * 模式滚动被取消：清当前模式计划（若它替代了仍在途的落点，同时清该落点）；不 settle，
+     * 不动 activeProgrammaticAnchorPage。未知 requestId 为 no-op。
+     */
+    fun onModeScrollAbandoned(requestId: Long) {
+        val current = modeSwitch ?: return
+        if (current.requestId != requestId) return
+        val abandoned = current
+        modeSwitch = null
+        if (abandoned.replacesLanding && landing?.attemptId == requestId) {
+            landing = null
+        }
+    }
+
+    private fun rememberProgrammaticAnchor(pageIndex: Int, pageCount: Int) {
+        activeProgrammaticAnchorPage = if (pageIndex in 0 until pageCount) pageIndex else -1
+    }
 
     /**
      * Single cleanup point for pending records: landing, mode plan and jump together;
@@ -114,6 +221,7 @@ internal class PdfViewerScrollCoordinator<R : Any>(initialMode: Boolean) {
         layoutMode = mode
         if (pageCount <= 0) return null
         val row = pdfRowForPage(destinationPage, pageCount, mode)
+        rememberProgrammaticAnchor(destinationPage, pageCount)
         val id = nextId++
         landing = LandingRecord(id, renderer, destinationPage, mode, row)
         return PdfLandingScrollPlan(renderer, destinationPage, row, destinationPage, id)
@@ -191,6 +299,7 @@ internal class PdfViewerScrollCoordinator<R : Any>(initialMode: Boolean) {
                 rendererToken = pendingLanding.rendererToken
             )
             layoutMode = newMode
+            rememberProgrammaticAnchor(plan.anchorPageIndex, pageCount)
             return PdfModeScrollPlan(
                 requestId = id,
                 targetRow = plan.targetRow,
@@ -221,6 +330,7 @@ internal class PdfViewerScrollCoordinator<R : Any>(initialMode: Boolean) {
             rendererToken = activeRenderer
         )
         layoutMode = newMode
+        rememberProgrammaticAnchor(plan.anchorPageIndex, pageCount)
         return PdfModeScrollPlan(id, plan.targetRow, plan.anchorPageIndex, settlesRenderer = null)
     }
 
@@ -258,6 +368,7 @@ internal class PdfViewerScrollCoordinator<R : Any>(initialMode: Boolean) {
         if (pageCount <= 0) return null
         this.activeRenderer = activeRenderer
         val clamped = pageIndex.coerceIn(0, pageCount - 1)
+        activeProgrammaticAnchorPage = clamped
         val row = pdfRowForPage(clamped, pageCount, mode)
         val renderer = activeRenderer
         val settleAfter = renderer != null && settledRenderer !== renderer

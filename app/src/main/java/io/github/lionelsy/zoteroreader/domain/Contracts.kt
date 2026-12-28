@@ -816,7 +816,14 @@ data class PdfDocumentSession(
      * Bumped after an in-reader redownload so the renderer re-opens the same path instead of
      * showing the stale document/error page (file path and attachment key do not change).
      */
-    val reloadToken: Long = 0L
+    val reloadToken: Long = 0L,
+    /** Monotonic reading-session id assigned on publish; 0 is the unassigned default. */
+    val sessionGeneration: Long = 0L,
+    /**
+     * True only when the PDF was verified to open before any read or continue-reading side effect;
+     * unverified sessions drive only the reader error overlay and never mark read or persist progress.
+     */
+    val openVerified: Boolean = true
 )
 
 data class PdfReaderUiCallbacks(
@@ -827,7 +834,9 @@ data class PdfReaderUiCallbacks(
     val onToggleNightInvert: (enabled: Boolean) -> Unit,
     val onToggleSplitNotes: (enabled: Boolean) -> Unit,
     /** Persist the user's two-page-spread choice so reopening the item restores it. */
-    val onToggleTwoPageSpread: (enabled: Boolean) -> Unit = {}
+    val onToggleTwoPageSpread: (enabled: Boolean) -> Unit = {},
+    val onPageChangedForSession: ((sessionGeneration: Long, attachmentKey: String, pageIndex: Int, totalPages: Int) -> Unit)? = null,
+    val onSwitchAttachmentToExplicitPage: ((targetAttachment: AttachmentEntity, pageIndex: Int) -> Unit)? = null
 )
 
 // -----------------------------------------------------------------------------

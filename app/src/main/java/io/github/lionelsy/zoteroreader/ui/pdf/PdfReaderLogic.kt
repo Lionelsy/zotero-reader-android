@@ -792,13 +792,15 @@ internal fun switchedPdfSession(
     targetAttachment: AttachmentEntity,
     filePath: String,
     alternateAttachments: List<AttachmentEntity>,
-    pagePlan: PdfSwitchPagePlan
+    pagePlan: PdfSwitchPagePlan,
+    sessionGeneration: Long = latestSession.sessionGeneration
 ): PdfDocumentSession = latestSession.copy(
     activeAttachment = targetAttachment,
     filePath = filePath,
     alternateAttachments = alternateAttachments,
     initialPage = pagePlan.targetInitialPage,
-    hasLanded = false
+    hasLanded = false,
+    sessionGeneration = sessionGeneration
 )
 
 // -----------------------------------------------------------------------------
@@ -1160,21 +1162,15 @@ internal fun resolveSessionLandingPage(session: PdfDocumentSession): Int =
 
 /** Session published by a fresh open; it has not landed on the attachment yet. */
 internal fun openedPdfSession(
-    item: ItemEntity,
-    attachment: AttachmentEntity,
-    filePath: String,
-    alternateAttachments: List<AttachmentEntity>,
-    landingPage: Int?,
-    showTwoPageSpread: Boolean
+    item: ItemEntity, attachment: AttachmentEntity, filePath: String,
+    alternateAttachments: List<AttachmentEntity>, landingPage: Int?,
+    showTwoPageSpread: Boolean, sessionGeneration: Long = 0L, openVerified: Boolean = true
 ): PdfDocumentSession = PdfDocumentSession(
-    itemKey = item.key,
-    itemTitle = item.title,
-    activeAttachment = attachment,
-    filePath = filePath,
+    itemKey = item.key, itemTitle = item.title, activeAttachment = attachment, filePath = filePath,
     alternateAttachments = alternateAttachments,
     initialPage = landingPage ?: attachment.lastReadPage.coerceAtLeast(0),
-    showSplitNotes = false,
-    showTwoPageSpread = showTwoPageSpread
+    showSplitNotes = false, showTwoPageSpread = showTwoPageSpread,
+    sessionGeneration = sessionGeneration, openVerified = openVerified
 )
 
 /**
@@ -1249,7 +1245,8 @@ internal fun resolvePdfViewerLanding(
 internal data class PdfPageFlushKey(
     val attachmentKey: String,
     val filePath: String,
-    val reloadToken: Long
+    val reloadToken: Long,
+    val sessionGeneration: Long = 0L
 )
 
 /**

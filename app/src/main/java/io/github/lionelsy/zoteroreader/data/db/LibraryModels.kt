@@ -372,6 +372,8 @@ internal class LastReadAtWriteCoalescer(
 ) {
     private var pauseJob: Job? = null
     private var activeItemKey: String? = null
+    /** Set only by [onOpened]; a failed/unverified session never arms a leave flush. */
+    private var verifiedOpenItemKey: String? = null
 
     /** Reader opened: the existing open write owns `lastReadAt`; just take over the session. */
     fun onOpened(itemKey: String) {
@@ -379,6 +381,7 @@ internal class LastReadAtWriteCoalescer(
         pauseJob?.cancel()
         pauseJob = null
         activeItemKey = itemKey
+        verifiedOpenItemKey = itemKey
         if (previous != null && previous != itemKey) {
             // A different item superseded the old session without an explicit close: flush the
             // old item once so opening another paper cannot lose its last-read timestamp.
@@ -397,12 +400,17 @@ internal class LastReadAtWriteCoalescer(
     }
 
     /**
-     * Reader closed (the "leave" event). The pending pause is cancelled first so only this flush
-     * can write, and the write runs even if the pause window never elapsed.
+     * Reader closed (the "leave" event). Only a session armed by a verified [onOpened] flushes;
+     * the pending pause is cancelled first so only this flush can write, and the write runs even
+     * if the pause window never elapsed. A failed or unverified session clears the pending pause
+     * without writing a read mark.
      */
     fun onLeft(itemKey: String? = activeItemKey) {
         val key = itemKey ?: return
+        if (key != activeItemKey) return
+        val shouldFlush = key == verifiedOpenItemKey
         cancel()
+        if (!shouldFlush) return
         scope.launch(errorHandler) { write(key, clock()) }
     }
 
@@ -411,6 +419,7 @@ internal class LastReadAtWriteCoalescer(
         pauseJob?.cancel()
         pauseJob = null
         activeItemKey = null
+        verifiedOpenItemKey = null
     }
 }
 
