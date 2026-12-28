@@ -8,6 +8,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveSessionMaterialState
 import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
+import io.github.lionelsy.zoteroreader.data.prefs.SecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.SecretBatchCommitOutcome
 import io.github.lionelsy.zoteroreader.data.prefs.SecretReadHealth
 import io.github.lionelsy.zoteroreader.data.prefs.TestGeneralPrefsStore
@@ -133,6 +134,54 @@ class ConfigBackupCaptureCompletenessTest {
         fake.seedString(AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME, display)
     }
 
+    private fun clearOneDriveSecrets(fake: PersistentFakeSecretStore) {
+        fake.removeKeys(
+            AppPreferences.SECRET_ONEDRIVE_ACCESS_TOKEN,
+            AppPreferences.SECRET_ONEDRIVE_REFRESH_TOKEN,
+            AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT,
+            AppPreferences.SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+            AppPreferences.SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+            AppPreferences.SECRET_ONEDRIVE_SCOPE_STATUS,
+            AppPreferences.SECRET_ONEDRIVE_SESSION_COMMIT_ID
+        )
+    }
+
+    private class HookedSecretStore(
+        private val delegate: PersistentFakeSecretStore
+    ) : SecretStore by delegate {
+        var afterExpiresRead: (() -> Unit)? = null
+
+        override fun getLong(key: String, defaultValue: Long): Long {
+            val value = delegate.getLong(key, defaultValue)
+            if (key == AppPreferences.SECRET_ONEDRIVE_TOKEN_EXPIRES_AT) {
+                val hook = afterExpiresRead
+                afterExpiresRead = null
+                hook?.invoke()
+            }
+            return value
+        }
+    }
+
+    private class HookedGeneralStore(
+        private val base: GeneralPrefsStore
+    ) : GeneralPrefsStore by base {
+        var armed = false
+        var clientIdReadHook: (() -> Unit)? = null
+        private var clientIdReads = 0
+
+        override fun getString(key: String): String? {
+            if (armed && key == AppPreferences.KEY_ONEDRIVE_CLIENT_ID) {
+                clientIdReads += 1
+                if (clientIdReads >= 2) {
+                    val hook = clientIdReadHook
+                    clientIdReadHook = null
+                    hook?.invoke()
+                }
+            }
+            return base.getString(key)
+        }
+    }
+
     private fun assertZoteroPendingCleared(general: GeneralPrefsStore) {
         assertNull(general.getString(AppPreferences.KEY_ZOTERO_IDENTITY_PENDING_COMMIT_ID))
         assertNull(general.getString(AppPreferences.KEY_ZOTERO_IDENTITY_PENDING_INTENT_READY))
@@ -168,7 +217,7 @@ class ConfigBackupCaptureCompletenessTest {
     }
 
     @Test
-    fun captureDuringConcurrentClientIdChangeNeverExportsNewClientIdWithOldSession() {
+    fun captureWhenNewFormatSessionIsClearedByConcurrentClientIdChange_omitsOldCredentials() {
         val fake = PersistentFakeSecretStore(strings)
         val base = InMemoryGeneralPrefsStore()
         seedNewFormatOneDrive(
@@ -184,55 +233,103 @@ class ConfigBackupCaptureCompletenessTest {
             configuredClientId = "client-a",
             basePath = "Old/Path"
         )
-        var armed = false
-        var clientIdReads = 0
-        val general = object : GeneralPrefsStore {
-            override fun getString(key: String): String? {
-                if (armed && key == AppPreferences.KEY_ONEDRIVE_CLIENT_ID) {
-                    clientIdReads += 1
-                    if (clientIdReads >= 3) {
-                        // A concurrent save lands between the consistency read and the final
-                        // clientId read: the configuration becomes B and the old session is cleared.
-                        base.putString(AppPreferences.KEY_ONEDRIVE_CLIENT_ID, "client-b")
-                        base.removeKeys(AppPreferences.KEY_ONEDRIVE_ISSUED_CLIENT_ID)
-                    }
-                }
-                return base.getString(key)
-            }
-
-            override fun putString(key: String, value: String?) {
-                base.putString(key, value)
-            }
-
-            override fun getLong(key: String, defaultValue: Long): Long = base.getLong(key, defaultValue)
-
-            override fun putLong(key: String, value: Long) {
-                base.putLong(key, value)
-            }
-
-            override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
-                base.getBoolean(key, defaultValue)
-
-            override fun putBoolean(key: String, value: Boolean) {
-                base.putBoolean(key, value)
-            }
-
-            override fun removeKeys(vararg keys: String) {
-                base.removeKeys(*keys)
-            }
+        val hooked = HookedSecretStore(fake)
+        val prefs = AppPreferences.createForTesting(
+            secretStore = hooked,
+            generalStore = TestGeneralPrefsStore(base),
+            strings = strings
+        )
+        hooked.afterExpiresRead = {
+            clearOneDriveSecrets(fake)
+            base.putString(AppPreferences.KEY_ONEDRIVE_CLIENT_ID, "client-b")
+            base.putString(AppPreferences.KEY_ONEDRIVE_ISSUED_CLIENT_ID, "client-b")
         }
-        val prefs = prefsFor(fake, general)
-        armed = true
 
         val payload = ConfigBackupManager.capture(prefs, nowMillis = 1L)
 
         val oneDrive = requireNotNull(payload.oneDrive)
-        assertFalse(
-            "a backup must never pair the new client id with credentials issued for the old one",
-            oneDrive.clientId == "client-b" && oneDrive.refreshToken != null
+        assertEquals("client-b", oneDrive.clientId)
+        assertNull(oneDrive.refreshToken)
+        assertNull(oneDrive.accountEmail)
+        assertNull(oneDrive.accountDisplayName)
+    }
+
+    @Test
+    fun captureWhenLegacySessionIsClearedByConcurrentClientIdChange_omitsOldCredentials() {
+        val fake = PersistentFakeSecretStore(strings)
+        val base = InMemoryGeneralPrefsStore()
+        seedLegacyOneDrive(
+            fake = fake,
+            base = base,
+            access = "old-access",
+            refresh = "old-refresh",
+            email = "old@example.com",
+            display = "Old User",
+            legacyScope = OneDriveScopeStatus.VERIFIED_READ_ONLY,
+            configuredClientId = "client-a",
+            basePath = "Old/Path",
+            issued = null
         )
-        assertEquals("client-a", oneDrive.clientId)
-        assertEquals("old-refresh", oneDrive.refreshToken)
+        val hooked = HookedSecretStore(fake)
+        val prefs = AppPreferences.createForTesting(
+            secretStore = hooked,
+            generalStore = TestGeneralPrefsStore(base),
+            strings = strings
+        )
+        hooked.afterExpiresRead = {
+            clearOneDriveSecrets(fake)
+            base.putString(AppPreferences.KEY_ONEDRIVE_CLIENT_ID, "client-b")
+            base.removeKeys(AppPreferences.KEY_ONEDRIVE_ISSUED_CLIENT_ID)
+        }
+
+        val payload = ConfigBackupManager.capture(prefs, nowMillis = 1L)
+
+        val oneDrive = requireNotNull(payload.oneDrive)
+        assertEquals("client-b", oneDrive.clientId)
+        assertNull(oneDrive.refreshToken)
+        assertNull(oneDrive.accountEmail)
+        assertNull(oneDrive.accountDisplayName)
+    }
+
+    @Test
+    fun captureWhenClientIdChangesDuringSnapshotRead_neverPairsNewIdWithOldSession() {
+        val fake = PersistentFakeSecretStore(strings)
+        val base = InMemoryGeneralPrefsStore()
+        seedLegacyOneDrive(
+            fake = fake,
+            base = base,
+            access = "old-access",
+            refresh = "old-refresh",
+            email = "old@example.com",
+            display = "Old User",
+            legacyScope = OneDriveScopeStatus.VERIFIED_READ_ONLY,
+            configuredClientId = "client-a",
+            basePath = "Old/Path",
+            issued = null
+        )
+        val general = HookedGeneralStore(base)
+        val prefs = AppPreferences.createForTesting(
+            secretStore = fake,
+            generalStore = general,
+            strings = strings
+        )
+        var transitions = 0
+        general.clientIdReadHook = {
+            transitions += 1
+            clearOneDriveSecrets(fake)
+            base.putString(AppPreferences.KEY_ONEDRIVE_CLIENT_ID, "client-b")
+            base.removeKeys(AppPreferences.KEY_ONEDRIVE_ISSUED_CLIENT_ID)
+        }
+        general.armed = true
+
+        val payload = ConfigBackupManager.capture(prefs, nowMillis = 1L)
+
+        val oneDrive = requireNotNull(payload.oneDrive)
+        assertEquals(1, transitions)
+        assertEquals("client-b", oneDrive.clientId)
+        assertNull(oneDrive.refreshToken)
+        assertNull(oneDrive.accountEmail)
+        assertNull(oneDrive.accountDisplayName)
     }
 
     @Test

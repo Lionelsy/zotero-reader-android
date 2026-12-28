@@ -252,12 +252,12 @@ class OneDriveAuthManager(
         if (state.isNullOrBlank() || createdAt <= 0L) return@synchronized false
         val elapsed = clock() - createdAt
         if (elapsed !in -MAX_CLOCK_SKEW_MS..OAUTH_SESSION_TTL_MS) {
-            // H2-07: past TTL and never consumed, so no exchange can be in flight: retire the
+            // Past TTL and never consumed, so no exchange can be in flight: retire the
             // id in memory only; nothing is written while polling.
             activeOAuthAttemptId = 0L
             return@synchronized false
         }
-        // H2-07: observing a restored pending session gives it an identity so a later cancel
+        // Observing a restored pending session gives it an identity so a later cancel
         // can name it.
         ensureActiveOAuthAttemptIdLocked()
         true

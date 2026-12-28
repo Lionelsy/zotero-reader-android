@@ -294,7 +294,7 @@ class ConfigBackupExportProgressTest {
     fun exportWithUnreadableStagingReadFailsBeforeCaptureAndEncodeWithProgressReadFailedMessage() = runBlocking {
         pendingFile.writeText("""{"userId":"111","items":[{"k":"ITEM_A","r":true,"t":5}]}""")
         val before = pendingFile.readBytes()
-        val boom = IOException("staged length failed")
+        val boom = IOException("staged text read failed")
         val restore = ReadingProgressRestore(
             pendingFile = pendingFile,
             currentUserId = { "111" },

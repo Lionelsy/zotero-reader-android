@@ -5863,8 +5863,7 @@ class MainViewModel(
      * open note, the collection prefetch and the shared list filters (navigation filter, search
      * term and sidebar tag filter go back to All Items and empty strings; `resetGeneration`
      * advances so in-flight selection write-backs are dropped). For an account switch, which
-     * has no clear-all
-     * generation of its own, this is the equivalent of the pointer resets in [clearAllCredentials]
+     * has no clear-all generation of its own, this is the equivalent of the pointer resets in [clearAllCredentials]
      * plus the in-flight teardown of [closePdfReader]: `readerCoordinator.reset()` is what keeps an
      * open or switch that is still running from publishing a session for a file that is about to be
      * deleted.

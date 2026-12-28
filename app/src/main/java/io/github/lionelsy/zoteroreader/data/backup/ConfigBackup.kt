@@ -368,7 +368,7 @@ object ConfigBackupManager {
         val zoteroSnapshot = prefs.readZoteroIdentitySnapshot()
         val oneDriveSnapshot = prefs.readOneDriveSessionSnapshot()
         if (!zoteroSnapshot.complete || !oneDriveSnapshot.complete) throw ConfigBackupCaptureIncompleteException()
-        val oneDriveClientId = prefs.oneDriveClientId?.takeIf { it.isNotBlank() }
+        val oneDriveClientId = oneDriveSnapshot.configuredClientId?.takeIf { it.isNotBlank() }
         val issued = oneDriveSnapshot.issuerClientId
         return ConfigBackupPayload(
             schemaVersion = SCHEMA_VERSION,

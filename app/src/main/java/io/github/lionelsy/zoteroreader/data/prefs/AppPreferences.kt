@@ -21,6 +21,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+/** Degraded-store guard: attempts for one consistent OneDrive session snapshot before failing closed. */
+private const val ONE_DRIVE_SNAPSHOT_ATTEMPTS = 3
+
 /**
  * Observed Microsoft Graph OAuth scope posture for the active OneDrive token.
  */
@@ -3782,50 +3785,82 @@ class AppPreferences internal constructor(
         return result
     }
 
-    internal fun readOneDriveSessionSnapshot(): OneDriveSessionSnapshot {
-        val request = SecretBatchRequest(
-            stringKeys = setOf(
-                SECRET_ONEDRIVE_ACCESS_TOKEN,
-                SECRET_ONEDRIVE_REFRESH_TOKEN,
-                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
-                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
-                SECRET_ONEDRIVE_SCOPE_STATUS,
-                SECRET_ONEDRIVE_SESSION_COMMIT_ID
-            ),
-            longKeys = setOf(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT)
-        )
-        val batchRead = if (activeSecretStore is ResilientSecretStore) {
-            (activeSecretStore as ResilientSecretStore).readBatchForSnapshot(request)
-        } else {
-            readBatchForSummary(request)
-        }
-        val batch = batchRead.result
+    /**
+     * Control-plane fields read around the secret batch so the snapshot cannot mix a session
+     * issued for one Client ID with a configuration/issuer record written for another. Every
+     * field is compared before and after the secret batch; any change (including an issued-only
+     * general write that does not move a revision counter) makes the attempt restart and
+     * eventually fail closed with `complete = false`.
+     */
+    private data class OneDriveControlSnapshot(
+        val issuedOk: Boolean,
+        val issued: String?,
+        val configuredOk: Boolean,
+        val configured: String?,
+        val marker: GeneralControlRead,
+        val applyPending: GeneralControlRead,
+        val legacyScopeOk: Boolean,
+        val legacyScope: String?,
+        val quarantined: Boolean,
+        val degraded: Boolean,
+        val parked: Boolean,
+        val rollbackWipe: Boolean,
+        val secretsMaySurviveWipe: Boolean
+    )
+
+    private fun readOneDriveControlSnapshot(): OneDriveControlSnapshot {
         val issuedRead = runCatching {
             OneDriveClientIdBinding.normalize(generalStore.getString(KEY_ONEDRIVE_ISSUED_CLIENT_ID))
         }
-        val issuedReadOk = issuedRead.isSuccess
-        val issued = issuedRead.getOrNull()
-        val configured = runCatching { oneDriveClientId }.getOrNull()
+        val configuredRead = runCatching { generalStore.getString(KEY_ONEDRIVE_CLIENT_ID) }
         val marker = readGeneralControl(KEY_ONEDRIVE_SESSION_COMMIT_PENDING)
         val applyPending = readGeneralControl(KEY_ONEDRIVE_SESSION_APPLY_PENDING)
+        val legacyScopeRead = runCatching { generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS) }
+        return OneDriveControlSnapshot(
+            issuedOk = issuedRead.isSuccess,
+            issued = issuedRead.getOrNull(),
+            configuredOk = configuredRead.isSuccess,
+            configured = configuredRead.getOrNull(),
+            marker = marker,
+            applyPending = applyPending,
+            legacyScopeOk = legacyScopeRead.isSuccess,
+            legacyScope = legacyScopeRead.getOrNull(),
+            quarantined = oneDriveSessionQuarantined,
+            degraded = hasDegradedSecretFallback,
+            parked = hasParkedSecretWrites,
+            rollbackWipe = pendingImportRollbackWipe,
+            secretsMaySurviveWipe = savedSecretsMaySurviveWipe
+        )
+    }
+
+    private fun buildOneDriveSessionSnapshot(
+        batchRead: SnapshotBatchRead,
+        control: OneDriveControlSnapshot
+    ): OneDriveSessionSnapshot {
+        val batch = batchRead.result
+        val issued = control.issued
+        val configured = control.configured
+        val marker = control.marker
+        val applyPending = control.applyPending
+        val quarantined = control.quarantined
+        val degraded = control.degraded
         val scopeRaw = batch.text(SECRET_ONEDRIVE_SCOPE_STATUS)
         val commitIdRaw = batch.text(SECRET_ONEDRIVE_SESSION_COMMIT_ID)
         val metadataPresent = scopeRaw != null || commitIdRaw != null
         val newFormatOk = !metadataPresent ||
             (!scopeRaw.isNullOrBlank() && !commitIdRaw.isNullOrBlank() && issued != null)
-        val quarantined = oneDriveSessionQuarantined
-        val degraded = hasDegradedSecretFallback
         val healthy = batchRead.complete &&
+            control.issuedOk &&
+            control.configuredOk &&
             !degraded &&
-            !hasParkedSecretWrites &&
+            !control.parked &&
             initFailure == null &&
-            !pendingImportRollbackWipe &&
+            !control.rollbackWipe &&
             secretReadHealth() == SecretReadHealth.HEALTHY &&
             !quarantined &&
             marker.ok && marker.value == null &&
             applyPending.ok && applyPending.value == null &&
-            newFormatOk &&
-            issuedReadOk
+            newFormatOk
         val access = batch.text(SECRET_ONEDRIVE_ACCESS_TOKEN)
         val refresh = batch.text(SECRET_ONEDRIVE_REFRESH_TOKEN)
         val email = batch.text(SECRET_ONEDRIVE_ACCOUNT_EMAIL)
@@ -3835,7 +3870,7 @@ class AppPreferences internal constructor(
             quarantined || degraded -> OneDriveScopeStatus.UNVERIFIED
             metadataPresent -> OneDriveScopeStatus.fromPersisted(scopeRaw)
             else -> OneDriveScopeStatus.fromPersisted(
-                runCatching { generalStore.getString(KEY_ONEDRIVE_SCOPE_STATUS) }.getOrNull()
+                if (control.legacyScopeOk) control.legacyScope else null
             )
         }
         val hasMaterial = !access.isNullOrBlank() || !refresh.isNullOrBlank() ||
@@ -3855,6 +3890,44 @@ class AppPreferences internal constructor(
             configuredClientId = configured,
             issuerMismatch = issuerMismatch,
             commitPendingMarker = if (marker.ok) marker.value else null
+        )
+    }
+
+    internal fun readOneDriveSessionSnapshot(): OneDriveSessionSnapshot {
+        val request = SecretBatchRequest(
+            stringKeys = setOf(
+                SECRET_ONEDRIVE_ACCESS_TOKEN,
+                SECRET_ONEDRIVE_REFRESH_TOKEN,
+                SECRET_ONEDRIVE_ACCOUNT_EMAIL,
+                SECRET_ONEDRIVE_ACCOUNT_DISPLAY_NAME,
+                SECRET_ONEDRIVE_SCOPE_STATUS,
+                SECRET_ONEDRIVE_SESSION_COMMIT_ID
+            ),
+            longKeys = setOf(SECRET_ONEDRIVE_TOKEN_EXPIRES_AT)
+        )
+        repeat(ONE_DRIVE_SNAPSHOT_ATTEMPTS) {
+            val beforeControl = readOneDriveControlSnapshot()
+            val beforeRevision = secretRevisionCounter.get()
+            val batchRead = readBatchForSummary(request)
+            val afterRevision = secretRevisionCounter.get()
+            val afterControl = readOneDriveControlSnapshot()
+            if (beforeControl == afterControl && beforeRevision == afterRevision) {
+                return buildOneDriveSessionSnapshot(batchRead, afterControl)
+            }
+        }
+        return OneDriveSessionSnapshot(
+            complete = false,
+            accessToken = null,
+            refreshToken = null,
+            expiresAtMillis = 0L,
+            accountEmail = null,
+            accountDisplayName = null,
+            scopeStatus = OneDriveScopeStatus.UNVERIFIED,
+            issuerClientId = null,
+            commitId = null,
+            configuredClientId = null,
+            issuerMismatch = false,
+            commitPendingMarker = null
         )
     }
 
