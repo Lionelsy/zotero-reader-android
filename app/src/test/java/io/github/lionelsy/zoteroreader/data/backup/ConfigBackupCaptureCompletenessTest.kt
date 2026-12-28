@@ -168,6 +168,74 @@ class ConfigBackupCaptureCompletenessTest {
     }
 
     @Test
+    fun captureDuringConcurrentClientIdChangeNeverExportsNewClientIdWithOldSession() {
+        val fake = PersistentFakeSecretStore(strings)
+        val base = InMemoryGeneralPrefsStore()
+        seedNewFormatOneDrive(
+            fake = fake,
+            base = base,
+            access = "old-access",
+            refresh = "old-refresh",
+            expiresAt = 1_800_000_000_000L,
+            email = "old@example.com",
+            display = "Old User",
+            commitId = "old-commit",
+            issued = "client-a",
+            configuredClientId = "client-a",
+            basePath = "Old/Path"
+        )
+        var armed = false
+        var clientIdReads = 0
+        val general = object : GeneralPrefsStore {
+            override fun getString(key: String): String? {
+                if (armed && key == AppPreferences.KEY_ONEDRIVE_CLIENT_ID) {
+                    clientIdReads += 1
+                    if (clientIdReads >= 3) {
+                        // A concurrent save lands between the consistency read and the final
+                        // clientId read: the configuration becomes B and the old session is cleared.
+                        base.putString(AppPreferences.KEY_ONEDRIVE_CLIENT_ID, "client-b")
+                        base.removeKeys(AppPreferences.KEY_ONEDRIVE_ISSUED_CLIENT_ID)
+                    }
+                }
+                return base.getString(key)
+            }
+
+            override fun putString(key: String, value: String?) {
+                base.putString(key, value)
+            }
+
+            override fun getLong(key: String, defaultValue: Long): Long = base.getLong(key, defaultValue)
+
+            override fun putLong(key: String, value: Long) {
+                base.putLong(key, value)
+            }
+
+            override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+                base.getBoolean(key, defaultValue)
+
+            override fun putBoolean(key: String, value: Boolean) {
+                base.putBoolean(key, value)
+            }
+
+            override fun removeKeys(vararg keys: String) {
+                base.removeKeys(*keys)
+            }
+        }
+        val prefs = prefsFor(fake, general)
+        armed = true
+
+        val payload = ConfigBackupManager.capture(prefs, nowMillis = 1L)
+
+        val oneDrive = requireNotNull(payload.oneDrive)
+        assertFalse(
+            "a backup must never pair the new client id with credentials issued for the old one",
+            oneDrive.clientId == "client-b" && oneDrive.refreshToken != null
+        )
+        assertEquals("client-a", oneDrive.clientId)
+        assertEquals("old-refresh", oneDrive.refreshToken)
+    }
+
+    @Test
     fun captureWithPendingOneDriveCommitMarkerThrowsCaptureIncomplete() {
         // A: an old legacy complete session with a pending commit marker cannot be captured.
         val f = OldStateFixture(strings)
@@ -177,7 +245,8 @@ class ConfigBackupCaptureCompletenessTest {
         }
 
         // B: a cleanup failure at startup keeps the marker and quarantines the session; a healthy
-        // restart clears the token-only marker while keeping the issued client id.
+        // restart clears the stale marker and the old material, and the full mismatch cleanup
+        // also clears the issued client id.
         val fakeB = PersistentFakeSecretStore(strings)
         val baseB = InMemoryGeneralPrefsStore()
         seedNewFormatOneDrive(

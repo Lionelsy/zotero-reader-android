@@ -71,7 +71,6 @@ class ReadingProgressRestoreTest {
         assertTrue(pendingFile.isFile)
         val stagedBefore = pendingFile.readBytes()
         val exported = ConfigBackupManager.readingProgress(emptyList(), emptyList(), collapsed, pinned)
-        println("inPending=${original.items.size}+${original.attachments.size} inExport=${exported.items.size}+${exported.attachments.size}")
         restore.restore(exported, "111")
         assertTrue("staging lost after reimporting an empty export", pendingFile.isFile)
         assertArrayEquals(stagedBefore, pendingFile.readBytes())

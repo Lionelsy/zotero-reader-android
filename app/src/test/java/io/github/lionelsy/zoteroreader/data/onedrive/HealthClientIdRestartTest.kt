@@ -87,7 +87,6 @@ class HealthClientIdRestartTest {
         val reused = second.getValidAccessToken().getOrNull() == "synthetic-access"
         val mixedBackup = exported.oneDrive?.clientId == secondId &&
             exported.oneDrive?.refreshToken == "synthetic-refresh"
-        println("reused=$reused mixedBackup=$mixedBackup requests=${server.requestCount}")
         assertFalse("session mixed after ID change", reused || mixedBackup)
         assertEquals(0, server.requestCount)
     }

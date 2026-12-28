@@ -10,8 +10,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** Observable lifecycle of [StartupRuntimeBinder]; a cancelled attempt stays [LOADING]. */
 enum class StartupRuntimeState { LOADING, READY, FAILED }
 
+/**
+ * Starts one deferred startup bind without running [load] on the caller's thread. [start] returns
+ * immediately; [load] runs on [ioDispatcher], and [onLoaded] is delivered back in [scope]'s
+ * context so the ViewModel can publish its slots on the main dispatcher. Only one attempt runs at
+ * a time, [retry] is accepted only after [StartupRuntimeState.FAILED], a non-cancellation failure
+ * of [onLoaded] is published as [StartupRuntimeState.FAILED], and a cancellation thrown by either
+ * callback keeps the current state and clears the active attempt.
+ */
 internal class StartupRuntimeBinder<T>(
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,

@@ -408,8 +408,8 @@ class OneDriveAuthManager(
             // -- gets a fresh identity; a cancel captured for the previous attempt cannot match it.
             lastOAuthAttemptId += 1L
             activeOAuthAttemptId = lastOAuthAttemptId
-            // Option A (W1F-C2A-M1): only a brand-new attempt started while isolated may carry
-            // the callback through the quarantine gate; non-isolated builds clear any stale flag.
+            // A brand-new attempt started while the session is isolated is the only one allowed
+            // to carry the callback through the quarantine gate; non-isolated builds clear stale flags.
             quarantineReloginClientId = if (prefs.oneDriveSessionQuarantined) trimmedClientId else null
             // A new authorization attempt invalidates any exchange still in flight for a
             // previous attempt (even for the same Client ID, e.g. switching accounts).
@@ -1519,7 +1519,7 @@ class OneDriveAuthManager(
         return true
     }
 
-    /** Signs the account out for FAILED_SESSION_CLEAR paths where clearing has started, is parked, or could not be confirmed (W1F-C2A-L1 / W1H-07-M1). */
+    /** Signs the account out for FAILED_SESSION_CLEAR paths where clearing has started, is parked, or could not be confirmed. */
     private fun failSessionClearLocked(): OneDriveClientIdUpdate {
         _accountState.value = OneDriveAccountInfo(isSignedIn = false)
         return OneDriveClientIdUpdate.FAILED_SESSION_CLEAR
@@ -1669,7 +1669,7 @@ class OneDriveAuthManager(
         val previouslyConfiguredClientId = effectiveClientIdLocked()
         val issuedClientId = prefs.oneDriveIssuedClientId
         if (prefs.oneDriveSessionQuarantined) {
-            // Option A (W1F-C2A-M1): isolated state may save a new configuration and start a
+            // Isolated state may save a new configuration and start a
             // brand-new authorization attempt without touching old session material or evidence.
             if (previouslyConfiguredClientId != requestedClientId) {
                 prefs.oneDriveClientId = requestedClientId
@@ -1745,7 +1745,7 @@ class OneDriveAuthManager(
         val configured = effectiveClientIdLocked()
         val issued = prefs.oneDriveIssuedClientId
         if (prefs.oneDriveSessionQuarantined) {
-            // Option A (W1F-C2A-M1): isolated state only saves the configuration. Old session
+            // Isolated state only saves the configuration. Old session
             // material and marker/issued/apply-pending evidence stay untouched; the user must
             // complete a fresh sign-in whose PERSISTED commit clears quarantine.
             if (requested != configured) prefs.oneDriveClientId = requested
@@ -1757,7 +1757,7 @@ class OneDriveAuthManager(
         quarantineReloginClientId = null
         val materialState = confirmedMaterialStateLocked()
         if (materialState == OneDriveSessionMaterialState.UNKNOWN) {
-            // Zero-write preflight failure: no clearing started; keep the previous accountState (W1H-07-M1).
+            // Zero-write preflight failure: no clearing started; keep the previous accountState.
             return OneDriveClientIdUpdate.FAILED_SESSION_CLEAR
         }
         if (materialState == OneDriveSessionMaterialState.NONE) {

@@ -381,7 +381,7 @@ object ConfigBackupManager {
                 readOnlyVerified = zoteroSnapshot.readOnlyVerified
             ),
             oneDrive = OneDriveConfigBackup(
-                clientId = prefs.oneDriveClientId?.takeIf { it.isNotBlank() },
+                clientId = oneDriveClientId,
                 basePath = prefs.oneDriveBasePath,
                 refreshToken = OneDriveClientIdBinding.sessionValueIfConsistent(issued, oneDriveClientId, oneDriveSnapshot.refreshToken)?.takeIf { it.isNotBlank() },
                 accountEmail = OneDriveClientIdBinding.sessionValueIfConsistent(issued, oneDriveClientId, oneDriveSnapshot.accountEmail)?.takeIf { it.isNotBlank() },

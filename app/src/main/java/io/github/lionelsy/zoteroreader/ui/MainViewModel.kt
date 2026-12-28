@@ -5860,7 +5860,10 @@ class MainViewModel(
 
     /**
      * Drops every pointer into the current library: the selected item, the reader session, the
-     * open note and the collection prefetch. For an account switch, which has no clear-all
+     * open note, the collection prefetch and the shared list filters (navigation filter, search
+     * term and sidebar tag filter go back to All Items and empty strings; `resetGeneration`
+     * advances so in-flight selection write-backs are dropped). For an account switch, which
+     * has no clear-all
      * generation of its own, this is the equivalent of the pointer resets in [clearAllCredentials]
      * plus the in-flight teardown of [closePdfReader]: `readerCoordinator.reset()` is what keeps an
      * open or switch that is still running from publishing a session for a file that is about to be
@@ -5880,6 +5883,7 @@ class MainViewModel(
         clearContinueReadingForLibraryReset()
     }
 
+    /** Same shared-pointer drop for "clear all data"; the list filters go back to defaults too. */
     private fun resetLibraryPointersForClearAll() {
         noteOpenSession.reset()
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
