@@ -16,6 +16,7 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -38,7 +39,6 @@ import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,10 +58,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,10 +85,12 @@ import io.github.lionelsy.zoteroreader.domain.NoteImageLocalService
 import io.github.lionelsy.zoteroreader.ui.horizontalSafeDrawingPadding
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.resolveNotePalette
-import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import io.github.lionelsy.zoteroreader.util.ExternalPdfOpener
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import io.github.lionelsy.zoteroreader.util.perfTrace
@@ -403,32 +408,36 @@ fun NoteWebView(
     }
 
     if (webViewInitFailed || showingOomPlainText || plainTextFailed) {
-        NotePlainTextFallbackView(
-            rawHtml = htmlContent,
-            isCompactPreview = isCompactPreview,
-            usePaperBackground = usePaperBackground,
-            retryPlan = retryState.plan,
-            onRetry = if (showingOomPlainText) {
-                {
-                    val outcome = requestPlainTextRetry(currentUiState(), retryState)
-                    if (outcome.retryAccepted) {
-                        retryState = outcome.retryState
-                        applyRetryUiState(outcome.uiState)
+        // The PDF pane can be in night mode inside a light app. Give the native
+        // retry controls the same effective appearance as the HTML they replace.
+        ZoteroStudyTheme(highContrast = ZoteroStudyTheme.isHighContrast, darkTheme = isDark) {
+            NotePlainTextFallbackView(
+                rawHtml = htmlContent,
+                isCompactPreview = isCompactPreview,
+                usePaperBackground = usePaperBackground,
+                retryPlan = retryState.plan,
+                onRetry = if (showingOomPlainText) {
+                    {
+                        val outcome = requestPlainTextRetry(currentUiState(), retryState)
+                        if (outcome.retryAccepted) {
+                            retryState = outcome.retryState
+                            applyRetryUiState(outcome.uiState)
+                        }
                     }
-                }
-            } else {
-                {
-                    retryState = retryState.afterRetryRequested()
-                    rebuildGeneration += 1
-                    webViewInitFailed = false
-                    legacyPlainTextController.reset()
-                }
-            },
-            modifier = modifier,
-            renderState = currentUiState(),
-            legacyState = legacyPlainTextState,
-            webViewInitFailed = webViewInitFailed
-        )
+                } else {
+                    {
+                        retryState = retryState.afterRetryRequested()
+                        rebuildGeneration += 1
+                        webViewInitFailed = false
+                        legacyPlainTextController.reset()
+                    }
+                },
+                modifier = modifier,
+                renderState = currentUiState(),
+                legacyState = legacyPlainTextState,
+                webViewInitFailed = webViewInitFailed
+            )
+        }
         return
     }
 
@@ -440,7 +449,9 @@ fun NoteWebView(
 
     key(effectiveNoteKey, htmlContent, rebuildGeneration) {
         AndroidView(
-            modifier = effectiveModifier,
+            modifier = effectiveModifier.background(
+                Color(resolveNotePalette(isDark).backgroundColorArgb(usePaperBackground))
+            ),
             factory = { context ->
                 try {
                     // Hard guarantee: remote WebView debugging is off before the very first WebView
@@ -896,7 +907,7 @@ private fun NotePlainTextFallbackView(
                 if (isCompactPreview) {
                     // Same rule as the WebView preview: never nest a scrollable inside the detail
                     // LazyColumn. A short fallback card must let the outer list own the gesture.
-                    base.height(220.dp)
+                    base.heightIn(min = 220.dp)
                 } else {
                     base.verticalScroll(scrollState)
                 }
@@ -906,8 +917,8 @@ private fun NotePlainTextFallbackView(
     ) {
         if (viewState !is NotePlainTextFallbackViewState.LoadFailed) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = colors.surfaceVariant.copy(alpha = 0.65f),
+                shape = RectangleShape,
+                color = colors.surfaceVariant,
                 border = BorderStroke(1.dp, extended.hairlineDivider),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -942,6 +953,8 @@ private fun NotePlainTextFallbackView(
             // action reachable at 200% font scale, where Material's default 40dp button is short.
             OutlinedButton(
                 onClick = onRetry,
+                shape = RoundedCornerShape(GazetteMetrics.chipRadius),
+                border = BorderStroke(1.dp, extended.inputBorder),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
@@ -962,7 +975,9 @@ private fun NotePlainTextFallbackView(
             SelectionContainer {
                 Text(
                     text = bodyText,
-                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = if (isCompactPreview) 6 else Int.MAX_VALUE,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyLarge,
                     color = colors.onSurface
                 )
             }
@@ -1330,6 +1345,70 @@ internal fun resolveSafeNoteHtml(htmlContent: String?, plainText: String?): Stri
     return "<p>${escapeHtml(rawPlain.take(MAX_FALLBACK_PLAIN_CHARS))}</p>"
 }
 
+/** Give title, source and date separate line budgets even at 200% text. */
+@Composable
+private fun NoteMasthead(
+    title: String,
+    parentTitle: String?,
+    modifiedDate: String?,
+    onClose: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val narrow = maxWidth <= GazetteMetrics.narrowWidth
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = GazetteMetrics.margin, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onClose, modifier = Modifier.size(GazetteMetrics.touch)) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = stringResource(R.string.reader_note_web_view_back),
+                    tint = colors.onBackground
+                )
+            }
+            Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                if (!parentTitle.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.MenuBook,
+                            contentDescription = null,
+                            tint = colors.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            parentTitle,
+                            style = GazetteType.kicker,
+                            color = colors.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Text(
+                    text = title,
+                    style = if (narrow) GazetteType.narrowMasthead else GazetteType.masthead,
+                    color = colors.onBackground,
+                    modifier = Modifier.semantics { heading() },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!modifiedDate.isNullOrEmpty()) {
+                    Text(
+                        text = stringResource(R.string.reader_note_web_view_updated_at, modifiedDate),
+                        style = GazetteType.metadata,
+                        color = ZoteroStudyTheme.extendedColors.gazetteMeta
+                    )
+                }
+            }
+        }
+    }
+    GazetteMastheadRule()
+}
+
 /**
  * Full-screen loading placeholder shown from the tap on a note until its row is read and the
  * rich-text document is ready. It keeps the reader header (back button and parent item) so the
@@ -1353,53 +1432,12 @@ fun FullScreenNoteLoading(
             // Protect the reader header and body from landscape cutouts on either side.
             .horizontalSafeDrawingPadding()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = stringResource(R.string.reader_note_web_view_back),
-                    tint = colors.onSurface
-                )
-            }
-            Spacer(modifier = Modifier.width(4.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.reader_note_web_view_default_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (!parentItemTitle.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.MenuBook,
-                            contentDescription = null,
-                            tint = colors.primary,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Text(
-                            text = parentItemTitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
-
-        HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+        NoteMasthead(
+            title = stringResource(R.string.reader_note_web_view_default_title),
+            parentTitle = parentItemTitle,
+            modifiedDate = null,
+            onClose = onClose
+        )
 
         Column(
             modifier = Modifier
@@ -1425,7 +1463,7 @@ fun FullScreenNoteLoading(
 }
 
 /**
- * Full-screen distraction-free Editorial Academic note reader used from both
+ * Full-screen note reader used from both
  * the Detail Pane and the "All Notes" library view.
  */
 @Composable
@@ -1436,7 +1474,6 @@ fun FullScreenNoteReader(
     onOpenExternalUrl: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
     // Read once here so the full-screen reader has an explicit, testable hand-off to the WebView
     // (the PDF split-notes pane relies on NoteWebView's LocalDensity default for the same value).
@@ -1462,65 +1499,12 @@ fun FullScreenNoteReader(
             // Protect the reader header and body from landscape cutouts on either side.
             .horizontalSafeDrawingPadding()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = stringResource(R.string.reader_note_web_view_back),
-                    tint = colors.onSurface
-                )
-            }
-            Spacer(modifier = Modifier.width(4.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = displayTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.onSurface,
-                    // Two lines: at 200% system font scale a one-line title ellipsizes most
-                    // Zotero note titles into an unreadable fragment. The reader has its own
-                    // scrolling body, so the header may grow instead of clipping the title.
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (!parentItemTitle.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.MenuBook,
-                            contentDescription = null,
-                            tint = colors.primary,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Text(
-                            text = parentItemTitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-            if (modifiedDate.isNotEmpty()) {
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = stringResource(R.string.reader_note_web_view_updated_at, modifiedDate),
-                    style = MaterialTheme.typography.labelSmall.tabular(),
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.padding(end = 12.dp)
-                )
-            }
-        }
-
-        HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+        NoteMasthead(
+            title = displayTitle,
+            parentTitle = parentItemTitle,
+            modifiedDate = modifiedDate,
+            onClose = onClose
+        )
 
         NoteWebView(
             htmlContent = resolveSafeNoteHtml(note.htmlContent, note.plainText),
@@ -2121,11 +2105,11 @@ private fun editorialDocumentPrefixRaw(
                 h1, h2, h3, h4 {
                     font-family: $NOTE_SERIF_FONT_STACK;
                     color: $textPrimary;
-                    font-weight: 600;
+                    font-weight: 700;
                     line-height: 1.38;
                     margin-top: 1.35em;
                     margin-bottom: 0.55em;
-                    letter-spacing: -0.01em;
+                    letter-spacing: normal;
                 }
                 h1 {
                     font-size: 1.38em;
@@ -2152,10 +2136,10 @@ private fun editorialDocumentPrefixRaw(
                 }
                 blockquote {
                     margin: 0.9em 0;
-                    padding: 0.65em 1em;
+                    padding: 8px 1em;
                     border-left: 3px solid $accent;
                     background-color: $quoteBg;
-                    border-radius: 0 8px 8px 0;
+                    border-radius: 0;
                     color: $textSecondary;
                 }
                 blockquote p { margin: 0.35em 0; }
@@ -2171,7 +2155,7 @@ private fun editorialDocumentPrefixRaw(
                     font-size: 0.88em;
                     background-color: $codeBg;
                     padding: 0.14em 0.4em;
-                    border-radius: 5px;
+                    border-radius: 2px;
                     border: 1px solid $border;
                     word-break: break-word;
                 }
@@ -2180,7 +2164,7 @@ private fun editorialDocumentPrefixRaw(
                     padding: 0.85em 1em;
                     background-color: $codeBg;
                     border: 1px solid $border;
-                    border-radius: 9px;
+                    border-radius: 0;
                     overflow-x: auto;
                     -webkit-overflow-scrolling: touch;
                     line-height: 1.55;
@@ -2225,7 +2209,7 @@ private fun editorialDocumentPrefixRaw(
                 img {
                     max-width: 100%;
                     height: auto;
-                    border-radius: 8px;
+                    border-radius: 0;
                     margin: 0.6em 0;
                 }
                 .zoterood-note-image-fallback {
@@ -2234,7 +2218,7 @@ private fun editorialDocumentPrefixRaw(
                     margin: 0.6em 0;
                     padding: 0.35em 0.65em;
                     border: 1px dashed $border;
-                    border-radius: 8px;
+                    border-radius: 0;
                     background-color: $quoteBg;
                     color: $textSecondary;
                     font-size: 0.92em;
@@ -2257,7 +2241,7 @@ private fun editorialDocumentPrefixRaw(
                     background-color: $markBg;
                     color: $markColor;
                     padding: 0.05em 0.25em;
-                    border-radius: 3px;
+                    border-radius: 2px;
                 }
                 .citation {
                     color: $textSecondary;
@@ -2267,7 +2251,7 @@ private fun editorialDocumentPrefixRaw(
                     font-family: $NOTE_MATH_FONT_STACK;
                     font-size: 0.98em;
                     background-color: $codeBg;
-                    border-radius: 4px;
+                    border-radius: 2px;
                     padding: 0 0.22em;
                 }
                 pre.math {

@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
@@ -18,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -142,7 +142,7 @@ internal fun ConfigBackupSecretWarning(
     val colors = MaterialTheme.colorScheme
     val palette = configBackupWarningPalette(ZoteroStudyTheme.extendedColors)
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RectangleShape,
         color = palette.background,
         border = BorderStroke(1.dp, palette.border),
         modifier = Modifier

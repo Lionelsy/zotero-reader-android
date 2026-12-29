@@ -8,12 +8,9 @@ import java.util.Locale
 /**
  * Semantic colour palette for the built-in note WebView document and its loading placeholder.
  *
- * The note owns its light/dark pair selected only by the note document's own dark-theme state; it
- * does not follow the app high-contrast preference. ARGB integers are the single testable source
- * of truth so plain JVM tests can verify exact values and WCAG contrast without a Compose runtime.
- * Existing theme tokens are reused from Color.kt through `toArgb()`; only the note-only tokens
- * (code block, table header and mark highlight) live here as literals. The light paper is the
- * warm reading paper of the v1.3.0 palette; every text pair is held to WCAG AA by NotePaletteTest.
+ * The note's effective dark flag selects the document palette independently of app contrast.
+ * Shared colours come from Color.kt. The default <mark> pair is separate from author-specified
+ * highlight colours, which are handled by the sanitizer.
  */
 @Immutable
 data class NotePalette(
@@ -56,26 +53,26 @@ val LightNotePalette: NotePalette = NotePalette(
     paperBackgroundArgb = LightStudyExtendedColors.notePaperSurface.toArgb(),
     textPrimaryArgb = PaperOnBackground.toArgb(),
     textSecondaryArgb = PaperOnSurfaceVariant.toArgb(),
-    accentArgb = TerracottaLight.toArgb(),
+    accentArgb = OxbloodLight.toArgb(),
     borderArgb = PaperOutlineVariant.toArgb(),
     quoteBackgroundArgb = LightStudyExtendedColors.quoteTint.toArgb(),
-    codeBackgroundArgb = Color(0xFFF3EBDD).toArgb(),
+    codeBackgroundArgb = PaperSurfaceVariant.toArgb(),
     tableHeaderBackgroundArgb = PaperSurfaceContainer.toArgb(),
     markBackgroundArgb = Color(0xFFF7E3A8).toArgb(),
     markTextArgb = OnHoneyContainerLight.toArgb()
 )
 
-/** Note palette for the dark document theme with and without the deep cocoa paper background. */
+/** Note palette for the dark document theme with and without the warm charcoal paper background. */
 val DarkNotePalette: NotePalette = NotePalette(
     documentBackgroundArgb = CocoaSurface.toArgb(),
     paperBackgroundArgb = DarkStudyExtendedColors.notePaperSurface.toArgb(),
     textPrimaryArgb = CocoaOnBackground.toArgb(),
     textSecondaryArgb = CocoaOnSurfaceVariant.toArgb(),
-    accentArgb = TerracottaDark.toArgb(),
+    accentArgb = OxbloodDark.toArgb(),
     borderArgb = CocoaOutlineVariant.toArgb(),
     quoteBackgroundArgb = DarkStudyExtendedColors.quoteTint.toArgb(),
     codeBackgroundArgb = CocoaSurfaceVariant.toArgb(),
-    tableHeaderBackgroundArgb = CocoaSurfaceVariant.toArgb(),
+    tableHeaderBackgroundArgb = CocoaSurfaceContainer.toArgb(),
     markBackgroundArgb = Color(0xFF4A3B1A).toArgb(),
     markTextArgb = Color(0xFFF5DFA6).toArgb()
 )

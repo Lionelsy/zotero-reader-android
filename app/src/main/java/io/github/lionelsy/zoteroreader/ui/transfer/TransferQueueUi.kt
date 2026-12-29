@@ -3,6 +3,9 @@ package io.github.lionelsy.zoteroreader.ui.transfer
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,10 +16,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CornerSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -32,13 +38,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.res.stringResource
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.onedrive.DownloadWaitReason
 import io.github.lionelsy.zoteroreader.data.onedrive.formatDownloadWaitLabel
@@ -46,10 +54,12 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferBatchSnapshot
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemSnapshot
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState
-import io.github.lionelsy.zoteroreader.sync.transfer.TransferKind
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferQueueSnapshot
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteSectionRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 
 internal fun localizedTransferWaitReason(
@@ -66,74 +76,84 @@ internal fun localizedTransferWaitReason(
     }
 }
 
-/**
- * Slim docked bottom queue bar shown while PDF transfers are queued or running. The bar only
- * summarises progress and opens the queue sheet; cancelling every transfer remains in the sheet.
- */
+/** The structural divider and the ink strip below it are both part of the measured dock. */
+@Composable
+internal fun TransferDockRule() {
+    val ink = ZoteroStudyTheme.extendedColors.gazetteRule
+    HorizontalDivider(thickness = DockedBottomBarPolicy.TOP_DIVIDER_DP.dp, color = ink)
+    HorizontalDivider(thickness = GazetteMetrics.hairline, color = ink)
+}
+
+/** Cancel-all remains in the sheet. The failure shortcut, if present, is a sibling of the summary. */
 @Composable
 fun TransferQueueBar(
     snapshot: TransferQueueSnapshot,
     onOpen: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onRetryItem: ((String) -> Unit)? = null
 ) {
-    if (!snapshot.hasVisibleEntry) return
+    val bar = queueBarPresentation(snapshot) ?: return
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
-    val running = snapshot.activeCount
-    val queued = snapshot.queuedCount
-    val total = running + queued
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("transfer_queue_bar"),
+        modifier = modifier.fillMaxWidth().testTag("transfer_queue_bar"),
+        shape = RectangleShape,
         color = colors.surface,
         tonalElevation = 0.dp
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            HorizontalDivider(
-                thickness = DockedBottomBarPolicy.TOP_DIVIDER_DP.dp,
-                color = extended.hairlineDivider
-            )
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.dp),
-                color = colors.primary,
-                trackColor = colors.surfaceVariant
-            )
+            TransferDockRule()
+            if (bar.showProgress) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(2.dp),
+                    color = colors.primary,
+                    trackColor = colors.outlineVariant
+                )
+            }
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.fillMaxWidth().padding(horizontal = GazetteMetrics.margin),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = if (snapshot.hasActiveWork) {
-                        stringResource(
-                            R.string.transfer_queue_bar_summary,
-                            running,
-                            total,
-                            queued
-                        )
-                    } else {
-                        stringResource(
-                            R.string.transfer_queue_bar_failed_summary,
-                            snapshot.failedCount
-                        )
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 48.dp)
+                        .heightIn(min = GazetteMetrics.touch)
                         .clickable(
+                            role = Role.Button,
                             onClick = onOpen,
                             onClickLabel = stringResource(R.string.transfer_queue_bar_action_open)
                         )
-                        .padding(vertical = 12.dp)
-                )
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (bar.showProgress) Icons.Rounded.Download else Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = if (bar.showProgress) colors.primary else colors.error
+                    )
+                    Text(
+                        text = if (bar.showProgress) {
+                            stringResource(R.string.transfer_queue_bar_summary, bar.running, bar.activeTotal, bar.queued)
+                        } else {
+                            stringResource(R.string.transfer_queue_bar_failed_summary, bar.failed)
+                        },
+                        style = GazetteType.queueTitle,
+                        color = if (bar.showProgress) colors.onSurface else colors.error
+                    )
+                }
+                if (bar.retryId != null && onRetryItem != null) {
+                    TextButton(
+                        onClick = { onRetryItem(bar.retryId) },
+                        shape = RoundedCornerShape(1.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        modifier = Modifier.heightIn(min = GazetteMetrics.touch)
+                    ) {
+                        Text(stringResource(R.string.transfer_queue_action_retry))
+                    }
+                }
             }
         }
     }
@@ -144,7 +164,7 @@ fun TransferQueueBar(
  * target; failures can be retried individually and batches can be cancelled without cancelling
  * unrelated sync or interactive transfers.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TransferQueueSheet(
     snapshot: TransferQueueSnapshot,
@@ -160,18 +180,14 @@ fun TransferQueueSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.surfaceContainerLow,
-        // A bottom sheet docks to the bottom edge: keep the extra-large top corners only.
-        shape = MaterialTheme.shapes.extraLarge.copy(
-            bottomStart = CornerSize(0.dp),
-            bottomEnd = CornerSize(0.dp)
-        )
+        containerColor = colors.background,
+        shape = RectangleShape
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .padding(horizontal = GazetteMetrics.margin, vertical = 8.dp)
                 .testTag("transfer_queue_sheet")
         ) {
             Row(
@@ -180,8 +196,8 @@ fun TransferQueueSheet(
             ) {
                 Text(
                     text = stringResource(R.string.transfer_queue_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    style = GazetteType.confirmTitle,
+                    color = colors.onBackground,
                     modifier = Modifier
                         .weight(1f)
                         .semantics { heading() }
@@ -223,12 +239,13 @@ fun TransferQueueSheet(
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 TextButton(
+                    shape = RoundedCornerShape(1.dp),
                     onClick = onClearFinished,
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) {
@@ -237,6 +254,13 @@ fun TransferQueueSheet(
                 Button(
                     onClick = onCancelAll,
                     enabled = snapshot.hasActiveWork,
+                    shape = RoundedCornerShape(1.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.onSurface,
+                        contentColor = colors.background,
+                        disabledContainerColor = colors.surfaceVariant,
+                        disabledContentColor = colors.onSurfaceVariant
+                    ),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("transfer_queue_sheet_cancel_all")
@@ -250,11 +274,11 @@ fun TransferQueueSheet(
 
 @Composable
 private fun QueueSectionTitle(text: String) {
+    GazetteSectionRule(Modifier.padding(top = 10.dp))
     Text(
         text = text,
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.primary,
+        style = GazetteType.section,
+        color = MaterialTheme.colorScheme.onBackground,
         modifier = Modifier
             .padding(top = 10.dp, bottom = 4.dp)
             .semantics { heading() }
@@ -271,7 +295,7 @@ private fun BatchQueueHeader(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp),
-        shape = MaterialTheme.shapes.medium,
+        shape = RectangleShape,
         color = colors.surfaceVariant
     ) {
         Row(
@@ -290,7 +314,7 @@ private fun BatchQueueHeader(
                 )
                 Text(
                     text = "${batch.completedCount}/${batch.totalCount}",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = GazetteType.count,
                     color = colors.onSurfaceVariant
                 )
             }
@@ -315,82 +339,93 @@ private fun QueueItemRow(
     onRetry: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
-            .padding(start = 8.dp)
-    ) {
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = colors.surface
+    val extended = ZoteroStudyTheme.extendedColors
+    Column(modifier = Modifier.fillMaxWidth()) {
+        HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.hairlineDivider)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = item.displayName,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = queueItemStateText(item),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (item.state == TransferItemState.FAILED) {
-                            colors.error
-                        } else {
-                            colors.onSurfaceVariant
-                        },
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    val strings = rememberAppStrings()
-                    localizedTransferWaitReason(
-                        reason = item.waitReason,
-                        remainingMillis = item.waitRemainingMillis,
-                        strings = strings
-                    )?.let { waitText ->
-                        Text(
-                            text = stringResource(R.string.transfer_item_waiting, waitText),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val queued = item.state == TransferItemState.QUEUED
+                val failed = item.state == TransferItemState.FAILED
+                Surface(
+                    shape = RoundedCornerShape(GazetteMetrics.chipRadius),
+                    color = when {
+                        queued -> extended.queuedBadgeBg
+                        failed -> colors.errorContainer
+                        else -> colors.background
                     }
-                    item.failureMessage?.takeIf {
-                        it.isNotBlank() && item.state == TransferItemState.FAILED
-                    }?.let { message ->
+                ) {
+                    Row(
+                        modifier = if (queued || failed) Modifier.padding(horizontal = 5.dp, vertical = 2.dp) else Modifier,
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (failed) {
+                            Icon(
+                                Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = colors.error,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                         Text(
-                            text = message,
+                            text = queueItemStateText(item),
                             style = MaterialTheme.typography.labelSmall,
-                            color = colors.error,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis
+                            color = when {
+                                failed -> colors.onErrorContainer
+                                queued -> extended.queuedBadgeText
+                                else -> colors.onSurfaceVariant
+                            }
                         )
                     }
                 }
-                when {
-                    item.state == TransferItemState.QUEUED || item.state == TransferItemState.RUNNING -> {
-                        TextButton(
-                            onClick = onCancel,
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Text(stringResource(R.string.transfer_queue_action_cancel))
-                        }
+                val strings = rememberAppStrings()
+                localizedTransferWaitReason(
+                    reason = item.waitReason,
+                    remainingMillis = item.waitRemainingMillis,
+                    strings = strings
+                )?.let { waitText ->
+                    Text(
+                        text = stringResource(R.string.transfer_item_waiting, waitText),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant
+                    )
+                }
+                item.failureMessage?.takeIf {
+                    it.isNotBlank() && item.state == TransferItemState.FAILED
+                }?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.error
+                    )
+                }
+            }
+            when {
+                item.state == TransferItemState.QUEUED || item.state == TransferItemState.RUNNING -> {
+                    TextButton(
+                        onClick = onCancel,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text(stringResource(R.string.transfer_queue_action_cancel))
                     }
-                    item.state == TransferItemState.FAILED && item.retryable -> {
-                        TextButton(
-                            onClick = onRetry,
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        ) {
-                            Text(stringResource(R.string.transfer_queue_action_retry))
-                        }
+                }
+                item.state == TransferItemState.FAILED && item.retryable -> {
+                    TextButton(
+                        onClick = onRetry,
+                        modifier = Modifier.align(Alignment.Top).heightIn(min = 48.dp)
+                    ) {
+                        Text(stringResource(R.string.transfer_queue_action_retry))
                     }
                 }
             }

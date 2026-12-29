@@ -3,78 +3,63 @@ package io.github.lionelsy.zoteroreader.ui.theme
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
-// =============================================================================
-// Warm Study Color Palette (v1.3.0 "B+"): light = Oat & Cream paper, dark = Cocoa.
-// One hue family for actions (terracotta), low-saturation sage / honey for state,
-// and a warm neutral ramp for text. Deliberately no wallpaper dynamic colors.
-// Every text/background pair below is held to WCAG AA by ThemeContrastTest, which
-// also checks the full text-token x surface cross product (see this file's tokens).
-// =============================================================================
+// Oxblood Gazette. The broadsheet uses background, with surface reserved for inset panels.
+val PaperBackground = Color(0xFFF3ECDD)
+val PaperSurface = Color(0xFFE8DEC9)
+val PaperSurfaceVariant = PaperSurface
+val PaperSurfaceContainerLowest = Color(0xFFFCF7EE)
+val PaperSurfaceContainerLow = Color(0xFFF6EFE1)
+val PaperSurfaceContainer = Color(0xFFEFE5D3)
+val PaperSurfaceContainerHigh = Color(0xFFEBE0CE)
+val PaperSurfaceContainerHighest = PaperSurface
 
-// Light Theme — Oat canvas (#F5EEE3) with cream cards (#FDF8F0).
-val PaperBackground = Color(0xFFF5EEE3)
-val PaperSurface = Color(0xFFFDF8F0)
-val PaperSurfaceVariant = Color(0xFFECE3D5)
-val PaperSurfaceContainerLowest = Color(0xFFFFFCF7)
-val PaperSurfaceContainerLow = Color(0xFFFBF5EB)
-val PaperSurfaceContainer = Color(0xFFF1E9DC)
-val PaperSurfaceContainerHigh = Color(0xFFECE3D5)
-val PaperSurfaceContainerHighest = Color(0xFFE7DDCE)
+val PaperOutline = Color(0xFF796B5A)
+val PaperOutlineVariant = Color(0xFFC4BAAA)
+val PaperOnBackground = Color(0xFF1D1A16)
+val PaperOnSurface = PaperOnBackground
+val PaperOnSurfaceVariant = Color(0xFF5B5144)
 
-// WCAG 1.4.11 (non-text contrast): >= 3:1 against every surface it is drawn on.
-// 3.71:1 on PaperBackground, 4.04:1 on PaperSurface, 3.18:1 on PaperSurfaceContainerHighest,
-// 3.15:1 on the selected card tint.
-val PaperOutline = Color(0xFF8A7767)
-val PaperOutlineVariant = Color(0xFFE4D9C9)
-val PaperOnBackground = Color(0xFF2F2721)
-val PaperOnSurface = Color(0xFF2F2721)
-val PaperOnSurfaceVariant = Color(0xFF6A5C4E)
+val OxbloodLight = Color(0xFF8A1F24)
+val OnOxbloodLight = Color(0xFFFFF6E8)
+val OxbloodContainerLight = Color(0xFFEDDFCD)
+val OnOxbloodContainerLight = Color(0xFF5A141A)
 
-// Terracotta: the single action hue (primary buttons, links, unread dot, selection).
-val TerracottaLight = Color(0xFF974B29)
-val OnTerracottaLight = Color(0xFFFFF6EE)
-val TerracottaContainerLight = Color(0xFFF0D9CA)
-val OnTerracottaContainerLight = Color(0xFF6E3116)
-
-// Sage: "available offline" state.
+// Sage indicates offline availability. Honey indicates the bilingual edition or a warning.
 val SageLight = Color(0xFF4B6743)
 val OnSageLight = Color(0xFFFFFFFF)
 val SageContainerLight = Color(0xFFDCE5D2)
 val OnSageContainerLight = Color(0xFF2F4529)
 
-// Honey: translated / bilingual edition state.
 val HoneyLight = Color(0xFF7D5410)
 val OnHoneyLight = Color(0xFFFFFFFF)
 val HoneyContainerLight = Color(0xFFF1E2BF)
 val OnHoneyContainerLight = Color(0xFF5A3A08)
 
-// Brick: errors only. Never used for decoration.
-val BrickLight = Color(0xFFA33A2E)
+// Brick is reserved for destructive actions and errors.
+val BrickLight = Color(0xFF9B2A14)
 val OnBrickLight = Color(0xFFFFFFFF)
-val BrickContainerLight = Color(0xFFF5DCD5)
-val OnBrickContainerLight = Color(0xFF6E221A)
+val BrickContainerLight = Color(0xFFFCE3DD)
+val OnBrickContainerLight = Color(0xFF721F0F)
 
-// Dark Theme — Cocoa Study
-val CocoaBackground = Color(0xFF171311)
-val CocoaSurface = Color(0xFF211B17)
-val CocoaSurfaceVariant = Color(0xFF2E2620)
-val CocoaSurfaceContainerLowest = Color(0xFF100D0B)
-val CocoaSurfaceContainerLow = Color(0xFF1C1714)
-val CocoaSurfaceContainer = Color(0xFF27201B)
-val CocoaSurfaceContainerHigh = Color(0xFF2E2620)
-val CocoaSurfaceContainerHighest = Color(0xFF362C25)
+val CocoaBackground = Color(0xFF1B1715)
+val CocoaSurface = Color(0xFF28221F)
+val CocoaSurfaceVariant = Color(0xFF302925)
+val CocoaSurfaceContainerLowest = Color(0xFF130F0D)
+val CocoaSurfaceContainerLow = Color(0xFF201B18)
+val CocoaSurfaceContainer = CocoaSurface
+val CocoaSurfaceContainerHigh = CocoaSurfaceVariant
+val CocoaSurfaceContainerHighest = Color(0xFF392F2A)
 
-// WCAG 1.4.11: 6.34:1 on CocoaSurface, 5.07:1 on CocoaSurfaceContainerHighest.
-val CocoaOutline = Color(0xFFA99C8D)
-val CocoaOutlineVariant = Color(0xFF332A24)
-val CocoaOnBackground = Color(0xFFF3EADF)
-val CocoaOnSurface = Color(0xFFF3EADF)
-val CocoaOnSurfaceVariant = Color(0xFFC3B3A1)
+val CocoaOutline = Color(0xFF998C7D)
+val CocoaOutlineVariant = Color(0xFF554940)
+val CocoaOnBackground = Color(0xFFF4EBDD)
+val CocoaOnSurface = CocoaOnBackground
+val CocoaOnSurfaceVariant = Color(0xFFC7B7A3)
 
-val TerracottaDark = Color(0xFFEBA986)
-val OnTerracottaDark = Color(0xFF3B1A0B)
-val TerracottaContainerDark = Color(0xFF4A2A1D)
-val OnTerracottaContainerDark = Color(0xFFF3CDB8)
+val OxbloodDark = Color(0xFFEAA09A)
+val OnOxbloodDark = Color(0xFF2E1917)
+val OxbloodContainerDark = Color(0xFF392521)
+val OnOxbloodContainerDark = Color(0xFFF8DBD7)
 
 val SageDark = Color(0xFFA7C598)
 val OnSageDark = Color(0xFF1B2A16)
@@ -86,30 +71,25 @@ val OnHoneyDark = Color(0xFF3B2A08)
 val HoneyContainerDark = Color(0xFF3E3220)
 val OnHoneyContainerDark = Color(0xFFF0D49A)
 
-val BrickDark = Color(0xFFF2A08E)
-val OnBrickDark = Color(0xFF4A150C)
-val BrickContainerDark = Color(0xFF44231D)
+val BrickDark = Color(0xFFFFAC89)
+val OnBrickDark = Color(0xFF441707)
+val BrickContainerDark = Color(0xFF48251E)
 val OnBrickContainerDark = Color(0xFFFFDAD1)
 
-// =============================================================================
-// High-contrast variants
-// Applied only when the system "high contrast text" accessibility setting is on.
-// Text targets WCAG AAA (>= 7:1); non-text outlines target >= 4.5:1.
-// =============================================================================
+// The highContrast flag is supplied explicitly to ZoteroStudyTheme.
+val PaperOnSurfaceVariantHighContrast = Color(0xFF372D25)
+val PaperOutlineHighContrast = PaperOnSurfaceVariant
+val CocoaOnSurfaceVariantHighContrast = Color(0xFFF0E6D9)
+val CocoaOutlineHighContrast = CocoaOnSurfaceVariant
 
-val PaperOnSurfaceVariantHighContrast = Color(0xFF3A2F27) // 11.28:1 on PaperBackground
-val PaperOutlineHighContrast = Color(0xFF6B5A49) // 5.72:1 on PaperBackground, 4.91:1 on highest container
-
-val CocoaOnSurfaceVariantHighContrast = Color(0xFFEEE4D7) // 14.69:1 on CocoaBackground
-val CocoaOutlineHighContrast = Color(0xFFC9BCAD) // 9.92:1 on CocoaBackground, 7.31:1 on highest container
+// Badge text stays neutral and independent of both the page ink and the selected-row tint.
+private val StatusTextLight = Color(0xFF4A3F36)
+private val StatusTextDark = Color(0xFFD9CCC0)
 
 /**
- * Semantic accent & surface tokens tailored for study cards, reading status chips
- * and subtle dividers.
- *
- * Status chips follow the "B+" rule: their text is always a neutral on-surface colour
- * ([cachedBadgeText], [bilingualBadgeText], [queuedBadgeText]); the hue lives only in the
- * chip background and in the icon tint, so a list of chips reads as text, not as noise.
+ * [gazetteMeta] is limited to plain background paper. Use Material onSurfaceVariant on
+ * panels and selected rows. [gazetteRule] draws the masthead and section rules.
+ * [gazetteRail] is decorative. Interactive boundaries use [inputBorder] or [selectedCardBorder].
  */
 @Immutable
 data class StudyExtendedColors(
@@ -132,71 +112,74 @@ data class StudyExtendedColors(
     val bilingualBadgeIcon: Color,
     val queuedBadgeText: Color,
     val queuedBadgeBg: Color,
-    val queuedBadgeIcon: Color
+    val queuedBadgeIcon: Color,
+    val gazetteMeta: Color,
+    val gazetteRule: Color,
+    val gazetteRail: Color
 )
 
 val LightStudyExtendedColors = StudyExtendedColors(
     hairlineDivider = PaperOutlineVariant,
     inputBorder = PaperOutline,
-    selectedCardBackground = TerracottaContainerLight,
-    selectedCardBorder = TerracottaLight,
-    unreadDot = TerracottaLight,
-    cachedBadgeText = Color(0xFF4A3F36),
+    selectedCardBackground = OxbloodContainerLight,
+    selectedCardBorder = OxbloodLight,
+    unreadDot = OxbloodLight,
+    cachedBadgeText = StatusTextLight,
     cachedBadgeBg = SageContainerLight,
-    bilingualBadgeText = PaperOnSurface,
+    bilingualBadgeText = Color(0xFF2F2721),
     bilingualBadgeBg = HoneyContainerLight,
-    bilingualBadgeBorder = Color(0xFFE4D0A0),
+    bilingualBadgeBorder = HoneyLight,
     warningBg = Color(0xFFF7EBD0),
-    warningBorder = Color(0xFFE4D0A0),
+    warningBorder = HoneyLight,
     warningText = HoneyLight,
-    notePaperSurface = Color(0xFFF8F0E2),
-    quoteTint = PaperSurfaceVariant,
+    notePaperSurface = PaperBackground,
+    quoteTint = PaperSurface,
     cachedBadgeIcon = SageLight,
     bilingualBadgeIcon = HoneyLight,
-    queuedBadgeText = Color(0xFF4A3F36),
-    queuedBadgeBg = PaperSurfaceVariant,
-    queuedBadgeIcon = PaperOnSurfaceVariant
+    queuedBadgeText = StatusTextLight,
+    queuedBadgeBg = Color(0xFFECE3D5),
+    queuedBadgeIcon = PaperOnSurfaceVariant,
+    gazetteMeta = Color(0xFF6E6557),
+    gazetteRule = PaperOnBackground,
+    gazetteRail = Color(0xFF998D7A)
 )
 
 val DarkStudyExtendedColors = StudyExtendedColors(
     hairlineDivider = CocoaOutlineVariant,
     inputBorder = CocoaOutline,
-    selectedCardBackground = TerracottaContainerDark,
-    selectedCardBorder = TerracottaDark,
-    unreadDot = TerracottaDark,
-    cachedBadgeText = Color(0xFFD9CCC0),
+    selectedCardBackground = OxbloodContainerDark,
+    selectedCardBorder = OxbloodDark,
+    unreadDot = OxbloodDark,
+    cachedBadgeText = StatusTextDark,
     cachedBadgeBg = SageContainerDark,
-    bilingualBadgeText = CocoaOnSurface,
+    bilingualBadgeText = Color(0xFFF3EADF),
     bilingualBadgeBg = HoneyContainerDark,
-    bilingualBadgeBorder = Color(0xFF5C4A2A),
+    bilingualBadgeBorder = HoneyDark,
     warningBg = HoneyContainerDark,
-    warningBorder = Color(0xFF5C4A2A),
+    warningBorder = HoneyDark,
     warningText = HoneyDark,
-    notePaperSurface = Color(0xFF27201B),
-    quoteTint = CocoaSurfaceVariant,
+    notePaperSurface = CocoaBackground,
+    quoteTint = CocoaSurface,
     cachedBadgeIcon = SageDark,
     bilingualBadgeIcon = HoneyDark,
-    queuedBadgeText = Color(0xFFD9CCC0),
-    queuedBadgeBg = CocoaSurfaceVariant,
-    queuedBadgeIcon = CocoaOnSurfaceVariant
+    queuedBadgeText = StatusTextDark,
+    queuedBadgeBg = Color(0xFF2E2620),
+    queuedBadgeIcon = CocoaOnSurfaceVariant,
+    gazetteMeta = CocoaOnSurfaceVariant,
+    gazetteRule = Color(0xFFCEBEAD),
+    gazetteRail = Color(0xFF8C8074)
 )
 
-/**
- * Extended tokens for the system high-contrast mode. Selection, warning and input boundaries are
- * raised to >= 3:1 so state is not conveyed by tint alone. Base-palette borders stay softer.
- */
 val LightHighContrastStudyExtendedColors = LightStudyExtendedColors.copy(
     hairlineDivider = PaperOutlineHighContrast,
     inputBorder = PaperOutlineHighContrast,
-    selectedCardBorder = TerracottaLight, // 4.62:1 on selectedCardBackground
-    warningBorder = HoneyLight, // 5.29:1 on warningBg
-    bilingualBadgeBorder = HoneyLight
+    gazetteMeta = PaperOnSurfaceVariantHighContrast,
+    gazetteRail = PaperOutlineHighContrast
 )
 
 val DarkHighContrastStudyExtendedColors = DarkStudyExtendedColors.copy(
     hairlineDivider = CocoaOutlineHighContrast,
     inputBorder = CocoaOutlineHighContrast,
-    selectedCardBorder = TerracottaDark, // 6.43:1 on selectedCardBackground
-    warningBorder = HoneyDark, // 7.06:1 on warningBg
-    bilingualBadgeBorder = HoneyDark
+    gazetteMeta = CocoaOnSurfaceVariantHighContrast,
+    gazetteRail = CocoaOutlineHighContrast
 )

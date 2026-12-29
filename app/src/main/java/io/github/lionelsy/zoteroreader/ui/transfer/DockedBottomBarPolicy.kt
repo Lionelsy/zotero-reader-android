@@ -33,6 +33,15 @@ internal object DockedBottomBarPolicy {
         if (snackbarVisible) add(DockedBarSlot.SNACKBAR)
     }
 
+    /** Leave a 48dp hit target + 24dp breathing room above the confirm stack when possible. */
+    fun stackMaxHeightDp(viewportPx: Int, density: Float): Float? {
+        if (viewportPx <= 0 || !density.isFinite() || density <= 0f) return null
+        val height = viewportPx / density
+        // Very short viewports (e.g. landscape + IME) still need a visible slice of the
+        // list. Keep one touch target in the dock and let the rest scroll into view.
+        return (height - minOf(72f, height / 3f)).coerceAtLeast(48f)
+    }
+
     fun listBottomInsetDp(dockedBarsHeightPx: Int, density: Float): Float =
         if (dockedBarsHeightPx <= 0 || density <= 0f) 0f else dockedBarsHeightPx / density
 }

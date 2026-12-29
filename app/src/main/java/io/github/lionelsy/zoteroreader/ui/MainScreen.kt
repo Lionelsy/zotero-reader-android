@@ -56,7 +56,9 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -84,6 +86,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lionelsy.zoteroreader.R
@@ -116,6 +119,7 @@ import io.github.lionelsy.zoteroreader.ui.transfer.DockedBottomBarPolicy
 import io.github.lionelsy.zoteroreader.ui.transfer.DockedBarSlot
 import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueBar
 import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueSheet
+import io.github.lionelsy.zoteroreader.ui.transfer.canRetryFromQueueBar
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
@@ -1466,6 +1470,9 @@ fun MainScreen(
 
                 Box(modifier = Modifier.fillMaxSize()) {
                     val switching = pdfState.switchingProgress
+                    // The measured toolbar includes status insets, the optional second row and
+                    // both print rules. Its height can change at the same window width.
+                    var readerTop by remember { mutableStateOf<Dp?>(null) }
                     EmbeddedPdfReaderScreen(
                         session = pdfState.session,
                         notes = pdfState.noteSummaries,
@@ -1487,11 +1494,11 @@ fun MainScreen(
                         smartFitEnabled = settings.pdfSmartFitEnabled,
                         onSmartFitEnabledChange = viewModel::setPdfSmartFitEnabled,
                         lastLightPaperTint = settings.pdfLastLightPaperTint,
+                        onTopBarHeightChanged = { readerTop = it },
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    // Floating Streaming Download Pill when switching to an uncached PDF inside the reader.
-                    // Clear the 2nd compact capsule row (~108dp) so it never overlaps the switcher controls.
+                    // A compact transfer panel appears only while switching to an uncached PDF.
                     // The ViewModel only publishes progress for the current switch request; the extra
                     // key check prevents rendering an overlay for an attachment that already committed.
                     val switchingTarget = switching?.takeIf {
@@ -1499,10 +1506,12 @@ fun MainScreen(
                     }
                     if (switchingTarget != null) {
                         val dlState = downloadStates[switchingTarget.targetAttachment.key]
-                        val overlayTopPadding = if (isExpandedScreen && !pdfState.session.showSplitNotes) {
-                            68.dp
+                        val measuredTop = readerTop
+                        // Only the first frame before measurement needs an inset fallback.
+                        val topSpacing = if (measuredTop != null) {
+                            Modifier.padding(top = measuredTop + 8.dp)
                         } else {
-                            114.dp
+                            Modifier.statusBarsPadding().padding(top = 138.dp)
                         }
                         PdfSwitchDownloadOverlay(
                             targetLabel = switchingTarget.targetAttachment.filename
@@ -1515,9 +1524,9 @@ fun MainScreen(
                             onCancel = viewModel::cancelPdfAttachmentSwitch,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .statusBarsPadding()
+                                .then(topSpacing)
                                 .horizontalSafeDrawingPadding()
-                                .padding(top = overlayTopPadding, start = 16.dp, end = 16.dp),
+                                .padding(horizontal = 13.dp),
                             paperTint = settings.pdfPaperTint,
                             nightInvert = settings.pdfNightInvert
                         )
@@ -1533,22 +1542,42 @@ fun MainScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding()
                 .horizontalSafeDrawingPadding(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // Capture the epoch that is actually on screen. A stale tap must not retry a
+            // transfer from a subsequent account or maintenance generation.
+            val displayedEpoch = transferQueue.maintenanceEpoch
+            // Use the actual viewport below search/sync. Content padding changes the scroll
+            // range, never the viewport, so this cannot feed back into the dock measurement.
+            val visibleList = if (activeFilter is NavigationFilter.AllNotes) noteListState else itemListState
+            val viewportPx by remember(visibleList) {
+                derivedStateOf { visibleList.layoutInfo.viewportSize.height }
+            }
+            val dockLimit = if (batchConfirmState != null || DockedBottomBarPolicy.queueBarVisible(transferQueue)) {
+                DockedBottomBarPolicy.stackMaxHeightDp(viewportPx, density.density)
+            } else null
             DockedBottomBarsHost(
                 queue = transferQueue,
                 confirmState = batchConfirmState,
                 snackbarHostState = snackbarHostState,
                 onOpenQueue = { showQueueSheet = true },
+                onRetryItem = { id ->
+                    if (canRetryFromQueueBar(viewModel.transferQueue.value, displayedEpoch, id)) {
+                        viewModel.retryTransferItem(id)
+                    } else {
+                        showQueueSheet = true
+                    }
+                },
                 onSelectScope = viewModel::updateBatchConfirmScope,
                 onSelectFormatPreference = viewModel::updateBatchConfirmFormatPreference,
                 onDismissConfirm = viewModel::dismissBatchConfirm,
                 onConfirm = viewModel::confirmBatchDownload,
                 onBarsHeightChanged = { dockedBarsHeightPx = it },
-                modifier = Modifier.fillMaxWidth()
+                modifier = if (dockLimit == null) Modifier else Modifier.heightIn(max = dockLimit.dp)
             )
         }
 
@@ -1592,29 +1621,43 @@ internal fun DockedBottomBarsHost(
     onDismissConfirm: () -> Unit,
     onConfirm: () -> Unit,
     onBarsHeightChanged: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onRetryItem: ((String) -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
-    val snackbarVisible = snackbarHostState.currentSnackbarData != null
+    val snackbar = snackbarHostState.currentSnackbarData
+    val snackbarVisible = snackbar != null
     val slots = DockedBottomBarPolicy.orderedSlots(
         queueVisible = DockedBottomBarPolicy.queueBarVisible(queue),
         confirmVisible = DockedBottomBarPolicy.confirmCardVisible(confirmState),
         snackbarVisible = snackbarVisible
     )
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        // At extreme font scales or in a short split window, even the fixed controls plus
+        // snackbar may exceed the cap. Scroll the stack in this case, measuring only the visible
+        // extent for the inset. Give the nested estimate scroller a finite constraint.
+        val minimum = ((if (confirmState != null) 184 else 0) +
+            (if (DockedBarSlot.QUEUE_BAR in slots) 160 else 0) +
+            (if (snackbarVisible) 112 else 0)).dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val overflow = if (maxHeight < minimum) {
+            // A timed undo must start in view, even when a tall estimate precedes it.
+            // Give each new snackbar a bottom origin, preserving the order of the slots.
+            val position = key(snackbar) { rememberScrollState() }
+            val scroll = Modifier.verticalScroll(position, reverseScrolling = snackbarVisible)
+            if (confirmState != null) scroll.heightIn(max = minimum) else scroll
+        } else Modifier
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .onSizeChanged { onBarsHeightChanged(it.height) }
+                .then(overflow)
         ) {
             slots.forEach { slot ->
                 when (slot) {
                     DockedBarSlot.QUEUE_BAR -> TransferQueueBar(
                         snapshot = queue,
-                        onOpen = onOpenQueue
+                        onOpen = onOpenQueue,
+                        onRetryItem = onRetryItem
                     )
                     DockedBarSlot.CONFIRM_CARD -> confirmState?.let { confirm ->
                         BatchDownloadConfirmCard(
@@ -1623,7 +1666,9 @@ internal fun DockedBottomBarsHost(
                             onSelectFormatPreference = onSelectFormatPreference,
                             onDismiss = onDismissConfirm,
                             onConfirm = onConfirm,
-                            modifier = Modifier.fillMaxWidth()
+                            // Reserve measured queue and snackbar space before sizing the
+                            // scrollable confirmation body, without filling unused space.
+                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false)
                         )
                     }
                     DockedBarSlot.SNACKBAR -> SnackbarHost(
@@ -1634,9 +1679,10 @@ internal fun DockedBottomBarsHost(
                     ) { data ->
                         Snackbar(
                             snackbarData = data,
-                            shape = RoundedCornerShape(10.dp),
-                            containerColor = colors.onBackground,
-                            contentColor = colors.background,
+                            shape = RectangleShape,
+                            containerColor = colors.inverseSurface,
+                            contentColor = colors.inverseOnSurface,
+                            actionColor = colors.inversePrimary,
                             modifier = Modifier.testTag("docked_snackbar")
                         )
                     }
@@ -1792,10 +1838,10 @@ internal fun PdfSwitchDownloadOverlay(
 
     Surface(
         modifier = modifier.widthIn(max = 360.dp),
-        shape = RoundedCornerShape(12.dp),
+        shape = RectangleShape,
         color = palette.glassSurface,
         border = BorderStroke(1.dp, palette.border),
-        shadowElevation = 3.dp
+        shadowElevation = 0.dp
     ) {
         Column(
             modifier = Modifier
@@ -1832,7 +1878,7 @@ internal fun PdfSwitchDownloadOverlay(
                         // 48dp, not 36dp: the floating overlay is the only cancel affordance while
                         // a switch is downloading, and it must meet the touch-target minimum.
                         .size(48.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(2.dp))
                         .clickable(role = Role.Button, onClick = onCancel),
                     contentAlignment = Alignment.Center
                 ) {
@@ -1853,8 +1899,7 @@ internal fun PdfSwitchDownloadOverlay(
                     progress = { progress },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp)),
+                        .height(3.dp),
                     color = palette.accent,
                     trackColor = palette.capsuleTrack
                 )
@@ -1862,8 +1907,7 @@ internal fun PdfSwitchDownloadOverlay(
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp)),
+                        .height(3.dp),
                     color = palette.accent,
                     trackColor = palette.capsuleTrack
                 )

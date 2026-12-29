@@ -29,7 +29,9 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -395,9 +397,12 @@ class ListAccessibilityUiTest {
 
         val title = englishText(R.string.sidebar_ui_copy_empty_recent_title)
         val subtitle = englishText(R.string.sidebar_ui_copy_empty_recent_subtitle)
+        // In short windows the masthead can scroll independently. Measure the scroller
+        // containing the empty-state title, retaining both required accessibility actions.
         val scrollMatcher =
             SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) and
-                SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy)
+                SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy) and
+                hasAnyDescendant(hasText(title))
 
         fun scrollMaxValue(): Float =
             composeRule

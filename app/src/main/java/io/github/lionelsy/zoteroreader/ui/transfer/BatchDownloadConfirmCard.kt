@@ -1,9 +1,11 @@
 package io.github.lionelsy.zoteroreader.ui.transfer
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,36 +13,45 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import io.github.lionelsy.zoteroreader.ui.theme.tabular
 
 /**
  * Shared bottom confirmation card for list multi-select and collection prefetch. Policy pills
@@ -71,20 +82,22 @@ fun BatchDownloadConfirmCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("batch_confirm_card"),
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 0.dp, bottomEnd = 0.dp),
-        color = colors.surface,
+        shape = RectangleShape,
+        color = colors.background,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            HorizontalDivider(
-                thickness = DockedBottomBarPolicy.TOP_DIVIDER_DP.dp,
-                color = extended.hairlineDivider
-            )
+            TransferDockRule()
+            // Reserve the action row first. A scope change increments requestId, so the scroll
+            // position must belong to this visible card, not to an individual estimate.
+            val planScroll = rememberScrollState()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp)
+                    .weight(1f, fill = false)
+                    .verticalScroll(planScroll)
+                    .padding(horizontal = GazetteMetrics.margin, vertical = 10.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -93,17 +106,14 @@ fun BatchDownloadConfirmCard(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = stringResource(R.string.batch_confirm_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            style = GazetteType.confirmTitle,
                             color = colors.onSurface,
                             modifier = Modifier.semantics { heading() }
                         )
                         Text(
                             text = state.sourceLabel,
                             style = MaterialTheme.typography.labelMedium,
-                            color = colors.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
+                            color = colors.onSurfaceVariant
                         )
                     }
                     IconButton(
@@ -137,7 +147,7 @@ fun BatchDownloadConfirmCard(
                         plan.papersToDownload,
                         plan.filesToDownload
                     ),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.tabular(),
                     color = colors.onSurface
                 )
 
@@ -185,25 +195,35 @@ fun BatchDownloadConfirmCard(
                 }
                 Text(
                     text = budgetText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant
+                    style = GazetteType.count,
+                    color = colors.primary
                 )
 
                 if (plan.exceedsCacheLimit) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RectangleShape,
                         color = colors.errorContainer
                     ) {
-                        Text(
-                            text = stringResource(
-                                R.string.batch_confirm_budget_exceeded,
-                                formatBytes(plan.availableCacheBytes)
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onErrorContainer,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = colors.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.batch_confirm_budget_exceeded,
+                                    formatBytes(plan.availableCacheBytes)
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onErrorContainer
+                            )
+                        }
                     }
                 }
 
@@ -306,31 +326,49 @@ fun BatchDownloadConfirmCard(
                         )
                     }
                 }
-
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
+            }
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = GazetteMetrics.margin),
+                thickness = GazetteMetrics.hairline,
+                color = extended.hairlineDivider
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = GazetteMetrics.margin, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    border = BorderStroke(1.dp, colors.onSurface),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.onSurface),
+                    shape = RoundedCornerShape(1.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = GazetteMetrics.touch)
+                        .testTag("batch_confirm_cancel")
                 ) {
-                    TextButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("batch_confirm_cancel")
-                    ) {
-                        Text(stringResource(R.string.batch_confirm_action_cancel))
-                    }
-                    Spacer(modifier = Modifier.size(4.dp))
-                    Button(
-                        onClick = onConfirm,
-                        enabled = confirmEnabled && state.canStart,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("batch_confirm_start")
-                    ) {
-                        Text(stringResource(R.string.batch_confirm_action_start))
-                    }
+                    Text(stringResource(R.string.batch_confirm_action_cancel), textAlign = TextAlign.Center)
+                }
+                Button(
+                    onClick = onConfirm,
+                    enabled = confirmEnabled && state.canStart,
+                    shape = RoundedCornerShape(1.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.onSurface,
+                        contentColor = colors.background,
+                        disabledContainerColor = colors.surfaceVariant,
+                        disabledContentColor = colors.onSurfaceVariant
+                    ),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(1.6f)
+                        .heightIn(min = GazetteMetrics.touch)
+                        .testTag("batch_confirm_start")
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(stringResource(R.string.batch_confirm_action_start), textAlign = TextAlign.Center)
                 }
             }
         }
@@ -347,18 +385,20 @@ private fun ScopePill(
     val colors = MaterialTheme.colorScheme
     Surface(
         modifier = Modifier
-            .heightIn(min = 48.dp)
+            .widthIn(min = GazetteMetrics.touch)
+            .heightIn(min = GazetteMetrics.touch)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .then(if (tag != null) Modifier.testTag(tag) else Modifier),
-        shape = CircleShape,
+        shape = RoundedCornerShape(GazetteMetrics.chipRadius),
+        border = BorderStroke(1.dp, if (selected) colors.primary else colors.outline),
         color = if (selected) colors.primaryContainer else colors.surfaceVariant
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+            color = if (selected) colors.primary else colors.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)
         )
     }
 }

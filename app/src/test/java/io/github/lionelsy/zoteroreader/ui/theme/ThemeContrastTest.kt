@@ -13,7 +13,7 @@ import org.junit.Test
  *
  * The test reads the same Material color schemes and extended color tokens the app paints, so a
  * palette or mapping change cannot silently drop body text below AA or controls below non-text
- * contrast. High-contrast tokens are opt-in and intentionally outside this contract.
+ * contrast. The same floors also apply when high-contrast colors are requested.
  */
 class ThemeContrastTest {
 
@@ -31,7 +31,17 @@ class ThemeContrastTest {
 
     private fun themes(): List<ThemeUnderTest> = listOf(
         ThemeUnderTest("light", EditorialLightColorScheme, LightStudyExtendedColors),
-        ThemeUnderTest("dark", EditorialDarkColorScheme, DarkStudyExtendedColors)
+        ThemeUnderTest("dark", EditorialDarkColorScheme, DarkStudyExtendedColors),
+        ThemeUnderTest(
+            "light high contrast",
+            EditorialLightColorScheme.forContrast(highContrast = true, dark = false),
+            LightHighContrastStudyExtendedColors
+        ),
+        ThemeUnderTest(
+            "dark high contrast",
+            EditorialDarkColorScheme.forContrast(highContrast = true, dark = true),
+            DarkHighContrastStudyExtendedColors
+        )
     )
 
     private fun surfaces(scheme: ColorScheme): List<Pair<String, Int>> = listOf(
@@ -256,7 +266,7 @@ class ThemeContrastTest {
                     extended.queuedBadgeBg.toArgb()
                 ),
                 ContrastPair("onPrimaryContainer/primaryContainer", scheme.onPrimaryContainer.toArgb(), scheme.primaryContainer.toArgb()),
-                // The continue-reading card: its label and meta line sit on the primary container.
+                // The open paper and selected entries place metadata on the primary container.
                 ContrastPair("primary/primaryContainer", scheme.primary.toArgb(), scheme.primaryContainer.toArgb()),
                 ContrastPair("onSurfaceVariant/primaryContainer", scheme.onSurfaceVariant.toArgb(), scheme.primaryContainer.toArgb()),
                 ContrastPair(
@@ -288,7 +298,7 @@ class ThemeContrastTest {
     }
 
     /**
-     * The "B+" rule the maintainer approved: status chips carry a neutral text colour; the hue
+     * Status chips carry a neutral text colour. The hue
      * lives only in the chip background and the icon. A tinted chip text would read as noise in a
      * list and sits closest to the contrast floor of the whole palette.
      */
@@ -303,10 +313,10 @@ class ThemeContrastTest {
         }
         assertEquals("light offline chip text is the neutral secondary text", Color(0xFF4A3F36), light.cachedBadgeText)
         assertEquals("light queued chip text is the neutral secondary text", Color(0xFF4A3F36), light.queuedBadgeText)
-        assertEquals("light translated chip text is the neutral primary text", PaperOnSurface, light.bilingualBadgeText)
+        assertEquals("light translated chip text is the neutral primary text", Color(0xFF2F2721), light.bilingualBadgeText)
         assertEquals("dark offline chip text is the neutral secondary text", Color(0xFFD9CCC0), dark.cachedBadgeText)
         assertEquals("dark queued chip text is the neutral secondary text", Color(0xFFD9CCC0), dark.queuedBadgeText)
-        assertEquals("dark translated chip text is the neutral primary text", CocoaOnSurface, dark.bilingualBadgeText)
+        assertEquals("dark translated chip text is the neutral primary text", Color(0xFFF3EADF), dark.bilingualBadgeText)
         // The hue is on the icon and the chip, never on the text.
         assertEquals(SageLight, light.cachedBadgeIcon)
         assertEquals(HoneyLight, light.bilingualBadgeIcon)
