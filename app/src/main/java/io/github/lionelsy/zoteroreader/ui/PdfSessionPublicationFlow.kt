@@ -89,3 +89,14 @@ internal suspend fun commitSwitchedSessionAfterVerify(
     writeSession(confirmedSession, refreshedAlternates)
     return PdfSwitchCommitOutcome.Committed
 }
+
+/** Runs an open-publication attempt and triggers the cache/offline refresh exactly once for every
+ * published session: Verified runs [onVerified] then [refreshCache]; Unverified runs only
+ * [refreshCache]; Abandoned runs neither. Returns whether a session was published. */
+internal suspend fun publishOpenedPdfOutcome(
+    publish: suspend () -> PdfOpenPublishOutcome, onVerified: () -> Unit, refreshCache: () -> Unit
+): Boolean = when (publish()) {
+    PdfOpenPublishOutcome.Abandoned -> false
+    PdfOpenPublishOutcome.Unverified -> { refreshCache(); true }
+    PdfOpenPublishOutcome.Verified -> { onVerified(); refreshCache(); true }
+}

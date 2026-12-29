@@ -353,4 +353,34 @@ class PdfOpenVerificationFlowTest {
         assertTrue(defaulted.openVerified)
         assertEquals(0L, defaulted.sessionGeneration)
     }
+
+    @Test
+    fun publishOutcomeRefreshesCacheOnceForPublishedSessionsAndNeverWhenAbandoned() = runTest {
+        val verifiedEvents = mutableListOf<String>()
+        val verified = publishOpenedPdfOutcome(
+            publish = { PdfOpenPublishOutcome.Verified },
+            onVerified = { verifiedEvents += "verified" },
+            refreshCache = { verifiedEvents += "refresh" }
+        )
+        assertTrue(verified)
+        assertEquals(listOf("verified", "refresh"), verifiedEvents)
+
+        val unverifiedEvents = mutableListOf<String>()
+        val unverified = publishOpenedPdfOutcome(
+            publish = { PdfOpenPublishOutcome.Unverified },
+            onVerified = { unverifiedEvents += "verified" },
+            refreshCache = { unverifiedEvents += "refresh" }
+        )
+        assertTrue(unverified)
+        assertEquals(listOf("refresh"), unverifiedEvents)
+
+        val abandonedEvents = mutableListOf<String>()
+        val abandoned = publishOpenedPdfOutcome(
+            publish = { PdfOpenPublishOutcome.Abandoned },
+            onVerified = { abandonedEvents += "verified" },
+            refreshCache = { abandonedEvents += "refresh" }
+        )
+        assertFalse(abandoned)
+        assertEquals(emptyList<String>(), abandonedEvents)
+    }
 }

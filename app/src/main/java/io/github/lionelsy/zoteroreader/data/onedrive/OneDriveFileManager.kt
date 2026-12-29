@@ -725,16 +725,30 @@ interface OrphanPartSweeper {
     suspend fun sweepOrphanPartFiles(): Int
 }
 
-/**
- * Keeps [OneDriveFileService.downloadStates] honest after a file disappears or a cache operation
- * removes it: a `Cached` entry may only survive while its file is still a readable regular file.
- */
+/** Keeps [OneDriveFileService.downloadStates] honest after a file disappears or a cache operation
+ * removes it: a `Cached` entry may only survive while its file is still a readable regular file. */
 interface DownloadStateSynchronizer {
     /** Drops `Cached` states for [attachmentKeys] whose file no longer exists/reads. */
     fun invalidateCachedStates(attachmentKeys: Collection<String>)
-
     /** Re-probes every `Cached` state and drops the ones whose file is gone/unreadable. */
     fun dropUnreadableCachedStates()
+    /** Drops exactly the `Cached` states the latest offline-truth scan found unreadable, without
+     * probing again; a newer `Cached` for the same key survives. Default falls back to re-probe. */
+    fun dropCachedStates(unreadableStates: Collection<DownloadState.Cached>) {
+        if (unreadableStates.isNotEmpty()) dropUnreadableCachedStates()
+    }
+}
+/** Pure state-map update for [DownloadStateSynchronizer.dropCachedStates]: removes exactly the
+ * [DownloadState.Cached] instances found unreadable; a newer `Cached` for the same key (different
+ * file or size) is not equal to any probed state and stays. */
+internal fun dropCachedStatesFrom(
+    current: Map<String, DownloadState>, unreadableStates: Collection<DownloadState.Cached>
+): Map<String, DownloadState> {
+    if (unreadableStates.isEmpty()) return current
+    val unreadable = unreadableStates.toSet()
+    val staleKeys = current.filter { (_, state) -> state is DownloadState.Cached && state in unreadable }.keys
+    if (staleKeys.isEmpty()) return current
+    return current - staleKeys
 }
 
 /** Small LRU size for [Md5VerificationMemo]; a performance aid, never the source of truth. */
@@ -2927,6 +2941,12 @@ class OneDriveFileManager internal constructor(
         if (stale.isNotEmpty()) {
             _downloadStates.update { current -> current - stale }
         }
+    }
+
+    /** Applies an offline-truth scan result without re-probing files. */
+    override fun dropCachedStates(unreadableStates: Collection<DownloadState.Cached>) {
+        if (unreadableStates.isEmpty()) return
+        _downloadStates.update { current -> dropCachedStatesFrom(current, unreadableStates) }
     }
 
     /**

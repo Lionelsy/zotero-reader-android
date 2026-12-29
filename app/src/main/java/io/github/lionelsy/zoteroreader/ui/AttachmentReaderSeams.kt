@@ -143,29 +143,22 @@ internal data class OfflineTruthKeys(
     val itemKeys: Set<String>
 )
 
+/** Compatibility overload over [scanOfflineTruth]: keeps the per-key callback signature for the
+ * existing caller/test, but applies the single-pass rules (known row parents are reused; the
+ * callback only runs for missing keys, in first-seen chunk order). */
 internal suspend fun offlineTruthKeySets(
-    rows: List<AttachmentEntity>,
-    cachedStates: List<DownloadState.Cached>,
-    rowReadable: (AttachmentEntity) -> Boolean,
-    cachedFileReadable: (DownloadState.Cached) -> Boolean,
+    rows: List<AttachmentEntity>, cachedStates: List<DownloadState.Cached>,
+    rowReadable: (AttachmentEntity) -> Boolean, cachedFileReadable: (DownloadState.Cached) -> Boolean,
     parentItemKeyFor: suspend (String) -> String?
-): OfflineTruthKeys {
-    val readableRows = rows.filter(rowReadable)
-    val readableStates = cachedStates.filter(cachedFileReadable)
-    val attachments = HashSet<String>()
-    readableRows.mapTo(attachments) { it.key }
-    readableStates.mapTo(attachments) { it.attachmentKey }
-    val items = HashSet<String>()
-    readableRows.forEach { row -> row.parentItemKey?.let(items::add) }
-    for (state in readableStates) {
-        val parent = parentItemKeyFor(state.attachmentKey)
-        if (parent != null) items.add(parent)
+): OfflineTruthKeys = scanOfflineTruth(
+    rows = rows, cachedStates = cachedStates,
+    rowReadable = rowReadable, cachedFileReadable = cachedFileReadable,
+    loadParentItemKeys = { keys ->
+        val parents = HashMap<String, String?>(keys.size * 2)
+        for (key in keys) parents[key] = parentItemKeyFor(key)
+        parents
     }
-    return OfflineTruthKeys(
-        attachmentKeys = attachments,
-        itemKeys = items
-    )
-}
+).keys
 
 /**
  * Reports a finished prefetch run: a successful report is summarized into the snackbar and

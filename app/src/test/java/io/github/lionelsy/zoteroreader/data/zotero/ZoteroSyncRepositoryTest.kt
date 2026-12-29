@@ -6503,6 +6503,21 @@ class ZoteroSyncRepositoryTest {
         override suspend fun getItemCoreDetails(itemKey: String): ItemCoreDetails? =
             buildItemCoreDetails(itemKey)
 
+        override fun observeContinueReadingTargetLive(
+            itemKey: String,
+            attachmentKey: String
+        ): Flow<Boolean> {
+            val item = items[itemKey]
+            val attachment = attachments[attachmentKey]
+            return flowOf(
+                item != null && !item.deleted && !item.isTrashed &&
+                    attachment != null &&
+                    attachment.parentItemKey == itemKey &&
+                    !attachment.isDeleted &&
+                    attachment.isPdf()
+            )
+        }
+
         override suspend fun getNoteMetaWithLengths(noteKey: String): NoteMetaWithLengths? {
             val note = notes[noteKey] ?: return null
             return NoteMetaWithLengths(

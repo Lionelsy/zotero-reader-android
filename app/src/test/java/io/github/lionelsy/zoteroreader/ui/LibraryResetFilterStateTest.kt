@@ -160,7 +160,6 @@ class LibraryResetFilterStateTest {
             showAutoTags = flowOf(false),
             tagSource = { flowOf(tags) },
             filterQuery = pointers.tagFilterQuery,
-            syncRunning = flowOf(false),
             onError = { _, _ -> },
             dispatcher = UnconfinedTestDispatcher(scheduler)
         ).first().map { it.tag }

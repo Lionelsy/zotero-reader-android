@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
@@ -35,14 +36,47 @@ import kotlinx.coroutines.flow.map
 internal fun <T> Flow<T>.coalesceDuringSync(running: Flow<Boolean>): Flow<T> =
     distinctUntilChanged().sampleWhileRunning(running)
 
-/** Sidebar badges projected from one SQL snapshot, coalesced during sync bursts. */
+/**
+ * Production seam for DAO-backed snapshot projections: waits until the deferred runtime fills
+ * the DAO slot (`Flow<D?>`; null = "not bound yet"), switches to [block] on a DAO change, and
+ * applies [coalesceDuringSync] *inside* the switch lambda right on top of the Room flow.
+ * `flatMapLatest` buffers through an internal channel, so coalescing outside it only paces the UI
+ * while Room keeps querying; inside the lambda the sample delay suspends collection of the Room
+ * flow itself, so its query coroutine parks on the rendezvous send and invalidations collapse.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun <D : Any, T> Flow<D?>.daoProjectionFlow(
+    syncRunning: Flow<Boolean>,
+    block: (D) -> Flow<T>
+): Flow<T> = filterNotNull().flatMapLatest { d ->
+    block(d).coalesceDuringSync(syncRunning)
+}
+/** Coalesced DAO sources handed to [noteSummariesForQueryFlow]. */
+internal class NoteSummarySources(
+    val allNotes: () -> Flow<List<NoteSummaryRow>>,
+    val searchNotes: (String) -> Flow<List<NoteSummaryRow>>
+)
+/**
+ * Per-source sync coalescing for the notes-list query: each DAO source is wrapped individually
+ * before the multi-token `combine` inside [noteSummariesForQueryFlow], so the sample delay
+ * backpressures every token's Room flow; coalescing only the combined output would let `combine`
+ * drain all token queries eagerly.
+ */
+internal fun coalescedNoteSources(
+    allNotes: () -> Flow<List<NoteSummaryRow>>,
+    searchNotes: (String) -> Flow<List<NoteSummaryRow>>,
+    syncRunning: Flow<Boolean>
+): NoteSummarySources = NoteSummarySources(
+    allNotes = { allNotes().coalesceDuringSync(syncRunning) },
+    searchNotes = { pattern -> searchNotes(pattern).coalesceDuringSync(syncRunning) }
+)
+
+/** Sidebar badges projected from one SQL snapshot; the caller coalesces the DAO source. */
 internal fun projectSidebarCounts(
     source: Flow<SidebarCountsRow>,
-    syncRunning: Flow<Boolean>,
     onError: (String, Throwable) -> Unit,
     dispatcher: CoroutineDispatcher = Dispatchers.Default
 ): Flow<SidebarCounts> = source
-    .coalesceDuringSync(syncRunning)
     .map { row ->
         SidebarCounts(
             allItems = row.allItems,
@@ -59,27 +93,24 @@ internal fun projectSidebarCounts(
     }
 
 /**
- * Collection tree from live memberships and direct counts. Both DAO sources are coalesced during
- * sync bursts, and each source failure falls back to empty instead of cancelling the tree.
+ * Collection tree from live memberships and direct counts. Callers hand in each DAO source
+ * already coalesced at the DAO branch; each source failure falls back to empty.
  */
 internal fun projectCollectionTree(
     collectionsSource: Flow<List<CollectionWithCount>>,
     membershipsSource: Flow<List<CollectionItemMembership>>,
     collapsed: Flow<Set<String>>,
     pinned: Flow<Set<String>>,
-    syncRunning: Flow<Boolean>,
     onExpanded: (Set<String>) -> Unit,
     onError: (String, Throwable) -> Unit,
     dispatcher: CoroutineDispatcher = Dispatchers.Default
 ): Flow<List<CollectionTreeNode>> = combine(
     collectionsSource
-        .coalesceDuringSync(syncRunning)
         .catch { e ->
             onError("flow_collections", e)
             emit(emptyList())
         },
     membershipsSource
-        .coalesceDuringSync(syncRunning)
         .catch { e ->
             onError("flow_collection_memberships", e)
             emit(emptyList())
@@ -103,21 +134,19 @@ internal fun projectCollectionTree(
 
 /**
  * Sidebar tags: manual takes precedence over automatic on duplicate names, the aggregate source is
- * coalesced during sync bursts only (the filter box reacts immediately), and a source failure
- * falls back to an empty tag list.
+ * coalesced by the caller at the DAO branch only (the filter box reacts immediately), and a
+ * source failure falls back to an empty tag list.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal fun projectVisibleTags(
     showAutoTags: Flow<Boolean>,
     tagSource: (Boolean) -> Flow<List<TagWithCount>>,
     filterQuery: Flow<String>,
-    syncRunning: Flow<Boolean>,
     onError: (String, Throwable) -> Unit,
     dispatcher: CoroutineDispatcher = Dispatchers.Default
 ): Flow<List<TagWithCount>> = combine(
     showAutoTags.distinctUntilChanged().flatMapLatest { includeAuto ->
         tagSource(includeAuto)
-            .coalesceDuringSync(syncRunning)
             .catch { e ->
                 onError("flow_tags", e)
                 emit(emptyList())
@@ -151,14 +180,12 @@ internal fun projectVisibleTags(
         emit(emptyList())
     }
 
-/** Per-item note/tag metadata projected from one query, coalesced during sync bursts. */
+/** Per-item note/tag metadata projected from one query; the caller coalesces the DAO source. */
 internal fun projectItemListMeta(
     source: Flow<List<ItemListMetaRow>>,
-    syncRunning: Flow<Boolean>,
     onError: (String, Throwable) -> Unit,
     dispatcher: CoroutineDispatcher = Dispatchers.Default
 ): Flow<List<ItemListMetaRow>> = source
-    .coalesceDuringSync(syncRunning)
     .flowOn(dispatcher)
     .catch { e ->
         onError("flow_list_item_meta", e)
@@ -168,13 +195,12 @@ internal fun projectItemListMeta(
 /**
  * Notes-list projection keyed by the filter/search it was loaded for. A key change resets the
  * loaded gate through [ListLoadResetTracker]; a non-notes view yields an empty list for its key;
- * note summaries are coalesced during sync bursts.
+ * the note-summary source is coalesced by the caller at the DAO branch.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal fun projectDisplayedNotes(
     navigationFilter: Flow<NavigationFilter>,
     debouncedQuery: Flow<String>,
-    syncRunning: Flow<Boolean>,
     noteSummaries: (String) -> Flow<List<NoteSummaryRow>>,
     resetTracker: ListLoadResetTracker<ListQueryKey>,
     onReset: () -> Unit,
@@ -191,7 +217,6 @@ internal fun projectDisplayedNotes(
             flowOf(displayedNotesFor(key, emptyList()))
         } else {
             noteSummaries(key.query)
-                .coalesceDuringSync(syncRunning)
                 .map { rows -> displayedNotesFor(key, rows) }
         }
     }
