@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -62,7 +63,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
@@ -185,14 +185,15 @@ fun LibrarySidebar(
 
         GazetteMastheadRule()
 
-        // The keyboard can leave less than one tag row below a pinned section. Use the
-        // actual list height (after header/footer and insets), never the device height.
+        // The keyboard can leave less than one tag row below a pinned section. Measure the
+        // actual list container height with BoxWithConstraints rather than reading
+        // `listState.layoutInfo` inside `LazyColumn { ... }`: reading `layoutInfo` (which uses
+        // `neverEqualPolicy()`) inside the lazy content lambda causes `LazyListItemProvider`'s
+        // internal `derivedStateOf` to recreate `LazyListIntervalContent` on every measure pass
+        // in an infinite 60fps recomposition loop.
         // All sections must switch together: if the tags stop sticking alone, the
         // collections heading remains pinned even after the last collection scrolls away.
-        val pinThreshold = with(LocalDensity.current) { (296.dp * fontScale.coerceAtLeast(1f)).roundToPx() }
-        val pinSections by remember(listState, pinThreshold) {
-            derivedStateOf { listState.layoutInfo.viewportSize.height >= pinThreshold }
-        }
+        val pinThresholdDp = 296.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         // Keep the section label and its field in the same lazy item. When the IME
         // shrinks the pane, unpin them together without recreating the editor.
         val tagSearch = remember {
@@ -204,18 +205,22 @@ fun LibrarySidebar(
                 )
             }
         }
-        LazyColumn(
-            state = listState,
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(
-                start = GazetteMetrics.margin,
-                top = 12.dp,
-                end = GazetteMetrics.margin,
-                bottom = 24.dp
-            )
+                .fillMaxWidth()
         ) {
+            val pinSections = maxHeight >= pinThresholdDp
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = GazetteMetrics.margin,
+                    top = 12.dp,
+                    end = GazetteMetrics.margin,
+                    bottom = 24.dp
+                )
+            ) {
             // Quick Views
             sidebarSection(pinSections, key = "static_section_views") {
                 StickySectionHeader {
@@ -379,6 +384,7 @@ fun LibrarySidebar(
                         onClick = { onSelectFilter(NavigationFilter.Tag(tagItem.tag)) }
                     )
                 }
+            }
             }
         }
 

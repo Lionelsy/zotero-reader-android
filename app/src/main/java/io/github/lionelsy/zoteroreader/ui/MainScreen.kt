@@ -1551,13 +1551,15 @@ fun MainScreen(
             // Capture the epoch that is actually on screen. A stale tap must not retry a
             // transfer from a subsequent account or maintenance generation.
             val displayedEpoch = transferQueue.maintenanceEpoch
-            // Use the actual viewport below search/sync. Content padding changes the scroll
-            // range, never the viewport, so this cannot feed back into the dock measurement.
-            val visibleList = if (activeFilter is NavigationFilter.AllNotes) noteListState else itemListState
-            val viewportPx by remember(visibleList) {
-                derivedStateOf { visibleList.layoutInfo.viewportSize.height }
-            }
+            // Use the actual viewport below search/sync only when a dock bar is active.
+            // Content padding changes the scroll range, never the viewport, so this cannot
+            // feed back into the dock measurement, and staying unsubscribed when idle avoids
+            // observing layoutInfo on every list measure.
             val dockLimit = if (batchConfirmState != null || DockedBottomBarPolicy.queueBarVisible(transferQueue)) {
+                val visibleList = if (activeFilter is NavigationFilter.AllNotes) noteListState else itemListState
+                val viewportPx by remember(visibleList) {
+                    derivedStateOf { visibleList.layoutInfo.viewportSize.height }
+                }
                 DockedBottomBarPolicy.stackMaxHeightDp(viewportPx, density.density)
             } else null
             DockedBottomBarsHost(
