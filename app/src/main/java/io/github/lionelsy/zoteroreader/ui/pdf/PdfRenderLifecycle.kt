@@ -137,7 +137,8 @@ internal class PdfNearbyProbeStart private constructor(val pageIndex: Int) {
             isTwoPageSpread: Boolean,
             zoomScale: Float = 1f,
             zoomOffsetY: Float = 0f,
-            anchorPageIndex: Int = -1
+            anchorPageIndex: Int = -1,
+            programmaticAnchorPageIndex: Int = -1
         ): PdfNearbyProbeStart {
             val centeredRowIndex = resolveCenteredRowIndex(
                 firstVisibleItemIndex = firstVisibleItemIndex,
@@ -150,7 +151,8 @@ internal class PdfNearbyProbeStart private constructor(val pageIndex: Int) {
                     centeredRowIndex = centeredRowIndex,
                     pageCount = pageCount,
                     isTwoPageSpread = isTwoPageSpread,
-                    anchorPageIndex = anchorPageIndex
+                    anchorPageIndex = anchorPageIndex,
+                    programmaticAnchorPageIndex = programmaticAnchorPageIndex
                 )
             )
         }
@@ -423,6 +425,44 @@ internal fun resolveCenteredRowIndex(
 }
 
 /**
+ * Pixel delta to pass to `scrollBy` so the row of [targetRowIndex] is centred on the effective
+ * visible center (`layoutCenterY - zoomOffsetY / zoomScale`). Rows that already cover that
+ * center, tall rows, missing or zero-height rows and degenerate viewports return 0, matching
+ * [resolveCenteredRowIndex]'s center mapping.
+ */
+internal fun resolveProgrammaticCenterScrollDelta(
+    targetRowIndex: Int,
+    layoutInfo: LazyListLayoutInfo,
+    zoomScale: Float = 1f,
+    zoomOffsetY: Float = 0f
+): Float {
+    val row = layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetRowIndex } ?: return 0f
+    if (row.size <= 0) return 0f
+    val viewportStart = layoutInfo.viewportStartOffset.toFloat()
+    val viewportEnd = layoutInfo.viewportEndOffset.toFloat()
+    if (viewportEnd <= viewportStart) return 0f
+    val layoutCenterY = (viewportStart + viewportEnd) / 2f
+    val safeScale = if (zoomScale.isFinite() && zoomScale > 0f) zoomScale else 1f
+    val safeOffsetY = if (zoomOffsetY.isFinite()) zoomOffsetY else 0f
+    val visibleCenterY = layoutCenterY - safeOffsetY / safeScale
+    val rowStart = row.offset.toFloat()
+    val rowEnd = rowStart + row.size.toFloat()
+    if (visibleCenterY >= rowStart && visibleCenterY < rowEnd) return 0f
+    val delta = (rowStart + row.size / 2f) - visibleCenterY
+    return if (delta.isFinite()) delta else 0f
+}
+
+/**
+ * True when [current] is a different layout instance than [before] and already contains
+ * [targetRowIndex]; the pre-scroll layout instance is stale even when it already lists the row.
+ */
+internal fun isProgrammaticLayoutRefreshed(
+    before: LazyListLayoutInfo?,
+    current: LazyListLayoutInfo,
+    targetRowIndex: Int
+): Boolean = current !== before && current.visibleItemsInfo.any { it.index == targetRowIndex }
+
+/**
  * Maps the row covering the viewport center to the 0-based page index. In two-page spread mode
  * each row holds two pages, and the result is clamped to the document.
  *
@@ -431,16 +471,28 @@ internal fun resolveCenteredRowIndex(
  * original page instead of degrading to the left page. Leaving the row reports that row's left
  * page, while the anchor itself stays put, so scrolling back to the anchored row reports the
  * original page again. The default `-1` means no anchor and matches the left-page behaviour.
+ *
+ * [programmaticAnchorPageIndex] is the currently active programmatic target page; while it lies
+ * inside the document it wins over the centred row. On short single pages
+ * `anchorPageIndex <= centeredRowIndex` keeps the target page through a top-aligned landing (an
+ * anchor before or above the centred row is not pulled back, preserving `anchor=7, centered=3 → 3`).
  */
 internal fun resolveCurrentPageIndex(
     centeredRowIndex: Int,
     pageCount: Int,
     isTwoPageSpread: Boolean,
-    anchorPageIndex: Int = -1
+    anchorPageIndex: Int = -1,
+    programmaticAnchorPageIndex: Int = -1
 ): Int {
     if (pageCount <= 0) return 0
     val lastPage = (pageCount - 1).coerceAtLeast(0)
-    if (!isTwoPageSpread) return centeredRowIndex.coerceIn(0, lastPage)
+    if (programmaticAnchorPageIndex in 0..lastPage) return programmaticAnchorPageIndex
+    if (!isTwoPageSpread) {
+        if (anchorPageIndex in 0..lastPage && anchorPageIndex <= centeredRowIndex) {
+            return anchorPageIndex
+        }
+        return centeredRowIndex.coerceIn(0, lastPage)
+    }
     val rawLeftPage = centeredRowIndex * 2
     if (anchorPageIndex in rawLeftPage..(rawLeftPage + 1) && anchorPageIndex in 0..lastPage) {
         return anchorPageIndex
@@ -461,7 +513,8 @@ internal suspend fun probeNearbyMetricsForViewport(
     probeHandle: PdfMetricProbeHandle,
     zoomScale: Float = 1f,
     zoomOffsetY: Float = 0f,
-    anchorPageIndex: Int = -1
+    anchorPageIndex: Int = -1,
+    programmaticAnchorPageIndex: Int = -1
 ) {
     probeHandle.probeNearbyPageMetrics(
         PdfNearbyProbeStart.fromViewport(
@@ -471,7 +524,8 @@ internal suspend fun probeNearbyMetricsForViewport(
             isTwoPageSpread = isTwoPageSpread,
             zoomScale = zoomScale,
             zoomOffsetY = zoomOffsetY,
-            anchorPageIndex = anchorPageIndex
+            anchorPageIndex = anchorPageIndex,
+            programmaticAnchorPageIndex = programmaticAnchorPageIndex
         )
     )
 }
@@ -487,7 +541,8 @@ internal suspend fun probeNearbyMetricsForListState(
     probeHandle: PdfMetricProbeHandle,
     zoomScale: Float = 1f,
     zoomOffsetY: Float = 0f,
-    anchorPageIndex: Int = -1
+    anchorPageIndex: Int = -1,
+    programmaticAnchorPageIndex: Int = -1
 ) {
     probeNearbyMetricsForViewport(
         firstVisibleItemIndex = listState.firstVisibleItemIndex,
@@ -497,7 +552,8 @@ internal suspend fun probeNearbyMetricsForListState(
         probeHandle = probeHandle,
         zoomScale = zoomScale,
         zoomOffsetY = zoomOffsetY,
-        anchorPageIndex = anchorPageIndex
+        anchorPageIndex = anchorPageIndex,
+        programmaticAnchorPageIndex = programmaticAnchorPageIndex
     )
 }
 

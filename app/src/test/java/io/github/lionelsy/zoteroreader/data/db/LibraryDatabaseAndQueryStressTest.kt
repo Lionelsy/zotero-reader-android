@@ -1330,7 +1330,7 @@ class LibraryDatabaseAndQueryStressTest {
     // Guarded In-Memory LibraryDao (Enforces 999 SQL Variables & 2 MB CursorWindow)
     // -------------------------------------------------------------------------
 
-    internal class CursorWindowGuardedLibraryDao : LibraryDao() {
+    internal open class CursorWindowGuardedLibraryDao : LibraryDao() {
         val collections = LinkedHashMap<String, CollectionEntity>()
         val items = LinkedHashMap<String, ItemEntity>()
         val itemCollections = LinkedHashSet<ItemCollectionCrossRef>()
@@ -1579,7 +1579,7 @@ class LibraryDatabaseAndQueryStressTest {
         override fun observeItemListRowsByCollectionRecursive(rootCollectionKey: String): Flow<List<ItemListRow>> =
             flowOf(emptyList())
 
-        override fun observeItemListRowsByTag(tag: String): Flow<List<ItemListRow>> = flowOf(emptyList())
+        override fun observeItemListRowsByTag(tag: String, includeAutomatic: Boolean): Flow<List<ItemListRow>> = flowOf(emptyList())
 
         override fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemSearchListRow>> = flowOf(emptyList())
 

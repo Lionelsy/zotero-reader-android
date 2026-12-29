@@ -470,7 +470,8 @@ class QueryListWiringTest {
         )
 
         advanceTimeBy(1_000)
-        owner.stampOpenAndMarkAttachment("ITEM1", "ATT1")
+        owner.stampCacheAccess("ATT1")
+        owner.markItemReadOnOpen("ITEM1")
         assertEquals(
             "open stamps items.lastReadAt with isRead true and the attachment open with the same timestamp",
             listOf(Triple("ITEM1", true, 1_000L)),

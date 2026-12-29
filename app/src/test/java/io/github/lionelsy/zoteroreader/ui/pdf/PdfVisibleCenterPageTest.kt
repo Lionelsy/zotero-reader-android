@@ -595,4 +595,30 @@ class PdfVisibleCenterPageTest {
         }
         assertEquals(listOf(2, 0, 1, 3, 9, 8), handle.probedNearbyStartPages)
     }
+
+    @Test
+    fun healthShortPageLanding() {
+        val target = 4
+        val layout = layoutOf(List(4) { VisibleRow(target + it, it * 203, 191) }, -100, 700)
+        val row = resolveCenteredRowIndex(target, layout)
+        val result = resolveCurrentPageIndex(row, 25, false, target)
+        assertEquals("current page after top-aligned jump", target, result)
+    }
+
+    @Test
+    fun singlePageShortPageLandingAtCoverKeepsTheTargetPage() {
+        val layout = layoutOf(List(4) { VisibleRow(it, it * 203, 191) }, -100, 700)
+        val row = resolveCenteredRowIndex(0, layout)
+        assertEquals("viewport center lands on row 1", 1, row)
+        assertEquals(0, resolveCurrentPageIndex(row, 25, false, anchorPageIndex = 0))
+    }
+
+    @Test
+    fun singlePageShortPageLandingShiftsByMoreThanOneRowWhenTheViewportIsTall() {
+        val target = 4
+        val layout = layoutOf(List(5) { VisibleRow(target + it, it * 203, 191) }, -100, 1100)
+        val row = resolveCenteredRowIndex(target, layout)
+        assertEquals(6, row)
+        assertEquals(target, resolveCurrentPageIndex(row, 25, false, target))
+    }
 }

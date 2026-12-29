@@ -280,6 +280,10 @@
     <!-- NoteWebView: retry entry after the rich-text renderer falls back to plain text -->
     <string name="reader_note_web_view_retry_rich_text">Retry rich-text rendering</string>
 
+    <!-- NoteWebView: partial-preview notice and plain-text load-failure copy -->
+    <string name="reader_note_plain_text_partial_preview_notice">(This note is long. Showing only the beginning.)</string>
+    <string name="reader_note_plain_text_load_failed">(Plain-text content failed to load.)</string>
+
     <!-- ExternalPdfOpener: no email app is available for a mailto link -->
     <string name="reader_external_email_app_missing">No email app is available to open this link.</string>
 </resources>

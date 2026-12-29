@@ -196,6 +196,7 @@ class LastReadAtWriteCoalescerTest {
             )
 
             try {
+                coalescer.onOpened("ITEM1")
                 coalescer.onLeft("ITEM1")
                 runCurrent()
             } catch (escaped: Throwable) {

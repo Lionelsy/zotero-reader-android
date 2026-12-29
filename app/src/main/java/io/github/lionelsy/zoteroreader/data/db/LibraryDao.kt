@@ -361,20 +361,11 @@ abstract class LibraryDao {
     )
     abstract fun observeItemListRowsByCollectionRecursive(rootCollectionKey: String): Flow<List<ItemListRow>>
 
-    @Query(
-        """
-        SELECT i.`key`, i.itemType, i.title, i.creatorsSummary, i.date, i.year, i.publicationTitle,
-               i.dateAdded, i.dateModified, i.isRead, i.lastReadAt,
-               i.hasPdfAttachment, i.hasBilingualDualPdf, i.hasCachedPdf
-        FROM items i
-        WHERE i.`key` IN (
-            SELECT t.itemKey FROM item_tags t WHERE t.tag = :tag
-        )
-          AND i.deleted = 0 AND i.isTrashed = 0
-        ORDER BY i.dateAdded DESC
-        """
-    )
-    abstract fun observeItemListRowsByTag(tag: String): Flow<List<ItemListRow>>
+    @Query(ITEM_LIST_ROWS_BY_TAG_SQL)
+    abstract fun observeItemListRowsByTag(
+        tag: String,
+        includeAutomatic: Boolean = false
+    ): Flow<List<ItemListRow>>
 
     @Query(ITEM_LIST_FTS_SEARCH_SQL)
     abstract fun searchItemListRowsFts(ftsQuery: String): Flow<List<ItemSearchListRow>>
@@ -429,25 +420,10 @@ abstract class LibraryDao {
     @Query("SELECT * FROM items WHERE `key` = :itemKey AND deleted = 0 AND isTrashed = 0")
     abstract suspend fun getItemCoreDetails(itemKey: String): ItemCoreDetails?
 
-    @Query(
-        """
-        SELECT `key`,
-               parentItemKey,
-               title,
-               dateAdded,
-               dateModified,
-               version,
-               isDeleted,
-               LENGTH(htmlContent) AS htmlLength,
-               LENGTH(plainText) AS plainTextLength
-        FROM notes
-        WHERE `key` = :noteKey
-        LIMIT 1
-        """
-    )
+    @Query(NOTE_META_WITH_LENGTHS_SQL)
     abstract suspend fun getNoteMetaWithLengths(noteKey: String): NoteMetaWithLengths?
 
-    @Query("SELECT * FROM notes WHERE `key` = :noteKey LIMIT 1")
+    @Query(NOTE_BY_KEY_DIRECT_SQL)
     abstract suspend fun getNoteByKeyDirect(noteKey: String): NoteEntity?
 
     @Query("SELECT `key`, version FROM notes WHERE `key` IN (:keys)")
@@ -464,10 +440,10 @@ abstract class LibraryDao {
         return result
     }
 
-    @Query("SELECT SUBSTR(htmlContent, :offset, :length) FROM notes WHERE `key` = :noteKey LIMIT 1")
+    @Query(NOTE_HTML_CHUNK_SQL)
     abstract suspend fun getNoteHtmlChunk(noteKey: String, offset: Int, length: Int): String?
 
-    @Query("SELECT SUBSTR(plainText, :offset, :length) FROM notes WHERE `key` = :noteKey LIMIT 1")
+    @Query(NOTE_PLAIN_TEXT_CHUNK_SQL)
     abstract suspend fun getNotePlainTextChunk(noteKey: String, offset: Int, length: Int): String?
 
     /**
@@ -475,55 +451,30 @@ abstract class LibraryDao {
      *
      * Small notes (`htmlLength + plainTextLength <= 350_000`) use a single fast row read;
      * oversized notes (e.g. legacy >2 MB notes with embedded base64 images) are assembled
-     * chunk-by-chunk via SQLite `SUBSTR` within safe character caps.
+     * chunk-by-chunk via SQLite `SUBSTR` within safe character caps. Both chunk loops run inside
+     * one Room transaction, and [readNoteSnapshot] additionally re-reads the row metadata after
+     * the loops and retries a bounded number of times when any metadata field changed, so a
+     * concurrent sync can never produce a mixed-version or silently shortened body.
+     *
+     * Kept as a thin compatibility wrapper over [loadNoteSafelyOutcome].
      */
-    open suspend fun loadNoteSafely(noteKey: String, strings: AppStrings): NoteEntity? {
-        val meta = getNoteMetaWithLengths(noteKey) ?: return null
-        if (meta.htmlLength + meta.plainTextLength <= SAFE_DIRECT_NOTE_CHARS) {
-            return getNoteByKeyDirect(noteKey)
+    @Transaction
+    open suspend fun loadNoteSafely(noteKey: String, strings: AppStrings): NoteEntity? =
+        when (val result = loadNoteSafelyOutcome(noteKey, strings)) {
+            is NoteLoadResult.Loaded -> result.note
+            NoteLoadResult.MissingOrDeleted, NoteLoadResult.RetryExhausted -> null
         }
 
-        val htmlCap = minOf(meta.htmlLength, MAX_SAFE_NOTE_HTML_CHARS)
-        val htmlBuilder = StringBuilder(htmlCap + 128)
-        var offset = 1
-        while (offset <= htmlCap) {
-            val len = minOf(NOTE_SUBSTR_CHUNK_CHARS, htmlCap - offset + 1)
-            val piece = getNoteHtmlChunk(noteKey, offset, len).orEmpty()
-            if (piece.isEmpty()) break
-            htmlBuilder.append(piece)
-            // SQLite SUBSTR/LENGTH count Unicode code points, while Kotlin String.length counts
-            // UTF-16 units. Advance by the requested code-point count so astral characters in a
-            // chunk cannot make the next offset skip content.
-            offset += len
-        }
-        if (meta.htmlLength > MAX_SAFE_NOTE_HTML_CHARS) {
-            htmlBuilder.append(
-                strings[R.string.reader_note_truncated_notice_html]
-            )
-        }
-
-        val plainCap = minOf(meta.plainTextLength, MAX_SAFE_NOTE_PLAIN_CHARS)
-        val plainBuilder = StringBuilder(plainCap)
-        offset = 1
-        while (offset <= plainCap) {
-            val len = minOf(NOTE_SUBSTR_CHUNK_CHARS, plainCap - offset + 1)
-            val piece = getNotePlainTextChunk(noteKey, offset, len).orEmpty()
-            if (piece.isEmpty()) break
-            plainBuilder.append(piece)
-            // Same code-point vs UTF-16 offset rule as the HTML loop above.
-            offset += len
-        }
-
-        return NoteEntity(
-            key = meta.key,
-            parentItemKey = meta.parentItemKey,
-            title = meta.title,
-            htmlContent = htmlBuilder.toString(),
-            plainText = plainBuilder.toString(),
-            dateAdded = meta.dateAdded,
-            dateModified = meta.dateModified,
-            version = meta.version,
-            isDeleted = meta.isDeleted
+    @Transaction
+    open suspend fun loadNoteSafelyOutcome(noteKey: String, strings: AppStrings): NoteLoadResult {
+        return readNoteSnapshot(
+            noteKey = noteKey,
+            readMeta = { key -> getNoteMetaWithLengths(key) },
+            readDirect = { key -> getNoteByKeyDirect(key) },
+            readHtmlChunk = { key, offset, length -> getNoteHtmlChunk(key, offset, length) },
+            readPlainTextChunk = { key, offset, length -> getNotePlainTextChunk(key, offset, length) },
+            truncatedHtmlNotice = strings[R.string.reader_note_truncated_notice_html],
+            maxAttempts = NOTE_LOAD_MAX_ATTEMPTS
         )
     }
 
@@ -565,19 +516,7 @@ abstract class LibraryDao {
     @Query(ACTIVE_COLLECTION_ITEM_MEMBERSHIPS_SQL)
     abstract fun observeActiveCollectionItemMemberships(): Flow<List<CollectionItemMembership>>
 
-    @Query(
-        """
-        SELECT t.tag AS tag,
-               CASE WHEN MIN(t.isAutomatic) = 1 THEN 1 ELSE 0 END AS isAutomatic,
-               COUNT(DISTINCT t.itemKey) AS itemCount
-        FROM item_tags t
-        INNER JOIN items i ON t.itemKey = i.`key`
-        WHERE i.deleted = 0 AND i.isTrashed = 0
-          AND (:includeAutomatic = 1 OR t.isAutomatic = 0)
-        GROUP BY t.tag
-        ORDER BY itemCount DESC, t.tag COLLATE NOCASE ASC
-        """
-    )
+    @Query(OBSERVE_TAGS_SQL)
     abstract fun observeTags(includeAutomatic: Boolean): Flow<List<TagWithCount>>
 
     suspend fun getCollectionTreeKeys(rootCollectionKey: String): List<String> {
@@ -1798,6 +1737,34 @@ abstract class LibraryDao {
         internal const val NOTE_SUBSTR_CHUNK_CHARS = 200_000
         internal const val MAX_SAFE_NOTE_HTML_CHARS = 4_000_000
         internal const val MAX_SAFE_NOTE_PLAIN_CHARS = 500_000
+
+        internal const val NOTE_LOAD_MAX_ATTEMPTS = 3
+
+        /**
+         * Exact note-loading statements behind [getNoteMetaWithLengths], [getNoteByKeyDirect],
+         * [getNoteHtmlChunk] and [getNotePlainTextChunk]; kept as `const`s so `NoteLoadSqlTest` runs
+         * the same SQL on sqlite-jdbc (code-point LENGTH/SUBSTR, NULL vs "" and one-version snapshots).
+         */
+        internal const val NOTE_META_WITH_LENGTHS_SQL = """
+            SELECT `key`,
+                   parentItemKey,
+                   title,
+                   dateAdded,
+                   dateModified,
+                   version,
+                   isDeleted,
+                   LENGTH(htmlContent) AS htmlLength,
+                   LENGTH(plainText) AS plainTextLength
+            FROM notes
+            WHERE `key` = :noteKey
+            LIMIT 1
+        """
+        internal const val NOTE_BY_KEY_DIRECT_SQL =
+            "SELECT * FROM notes WHERE `key` = :noteKey LIMIT 1"
+        internal const val NOTE_HTML_CHUNK_SQL =
+            "SELECT SUBSTR(htmlContent, :offset, :length) FROM notes WHERE `key` = :noteKey LIMIT 1"
+        internal const val NOTE_PLAIN_TEXT_CHUNK_SQL =
+            "SELECT SUBSTR(plainText, :offset, :length) FROM notes WHERE `key` = :noteKey LIMIT 1"
         /** Per-item cap on concatenated notes text, shared with [BoundedFtsNotesTextBuilder]. */
         internal const val MAX_FTS_NOTES_TEXT_PER_ITEM = 32_000
 
@@ -1894,6 +1861,43 @@ abstract class LibraryDao {
                 (SELECT COUNT(*) FROM notes n
                     WHERE n.isDeleted = 0
                       AND ${NOTE_PARENT_NOT_TRASHED_SQL}) AS allNotes
+        """
+
+        /**
+         * Exact statements behind [observeItemListRowsByTag] and [observeTags]. Kept as `const`s
+         * so [io.github.lionelsy.zoteroreader.data.db.TagFilterSqlTest] can run both on
+         * sqlite-jdbc and prove the tag rows and the sidebar badge follow the same
+         * "show automatic tags" predicate (decision A2).
+         *
+         * `IN` collapses repeated `(itemKey, tag)` rows and `COUNT(DISTINCT t.itemKey)` counts an
+         * active item once, so the badge count and the tag row count agree. `MIN(t.isAutomatic)`
+         * keeps `isAutomatic = false` when one item has a manual and an automatic row of the same
+         * name (only reachable in relaxed historical fixtures; the live PK forbids it).
+         */
+        internal const val ITEM_LIST_ROWS_BY_TAG_SQL = """
+            SELECT i.`key`, i.itemType, i.title, i.creatorsSummary, i.date, i.year, i.publicationTitle,
+                   i.dateAdded, i.dateModified, i.isRead, i.lastReadAt,
+                   i.hasPdfAttachment, i.hasBilingualDualPdf, i.hasCachedPdf
+            FROM items i
+            WHERE i.`key` IN (
+                SELECT t.itemKey FROM item_tags t
+                WHERE t.tag = :tag
+                  AND (:includeAutomatic = 1 OR t.isAutomatic = 0)
+            )
+              AND i.deleted = 0 AND i.isTrashed = 0
+            ORDER BY i.dateAdded DESC
+        """
+
+        internal const val OBSERVE_TAGS_SQL = """
+            SELECT t.tag AS tag,
+                   CASE WHEN MIN(t.isAutomatic) = 1 THEN 1 ELSE 0 END AS isAutomatic,
+                   COUNT(DISTINCT t.itemKey) AS itemCount
+            FROM item_tags t
+            INNER JOIN items i ON t.itemKey = i.`key`
+            WHERE i.deleted = 0 AND i.isTrashed = 0
+              AND (:includeAutomatic = 1 OR t.isAutomatic = 0)
+            GROUP BY t.tag
+            ORDER BY itemCount DESC, t.tag COLLATE NOCASE ASC
         """
 
         /**

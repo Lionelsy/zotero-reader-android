@@ -332,7 +332,7 @@ internal fun planPdfPageChange(
     totalPages: Int,
     clearingAllData: Boolean
 ): PdfPageChangePlan {
-    if (clearingAllData) {
+    if (clearingAllData || session == null) {
         return PdfPageChangePlan(
             proceed = false,
             updatedSession = null,
@@ -358,26 +358,26 @@ internal fun planPdfPageChange(
     )
 }
 
-/** Owns the opening `items.lastReadAt` write and the debounced reading-session coalescer. */
+/** Owns cache-access stamps separately from verified open/leave `items.lastReadAt` writes. */
 internal class ReaderReadTimestampOwner(
     private val coalescer: LastReadAtWriteCoalescer,
     private val clock: () -> Long,
     private val markItemRead: suspend (itemKey: String, isRead: Boolean, lastReadAt: Long) -> Unit,
     private val updateAttachmentLastOpened: suspend (attachmentKey: String, lastReadAt: Long) -> Unit
 ) {
-    /** Writes the item's read mark and the attachment's open stamp with one captured timestamp. */
-    suspend fun stampOpenAndMarkAttachment(itemKey: String, attachmentKey: String) {
+    /** LRU metadata only: touches `attachments.lastOpenedAt`, never the read mark. */
+    suspend fun stampCacheAccess(attachmentKey: String) {
         val now = clock()
-        markItemRead(itemKey, true, now)
         updateAttachmentLastOpened(attachmentKey, now)
     }
-
+    /** Verified open: writes the item read mark with one captured timestamp. */
+    suspend fun markItemReadOnOpen(itemKey: String) {
+        val now = clock()
+        markItemRead(itemKey, true, now)
+    }
     fun onOpened(itemKey: String) = coalescer.onOpened(itemKey)
-
     fun onPageSettled(itemKey: String) = coalescer.onPageSettled(itemKey)
-
     fun onLeft(itemKey: String? = null) = coalescer.onLeft(itemKey)
-
     fun cancel() = coalescer.cancel()
 }
 
@@ -402,7 +402,8 @@ internal data class PdfSwitchIntent(
     val target: AttachmentEntity,
     val targetPageIndex: Int,
     val sourceSession: PdfDocumentSession,
-    val pagePlan: PdfSwitchPagePlan
+    val pagePlan: PdfSwitchPagePlan,
+    val targetPageIsExplicit: Boolean = false
 )
 
 /** What [PdfFileTaskCoordinator.requestOpen] did with a tap. */

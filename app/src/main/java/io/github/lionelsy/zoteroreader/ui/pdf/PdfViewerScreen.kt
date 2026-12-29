@@ -24,6 +24,7 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -50,6 +51,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -115,6 +117,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -131,6 +134,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -169,6 +173,9 @@ import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
+import io.github.lionelsy.zoteroreader.ui.PDF_PAGE_SAVE_DEBOUNCE_MS
+import io.github.lionelsy.zoteroreader.ui.PdfPageProgressDebouncer
+import io.github.lionelsy.zoteroreader.ui.shouldFlushViewPdfPageOnExit
 import io.github.lionelsy.zoteroreader.ui.detail.NoteWebView
 import io.github.lionelsy.zoteroreader.ui.detail.formatAnnotationTypeLabel
 import io.github.lionelsy.zoteroreader.ui.detail.parseSafeHexColor
@@ -183,23 +190,26 @@ import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
 import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfPickerStatusTextColor
 import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfReaderPalette
 import java.util.EnumMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val MIN_ZOOM = 1.0f
 private const val MAX_ZOOM = 3.5f
 private const val DOUBLE_TAP_ZOOM = 2.0f
 private const val ZOOM_ACTIVE_EPSILON = 1.02f
 private const val ZOOM_RERENDER_DEBOUNCE_MS = 220L
-private const val PAGE_SAVE_DEBOUNCE_MS = 450L
+private const val PAGE_SAVE_DEBOUNCE_MS = PDF_PAGE_SAVE_DEBOUNCE_MS
 private const val PREFETCH_START_DELAY_MS = 120L
 private const val METRIC_PROBE_START_DELAY_MS = 120L
 private const val ZOOM_VERTICAL_OVERFLOW_EPSILON_PX = 0.25f
@@ -281,6 +291,33 @@ internal fun computeZoomedPanStep(
         offsetY = nextY.toFloat(),
         listScrollDelta = listScrollDelta.toFloat()
     )
+}
+
+private suspend fun centerProgrammaticRow(
+    listState: LazyListState,
+    targetRow: Int,
+    zoomScale: Float,
+    zoomOffsetY: Float,
+    beforeScrollLayout: LazyListLayoutInfo
+): LazyListLayoutInfo? {
+    val refreshed = listState.layoutInfo.takeIf { info ->
+        isProgrammaticLayoutRefreshed(beforeScrollLayout, info, targetRow)
+    } ?: withTimeoutOrNull(120) {
+        snapshotFlow { listState.layoutInfo }
+            .first { info -> isProgrammaticLayoutRefreshed(beforeScrollLayout, info, targetRow) }
+    } ?: listState.layoutInfo.takeIf { info ->
+        isProgrammaticLayoutRefreshed(beforeScrollLayout, info, targetRow)
+    } ?: return null
+    val delta = resolveProgrammaticCenterScrollDelta(
+        targetRowIndex = targetRow,
+        layoutInfo = refreshed,
+        zoomScale = zoomScale,
+        zoomOffsetY = zoomOffsetY
+    )
+    if (delta != 0f && delta.isFinite()) {
+        listState.scrollBy(delta)
+    }
+    return refreshed
 }
 
 // Horizontal gutter of the single-page column; the smart-fit plan must use the same page width.
@@ -552,6 +589,7 @@ fun PdfViewerScreen(
     onToggleSplitNotes: ((Boolean) -> Unit)? = null,
     onToggleTwoPageSpread: ((Boolean) -> Unit)? = null,
     onSwitchAttachmentWithPage: ((targetAttachment: AttachmentEntity, currentPageIndex: Int) -> Unit)? = null,
+    onSwitchAttachmentToExplicitPage: ((targetAttachment: AttachmentEntity, pageIndex: Int) -> Unit)? = null,
     switchingAttachmentKey: String? = null,
     /** Targets whose most recent switch failed; the optimistic pending spinner must stop. */
     failedSwitchKeys: Set<String> = emptySet(),
@@ -581,6 +619,7 @@ fun PdfViewerScreen(
     onSmartFitEnabledChange: ((Boolean) -> Unit)? = null,
     /** Last light paper remembered for the night toggle; null falls back to the theme default. */
     lastLightPaperTint: PdfPaperTint? = null,
+    sessionGeneration: Long = 0L,
     modifier: Modifier = Modifier
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -857,6 +896,21 @@ fun PdfViewerScreen(
     // during the attachment-switch composition the old anchor must survive so the flush effect
     // still writes the old page, and the new renderer's landing overwrites it afterwards.
     var spreadAnchorPage by remember { mutableIntStateOf(-1) }
+    var programmaticAnchorPage by remember { mutableIntStateOf(-1) }
+    // Depth of in-flight programmatic list scrolls (landing/mode/jump scrollToItem + centerProgrammaticRow).
+    // Non-zero suppresses the snapshotFlow release so programmatic moves never drop the anchor.
+    var programmaticScrollDepth by remember { mutableIntStateOf(0) }
+    // Final (firstVisibleItemIndex to scrollOffset) pairs produced by programmatic scrolls whose
+    // delayed snapshotFlow emission has not been consumed yet. Programmatic moves never release the
+    // anchor; the collector consumes them via resolveProgrammaticListMove.
+    var programmaticSettledPositions by remember { mutableStateOf<List<Pair<Int, Int>>>(emptyList()) }
+    // Last (firstVisibleItemIndex to scrollOffset) delivered by the snapshotFlow collector,
+    // including emissions observed while a programmatic scroll is still in flight. Effects record
+    // their settled position only when it differs from this observed position, so an emission that
+    // was already consumed while in flight never leaves an unconsumable pending entry.
+    var lastObservedListPosition by remember {
+        mutableStateOf(listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset)
+    }
 
     // Debounce zoom settling to trigger high-DPI bitmap re-render. Tier upgrades are held back
     // while a pinch is still in flight so a continuous gesture never queues a render per frame.
@@ -882,6 +936,39 @@ fun PdfViewerScreen(
     val scrollCoordinator = remember {
         PdfViewerScrollCoordinator<PdfPageRenderer>(initialMode = effectiveTwoPageSpread)
     }
+    val releaseProgrammaticAnchorOnUserScroll = {
+        scrollCoordinator.onUserScrollStarted()
+        if (!effectiveTwoPageSpread) spreadAnchorPage = -1
+        programmaticAnchorPage = -1
+        programmaticSettledPositions = emptyList()
+    }
+    val latestReleaseProgrammaticAnchorOnUserScroll by rememberUpdatedState(releaseProgrammaticAnchorOnUserScroll)
+    val latestEffectiveTwoPageSpread by rememberUpdatedState(effectiveTwoPageSpread)
+
+    LaunchedEffect(listState) {
+        var prevIndex = listState.firstVisibleItemIndex
+        var prevOffset = listState.firstVisibleItemScrollOffset
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .collect { (idx, offset) ->
+                val outcome = resolveProgrammaticListMove(
+                    programmaticScrollInFlight = programmaticScrollDepth > 0,
+                    pendingSettledPositions = programmaticSettledPositions,
+                    anchorActive = scrollCoordinator.hasActiveAnchor(),
+                    oldIndex = prevIndex,
+                    oldOffset = prevOffset,
+                    newIndex = idx,
+                    newOffset = offset
+                )
+                programmaticSettledPositions = outcome.pendingSettledPositions
+                if (outcome.releaseAnchor) {
+                    latestReleaseProgrammaticAnchorOnUserScroll()
+                }
+                prevIndex = idx
+                prevOffset = offset
+                lastObservedListPosition = idx to offset
+            }
+    }
+
     val pageCount = activeRenderer?.pageCount ?: 0
     val pageProgressPersistable = shouldPersistPdfProgress(
         pageCount = pageCount,
@@ -907,14 +994,16 @@ fun PdfViewerScreen(
         centeredRowIndex,
         pageCount,
         effectiveTwoPageSpread,
-        spreadAnchorPage
+        spreadAnchorPage,
+        programmaticAnchorPage
     ) {
         derivedStateOf {
             resolveCurrentPageIndex(
                 centeredRowIndex = centeredRowIndex,
                 pageCount = pageCount,
                 isTwoPageSpread = effectiveTwoPageSpread,
-                anchorPageIndex = spreadAnchorPage
+                anchorPageIndex = spreadAnchorPage,
+                programmaticAnchorPageIndex = programmaticAnchorPage
             )
         }
     }
@@ -933,8 +1022,16 @@ fun PdfViewerScreen(
             probeHandle = PdfPageRendererMetricProbe(renderer),
             zoomScale = scale,
             zoomOffsetY = offsetY,
-            anchorPageIndex = spreadAnchorPage
+            anchorPageIndex = spreadAnchorPage,
+            programmaticAnchorPageIndex = programmaticAnchorPage
         )
+    }
+
+    var lastDispatchedPage by remember(currentAttachment.key, sessionGeneration) {
+        mutableIntStateOf(currentAttachment.lastReadPage.coerceAtLeast(0))
+    }
+    var lastDispatchedTotal by remember(currentAttachment.key, sessionGeneration) {
+        mutableIntStateOf(currentAttachment.totalPages.coerceAtLeast(0))
     }
 
     // Scroll to initial or transferred page whenever a new renderer becomes ready.
@@ -978,20 +1075,37 @@ fun PdfViewerScreen(
             mode = mode
         ) ?: return@LaunchedEffect
         spreadAnchorPage = plan.anchorPage
+        programmaticAnchorPage = scrollCoordinator.programmaticAnchorPageIndex()
+        val beforeScrollLayout = listState.layoutInfo
         var completed = false
+        programmaticScrollDepth += 1
         try {
-            listState.scrollToItem(plan.targetRow)
-            completed = true
-        } finally {
-            // Only a completed scroll marks the renderer as settled; cancellation inside
-            // scrollToItem abandons the landing attempt and leaves progress persistence disabled.
-            if (completed) {
-                scrollCoordinator.onLandingScrollCompleted(plan.attemptId)?.let { settled ->
-                    settledInitialScrollRenderer = settled
+            try {
+                listState.scrollToItem(plan.targetRow)
+                completed = true
+            } finally {
+                // Only a completed scroll marks the renderer as settled; cancellation inside
+                // scrollToItem abandons the landing attempt and leaves progress persistence disabled.
+                if (completed) {
+                    scrollCoordinator.onLandingScrollCompleted(plan.attemptId)?.let { settled ->
+                        settledInitialScrollRenderer = settled
+                    }
+                } else {
+                    scrollCoordinator.onLandingScrollAbandoned(plan.attemptId)
                 }
-            } else {
-                scrollCoordinator.onLandingScrollAbandoned(plan.attemptId)
             }
+            val centeredLayout = centerProgrammaticRow(listState, plan.targetRow, scale, offsetY, beforeScrollLayout)
+            val settledLayout = centeredLayout ?: withTimeoutOrNull(120) {
+                snapshotFlow { listState.layoutInfo }.first { layout -> layout !== beforeScrollLayout }
+            }
+            if (settledLayout != null) {
+                val settledPosition = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                if (settledPosition != lastObservedListPosition) {
+                    programmaticSettledPositions = programmaticSettledPositions + settledPosition
+                }
+            }
+        } finally {
+            programmaticScrollDepth -= 1
         }
     }
 
@@ -1000,62 +1114,69 @@ fun PdfViewerScreen(
     // exactly once from its landing record, or skipped when it was already issued in the new
     // mode, and later flips convert the laid-out row plus the mode it was scrolled in.
     LaunchedEffect(effectiveTwoPageSpread, pageCount) {
+        val plannedMode = effectiveTwoPageSpread
         val plan = scrollCoordinator.onModeChanged(
             newMode = effectiveTwoPageSpread,
-            centeredRowIndex = centeredRowIndex,
+            centeredRowIndex = resolveProgrammaticModeCenteredRow(centeredRowIndex, programmaticAnchorPage, pageCount, scrollCoordinator.layoutMode),
             pageCount = pageCount,
             anchorPage = spreadAnchorPage
         ) ?: return@LaunchedEffect
         spreadAnchorPage = plan.anchorPage
-        listState.scrollToItem(plan.targetRow)
-        scrollCoordinator.onModeScrollCompleted(plan.requestId)?.let { settled ->
-            settledInitialScrollRenderer = settled
+        programmaticAnchorPage = scrollCoordinator.programmaticAnchorPageIndex()
+        val beforeScrollLayout = listState.layoutInfo
+        programmaticScrollDepth += 1
+        try {
+            try {
+                listState.scrollToItem(plan.targetRow)
+            } catch (c: CancellationException) {
+                if (latestEffectiveTwoPageSpread == plannedMode) {
+                    scrollCoordinator.onModeScrollAbandoned(plan.requestId)
+                }
+                throw c
+            }
+            scrollCoordinator.onModeScrollCompleted(plan.requestId)?.let { settled ->
+                settledInitialScrollRenderer = settled
+            }
+            val centeredLayout = centerProgrammaticRow(listState, plan.targetRow, scale, offsetY, beforeScrollLayout)
+            val settledLayout = centeredLayout ?: withTimeoutOrNull(120) {
+                snapshotFlow { listState.layoutInfo }.first { layout -> layout !== beforeScrollLayout }
+            }
+            if (settledLayout != null) {
+                val settledPosition = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                if (settledPosition != lastObservedListPosition) {
+                    programmaticSettledPositions = programmaticSettledPositions + settledPosition
+                }
+            }
+        } finally {
+            programmaticScrollDepth -= 1
         }
     }
 
-    // Debounced persistence of reading progress into Room via onPageChanged. The last written
-    // (page, total) pair is remembered so re-reading the same page never rewrites items/attachments
-    // (every write invalidates all list/note flows behind the reader).
-    var lastPersistedPage by remember(currentAttachment.key) { mutableIntStateOf(-1) }
-    var lastPersistedTotal by remember(currentAttachment.key) { mutableIntStateOf(-1) }
-    LaunchedEffect(currentAttachment.key, currentPageIndex, pageCount, pageProgressPersistable) {
-        if (!pageProgressPersistable) return@LaunchedEffect
-        delay(PAGE_SAVE_DEBOUNCE_MS)
-        if (!shouldPersistPdfProgress(pageCount, activeRenderer, settledInitialScrollRenderer)) {
-            return@LaunchedEffect
-        }
-        if (currentPageIndex == lastPersistedPage && pageCount == lastPersistedTotal) return@LaunchedEffect
-        lastPersistedPage = currentPageIndex
-        lastPersistedTotal = pageCount
-        latestOnPageChanged(currentPageIndex, pageCount)
-    }
-
-    // Immediate flush on exit, attachment switch or in-reader reload so last page is never lost.
-    // The callback is frozen per attachment key: at the recomposition where the key changes, the
-    // *old* callback (which writes the old attachment key) must be used with the *old* page
-    // number. A reload (file path or reloadToken change) drops the renderer being read a moment
-    // later; flushing here puts the page into the session first, even when the debounced write
-    // above is still pending, so the reopened document resumes exactly where reading stopped.
     val latestCurrentPage by rememberUpdatedState(currentPageIndex)
     val latestPageCount by rememberUpdatedState(pageCount)
     val latestActiveRenderer by rememberUpdatedState(activeRenderer)
     val latestSettledRenderer by rememberUpdatedState(settledInitialScrollRenderer)
-    val flushCallbackForAttachment = remember(currentAttachment.key) { onPageChanged }
-    DisposableEffect(
-        PdfPageFlushKey(
-            attachmentKey = currentAttachment.key,
-            filePath = pdfFile.absolutePath,
-            reloadToken = reloadToken
-        )
-    ) {
+    val latestLastDispatchedPage by rememberUpdatedState(lastDispatchedPage)
+    val latestLastDispatchedTotal by rememberUpdatedState(lastDispatchedTotal)
+    val pageProgressDebouncer = remember(currentAttachment.key, sessionGeneration, coroutineScope) {
+        PdfPageProgressDebouncer(coroutineScope, PAGE_SAVE_DEBOUNCE_MS) { page, total ->
+            lastDispatchedPage = page
+            lastDispatchedTotal = total
+            latestOnPageChanged(page, total)
+        }
+    }
+    LaunchedEffect(currentAttachment.key, sessionGeneration, currentPageIndex, pageCount, pageProgressPersistable) {
+        pageProgressDebouncer.schedule(currentPageIndex, pageCount, pageProgressPersistable) {
+            shouldPersistPdfProgress(latestPageCount, latestActiveRenderer, latestSettledRenderer)
+        }
+    }
+    val flushCallbackForAttachment = remember(currentAttachment.key, sessionGeneration) { onPageChanged }
+    DisposableEffect(PdfPageFlushKey(currentAttachment.key, pdfFile.absolutePath, reloadToken, sessionGeneration)) {
         onDispose {
-            flushLivePdfPage(
-                pageCount = latestPageCount,
-                currentPageIndex = latestCurrentPage,
-                activeRenderer = latestActiveRenderer,
-                settledRenderer = latestSettledRenderer,
-                onPageChanged = flushCallbackForAttachment
-            )
+            pageProgressDebouncer.cancel()
+            if (shouldFlushViewPdfPageOnExit(latestCurrentPage, latestPageCount, latestLastDispatchedPage, latestLastDispatchedTotal)) {
+                flushLivePdfPage(latestPageCount, latestCurrentPage, latestActiveRenderer, latestSettledRenderer, flushCallbackForAttachment)
+            }
         }
     }
 
@@ -1182,10 +1303,27 @@ fun PdfViewerScreen(
             activeRenderer = activeRenderer
         ) ?: return
         spreadAnchorPage = plan.anchorPage
+        programmaticAnchorPage = scrollCoordinator.programmaticAnchorPageIndex()
         coroutineScope.launch {
-            listState.scrollToItem(plan.targetRow)
-            scrollCoordinator.onJumpScrollCompleted(plan.requestId)?.let { settled ->
-                settledInitialScrollRenderer = settled
+            val beforeScrollLayout = listState.layoutInfo
+            programmaticScrollDepth += 1
+            try {
+                listState.scrollToItem(plan.targetRow)
+                scrollCoordinator.onJumpScrollCompleted(plan.requestId)?.let { settled ->
+                    settledInitialScrollRenderer = settled
+                }
+                val centeredLayout = centerProgrammaticRow(listState, plan.targetRow, scale, offsetY, beforeScrollLayout)
+                val settledLayout = centeredLayout ?: withTimeoutOrNull(120) {
+                    snapshotFlow { listState.layoutInfo }.first { layout -> layout !== beforeScrollLayout }
+                }
+                if (settledLayout != null) {
+                    val settledPosition = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                    if (settledPosition != lastObservedListPosition) {
+                        programmaticSettledPositions = programmaticSettledPositions + settledPosition
+                    }
+                }
+            } finally {
+                programmaticScrollDepth -= 1
             }
         }
     }
@@ -1213,12 +1351,20 @@ fun PdfViewerScreen(
             activeRenderer = activeRenderer,
             settledRenderer = settledInitialScrollRenderer
         )
-        if (switchPlan.switchPage.transfersPage) {
+        if (pageProgressPersistable &&
+            shouldFlushViewPdfPageOnExit(currentPageIndex, pageCount, lastDispatchedPage, lastDispatchedTotal)
+        ) {
+            lastDispatchedPage = currentPageIndex
+            lastDispatchedTotal = pageCount
             latestOnPageChanged(currentPageIndex, pageCount)
         }
         pendingPageTransfer = switchPlan.pendingPageTransfer
-        onSwitchAttachmentWithPage?.invoke(target, switchPlan.switchPage.targetPageIndex)
-        onSwitchAttachment(target)
+        if (switchPlan.switchPage.transfersPage && onSwitchAttachmentToExplicitPage != null) {
+            onSwitchAttachmentToExplicitPage.invoke(target, switchPlan.switchPage.targetPageIndex)
+        } else {
+            onSwitchAttachmentWithPage?.invoke(target, switchPlan.switchPage.targetPageIndex)
+            onSwitchAttachment(target)
+        }
     }
 
     // Helper: open the attachment that owns a tapped annotation, then land on the annotation's
@@ -1236,11 +1382,19 @@ fun PdfViewerScreen(
         switchUiState.requestSwitch(target.key)
         // Flush the current page into the ViewModel session first: switching persists the source
         // attachment's progress from the live session, and the tap may arrive inside the debounce.
-        if (pageProgressPersistable) {
+        if (pageProgressPersistable &&
+            shouldFlushViewPdfPageOnExit(currentPageIndex, pageCount, lastDispatchedPage, lastDispatchedTotal)
+        ) {
+            lastDispatchedPage = currentPageIndex
+            lastDispatchedTotal = pageCount
             latestOnPageChanged(currentPageIndex, pageCount)
         }
-        onSwitchAttachmentWithPage?.invoke(target, pageIndex.coerceAtLeast(0))
-        onSwitchAttachment(target)
+        val explicit = onSwitchAttachmentToExplicitPage
+        if (explicit != null) explicit(target, pageIndex.coerceAtLeast(0))
+        else {
+            onSwitchAttachmentWithPage?.invoke(target, pageIndex.coerceAtLeast(0))
+            onSwitchAttachment(target)
+        }
     }
 
     val palette = resolvePdfReaderPalette(effectivePaperTint, appDarkTheme)
@@ -1371,6 +1525,9 @@ fun PdfViewerScreen(
                                 smartFitPage = null
                                 legacyDoubleTap(tapOffset, zoomedBySmartFit)
                             }
+                        },
+                        onUserScrollStarted = {
+                            releaseProgrammaticAnchorOnUserScroll()
                         }
                     )
                 }
@@ -1554,7 +1711,8 @@ internal fun PdfDocumentCanvas(
     onPinchOrPan: (scale: Float, offsetX: Float, offsetY: Float) -> Unit,
     onZoomInteractionChanged: (Boolean) -> Unit,
     onSingleTap: () -> Unit,
-    onDoubleTap: (Offset) -> Unit
+    onDoubleTap: (Offset) -> Unit,
+    onUserScrollStarted: () -> Unit = {}
 ) {
     val latestScale by rememberUpdatedState(scale)
     val latestOffsetX by rememberUpdatedState(offsetX)
@@ -1563,6 +1721,7 @@ internal fun PdfDocumentCanvas(
     val latestOnZoomInteractionChanged by rememberUpdatedState(onZoomInteractionChanged)
     val latestOnSingleTap by rememberUpdatedState(onSingleTap)
     val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
+    val latestOnUserScrollStarted by rememberUpdatedState(onUserScrollStarted)
 
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     val density = LocalDensity.current
@@ -1590,7 +1749,18 @@ internal fun PdfDocumentCanvas(
                 var observedParentOffsetX = mirroredOffsetX
                 var observedParentOffsetY = mirroredOffsetY
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    var userScrollNotified = false
+                    fun notifyUserScrollStarted() {
+                        if (!userScrollNotified) {
+                            userScrollNotified = true
+                            latestOnUserScrollStarted()
+                        }
+                    }
+                    while (true) {
+                        val firstEvent = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        if (firstEvent.type == PointerEventType.Scroll) notifyUserScrollStarted()
+                        if (firstEvent.changes.any { !it.previousPressed && it.pressed }) break
+                    }
                     var panLocked = false
                     var accumulatedPan = Offset.Zero
                     var multiTouchActive = false
@@ -1602,6 +1772,7 @@ internal fun PdfDocumentCanvas(
                     try {
                         while (true) {
                             val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            if (event.type == PointerEventType.Scroll) notifyUserScrollStarted()
                             val pressedChanges = event.changes.filter { it.pressed }
                             if (pressedChanges.isEmpty()) break
 
@@ -1642,6 +1813,7 @@ internal fun PdfDocumentCanvas(
                                     centroid.x.isFinite() && centroid.y.isFinite() &&
                                     (zoomChange != 1f || panChange != Offset.Zero)
                                 ) {
+                                    notifyUserScrollStarted()
                                     val nextScale = (currentScale * zoomChange).coerceIn(MIN_ZOOM, MAX_ZOOM)
                                     val vw = viewportSize.width.toFloat().coerceAtLeast(1f)
                                     val vh = viewportSize.height.toFloat().coerceAtLeast(1f)
@@ -1684,6 +1856,7 @@ internal fun PdfDocumentCanvas(
                                     // Same direction as the native LazyColumn drag: finger up
                                     // (panY < 0) scrolls forward/down through dispatchRawDelta.
                                     if (panChange.y != 0f) {
+                                        notifyUserScrollStarted()
                                         val scaleDivisor = if (currentScale > 0f) currentScale else 1f
                                         listState.dispatchRawDelta(-panChange.y / scaleDivisor)
                                     }
@@ -1696,6 +1869,7 @@ internal fun PdfDocumentCanvas(
                                         panLocked = true
                                     }
                                     if (panLocked && panChange != Offset.Zero) {
+                                        notifyUserScrollStarted()
                                         val step = computeZoomedPanStep(
                                             scale = currentScale,
                                             viewportWidthPx = viewportSize.width.toFloat(),
@@ -1716,6 +1890,13 @@ internal fun PdfDocumentCanvas(
                                             listState.dispatchRawDelta(step.listScrollDelta)
                                         }
                                         event.changes.forEach { it.consume() }
+                                    }
+                                }
+                                else {
+                                    val panChange = event.calculatePan()
+                                    if (panChange.x.isFinite() && panChange.y.isFinite()) {
+                                        accumulatedPan += panChange
+                                        if (accumulatedPan.getDistance() >= touchSlop) notifyUserScrollStarted()
                                     }
                                 }
                             }
@@ -3638,6 +3819,7 @@ private fun DefaultSplitStudyNotesPane(
                     bodyForSelected != null -> {
                         NoteWebView(
                             htmlContent = resolveSafeNoteHtml(bodyForSelected.htmlContent, bodyForSelected.plainText),
+                            noteKey = note.key,
                             onOpenExternalUrl = onOpenExternalUrl,
                             isCompactPreview = false,
                             usePaperBackground = true,

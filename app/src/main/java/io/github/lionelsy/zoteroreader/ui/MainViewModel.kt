@@ -28,6 +28,7 @@ import io.github.lionelsy.zoteroreader.data.db.LastReadAtWriteCoalescer
 import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
+import io.github.lionelsy.zoteroreader.data.db.NoteLoadResult
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
 import io.github.lionelsy.zoteroreader.data.db.TagWithCount
@@ -95,18 +96,25 @@ import io.github.lionelsy.zoteroreader.domain.ZoteroKeyInfo
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
 import io.github.lionelsy.zoteroreader.ui.list.ContinueReadingPolicy
 import io.github.lionelsy.zoteroreader.ui.list.ListLoadGate
+import io.github.lionelsy.zoteroreader.ui.list.ListRowsScope
 import io.github.lionelsy.zoteroreader.ui.list.ListSource
 import io.github.lionelsy.zoteroreader.ui.list.Preordered
 import io.github.lionelsy.zoteroreader.ui.list.RowsSnapshot
 import io.github.lionelsy.zoteroreader.ui.list.applySearchDebounce
+import io.github.lionelsy.zoteroreader.ui.list.applyShowAutoTagsPreference
 import io.github.lionelsy.zoteroreader.ui.list.asSnapshot
 import io.github.lionelsy.zoteroreader.ui.list.intersectSearchWithView
 import io.github.lionelsy.zoteroreader.ui.list.isSearchScopedToView
+import io.github.lionelsy.zoteroreader.ui.list.itemListRowsFlow
+import io.github.lionelsy.zoteroreader.ui.list.itemListRowsFor
 import io.github.lionelsy.zoteroreader.ui.list.resolveListSource
 import io.github.lionelsy.zoteroreader.ui.list.sampleWhileRunning
 import io.github.lionelsy.zoteroreader.ui.list.toDismissal
 import io.github.lionelsy.zoteroreader.ui.list.toUiState
 import io.github.lionelsy.zoteroreader.ui.pdf.BilingualPairSide
+import io.github.lionelsy.zoteroreader.ui.pdf.AndroidPdfOpenVerifier
+import io.github.lionelsy.zoteroreader.ui.pdf.PdfOpenVerifier
+import android.os.Looper
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfSwitchPagePlan
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
@@ -1330,20 +1338,16 @@ internal suspend fun publishOpenedPdfSessionFlow(
     clearProgress: () -> Unit,
     markFailedKey: (String) -> Unit,
     writeSession: (AttachmentEntity, List<AttachmentEntity>) -> Unit
-): Boolean {
-    if (isStaleEpoch() || !readerCoordinator.isCurrent(request)) return false
-    val freshAttachment = refreshAttachment()
-    val refreshedAlternates = refreshAlternates()
-    // A clear could have started, or a newer open/switch request could have been
-    // issued, while the blocking download/DB section was running; only the current
-    // request may publish the session.
-    if (isStaleEpoch() || !readerCoordinator.isCurrent(request)) return false
-
-    clearProgress()
-    markFailedKey(freshAttachment.key)
-    writeSession(freshAttachment, refreshedAlternates)
-    return true
-}
+): Boolean = publishPdfSessionAfterVerify(
+    readerCoordinator = readerCoordinator, request = request, isStaleEpoch = isStaleEpoch,
+    attemptGeneration = 0L, currentSessionGeneration = { 0L },
+    refreshAttachment = refreshAttachment, refreshAlternates = refreshAlternates,
+    verifyOpen = { Result.success(Unit) }, clearProgress = clearProgress,
+    markFailedKey = markFailedKey, markReadOnOpen = {},
+    writeSession = { attachment, alternates, openVerified ->
+        if (openVerified) writeSession(attachment, alternates)
+    }
+) == PdfOpenPublishOutcome.Verified
 
 /**
  * Result of the copy-mismatch redownload source selection: the winning result and the label shown
@@ -1727,6 +1731,13 @@ class MainViewModel(
         }
     }
 
+    /** Monotonic per-attempt generation for open/switch publication (main dispatcher only). */
+    private val pdfSessionGenerations = PdfSessionGenerationSource()
+    /** Real opening probe; lazy so deferred startup does not resolve app strings early. */
+    private val pdfOpenVerifier: PdfOpenVerifier by lazy(LazyThreadSafetyMode.NONE) {
+        AndroidPdfOpenVerifier(deps.strings)
+    }
+
     /**
      * Owns `items.lastReadAt` during a reading session. Page changes persist only
      * `attachments.lastReadPage`; the list-level timestamp is written on open (in
@@ -1753,6 +1764,15 @@ class MainViewModel(
      * [ReaderRequestCoordinator.begin] may commit a session or write [PdfSwitchProgress].
      */
     private val readerCoordinator = ReaderRequestCoordinator()
+
+    private val pdfProgressCoordinator = PdfReadingProgressCoordinator(clock = { System.currentTimeMillis() })
+    private val pdfProgressWriter = PdfProgressSerialWriter(
+        launch = { block -> launchClearableWriter(name = "pdf-progress-writer", block = block) },
+        write = { w -> withContext(Dispatchers.IO) { if (!isStaleClearEpoch(w.libraryEpoch) && !isClearingAllData.value) libraryDao.updateReadProgress(w.attachmentKey, w.lastReadPage, w.totalPages, w.lastOpenedAt) } },
+        isStale = { w -> isStaleClearEpoch(w.libraryEpoch) || isClearingAllData.value },
+        onFailure = { error -> SafeCrashRecorder.recordNonFatal("pdf_progress_write", error) },
+        onWriteFailed = { progress -> pdfProgressCoordinator.onProgressWriteFailed(progress) }
+    )
 
     /** Every UI value that points into the current library; reset by both clear paths. */
     private val pointers = LibraryUiPointers(
@@ -2219,6 +2239,13 @@ class MainViewModel(
         onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    /**
+     * The sidebar "show automatic tags" switch as a distinct stream, so the tag list is
+     * re-subscribed exactly when it flips and not on every unrelated settings snapshot (A2).
+     */
+    private val showAutoTagsFlow: Flow<Boolean> =
+        settings.map { it.showAutoTags }.distinctUntilChanged()
+
     // One per-item metadata query feeds both list badges. Previously the note-count map and the
     // manual-tag map each ran their own full-table scan, so a sync batch invalidated both and the
     // two projections could briefly disagree within a frame.
@@ -2270,12 +2297,17 @@ class MainViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     /**
-     * Debounced, trimmed, 200-char-capped search term. Empty queries bypass the debounce so the
-     * first frame and the "clear search" action take effect immediately.
+     * Debounced, trimmed search term (full length: length and word limits are classified by
+     * LibraryQueryHelpers.classifySearchQuery, never silently truncated). Empty queries bypass
+     * the debounce so the first frame and the "clear search" action take effect immediately.
      */
     private val debouncedSearchQueryFlow: Flow<String> = _searchQuery.applySearchDebounce()
 
-    /** Search term actually applied to the list (used for the breadcrumb/empty-state wording). */
+    /**
+     * Search term actually applied to the list (used for the breadcrumb/empty-state wording).
+     * Carries the full trimmed query; over-limit queries are classified by the list pane's
+     * UiCopy.searchLimitNotice from this same value and show the explicit limit state instead of rows.
+     */
     val appliedSearchQuery: StateFlow<String> = debouncedSearchQueryFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
 
@@ -2303,62 +2335,59 @@ class MainViewModel(
      * list (a rotation, a fold, coming back from settings) is not a new query, so it must not put
      * the pane back behind the skeleton; a real filter/search change is and does.
      */
-    private val lastItemsQueryKey = ListLoadResetTracker<ListQueryKey>()
+    private val lastItemsQueryKey = ListLoadResetTracker<ListRowsScope>()
     private val lastNotesQueryKey = ListLoadResetTracker<ListQueryKey>()
 
     /**
      * Every emission pairs the rows with the [ListQueryKey] they were loaded for, so the two can
-     * never reach the UI apart (see [DisplayedList]).
+     * never reach the UI apart (see [DisplayedList]). [ListRowsScope] is the load-gate key so
+     * flipping "show automatic tags" on a tag view shows the skeleton once; the saved key and
+     * scroll anchor stay on the same list. [ListRowsScope.includeAutomatic] is the effective
+     * value, so the switch only restarts rows in tag views. Any effective flip fires
+     * `onAutoTagScopeChanged`, which drops the list selection and pending batch confirmation —
+     * also when the preference is changed outside [setShowAutoTags] (e.g. a config backup
+     * restore); [setShowAutoTags] keeps its synchronous clear, idempotent with this callback.
      */
-    private val keyedFilteredItems: Flow<Pair<ListQueryKey, RowsSnapshot>> = combine(
-        _navigationFilter,
-        debouncedSearchQueryFlow
-    ) { filter, query -> ListQueryKey(filter, query) }
-        .flatMapLatest { key ->
-            // While the new query runs, the previous list's rows and count must not be shown under
-            // the new filter's title: the gate shows the skeleton until this query has emitted.
-            lastItemsQueryKey.begin(key) { _itemsLoaded.value = false }
-            listRowsFor(resolveListSource(key.filter, key.query), key.filter, key.query)
-                .catch { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_filtered_items", e)
-                    emitSnackbar(deps.strings[R.string.viewmodel_library_load_failed])
-                    emit(RowsSnapshot(emptyList(), Preordered.NONE))
-                }
-                .map { snapshot -> key to snapshot }
+    private val keyedFilteredItems: Flow<Pair<ListQueryKey, RowsSnapshot>> = itemListRowsFlow(
+        navigationFilter = _navigationFilter,
+        debouncedQuery = debouncedSearchQueryFlow,
+        showAutoTags = showAutoTagsFlow,
+        onScopeStart = { scope -> lastItemsQueryKey.begin(scope) { _itemsLoaded.value = false } },
+        rowsFor = { scope ->
+            listRowsFor(
+                source = resolveListSource(scope.key.filter, scope.key.query),
+                filter = scope.key.filter,
+                query = scope.key.query,
+                includeAutomatic = scope.includeAutomatic
+            )
+        },
+        onError = { e ->
+            SafeCrashRecorder.recordNonFatal("flow_filtered_items", e)
+            emitSnackbar(deps.strings[R.string.viewmodel_library_load_failed])
+        },
+        onAutoTagScopeChanged = {
+            viewModelScope.launch(safeCoroutineHandler) {
+                pointers.listSelection.clear()
+                dismissBatchConfirm()
+            }
         }
+    )
 
     private fun listRowsFor(
         source: ListSource,
         filter: NavigationFilter,
-        query: String
+        query: String,
+        includeAutomatic: Boolean
     ): Flow<RowsSnapshot> = daoFlow { dao ->
-        when (source) {
-            ListSource.NOTES -> flowOf(RowsSnapshot(emptyList(), Preordered.NONE))
-            ListSource.SEARCH -> scopedSearchRowsFlow(
-                filter = filter,
-                query = query,
-                searchItems = { searchTerm -> searchItemsCombined(dao, searchTerm) },
-                viewRows = { viewFilter, viewQuery ->
-                    listRowsFor(resolveListSource(viewFilter, viewQuery), viewFilter, viewQuery)
-                }
-            )
-            ListSource.ALL ->
-                dao.observeAllItemListRows().asSnapshot(source, syncRunning)
-            ListSource.UNREAD ->
-                dao.observeUnreadItemListRows().asSnapshot(source, syncRunning)
-            ListSource.RECENTLY_READ ->
-                dao.observeRecentlyReadItemListRows(limit = 50).asSnapshot(source, syncRunning)
-            ListSource.CACHED_OFFLINE ->
-                dao.observeCachedItemListRows().asSnapshot(source, syncRunning)
-            ListSource.COLLECTION ->
-                dao.observeItemListRowsByCollectionRecursive(
-                    (filter as NavigationFilter.Collection).collectionKey
-                ).asSnapshot(source, syncRunning)
-            ListSource.TAG ->
-                dao.observeItemListRowsByTag(
-                    (filter as NavigationFilter.Tag).tag
-                ).asSnapshot(source, syncRunning)
-        }
+        itemListRowsFor(
+            dao = dao,
+            source = source,
+            filter = filter,
+            query = query,
+            includeAutomatic = includeAutomatic,
+            syncRunning = syncRunning,
+            searchItems = { searchTerm -> searchItemsCombined(dao, searchTerm) }
+        )
     }
 
     /**
@@ -2404,9 +2433,10 @@ class MainViewModel(
      * unreachable. A non-empty query now runs [LibraryDao.searchNoteSummaries], which matches
      * `notes.plainText` (plus note title / parent item title) in SQLite and still selects only the
      * 500-character preview. Multiple whitespace-separated words must all match (one SQL pass per
-     * word, intersected by note key), mirroring the item list. A query with more words than
-     * [LibraryQueryHelpers.MAX_FTS_TOKENS] shows no rows: like the item search's LIKE side, it is
-     * not truncated and does not run one scan per word.
+     * word, intersected by note key), mirroring the item list. A query over
+     * [LibraryQueryHelpers.classifySearchQuery]'s limits (more than 200 trimmed chars or more than
+     * [LibraryQueryHelpers.MAX_FTS_TOKENS] words) shows no rows and runs no SQL; the list pane
+     * shows the shared limit notice.
      */
     private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> =
         daoFlow { dao ->
@@ -2757,26 +2787,11 @@ class MainViewModel(
     }
 
     /**
-     * Remembers where the reader is for the list-top "continue reading" card. Writes only the
+     * Applies a continue-reading record for the list-top "continue reading" card. Writes only the
      * memory flows and one ordinary preference key, never `emitSnapshot()`, so a page flip does
      * not re-read or re-emit the whole settings snapshot.
      */
-    private fun rememberContinueReading(
-        session: PdfDocumentSession,
-        pageIndex: Int = session.initialPage,
-        totalPages: Int = session.activeAttachment.totalPages
-    ) {
-        val record = ContinueReadingSession(
-            itemKey = session.itemKey,
-            attachmentKey = session.activeAttachment.key,
-            title = session.itemTitle
-                .ifBlank { session.activeAttachment.title }
-                .ifBlank { session.activeAttachment.filename },
-            pageIndex = pageIndex,
-            totalPages = totalPages,
-            edition = resolveContinueReadingEdition(session.activeAttachment),
-            updatedAtEpochMillis = System.currentTimeMillis()
-        )
+    private fun applyContinueReadingRecord(record: ContinueReadingSession) {
         if (!record.isValid()) return
         // Update the session flow before clearing a dismissal of the same item: a newer reading
         // record brings the closed card back.
@@ -2854,7 +2869,7 @@ class MainViewModel(
                         // Re-check inside the main continuation: admission and the write must be one
                         // main-thread step even if a caller's read resumes on another dispatcher.
                         if (!selectionWriteback.canCommit(startedGeneration)) return@withContext
-                        if (_continueReadingSession.value?.itemKey != session.itemKey) {
+                        if (_continueReadingSession.value != session) {
                             return@withContext
                         }
                         if (core == null) {
@@ -3438,12 +3453,24 @@ class MainViewModel(
     suspend fun loadNoteSafely(noteKey: String): NoteEntity? {
         if (noteKey.isBlank()) return null
         return withContext(Dispatchers.IO) {
-            runCatching { libraryDao.loadNoteSafely(noteKey, deps.strings) }
+            val result = runCatching { libraryDao.loadNoteSafelyOutcome(noteKey, deps.strings) }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
                     SafeCrashRecorder.recordNonFatal("load_note_safely", error)
                 }
                 .getOrNull()
+            when (result) {
+                is NoteLoadResult.Loaded -> result.note
+                NoteLoadResult.MissingOrDeleted -> null
+                NoteLoadResult.RetryExhausted -> {
+                    SafeCrashRecorder.recordNonFatal(
+                        "load_note_safely_retry_exhausted",
+                        IllegalStateException("note snapshot retry exhausted")
+                    )
+                    null
+                }
+                null -> null
+            }
         }
     }
 
@@ -3565,60 +3592,53 @@ class MainViewModel(
      * false, without touching anything, when the intent moved on or a clear started on the way.
      */
     private suspend fun publishOpenedPdfSession(
-        request: ReaderRequestCoordinator.Request,
-        startedEpoch: Long,
-        item: ItemEntity,
-        attachment: AttachmentEntity,
-        allPdfAttachments: List<AttachmentEntity>,
-        file: File,
-        landingPage: () -> Int?
+        request: ReaderRequestCoordinator.Request, startedEpoch: Long, item: ItemEntity,
+        attachment: AttachmentEntity, allPdfAttachments: List<AttachmentEntity>, file: File, landingPage: () -> Int?
     ): Boolean {
-        val published = publishOpenedPdfSessionFlow(
-            readerCoordinator = readerCoordinator,
-            request = request,
-            isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
-            refreshAttachment = {
-                withContext(Dispatchers.IO) {
-                    readTimestampOwner.stampOpenAndMarkAttachment(item.key, attachment.key)
-                    libraryDao.getAttachmentByKey(attachment.key) ?: attachment
-                }
-            },
-            refreshAlternates = {
-                withContext(Dispatchers.IO) {
-                    libraryDao.getAttachmentsForItem(item.key).filter { it.isPdf() }
-                }.ifEmpty { allPdfAttachments }
-            },
+        val attemptGeneration = pdfSessionGenerations.allocate()
+        val outcome = publishPdfSessionAfterVerify(
+            readerCoordinator = readerCoordinator, request = request,
+            isStaleEpoch = { isStaleClearEpoch(startedEpoch) }, attemptGeneration = attemptGeneration,
+            currentSessionGeneration = pdfSessionGenerations::current,
+            refreshAttachment = { withContext(Dispatchers.IO) {
+                readTimestampOwner.stampCacheAccess(attachment.key) // LRU only, never marks read
+                libraryDao.getAttachmentByKey(attachment.key) ?: attachment } },
+            refreshAlternates = { withContext(Dispatchers.IO) {
+                libraryDao.getAttachmentsForItem(item.key).filter { it.isPdf() } }.ifEmpty { allPdfAttachments } },
+            verifyOpen = { pdfOpenVerifier.verify(file) },
             clearProgress = { _pdfSwitchProgress.value = null },
-            markFailedKey = { key ->
-                _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - key
-            },
-            writeSession = { freshAttachment, refreshedAlternates ->
-                _pdfSession.value = openedPdfSession(
-                    item = item,
-                    attachment = freshAttachment,
-                    filePath = file.absolutePath,
-                    alternateAttachments = refreshedAlternates,
-                    // Read here, after the IO hops: a "定位" that came in while the row was
-                    // being read is where the reader lands.
-                    landingPage = landingPage(),
-                    showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true
+            markFailedKey = { key -> _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - key },
+            markReadOnOpen = { withContext(Dispatchers.IO) { readTimestampOwner.markItemReadOnOpen(item.key) } },
+            writeSession = { freshAttachment, refreshedAlternates, openVerified ->
+                val epoch = libraryEpoch()
+                val effectiveLanding = landingPage() ?: pdfProgressCoordinator.knownPageFor(freshAttachment.key, epoch)
+                val session = openedPdfSession(
+                    item = item, attachment = freshAttachment, filePath = file.absolutePath,
+                    alternateAttachments = pdfProgressCoordinator.withKnownPages(refreshedAlternates, epoch),
+                    landingPage = effectiveLanding, showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true,
+                    sessionGeneration = attemptGeneration, openVerified = openVerified
                 )
+                if (openVerified) {
+                    pdfProgressCoordinator.onSessionOpened(session, epoch).continueReading?.let(::applyContinueReadingRecord)
+                } else {
+                    val previous = _pdfSession.value
+                    if (previous != null && previous.openVerified) {
+                        pdfProgressCoordinator.onSessionClosed(epoch, previous, isClearingAllData.value).also { closed ->
+                            closed.continueReading?.let(::applyContinueReadingRecord)
+                            closed.roomWrite?.let(pdfProgressWriter::enqueue)
+                        }
+                    }
+                }
+                _pdfSession.value = session
             }
         )
-        if (!published) return false
-        // The open write above already set `items.lastReadAt`; this takes over the pause
-        // timer and flushes a superseded item's session instead of letting it fire late.
-        readTimestampOwner.onOpened(item.key)
-        _pdfSession.value?.let { session ->
-            rememberContinueReading(
-                session,
-                pageIndex = session.initialPage,
-                totalPages = session.activeAttachment.totalPages
-            )
+        return when (outcome) {
+            PdfOpenPublishOutcome.Abandoned -> false
+            PdfOpenPublishOutcome.Unverified -> { refreshCacheStats(); refreshOfflineTruth(); true }
+            PdfOpenPublishOutcome.Verified -> {
+                readTimestampOwner.onOpened(item.key); refreshCacheStats(); refreshOfflineTruth(); true
+            }
         }
-        refreshCacheStats()
-        refreshOfflineTruth()
-        return true
     }
 
     /** What the file tasks of [pdfTasks] need from this ViewModel; every call is on the main thread. */
@@ -3687,30 +3707,26 @@ class MainViewModel(
         override suspend fun reusableCachedFile(attachment: AttachmentEntity): File? =
             resolveSwitchReusableCache(files = oneDriveFiles, target = attachment)
 
-        override suspend fun commitSwitch(
-            request: ReaderRequestCoordinator.Request,
-            intent: PdfSwitchIntent,
-            startedEpoch: Long,
-            file: File
-        ): Boolean {
+        override suspend fun commitSwitch(request: ReaderRequestCoordinator.Request, intent: PdfSwitchIntent, startedEpoch: Long, file: File): Boolean {
             if (isStaleClearEpoch(startedEpoch)) return false
-            val freshTarget = withContext(Dispatchers.IO) {
-                libraryDao.getAttachmentByKey(intent.target.key) ?: intent.target
-            }
+            val freshTarget = withContext(Dispatchers.IO) { libraryDao.getAttachmentByKey(intent.target.key) ?: intent.target }
             if (isStaleClearEpoch(startedEpoch) || !readerCoordinator.isCurrent(request)) return false
-            val committed = commitSwitchedPdfSession(
-                request = request,
-                sourceSession = intent.sourceSession,
-                targetAttachment = freshTarget,
-                file = file,
-                pagePlan = intent.pagePlan
-            )
-            if (committed) {
-                _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshTarget.key
-                refreshCacheStats()
-                refreshOfflineTruth()
+            val pagePlan = intent.pagePlan.copy(targetInitialPage = resolvePdfSwitchTargetPage(
+                targetPageIsExplicit = intent.targetPageIsExplicit, requestedPageIndex = intent.targetPageIndex,
+                coordinatorKnownPage = pdfProgressCoordinator.knownPageFor(freshTarget.key, libraryEpoch()),
+                freshRoomPage = freshTarget.lastReadPage
+            ))
+            return when (val outcome = commitSwitchedPdfSession(request, intent.sourceSession, freshTarget, file, pagePlan, startedEpoch)) {
+                is PdfSwitchCommitOutcome.Committed -> {
+                    _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshTarget.key
+                    readTimestampOwner.onOpened(intent.sourceSession.itemKey)
+                    refreshCacheStats(); refreshOfflineTruth(); true
+                }
+                is PdfSwitchCommitOutcome.VerificationFailed -> {
+                    clearSwitchProgress(request); reportSwitchFailure(request, intent, outcome.error); true
+                }
+                PdfSwitchCommitOutcome.Abandoned -> false
             }
-            return committed
         }
 
         override fun publishSwitchProgress(
@@ -3989,80 +4005,27 @@ class MainViewModel(
      * The download the switch needs is a file task like any other: when an earlier open already
      * started it, the switch adopts that download instead of starting it over.
      */
-    fun switchPdfAttachmentInReader(targetAttachment: AttachmentEntity, targetPageIndex: Int) {
+    fun switchPdfAttachmentInReader(targetAttachment: AttachmentEntity, targetPageIndex: Int) =
+        switchPdfAttachmentInReaderInternal(targetAttachment, targetPageIndex, targetPageIsExplicit = false)
+    fun switchPdfAttachmentInReaderToPage(targetAttachment: AttachmentEntity, pageIndex: Int) =
+        switchPdfAttachmentInReaderInternal(targetAttachment, pageIndex, targetPageIsExplicit = true)
+    private fun switchPdfAttachmentInReaderInternal(
+        targetAttachment: AttachmentEntity, targetPageIndex: Int, targetPageIsExplicit: Boolean
+    ) {
         if (rejectWhileBusy()) return
         val currentSession = _pdfSession.value ?: return
         if (currentSession.activeAttachment.key == targetAttachment.key) return
-        // Ignore duplicate taps while already streaming the same target PDF.
-        if (readerCoordinator.inFlightFor(targetAttachment.key)?.kind == ReaderRequestCoordinator.Kind.SWITCH) {
-            return
-        }
-
+        if (readerCoordinator.inFlightFor(targetAttachment.key)?.kind == ReaderRequestCoordinator.Kind.SWITCH) return
         _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - targetAttachment.key
-        // The source page is captured from the live session (kept current by [onPdfPageChanged]);
-        // the target's initial page is [targetPageIndex] (viewer sends lastReadPage for unrelated
-        // PDFs and a pair-relative page only for an actual bilingual/plain pair).
-        val prevAttachment = currentSession.activeAttachment
-        val sourcePageIndex = prevAttachment.lastReadPage.coerceAtLeast(0)
-        val pagePlan = planPdfAttachmentSwitch(prevAttachment, targetPageIndex)
-
-        pdfTasks.requestSwitch(
-            PdfSwitchIntent(
-                target = targetAttachment,
-                targetPageIndex = targetPageIndex,
-                sourceSession = currentSession,
-                pagePlan = pagePlan
-            )
-        )
-        val request = checkNotNull(readerCoordinator.currentRequest()) {
-            "requestSwitch always begins the switch request"
-        }
         val startedEpoch = libraryEpoch()
-        val sourcePageWrite = planSwitchSourcePageWrite(
-            sourceAttachmentKey = prevAttachment.key,
-            sourceLastReadPage = sourcePageIndex,
-            targetPageIndex = targetPageIndex,
-            staleClearEpoch = isStaleClearEpoch(startedEpoch),
-            requestIsCurrent = readerCoordinator.isCurrent(request)
-        )
-        // Persist the source page for this switch attempt. Ownership is checked before the IO hop;
-        // after it, only a newer page on the *same* source attachment cancels the write. A switch
-        // that already committed still needs the captured source page persisted.
-        launchClearableWriter(
-            name = sourcePageWrite.writerName,
-            attachmentKey = prevAttachment.key
-        ) {
-            // Ownership is checked on the main thread before hopping to IO: a request that was
-            // already superseded/cancelled must not start this write. The write itself may still
-            // finish after the switch commits, so it only re-checks the live page below.
-            if (!shouldStartSwitchSourcePageWrite(
-                    staleClearEpoch = isStaleClearEpoch(startedEpoch),
-                    requestIsCurrent = readerCoordinator.isCurrent(request)
-                )
-            ) {
-                return@launchClearableWriter
-            }
-            withContext(Dispatchers.IO) {
-                val liveAttachment = _pdfSession.value?.activeAttachment
-                if (!shouldPersistCapturedSourcePage(
-                        liveAttachmentKey = liveAttachment?.key,
-                        liveLastReadPage = liveAttachment?.lastReadPage,
-                        sourceAttachmentKey = prevAttachment.key,
-                        capturedSourcePageIndex = sourcePageWrite.sourcePageIndex
-                    )
-                ) {
-                    // The user kept reading the source while the switch was in flight; the live
-                    // page (already persisted by onPdfPageChanged) is newer than our snapshot.
-                    return@withContext
-                }
-                libraryDao.updateReadProgress(
-                    attachmentKey = prevAttachment.key,
-                    lastReadPage = pagePlan.sourcePageIndex,
-                    totalPages = prevAttachment.totalPages,
-                    lastOpenedAt = System.currentTimeMillis()
-                )
-            }
-        }
+        val sourcePageIndex = pdfProgressCoordinator.activePageFor(currentSession)
+        val effectiveTargetPage = resolvePdfSwitchTargetPage(targetPageIsExplicit, targetPageIndex,
+            pdfProgressCoordinator.knownPageFor(targetAttachment.key, startedEpoch), targetAttachment.lastReadPage)
+        val prevAttachment = currentSession.activeAttachment.copy(lastReadPage = sourcePageIndex)
+        val pagePlan = planPdfAttachmentSwitch(prevAttachment, effectiveTargetPage)
+        pdfTasks.requestSwitch(PdfSwitchIntent(targetAttachment, effectiveTargetPage, currentSession, pagePlan, targetPageIsExplicit))
+        pdfProgressCoordinator.onSwitchSourceCaptured(startedEpoch, isClearingAllData.value, currentSession.sessionGeneration,
+            prevAttachment.key, sourcePageIndex, prevAttachment.totalPages).roomWrite?.let(pdfProgressWriter::enqueue)
     }
 
     /**
@@ -4071,40 +4034,28 @@ class MainViewModel(
      * during the download is preserved) and never resurrects a session after the reader closed.
      */
     private suspend fun commitSwitchedPdfSession(
-        request: ReaderRequestCoordinator.Request,
-        sourceSession: PdfDocumentSession,
-        targetAttachment: AttachmentEntity,
-        file: File,
-        pagePlan: PdfSwitchPagePlan
-    ): Boolean {
-        return commitSwitchedSessionWhenStillCurrent(
-            readerCoordinator = readerCoordinator,
-            request = request,
-            sourceSession = sourceSession,
-            refreshAlternates = {
-                withContext(Dispatchers.IO) {
-                    val now = System.currentTimeMillis()
-                    libraryDao.updateAttachmentLastOpened(targetAttachment.key, now)
-                    libraryDao.getAttachmentsForItem(sourceSession.itemKey).filter { it.isPdf() }
-                }.ifEmpty { sourceSession.alternateAttachments }
-            },
-            readSession = { _pdfSession.value },
+        request: ReaderRequestCoordinator.Request, sourceSession: PdfDocumentSession,
+        targetAttachment: AttachmentEntity, file: File, pagePlan: PdfSwitchPagePlan, startedEpoch: Long
+    ): PdfSwitchCommitOutcome {
+        val attemptGeneration = pdfSessionGenerations.allocate()
+        return commitSwitchedSessionAfterVerify(
+            readerCoordinator = readerCoordinator, request = request, sourceSession = sourceSession,
+            attemptGeneration = attemptGeneration, isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
+            currentSessionGeneration = pdfSessionGenerations::current,
+            refreshAlternates = { withContext(Dispatchers.IO) {
+                libraryDao.updateAttachmentLastOpened(targetAttachment.key, System.currentTimeMillis())
+                libraryDao.getAttachmentsForItem(sourceSession.itemKey).filter { it.isPdf() } }.ifEmpty { sourceSession.alternateAttachments } },
+            verifyOpen = { pdfOpenVerifier.verify(file) }, readSession = { _pdfSession.value },
             clearProgress = { clearSwitchProgress(request) },
+            markReadOnOpen = { withContext(Dispatchers.IO) { readTimestampOwner.markItemReadOnOpen(sourceSession.itemKey) } },
             writeSession = { latestSession, refreshedAlternates ->
-                _pdfSession.value = switchedPdfSession(
-                    latestSession = latestSession,
-                    targetAttachment = targetAttachment,
-                    filePath = file.absolutePath,
-                    alternateAttachments = refreshedAlternates,
-                    pagePlan = pagePlan
-                )
-                _pdfSession.value?.let { session ->
-                    rememberContinueReading(
-                        session,
-                        pageIndex = session.initialPage,
-                        totalPages = session.activeAttachment.totalPages
-                    )
-                }
+                val epoch = libraryEpoch()
+                val session = switchedPdfSession(
+                    latestSession = latestSession, targetAttachment = targetAttachment, filePath = file.absolutePath,
+                    alternateAttachments = pdfProgressCoordinator.withKnownPages(refreshedAlternates, epoch), pagePlan = pagePlan
+                ).copy(sessionGeneration = attemptGeneration, openVerified = true)
+                pdfProgressCoordinator.onSessionOpened(session, epoch).continueReading?.let(::applyContinueReadingRecord)
+                _pdfSession.value = session
             }
         )
     }
@@ -4121,49 +4072,33 @@ class MainViewModel(
     }
 
     fun onPdfPageChanged(attachmentKey: String, pageIndex: Int, totalPages: Int) {
-        // A clear is wiping the library/reader; do not repopulate the session or queue progress
-        // writes that would race the DB wipe and VACUUM.
-        val plan = planPdfPageChange(
-            session = _pdfSession.value,
-            attachmentKey = attachmentKey,
-            pageIndex = pageIndex,
-            totalPages = totalPages,
-            clearingAllData = isClearingAllData.value
-        )
-        if (!plan.proceed) return
-        // The reader is showing this attachment: from now on a rebuilt reader or an in-reader
-        // redownload resumes the latest page, not the open-time initialPage.
-        val updated = plan.updatedSession
-        if (updated != null) {
-            _pdfSession.value = updated
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            onPdfPageChangedOnMain(attachmentKey, pageIndex, totalPages)
+        } else {
+            viewModelScope.launch(safeCoroutineHandler) { onPdfPageChangedOnMain(attachmentKey, pageIndex, totalPages) }
         }
-        // Page progress belongs to the attachment and stays debounced by the reader (one write per
-        // settled page). `items.lastReadAt` is list-level metadata and is *not* written here: it is
-        // refreshed at open, after the reading pause, and on close by `readTimestampOwner`, so a page
-        // flip no longer invalidates every list/sidebar projection.
-        val liveItemKey = plan.pauseItemKey
-        if (liveItemKey != null) {
-            readTimestampOwner.onPageSettled(liveItemKey)
+    }
+    private fun onPdfPageChangedOnMain(attachmentKey: String, pageIndex: Int, totalPages: Int) {
+        val generation = pdfProgressCoordinator.ownerGenerationFor(attachmentKey) ?: return
+        onPdfPageChangedFromSessionOnMain(generation, attachmentKey, pageIndex, totalPages)
+    }
+    fun onPdfPageChangedFromSession(sessionGeneration: Long, attachmentKey: String, pageIndex: Int, totalPages: Int) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            onPdfPageChangedFromSessionOnMain(sessionGeneration, attachmentKey, pageIndex, totalPages)
+        } else {
+            viewModelScope.launch(safeCoroutineHandler) {
+                onPdfPageChangedFromSessionOnMain(sessionGeneration, attachmentKey, pageIndex, totalPages)
+            }
         }
-        updated?.let { session ->
-            rememberContinueReading(
-                session,
-                pageIndex = session.activeAttachment.lastReadPage,
-                totalPages = session.activeAttachment.totalPages
-            )
-        }
-        val write = plan.progressWrite ?: return
-        val startedEpoch = libraryEpoch()
-        viewModelScope.launch(Dispatchers.IO + safeCoroutineHandler) {
-            if (isStaleClearEpoch(startedEpoch)) return@launch
-            val now = System.currentTimeMillis()
-            libraryDao.updateReadProgress(
-                attachmentKey = write.attachmentKey,
-                lastReadPage = write.lastReadPage,
-                totalPages = write.totalPages,
-                lastOpenedAt = now
-            )
-        }
+    }
+    private fun onPdfPageChangedFromSessionOnMain(sessionGeneration: Long, attachmentKey: String, pageIndex: Int, totalPages: Int) {
+        val commit = pdfProgressCoordinator.onPageReported(libraryEpoch(), _pdfSession.value, sessionGeneration,
+            attachmentKey, pageIndex, totalPages, isClearingAllData.value)
+        if (!commit.accepted) return
+        commit.updatedSession?.let { updated -> if (_pdfSession.value?.sessionGeneration == updated.sessionGeneration) _pdfSession.value = updated }
+        commit.settlePauseItemKey?.let { readTimestampOwner.onPageSettled(it) }
+        commit.continueReading?.let(::applyContinueReadingRecord)
+        commit.roomWrite?.let(pdfProgressWriter::enqueue)
     }
 
     fun togglePdfNightInvert(enabled: Boolean) {
@@ -4198,22 +4133,16 @@ class MainViewModel(
     }
 
     fun closePdfReader() {
-        // Capture the session owner before the session is dropped: leaving the reader flushes
-        // `items.lastReadAt` once (the "leave" event) instead of writing it on every page.
-        val closingItemKey = _pdfSession.value?.itemKey
-        // Invalidate any in-flight open/switch first so a late completion cannot repopulate the
-        // session after this call. The downloads themselves keep running: a PDF the user asked
-        // for finishes into the cache and opens from there next time; it is only no longer
-        // opened by itself.
-        pdfTasks.withdrawAll()
-        _pdfSwitchProgress.value = null
-        _pdfSession.value = null
-        _failedPdfSwitchKeys.value = emptySet()
-        if (closingItemKey != null && !isClearingAllData.value) {
-            readTimestampOwner.onLeft(closingItemKey)
-        } else {
-            readTimestampOwner.cancel()
+        val closingSession = _pdfSession.value
+        val closingItemKey = closingSession?.itemKey
+        if (closingSession != null) {
+            val commit = pdfProgressCoordinator.onSessionClosed(libraryEpoch(), closingSession, isClearingAllData.value)
+            commit.continueReading?.let(::applyContinueReadingRecord)
+            commit.roomWrite?.let(pdfProgressWriter::enqueue)
         }
+        pdfTasks.withdrawAll(); _pdfSwitchProgress.value = null; _pdfSession.value = null; _failedPdfSwitchKeys.value = emptySet()
+        val verifiedItemKey = closingItemKey?.takeIf { closingSession?.openVerified == true }
+        if (verifiedItemKey != null && !isClearingAllData.value) readTimestampOwner.onLeft(verifiedItemKey) else readTimestampOwner.cancel()
     }
 
     fun openAttachmentExternally(
@@ -5777,7 +5706,7 @@ class MainViewModel(
                     )
                 }
             }
-            return withContext(Dispatchers.Default) {
+            val result = withContext(Dispatchers.Default) {
                 runCatching {
                     val outcome = configBackupImportFlow().apply(plan, confirmedAccountSwitch)
                     if (isStaleClearEpoch(startedEpoch)) error(deps.strings[R.string.viewmodel_clearing_in_progress])
@@ -5804,6 +5733,13 @@ class MainViewModel(
                     report.summary(deps.strings)
                 }
             }
+            if (result.isSuccess) {
+                withContext(Dispatchers.Main.immediate) {
+                    pdfProgressCoordinator.onExternalProgressRestored()
+                    pdfProgressWriter.reset()
+                }
+            }
+            return result
         } finally {
             token?.close()
             lease?.close()
@@ -5879,6 +5815,7 @@ class MainViewModel(
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         dismissBatchConfirm()
         pointers.resetSelectionAndReaderSession()
+        pdfProgressCoordinator.reset(); pdfProgressWriter.reset()
         clearContinueReadingForLibraryReset()
     }
 
@@ -5888,12 +5825,21 @@ class MainViewModel(
         snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
         dismissBatchConfirm()
         pointers.resetForClearAll()
+        pdfProgressCoordinator.reset(); pdfProgressWriter.reset()
         clearContinueReadingForLibraryReset()
     }
 
     fun setShowAutoTags(enabled: Boolean) {
         if (rejectWhileBusy()) return
-        prefs.showAutoTags = enabled
+        applyShowAutoTagsPreference(
+            previous = prefs.showAutoTags,
+            requested = enabled,
+            writePreference = { prefs.showAutoTags = it },
+            onScopeChanged = {
+                pointers.listSelection.clear()
+                dismissBatchConfirm()
+            }
+        )
     }
 
     /** Optional A-tier silent incremental sync switch; default off. */
@@ -6313,7 +6259,9 @@ class MainViewModel(
     /**
      * FTS stays one MATCH query on the full query (its tokenizer already requires every word),
      * unless the query needs more tokens than one MATCH may carry: then the per-word LIKE
-     * intersection is the whole search. The word cap is checked once, before either side runs.
+     * intersection is the whole search. The shared classification
+     * ([LibraryQueryHelpers.classifySearchQuery]) is checked once, before either side runs;
+     * over-limit queries run neither FTS nor LIKE.
      */
     private fun searchItemsCombined(
         dao: LibraryDao,

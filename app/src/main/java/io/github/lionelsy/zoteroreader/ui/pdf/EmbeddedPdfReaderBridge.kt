@@ -84,7 +84,8 @@ fun EmbeddedPdfReaderScreen(
         offlineAttachmentKeys = offlineAttachmentKeys,
         onOpenExternalUrl = onOpenExternalUrl,
         onPageChanged = { pageIndex, totalPages ->
-            callbacks.onPageChanged(session.activeAttachment.key, pageIndex, totalPages)
+            callbacks.onPageChangedForSession?.invoke(session.sessionGeneration, session.activeAttachment.key, pageIndex, totalPages)
+                ?: callbacks.onPageChanged(session.activeAttachment.key, pageIndex, totalPages)
         },
         onOpenExternal = callbacks.onOpenExternal,
         onRedownload = onRedownload,
@@ -92,6 +93,8 @@ fun EmbeddedPdfReaderScreen(
         onToggleNightInvert = callbacks.onToggleNightInvert,
         onToggleSplitNotes = callbacks.onToggleSplitNotes,
         onToggleTwoPageSpread = callbacks.onToggleTwoPageSpread,
+        sessionGeneration = session.sessionGeneration,
+        onSwitchAttachmentToExplicitPage = callbacks.onSwitchAttachmentToExplicitPage,
         onLoadNoteContent = onLoadNoteContent,
         manualBilingualPair = bilingualPair,
         paperTint = paperTint,

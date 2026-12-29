@@ -133,7 +133,10 @@ class NotePlainTextFallbackLiteralLtTest {
         assertFalse(withNotice.contains("data-zoterood-note-notice"))
 
         val withoutNotice = htmlToSafePlainTextFallback("a".repeat(200_000) + "<p>tail</p>", chinese)
-        assertEquals("a".repeat(200_000), withoutNotice)
+        val partialNotice = chinese[R.string.reader_note_plain_text_partial_preview_notice]
+        assertTrue(withoutNotice.startsWith("a".repeat(200_000)))
+        assertTrue(withoutNotice.endsWith(chinese[R.string.reader_note_plain_text_partial_preview_notice]))
+        assertEquals(1, withoutNotice.split(partialNotice).size - 1)
         assertFalse(withoutNotice.contains("tail"))
     }
 

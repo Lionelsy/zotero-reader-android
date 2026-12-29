@@ -274,6 +274,10 @@
     <!-- NoteWebView：排版崩溃降级为纯文本后的重试入口 -->
     <string name="reader_note_web_view_retry_rich_text">重试加载排版</string>
 
+    <!-- NoteWebView：纯文本部分预览提示与纯文本加载失败文案 -->
+    <string name="reader_note_plain_text_partial_preview_notice">（笔记内容较长，仅显示开头部分内容）</string>
+    <string name="reader_note_plain_text_load_failed">（纯文本内容加载失败）</string>
+
     <!-- ExternalPdfOpener：mailto 链接没有可用的邮件应用 -->
     <string name="reader_external_email_app_missing">没有可用的邮件应用来打开这个链接</string>
 </resources>

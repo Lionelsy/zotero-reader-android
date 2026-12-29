@@ -112,6 +112,8 @@
     <string name="sidebar_ui_copy_empty_collection_title">这个分组里还没有文献</string>
     <string name="sidebar_ui_copy_empty_tag_search_title">没有找到匹配的文献</string>
     <string name="sidebar_ui_copy_empty_tag_title">这个标签下还没有文献</string>
+    <string name="sidebar_ui_copy_search_limit_chars">搜索内容过长：最多支持 %1$s 个字符，请缩短后再搜索</string>
+    <string name="sidebar_ui_copy_search_limit_terms">搜索关键词过多：最多支持 %1$s 个词，请减少关键词后再搜索</string>
 
     <!-- SyncCopy：同步状态、进度与完成提示。 -->
     <string name="sidebar_sync_copy_up_to_date">已是最新</string>

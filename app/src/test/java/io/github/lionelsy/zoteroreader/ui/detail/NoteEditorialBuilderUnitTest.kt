@@ -664,6 +664,18 @@ class NoteEditorialBuilderUnitTest {
         "<p><em>（笔记内容过大，已安全截断尾部以保障移动端稳定显示）</em></p>"
 
     @Test
+    fun healthTruncationNotice() {
+        val raw = "a".repeat(999934) + "<span title='abc'>" + "b".repeat(70) + "</span>"
+        val note = io.github.lionelsy.zoteroreader.data.zotero.ZoteroJsonParser.parseNote(
+            "NOTE0001", 1L, kotlinx.serialization.json.JsonObject(mapOf("note" to kotlinx.serialization.json.JsonPrimitive(raw))), { it })
+        val marker = NoteStoredNotice.TRUNCATED_END_MARKER
+        assertTrue(note.htmlContent.endsWith(marker))
+        val body = sanitizeNoteHtml(note.htmlContent, strings = zhStrings)
+        println("stored=${note.htmlContent.length} sanitized=${body.length} notice=${body.contains(marker)}")
+        assertTrue("notice survives HTML sanitization", body.contains(marker))
+    }
+
+    @Test
     fun trimIndentInPlaceMatchesStdlibOnEdgeCases() {
         val edges = listOf(
             "",

@@ -234,15 +234,19 @@ internal fun sanitizeNoteHtmlWithImagesInto(
         output.append(oversizedNoteFallback(rawHtml, strings))
         return NoteSanitizedImageMetadata(emptyList(), emptyList(), emptyList(), hasKeyedImageMarkup = false)
     }
+    val framing = splitStoredNoticeBoundary(rawHtml)
+    val bodyHtml = framing.bodyOf(rawHtml)
     val collector = NoteInlineImageCollector(inlineImages = inlineImages, limits = imageLimits)
+    if (framing.hasPrefix) output.append(framing.prefix)
     sanitizeNoteHtmlLinearInto(
         output = output,
-        rawHtml = rawHtml,
+        rawHtml = bodyHtml,
         darkTheme = darkTheme,
         inlineCollector = collector,
         strings = strings,
         emitImageFallbacks = emitImageFallbacks
     )
+    if (framing.hasSuffix) output.append(framing.suffix)
     return NoteSanitizedImageMetadata(
         referencedImageKeys = collector.referencedKeys.toList(),
         inlinedImageKeys = collector.inlinedKeys.toList(),

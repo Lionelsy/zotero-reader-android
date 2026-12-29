@@ -1445,6 +1445,8 @@ fun MainScreen(
                     PdfReaderUiCallbacks(
                         onClose = viewModel::closePdfReader,
                         onPageChanged = viewModel::onPdfPageChanged,
+                        onPageChangedForSession = viewModel::onPdfPageChangedFromSession,
+                        onSwitchAttachmentToExplicitPage = viewModel::switchPdfAttachmentInReaderToPage,
                         onSwitchAttachment = viewModel::switchPdfAttachmentInReader,
                         onOpenExternal = { file ->
                             viewModel.openFileExternally(
