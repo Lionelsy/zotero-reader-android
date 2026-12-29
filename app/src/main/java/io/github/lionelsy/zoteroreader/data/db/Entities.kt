@@ -29,7 +29,8 @@ data class CollectionEntity(
         Index(value = ["isRead"]),
         Index(value = ["deleted", "isTrashed"]),
         Index(value = ["deleted", "isTrashed", "dateAdded"]),
-        Index(value = ["isRead", "deleted", "isTrashed", "dateAdded"])
+        Index(value = ["isRead", "deleted", "isTrashed", "dateAdded"]),
+        Index(value = ["deleted", "isTrashed", "key"])
     ]
 )
 data class ItemEntity(

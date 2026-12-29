@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.data.notes
 
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.data.onedrive.openSafMirrorScanScopeOrNull
 import io.github.lionelsy.zoteroreader.domain.NoteImageAttachmentMetadataSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageInvalidationSource
 import io.github.lionelsy.zoteroreader.domain.NoteImageLimits
@@ -90,32 +91,30 @@ class NoteImageLocalResolver(
         }
 
         var reservedBytes = 0L
-        for (key in attemptedKeys) {
-            val attachment = attachmentsByKey[key]
-            if (attachment == null) {
-                results[key] = unavailable(key, NoteImageUnavailableReason.MISSING_ATTACHMENT)
-                continue
-            }
-            if (attachment.isDeleted) {
-                results[key] = unavailable(key, NoteImageUnavailableReason.DELETED_ATTACHMENT)
-                continue
-            }
-            when (classifyImageAttachment(attachment)) {
-                ImageAttachmentKind.NOT_IMAGE -> {
-                    results[key] = unavailable(key, NoteImageUnavailableReason.NOT_IMAGE_ATTACHMENT)
+        val scanScope = openSafMirrorScanScopeOrNull(localFiles, attemptedKeys)
+        val resolveAttempted: suspend () -> Unit = {
+            for (key in attemptedKeys) {
+                val attachment = attachmentsByKey[key]
+                if (attachment == null) {
+                    results[key] = unavailable(key, NoteImageUnavailableReason.MISSING_ATTACHMENT)
+                    continue
                 }
-                ImageAttachmentKind.UNSUPPORTED_IMAGE -> {
-                    results[key] = unavailable(key, NoteImageUnavailableReason.UNSUPPORTED_IMAGE_TYPE)
+                if (attachment.isDeleted) {
+                    results[key] = unavailable(key, NoteImageUnavailableReason.DELETED_ATTACHMENT)
+                    continue
                 }
-                ImageAttachmentKind.CANDIDATE -> {
-                    val result = resolveCandidate(key, attachment, reservedBytes)
-                    if (result is NoteImageLocalResult.Available) {
-                        reservedBytes += result.sizeBytes
+                when (classifyImageAttachment(attachment)) {
+                    ImageAttachmentKind.NOT_IMAGE -> results[key] = unavailable(key, NoteImageUnavailableReason.NOT_IMAGE_ATTACHMENT)
+                    ImageAttachmentKind.UNSUPPORTED_IMAGE -> results[key] = unavailable(key, NoteImageUnavailableReason.UNSUPPORTED_IMAGE_TYPE)
+                    ImageAttachmentKind.CANDIDATE -> {
+                        val result = resolveCandidate(key, attachment, reservedBytes)
+                        if (result is NoteImageLocalResult.Available) reservedBytes += result.sizeBytes
+                        results[key] = result
                     }
-                    results[key] = result
                 }
             }
         }
+        if (scanScope != null) { try { scanScope.run { resolveAttempted() } } finally { scanScope.close() } } else resolveAttempted()
         return orderedResults(keysInOrder, results)
     }
 

@@ -1983,13 +1983,31 @@ class MainViewModel(
     /** Monotonic id for local-folder probes so an older IO result cannot overwrite a newer one. */
     private val localFolderProbe = LocalMirrorProbeGate()
 
-    /**
-     * Monotonic id for offline-truth probes. Several triggers (init, settings changes, every cache
-     * mutation) can run concurrently, so only the newest result may publish the offline key sets
-     * and clear stale cache pointers. Without it a slow older probe could resurrect a key whose
-     * cache was just deleted.
-     */
-    private val offlineTruthProbe = AtomicLong(0L)
+    /** Single coordinator for cache statistics and offline truth: every refresh takes a new
+     * generation, one request = one optional stats traversal + one single-pass offline scan, and
+     * only the newest generation may clear stale pointers, publish keys or drop states. The three
+     * startup/mirror-path call sites request offline-only refreshes. */
+    private val cacheRefreshCoordinator: CacheRefreshCoordinator by lazy(LazyThreadSafetyMode.NONE) {
+        CacheRefreshCoordinator(
+            scope = viewModelScope, ioDispatcher = Dispatchers.IO,
+            loadCacheStats = { pdfCache.getCacheStats() },
+            loadCachedRows = { runCatching { libraryDao.getCachedAttachmentsOrderByLru() }.getOrDefault(emptyList()) },
+            loadCachedStates = { oneDriveFiles.downloadStates.value.values.filterIsInstance<DownloadState.Cached>() },
+            rowReadable = { row -> (pdfCache as? OfflineCacheProbe)?.isCachedFileUsable(row) ?: isOfflineTruth(row.localCachePath) },
+            cachedFileReadable = { state -> OneDriveFileManager.isReadableLocalFile(state.localFile) },
+            loadParentItemKeys = { chunk ->
+                runCatching { libraryDao.getAttachmentsByKeys(chunk) }.getOrDefault(emptyList())
+                    .associate { row -> row.key to row.parentItemKey }
+            },
+            reReadRow = { key -> libraryDao.getAttachmentByKey(key) },
+            clearStalePointerIfPathMatches = { key, path -> libraryDao.clearAttachmentCacheIfPathMatches(key, path) },
+            refreshParentAttachmentFlags = { parentKey -> libraryDao.refreshItemAttachmentFlags(parentKey) },
+            publishCacheStats = { stats -> _cacheStats.value = stats },
+            publishOfflineKeys = { keys -> _offlineAttachmentKeys.value = keys.attachmentKeys; _offlineItemKeys.value = keys.itemKeys },
+            dropUnreadableStates = { states -> (oneDriveFiles as? DownloadStateSynchronizer)?.dropCachedStates(states) },
+            onError = { error -> SafeCrashRecorder.recordNonFatal("viewmodel_cache_refresh", error) }
+        )
+    }
 
     /**
      * The mode the most recent sync attempt actually asked for, or null when this ViewModel has
@@ -2175,6 +2193,15 @@ class MainViewModel(
     private fun <T> daoFlow(block: (LibraryDao) -> Flow<T>): Flow<T> =
         libraryDaoSlot.filterNotNull().flatMapLatest(block)
 
+    /**
+     * DAO flow for read-only list/metadata projections whose output is a pure function of the
+     * current DB snapshot: [daoProjectionFlow] puts the sync-burst coalescing inside the DAO
+     * branch, right on the Room flow, so a burst backpressures the query instead of buffering
+     * behind `flatMapLatest`'s internal channel.
+     */
+    private fun <T> coalescedDaoFlow(block: (LibraryDao) -> Flow<T>): Flow<T> =
+        libraryDaoSlot.daoProjectionFlow<LibraryDao, T>(syncRunning, block)
+
     private val syncStateUpdates: Flow<SyncStateEntity?> = daoFlow { it.observeSyncState() }
         .catch { e ->
             SafeCrashRecorder.recordNonFatal("flow_sync_state", e)
@@ -2216,26 +2243,23 @@ class MainViewModel(
     // The projection is coalesced during sync bursts like the list projections, so a batch that
     // rewrites items does not republish the same five counters into Compose for every write.
     val sidebarCounts: StateFlow<SidebarCounts> = projectSidebarCounts(
-        source = daoFlow { it.observeSidebarCounts(limit = 50) },
-        syncRunning = syncRunning,
+        source = coalescedDaoFlow { it.observeSidebarCounts(limit = 50) },
         onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SidebarCounts())
 
     val collectionTreeNodes: StateFlow<List<CollectionTreeNode>> = projectCollectionTree(
-        collectionsSource = daoFlow { it.observeCollectionsWithCount() },
-        membershipsSource = daoFlow { it.observeActiveCollectionItemMemberships() },
+        collectionsSource = coalescedDaoFlow { it.observeCollectionsWithCount() },
+        membershipsSource = coalescedDaoFlow { it.observeActiveCollectionItemMemberships() },
         collapsed = _collapsedCollectionKeys,
         pinned = _pinnedCollectionKeys,
-        syncRunning = syncRunning,
         onExpanded = { expanded -> _expandedCollectionKeys.value = expanded },
         onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val visibleTags: StateFlow<List<TagWithCount>> = projectVisibleTags(
         showAutoTags = settings.map { it.showAutoTags },
-        tagSource = { includeAuto -> daoFlow { it.observeTags(includeAutomatic = includeAuto) } },
+        tagSource = { includeAuto -> coalescedDaoFlow { it.observeTags(includeAutomatic = includeAuto) } },
         filterQuery = _tagFilterQuery,
-        syncRunning = syncRunning,
         onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -2250,8 +2274,7 @@ class MainViewModel(
     // manual-tag map each ran their own full-table scan, so a sync batch invalidated both and the
     // two projections could briefly disagree within a frame.
     private val itemListMeta: StateFlow<List<ItemListMetaRow>> = projectItemListMeta(
-        source = daoFlow { it.observeListItemMeta() },
-        syncRunning = syncRunning,
+        source = coalescedDaoFlow { it.observeListItemMeta() },
         onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -2417,7 +2440,6 @@ class MainViewModel(
     val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?> = projectDisplayedNotes(
         navigationFilter = _navigationFilter,
         debouncedQuery = debouncedSearchQueryFlow,
-        syncRunning = syncRunning,
         noteSummaries = { query -> noteSummariesForQuery(query) },
         resetTracker = lastNotesQueryKey,
         onReset = { _notesLoaded.value = false },
@@ -2440,12 +2462,20 @@ class MainViewModel(
      */
     private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> =
         daoFlow { dao ->
-            noteSummariesForQueryFlow(
-                query = query,
+            // Coalesce each DAO source before noteSummariesForQueryFlow's multi-token combine,
+            // so the sample delay backpressures every token query instead of the combine
+            // draining them eagerly.
+            val sources = coalescedNoteSources(
                 allNotes = { dao.observeAllNoteSummaries() },
                 searchNotes = { pattern ->
                     dao.searchNoteSummaries(pattern).perfTraceFirstEmission("vm.search.notes")
                 },
+                syncRunning = syncRunning
+            )
+            noteSummariesForQueryFlow(
+                query = query,
+                allNotes = sources.allNotes,
+                searchNotes = sources.searchNotes,
                 onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
             )
         }
@@ -2824,22 +2854,13 @@ class MainViewModel(
         continueReadingValidityStarted = true
         viewModelScope.launch(safeCoroutineHandler) {
             daoFlow { dao ->
-                _continueReadingSession.flatMapLatest { session ->
-                    if (session == null) {
-                        flowOf(true)
-                    } else {
-                        dao.observeItemCoreDetails(session.itemKey).map { core ->
-                            core != null && core.activeAttachments.any {
-                                it.attachment.key == session.attachmentKey &&
-                                    it.attachment.isPdf() &&
-                                    !it.attachment.isDeleted
-                            }
-                        }
-                    }
-                }
-            }.collect { valid ->
-                if (!valid) clearContinueReadingForLibraryReset()
-            }
+                continueReadingValidityUpdates(
+                    dao = dao,
+                    sessions = _continueReadingSession,
+                    currentSession = { _continueReadingSession.value },
+                    onClear = { clearContinueReadingForLibraryReset() }
+                )
+            }.collect { }
         }
     }
 
@@ -3596,49 +3617,48 @@ class MainViewModel(
         attachment: AttachmentEntity, allPdfAttachments: List<AttachmentEntity>, file: File, landingPage: () -> Int?
     ): Boolean {
         val attemptGeneration = pdfSessionGenerations.allocate()
-        val outcome = publishPdfSessionAfterVerify(
-            readerCoordinator = readerCoordinator, request = request,
-            isStaleEpoch = { isStaleClearEpoch(startedEpoch) }, attemptGeneration = attemptGeneration,
-            currentSessionGeneration = pdfSessionGenerations::current,
-            refreshAttachment = { withContext(Dispatchers.IO) {
-                readTimestampOwner.stampCacheAccess(attachment.key) // LRU only, never marks read
-                libraryDao.getAttachmentByKey(attachment.key) ?: attachment } },
-            refreshAlternates = { withContext(Dispatchers.IO) {
-                libraryDao.getAttachmentsForItem(item.key).filter { it.isPdf() } }.ifEmpty { allPdfAttachments } },
-            verifyOpen = { pdfOpenVerifier.verify(file) },
-            clearProgress = { _pdfSwitchProgress.value = null },
-            markFailedKey = { key -> _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - key },
-            markReadOnOpen = { withContext(Dispatchers.IO) { readTimestampOwner.markItemReadOnOpen(item.key) } },
-            writeSession = { freshAttachment, refreshedAlternates, openVerified ->
-                val epoch = libraryEpoch()
-                val effectiveLanding = landingPage() ?: pdfProgressCoordinator.knownPageFor(freshAttachment.key, epoch)
-                val session = openedPdfSession(
-                    item = item, attachment = freshAttachment, filePath = file.absolutePath,
-                    alternateAttachments = pdfProgressCoordinator.withKnownPages(refreshedAlternates, epoch),
-                    landingPage = effectiveLanding, showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true,
-                    sessionGeneration = attemptGeneration, openVerified = openVerified
-                )
-                if (openVerified) {
-                    pdfProgressCoordinator.onSessionOpened(session, epoch).continueReading?.let(::applyContinueReadingRecord)
-                } else {
-                    val previous = _pdfSession.value
-                    if (previous != null && previous.openVerified) {
-                        pdfProgressCoordinator.onSessionClosed(epoch, previous, isClearingAllData.value).also { closed ->
-                            closed.continueReading?.let(::applyContinueReadingRecord)
-                            closed.roomWrite?.let(pdfProgressWriter::enqueue)
+        return publishOpenedPdfOutcome(
+            publish = {
+                publishPdfSessionAfterVerify(
+                    readerCoordinator = readerCoordinator, request = request,
+                    isStaleEpoch = { isStaleClearEpoch(startedEpoch) }, attemptGeneration = attemptGeneration,
+                    currentSessionGeneration = pdfSessionGenerations::current,
+                    refreshAttachment = { withContext(Dispatchers.IO) {
+                        readTimestampOwner.stampCacheAccess(attachment.key) // LRU only, never marks read
+                        libraryDao.getAttachmentByKey(attachment.key) ?: attachment } },
+                    refreshAlternates = { withContext(Dispatchers.IO) {
+                        libraryDao.getAttachmentsForItem(item.key).filter { it.isPdf() } }.ifEmpty { allPdfAttachments } },
+                    verifyOpen = { pdfOpenVerifier.verify(file) },
+                    clearProgress = { _pdfSwitchProgress.value = null },
+                    markFailedKey = { key -> _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - key },
+                    markReadOnOpen = { withContext(Dispatchers.IO) { readTimestampOwner.markItemReadOnOpen(item.key) } },
+                    writeSession = { freshAttachment, refreshedAlternates, openVerified ->
+                        val epoch = libraryEpoch()
+                        val effectiveLanding = landingPage() ?: pdfProgressCoordinator.knownPageFor(freshAttachment.key, epoch)
+                        val session = openedPdfSession(
+                            item = item, attachment = freshAttachment, filePath = file.absolutePath,
+                            alternateAttachments = pdfProgressCoordinator.withKnownPages(refreshedAlternates, epoch),
+                            landingPage = effectiveLanding, showTwoPageSpread = pdfTwoPageSpreadByItem[item.key] == true,
+                            sessionGeneration = attemptGeneration, openVerified = openVerified
+                        )
+                        if (openVerified) {
+                            pdfProgressCoordinator.onSessionOpened(session, epoch).continueReading?.let(::applyContinueReadingRecord)
+                        } else {
+                            val previous = _pdfSession.value
+                            if (previous != null && previous.openVerified) {
+                                pdfProgressCoordinator.onSessionClosed(epoch, previous, isClearingAllData.value).also { closed ->
+                                    closed.continueReading?.let(::applyContinueReadingRecord)
+                                    closed.roomWrite?.let(pdfProgressWriter::enqueue)
+                                }
+                            }
                         }
+                        _pdfSession.value = session
                     }
-                }
-                _pdfSession.value = session
-            }
+                )
+            },
+            onVerified = { readTimestampOwner.onOpened(item.key) },
+            refreshCache = { refreshCacheStats() }
         )
-        return when (outcome) {
-            PdfOpenPublishOutcome.Abandoned -> false
-            PdfOpenPublishOutcome.Unverified -> { refreshCacheStats(); refreshOfflineTruth(); true }
-            PdfOpenPublishOutcome.Verified -> {
-                readTimestampOwner.onOpened(item.key); refreshCacheStats(); refreshOfflineTruth(); true
-            }
-        }
     }
 
     /** What the file tasks of [pdfTasks] need from this ViewModel; every call is on the main thread. */
@@ -3720,7 +3740,7 @@ class MainViewModel(
                 is PdfSwitchCommitOutcome.Committed -> {
                     _failedPdfSwitchKeys.value = _failedPdfSwitchKeys.value - freshTarget.key
                     readTimestampOwner.onOpened(intent.sourceSession.itemKey)
-                    refreshCacheStats(); refreshOfflineTruth(); true
+                    refreshCacheStats(); true
                 }
                 is PdfSwitchCommitOutcome.VerificationFailed -> {
                     clearSwitchProgress(request); reportSwitchFailure(request, intent, outcome.error); true
@@ -3909,24 +3929,20 @@ class MainViewModel(
         return false
     }
 
-    /**
-     * Recomputes offline truth immediately and once more after the cancelled download has fully
-     * stopped. A cancel that lands inside the commit window keeps the committed copy and only
-     * writes its cache pointer while unwinding, so the post-stop probe is what turns its badge
-     * "offline" without adding any new source of truth.
-     */
+    /** Recomputes cache statistics and offline truth now and once more after the cancelled
+     * download stops (commit-window cancel: post-stop probe turns the badge offline). */
     private fun scheduleOfflineTruthRefresh(ownerJob: Job?, attachmentKey: String?) {
         refreshCacheStats()
-        refreshOfflineTruth()
+        scheduleOfflineTruthRefreshAfterStops(ownerJob, attachmentKey)
+    }
+
+    /** Post-stop half: waits for [ownerJob]/quiesce then requests exactly one combined refresh. */
+    private fun scheduleOfflineTruthRefreshAfterStops(ownerJob: Job?, attachmentKey: String?) {
         viewModelScope.launch(safeCoroutineHandler) {
             refreshOfflineTruthAfterDownloadStops(
-                ownerJob = ownerJob,
-                quiescer = oneDriveFiles as? DownloadQuiescer,
+                ownerJob = ownerJob, quiescer = oneDriveFiles as? DownloadQuiescer,
                 attachmentKey = attachmentKey
-            ) {
-                refreshCacheStats()
-                refreshOfflineTruth()
-            }
+            ) { refreshCacheStats() }
         }
     }
 
@@ -4178,7 +4194,6 @@ class MainViewModel(
                 if (isStaleClearEpoch(startedEpoch)) return@onSuccess
                 openFileExternally(context, file, title ?: attachment.filename, useChooser)
                 refreshCacheStats()
-                refreshOfflineTruth()
             }.onFailure { error ->
                 if (error !is CancellationException && !isStaleClearEpoch(startedEpoch)) {
                     showAttachmentFailure(prefix = null, error = error)
@@ -4297,7 +4312,6 @@ class MainViewModel(
                     )
                 )
                 refreshCacheStats()
-                refreshOfflineTruth()
             }.onFailure { error ->
                 if (error !is CancellationException && !isStaleClearEpoch(startedEpoch)) {
                     showAttachmentFailure(
@@ -4344,7 +4358,6 @@ class MainViewModel(
             }
             if (!isStaleClearEpoch(startedEpoch)) {
                 refreshCacheStats()
-                refreshOfflineTruth()
             }
         }
     }
@@ -4415,11 +4428,10 @@ class MainViewModel(
     }
 
     fun cancelAttachmentDownload(attachmentKey: String) {
-        // The one explicit stop. The intent for this PDF ends at once (a tap right after is a
-        // real new open), then its coroutine and the transfer it owns; the offline badges are
-        // re-probed once that download has actually stopped. Other PDFs keep downloading.
+        // The one explicit stop. `pdfTasks.cancel` always calls `host.cancelTask`, which schedules
+        // the immediate and post-stop refresh through [scheduleOfflineTruthRefresh]; no second
+        // refresh here. Other PDFs keep downloading.
         pdfTasks.cancel(attachmentKey)
-        refreshCacheStats()
     }
 
     // -------------------------------------------------------------------------
@@ -4834,7 +4846,6 @@ class MainViewModel(
                 result.onSuccess { report ->
                     emitSnackbar(translationBatchSummary(sourceLabel, report, deps.strings))
                     refreshCacheStats()
-                    refreshOfflineTruth()
                 }.onFailure { error ->
                     if (error !is CancellationException) {
                         showAttachmentFailure(
@@ -5054,7 +5065,6 @@ class MainViewModel(
             emitSnackbar = ::emitSnackbar,
             onSuccess = {
                 refreshCacheStats()
-                refreshOfflineTruth()
             },
             onFailure = { prefix, error ->
                 showAttachmentFailure(prefix = prefix, error = error)
@@ -5078,8 +5088,9 @@ class MainViewModel(
         if (collectionBatchId != null) activeCollectionBatchId = null
         _prefetchState.value = null
         refreshCacheStats()
-        refreshOfflineTruth()
-        scheduleOfflineTruthRefresh(job, null)
+        if (job != null) {
+            scheduleOfflineTruthRefreshAfterStops(ownerJob = job, attachmentKey = null)
+        }
         emitSnackbar(deps.strings[R.string.viewmodel_prefetch_cancelled])
     }
 
@@ -6090,15 +6101,11 @@ class MainViewModel(
     private fun isStaleClearEpoch(startedEpoch: Long): Boolean =
         isStaleClearResult(resultEpoch = startedEpoch, currentEpoch = libraryEpoch())
 
+    /** Refreshes cache statistics and offline truth in one generation of [cacheRefreshCoordinator]:
+     * one stats traversal + one single-pass offline scan, replacing every paired call. */
     fun refreshCacheStats() {
         if (deferredRuntime && !_runtimeReady.value) return
-        viewModelScope.launch(safeCoroutineHandler) {
-            runCatching { pdfCache.getCacheStats() }
-                .onSuccess { _cacheStats.value = it }
-        }
-        // Every cache mutation (download, eviction, removal, clear, limit change) must also
-        // recompute the offline truth; the badge never trusts a stale DB pointer or download state.
-        refreshOfflineTruth()
+        cacheRefreshCoordinator.request(includeStats = true)
     }
 
     /**
@@ -6125,82 +6132,11 @@ class MainViewModel(
         }
     }
 
-    /**
-     * Recomputes which attachments are *actually* offline: a recorded cache path must be a
-     * readable cache file inside this attachment's own key directory with a matching name
-     * (contract §1.2/I6), and a `DownloadState.Cached` only contributes when its own file passes
-     * the readability probe. Runs entirely on IO and publishes a plain key set, so the UI never
-     * performs file I/O on the main thread.
-     *
-     * A pointer that fails the check is also cleared (cache columns only) so the "已缓存离线"
-     * DB query stops listing an item whose file was deleted, renamed, or belongs to another key.
-     * The latest probe id wins: older results may not publish or clear anything.
-     */
+    /** Offline-only refresh (no stats scan) for the three startup/mirror-path points; shares
+     * [cacheRefreshCoordinator]'s generation with stats refreshes so a newer request always wins. */
     private fun refreshOfflineTruth() {
         if (deferredRuntime && !_runtimeReady.value) return
-        val probeId = offlineTruthProbe.incrementAndGet()
-        viewModelScope.launch(safeCoroutineHandler) {
-            val (attachmentKeys, itemKeys) = withContext(Dispatchers.IO) {
-                val rows = runCatching { libraryDao.getCachedAttachmentsOrderByLru() }
-                    .getOrDefault(emptyList())
-                val cacheProbe = pdfCache as? OfflineCacheProbe
-                fun rowIsOffline(row: AttachmentEntity): Boolean =
-                    cacheProbe?.isCachedFileUsable(row) ?: isOfflineTruth(row.localCachePath)
-                val readableRows = if (cacheProbe != null) {
-                    rows.filter { cacheProbe.isCachedFileUsable(it) }
-                } else {
-                    rows.filter { isOfflineTruth(it.localCachePath) }
-                }
-                val staleRows = rows.filterNot { rowIsOffline(it) }
-                if (offlineTruthProbeIsCurrent(probeId, offlineTruthProbe.get())) {
-                    staleRows.forEach { row ->
-                        runCatching {
-                            val stalePath = row.localCachePath ?: return@runCatching
-                            // Re-read before clearing: a download may have committed a new valid
-                            // pointer while this probe was running.
-                            val current = libraryDao.getAttachmentByKey(row.key)
-                            val currentIsOffline = current != null && rowIsOffline(current)
-                            if (!shouldClearStaleCachePointer(
-                                    currentLocalCachePath = current?.localCachePath,
-                                    stalePath = stalePath,
-                                    currentRowOffline = currentIsOffline
-                                )
-                            ) {
-                                return@runCatching
-                            }
-                            // Conditional on the same stale path so a concurrent commit that
-                            // happened after the re-read cannot be erased by this probe.
-                            libraryDao.clearAttachmentCacheIfPathMatches(row.key, stalePath)
-                            row.parentItemKey?.let { libraryDao.refreshItemAttachmentFlags(it) }
-                        }
-                    }
-                }
-                val cachedStates = oneDriveFiles.downloadStates.value.values
-                    .filterIsInstance<DownloadState.Cached>()
-                val keys = offlineTruthKeySets(
-                    rows = rows,
-                    cachedStates = cachedStates,
-                    rowReadable = { row -> rowIsOffline(row) },
-                    cachedFileReadable = { state ->
-                        OneDriveFileManager.isReadableLocalFile(state.localFile)
-                    },
-                    parentItemKeyFor = { attachmentKey ->
-                        runCatching {
-                            libraryDao.getAttachmentByKey(attachmentKey)?.parentItemKey
-                        }.getOrNull()
-                    }
-                )
-                keys.attachmentKeys to keys.itemKeys
-            }
-            // A newer probe (another cache mutation / settings change) wins; a slow older IO pass
-            // must not resurrect keys whose cache was deleted afterwards.
-            if (!offlineTruthProbeIsCurrent(probeId, offlineTruthProbe.get())) return@launch
-            _offlineAttachmentKeys.value = attachmentKeys
-            _offlineItemKeys.value = itemKeys
-            withContext(Dispatchers.IO) {
-                (oneDriveFiles as? DownloadStateSynchronizer)?.dropUnreadableCachedStates()
-            }
-        }
+        cacheRefreshCoordinator.request(includeStats = false)
     }
 
     fun emitSnackbar(message: String) {

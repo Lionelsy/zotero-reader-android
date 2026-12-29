@@ -11,9 +11,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CornerSize
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Button
@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -171,7 +172,6 @@ fun TransferQueueSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
-                .verticalScroll(rememberScrollState())
                 .testTag("transfer_queue_sheet")
         ) {
             Row(
@@ -196,43 +196,30 @@ fun TransferQueueSheet(
                     )
                 }
             }
-            if (snapshot.items.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.transfer_queue_empty),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 16.dp)
-                )
-            }
-            val batchItems = snapshot.items.filter { it.batchIds.isNotEmpty() || it.batchId != null }
-            val singleItems = snapshot.items.filter { it.batchIds.isEmpty() && it.batchId == null }
-            if (batchItems.isNotEmpty()) {
-                QueueSectionTitle(stringResource(R.string.transfer_queue_batches_title))
-                snapshot.batches.forEach { batch ->
-                    val items = batchItems.filter { it.belongsToBatch(batch.id) }
-                    if (items.isNotEmpty()) {
-                        BatchQueueHeader(
-                            batch = batch,
-                            onCancel = { onCancelBatch(batch.id) }
+            val rows = remember(snapshot) { buildTransferQueueSheetRows(snapshot) }
+            LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
+                items(items = rows, key = { it.key }) { row ->
+                    when (row) {
+                        TransferQueueSheetRow.Empty -> Text(
+                            text = stringResource(R.string.transfer_queue_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 16.dp)
                         )
-                        items.forEach { item ->
-                            QueueItemRow(
-                                item = item,
-                                onCancel = { onCancelItem(item.id) },
-                                onRetry = { onRetryItem(item.id) }
-                            )
-                        }
+                        TransferQueueSheetRow.BatchesSectionTitle ->
+                            QueueSectionTitle(stringResource(R.string.transfer_queue_batches_title))
+                        is TransferQueueSheetRow.BatchHeader -> BatchQueueHeader(
+                            batch = row.batch,
+                            onCancel = { onCancelBatch(row.batch.id) }
+                        )
+                        TransferQueueSheetRow.SinglesSectionTitle ->
+                            QueueSectionTitle(stringResource(R.string.transfer_queue_singles_title))
+                        is TransferQueueSheetRow.Item -> QueueItemRow(
+                            item = row.item,
+                            onCancel = { onCancelItem(row.item.id) },
+                            onRetry = { onRetryItem(row.item.id) }
+                        )
                     }
-                }
-            }
-            if (singleItems.isNotEmpty()) {
-                QueueSectionTitle(stringResource(R.string.transfer_queue_singles_title))
-                singleItems.forEach { item ->
-                    QueueItemRow(
-                        item = item,
-                        onCancel = { onCancelItem(item.id) },
-                        onRetry = { onRetryItem(item.id) }
-                    )
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))

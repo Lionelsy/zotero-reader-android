@@ -211,4 +211,63 @@ class OfflineTruthTest {
         assertEquals(AttachmentResolutionSource.MIRROR, manager.lastResolutionSource(key))
         assertEquals(0, server.requestCount)
     }
+
+    @Test
+    fun dropCachedStatesUsesScannedStatesWithoutReprobingTheFile() = runBlocking {
+        val cacheDir = tempFolder.newFolder("pdf_cache4")
+        val mirrorDir = tempFolder.newFolder("mirror4")
+        val key = "MIRROR03"
+        val mirrorFile = File(mirrorDir, "$key/Paper.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes("%PDF-1.7 mirror".toByteArray())
+        }
+        val prefs = AppPreferences.createForTesting(strings = strings).apply {
+            localStorageMirrorPath = mirrorDir.absolutePath
+        }
+        val metadata = FakeAttachmentCacheMetadataStore()
+        val attachment = AttachmentEntity(
+            key = key,
+            parentItemKey = "ITEM1",
+            filename = "Paper.pdf",
+            contentType = "application/pdf"
+        )
+        metadata.putAttachment(attachment)
+        val manager = OneDriveFileManager(
+            cacheRootDir = cacheDir,
+            metadataStore = metadata,
+            prefs = prefs,
+            authService = FakeOneDriveAuthService(),
+            okHttpClient = OkHttpClient(),
+            graphBaseUrl = server.url("/").toString(),
+            strings = strings
+        )
+
+        val resolved = manager.ensureLocalMirrorAttachment(attachment)
+        assertTrue(resolved.isSuccess)
+        assertEquals(0, server.requestCount)
+        val firstState = manager.downloadStates.value[key] as DownloadState.Cached
+        assertTrue(mirrorFile.isFile && mirrorFile.canRead() && mirrorFile.length() > 0L)
+        assertEquals(mirrorFile.absolutePath, firstState.localFile.absolutePath)
+
+        manager.dropCachedStates(listOf(firstState))
+        assertNull(
+            "a scanned unreadable state must be dropped without re-probing the readable file",
+            manager.downloadStates.value[key]
+        )
+
+        val resolvedAgain = manager.ensureLocalMirrorAttachment(attachment)
+        assertTrue(resolvedAgain.isSuccess)
+        assertEquals(0, server.requestCount)
+        val secondState = manager.downloadStates.value[key] as DownloadState.Cached
+
+        manager.dropCachedStates(emptyList())
+        assertTrue(manager.downloadStates.value[key] is DownloadState.Cached)
+        assertTrue(manager.downloadStates.value[key] === secondState)
+
+        manager.dropCachedStates(
+            listOf(DownloadState.Cached("OTHER", File("/nonexistent"), 1L))
+        )
+        assertTrue(manager.downloadStates.value[key] is DownloadState.Cached)
+        assertTrue(manager.downloadStates.value[key] === secondState)
+    }
 }

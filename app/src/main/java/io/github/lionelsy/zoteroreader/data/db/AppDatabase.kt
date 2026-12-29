@@ -10,7 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** Single source of truth for the Room schema version: both the annotation and open plan use it. */
-internal const val APP_DATABASE_SCHEMA_VERSION = 4
+internal const val APP_DATABASE_SCHEMA_VERSION = 5
 
 @Database(
     entities = [
@@ -210,6 +210,27 @@ abstract class AppDatabase : RoomDatabase() {
         }
 
         /**
+         * Strictly non-destructive schema migration v4 -> v5.
+         *
+         * Adds the `items` (`deleted`, `isTrashed`, `key`) composite index so keyset paging of
+         * active FTS source rows (`WHERE deleted = 0 AND isTrashed = 0 ORDER BY key LIMIT :limit`
+         * and its `key > :afterKey` continuation) walks the index in key order instead of
+         * filtering another index and sorting every page in a temporary B-tree.
+         *
+         * Only one `CREATE INDEX IF NOT EXISTS` runs: no table, column, row, FTS row or
+         * `bilingual_pairs` choice is altered, and a rerun is a no-op. The index needs no
+         * `ANALYZE` statistics to be chosen; the production database never runs `ANALYZE`.
+         */
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_items_deleted_isTrashed_key` " +
+                        "ON `items` (`deleted`, `isTrashed`, `key`)"
+                )
+            }
+        }
+
+        /**
          * Explicit non-destructive Room migrations.
          *
          * Destructive fallback (`fallbackToDestructiveMigration`) is intentionally disabled so
@@ -218,7 +239,7 @@ abstract class AppDatabase : RoomDatabase() {
          * version bump MUST append a tested [Migration] here.
          */
         val ALL_MIGRATIONS: Array<Migration> =
-            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 
         private val SECURE_DELETE_CALLBACK = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {

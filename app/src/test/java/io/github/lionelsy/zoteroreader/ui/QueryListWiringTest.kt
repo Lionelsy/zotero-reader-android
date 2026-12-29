@@ -47,8 +47,8 @@ import java.io.IOException
  * - every searched non-root view offers the whole-library action;
  * - list selections apply the search term before the filter, and detail-pane chips clear the term
  *   while a sidebar switch keeps it;
- * - sync-burst projections coalesce their sources into five pipeline functions with the same
- *   catch/flowOn fallbacks;
+ * - the five sync-burst projection pipelines keep their catch/flowOn fallbacks, while their
+ *   DAO sources are coalesced at the DAO branch before reaching them;
  * - page changes plan only attachment progress, while open/pause/leave own `items.lastReadAt`
  *   (the database effect of a real page change is driven by `PdfReaderWiringInstrumentedTest`);
  * - a changed list key resets the loaded gate once, not on reconnecting to the same list.
@@ -521,8 +521,9 @@ class QueryListWiringTest {
         val seen = mutableListOf<SidebarCounts>()
         backgroundScope.launch {
             projectSidebarCounts(
-                source = flowOf(SidebarCountsRow(1, 2, 3, 4, 5), SidebarCountsRow(1, 2, 3, 4, 5)),
-                syncRunning = MutableStateFlow(false),
+                source = flowOf(Unit).daoProjectionFlow(MutableStateFlow(false)) {
+                    flowOf(SidebarCountsRow(1, 2, 3, 4, 5), SidebarCountsRow(1, 2, 3, 4, 5))
+                },
                 onError = { _, _ -> },
                 dispatcher = dispatcher
             ).collect { seen += it }
@@ -544,8 +545,7 @@ class QueryListWiringTest {
         val errors = mutableListOf<String>()
         backgroundScope.launch {
             projectSidebarCounts(
-                source = source,
-                syncRunning = running,
+                source = flowOf(Unit).daoProjectionFlow(running) { source },
                 onError = { tag, _ -> errors += tag },
                 dispatcher = dispatcher
             ).collect { seen += it }
@@ -579,8 +579,7 @@ class QueryListWiringTest {
         val failedErrors = mutableListOf<String>()
         backgroundScope.launch {
             projectSidebarCounts(
-                source = failingFlow(),
-                syncRunning = MutableStateFlow(false),
+                source = flowOf(Unit).daoProjectionFlow(MutableStateFlow(false)) { failingFlow() },
                 onError = { tag, _ -> failedErrors += tag },
                 dispatcher = dispatcher
             ).collect { failedSeen += it }
@@ -594,8 +593,7 @@ class QueryListWiringTest {
         val metaSeen = mutableListOf<List<ItemListMetaRow>>()
         backgroundScope.launch {
             projectItemListMeta(
-                source = metaSource,
-                syncRunning = metaRunning,
+                source = flowOf(Unit).daoProjectionFlow(metaRunning) { metaSource },
                 onError = { tag, _ -> failedErrors += tag },
                 dispatcher = dispatcher
             ).collect { metaSeen += it }
@@ -617,8 +615,7 @@ class QueryListWiringTest {
         assertEquals("after sync drops, the first value is delivered immediately", 4, metaSeen.last().single().noteCount)
 
         val metaFailed = projectItemListMeta(
-            source = failingFlow(),
-            syncRunning = MutableStateFlow(false),
+            source = flowOf(Unit).daoProjectionFlow(MutableStateFlow(false)) { failingFlow() },
             onError = { tag, _ -> failedErrors += tag },
             dispatcher = UnconfinedTestDispatcher(testScheduler)
         ).first()
@@ -645,7 +642,6 @@ class QueryListWiringTest {
             membershipsSource = flowOf(memberships),
             collapsed = flowOf(emptySet()),
             pinned = flowOf(emptySet()),
-            syncRunning = flowOf(false),
             onExpanded = { expandedEvents += it },
             onError = { _, _ -> },
             dispatcher = dispatcher
@@ -663,7 +659,6 @@ class QueryListWiringTest {
             membershipsSource = flowOf(memberships),
             collapsed = flowOf(setOf("P")),
             pinned = flowOf(emptySet()),
-            syncRunning = flowOf(false),
             onExpanded = {},
             onError = { _, _ -> },
             dispatcher = dispatcher
@@ -677,7 +672,6 @@ class QueryListWiringTest {
             membershipsSource = flowOf(memberships),
             collapsed = flowOf(emptySet()),
             pinned = flowOf(emptySet()),
-            syncRunning = flowOf(false),
             onExpanded = {},
             onError = { tag, _ -> errors += tag },
             dispatcher = dispatcher
@@ -691,7 +685,6 @@ class QueryListWiringTest {
             membershipsSource = failingFlow(),
             collapsed = flowOf(emptySet()),
             pinned = flowOf(emptySet()),
-            syncRunning = flowOf(false),
             onExpanded = {},
             onError = { tag, _ -> membershipErrors += tag },
             dispatcher = dispatcher
@@ -706,7 +699,6 @@ class QueryListWiringTest {
             membershipsSource = flowOf(memberships),
             collapsed = flowOf(emptySet()),
             pinned = flowOf(emptySet()),
-            syncRunning = flowOf(false),
             onExpanded = { throw IOException("tree build") },
             onError = { tag, _ -> treeErrors += tag },
             dispatcher = dispatcher
@@ -735,7 +727,6 @@ class QueryListWiringTest {
             showAutoTags = showAuto,
             tagSource = tagSource,
             filterQuery = filter,
-            syncRunning = MutableStateFlow(false),
             onError = { _, _ -> },
             dispatcher = UnconfinedTestDispatcher(testScheduler)
         ).first()
@@ -749,7 +740,6 @@ class QueryListWiringTest {
             showAutoTags = showAuto,
             tagSource = tagSource,
             filterQuery = flowOf("  m "),
-            syncRunning = MutableStateFlow(false),
             onError = { _, _ -> },
             dispatcher = UnconfinedTestDispatcher(testScheduler)
         ).first()
@@ -759,7 +749,6 @@ class QueryListWiringTest {
             showAutoTags = flowOf(true),
             tagSource = tagSource,
             filterQuery = flowOf(""),
-            syncRunning = MutableStateFlow(false),
             onError = { _, _ -> },
             dispatcher = UnconfinedTestDispatcher(testScheduler)
         ).first()
@@ -771,7 +760,6 @@ class QueryListWiringTest {
             showAutoTags = flowOf(false),
             tagSource = { failingFlow() },
             filterQuery = flowOf(""),
-            syncRunning = MutableStateFlow(false),
             onError = { tag, _ -> tagErrors += tag },
             dispatcher = UnconfinedTestDispatcher(testScheduler)
         ).first()
@@ -785,9 +773,8 @@ class QueryListWiringTest {
         backgroundScope.launch {
             projectVisibleTags(
                 showAutoTags = flowOf(false),
-                tagSource = { tagBurstSource },
+                tagSource = { flowOf(Unit).daoProjectionFlow(tagRunning) { tagBurstSource } },
                 filterQuery = flowOf(""),
-                syncRunning = tagRunning,
                 onError = { _, _ -> },
                 dispatcher = dispatcher
             ).collect { tagSeen += it }
@@ -815,8 +802,7 @@ class QueryListWiringTest {
             projectDisplayedNotes(
                 navigationFilter = notesFilter,
                 debouncedQuery = notesQuery,
-                syncRunning = noteRunning,
-                noteSummaries = { noteSource },
+                noteSummaries = { flowOf(Unit).daoProjectionFlow(noteRunning) { noteSource } },
                 resetTracker = tracker,
                 onReset = { resetCount += 1 },
                 onError = { _, _ -> },
@@ -844,7 +830,6 @@ class QueryListWiringTest {
         val sameKeyProjection = projectDisplayedNotes(
             navigationFilter = MutableStateFlow(NavigationFilter.AllNotes),
             debouncedQuery = MutableStateFlow(""),
-            syncRunning = MutableStateFlow(false),
             noteSummaries = { flowOf(listOf(note("N1"))) },
             resetTracker = ListLoadResetTracker<ListQueryKey>(),
             onReset = { resetCount += 1 },
@@ -858,7 +843,6 @@ class QueryListWiringTest {
         val failedNotes = projectDisplayedNotes(
             navigationFilter = flowOf(NavigationFilter.AllNotes),
             debouncedQuery = flowOf(""),
-            syncRunning = flowOf(false),
             noteSummaries = { failingFlow() },
             resetTracker = ListLoadResetTracker<ListQueryKey>(),
             onReset = {},

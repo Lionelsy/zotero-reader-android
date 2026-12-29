@@ -420,6 +420,14 @@ abstract class LibraryDao {
     @Query("SELECT * FROM items WHERE `key` = :itemKey AND deleted = 0 AND isTrashed = 0")
     abstract suspend fun getItemCoreDetails(itemKey: String): ItemCoreDetails?
 
+    /**
+     * Lightweight liveness probe: item `deleted = 0 AND isTrashed = 0` and the recorded PDF
+     * attachment exists, belongs to it, is undeleted and passes [AttachmentEntity.isPdf] in one
+     * `SELECT EXISTS` over only `items`/`attachments` (see [CONTINUE_READING_TARGET_LIVE_SQL]).
+     */
+    @Query(CONTINUE_READING_TARGET_LIVE_SQL)
+    abstract fun observeContinueReadingTargetLive(itemKey: String, attachmentKey: String): Flow<Boolean>
+
     @Query(NOTE_META_WITH_LENGTHS_SQL)
     abstract suspend fun getNoteMetaWithLengths(noteKey: String): NoteMetaWithLengths?
 
@@ -1653,6 +1661,24 @@ abstract class LibraryDao {
     companion object {
         internal const val SQLITE_BIND_CHUNK = 500
         internal const val FTS_INSERT_BATCH = 200
+
+        /**
+         * Exact statement behind [observeContinueReadingTargetLive]: active item + undeleted PDF
+         * attachment owned by it (`isPdf` mirrored case-insensitively). Only `items` and
+         * `attachments` are referenced; kept as a `const` so
+         * [io.github.lionelsy.zoteroreader.data.db.ContinueReadingTargetLiveSqlTest] executes it.
+         */
+        internal const val CONTINUE_READING_TARGET_LIVE_SQL =
+            "SELECT EXISTS(" +
+                "SELECT 1 FROM items i " +
+                "WHERE i.`key` = :itemKey AND i.deleted = 0 AND i.isTrashed = 0 " +
+                "AND EXISTS(" +
+                "SELECT 1 FROM attachments a " +
+                "WHERE a.`key` = :attachmentKey " +
+                "AND a.parentItemKey = :itemKey " +
+                "AND a.isDeleted = 0 " +
+                "AND (LOWER(a.contentType) = 'application/pdf' OR LOWER(a.filename) LIKE '%.pdf')" +
+                "))"
 
         /** First keyset page of active FTS source rows, ordered by SQLite BINARY `key`. */
         internal const val ACTIVE_ITEMS_FOR_FTS_FIRST_PAGE_SQL =

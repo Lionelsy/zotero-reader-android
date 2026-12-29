@@ -21,27 +21,24 @@ import org.junit.runner.RunWith
  * Migration coverage for [AppDatabase] that runs against the **real Android SQLite** engine
  * (framework `SQLiteDatabase` via `SupportSQLiteDatabase`), not Robolectric or a desktop JDBC
  * substitute. It exercises the exact schema versions exported to `app/schemas`
- * (`io.github.lionelsy.zoteroreader.data.db.AppDatabase/1.json`, `2.json`, `3.json`, `4.json`)
- * through [MigrationTestHelper], which is mounted as androidTest assets by `app/build.gradle.kts`
+ * (`io.github.lionelsy.zoteroreader.data.db.AppDatabase/1.json` .. `5.json`) through
+ * [MigrationTestHelper], which is mounted as androidTest assets by `app/build.gradle.kts`
  * (`androidTest.assets.srcDir("$projectDir/schemas")`).
  *
  * Every supported upgrade path is covered:
- *  - v1 -> v4 (fresh installs from the first release): `MIGRATION_1_2` + `MIGRATION_2_3` +
- *    `MIGRATION_3_4`
- *  - v2 -> v4 (installs that already have the v2 indices): `MIGRATION_2_3` + `MIGRATION_3_4`
- *  - v3 -> v4 (installs that already rebuilt the FTS index): `MIGRATION_3_4`
+ *  - v1 -> v5 (fresh installs from the first release): `MIGRATION_1_2` + `MIGRATION_2_3` +
+ *    `MIGRATION_3_4` + `MIGRATION_4_5`
+ *  - v2 -> v5: `MIGRATION_2_3` + `MIGRATION_3_4` + `MIGRATION_4_5`
+ *  - v3 -> v5: `MIGRATION_3_4` + `MIGRATION_4_5`
+ *  - v4 -> v5 (installs already at v4): `MIGRATION_4_5`
  *
  * The assertions pin the guarantees the migrations promise:
- *  - local read state (`isRead`, `lastReadAt`) survives untouched,
- *  - per-PDF reading position (`lastReadPage`, `totalPages`) and cache pointers
- *    (`localCachePath`, `remoteETag`, `cachedSizeBytes`, `lastOpenedAt`) survive untouched,
- *  - the manually maintained `item_fts` table is rebuilt/backfilled from pre-existing local data
- *    (tags ordered by `(itemKey, tag)`, notes ordered by `(parentItemKey, rowid)`, deleted notes
- *    and trashed/deleted items excluded, abstract capped at 8,000 chars); the new `creatorsText`
- *    column starts empty because SQLite cannot parse `items.creatorsJson`,
- *  - `item_fts.itemKey` is `notindexed` so key prefixes never match search queries,
- *  - the v2/v3 indices exist after the upgrade,
- *  - the v4 `bilingual_pairs` table exists with the entity's exact nullable-key shape,
+ *  - local read state, PDF reading position, cache pointers, bilingual pairs and the manually
+ *    maintained `item_fts` rows survive every upgrade; the v4 -> v5 migration only adds the
+ *    composite index `index_items_deleted_isTrashed_key` on `items` (`deleted`, `isTrashed`, `key`)
+ *    and leaves every table, row and `notindexed=itemKey` declaration untouched,
+ *  - the v2/v3 indices exist after the upgrade and the v5 index exists on every path,
+ *  - the v5 index serves both FTS keyset paging queries without a temporary B-tree sort,
  *  - ordinary queries (including the production DAO) still read the migrated rows.
  */
 @RunWith(AndroidJUnit4::class)
@@ -57,8 +54,8 @@ class MigrationInstrumentedTest {
         get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test
-    fun v1ToV4_preservesReadPageCachePointers_andBackfillsFts() {
-        val dbName = DATABASE_V1_TO_V4
+    fun v1ToV5_preservesReadPageCachePointers_andBackfillsFts() {
+        val dbName = DATABASE_V1_TO_V5
 
         helper.createDatabase(dbName, 1).use { legacyDatabase ->
             seedLegacyV1V2Database(legacyDatabase)
@@ -70,14 +67,15 @@ class MigrationInstrumentedTest {
             true,
             AppDatabase.MIGRATION_1_2,
             AppDatabase.MIGRATION_2_3,
-            AppDatabase.MIGRATION_3_4
+            AppDatabase.MIGRATION_3_4,
+            AppDatabase.MIGRATION_4_5
         )
         try {
             assertEquals(APP_DATABASE_VERSION, migrated.version)
 
             assertUserOwnedStatePreserved(migrated)
             assertFtsBackfilledFromLegacyRows(migrated)
-            assertIndicesPresent(migrated, V2_INDICES + V3_INDICES)
+            assertIndicesPresent(migrated, V2_INDICES + V3_INDICES + V5_INDICES)
             assertBilingualPairsTable(migrated)
             assertBasicSqlQueries(migrated)
         } finally {
@@ -90,8 +88,8 @@ class MigrationInstrumentedTest {
     }
 
     @Test
-    fun v2ToV4_rebuildsFtsWithoutStaleRows_andPreservesUserState() {
-        val dbName = DATABASE_V2_TO_V4
+    fun v2ToV5_rebuildsFtsWithoutStaleRows_andPreservesUserState() {
+        val dbName = DATABASE_V2_TO_V5
 
         helper.createDatabase(dbName, 2).use { legacyDatabase ->
             seedLegacyV1V2Database(legacyDatabase)
@@ -111,7 +109,8 @@ class MigrationInstrumentedTest {
             APP_DATABASE_VERSION,
             true,
             AppDatabase.MIGRATION_2_3,
-            AppDatabase.MIGRATION_3_4
+            AppDatabase.MIGRATION_3_4,
+            AppDatabase.MIGRATION_4_5
         )
         try {
             assertEquals(APP_DATABASE_VERSION, migrated.version)
@@ -127,7 +126,7 @@ class MigrationInstrumentedTest {
                 )
             )
             assertFtsBackfilledFromLegacyRows(migrated)
-            assertIndicesPresent(migrated, V2_INDICES + V3_INDICES)
+            assertIndicesPresent(migrated, V2_INDICES + V3_INDICES + V5_INDICES)
             assertBilingualPairsTable(migrated)
             assertBasicSqlQueries(migrated)
         } finally {
@@ -136,8 +135,8 @@ class MigrationInstrumentedTest {
     }
 
     @Test
-    fun v3ToV4_addsThePairTableAndRebuildsFtsWithCreatorsText() {
-        val dbName = DATABASE_V3_TO_V4
+    fun v3ToV5_addsThePairTableAndRebuildsFtsWithCreatorsText() {
+        val dbName = DATABASE_V3_TO_V5
 
         helper.createDatabase(dbName, 3).use { legacyDatabase ->
             seedLegacyV1V2Database(legacyDatabase)
@@ -164,12 +163,15 @@ class MigrationInstrumentedTest {
             dbName,
             APP_DATABASE_VERSION,
             true,
-            AppDatabase.MIGRATION_3_4
+            AppDatabase.MIGRATION_3_4,
+            AppDatabase.MIGRATION_4_5
         )
         try {
             assertEquals(APP_DATABASE_VERSION, migrated.version)
 
             assertUserOwnedStatePreserved(migrated)
+            assertIndicesPresent(migrated, V2_INDICES + V3_INDICES + V5_INDICES)
+            assertItemsPagingIndexShape(migrated)
             assertBilingualPairsTable(migrated)
             assertBasicSqlQueries(migrated)
             assertEquals(
@@ -197,6 +199,85 @@ class MigrationInstrumentedTest {
         } finally {
             migrated.close()
         }
+    }
+
+    @Test
+    fun v4ToV5_addsTheCompositePagingIndexAndPreservesRows() {
+        val dbName = DATABASE_V4_TO_V5
+
+        helper.createDatabase(dbName, 4).use { legacyDatabase ->
+            seedLegacyV1V2Database(legacyDatabase)
+            // v4 already has creatorsText and the local pair table. Seed both so the index-only
+            // v5 migration is proven not to drop, recreate or refill either of them.
+            legacyDatabase.execSQL(
+                "INSERT INTO item_fts (itemKey, title, creatorsSummary, creatorsText, " +
+                    "publicationTitle, abstractNote, tagsText, notesText) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                arrayOf<Any?>(
+                    ITEM_KEY,
+                    "Deep Reading",
+                    "Ada Lovelace",
+                    "",
+                    "Journal of Migrations",
+                    "abstracttoken " + "A".repeat(FTS_ABSTRACT_CAP - "abstracttoken ".length),
+                    "alpha beta",
+                    "Research note noteonlytoken"
+                )
+            )
+            legacyDatabase.execSQL(
+                "INSERT INTO bilingual_pairs (`itemKey`, `originalAttachmentKey`, `bilingualAttachmentKey`) " +
+                    "VALUES (?, ?, NULL)",
+                arrayOf<Any?>(ITEM_KEY, ATTACHMENT_KEY)
+            )
+            legacyDatabase.execSQL(
+                "INSERT INTO bilingual_pairs (`itemKey`, `originalAttachmentKey`, `bilingualAttachmentKey`) " +
+                    "VALUES (?, NULL, ?)",
+                arrayOf<Any?>(TRASHED_ITEM_KEY, SECOND_ATTACHMENT_KEY)
+            )
+        }
+
+        val migrated = helper.runMigrationsAndValidate(
+            dbName,
+            APP_DATABASE_VERSION,
+            true,
+            AppDatabase.MIGRATION_4_5
+        )
+        try {
+            assertEquals(APP_DATABASE_VERSION, migrated.version)
+            assertEquals(5, migrated.version)
+
+            assertUserOwnedStatePreserved(migrated)
+            assertFtsBackfilledFromLegacyRows(migrated)
+            assertIndicesPresent(migrated, V2_INDICES + V3_INDICES + V5_INDICES)
+            assertItemsPagingIndexShape(migrated)
+            assertBilingualPairsTable(migrated, expectedRows = 2L)
+            assertEquals(
+                ATTACHMENT_KEY,
+                migrated.stringValue(
+                    "SELECT originalAttachmentKey FROM bilingual_pairs WHERE `itemKey` = ?",
+                    ITEM_KEY
+                )
+            )
+            assertEquals(
+                SECOND_ATTACHMENT_KEY,
+                migrated.stringValue(
+                    "SELECT bilingualAttachmentKey FROM bilingual_pairs WHERE `itemKey` = ?",
+                    TRASHED_ITEM_KEY
+                )
+            )
+
+            // Real Android SQLite must use the new index for both FTS paging queries on a
+            // non-trivial active set; the synthetic rows are removed before the library checks.
+            seedPagingIndexRows(migrated)
+            assertFtsPagingQueriesAvoidTemporaryBTree(migrated)
+            migrated.execSQL("DELETE FROM items WHERE `key` LIKE 'PV5-%'")
+            assertEquals(3L, migrated.longValue("SELECT COUNT(*) FROM items"))
+
+            assertBasicSqlQueries(migrated)
+        } finally {
+            migrated.close()
+        }
+
+        assertProductionDaoReadsMigratedRows(dbName)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -505,11 +586,78 @@ class MigrationInstrumentedTest {
         }
     }
 
+    private fun assertItemsPagingIndexShape(db: SupportSQLiteDatabase) {
+        val columns = mutableListOf<String>()
+        db.query("PRAGMA index_info(`index_items_deleted_isTrashed_key`)").use { cursor ->
+            while (cursor.moveToNext()) {
+                columns += cursor.getString(cursor.getColumnIndexOrThrow("name"))
+            }
+        }
+        assertEquals(listOf("deleted", "isTrashed", "key"), columns)
+        var seen = false
+        db.query("PRAGMA index_list(`items`)").use { cursor ->
+            val nameColumn = cursor.getColumnIndexOrThrow("name")
+            val uniqueColumn = cursor.getColumnIndexOrThrow("unique")
+            val partialColumn = cursor.getColumnIndexOrThrow("partial")
+            while (cursor.moveToNext()) {
+                if (cursor.getString(nameColumn) == "index_items_deleted_isTrashed_key") {
+                    seen = true
+                    assertEquals(0, cursor.getInt(uniqueColumn))
+                    assertEquals(0, cursor.getInt(partialColumn))
+                }
+            }
+        }
+        assertTrue("PRAGMA index_list(items) must contain the v5 paging index", seen)
+    }
+
+    private fun seedPagingIndexRows(db: SupportSQLiteDatabase) {
+        db.beginTransaction()
+        try {
+            for (i in 0 until 240) {
+                val key = "PV5-%04d".format((i * 37) % 240)
+                insertItem(db, key, "Paging $key", "2024-01-01T00:00:00Z")
+            }
+            for (i in 0 until 20) {
+                insertItem(db, "PV5-D%02d".format(i), "Deleted $i", "2024-01-01T00:00:00Z", deleted = true)
+                insertItem(db, "PV5-T%02d".format(i), "Trashed $i", "2024-01-01T00:00:00Z", isTrashed = true)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun assertFtsPagingQueriesAvoidTemporaryBTree(db: SupportSQLiteDatabase) {
+        val queries = listOf(
+            "FIRST page" to LibraryDao.ACTIVE_ITEMS_FOR_FTS_FIRST_PAGE_SQL.replace(":limit", "100"),
+            "AFTER_KEY page" to LibraryDao.ACTIVE_ITEMS_FOR_FTS_AFTER_KEY_PAGE_SQL
+                .replace(":afterKey", "'PV5-0000'")
+                .replace(":limit", "100")
+        )
+        for ((label, sql) in queries) {
+            val details = mutableListOf<String>()
+            db.query("EXPLAIN QUERY PLAN $sql").use { cursor ->
+                val detailColumn = cursor.getColumnIndex("detail")
+                    .let { if (it >= 0) it else cursor.columnCount - 1 }
+                while (cursor.moveToNext()) details += cursor.getString(detailColumn)
+            }
+            val plan = details.joinToString("\n")
+            assertTrue(
+                "$label must use index_items_deleted_isTrashed_key, plan was:\n$plan",
+                Regex("SEARCH (TABLE )?items USING INDEX index_items_deleted_isTrashed_key").containsMatchIn(plan)
+            )
+            assertFalse(
+                "$label must not use a temporary B-tree, plan was:\n$plan",
+                plan.uppercase().contains("USE TEMP B-TREE FOR ORDER BY")
+            )
+        }
+    }
+
     /**
      * The v4 pair table must accept the entity's shape: a required item key as primary key plus
      * two nullable attachment keys, so the user can store one side before choosing the other.
      */
-    private fun assertBilingualPairsTable(db: SupportSQLiteDatabase) {
+    private fun assertBilingualPairsTable(db: SupportSQLiteDatabase, expectedRows: Long = 0L) {
         assertEquals(
             "MIGRATION_3_4 did not create bilingual_pairs",
             1L,
@@ -537,7 +685,7 @@ class MigrationInstrumentedTest {
             ),
             columns
         )
-        assertEquals(0L, db.longValue("SELECT COUNT(*) FROM bilingual_pairs"))
+        assertEquals(expectedRows, db.longValue("SELECT COUNT(*) FROM bilingual_pairs"))
     }
 
     private fun assertBasicSqlQueries(db: SupportSQLiteDatabase) {
@@ -679,11 +827,12 @@ class MigrationInstrumentedTest {
         }
 
     private companion object {
-        const val APP_DATABASE_VERSION = 4
+        const val APP_DATABASE_VERSION = 5
 
-        const val DATABASE_V1_TO_V4 = "migration-v1-to-v4-test.db"
-        const val DATABASE_V2_TO_V4 = "migration-v2-to-v4-test.db"
-        const val DATABASE_V3_TO_V4 = "migration-v3-to-v4-test.db"
+        const val DATABASE_V1_TO_V5 = "migration-v1-to-v5-test.db"
+        const val DATABASE_V2_TO_V5 = "migration-v2-to-v5-test.db"
+        const val DATABASE_V3_TO_V5 = "migration-v3-to-v5-test.db"
+        const val DATABASE_V4_TO_V5 = "migration-v4-to-v5-test.db"
 
         // "QKEY..." so `MATCH 'qkey*'` proves itemKey is not part of the FTS index.
         const val ITEM_KEY = "QKEYITEM"
@@ -721,5 +870,7 @@ class MigrationInstrumentedTest {
             "index_notes_parentItemKey_isDeleted_dateModified",
             "index_attachments_parentItemKey_isDeleted_isBilingualDual"
         )
+
+        val V5_INDICES = listOf("index_items_deleted_isTrashed_key")
     }
 }

@@ -24,6 +24,7 @@ import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferKind
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferPriority
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferSourceStoppedException
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferRetryResolverFactory
 import io.github.lionelsy.zoteroreader.ui.pdf.PaperTranslationSelection
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
 import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormat
@@ -869,62 +870,60 @@ class PdfCacheManager internal constructor(
             val skippedKeys = LinkedHashSet<String>()
             var completedCount = 0
             var lastFailure: Throwable? = null
-
-            for (attachment in pdfAttachments) {
-                currentCoroutineContext().ensureActive()
-                val result = try {
-                    resolvePrefetchOne(
-                        attachment = attachment,
-                        prefetchResolver = prefetchResolver,
-                        budgetedResolver = budgetedResolver,
-                        localOnly = localOnly,
-                        downloadBudget = downloadBudget,
-                        readerKeys = readerKeys
-                    )
-                } catch (ce: CancellationException) {
-                    // A service-level clear/cancel is reported as a cancellation value so the
-                    // caller can reset its progress state; a cancelled Job still propagates from
-                    // the surrounding withContext even if this block returns normally.
-                    return@withContext Result.failure(ce)
-                }
-                val file = result.getOrNull()
-                if (file != null) {
-                    val source = provenance?.lastResolutionSource(attachment.key)
-                        ?: AttachmentResolutionSource.CACHE
-                    resolved[attachment.key] = file to source
-                    lastFailure = null
-                } else {
+            val safScanScope = openSafMirrorScanScopeOrNull(fileService, pdfAttachments.map { it.key })
+            try {
+                for (attachment in pdfAttachments) {
+                    currentCoroutineContext().ensureActive()
+                    val resolveCall: suspend () -> Result<File> = {
+                        resolvePrefetchOne(attachment, prefetchResolver, budgetedResolver, localOnly, downloadBudget, readerKeys)
+                    }
+                    val result = try {
+                        if (safScanScope != null) safScanScope.run { resolveCall() } else resolveCall()
+                    } catch (ce: CancellationException) {
+                        // A service-level clear/cancel is reported as a cancellation value so the
+                        // caller can reset its progress state; a cancelled Job still propagates from
+                        // the surrounding withContext even if this block returns normally.
+                        return@withContext Result.failure(ce)
+                    }
+                    val file = result.getOrNull()
+                    if (file != null) {
+                        val source = provenance?.lastResolutionSource(attachment.key)
+                            ?: AttachmentResolutionSource.CACHE
+                        resolved[attachment.key] = file to source
+                        lastFailure = null
+                    } else {
+                        val failure = result.exceptionOrNull()
+                        // A clear/cancel rejects the operation with a CancellationException value; stop
+                        // the whole batch instead of walking the remaining attachments.
+                        if (failure is CancellationException) {
+                            return@withContext Result.failure(failure)
+                        }
+                        if (failure is PrefetchBudgetExceededException) {
+                            // The attachment does not fit the remaining budget: skip it without a
+                            // download and without treating it as a batch failure.
+                            skippedKeys.add(attachment.key)
+                            completedCount++
+                            onProgress(completedCount, total)
+                            continue
+                        }
+                        lastFailure = failure
+                    }
+                    completedCount++
+                    onProgress(completedCount, total)
+                    // Short-circuit immediately when OneDrive is unconfigured, signed out, or expired
+                    // so large collections never loop through hundreds of auth failures. A revoked
+                    // local folder is equally terminal (it must not be retried per attachment). In a
+                    // folder-only batch no OneDrive auth failure can occur: a PDF the folder lacks is
+                    // a per-attachment failure and the loop simply continues with the next one.
                     val failure = result.exceptionOrNull()
-                    // A clear/cancel rejects the operation with a CancellationException value; stop
-                    // the whole batch instead of walking the remaining attachments.
-                    if (failure is CancellationException) {
-                        return@withContext Result.failure(failure)
+                    if (failure is OneDriveAuthException ||
+                        failure is LocalMirrorPermissionRevokedException ||
+                        failure is LocalMirrorUnavailableException
+                    ) {
+                        break
                     }
-                    if (failure is PrefetchBudgetExceededException) {
-                        // The attachment does not fit the remaining budget: skip it without a
-                        // download and without treating it as a batch failure.
-                        skippedKeys.add(attachment.key)
-                        completedCount++
-                        onProgress(completedCount, total)
-                        continue
-                    }
-                    lastFailure = failure
                 }
-                completedCount++
-                onProgress(completedCount, total)
-                // Short-circuit immediately when OneDrive is unconfigured, signed out, or expired
-                // so large collections never loop through hundreds of auth failures. A revoked
-                // local folder is equally terminal (it must not be retried per attachment). In a
-                // folder-only batch no OneDrive auth failure can occur: a PDF the folder lacks is
-                // a per-attachment failure and the loop simply continues with the next one.
-                val failure = result.exceptionOrNull()
-                if (failure is OneDriveAuthException ||
-                    failure is LocalMirrorPermissionRevokedException ||
-                    failure is LocalMirrorUnavailableException
-                ) {
-                    break
-                }
-            }
+            } finally { safScanScope?.close() }
 
             // One bounded final eviction, protecting the attachment the reader currently shows.
             // Without it the counts below could describe files the next eviction removes.
@@ -1016,6 +1015,9 @@ class PdfCacheManager internal constructor(
                     policy = request.policy
                 )
             }
+            val safProbeKeys: Set<String> = if (localOnly) {
+                selections.filterIsInstance<PaperTranslationSelection.Selected>().flatMap { it.targets }.map { it.key }.toSet()
+            } else emptySet()
             val mirrorPath = prefs.localStorageMirrorPath
             val directMirror = mirrorPath.isNotBlank() &&
                 !mirrorPath.startsWith("content://", ignoreCase = true)
@@ -1057,80 +1059,85 @@ class PdfCacheManager internal constructor(
             }
 
             val localProbe = fileService as? LocalMirrorAvailabilityProbe
+            val safScanScope = openSafMirrorScanScopeOrNull(fileService, safProbeKeys)
             suspend fun isUnavailableInLocalFolder(attachment: AttachmentEntity): Boolean {
                 if (!localOnly) return false
                 if (localProbe != null) {
-                    return runCatching { !localProbe.hasLocalMirrorCopyForPrefetch(attachment) }
-                        .getOrDefault(false)
+                    return runCatching {
+                        if (safScanScope != null) safScanScope.run { !localProbe.hasLocalMirrorCopyForPrefetch(attachment) }
+                        else !localProbe.hasLocalMirrorCopyForPrefetch(attachment)
+                    }.getOrDefault(false)
                 }
                 return directMirror && (
                     directMirrorRoot == null || locateDirectMirrorTarget(directMirrorRoot, attachment) == null
                     )
             }
 
-            request.papers.forEachIndexed { index, paper ->
-                currentCoroutineContext().ensureActive()
-                val selection = selections[index]
-                when (selection) {
-                    is PaperTranslationSelection.Selected -> {
-                        if (selection.evidence != null) papersWithTranslation++
-                        // A fallback original / all-PDF selection has no translation evidence
-                        // but is selected for download, not skipped as untranslated.
-                        val candidateFormats = (selection.formats + selection.candidates.map { it.format })
-                            .filter { it != TranslationFormat.UNSPECIFIED }
-                            .distinct()
-                        if (candidateFormats.size > 1) formatChoiceRelevant = true
-                        val selectedTargets = selection.targets.distinctBy { it.key }
-                        var offlineForPaper = 0
-                        selectedTargets.forEach { attachment ->
-                            val format = selection.formats.getOrNull(
-                                selection.targets.indexOfFirst { it.key == attachment.key }
-                            ) ?: TranslationFormat.UNSPECIFIED
-                            val marker = selection.candidates
-                                .firstOrNull { it.attachment.key == attachment.key }
-                                ?.marker
-                            val candidateTarget = TranslationAttachmentTarget(
-                                itemKey = paper.item.key,
-                                itemTitle = paper.item.title,
-                                attachment = attachment,
-                                evidence = selection.evidence,
-                                format = format,
-                                marker = marker
-                            )
-                            allTargets += candidateTarget
-                            targetFileCount++
-                            if (isTargetOffline(attachment)) {
-                                offlineForPaper++
-                                alreadyOfflineFiles++
-                            } else if (isUnavailableInLocalFolder(attachment)) {
-                                // Folder-only mode never falls back to Graph: keep this target only
-                                // in the warning count, not in "will queue" or the byte estimate.
-                                unavailableInLocalFolder++
-                            } else {
-                                filesToDownload++
-                                downloadTargets += candidateTarget
-                                val estimate = attachment.cachedSizeBytes
-                                    .takeIf { it > 0L }
-                                    ?: estimatedPdfBytes.coerceAtLeast(0L)
-                                estimatedDownloadBytes = CacheBudgetEstimator.addSaturated(
-                                    estimatedDownloadBytes,
-                                    estimate
+            try {
+                request.papers.forEachIndexed { index, paper ->
+                    currentCoroutineContext().ensureActive()
+                    val selection = selections[index]
+                    when (selection) {
+                        is PaperTranslationSelection.Selected -> {
+                            if (selection.evidence != null) papersWithTranslation++
+                            // A fallback original / all-PDF selection has no translation evidence
+                            // but is selected for download, not skipped as untranslated.
+                            val candidateFormats = (selection.formats + selection.candidates.map { it.format })
+                                .filter { it != TranslationFormat.UNSPECIFIED }
+                                .distinct()
+                            if (candidateFormats.size > 1) formatChoiceRelevant = true
+                            val selectedTargets = selection.targets.distinctBy { it.key }
+                            var offlineForPaper = 0
+                            selectedTargets.forEach { attachment ->
+                                val format = selection.formats.getOrNull(
+                                    selection.targets.indexOfFirst { it.key == attachment.key }
+                                ) ?: TranslationFormat.UNSPECIFIED
+                                val marker = selection.candidates
+                                    .firstOrNull { it.attachment.key == attachment.key }
+                                    ?.marker
+                                val candidateTarget = TranslationAttachmentTarget(
+                                    itemKey = paper.item.key,
+                                    itemTitle = paper.item.title,
+                                    attachment = attachment,
+                                    evidence = selection.evidence,
+                                    format = format,
+                                    marker = marker
                                 )
+                                allTargets += candidateTarget
+                                targetFileCount++
+                                if (isTargetOffline(attachment)) {
+                                    offlineForPaper++
+                                    alreadyOfflineFiles++
+                                } else if (isUnavailableInLocalFolder(attachment)) {
+                                    // Folder-only mode never falls back to Graph: keep this target only
+                                    // in the warning count, not in "will queue" or the byte estimate.
+                                    unavailableInLocalFolder++
+                                } else {
+                                    filesToDownload++
+                                    downloadTargets += candidateTarget
+                                    val estimate = attachment.cachedSizeBytes
+                                        .takeIf { it > 0L }
+                                        ?: estimatedPdfBytes.coerceAtLeast(0L)
+                                    estimatedDownloadBytes = CacheBudgetEstimator.addSaturated(
+                                        estimatedDownloadBytes,
+                                        estimate
+                                    )
+                                }
+                            }
+                            if (selectedTargets.isNotEmpty() && offlineForPaper == selectedTargets.size) {
+                                papersAlreadyOffline++
                             }
                         }
-                        if (selectedTargets.isNotEmpty() && offlineForPaper == selectedTargets.size) {
-                            papersAlreadyOffline++
+                        is PaperTranslationSelection.Ambiguous -> papersAmbiguous++
+                        is PaperTranslationSelection.Skipped -> when (selection.reason) {
+                            TranslationSkipReason.AMBIGUOUS_ORIGINAL,
+                            TranslationSkipReason.AMBIGUOUS_TRANSLATION -> papersAmbiguous++
+                            else -> papersWithoutTranslation++
                         }
+                        is PaperTranslationSelection.NoPdf -> papersWithoutTranslation++
                     }
-                    is PaperTranslationSelection.Ambiguous -> papersAmbiguous++
-                    is PaperTranslationSelection.Skipped -> when (selection.reason) {
-                        TranslationSkipReason.AMBIGUOUS_ORIGINAL,
-                        TranslationSkipReason.AMBIGUOUS_TRANSLATION -> papersAmbiguous++
-                        else -> papersWithoutTranslation++
-                    }
-                    is PaperTranslationSelection.NoPdf -> papersWithoutTranslation++
                 }
-            }
+            } finally { safScanScope?.close() }
 
             val currentCacheBytes = PdfCacheEvictor.scanCachedFiles(cacheRootDir).totalBytes
             val limitBytes = cacheLimitProvider()
@@ -1258,20 +1265,17 @@ class PdfCacheManager internal constructor(
         var lastFailure: Throwable? = null
         var stoppedBySourceFailure = false
 
+        val safScanScope = openSafMirrorScanScopeOrNull(fileService, targets.map { it.attachment.key })
         try {
             for ((index, target) in targets.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 val key = target.attachment.key
                 onItemState(TranslationItemProgress(target.itemKey, key, TranslationItemState.RUNNING))
+                val resolveCall: suspend () -> Result<File> = {
+                    resolvePrefetchOne(target.attachment, prefetchResolver, budgetedResolver, localOnly, budget, readerKeys)
+                }
                 val result = try {
-                    resolvePrefetchOne(
-                        attachment = target.attachment,
-                        prefetchResolver = prefetchResolver,
-                        budgetedResolver = budgetedResolver,
-                        localOnly = localOnly,
-                        downloadBudget = budget,
-                        readerKeys = readerKeys
-                    )
+                    if (safScanScope != null) safScanScope.run { resolveCall() } else resolveCall()
                 } catch (ce: CancellationException) {
                     throw ce
                 }
@@ -1335,6 +1339,8 @@ class PdfCacheManager internal constructor(
             }
         } catch (ce: CancellationException) {
             throw ce
+        } finally {
+            safScanScope?.close()
         }
         return Result.success(
             finalizeTranslationBatchReport(
@@ -1486,8 +1492,11 @@ class PdfCacheManager internal constructor(
         var stoppedBySourceFailure = false
 
         val resolvedInResolver = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-        val handles = ArrayList<Pair<TranslationAttachmentTarget, TransferHandle>>(total)
-        for (target in targets) {
+        val safScanScope = openSafMirrorScanScopeOrNull(fileService, targets.map { it.attachment.key })
+        try {
+        suspend fun enqueueBatchTargets(): List<Pair<TranslationAttachmentTarget, TransferHandle>> {
+            val handles = ArrayList<Pair<TranslationAttachmentTarget, TransferHandle>>(total)
+            for (target in targets) {
             val key = target.attachment.key
             // A-05-1: cancellation of the producer must unwind through the outer catch (cancelBatch +
             // quiesce + finishBatch + rethrow), never be swallowed as a per-target "continue".
@@ -1519,15 +1528,11 @@ class PdfCacheManager internal constructor(
                 batchId = batchId,
                 resolver = {
                     onItemState(TranslationItemProgress(target.itemKey, key, TranslationItemState.RUNNING))
+                    val resolveCall: suspend () -> Result<File> = {
+                        resolvePrefetchOne(target.attachment, prefetchResolver, budgetedResolver, localOnly, budget, readerKeys)
+                    }
                     val resolverBlock: suspend () -> Result<File> = {
-                        resolvePrefetchOne(
-                            attachment = target.attachment,
-                            prefetchResolver = prefetchResolver,
-                            budgetedResolver = budgetedResolver,
-                            localOnly = localOnly,
-                            downloadBudget = budget,
-                            readerKeys = readerKeys
-                        )
+                        if (safScanScope != null) safScanScope.run { resolveCall() } else resolveCall()
                     }
                     val result = if (finiteBudgetMutex != null) {
                         finiteBudgetMutex.withLock { resolverBlock() }
@@ -1572,10 +1577,14 @@ class PdfCacheManager internal constructor(
                         }
                     }
                     result
-                }
+                },
+                retryResolverFactory = PrefetchRetryFactory(this, localOnly, readerKeys)
             )
             handles += target to handle
+            }
+            return handles
         }
+        val handles = coordinator.withBatchPublishScope { enqueueBatchTargets() }
         handles.forEach { (target, handle) ->
             val key = target.attachment.key
             val result = awaitBatchResultOrCut(handle, coordinator, batchId)
@@ -1653,6 +1662,9 @@ class PdfCacheManager internal constructor(
             }
             onProgress(completed.incrementAndGet(), total, key)
         }
+        } finally {
+            safScanScope?.close()
+        }
         currentCoroutineContext().ensureActive()
         val failures = failureByKey.values.toList()
         val lastFailure = failures.firstOrNull {
@@ -1691,6 +1703,32 @@ class PdfCacheManager internal constructor(
         } else {
             Result.success(report)
         }
+    }
+
+    private class PrefetchRetryFactory(
+        private val manager: PdfCacheManager,
+        private val localOnly: Boolean,
+        private val readerKeys: Set<String>
+    ) : TransferRetryResolverFactory {
+        override fun create(attachment: AttachmentEntity): (suspend () -> Result<File>)? =
+            { manager.createPrefetchRetryResolver(attachment, localOnly, readerKeys) }
+    }
+
+    private suspend fun createPrefetchRetryResolver(
+        attachment: AttachmentEntity,
+        localOnly: Boolean,
+        readerKeys: Set<String>
+    ): Result<File> {
+        val prefetchResolver = fileService as? PrefetchFileResolver
+        val budgetedResolver = prefetchResolver as? BudgetedPrefetchFileResolver
+        return resolvePrefetchOne(
+            attachment = attachment,
+            prefetchResolver = prefetchResolver,
+            budgetedResolver = budgetedResolver,
+            localOnly = localOnly,
+            downloadBudget = null,
+            readerKeys = readerKeys
+        )
     }
 
     private suspend fun awaitBatchResultOrCut(

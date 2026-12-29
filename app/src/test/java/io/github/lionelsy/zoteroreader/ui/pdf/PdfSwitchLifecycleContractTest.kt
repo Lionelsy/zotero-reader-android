@@ -343,4 +343,48 @@ class PdfSwitchLifecycleContractTest {
         )
         assertFalse("no parent row means no item key", "ITEM_2" in keys.itemKeys)
     }
+
+    @Test
+    fun readableCachedStateWhoseKeyIsARowReusesRowParentWithoutLookup() = runTest {
+        val row = pdfAttachment("ATT_ROW", parentItemKey = "ITEM_ROW")
+        val state = DownloadState.Cached("ATT_ROW", File("/cache/ATT_ROW/paper.pdf"), 10L)
+        val parentLookup = mutableListOf<String>()
+
+        val keys = offlineTruthKeySets(
+            rows = listOf(row),
+            cachedStates = listOf(state),
+            rowReadable = { true },
+            cachedFileReadable = { true },
+            parentItemKeyFor = { key ->
+                parentLookup += key
+                "ITEM_WRONG"
+            }
+        )
+
+        assertEquals(emptyList<String>(), parentLookup)
+        assertEquals(setOf("ATT_ROW"), keys.attachmentKeys)
+        assertEquals(setOf("ITEM_ROW"), keys.itemKeys)
+    }
+
+    @Test
+    fun unreadableRowStillContributesKnownParentForAReadableState() = runTest {
+        val row = pdfAttachment("ATT_BAD", parentItemKey = "ITEM_2")
+        val state = DownloadState.Cached("ATT_BAD", File("/cache/ATT_BAD/paper.pdf"), 10L)
+        val parentLookup = mutableListOf<String>()
+
+        val keys = offlineTruthKeySets(
+            rows = listOf(row),
+            cachedStates = listOf(state),
+            rowReadable = { false },
+            cachedFileReadable = { true },
+            parentItemKeyFor = { key ->
+                parentLookup += key
+                "ITEM_WRONG"
+            }
+        )
+
+        assertEquals(emptyList<String>(), parentLookup)
+        assertEquals(setOf("ATT_BAD"), keys.attachmentKeys)
+        assertEquals(setOf("ITEM_2"), keys.itemKeys)
+    }
 }

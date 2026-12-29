@@ -8,6 +8,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -35,7 +39,7 @@ internal enum class NotesPagingMode {
  * - 999 SQLite bind-parameter chunking (`observeItemsByCollections`, `getPdfAttachmentsInCollections`, etc.)
  * - 2,500-item + >2 MB note FTS index rebuild without loading `htmlContent`
  * - Merged sidebar count / list-metadata projections and incremental FTS maintenance (v3)
- * - Non-destructive `AppDatabase.MIGRATION_1_2`, `MIGRATION_2_3` and `MIGRATION_3_4` contracts
+ * - Non-destructive `AppDatabase.MIGRATION_1_2`, `MIGRATION_2_3`, `MIGRATION_3_4` and `MIGRATION_4_5` contracts
  */
 class LibraryDatabaseAndQueryStressTest {
 
@@ -1129,7 +1133,7 @@ class LibraryDatabaseAndQueryStressTest {
 
         val plan = configureProductionDatabase(sink)
 
-        assertEquals("AppDatabase must be on schema version 4", 4, plan.schemaVersion)
+        assertEquals("AppDatabase must be on schema version 5", 5, plan.schemaVersion)
         assertFalse("destructive fallback must stay disabled", plan.allowDestructiveFallback)
         assertEquals(
             "the production builder must register every explicit migration",
@@ -1231,7 +1235,7 @@ class LibraryDatabaseAndQueryStressTest {
     }
 
     @Test
-    fun schemaV4Json_declaresBilingualPairsAndMatchesGeneratedHash() {
+    fun schemaV4Json_declaresBilingualPairsAndStaysSelfConsistent() {
         val schemaFile = sequenceOf(
             File("schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/4.json"),
             File("app/schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase/4.json")
@@ -1260,9 +1264,58 @@ class LibraryDatabaseAndQueryStressTest {
             .find(json)?.groupValues?.get(1)
         assertEquals(identityHash, setupHash)
 
-        // ...and the committed schema must match the hash Room/KSP actually generated from the
-        // current entities. A stale schema JSON would make an installed v4 database fail Room's
-        // data-integrity check on the next launch.
+        // The v4 schema is historical and immutable: the v5 paging index belongs to 5.json only.
+        assertFalse(json.contains("index_items_deleted_isTrashed_key"))
+    }
+
+    @Test
+    fun schemaV5Json_declaresTheItemsPagingIndexAndMatchesGeneratedHash() {
+        val schemaDir = sequenceOf(
+            File("schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase"),
+            File("app/schemas/io.github.lionelsy.zoteroreader.data.db.AppDatabase")
+        ).firstOrNull { it.isDirectory }
+        assertNotNull("schemas directory must be visible from the unit-test working directory", schemaDir)
+        val schemaFile = File(schemaDir!!, "5.json")
+        assertTrue("5.json must be exported by KSP next to 1..4.json", schemaFile.isFile)
+        for (version in 1..4) {
+            assertTrue(
+                "$version.json must remain available for MigrationTestHelper",
+                File(schemaDir, "$version.json").isFile
+            )
+        }
+
+        val json = schemaFile.readText()
+        assertTrue(json.contains("\"version\": 5"))
+        val database = Json.parseToJsonElement(json).jsonObject.getValue("database").jsonObject
+        assertEquals(5, database.getValue("version").jsonPrimitive.content.toInt())
+        val identityHash = database.getValue("identityHash").jsonPrimitive.content
+        val setupQueries = database.getValue("setupQueries").jsonArray
+            .joinToString("\n") { it.jsonPrimitive.content }
+        assertEquals(
+            "5.json identityHash must match the setup query",
+            identityHash,
+            Regex("VALUES\\(42, '([0-9a-f]{32})'\\)").find(setupQueries)?.groupValues?.get(1)
+        )
+
+        val items = database.getValue("entities").jsonArray
+            .map { it.jsonObject }
+            .single { it.getValue("tableName").jsonPrimitive.content == "items" }
+        val indices = items.getValue("indices").jsonArray.map { it.jsonObject }
+        assertEquals("items must declare the seven historical indices plus the paging index", 8, indices.size)
+        val pagingIndex = indices.single {
+            it.getValue("name").jsonPrimitive.content == "index_items_deleted_isTrashed_key"
+        }
+        assertEquals(
+            listOf("deleted", "isTrashed", "key"),
+            pagingIndex.getValue("columnNames").jsonArray.map { it.jsonPrimitive.content }
+        )
+        assertEquals("false", pagingIndex.getValue("unique").jsonPrimitive.content)
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS `index_items_deleted_isTrashed_key` " +
+                "ON `\${TABLE_NAME}` (`deleted`, `isTrashed`, `key`)",
+            pagingIndex.getValue("createSql").jsonPrimitive.content
+        )
+
         val generatedCandidates = listOf(
             File("build/generated/ksp/debug/java/io/github/lionelsy/zoteroreader/data/db/AppDatabase_Impl.java"),
             File("app/build/generated/ksp/debug/java/io/github/lionelsy/zoteroreader/data/db/AppDatabase_Impl.java")
@@ -1272,9 +1325,59 @@ class LibraryDatabaseAndQueryStressTest {
         val generatedHash = Regex("VALUES\\(42, '([0-9a-f]{32})'\\)")
             .find(generated!!.readText())?.groupValues?.get(1)
         assertNotNull("Generated Room implementation must embed an identity hash", generatedHash)
-        assertEquals("Committed 4.json identityHash must match KSP output", generatedHash, identityHash)
+        assertEquals("Committed 5.json identityHash must match KSP output", generatedHash, identityHash)
     }
 
+    @Test
+    fun migration4To5_isRegisteredAndExecutesOnlyNonDestructiveIndexStatement() {
+        assertTrue(AppDatabase.ALL_MIGRATIONS.contains(AppDatabase.MIGRATION_4_5))
+        assertEquals(4, AppDatabase.MIGRATION_4_5.startVersion)
+        assertEquals(5, AppDatabase.MIGRATION_4_5.endVersion)
+        assertEquals(
+            listOf(
+                AppDatabase.MIGRATION_1_2,
+                AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4,
+                AppDatabase.MIGRATION_4_5
+            ),
+            AppDatabase.ALL_MIGRATIONS.toList()
+        )
+
+        val executedSql = mutableListOf<String>()
+        val recordingDb = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java)
+        ) { _, method, args ->
+            if (method.name == "execSQL" && args != null && args.isNotEmpty()) {
+                executedSql.add(args[0] as String)
+                return@newProxyInstance null
+            }
+            when (method.returnType) {
+                java.lang.Boolean.TYPE -> false
+                java.lang.Integer.TYPE -> 0
+                java.lang.Long.TYPE -> 0L
+                else -> null
+            }
+        } as SupportSQLiteDatabase
+
+        AppDatabase.MIGRATION_4_5.migrate(recordingDb)
+
+        assertEquals("MIGRATION_4_5 must execute exactly 1 statement", 1, executedSql.size)
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS `index_items_deleted_isTrashed_key` " +
+                "ON `items` (`deleted`, `isTrashed`, `key`)",
+            executedSql.single()
+        )
+        val upper = executedSql.single().uppercase()
+        for (forbidden in listOf(
+            "DROP ", "DELETE ", "UPDATE ", "ALTER ", "INSERT ", "CREATE TABLE", "CREATE UNIQUE"
+        )) {
+            assertFalse(
+                "MIGRATION_4_5 must not run '$forbidden': ${executedSql.single()}",
+                upper.contains(forbidden)
+            )
+        }
+    }
     // -------------------------------------------------------------------------
     // Non-Destructive Room Migration v1 -> v2 Contract Test
     // -------------------------------------------------------------------------
@@ -1640,6 +1743,27 @@ class LibraryDatabaseAndQueryStressTest {
         override fun observeItemCoreDetails(itemKey: String): Flow<ItemCoreDetails?> = flowOf(null)
 
         override suspend fun getItemCoreDetails(itemKey: String): ItemCoreDetails? = null
+
+        /** Times the lightweight continue-reading probe was subscribed; target pairs in order. */
+        var observeContinueReadingTargetLiveCalls: Int = 0
+        val observedContinueReadingTargets = mutableListOf<Pair<String, String>>()
+
+        override fun observeContinueReadingTargetLive(
+            itemKey: String,
+            attachmentKey: String
+        ): Flow<Boolean> {
+            observeContinueReadingTargetLiveCalls++
+            observedContinueReadingTargets += itemKey to attachmentKey
+            val item = items[itemKey]
+            val attachment = attachments[attachmentKey]
+            return flowOf(
+                item != null && !item.deleted && !item.isTrashed &&
+                    attachment != null &&
+                    attachment.parentItemKey == itemKey &&
+                    !attachment.isDeleted &&
+                    attachment.isPdf()
+            )
+        }
 
         override suspend fun getNoteMetaWithLengths(noteKey: String): NoteMetaWithLengths? {
             val n = notes[noteKey] ?: return null
