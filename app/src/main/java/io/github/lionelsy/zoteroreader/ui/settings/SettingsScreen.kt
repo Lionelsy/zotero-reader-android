@@ -80,6 +80,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -1460,6 +1461,7 @@ fun SettingsScreen(
                                                     modifier = Modifier.weight(1f)
                                                 )
                                                 TextButton(
+                                                    colors = settingsTextActionColors(destructive = true),
                                                     onClick = {
                                                         pendingSettingsConfirmation =
                                                             SettingsConfirmationAction.SIGN_OUT_ONEDRIVE
@@ -1468,8 +1470,7 @@ fun SettingsScreen(
                                                 ) {
                                                     Text(
                                                         text = signOutLabel,
-                                                        style = signOutStyle,
-                                                        color = colors.error
+                                                        style = signOutStyle
                                                     )
                                                 }
                                             }
@@ -1495,6 +1496,7 @@ fun SettingsScreen(
                                             }
 
                                             TextButton(
+                                                colors = settingsTextActionColors(destructive = true),
                                                 onClick = {
                                                     pendingSettingsConfirmation =
                                                         SettingsConfirmationAction.SIGN_OUT_ONEDRIVE
@@ -1503,8 +1505,7 @@ fun SettingsScreen(
                                             ) {
                                                 Text(
                                                     text = signOutLabel,
-                                                    style = signOutStyle,
-                                                    color = colors.error
+                                                    style = signOutStyle
                                                 )
                                             }
                                         }
@@ -1690,33 +1691,35 @@ fun SettingsScreen(
                                 shape = RectangleShape,
                                 color = colors.surfaceContainerLow
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = stringResource(R.string.settings_onedrive_waiting_browser),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = colors.primary
-                                        )
-                                        val browser = oneDriveAuthBrowserLabel?.takeIf { it.isNotBlank() }
-                                        Text(
-                                            text = if (browser != null) {
-                                                stringResource(R.string.settings_onedrive_browser_opened, browser)
-                                            } else {
-                                                stringResource(R.string.settings_onedrive_return_to_app_hint)
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = colors.onSurfaceVariant
-                                        )
-                                    }
+                                    Text(
+                                        text = stringResource(R.string.settings_onedrive_waiting_browser),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.primary
+                                    )
+                                    val browser = oneDriveAuthBrowserLabel?.takeIf { it.isNotBlank() }
+                                    Text(
+                                        text = if (browser != null) {
+                                            stringResource(R.string.settings_onedrive_browser_opened, browser)
+                                        } else {
+                                            stringResource(R.string.settings_onedrive_return_to_app_hint)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.onSurfaceVariant
+                                    )
                                     val cancel = onCancelOneDriveSignIn
                                     val switchBrowser = onSwitchOneDriveBrowser
                                     if (cancel != null || switchBrowser != null) {
-                                        Column(horizontalAlignment = Alignment.End) {
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
                                             if (switchBrowser != null) {
                                                 TextButton(onClick = switchBrowser) {
                                                     Text(
@@ -1970,12 +1973,17 @@ fun SettingsScreen(
                                     }
                                 }
 
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     OutlinedButton(
+                                        modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = colors.onSurface,
+                                            disabledContentColor = colors.onSurfaceVariant
+                                        ),
                                         onClick = {
                                             when (launchSystemPicker { mirrorTreePickerLauncher.launch(null) }) {
                                                 SystemPickerLaunchResult.Launched -> Unit
@@ -2005,6 +2013,8 @@ fun SettingsScreen(
 
                                     if (localMirrorPath.isNotBlank()) {
                                         TextButton(
+                                            modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                                            colors = settingsTextActionColors(destructive = true),
                                             enabled = !busy,
                                             onClick = {
                                                 // The ViewModel releases the persistable grant and
@@ -2014,8 +2024,7 @@ fun SettingsScreen(
                                         ) {
                                             Text(
                                                 text = stringResource(R.string.settings_local_folder_clear),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = colors.error
+                                                style = MaterialTheme.typography.labelMedium
                                             )
                                         }
                                     }
@@ -2860,7 +2869,13 @@ fun SettingsScreen(
                             RadioButton(
                                 selected = settings.translationPdfFormatPreference == preference,
                                 onClick = null,
-                                enabled = !busy
+                                enabled = !busy,
+                                colors = RadioButtonDefaults.colors(
+                                    selectedColor = colors.primary,
+                                    unselectedColor = colors.onSurfaceVariant,
+                                    disabledSelectedColor = colors.onSurfaceVariant,
+                                    disabledUnselectedColor = colors.onSurfaceVariant
+                                )
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Text(text = label, style = MaterialTheme.typography.bodyMedium)
@@ -4119,12 +4134,12 @@ private fun ZoteroRefetchBlock(
     Column(modifier = modifier, horizontalAlignment = horizontalAlignment) {
         TextButton(
             onClick = onRequestRefetchAll,
+            colors = settingsTextActionColors(),
             enabled = enabled
         ) {
             Text(
                 text = stringResource(R.string.settings_sync_full_again),
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.primary
+                style = MaterialTheme.typography.labelMedium
             )
         }
         Text(
@@ -4243,6 +4258,14 @@ private fun settingsActionColors(destructive: Boolean = false) = with(MaterialTh
         containerColor = if (destructive) error else onSurface,
         contentColor = if (destructive) onError else background,
         disabledContainerColor = surfaceVariant,
+        disabledContentColor = onSurfaceVariant
+    )
+}
+
+@Composable
+private fun settingsTextActionColors(destructive: Boolean = false) = with(MaterialTheme.colorScheme) {
+    ButtonDefaults.textButtonColors(
+        contentColor = if (destructive) error else primary,
         disabledContentColor = onSurfaceVariant
     )
 }
@@ -4728,6 +4751,13 @@ private fun ConfigBackupDialogHost(
                                 checked = includeProgress,
                                 onCheckedChange = null,
                                 enabled = !working,
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = colors.primary,
+                                    uncheckedColor = colors.onSurfaceVariant,
+                                    checkmarkColor = if (working) colors.background else colors.onPrimary,
+                                    disabledCheckedColor = colors.onSurfaceVariant,
+                                    disabledUncheckedColor = colors.onSurfaceVariant
+                                ),
                                 modifier = Modifier.padding(horizontal = 12.dp)
                             )
                             Text(
@@ -4852,7 +4882,11 @@ private fun ConfigBackupDialogHost(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { closeDialog() }, enabled = !working) {
+                TextButton(
+                    onClick = { closeDialog() },
+                    enabled = !working,
+                    colors = settingsTextActionColors()
+                ) {
                     Text(stringResource(R.string.settings_backup_cancel))
                 }
             }

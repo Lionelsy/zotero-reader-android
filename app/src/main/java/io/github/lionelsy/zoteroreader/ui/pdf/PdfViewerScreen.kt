@@ -25,6 +25,7 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -96,6 +97,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -108,6 +110,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -189,6 +192,7 @@ import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.DarkStudyExtendedColors
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteHeader
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.LightPdfReaderPalette
@@ -3136,7 +3140,7 @@ internal fun ToolbarModeToggleButton(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun PdfBottomScrubberBar(
     currentPageIndex: Int,
@@ -3409,6 +3413,12 @@ private fun PdfBottomScrubberBar(
                                 )
                             }
                     ) {
+                        val interactions = remember { MutableInteractionSource() }
+                        val sliderColors = SliderDefaults.colors(
+                            thumbColor = accentColor,
+                            activeTrackColor = accentColor,
+                            inactiveTrackColor = palette.sliderInactiveTrack
+                        )
                         Slider(
                             value = scrubValue.coerceIn(0f, maxPageValue),
                             onValueChange = { raw ->
@@ -3425,11 +3435,18 @@ private fun PdfBottomScrubberBar(
                                 onJumpToPage(targetPage)
                             },
                             valueRange = 0f..maxPageValue,
-                            colors = SliderDefaults.colors(
-                                thumbColor = accentColor,
-                                activeTrackColor = accentColor,
-                                inactiveTrackColor = palette.sliderInactiveTrack
-                            ),
+                            interactionSource = interactions,
+                            colors = sliderColors,
+                            thumb = {
+                                // Explicit paper halo keeps both rails off the moving thumb.
+                                SliderDefaults.Thumb(
+                                    interactionSource = interactions,
+                                    colors = sliderColors,
+                                    modifier = Modifier
+                                        .background(palette.glassSurface, RoundedCornerShape(4.dp))
+                                        .padding(2.dp)
+                                )
+                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -3739,92 +3756,77 @@ private fun DefaultSplitStudyNotesPane(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Panel header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Description,
-                contentDescription = null,
-                tint = accentColor,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = stringResource(R.string.reader_pdf_viewer_split_title),
-                style = GazetteType.section,
-                color = titleColor,
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(onClick = onCloseSplit) {
+        val bodyForSelected = bodyState.body.takeIf { selectedNote != null && bodyState.noteKey == selectedNote.key }
+        // Keep the note selector reachable without measuring the body (or WebView) unbounded.
+        GazetteHeader {
+            // Panel header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = stringResource(R.string.reader_pdf_viewer_split_close),
-                    tint = mutedColor,
+                    imageVector = Icons.Rounded.Description,
+                    contentDescription = null,
+                    tint = accentColor,
                     modifier = Modifier.size(18.dp)
                 )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.reader_pdf_viewer_split_title),
+                    style = GazetteType.section,
+                    color = titleColor,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onCloseSplit) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = stringResource(R.string.reader_pdf_viewer_split_close),
+                        tint = mutedColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
-        }
 
-        // Keep both actions reachable when a translated label grows beyond half the pane.
-        FlowRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = GazetteMetrics.margin, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            SplitPaneTabChip(
-                label = stringResource(
-                    R.string.reader_pdf_viewer_notes_tab_with_count,
-                    activeNotes.size
-                ),
-                selected = selectedTab == 0,
-                nightInvert = nightInvert,
-                accentColor = accentColor,
-                onClick = { selectedTab = 0 }
-            )
-            SplitPaneTabChip(
-                label = stringResource(
-                    R.string.reader_pdf_viewer_annotations_tab_with_count,
-                    activeAnnotations.size
-                ),
-                selected = selectedTab == 1,
-                nightInvert = nightInvert,
-                accentColor = accentColor,
-                onClick = { selectedTab = 1 }
-            )
-        }
-
-        HorizontalDivider(
-            thickness = GazetteMetrics.sectionRule,
-            color = readerRule(nightInvert),
-            modifier = Modifier.padding(top = 8.dp)
-        )
-
-        if (selectedTab == 0) {
-            if (activeNotes.isEmpty()) {
-                SplitPaneEmptyState(
-                    title = stringResource(R.string.reader_pdf_viewer_notes_empty_title),
-                    subtitle = stringResource(R.string.reader_pdf_viewer_notes_empty_subtitle),
-                    mutedColor = mutedColor
+            // Keep both actions reachable when a translated label grows beyond half the pane.
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = GazetteMetrics.margin, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                SplitPaneTabChip(
+                    label = stringResource(
+                        R.string.reader_pdf_viewer_notes_tab_with_count,
+                        activeNotes.size
+                    ),
+                    selected = selectedTab == 0,
+                    nightInvert = nightInvert,
+                    accentColor = accentColor,
+                    onClick = { selectedTab = 0 }
                 )
-            } else if (selectedNote == null) {
-                SplitPaneEmptyState(
-                    title = stringResource(R.string.reader_pdf_viewer_notes_missing_title),
-                    subtitle = stringResource(R.string.reader_pdf_viewer_notes_missing_subtitle),
-                    mutedColor = mutedColor
+                SplitPaneTabChip(
+                    label = stringResource(
+                        R.string.reader_pdf_viewer_annotations_tab_with_count,
+                        activeAnnotations.size
+                    ),
+                    selected = selectedTab == 1,
+                    nightInvert = nightInvert,
+                    accentColor = accentColor,
+                    onClick = { selectedTab = 1 }
                 )
-            } else {
+            }
+
+            HorizontalDivider(
+                thickness = GazetteMetrics.sectionRule,
+                color = readerRule(nightInvert),
+                modifier = Modifier.padding(top = 8.dp)
+            )
+
+            if (selectedTab == 0 && selectedNote != null) {
                 val note = selectedNote
-                // Only an explicit expand may hold a body; browsing summaries holds none.
-                val bodyForSelected = bodyState.body.takeIf { bodyState.noteKey == note.key }
-                val isLoadingSelected = bodyState.isLoading && bodyState.noteKey == note.key
-                val failedSelected = bodyState.loadFailed && bodyState.noteKey == note.key
-
                 if (activeNotes.size > 1) {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
@@ -3872,39 +3874,33 @@ private fun DefaultSplitStudyNotesPane(
                             .firstOrNull { it.isNotBlank() }?.trim()?.take(60) ?: ""
                     }
                 }
-                val previewSnippet = remember(note.key, note.previewText) {
-                    note.previewText.take(480).trim()
-                        .lineSequence()
-                        .filter { it.isNotBlank() }
-                        .joinToString(" ")
-                }
                 if (noteTitle.isNotBlank() || note.dateModified.isNotBlank() || bodyForSelected != null) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         if (noteTitle.isNotBlank()) {
                             Text(
                                 text = noteTitle,
                                 style = GazetteType.paperTitle,
                                 color = titleColor,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
                         if (note.dateModified.isNotBlank()) {
-                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = UiCopy.dateLabel(
                                     note.dateModified,
                                     strings = rememberAppStrings()
                                 ),
                                 style = GazetteType.folio,
-                                color = mutedColor
+                                color = mutedColor,
+                                modifier = Modifier.align(Alignment.CenterVertically)
                             )
                         }
                         if (bodyForSelected != null) {
@@ -3922,6 +3918,32 @@ private fun DefaultSplitStudyNotesPane(
                         }
                     }
                     HorizontalDivider(thickness = GazetteMetrics.hairline, color = borderColor)
+                }
+            }
+        }
+
+        if (selectedTab == 0) {
+            if (activeNotes.isEmpty()) {
+                SplitPaneEmptyState(
+                    title = stringResource(R.string.reader_pdf_viewer_notes_empty_title),
+                    subtitle = stringResource(R.string.reader_pdf_viewer_notes_empty_subtitle),
+                    mutedColor = mutedColor
+                )
+            } else if (selectedNote == null) {
+                SplitPaneEmptyState(
+                    title = stringResource(R.string.reader_pdf_viewer_notes_missing_title),
+                    subtitle = stringResource(R.string.reader_pdf_viewer_notes_missing_subtitle),
+                    mutedColor = mutedColor
+                )
+            } else {
+                val note = selectedNote
+                val isLoadingSelected = bodyState.isLoading && bodyState.noteKey == note.key
+                val failedSelected = bodyState.loadFailed && bodyState.noteKey == note.key
+                val previewSnippet = remember(note.key, note.previewText) {
+                    note.previewText.take(480).trim()
+                        .lineSequence()
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
                 }
 
                 when {
@@ -3943,7 +3965,8 @@ private fun DefaultSplitStudyNotesPane(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .padding(24.dp),
+                                .verticalScroll(rememberScrollState())
+                                .padding(16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
@@ -3965,7 +3988,8 @@ private fun DefaultSplitStudyNotesPane(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .padding(24.dp),
+                                .verticalScroll(rememberScrollState())
+                                .padding(16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
@@ -3990,11 +4014,12 @@ private fun DefaultSplitStudyNotesPane(
                     }
                     else -> {
                         // Summary-only state: title/date/preview above, 0 body reads.
+                        val previewScroll = key(attachmentKey, note.key, note.dateModified) { rememberScrollState() }
                         Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
+                                .verticalScroll(previewScroll)
                                 .padding(horizontal = GazetteMetrics.margin, vertical = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
@@ -4254,6 +4279,7 @@ private fun SplitPaneEmptyState(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         contentAlignment = Alignment.Center
     ) {

@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -61,7 +62,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -92,6 +96,7 @@ import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.SidebarCounts
 import io.github.lionelsy.zoteroreader.ui.StartupRuntimeState
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteHeader
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteLeader
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
@@ -170,14 +175,35 @@ fun LibrarySidebar(
             .imePadding()
     ) {
         // Brand Header + Sync Status Dot
-        SidebarHeader(
-            syncStatus = syncStatus,
-            showCollapseButton = showCollapseButton,
-            onCollapseSidebar = onCollapseSidebar
-        )
+        GazetteHeader {
+            SidebarHeader(
+                syncStatus = syncStatus,
+                showCollapseButton = showCollapseButton,
+                onCollapseSidebar = onCollapseSidebar
+            )
+        }
 
         GazetteMastheadRule()
 
+        // The keyboard can leave less than one tag row below a pinned section. Use the
+        // actual list height (after header/footer and insets), never the device height.
+        // All sections must switch together: if the tags stop sticking alone, the
+        // collections heading remains pinned even after the last collection scrolls away.
+        val pinThreshold = with(LocalDensity.current) { (296.dp * fontScale.coerceAtLeast(1f)).roundToPx() }
+        val pinSections by remember(listState, pinThreshold) {
+            derivedStateOf { listState.layoutInfo.viewportSize.height >= pinThreshold }
+        }
+        // Keep the section label and its field in the same lazy item. When the IME
+        // shrinks the pane, unpin them together without recreating the editor.
+        val tagSearch = remember {
+            movableContentOf<String, (String) -> Unit> { value, onChange ->
+                TagFilterInput(
+                    query = value,
+                    onQueryChange = onChange,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                )
+            }
+        }
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -191,7 +217,7 @@ fun LibrarySidebar(
             )
         ) {
             // Quick Views
-            stickyHeader(key = "static_section_views") {
+            sidebarSection(pinSections, key = "static_section_views") {
                 StickySectionHeader {
                     SidebarSectionLabel(
                         title = stringResource(R.string.sidebar_library_section_views_title),
@@ -251,7 +277,7 @@ fun LibrarySidebar(
             }
 
             // Collections Tree Section: the section label stays pinned while the tree scrolls.
-            stickyHeader(key = "static_section_collections") {
+            sidebarSection(pinSections, key = "static_section_collections") {
                 StickySectionHeader {
                     Spacer(Modifier.height(GazetteMetrics.sectionGap))
                     GazetteSectionRule()
@@ -314,8 +340,7 @@ fun LibrarySidebar(
                 }
             }
 
-            // Tags Browser Section: label + manual/auto segment + search stay pinned together.
-            stickyHeader(key = "static_section_tags") {
+            sidebarSection(pinSections, key = "static_section_tags") {
                 StickySectionHeader {
                     Spacer(Modifier.height(GazetteMetrics.sectionGap))
                     GazetteSectionRule()
@@ -327,11 +352,7 @@ fun LibrarySidebar(
                         showAutoTags = showAutoTags,
                         onToggle = onToggleShowAutoTags
                     )
-                    TagFilterInput(
-                        query = tagFilterQuery,
-                        onQueryChange = onTagFilterQueryChange,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
-                    )
+                    tagSearch(tagFilterQuery, onTagFilterQueryChange)
                 }
             }
 
@@ -386,16 +407,23 @@ fun LibrarySidebar(
             }
         }
 
-        SidebarFooter(
-            syncState = syncState,
-            syncStatus = syncStatus,
-            onOpenSettings = onOpenSettings,
-            onRetrySync = onRetrySync,
-            settingsLoaded = settingsLoaded,
-            startupFailed = startupFailed,
-            onRetryStartup = onRetryStartup
-        )
+        GazetteHeader {
+            SidebarFooter(
+                syncState = syncState,
+                syncStatus = syncStatus,
+                onOpenSettings = onOpenSettings,
+                onRetrySync = onRetrySync,
+                settingsLoaded = settingsLoaded,
+                startupFailed = startupFailed,
+                onRetryStartup = onRetryStartup
+            )
+        }
     }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+private fun LazyListScope.sidebarSection(pin: Boolean, key: String, content: @Composable () -> Unit) {
+    if (pin) stickyHeader(key = key) { content() } else item(key = key) { content() }
 }
 
 /**

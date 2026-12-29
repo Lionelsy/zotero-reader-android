@@ -121,6 +121,7 @@ import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCard
 import io.github.lionelsy.zoteroreader.ui.sidebar.SearchLimitNotice
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteHeader
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteLeader
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
@@ -288,34 +289,38 @@ fun ItemListPane(
             onDownloadSelected = onDownloadSelected
         )
 
-        // Keep the scope visible during a batch as well as during a search.
-        FilterContextBar(
-            activeFilter = activeFilter,
-            searchQuery = appliedSearchQuery,
-            resultCount = if (contentLoaded && searchLimit == SearchLimitNotice.None) {
-                if (isNotesView) notes.size else uniqueItems.size
-            } else null,
-            onOpenSelectionMode = onOpenSelectionMode?.takeUnless { selectionMode || isNotesView },
-            hasNavigation = showDrawerMenuButton || showExpandSidebarButton,
-            onClearFilter = onClearFilterToAll,
-            onSearchWholeLibrary = onSearchWholeLibrary
-        )
-
-        GazetteMastheadRule()
-
-        // Slim Sync / Prefetch Progress Strip
-        // Hidden while startup failed: the strip also carries the persisted-error retry, and the
-        // list pane must offer exactly one startup retry (StartupFailureBody) in that state.
-        if (startupState != StartupRuntimeState.FAILED) {
-            SyncBannerHost(
-                syncProgress = syncProgress,
-                syncState = syncState,
-                prefetchState = prefetchState,
-                onCancelPrefetch = onCancelPrefetch,
-                onRetrySync = onRetrySync,
-                onCancelSync = onCancelSync,
-                onAbandonSync = onAbandonSync
+        // Search stays fixed. The contextual actions and retry strip can scroll independently
+        // when the keyboard, landscape height or enlarged text leaves very little room.
+        GazetteHeader {
+            // Keep the scope visible during a batch as well as during a search.
+            FilterContextBar(
+                activeFilter = activeFilter,
+                searchQuery = appliedSearchQuery,
+                resultCount = if (contentLoaded && searchLimit == SearchLimitNotice.None) {
+                    if (isNotesView) notes.size else uniqueItems.size
+                } else null,
+                onOpenSelectionMode = onOpenSelectionMode?.takeUnless { selectionMode || isNotesView },
+                hasNavigation = showDrawerMenuButton || showExpandSidebarButton,
+                onClearFilter = onClearFilterToAll,
+                onSearchWholeLibrary = onSearchWholeLibrary
             )
+
+            GazetteMastheadRule()
+
+            // Slim Sync / Prefetch Progress Strip
+            // Hidden while startup failed: the strip also carries the persisted-error retry, and the
+            // list pane must offer exactly one startup retry (StartupFailureBody) in that state.
+            if (startupState != StartupRuntimeState.FAILED) {
+                SyncBannerHost(
+                    syncProgress = syncProgress,
+                    syncState = syncState,
+                    prefetchState = prefetchState,
+                    onCancelPrefetch = onCancelPrefetch,
+                    onRetrySync = onRetrySync,
+                    onCancelSync = onCancelSync,
+                    onAbandonSync = onAbandonSync
+                )
+            }
         }
 
         // Main Content Area

@@ -56,7 +56,9 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -1540,6 +1542,7 @@ fun MainScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding()
                 .horizontalSafeDrawingPadding(),
@@ -1548,6 +1551,15 @@ fun MainScreen(
             // Capture the epoch that is actually on screen. A stale tap must not retry a
             // transfer from a subsequent account or maintenance generation.
             val displayedEpoch = transferQueue.maintenanceEpoch
+            // Use the actual viewport below search/sync. Content padding changes the scroll
+            // range, never the viewport, so this cannot feed back into the dock measurement.
+            val visibleList = if (activeFilter is NavigationFilter.AllNotes) noteListState else itemListState
+            val viewportPx by remember(visibleList) {
+                derivedStateOf { visibleList.layoutInfo.viewportSize.height }
+            }
+            val dockLimit = if (batchConfirmState != null || DockedBottomBarPolicy.queueBarVisible(transferQueue)) {
+                DockedBottomBarPolicy.stackMaxHeightDp(viewportPx, density.density)
+            } else null
             DockedBottomBarsHost(
                 queue = transferQueue,
                 confirmState = batchConfirmState,
@@ -1565,7 +1577,7 @@ fun MainScreen(
                 onDismissConfirm = viewModel::dismissBatchConfirm,
                 onConfirm = viewModel::confirmBatchDownload,
                 onBarsHeightChanged = { dockedBarsHeightPx = it },
-                modifier = Modifier.fillMaxWidth()
+                modifier = if (dockLimit == null) Modifier else Modifier.heightIn(max = dockLimit.dp)
             )
         }
 
@@ -1613,20 +1625,32 @@ internal fun DockedBottomBarsHost(
     onRetryItem: ((String) -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
-    val snackbarVisible = snackbarHostState.currentSnackbarData != null
+    val snackbar = snackbarHostState.currentSnackbarData
+    val snackbarVisible = snackbar != null
     val slots = DockedBottomBarPolicy.orderedSlots(
         queueVisible = DockedBottomBarPolicy.queueBarVisible(queue),
         confirmVisible = DockedBottomBarPolicy.confirmCardVisible(confirmState),
         snackbarVisible = snackbarVisible
     )
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        // At extreme font scales or in a short split window, even the fixed controls plus
+        // snackbar may exceed the cap. Scroll the stack in this case, measuring only the visible
+        // extent for the inset. Give the nested estimate scroller a finite constraint.
+        val minimum = ((if (confirmState != null) 184 else 0) +
+            (if (DockedBarSlot.QUEUE_BAR in slots) 160 else 0) +
+            (if (snackbarVisible) 112 else 0)).dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val overflow = if (maxHeight < minimum) {
+            // A timed undo must start in view, even when a tall estimate precedes it.
+            // Give each new snackbar a bottom origin, preserving the order of the slots.
+            val position = key(snackbar) { rememberScrollState() }
+            val scroll = Modifier.verticalScroll(position, reverseScrolling = snackbarVisible)
+            if (confirmState != null) scroll.heightIn(max = minimum) else scroll
+        } else Modifier
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .onSizeChanged { onBarsHeightChanged(it.height) }
+                .then(overflow)
         ) {
             slots.forEach { slot ->
                 when (slot) {

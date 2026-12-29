@@ -179,4 +179,26 @@ class DockedBottomBarPolicyTest {
             DockedBarSlot.entries.map { it.name }
         )
     }
+
+    @Test
+    fun transferStackUsesTheListViewportNotTheWindowHeight() {
+        with(DockedBottomBarPolicy) {
+            // 640dp and 900dp devices after measured headers and insets, at two densities.
+            assertEquals(368f, stackMaxHeightDp(1320, 3f))
+            assertEquals(628f, stackMaxHeightDp(1400, 2f))
+            assertEquals(120f, stackMaxHeightDp(360, 2f))
+            assertEquals(64f, stackMaxHeightDp(192, 2f))
+            assertEquals(48f, stackMaxHeightDp(120, 2f))
+        }
+    }
+
+    @Test
+    fun firstLayoutKeepsNaturalHeightAndOnlyMeasuredDockContributesAnInset() {
+        with(DockedBottomBarPolicy) {
+            assertEquals(null, stackMaxHeightDp(0, 2f))
+            assertEquals(null, stackMaxHeightDp(900, 0f))
+            assertEquals(null, stackMaxHeightDp(900, Float.NaN))
+            assertEquals(220f, listBottomInsetDp(550, 2.5f), 0.001f)
+        }
+    }
 }

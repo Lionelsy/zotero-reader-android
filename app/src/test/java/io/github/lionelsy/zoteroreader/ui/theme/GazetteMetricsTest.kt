@@ -31,4 +31,17 @@ class GazetteMetricsTest {
         assertEquals(2.dp, chipRadius)
         assertEquals(4.dp, inputRadius)
     }
+
+    @Test
+    fun constrainedHeadersAlwaysLeaveScrollableContentBelowTheMasthead() {
+        for (density in listOf(1f, 1.5f, 2.625f, 3f)) {
+            val reserve = (192 * density).toInt()
+            for (available in listOf(0, 1, 120, 230, 300, 360, 640, 900)) {
+                val px = (available * density).toInt()
+                val cap = gazetteHeaderCapPx(px, reserve)
+                assertEquals(minOf(px / 2, reserve), px - cap)
+                assertTrue(cap in 0..px)
+            }
+        }
+    }
 }

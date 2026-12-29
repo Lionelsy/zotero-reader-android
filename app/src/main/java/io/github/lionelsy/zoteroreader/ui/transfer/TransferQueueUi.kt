@@ -423,7 +423,7 @@ private fun QueueItemRow(
                 item.state == TransferItemState.FAILED && item.retryable -> {
                     TextButton(
                         onClick = onRetry,
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        modifier = Modifier.align(Alignment.Top).heightIn(min = 48.dp)
                     ) {
                         Text(stringResource(R.string.transfer_queue_action_retry))
                     }
