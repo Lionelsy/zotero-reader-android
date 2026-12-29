@@ -166,6 +166,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
@@ -780,6 +783,18 @@ fun PdfViewerScreen(
     // is still the active renderer; every new renderer waits for its own scroll.
     var settledInitialScrollRenderer by remember { mutableStateOf<PdfPageRenderer?>(null) }
 
+    // Sticky memory-pressure level (ComponentCallbacks2/onLowMemory) passed to PdfDocumentCanvas;
+    // reset when a new renderer becomes ready and whenever the foreground lifecycle resumes.
+    var memoryPressure by remember { mutableStateOf(PdfMemoryPressure.NONE) }
+    val memoryPressureLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(memoryPressureLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) memoryPressure = PdfMemoryPressure.NONE
+        }
+        memoryPressureLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { memoryPressureLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // Latest callbacks for safe flush in DisposableEffect.
     val latestOnPageChanged by rememberUpdatedState(onPageChanged)
 
@@ -830,53 +845,15 @@ fun PdfViewerScreen(
                     detail = error.message.orEmpty()
                 )
             },
-            onReady = { opened -> loadState = PdfDocumentLoadState.Ready(opened) }
+            onReady = { opened -> memoryPressure = PdfMemoryPressure.NONE; loadState = PdfDocumentLoadState.Ready(opened) }
         )
-    }
-
-    DisposableEffect(activeRenderer, context) {
-        val appContext = context.applicationContext
-        val memoryCallback = if (activeRenderer != null && appContext != null) {
-            object : ComponentCallbacks2 {
-                override fun onConfigurationChanged(newConfig: Configuration) = Unit
-
-                override fun onLowMemory() {
-                    activeRenderer.trimMemoryCache(0f)
-                }
-
-                @Suppress("DEPRECATION")
-                override fun onTrimMemory(level: Int) {
-                    when {
-                        level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
-                            activeRenderer.trimMemoryCache(0f)
-                        }
-                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
-                            activeRenderer.trimMemoryCache(0.25f)
-                        }
-                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
-                            activeRenderer.trimMemoryCache(0.5f)
-                        }
-                    }
-                }
-            }.also { appContext.registerComponentCallbacks(it) }
-        } else {
-            null
-        }
-        onDispose {
-            if (memoryCallback != null) {
-                runCatching { appContext?.unregisterComponentCallbacks(memoryCallback) }
-            }
-            renderLifecycle.closeIfCurrent(activeRenderer)
-        }
     }
 
     // Unconditionally close the active renderer the lifecycle still owns when the composition
     // leaves or the lifecycle identity changes. This must stay in its own
-    // DisposableEffect(renderLifecycle): the effect above is disposed on every document
-    // switch/reload/ready (activeRenderer change), which would otherwise dispose the lifecycle
-    // permanently on the first renderer change.
+    // DisposableEffect(renderLifecycle): DisposableEffect(activeRenderer, context) is disposed on
+    // every document switch/reload/ready (activeRenderer change), which would otherwise dispose
+    // the lifecycle permanently on the first renderer change.
     DisposableEffect(renderLifecycle) {
         onDispose {
             renderLifecycle.dispose()
@@ -1005,6 +982,45 @@ fun PdfViewerScreen(
                 anchorPageIndex = spreadAnchorPage,
                 programmaticAnchorPageIndex = programmaticAnchorPage
             )
+        }
+    }
+
+    val latestMemoryPressurePageIndex by rememberUpdatedState(currentPageIndex)
+    DisposableEffect(activeRenderer, context) {
+        val appContext = context.applicationContext
+        val memoryCallback = if (activeRenderer != null && appContext != null) {
+            object : ComponentCallbacks2 {
+                override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+                override fun onLowMemory() {
+                    activeRenderer.evictCachedBitmapsExcept { it.pageIndex == latestMemoryPressurePageIndex }
+                    activeRenderer.trimMemoryCache(0f)
+                    memoryPressure = memoryPressure.escalate(PdfMemoryPressure.CRITICAL)
+                }
+
+                @Suppress("DEPRECATION")
+                override fun onTrimMemory(level: Int) {
+                    val pressure = pdfMemoryPressureForTrimLevel(level)
+                    when (pressure) {
+                        PdfMemoryPressure.BACKGROUND, PdfMemoryPressure.CRITICAL -> {
+                            activeRenderer.evictCachedBitmapsExcept { it.pageIndex == latestMemoryPressurePageIndex }
+                            activeRenderer.trimMemoryCache(0f)
+                        }
+                        PdfMemoryPressure.LOW -> activeRenderer.trimMemoryCache(0.25f)
+                        PdfMemoryPressure.MODERATE -> activeRenderer.trimMemoryCache(0.5f)
+                        PdfMemoryPressure.NONE -> Unit
+                    }
+                    memoryPressure = memoryPressure.escalate(pressure)
+                }
+            }.also { appContext.registerComponentCallbacks(it) }
+        } else {
+            null
+        }
+        onDispose {
+            if (memoryCallback != null) {
+                runCatching { appContext?.unregisterComponentCallbacks(memoryCallback) }
+            }
+            renderLifecycle.closeIfCurrent(activeRenderer)
         }
     }
 
@@ -1528,7 +1544,8 @@ fun PdfViewerScreen(
                         },
                         onUserScrollStarted = {
                             releaseProgrammaticAnchorOnUserScroll()
-                        }
+                        },
+                        memoryPressure = memoryPressure
                     )
                 }
             }
@@ -1712,7 +1729,8 @@ internal fun PdfDocumentCanvas(
     onZoomInteractionChanged: (Boolean) -> Unit,
     onSingleTap: () -> Unit,
     onDoubleTap: (Offset) -> Unit,
-    onUserScrollStarted: () -> Unit = {}
+    onUserScrollStarted: () -> Unit = {},
+    memoryPressure: PdfMemoryPressure = PdfMemoryPressure.NONE
 ) {
     val latestScale by rememberUpdatedState(scale)
     val latestOffsetX by rememberUpdatedState(offsetX)
@@ -1927,6 +1945,64 @@ internal fun PdfDocumentCanvas(
             availableWidthPx
         }
 
+        // Transform-aware budget + visibility plan; derivedStateOf reads listState.layoutInfo
+        // so scrolling only recomposes the canvas when the plan changes.
+        val bitmapBudgetPlan by remember(
+            renderer, listState, isTwoPageSpread, singlePageWidthPx, targetRenderTier,
+            currentPageIndex, memoryPressure, scale, offsetX, offsetY
+        ) {
+            derivedStateOf {
+                val layoutInfo = listState.layoutInfo
+                val horizontalPaddingPx = with(density) { horizontalPadding.toPx() }
+                val spreadGapPx = with(density) { spreadGap.toPx() }
+                val pageCount = renderer.pageCount
+                val horizontalBounds = buildList {
+                    for (row in layoutInfo.visibleItemsInfo) {
+                        val pages = if (isTwoPageSpread) listOf(row.index * 2, row.index * 2 + 1)
+                            else listOf(row.index)
+                        for (page in pages) {
+                            if (page !in 0 until pageCount) continue
+                            val left = horizontalPaddingPx
+                            val right = horizontalPaddingPx + singlePageWidthPx
+                            if (isTwoPageSpread && page % 2 == 1) {
+                                add(PdfPageHorizontalBounds(page, right + spreadGapPx, right + spreadGapPx + singlePageWidthPx))
+                            } else {
+                                add(PdfPageHorizontalBounds(page, left, right))
+                            }
+                        }
+                    }
+                }
+                planPdfBitmapBudget(
+                    rowBounds = layoutInfo.visibleItemsInfo.map {
+                        PdfRowBounds(rowIndex = it.index, offsetY = it.offset, sizePx = it.size)
+                    },
+                    pageCount = pageCount, isTwoPageSpread = isTwoPageSpread,
+                    transform = PdfViewportTransform(
+                        scale = scale, offsetX = offsetX, offsetY = offsetY,
+                        viewportWidthPx = viewportSize.width,
+                        viewportStartOffsetPx = layoutInfo.viewportStartOffset,
+                        viewportEndOffsetPx = layoutInfo.viewportEndOffset
+                    ),
+                    currentPageIndex = currentPageIndex, baseWidthPx = singlePageWidthPx,
+                    targetTier = targetRenderTier,
+                    estimatedBytes = { page, tier -> renderer.estimatedBitmapBytes(page, singlePageWidthPx, tier) },
+                    memoryPressure = memoryPressure, pageHorizontalBounds = horizontalBounds
+                )
+            }
+        }
+        val latestBudgetPlan by rememberUpdatedState(bitmapBudgetPlan)
+        // Under pressure trim the LRU selectively (demoted/released high-res entries do not stay
+        // alive in the cache), then apply the pressure's capacity fraction.
+        LaunchedEffect(
+            renderer, bitmapBudgetPlan.memoryPressure, bitmapBudgetPlan.lruKeepHighResPages,
+            bitmapBudgetPlan.lruKeepAnyTierPages, bitmapBudgetPlan.lruTrimFraction
+        ) {
+            val plan = bitmapBudgetPlan
+            if (plan.memoryPressure == PdfMemoryPressure.NONE) return@LaunchedEffect
+            renderer.evictCachedBitmapsExcept { key -> pdfLruShouldKeep(plan, key.pageIndex, key.tier) }
+            if (plan.lruTrimFraction < 1f) renderer.trimMemoryCache(plan.lruTrimFraction)
+        }
+
         // Warm neighbour pages at the currently displayed tier. The window is bounded by the
         // bitmap cache budget so prefetching cannot evict the page(s) on screen. Both sheets of
         // a spread (and the partially visible next sheet while scrolling) count as visible, and
@@ -1947,7 +2023,7 @@ internal fun PdfDocumentCanvas(
         DisposableEffect(prefetchSession) {
             onDispose { prefetchSession.release() }
         }
-        LaunchedEffect(renderer, currentPageIndex, singlePageWidthPx, isTwoPageSpread, targetRenderTier) {
+        LaunchedEffect(renderer, currentPageIndex, singlePageWidthPx, isTwoPageSpread, targetRenderTier, memoryPressure) {
             currentCoroutineContext()[Job]?.let { job ->
                 prefetchSession.attachPrefetchJob(renderer, currentPageIndex, job)
             }
@@ -1964,7 +2040,7 @@ internal fun PdfDocumentCanvas(
                     renderer.estimatedBitmapBytes(page, singlePageWidthPx, targetRenderTier)
                 }
             )
-            for (action in actions) {
+            for (action in gatePrefetchActionsForBudget(actions, latestBudgetPlan, targetRenderTier)) {
                 when (action) {
                     is PdfPrefetchAction.Touch -> renderer.touchPage(action.pageIndex)
                     is PdfPrefetchAction.Prefetch ->
@@ -2024,6 +2100,7 @@ internal fun PdfDocumentCanvas(
                                 pageIndex = leftPage,
                                 baseRenderWidthPx = singlePageWidthPx,
                                 targetRenderTier = targetRenderTier,
+                                renderMode = bitmapBudgetPlan.renderModeFor(leftPage),
                                 nightInvert = nightInvert,
                                 paperTint = paperTint
                             )
@@ -2035,6 +2112,7 @@ internal fun PdfDocumentCanvas(
                                     pageIndex = rightPage,
                                     baseRenderWidthPx = singlePageWidthPx,
                                     targetRenderTier = targetRenderTier,
+                                    renderMode = bitmapBudgetPlan.renderModeFor(rightPage),
                                     nightInvert = nightInvert,
                                     paperTint = paperTint
                                 )
@@ -2049,6 +2127,7 @@ internal fun PdfDocumentCanvas(
                         pageIndex = rowIndex,
                         baseRenderWidthPx = singlePageWidthPx,
                         targetRenderTier = targetRenderTier,
+                        renderMode = bitmapBudgetPlan.renderModeFor(rowIndex),
                         nightInvert = nightInvert,
                         paperTint = paperTint
                     )
@@ -2064,6 +2143,7 @@ private fun PdfPageSheet(
     pageIndex: Int,
     baseRenderWidthPx: Int,
     targetRenderTier: PdfRenderTier,
+    renderMode: PdfPageRenderMode,
     nightInvert: Boolean,
     paperTint: PdfPaperTint = if (nightInvert) PdfPaperTint.NIGHT else PdfPaperTint.ORIGINAL_WHITE
 ) {
@@ -2073,11 +2153,11 @@ private fun PdfPageSheet(
                 renderer = renderer,
                 pageIndex = pageIndex,
                 aspectRatio = renderer.getPageAspectRatio(pageIndex),
-                bitmap = renderer.getBestAvailableCachedBitmap(
-                    pageIndex,
-                    baseRenderWidthPx,
-                    targetRenderTier
-                )
+                bitmap = when (renderMode) {
+                    PdfPageRenderMode.RELEASE -> null
+                    PdfPageRenderMode.HIGH_RES -> renderer.getBestAvailableCachedBitmap(pageIndex, baseRenderWidthPx, targetRenderTier)
+                    PdfPageRenderMode.STANDARD_ONLY -> renderer.getBestAvailableCachedBitmap(pageIndex, baseRenderWidthPx, PdfRenderTier.STANDARD)
+                }
             )
         }
     }
@@ -2087,55 +2167,62 @@ private fun PdfPageSheet(
     }
 
     // Progressive rendering: show standard resolution immediately, then upgrade to high-DPI tier.
-    LaunchedEffect(renderer, pageIndex, baseRenderWidthPx, targetRenderTier, pageState.retryNonce) {
+    LaunchedEffect(renderer, pageIndex, baseRenderWidthPx, targetRenderTier, pageState.retryNonce, renderMode) {
+        if (renderMode == PdfPageRenderMode.RELEASE) {
+            // Off the transformed window: probe metrics to keep the unscaled list height exact
+            // then drop the strong bitmap reference immediately.
+            val metrics = renderer.ensurePageMetrics(pageIndex)
+            if (metrics != null) renderSession.update(renderer, pageIndex) { it.copy(aspectRatio = metrics.aspectRatio) }
+            renderSession.clearBitmap(renderer, pageIndex)
+            return@LaunchedEffect
+        }
         val renderJob = currentCoroutineContext()[Job] ?: return@LaunchedEffect
         renderSession.attachRenderJob(renderer, pageIndex, renderJob)
         renderSession.update(renderer, pageIndex) { it.copy(renderFailed = false) }
         val metrics = renderer.ensurePageMetrics(pageIndex)
-        if (metrics != null) {
-            renderSession.update(renderer, pageIndex) {
-                it.copy(aspectRatio = metrics.aspectRatio)
-            }
+        if (metrics != null) renderSession.update(renderer, pageIndex) { it.copy(aspectRatio = metrics.aspectRatio) }
+        val displayedBitmap = renderSession.state.value.bitmap?.takeUnless { it.isRecycled }
+        val displayedWidth = displayedBitmap?.width ?: 0
+        if (renderMode == PdfPageRenderMode.STANDARD_ONLY) {
+            // Keep an adequate STANDARD-sized bitmap: demote wider bitmaps through an exact
+            // STANDARD preview first (a visible page never goes blank and a failed demotion render
+            // keeps the existing bitmap), and upgrade undersized bitmaps.
+            val standardSize = renderer.targetRenderSize(pageIndex, baseRenderWidthPx, PdfRenderTier.STANDARD)
+            val standardAdequate = standardSize != null &&
+                displayedWidth <= standardSize.first &&
+                isCachedBitmapSufficient(displayedWidth, standardSize.first)
+            if (displayedBitmap != null && (standardSize == null || standardAdequate)) return@LaunchedEffect
+            val standard = renderer.getCachedBitmap(pageIndex, baseRenderWidthPx, PdfRenderTier.STANDARD)
+                ?: renderer.renderPageWithoutReuse(pageIndex, baseRenderWidthPx, PdfRenderTier.STANDARD)
+            if (standard != null && !standard.isRecycled) {
+                renderSession.update(renderer, pageIndex) { it.copy(bitmap = standard, renderFailed = false) }
+            } else if (displayedBitmap == null) renderSession.update(renderer, pageIndex) { it.copy(renderFailed = true) }
+            return@LaunchedEffect
         }
-
-        // Skip tier upgrades that would only duplicate an almost identical bitmap. At full
-        // foldable width the 3840 px / 8 MP clamps make HIGH/ULTRA only ~5% wider than
-        // STANDARD, so re-rendering costs a full page allocation for no visible gain and
-        // evicts useful neighbours. Zooming back out is covered too: a wider bitmap already
-        // displayed is never replaced by a smaller one.
+        // HIGH_RES: never keep a bitmap larger than the current target tier (zoom-out between
+        // tiers), then the existing progressive preview -> target tier flow.
         val targetSize = renderer.targetRenderSize(pageIndex, baseRenderWidthPx, targetRenderTier)
-        val displayedWidth = renderSession.state.value.bitmap?.takeUnless { it.isRecycled }?.width ?: 0
-        if (targetSize != null && isCachedBitmapSufficient(displayedWidth, targetSize.first)) {
+        val targetWidth = targetSize?.first ?: 0
+        if (displayedBitmap != null && targetWidth > 0 && displayedWidth > targetWidth) {
+            val exact = renderer.getCachedBitmap(pageIndex, baseRenderWidthPx, targetRenderTier)
+                ?: renderer.renderPageWithoutReuse(pageIndex, baseRenderWidthPx, targetRenderTier)
+            if (exact != null && !exact.isRecycled) renderSession.update(renderer, pageIndex) { it.copy(bitmap = exact, renderFailed = false) }
             return@LaunchedEffect
         }
-
-        // Fast first paint using standard resolution if no bitmap is currently displayed.
-        val currentBmp = renderSession.state.value.bitmap
-        if (currentBmp == null || currentBmp.isRecycled) {
+        if (targetSize != null && isCachedBitmapSufficient(displayedWidth, targetSize.first)) return@LaunchedEffect
+        if (displayedBitmap == null) {
             val preview = renderer.renderPage(pageIndex, baseRenderWidthPx, PdfRenderTier.STANDARD)
-            if (preview != null && !preview.isRecycled) {
-                renderSession.update(renderer, pageIndex) { it.copy(bitmap = preview) }
-            }
+            if (preview != null && !preview.isRecycled) renderSession.update(renderer, pageIndex) { it.copy(bitmap = preview) }
         }
-
-        // Re-check with the preview: on clamped large pages it already satisfies the target.
         val previewWidth = renderSession.state.value.bitmap?.takeUnless { it.isRecycled }?.width ?: 0
-        if (targetSize != null && isCachedBitmapSufficient(previewWidth, targetSize.first)) {
-            return@LaunchedEffect
-        }
-
-        // Upgrade to target high-DPI tier (MEDIUM / HIGH / ULTRA) or current width bucket.
+        if (targetSize != null && isCachedBitmapSufficient(previewWidth, targetSize.first)) return@LaunchedEffect
         val exact = renderer.getCachedBitmap(pageIndex, baseRenderWidthPx, targetRenderTier)
             ?: renderer.renderPage(pageIndex, baseRenderWidthPx, targetRenderTier)
         if (exact != null && !exact.isRecycled) {
-            renderSession.update(renderer, pageIndex) {
-                it.copy(bitmap = exact, renderFailed = false)
-            }
+            renderSession.update(renderer, pageIndex) { it.copy(bitmap = exact, renderFailed = false) }
         } else {
             val latestBitmap = renderSession.state.value.bitmap
-            if (latestBitmap == null || latestBitmap.isRecycled) {
-                renderSession.update(renderer, pageIndex) { it.copy(renderFailed = true) }
-            }
+            if (latestBitmap == null || latestBitmap.isRecycled) renderSession.update(renderer, pageIndex) { it.copy(renderFailed = true) }
         }
     }
 

@@ -267,10 +267,23 @@ internal class PdfPageRenderSession<R : Any, B : Any> {
         prefetchJob = job
     }
 
+    // Disposes the session: cancels in-flight jobs and drops the strong bitmap reference.
+    // aspectRatio, renderFailed and retryNonce stay untouched (layout height / retry state).
     fun release() {
         cancelJobs()
+        clearBitmapState()
     }
-
+    // Drops the strong bitmap reference of a still-composed session (page left the transformed
+    // visible window or was demoted) without tearing it down; identity-guarded per renderer/page.
+    fun clearBitmap(renderer: R, pageIndex: Int) {
+        if (this.renderer !== renderer || this.pageIndex != pageIndex) return
+        cancelJobs()
+        clearBitmapState()
+    }
+    private fun clearBitmapState() {
+        val current = _state.value
+        if (current.bitmap != null) _state.value = current.copy(bitmap = null)
+    }
     private fun cancelJobs() {
         renderJob?.cancel()
         prefetchJob?.cancel()

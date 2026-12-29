@@ -459,6 +459,12 @@ internal interface SafMirrorDocumentAccess {
         operation: ActiveOperation?
     ): SafMirrorDocument?
 
+    /** Lightweight single-document revalidation before bytes are staged or opened. */
+    suspend fun revalidateDocument(
+        safeKey: String, attachment: AttachmentEntity, treeUriString: String,
+        document: SafMirrorDocument, operation: ActiveOperation?
+    ): SafMirrorDocument? = document
+
     fun openStream(treeUriString: String, document: SafMirrorDocument): InputStream
 }
 
@@ -1953,6 +1959,18 @@ class OneDriveFileManager internal constructor(
     /** SAF access seam; plain JVM tests inject a fake document source. */
     internal var safDocumentAccess: SafMirrorDocumentAccess = DefaultSafMirrorDocumentAccess()
 
+    /** SAF tree seam; non-null replaces ContentResolver provider and is JVM-injectable. */
+    internal var safTreeQueryOverride: SafTreeQuery? = null
+    private val defaultSafTreeQuery: SafTreeQuery? by lazy { appContext?.let { ContentResolverSafTreeQuery(it) } }
+    internal fun activeSafTreeQuery(): SafTreeQuery? = safTreeQueryOverride ?: defaultSafTreeQuery
+    internal fun currentSafMirrorScopeIdentity(): SafMirrorScopeIdentity = SafMirrorScopeIdentity(
+        prefs.localStorageMirrorPath, prefs.zoteroUserId?.trim().orEmpty(), prefs.cacheGeneration, clearEpoch.get()
+    )
+    internal fun openSafMirrorScanScope(targetKeys: Collection<String>): SafMirrorScanScopeHandle =
+        SafMirrorScanScopeImpl(this, safDocumentAccess, targetKeys.toSet(), strings) { operation, key ->
+            ensureOperationActive(operation, key)
+        }
+
     /** Coalescing window for `Downloading` state copies; tests may widen it. */
     internal var progressStateIntervalMs: Long = DEFAULT_PROGRESS_STATE_INTERVAL_MS
 
@@ -2686,7 +2704,7 @@ class OneDriveFileManager internal constructor(
         return try {
             withContext(ioDispatcher) {
                 currentCoroutineContext().ensureActive()
-                val document = safDocumentAccess.selectDocument(
+                val selected = safDocumentAccess.selectDocument(
                     safeKey = safeKey,
                     attachment = attachment,
                     treeUriString = mirrorPath,
@@ -2696,6 +2714,8 @@ class OneDriveFileManager internal constructor(
                 ) ?: return@withContext Result.failure(
                     LocalMirrorAttachmentMissingException(mirrorPath, strings)
                 )
+                val document = safDocumentAccess.revalidateDocument(safeKey, attachment, mirrorPath, selected, null)
+                    ?: return@withContext Result.failure(LocalMirrorAttachmentMissingException(mirrorPath, strings))
                 stageUnverifiedLocalCopy(
                     safeKey = safeKey,
                     filename = document.displayName.ifBlank { attachment.filename },
@@ -3385,85 +3405,66 @@ class OneDriveFileManager internal constructor(
      * apart, stay typed failures as before.
      */
     private inner class DefaultSafMirrorDocumentAccess : SafMirrorDocumentAccess {
-        override val isAvailable: Boolean
-            get() = appContext != null
-
+        override val isAvailable: Boolean get() = safTreeQueryOverride != null || appContext != null
         override suspend fun selectDocument(
-            safeKey: String,
-            attachment: AttachmentEntity,
-            treeUriString: String,
-            operation: ActiveOperation?
+            safeKey: String, attachment: AttachmentEntity, treeUriString: String, operation: ActiveOperation?
+        ): SafMirrorDocument? = perfTrace("onedrive.saf_select") {
+            ensureOperationActive(operation, safeKey)
+            val query = activeSafTreeQuery() ?: return@perfTrace null
+            val scoped = currentCoroutineContext()[SafMirrorScanScopeImpl]?.selectDocument(this, query, safeKey, attachment, treeUriString, operation)
+            if (scoped is SafScopedSelectResult.Resolved) return@perfTrace scoped.document
+            selectDocumentInTree(query, safeKey, attachment, treeUriString, operation)
+        }
+        override suspend fun revalidateDocument(
+            safeKey: String, attachment: AttachmentEntity, treeUriString: String, document: SafMirrorDocument, operation: ActiveOperation?
         ): SafMirrorDocument? {
-            return perfTrace("onedrive.saf_select") {
-                ensureOperationActive(operation, safeKey)
-                val context = appContext ?: return@perfTrace null
-                val resolver = context.contentResolver
-                val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull()
-                    ?: return@perfTrace null
-                val hasPersistedRead = runCatching {
-                    resolver.persistedUriPermissions.any { it.uri == treeUri && it.isReadPermission }
-                }.getOrDefault(false)
-                if (!hasPersistedRead) {
-                    Log.w(TAG, "SAF read permission for local mirror tree is missing or revoked")
-                    throw LocalMirrorPermissionRevokedException(formatSafTreeLabel(treeUri, strings), strings)
-                }
-
-                val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
-                if (rootDocId == null) {
-                    throw LocalMirrorUnavailableException(formatSafTreeLabel(treeUri, strings), strings)
-                }
-                // The persisted grant can outlive the provider/tree. Report that as an unavailable local
-                // source instead of a generic "file not found" later in the caller.
-                val rootReachable = runCatching {
-                    val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
-                    resolver.query(
-                        rootUri,
-                        arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
-                        null,
-                        null,
-                        null
-                    )?.use { cursor -> cursor.moveToFirst() } ?: false
-                }.getOrDefault(false)
-                if (!rootReachable) {
-                    Log.w(TAG, "SAF local mirror tree root is not queryable while resolving an attachment")
-                    throw LocalMirrorUnavailableException(formatSafTreeLabel(treeUri, strings), strings)
-                }
-                val keyDirDoc = querySafChildren(context, treeUri, rootDocId).firstOrNull { child ->
-                    child.mimeType == DocumentsContract.Document.MIME_TYPE_DIR &&
-                        child.displayName == safeKey
-                } ?: return@perfTrace null
-
-                // Eligibility (folders, hidden dot-files, blank names, zero-byte files) is enforced by
-                // the shared AttachmentNameMatcher, exactly as for Graph `/children`.
-                val children = querySafChildren(context, treeUri, keyDirDoc.docId)
-                if (children.isEmpty()) return@perfTrace null
-
-                val matchedDoc = when (val selection = selectBestSafChildOutcome(children, attachment)) {
-                    is SafeChildSelection.Selected -> selection.child
-                    is SafeChildSelection.NoMatch -> throw LocalMirrorMatchException(
-                        reason = selection.reason,
-                        candidateNames = selection.candidateNames,
-                        isPdf = attachment.isPdf(),
-                        strings = strings
-                    )
-                }
-                SafMirrorDocument(
-                    docId = matchedDoc.docId,
-                    displayName = matchedDoc.displayName,
-                    sizeBytes = matchedDoc.sizeBytes,
-                    lastModified = matchedDoc.lastModified
-                )
-            }
+            ensureOperationActive(operation, safeKey)
+            val query = activeSafTreeQuery() ?: return document
+            val scoped = currentCoroutineContext()[SafMirrorScanScopeImpl]?.revalidateDocument(this, query, safeKey, attachment, treeUriString, document, operation)
+            if (scoped is SafScopedSelectResult.Resolved) return scoped.document
+            return revalidateDocumentUnscoped(query, safeKey, attachment, treeUriString, document, operation)
         }
-
         override fun openStream(treeUriString: String, document: SafMirrorDocument): InputStream {
-            val context = appContext ?: throw IOException("SAF mirror document stream is unavailable")
-            val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull()
-                ?: throw IOException("SAF mirror document stream is unavailable")
-            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, document.docId)
-            return context.contentResolver.openInputStream(docUri)
+            return activeSafTreeQuery()?.openDocumentStream(treeUriString, document.docId)
                 ?: throw IOException("SAF mirror document stream is unavailable")
         }
+    }
+
+    private suspend fun selectDocumentInTree(
+        query: SafTreeQuery, safeKey: String, attachment: AttachmentEntity, treeUriString: String, operation: ActiveOperation?
+    ): SafMirrorDocument? {
+        ensureOperationActive(operation, safeKey)
+        if (!query.isTreeUriParsable(treeUriString)) return null
+        val rootDocId = query.treeRootDocumentId(treeUriString)
+        val label = formatSafTreeLabelForTree(treeUriString, rootDocId, strings)
+        if (!query.hasPersistedRead(treeUriString)) { Log.w(TAG, "SAF read permission for local mirror tree is missing or revoked"); throw LocalMirrorPermissionRevokedException(label, strings) }
+        if (rootDocId == null) throw LocalMirrorUnavailableException(label, strings)
+        if (!query.isRootReachable(treeUriString, rootDocId)) { Log.w(TAG, "SAF local mirror tree root is not queryable while resolving an attachment"); throw LocalMirrorUnavailableException(label, strings) }
+        val keyDirDoc = query.children(treeUriString, rootDocId).firstOrNull { it.mimeType == DocumentsContract.Document.MIME_TYPE_DIR && it.displayName == safeKey } ?: return null
+        val children = query.children(treeUriString, keyDirDoc.docId)
+        if (children.isEmpty()) return null
+        val matchedDoc = when (val selection = selectBestSafChildOutcome(children, attachment)) {
+            is SafeChildSelection.Selected -> selection.child
+            is SafeChildSelection.NoMatch -> throw LocalMirrorMatchException(selection.reason, selection.candidateNames, attachment.isPdf(), strings)
+        }
+        return matchedDoc.toSafMirrorDocument()
+    }
+
+    private suspend fun revalidateDocumentUnscoped(
+        query: SafTreeQuery, safeKey: String, attachment: AttachmentEntity, treeUriString: String,
+        document: SafMirrorDocument, operation: ActiveOperation?
+    ): SafMirrorDocument? {
+        ensureOperationActive(operation, safeKey)
+        if (!query.isTreeUriParsable(treeUriString)) return null
+        val rootDocId = query.treeRootDocumentId(treeUriString)
+        val label = formatSafTreeLabelForTree(treeUriString, rootDocId, strings)
+        if (!query.hasPersistedRead(treeUriString)) { Log.w(TAG, "SAF read permission for local mirror tree is missing or revoked"); throw LocalMirrorPermissionRevokedException(label, strings) }
+        val meta = query.documentMetadata(treeUriString, document.docId)
+        if (meta != null && meta.isConsistentWith(document)) {
+            ensureOperationActive(operation, safeKey)
+            return meta.mergeWithSelected(document)
+        }
+        return try { selectDocumentInTree(query, safeKey, attachment, treeUriString, operation) } catch (_: LocalMirrorMatchException) { null }
     }
 
     /**
@@ -3493,12 +3494,10 @@ class OneDriveFileManager internal constructor(
             )
         }
         val identity = publishIdentityOf(safeKey, dbRow, clearEpoch.get())
-        val matchedDoc = safDocumentAccess.selectDocument(
-            safeKey = safeKey,
-            attachment = dbRow,
-            treeUriString = treeUriString,
-            operation = operation
-        ) ?: return null
+        val selectedDoc = safDocumentAccess.selectDocument(safeKey, dbRow, treeUriString, operation) ?: return null
+        // Lightweight revalidation BEFORE filename, alreadyFresh, budget or `saf:` ETag decisions.
+        val matchedDoc = safDocumentAccess.revalidateDocument(safeKey, dbRow, treeUriString, selectedDoc, operation)
+            ?: return null
 
         if (!cacheRootDir.exists()) {
             cacheRootDir.mkdirs()
@@ -4016,41 +4015,6 @@ class OneDriveFileManager internal constructor(
         ) : SafeChildSelection
     }
 
-    private fun querySafChildren(
-        context: Context,
-        treeUri: Uri,
-        parentDocId: String
-    ): List<SafChildEntry> {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_SIZE,
-            DocumentsContract.Document.COLUMN_LAST_MODIFIED
-        )
-        val result = ArrayList<SafChildEntry>()
-        runCatching {
-            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-                while (cursor.moveToNext()) {
-                    val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
-                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
-                    if (docId.isNullOrBlank() || name.isNullOrBlank()) continue
-                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx).orEmpty() else ""
-                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
-                    val lastMod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
-                    result.add(SafChildEntry(docId, name, mime, size, lastMod))
-                }
-            }
-        }
-        return result
-    }
-
     /**
      * SAF counterpart of the Graph `/children` selector (contract §8, invariant I8).
      *
@@ -4425,7 +4389,8 @@ class OneDriveFileManager internal constructor(
             return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.SAF_UNAVAILABLE)
         }
         val document = try {
-            safDocumentAccess.selectDocument(safeKey, attachment, treeUriString, operation)
+            val selected = safDocumentAccess.selectDocument(safeKey, attachment, treeUriString, operation)
+            if (selected == null) null else safDocumentAccess.revalidateDocument(safeKey, attachment, treeUriString, selected, operation)
         } catch (_: DownloadCancelledException) {
             return unavailableImageSource(NoteImageLocalSource.SAF_MIRROR, NoteImageLocalSourceFailure.BUSY)
         } catch (cancellation: CancellationException) {

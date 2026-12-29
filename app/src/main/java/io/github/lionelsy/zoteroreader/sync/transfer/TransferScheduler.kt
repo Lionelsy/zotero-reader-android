@@ -33,11 +33,12 @@ internal class TransferScheduler(
     private val lock = Any()
     private val queued = LinkedHashMap<String, Scheduled>()
     private val active = LinkedHashMap<String, Scheduled>()
+    private val scheduledIdByAttachmentKey = HashMap<String, String>()
+    private var queuedInteractiveCount = 0
     private var nextSequence = 0L
 
     fun submit(request: Request): SubmitOutcome = synchronized(lock) {
-        val existing = active.values.firstOrNull { it.request.attachmentKey == request.attachmentKey }
-            ?: queued.values.firstOrNull { it.request.attachmentKey == request.attachmentKey }
+        val existing = scheduledIdByAttachmentKey[request.attachmentKey]?.let { queued[it] ?: active[it] }
         if (existing != null) {
             val promoted = request.priority.ordinal < existing.request.priority.ordinal
             if (promoted) {
@@ -47,12 +48,15 @@ internal class TransferScheduler(
                     active[existing.request.id] = updated
                 } else {
                     queued[existing.request.id] = updated
+                    if (request.priority == TransferPriority.INTERACTIVE) queuedInteractiveCount++
                 }
             }
             return@synchronized SubmitOutcome.Existing(existing.request.id, promoted)
         }
         val scheduled = Scheduled(request, nextSequence++)
         queued[request.id] = scheduled
+        scheduledIdByAttachmentKey[request.attachmentKey] = request.id
+        if (request.priority == TransferPriority.INTERACTIVE) queuedInteractiveCount++
         SubmitOutcome.Added(request.id)
     }
 
@@ -64,12 +68,16 @@ internal class TransferScheduler(
         if (active.size >= maxConcurrent) return@synchronized null
         val activeInteractive = active.values.count { it.request.priority == TransferPriority.INTERACTIVE }
         val activeBatch = active.size - activeInteractive
+        // Batch/prefetch slots are full and no queued interactive item can use a remaining slot,
+        // so allowed() is false for every queued item: skip the O(Q) filter allocation.
+        if (activeBatch >= maxBatchConcurrent && queuedInteractiveCount == 0) return@synchronized null
         val candidate = queued.values
             .filter { allowed(it.request.priority, activeInteractive, activeBatch) }
             .minWithOrNull(
                 compareBy<Scheduled> { it.request.priority.ordinal }.thenBy { it.sequence }
             )
             ?: return@synchronized null
+        if (candidate.request.priority == TransferPriority.INTERACTIVE) queuedInteractiveCount--
         queued.remove(candidate.request.id)
         active[candidate.request.id] = candidate
         candidate
@@ -89,27 +97,49 @@ internal class TransferScheduler(
     }
 
     fun finish(id: String): Boolean = synchronized(lock) {
-        active.remove(id) != null
+        val removed = active.remove(id)
+        if (removed != null) removeScheduledIndex(removed)
+        removed != null
     }
 
     fun removeQueued(id: String): Scheduled? = synchronized(lock) {
-        queued.remove(id)
+        val removed = queued.remove(id)
+        if (removed != null) {
+            if (removed.request.priority == TransferPriority.INTERACTIVE) queuedInteractiveCount--
+            removeScheduledIndex(removed)
+        }
+        removed
     }
 
     fun removeActive(id: String): Scheduled? = synchronized(lock) {
-        active.remove(id)
+        val removed = active.remove(id)
+        if (removed != null) removeScheduledIndex(removed)
+        removed
     }
 
     fun removeQueuedForAttachment(attachmentKey: String): List<Scheduled> = synchronized(lock) {
         val matching = queued.values.filter { it.request.attachmentKey == attachmentKey }
-        matching.forEach { queued.remove(it.request.id) }
+        matching.forEach { scheduled ->
+            queued.remove(scheduled.request.id)
+            if (scheduled.request.priority == TransferPriority.INTERACTIVE) queuedInteractiveCount--
+            removeScheduledIndex(scheduled)
+        }
         matching
     }
 
     fun removeQueuedForBatch(batchId: String): List<Scheduled> = synchronized(lock) {
         val matching = queued.values.filter { it.request.batchId == batchId }
-        matching.forEach { queued.remove(it.request.id) }
+        matching.forEach { scheduled ->
+            queued.remove(scheduled.request.id)
+            if (scheduled.request.priority == TransferPriority.INTERACTIVE) queuedInteractiveCount--
+            removeScheduledIndex(scheduled)
+        }
         matching
+    }
+
+    private fun removeScheduledIndex(scheduled: Scheduled) {
+        val key = scheduled.request.attachmentKey
+        if (scheduledIdByAttachmentKey[key] == scheduled.request.id) scheduledIdByAttachmentKey.remove(key)
     }
 
     fun activeForAttachment(attachmentKey: String): List<Scheduled> = synchronized(lock) {
@@ -139,6 +169,8 @@ internal class TransferScheduler(
     fun clear(): List<Scheduled> = synchronized(lock) {
         val removed = queued.values.toList()
         queued.clear()
+        queuedInteractiveCount = 0
+        removed.forEach { removeScheduledIndex(it) }
         removed
     }
 
@@ -146,6 +178,8 @@ internal class TransferScheduler(
         val removed = queued.values.toList() + active.values.toList()
         queued.clear()
         active.clear()
+        queuedInteractiveCount = 0
+        scheduledIdByAttachmentKey.clear()
         removed
     }
 }

@@ -277,23 +277,28 @@ class PdfPageRenderer private constructor(
      * returned instead of allocating another almost identical page image. This is what prevents
      * the 3840 px / 8 MP clamps from turning every zoom-tier crossing into a full re-render.
      */
-    suspend fun renderPage(
-        pageIndex: Int,
-        baseWidthPx: Int,
-        tier: PdfRenderTier = PdfRenderTier.STANDARD
-    ): Bitmap? {
+    suspend fun renderPage(pageIndex: Int, baseWidthPx: Int,
+        tier: PdfRenderTier = PdfRenderTier.STANDARD): Bitmap? =
+        renderPageInternal(pageIndex, baseWidthPx, tier, allowReuse = true)
+    // Exact-tier demotion render: skips the isCachedBitmapSufficient reuse shortcut so a
+    // demoted visible page really shrinks to [tier]; full-res results cache under the exact key;
+    // OOM/cancellation rules are shared with renderPage.
+    internal suspend fun renderPageWithoutReuse(pageIndex: Int, baseWidthPx: Int,
+        tier: PdfRenderTier = PdfRenderTier.STANDARD): Bitmap? =
+        renderPageInternal(pageIndex, baseWidthPx, tier, allowReuse = false)
+    private suspend fun renderPageInternal(pageIndex: Int, baseWidthPx: Int,
+        tier: PdfRenderTier, allowReuse: Boolean): Bitmap? {
         if (isClosed.get() || pageIndex !in 0 until pageCount) return null
         val bucketedWidth = bucketWidth(baseWidthPx)
         val cacheKey = PageCacheKey(pageIndex, bucketedWidth, tier)
-
         bitmapCache.get(cacheKey)?.takeUnless { it.isRecycled }?.let { return it }
-
         // Fast path: metrics are usually already probed by the background warm-up, so a
         // near-identical cached bitmap can be returned without touching the render thread.
-        targetRenderSize(pageIndex, baseWidthPx, tier)?.let { (targetWidth, _) ->
-            findReusableCachedBitmap(pageIndex, targetWidth)?.let { return it }
+        if (allowReuse) {
+            targetRenderSize(pageIndex, baseWidthPx, tier)?.let { (targetWidth, _) ->
+                findReusableCachedBitmap(pageIndex, targetWidth)?.let { return it }
+            }
         }
-
         return try {
             withContext(renderDispatcher) {
                 if (isClosed.get()) return@withContext null
@@ -312,7 +317,9 @@ class PdfPageRenderer private constructor(
 
                         // Re-check with the freshly probed aspect ratio: a neighbour tier may already
                         // have produced exactly this size.
-                        findReusableCachedBitmap(pageIndex, targetWidth)?.let { return@withContext it }
+                        if (allowReuse) {
+                            findReusableCachedBitmap(pageIndex, targetWidth)?.let { return@withContext it }
+                        }
 
                         var rendered = renderToWhiteBitmap(page, targetWidth, targetHeight)
                         var isFullResolution = rendered != null
@@ -434,6 +441,20 @@ class PdfPageRenderer private constructor(
         } else {
             bitmapCache.trimToSize((bitmapCache.maxSize() * clamped).roundToInt())
         }
+    }
+
+    // Selectively removes cached entries failing [keep] under memory pressure; only drops
+    // LRU references (never Bitmap.recycle()); returns removed count; safe once closed.
+    internal fun evictCachedBitmapsExcept(keep: (PageCacheKey) -> Boolean): Int {
+        if (isClosed.get()) return 0
+        var evicted = 0
+        runCatching {
+            val keys = bitmapCache.snapshot().keys.toList()
+            for (key in keys) {
+                if (!keep(key) && bitmapCache.remove(key) != null) evicted++
+            }
+        }
+        return evicted
     }
 
     override fun close() {
