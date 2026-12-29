@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -22,6 +23,8 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 
 /**
@@ -94,11 +97,14 @@ internal fun ListSyncStrip(
     onCancelSync: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (!state.isRunning) return
     val colors = MaterialTheme.colorScheme
+    val extended = ZoteroStudyTheme.extendedColors
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(colors.surfaceContainerLow)
+            .background(colors.background)
+            .padding(horizontal = GazetteMetrics.margin)
     ) {
         SyncProgressBar(
             fraction = state.fraction,
@@ -109,14 +115,14 @@ internal fun ListSyncStrip(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 14.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+                .padding(vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = state.text,
-                style = MaterialTheme.typography.labelSmall.tabular(),
-                color = colors.primary,
-                maxLines = 2,
+                style = MaterialTheme.typography.bodySmall.tabular(),
+                color = extended.gazetteMeta,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
                 // The line changes as the sync advances; making it a polite live region lets
                 // TalkBack announce the new stage without the user swiping back to the strip.
@@ -130,5 +136,6 @@ internal fun ListSyncStrip(
                 color = colors.primary
             )
         }
+        HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.hairlineDivider)
     }
 }

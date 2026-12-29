@@ -116,6 +116,7 @@ import io.github.lionelsy.zoteroreader.ui.transfer.DockedBottomBarPolicy
 import io.github.lionelsy.zoteroreader.ui.transfer.DockedBarSlot
 import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueBar
 import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueSheet
+import io.github.lionelsy.zoteroreader.ui.transfer.canRetryFromQueueBar
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
@@ -1490,7 +1491,7 @@ fun MainScreen(
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    // Floating Streaming Download Pill when switching to an uncached PDF inside the reader.
+                    // A compact transfer panel appears only while switching to an uncached PDF.
                     // Clear the 2nd compact capsule row (~108dp) so it never overlaps the switcher controls.
                     // The ViewModel only publishes progress for the current switch request; the extra
                     // key check prevents rendering an overlay for an attachment that already committed.
@@ -1538,11 +1539,21 @@ fun MainScreen(
                 .horizontalSafeDrawingPadding(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // Capture the epoch that is actually on screen. A stale tap must not retry a
+            // transfer from a subsequent account or maintenance generation.
+            val displayedEpoch = transferQueue.maintenanceEpoch
             DockedBottomBarsHost(
                 queue = transferQueue,
                 confirmState = batchConfirmState,
                 snackbarHostState = snackbarHostState,
                 onOpenQueue = { showQueueSheet = true },
+                onRetryItem = { id ->
+                    if (canRetryFromQueueBar(viewModel.transferQueue.value, displayedEpoch, id)) {
+                        viewModel.retryTransferItem(id)
+                    } else {
+                        showQueueSheet = true
+                    }
+                },
                 onSelectScope = viewModel::updateBatchConfirmScope,
                 onSelectFormatPreference = viewModel::updateBatchConfirmFormatPreference,
                 onDismissConfirm = viewModel::dismissBatchConfirm,
@@ -1592,7 +1603,8 @@ internal fun DockedBottomBarsHost(
     onDismissConfirm: () -> Unit,
     onConfirm: () -> Unit,
     onBarsHeightChanged: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onRetryItem: ((String) -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val snackbarVisible = snackbarHostState.currentSnackbarData != null
@@ -1614,7 +1626,8 @@ internal fun DockedBottomBarsHost(
                 when (slot) {
                     DockedBarSlot.QUEUE_BAR -> TransferQueueBar(
                         snapshot = queue,
-                        onOpen = onOpenQueue
+                        onOpen = onOpenQueue,
+                        onRetryItem = onRetryItem
                     )
                     DockedBarSlot.CONFIRM_CARD -> confirmState?.let { confirm ->
                         BatchDownloadConfirmCard(
@@ -1623,7 +1636,9 @@ internal fun DockedBottomBarsHost(
                             onSelectFormatPreference = onSelectFormatPreference,
                             onDismiss = onDismissConfirm,
                             onConfirm = onConfirm,
-                            modifier = Modifier.fillMaxWidth()
+                            // Reserve measured queue and snackbar space before sizing the
+                            // scrollable confirmation body, without filling unused space.
+                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false)
                         )
                     }
                     DockedBarSlot.SNACKBAR -> SnackbarHost(
@@ -1634,9 +1649,10 @@ internal fun DockedBottomBarsHost(
                     ) { data ->
                         Snackbar(
                             snackbarData = data,
-                            shape = RoundedCornerShape(10.dp),
-                            containerColor = colors.onBackground,
-                            contentColor = colors.background,
+                            shape = RectangleShape,
+                            containerColor = colors.inverseSurface,
+                            contentColor = colors.inverseOnSurface,
+                            actionColor = colors.inversePrimary,
                             modifier = Modifier.testTag("docked_snackbar")
                         )
                     }
@@ -1792,10 +1808,10 @@ internal fun PdfSwitchDownloadOverlay(
 
     Surface(
         modifier = modifier.widthIn(max = 360.dp),
-        shape = RoundedCornerShape(12.dp),
+        shape = RectangleShape,
         color = palette.glassSurface,
         border = BorderStroke(1.dp, palette.border),
-        shadowElevation = 3.dp
+        shadowElevation = 0.dp
     ) {
         Column(
             modifier = Modifier
@@ -1832,7 +1848,7 @@ internal fun PdfSwitchDownloadOverlay(
                         // 48dp, not 36dp: the floating overlay is the only cancel affordance while
                         // a switch is downloading, and it must meet the touch-target minimum.
                         .size(48.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(2.dp))
                         .clickable(role = Role.Button, onClick = onCancel),
                     contentAlignment = Alignment.Center
                 ) {
@@ -1853,8 +1869,7 @@ internal fun PdfSwitchDownloadOverlay(
                     progress = { progress },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp)),
+                        .height(3.dp),
                     color = palette.accent,
                     trackColor = palette.capsuleTrack
                 )
@@ -1862,8 +1877,7 @@ internal fun PdfSwitchDownloadOverlay(
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp)),
+                        .height(3.dp),
                     color = palette.accent,
                     trackColor = palette.capsuleTrack
                 )

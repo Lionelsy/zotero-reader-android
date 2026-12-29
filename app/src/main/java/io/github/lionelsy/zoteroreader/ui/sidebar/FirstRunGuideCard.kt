@@ -13,11 +13,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -33,7 +33,6 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -48,7 +47,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
@@ -63,6 +62,9 @@ import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.SyncProgress
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteSectionRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 
@@ -88,7 +90,7 @@ import io.github.lionelsy.zoteroreader.ui.theme.tabular
  *
  * Stateless apart from the per-path help expansion: every input is a parameter. It lives in
  * `ui.sidebar` only because of the parallel write-scope boundary; it is hosted by the list pane.
- * Layout keeps the Editorial Academic card (hairline border, warm surface, capped width,
+ * The list already owns the double masthead rule. This inset uses one paper surface (capped width,
  * content-level scrolling) so unfolded screens simply centre a narrower column instead of
  * stretching the reading measure.
  */
@@ -138,12 +140,12 @@ fun FirstRunGuideCard(
         Column(
             modifier = Modifier
                 .verticalScroll(rememberScrollState())
-                .padding(24.dp)
+                .padding(horizontal = GazetteMetrics.margin, vertical = 19.dp)
                 .widthIn(max = 520.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RectangleShape,
                 color = colors.surface,
                 border = BorderStroke(1.dp, extended.hairlineDivider),
                 modifier = Modifier.fillMaxWidth()
@@ -151,14 +153,14 @@ fun FirstRunGuideCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(20.dp)
+                        .padding(14.dp)
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(16.dp),
+                            shape = RectangleShape,
                             color = colors.primaryContainer,
                             modifier = Modifier.size(48.dp)
                         ) {
@@ -175,7 +177,7 @@ fun FirstRunGuideCard(
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(
                             text = stringResource(R.string.guide_title),
-                            style = MaterialTheme.typography.headlineSmall,
+                            style = GazetteType.masthead,
                             color = colors.onSurface,
                             textAlign = TextAlign.Center
                         )
@@ -201,9 +203,9 @@ fun FirstRunGuideCard(
                     // The tinted container plus the filled button keep this visually above the
                     // two optional PDF sources.
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RectangleShape,
                         color = colors.primaryContainer.copy(alpha = 0.32f),
-                        border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.28f)),
+                        border = BorderStroke(1.dp, colors.primary),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp)) {
@@ -230,7 +232,8 @@ fun FirstRunGuideCard(
                                                 val open = onOpenSettingsForZoteroKey
                                                 if (open != null) open() else onOpenSettings()
                                             },
-                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                                            shape = RoundedCornerShape(1.dp),
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = colors.primary,
                                                 contentColor = colors.onPrimary
@@ -293,10 +296,13 @@ fun FirstRunGuideCard(
                                     Button(
                                         onClick = onSyncClick,
                                         enabled = !isSyncing,
-                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                                        shape = RoundedCornerShape(1.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = colors.primary,
-                                            contentColor = colors.onPrimary
+                                            contentColor = colors.onPrimary,
+                                            disabledContainerColor = colors.surfaceVariant,
+                                            disabledContentColor = colors.onSurfaceVariant
                                         )
                                     ) {
                                         Text(
@@ -322,14 +328,15 @@ fun FirstRunGuideCard(
                         status = localPdfStatus
                     ) {
                         OutlinedButton(
+                            modifier = Modifier.heightIn(min = GazetteMetrics.touch),
                             onClick = onOpenSettings,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(1.dp),
                             border = BorderStroke(
                                 1.dp,
                                 if (localPdfStatus.needsAttention) {
                                     extended.warningBorder
                                 } else {
-                                    extended.hairlineDivider
+                                    extended.inputBorder
                                 }
                             ),
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -360,14 +367,15 @@ fun FirstRunGuideCard(
                         status = oneDrivePdfStatus
                     ) {
                         OutlinedButton(
+                            modifier = Modifier.heightIn(min = GazetteMetrics.touch),
                             onClick = onOpenSettingsForOneDrive ?: onOpenSettings,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(1.dp),
                             border = BorderStroke(
                                 1.dp,
                                 if (oneDrivePdfStatus.needsAttention) {
                                     extended.warningBorder
                                 } else {
-                                    extended.hairlineDivider
+                                    extended.inputBorder
                                 }
                             ),
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -390,8 +398,8 @@ fun FirstRunGuideCard(
                     // Unofficial-client disclaimer: the app talks to Zotero and Microsoft APIs but
                     // is not affiliated with either project.
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = colors.surfaceVariant.copy(alpha = 0.4f),
+                        shape = RectangleShape,
+                        color = colors.background,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
@@ -429,15 +437,11 @@ fun FirstRunGuideCard(
 
 @Composable
 private fun GuidePathDivider() {
-    HorizontalDivider(
-        thickness = 1.dp,
-        color = ZoteroStudyTheme.extendedColors.hairlineDivider,
-        modifier = Modifier.padding(vertical = 18.dp)
-    )
+    GazetteSectionRule(Modifier.padding(top = GazetteMetrics.sectionGap, bottom = 9.dp))
 }
 
 /**
- * One path: a 28dp round icon badge, a title with a state pill, a short summary, the path's own
+ * One path: a 28dp square icon badge, a title with a state pill, a short summary, the path's own
  * status line, its actions, and finally the collapsed 前提 / 点击后 / 失败时 help.
  *
  * Actions sit before the help so a narrow screen never pushes the primary move below three
@@ -445,6 +449,7 @@ private fun GuidePathDivider() {
  * [done]/[required]; optional paths pass their own [PdfSourceStatus]. [doneLabel] must be
  * non-blank whenever [done] is true (the pill and the check's contentDescription show it).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GuidePath(
     icon: ImageVector,
@@ -523,7 +528,6 @@ private fun GuidePath(
         Box(
             modifier = Modifier
                 .size(28.dp)
-                .clip(CircleShape)
                 .background(badgeBackground),
             contentAlignment = Alignment.Center
         ) {
@@ -539,18 +543,18 @@ private fun GuidePath(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            // A long heading keeps the whole line; its status can wrap to a new one.
+            FlowRow(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.onSurface,
-                    modifier = Modifier.weight(1f)
+                    style = GazetteType.section,
+                    color = colors.onSurface
                 )
                 Surface(
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(GazetteMetrics.chipRadius),
                     color = pillBackground
                 ) {
                     Text(
@@ -598,6 +602,7 @@ private fun GuidePath(
             // The three facts stay one tap away; collapsed by default so the action above is
             // what a first-run user sees first on a narrow screen.
             TextButton(
+                modifier = Modifier.heightIn(min = GazetteMetrics.touch),
                 onClick = { helpExpanded = !helpExpanded },
                 contentPadding = PaddingValues(0.dp)
             ) {

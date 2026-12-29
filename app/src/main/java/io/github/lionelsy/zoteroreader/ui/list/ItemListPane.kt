@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.Notes
 import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
@@ -60,7 +62,6 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.ViewSidebar
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -83,24 +84,27 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.R
@@ -117,7 +121,13 @@ import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCard
 import io.github.lionelsy.zoteroreader.ui.sidebar.SearchLimitNotice
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteLeader
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteSectionRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import io.github.lionelsy.zoteroreader.ui.theme.gazetteEdge
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 
 @Composable
@@ -217,7 +227,6 @@ fun ItemListPane(
     onRetryStartup: (() -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
     val strings = rememberAppStrings()
     val isNotesView = activeFilter is NavigationFilter.AllNotes
     val searchLimit = UiCopy.searchLimitNotice(appliedSearchQuery)
@@ -244,6 +253,10 @@ fun ItemListPane(
         searchLimit = searchLimit
     )
 
+    val uniqueItems = remember(items) { items.distinctBy { it.key } }
+    val selectedCount = if (selectionMode) {
+        remember(uniqueItems, selectedItemKeys) { uniqueItems.count { it.key in selectedItemKeys } }
+    } else 0
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -251,7 +264,8 @@ fun ItemListPane(
             .statusBarsPadding()
             .imePadding()
     ) {
-        // Top Toolbar (uniform 58dp height aligned with Sidebar and Detail top bars)
+        // Keep the search/action line and the contextual masthead in a single header.
+        // Large fonts can grow either line independently without shrinking the controls.
         ListTopBar(
             searchQuery = searchQuery,
             sortOrder = sortOrder,
@@ -266,26 +280,28 @@ fun ItemListPane(
             onSyncClick = onSyncClick,
             onOpenSettings = onOpenSettings,
             selectionMode = selectionMode,
-            selectedCount = items.count { it.key in selectedItemKeys },
-            allVisibleSelected = items.isNotEmpty() &&
-                items.distinctBy { it.key }.all { it.key in selectedItemKeys },
+            selectedCount = selectedCount,
+            allVisibleSelected = uniqueItems.isNotEmpty() && selectedCount == uniqueItems.size,
             onOpenSelectionMode = onOpenSelectionMode,
             onExitSelectionMode = onExitSelectionMode,
             onToggleSelectAllVisible = onToggleSelectAllVisible,
             onDownloadSelected = onDownloadSelected
         )
 
-        // Primary top-bar hairline aligned horizontally across all 3 panes on expanded screens.
-        HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
-
-        // Active Filter Breadcrumb + Count
+        // Keep the scope visible during a batch as well as during a search.
         FilterContextBar(
             activeFilter = activeFilter,
             searchQuery = appliedSearchQuery,
-            resultCount = if (contentLoaded && searchLimit == SearchLimitNotice.None) (if (isNotesView) notes.size else items.size) else null,
+            resultCount = if (contentLoaded && searchLimit == SearchLimitNotice.None) {
+                if (isNotesView) notes.size else uniqueItems.size
+            } else null,
+            onOpenSelectionMode = onOpenSelectionMode?.takeUnless { selectionMode || isNotesView },
+            hasNavigation = showDrawerMenuButton || showExpandSidebarButton,
             onClearFilter = onClearFilterToAll,
             onSearchWholeLibrary = onSearchWholeLibrary
         )
+
+        GazetteMastheadRule()
 
         // Slim Sync / Prefetch Progress Strip
         // Hidden while startup failed: the strip also carries the persisted-error retry, and the
@@ -301,8 +317,6 @@ fun ItemListPane(
                 onAbandonSync = onAbandonSync
             )
         }
-
-        HorizontalDivider(thickness = 0.5.dp, color = extended.hairlineDivider)
 
         // Main Content Area
         when {
@@ -378,8 +392,10 @@ fun ItemListPane(
                             .fillMaxWidth()
                             .navigationBarsPadding()
                             .testTag("note_list"),
-                        contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 10.dp + bottomContentInset),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        contentPadding = PaddingValues(
+                            start = GazetteMetrics.margin, end = GazetteMetrics.margin,
+                            bottom = 20.dp + bottomContentInset
+                        )
                     ) {
                         items(
                             items = uniqueNotes,
@@ -407,7 +423,6 @@ fun ItemListPane(
             }
 
             else -> {
-                val uniqueItems = remember(items) { items.distinctBy { it.key } }
                 LazyColumn(
                     state = itemListState,
                     modifier = Modifier
@@ -415,23 +430,28 @@ fun ItemListPane(
                         .fillMaxWidth()
                         .navigationBarsPadding()
                         .testTag("item_list"),
-                    contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 10.dp + bottomContentInset),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    contentPadding = PaddingValues(
+                        start = GazetteMetrics.margin, end = GazetteMetrics.margin,
+                        bottom = 20.dp + bottomContentInset
+                    )
                 ) {
                     if (continueReading != null && !selectionMode) {
                         item(key = "continue_reading_card") {
-                            ContinueReadingCard(
-                                state = continueReading,
-                                onContinue = onContinueReading,
-                                onDismiss = onDismissContinueReading,
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            Column {
+                                ContinueReadingCard(
+                                    state = continueReading,
+                                    onContinue = onContinueReading,
+                                    onDismiss = onDismissContinueReading,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                GazetteSectionRule()
+                            }
                         }
                     }
-                    items(
+                    itemsIndexed(
                         items = uniqueItems,
-                        key = { "item_${it.key}" }
-                    ) { item ->
+                        key = { _, item -> "item_${item.key}" }
+                    ) { index, item ->
                         // `null` when this host has no selection to show (the single-pane phone
                         // list): the card then stays a plain clickable instead of telling
                         // TalkBack "not selected" for every row.
@@ -445,6 +465,7 @@ fun ItemListPane(
                         val stableTags = remember(item.key, tags) { tags }
                         PaperListCard(
                             item = item,
+                            ordinal = index + 1,
                             manualTags = stableTags,
                             noteCount = noteCountsByItem[item.key] ?: 0,
                             matchedAuthor = matchedAuthors[item.key],
@@ -502,8 +523,8 @@ private fun ListTopBar(
     // Search applies as the user types (debounced); the IME action only needs to dismiss the
     // keyboard so the results are not covered.
     val keyboardController = LocalSoftwareKeyboardController.current
-    // The hint can be taller than the single-line field at large text, so a tap on the pill may
-    // land outside the field. Request the field's focus from the pill's own hit area instead.
+    // The multi-line hint can extend past the single-line input. Keep the entire
+    // search well focusable, including the first and last lines at large text.
     val searchFocusRequester = remember { FocusRequester() }
     // Hoisted out of the semantics lambda: it is not a composable scope.
     val searchAccessibilityLabel = if (isNotesView) {
@@ -535,14 +556,13 @@ private fun ListTopBar(
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         // When the list pane is narrow (e.g. Medium 2-pane split with menu button), fold
         // Sort + Settings into a single overflow button so the search box stays spacious.
-        val foldSecondaryActions = maxWidth < 360.dp && (showDrawerMenuButton || showExpandSidebarButton)
+        val foldSecondaryActions = foldListActions(maxWidth, showDrawerMenuButton || showExpandSidebarButton)
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                // Grows with 200% font text instead of clipping the search line at a fixed 58dp.
-                .heightIn(min = 58.dp)
-                .padding(start = 8.dp, end = 6.dp),
+                .heightIn(min = 54.dp)
+                .padding(horizontal = GazetteMetrics.margin),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (showDrawerMenuButton || showExpandSidebarButton) {
@@ -551,7 +571,7 @@ private fun ListTopBar(
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
-                        imageVector = if (showExpandSidebarButton) Icons.Rounded.ViewSidebar else Icons.Rounded.Menu,
+                        imageVector = if (showExpandSidebarButton) Icons.AutoMirrored.Rounded.ViewSidebar else Icons.Rounded.Menu,
                         contentDescription = if (showExpandSidebarButton) {
                             stringResource(R.string.sidebar_list_action_expand_sidebar)
                         } else {
@@ -564,27 +584,23 @@ private fun ListTopBar(
                 Spacer(modifier = Modifier.width(2.dp))
             }
 
-            // Rounded Pill Search Bar
+            // Retain the existing hint measure at the folded/unfolded breakpoint. The
+            // wider outer margins take 12dp from the old icon and placeholder padding.
             Surface(
                 modifier = Modifier
                     .weight(1f)
-                    // bodyMedium's line height doubles at 200% font scale; a fixed 48dp capsule
-                    // would clip it, so 48dp stays only as the minimum touch height.
-                    .heightIn(min = 48.dp)
-                    // The hint may wrap to three lines while the field stays one line, so a tap on
-                    // the hint's upper or lower line used to land on no input node. The field and
-                    // the clear button consume their own taps; everything else in the pill focuses
-                    // the field.
+                    .heightIn(min = GazetteMetrics.touch)
                     .pointerInput(searchFocusRequester) {
                         detectTapGestures { searchFocusRequester.requestFocus() }
                     },
-                shape = CircleShape,
+                shape = RoundedCornerShape(GazetteMetrics.inputRadius),
+                border = BorderStroke(1.dp, ZoteroStudyTheme.extendedColors.inputBorder),
                 color = colors.surfaceVariant
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 12.dp, end = 4.dp),
+                        .padding(start = 8.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -593,7 +609,7 @@ private fun ListTopBar(
                         tint = colors.onSurfaceVariant,
                         modifier = Modifier.size(17.dp)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Box(
                         modifier = Modifier.weight(1f),
                         // The hint may wrap, so keep the one-line field centered in the taller
@@ -652,7 +668,7 @@ private fun ListTopBar(
                             )
                         }
                     } else {
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                     }
                 }
             }
@@ -846,21 +862,6 @@ private fun ListTopBar(
                     )
                 }
 
-                // Batch selection entry (also available through long press on any row)
-                if (!isNotesView && onOpenSelectionMode != null) {
-                    IconButton(
-                        onClick = onOpenSelectionMode,
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CloudDownload,
-                            contentDescription = stringResource(R.string.list_batch_action_enter),
-                            tint = colors.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-
                 // Settings Button
                 IconButton(
                     onClick = onOpenSettings,
@@ -890,8 +891,8 @@ private fun SelectionTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 58.dp)
-            .padding(start = 4.dp, end = 6.dp),
+            .heightIn(min = 54.dp)
+            .padding(horizontal = GazetteMetrics.margin),
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(
@@ -907,10 +908,8 @@ private fun SelectionTopBar(
         }
         Text(
             text = stringResource(R.string.list_batch_selection_count, selectedCount),
-            style = MaterialTheme.typography.titleSmall,
+            style = GazetteType.section.tabular(),
             color = colors.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .weight(1f)
                 .padding(horizontal = 4.dp)
@@ -930,21 +929,31 @@ private fun SelectionTopBar(
                 modifier = Modifier.size(20.dp)
             )
         }
-        TextButton(
+        IconButton(
             onClick = onDownloadSelected,
             enabled = selectedCount > 0,
-            modifier = Modifier.heightIn(min = 48.dp)
+            modifier = Modifier.size(GazetteMetrics.touch)
         ) {
-            Text(stringResource(R.string.list_batch_action_download))
+            Icon(
+                Icons.Rounded.CloudDownload,
+                contentDescription = stringResource(R.string.list_batch_action_download),
+                tint = if (selectedCount > 0) colors.primary else colors.onSurfaceVariant
+            )
         }
     }
 }
 
+private fun foldListActions(width: Dp, hasNavigation: Boolean) =
+    width < 300.dp || (width < 360.dp && hasNavigation)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FilterContextBar(
     activeFilter: NavigationFilter,
     searchQuery: String,
     resultCount: Int?,
+    onOpenSelectionMode: (() -> Unit)?,
+    hasNavigation: Boolean,
     onClearFilter: () -> Unit,
     onSearchWholeLibrary: () -> Unit
 ) {
@@ -972,51 +981,72 @@ private fun FilterContextBar(
     }
     val showReset = hasNonRootFilter
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 38.dp)
-            .padding(start = 14.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.weight(1f)
-        ) {
-            Text(
-                text = titleText,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
-            )
-            if (resultCount != null) {
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "$resultCount",
-                    style = MaterialTheme.typography.labelMedium.tabular(),
-                    color = colors.onSurfaceVariant
-                )
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compact = maxWidth <= GazetteMetrics.narrowWidth
+        val inlineBatch = onOpenSelectionMode?.takeUnless { foldListActions(maxWidth, hasNavigation) }
+        val stackActions = showsWholeLibraryAction || (showReset && LocalDensity.current.fontScale >= 1.5f)
+        Column(Modifier.fillMaxWidth().padding(horizontal = GazetteMetrics.margin)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 38.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = titleText,
+                        style = if (compact) GazetteType.narrowMasthead else GazetteType.masthead,
+                        color = colors.onBackground,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 8.dp, bottom = 7.dp, end = 6.dp)
+                            .semantics { heading() }
+                    )
+                    if (resultCount != null) {
+                        GazetteLeader(Modifier.weight(1f).padding(end = 8.dp))
+                    }
+                }
+                if (resultCount != null) {
+                    Text(
+                        text = resultCount.toString(),
+                        style = GazetteType.count,
+                        color = colors.primary
+                    )
+                }
+                if (showReset && !stackActions) {
+                    FilterContextAction(
+                        text = stringResource(R.string.sidebar_list_action_back_to_all),
+                        onClick = onClearFilter
+                    )
+                }
+                // The wide toolbar keeps the selection entry here to free search width.
+                if (inlineBatch != null) {
+                    IconButton(onClick = inlineBatch, modifier = Modifier.size(GazetteMetrics.touch)) {
+                        Icon(
+                            Icons.Rounded.CloudDownload,
+                            contentDescription = stringResource(R.string.list_batch_action_enter),
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
             }
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            if (showsWholeLibraryAction) {
-                FilterContextAction(
-                    text = stringResource(R.string.sidebar_list_action_search_whole_library),
-                    onClick = onSearchWholeLibrary
-                )
-            }
-            if (showReset) {
-                FilterContextAction(
-                    text = stringResource(R.string.sidebar_list_action_back_to_all),
-                    onClick = onClearFilter
-                )
+            if (stackActions) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.End)
+                ) {
+                    if (showsWholeLibraryAction) {
+                        FilterContextAction(
+                            text = stringResource(R.string.sidebar_list_action_search_whole_library),
+                            onClick = onSearchWholeLibrary
+                        )
+                    }
+                    if (showReset) {
+                        FilterContextAction(
+                            text = stringResource(R.string.sidebar_list_action_back_to_all),
+                            onClick = onClearFilter
+                        )
+                    }
+                }
             }
         }
     }
@@ -1028,7 +1058,8 @@ private fun FilterContextAction(text: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .widthIn(min = 48.dp)
+            .clip(RoundedCornerShape(GazetteMetrics.chipRadius))
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
@@ -1106,7 +1137,7 @@ private fun SyncErrorStrip(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 6.dp),
+                .padding(horizontal = GazetteMetrics.margin, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1129,7 +1160,7 @@ private fun SyncErrorStrip(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 6.dp)
+            .padding(horizontal = GazetteMetrics.margin, vertical = 6.dp)
     ) {
         Text(
             text = message,
@@ -1168,7 +1199,8 @@ internal fun SyncStripAction(
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .widthIn(min = 48.dp)
+            .clip(RoundedCornerShape(GazetteMetrics.chipRadius))
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
@@ -1181,7 +1213,7 @@ internal fun SyncStripAction(
     }
 }
 
-/** Offline prefetch progress (secondary/teal role, never used for Zotero sync). */
+/** Offline prefetch progress (secondary/sage role, never used for Zotero sync). */
 @Composable
 private fun PrefetchProgressRow(
     prefetchState: CollectionPrefetchState,
@@ -1214,7 +1246,7 @@ private fun PrefetchProgressRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 5.dp),
+            .padding(horizontal = GazetteMetrics.margin, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1234,7 +1266,8 @@ private fun PrefetchProgressRow(
         Box(
             modifier = Modifier
                 .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .widthIn(min = 48.dp)
+                .clip(RoundedCornerShape(GazetteMetrics.chipRadius))
                 .clickable(onClick = onCancelPrefetch)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center
@@ -1252,6 +1285,7 @@ private fun PrefetchProgressRow(
 @Composable
 private fun PaperListCard(
     item: ItemListRow,
+    ordinal: Int,
     manualTags: List<String>,
     noteCount: Int,
     matchedAuthor: String?,
@@ -1269,17 +1303,14 @@ private fun PaperListCard(
     val extended = ZoteroStudyTheme.extendedColors
     val untitledLabel = stringResource(R.string.sidebar_list_item_untitled)
     val longClickLabel = stringResource(R.string.list_batch_item_long_click)
-    // Hoisted: the semantics blocks below are not composable scopes.
-    val unreadDescription = stringResource(R.string.sidebar_list_item_unread)
-    val cachedPdfDescription = stringResource(R.string.sidebar_list_cached_pdf_accessibility)
     val matchedAuthorLabel = matchedAuthor?.let {
         stringResource(R.string.sidebar_list_search_matched_author, it)
     }
 
     val isOpen = selected == true && batchSelected == null
     val isSelectedVisual = isOpen || batchSelected == true
-    val cardBg = if (isSelectedVisual) extended.selectedCardBackground else colors.surface
-    val cardShape = MaterialTheme.shapes.large
+    val cardBg = if (isSelectedVisual) extended.selectedCardBackground else colors.background
+    val metaInk = if (isSelectedVisual) colors.onSurfaceVariant else extended.gazetteMeta
 
     val interactionModifier = when {
         batchSelected != null -> Modifier.selectable(
@@ -1301,311 +1332,241 @@ private fun PaperListCard(
         )
     }
 
-    Surface(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("item_card_${item.key}")
-            .clip(cardShape)
-            .then(interactionModifier),
-        shape = cardShape,
-        color = cardBg,
-        shadowElevation = 0.dp
+            .background(cardBg)
+            .then(if (isOpen) Modifier.gazetteEdge(extended.selectedCardBorder) else Modifier)
+            .then(interactionModifier)
     ) {
-        Column(
+        HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.hairlineDivider)
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = GazetteMetrics.touch)
                 .padding(
-                    start = 14.dp,
-                    end = 14.dp,
-                    top = 12.dp,
-                    bottom = 11.dp
+                    top = 11.dp, bottom = 12.dp,
+                    end = GazetteListLayout.endPaddingDp(isSelectedVisual).dp
                 )
         ) {
-            // Title Row with subtle unread indicator dot
-            Row(
-                verticalAlignment = Alignment.Top,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (!item.isRead) {
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 7.dp, end = 7.dp)
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(extended.unreadDot)
-                            .semantics { contentDescription = unreadDescription }
-                    )
-                }
+            PaperOrdinal(ordinal, batchSelected, unread = !item.isRead, metaInk = metaInk)
+            Spacer(Modifier.width(GazetteListLayout.GUTTER_GAP_DP.dp))
+            Column(Modifier.weight(1f)) {
                 Text(
                     text = item.title.ifBlank { untitledLabel },
-                    style = MaterialTheme.typography.titleMedium,
+                    style = GazetteType.paperTitle,
                     color = colors.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (batchSelected != null) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 2.dp)
-                            .size(22.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (batchSelected) colors.primary else Color.Transparent
-                            )
-                            .border(
-                                width = 1.5.dp,
-                                color = if (batchSelected) colors.primary else colors.outline,
-                                shape = CircleShape
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (batchSelected) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                tint = colors.onPrimary,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Metadata Line: First Author · Year · Venue/Publication · matched author (search only)
-            val metaLine = buildMetadataLine(item, matchedAuthorLabel)
-            if (metaLine.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(5.dp))
-                Text(
-                    text = metaLine,
-                    style = MaterialTheme.typography.bodySmall.tabular(),
-                    color = colors.onSurfaceVariant,
-                    // A second line keeps the matched author visible when the summary and venue
-                    // already fill the first one; without a search it stays a single line.
-                    maxLines = if (matchedAuthorLabel == null) 1 else 2,
+                    maxLines = GazetteListLayout.MAX_TITLE_LINES,
                     overflow = TextOverflow.Ellipsis
                 )
-            }
-
-            // Footer: up to 3 manual tags + compact status badges (Bilingual, Cached, Notes)
-            val displayedTags = manualTags.take(3)
-            val hasStatusBadges = item.hasBilingualDualPdf || item.hasCachedPdf || noteCount > 0 || item.hasPdfAttachment
-
-            if (displayedTags.isNotEmpty() || hasStatusBadges) {
-                Spacer(modifier = Modifier.height(9.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                val metaLine = buildMetadataLine(item)
+                if (metaLine.isNotEmpty()) {
+                    Text(
+                        text = metaLine,
+                        modifier = Modifier.padding(top = 5.dp),
+                        style = GazetteType.metadata,
+                        color = metaInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                // A long journal name must never displace the matched second author.
+                if (matchedAuthorLabel != null) {
+                    Text(
+                        text = matchedAuthorLabel,
+                        modifier = Modifier.padding(top = 3.dp),
+                        style = GazetteType.match,
+                        color = colors.primary
+                    )
+                }
+                if (manualTags.isNotEmpty() || item.hasBilingualDualPdf ||
+                    item.hasCachedPdf || noteCount > 0 || item.hasPdfAttachment
                 ) {
-                    // Left: Manual Tag Micro-Chips (single-pass Layout, never SubcomposeLayout)
-                    if (displayedTags.isNotEmpty()) {
-                        BoundedTagChipRow(
-                            manualTags = manualTags,
-                            modifier = Modifier.weight(1f)
-                        )
-                    } else {
-                        Spacer(modifier = Modifier.weight(1f))
-                    }
-
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    // Right: Minimal Editorial Status Indicators
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (item.hasBilingualDualPdf) {
-                            Surface(
-                                shape = CircleShape,
-                                color = extended.bilingualBadgeBg
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.sidebar_list_badge_bilingual),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = extended.bilingualBadgeText,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp)
-                                )
-                            }
-                        }
-
-                        if (noteCount > 0) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.Notes,
-                                    contentDescription = pluralStringResource(
-                                        R.plurals.sidebar_list_note_count,
-                                        noteCount,
-                                        noteCount
-                                    ),
-                                    tint = colors.onSurfaceVariant,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Text(
-                                    text = noteCount.toString(),
-                                    style = MaterialTheme.typography.labelSmall.tabular(),
-                                    color = colors.onSurfaceVariant
-                                )
-                            }
-                        }
-
-                        if (item.hasCachedPdf) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = extended.cachedBadgeBg,
-                                modifier = Modifier.semantics {
-                                    contentDescription = cachedPdfDescription
-                                }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CloudDone,
-                                        contentDescription = null,
-                                        tint = extended.cachedBadgeIcon,
-                                        modifier = Modifier.size(11.dp)
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.sidebar_list_badge_offline),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                        color = extended.cachedBadgeText
-                                    )
-                                }
-                            }
-                        } else if (item.hasPdfAttachment) {
-                            Icon(
-                                imageVector = Icons.Rounded.Description,
-                                contentDescription = stringResource(
-                                    R.string.sidebar_list_pdf_not_cached_accessibility
-                                ),
-                                tint = colors.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
+                    BoundedTagChipRow(item, manualTags, noteCount, Modifier.padding(top = 8.dp))
                 }
             }
         }
     }
 }
 
-/**
- * Single-pass custom [Layout] for manual tag micro-chips.
- * Replaces [BoxWithConstraints] (SubcomposeLayout) so intrinsic measurements from any ancestor
- * can never trigger IllegalStateException.
- */
+@Composable
+private fun PaperOrdinal(number: Int, picked: Boolean?, unread: Boolean, metaInk: Color) {
+    val colors = MaterialTheme.colorScheme
+    val extended = ZoteroStudyTheme.extendedColors
+    Column(
+        modifier = Modifier.width(GazetteListLayout.GUTTER_DP.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (picked != null) {
+            // The row is the only selectable node, including when tapping the box.
+            val checkShape = RoundedCornerShape(3.dp)
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .background(if (picked) colors.primary else Color.Transparent, checkShape)
+                    .border(1.5.dp, if (picked) colors.primary else colors.outline, checkShape),
+                contentAlignment = Alignment.Center
+            ) {
+                if (picked) {
+                    Icon(Icons.Rounded.Check, null, Modifier.size(14.dp), tint = colors.onPrimary)
+                }
+            }
+        } else {
+            val face = GazetteListLayout.ordinal(number, LocalDensity.current.fontScale)
+            if (face != GazetteListLayout.Ordinal.OMIT) {
+                val display = face == GazetteListLayout.Ordinal.DISPLAY
+                Text(
+                    text = number.toString(),
+                    style = if (display) GazetteType.ordinal else GazetteType.count,
+                    fontStyle = if (display) FontStyle.Italic else FontStyle.Normal,
+                    maxLines = 1,
+                    color = if (unread) colors.primary else metaInk,
+                    modifier = Modifier.clearAndSetSemantics {}
+                )
+            }
+        }
+        if (unread) {
+            val unreadDescription = stringResource(R.string.sidebar_list_item_unread)
+            Box(
+                Modifier.size(GazetteMetrics.unread)
+                    .background(extended.unreadDot)
+                    .semantics { contentDescription = unreadDescription }
+            )
+        }
+    }
+}
+
+/** Measure each chip once. Group status indicators when possible, without subcomposition. */
 @Composable
 private fun BoundedTagChipRow(
+    item: ItemListRow,
     manualTags: List<String>,
-    modifier: Modifier = Modifier
+    noteCount: Int,
+    modifier: Modifier
 ) {
     val colors = MaterialTheme.colorScheme
-    val displayedTags = manualTags.take(3)
-    if (displayedTags.isEmpty()) return
+    val extended = ZoteroStudyTheme.extendedColors
+    val visibleTags = manualTags.size.coerceAtMost(GazetteListLayout.MAX_TAGS)
+    val overflow = GazetteListLayout.extraTagCount(manualTags.size)
+    val tagCount = visibleTags + if (overflow > 0) 1 else 0
 
-    // Pre-emit up to 3 tag chips plus up to 3 candidate overflow labels (+N for visible=1,2,3)
-    val overflowCounts = remember(manualTags.size, displayedTags.size) {
-        (1..displayedTags.size).map { visible -> (manualTags.size - visible).coerceAtLeast(0) }
-    }
+    Layout(modifier = modifier.fillMaxWidth(), content = {
+        repeat(tagCount) { index ->
+            Text(
+                text = if (index < visibleTags) manualTags[index] else "+$overflow",
+                style = MaterialTheme.typography.labelSmall.tabular(),
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.background(colors.surface, MaterialTheme.shapes.extraSmall)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
+        if (item.hasBilingualDualPdf) {
+            Surface(
+                shape = MaterialTheme.shapes.extraSmall,
+                color = extended.bilingualBadgeBg
+            ) {
+                Text(
+                    text = stringResource(R.string.sidebar_list_badge_bilingual),
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = extended.bilingualBadgeText,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp)
+                )
+            }
+        }
 
-    Layout(
-        modifier = modifier,
-        content = {
-            displayedTags.forEach { tag ->
-                Surface(
-                    shape = MaterialTheme.shapes.extraSmall,
-                    color = colors.surfaceVariant
+        if (noteCount > 0) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Notes,
+                    contentDescription = pluralStringResource(
+                        R.plurals.sidebar_list_note_count,
+                        noteCount,
+                        noteCount
+                    ),
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = noteCount.toString(),
+                    style = MaterialTheme.typography.labelSmall.tabular(),
+                    color = colors.onSurfaceVariant
+                )
+            }
+        }
+
+        if (item.hasCachedPdf) {
+            val cachedPdfDescription = stringResource(R.string.sidebar_list_cached_pdf_accessibility)
+            Surface(
+                shape = MaterialTheme.shapes.extraSmall,
+                color = extended.cachedBadgeBg,
+                modifier = Modifier.semantics {
+                    contentDescription = cachedPdfDescription
+                }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudDone,
+                        contentDescription = null,
+                        tint = extended.cachedBadgeIcon,
+                        modifier = Modifier.size(11.dp)
+                    )
                     Text(
-                        text = tag,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        text = stringResource(R.string.sidebar_list_badge_offline),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = extended.cachedBadgeText
                     )
                 }
             }
-            overflowCounts.forEach { overflow ->
-                Text(
-                    text = if (overflow > 0) "+$overflow" else "",
-                    style = MaterialTheme.typography.labelSmall.tabular(),
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1
-                )
-            }
-        }
-    ) { measurables, constraints ->
-        val tagCount = displayedTags.size
-        val maxWidthPx = if (constraints.hasBoundedWidth) constraints.maxWidth else 600.dp.roundToPx()
-        val gapPx = 5.dp.roundToPx()
-        val minChipPx = 44.dp.roundToPx()
-        val slotPx = 62.dp.roundToPx().coerceAtLeast(1)
-        val reserveOverflowPx = 34.dp.roundToPx()
-
-        val maxVisible = ((maxWidthPx + gapPx) / slotPx).coerceIn(1, tagCount)
-        val overflowCount = (manualTags.size - maxVisible).coerceAtLeast(0)
-        val hasOverflow = overflowCount > 0
-        val totalGapsPx = gapPx * (maxVisible - 1 + if (hasOverflow) 1 else 0)
-        val perChipMaxPx = ((maxWidthPx - (if (hasOverflow) reserveOverflowPx else 0) - totalGapsPx) / maxVisible)
-            .coerceAtLeast(minChipPx)
-            .coerceAtMost(maxWidthPx.coerceAtLeast(1))
-
-        val chipConstraints = Constraints(
-            minWidth = 0,
-            maxWidth = perChipMaxPx,
-            minHeight = 0,
-            maxHeight = constraints.maxHeight
-        )
-
-        val chipPlaceables = ArrayList<Placeable>(maxVisible)
-        for (i in 0 until maxVisible) {
-            chipPlaceables.add(measurables[i].measure(chipConstraints))
-        }
-
-        val overflowPlaceable = if (hasOverflow && tagCount + (maxVisible - 1) < measurables.size) {
-            measurables[tagCount + (maxVisible - 1)].measure(
-                Constraints(
-                    minWidth = 0,
-                    maxWidth = maxWidthPx.coerceAtLeast(0),
-                    minHeight = 0,
-                    maxHeight = constraints.maxHeight
-                )
+        } else if (item.hasPdfAttachment) {
+            Icon(
+                imageVector = Icons.Rounded.Description,
+                contentDescription = stringResource(
+                    R.string.sidebar_list_pdf_not_cached_accessibility
+                ),
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier.size(14.dp)
             )
-        } else {
-            null
         }
-
-        val contentHeight = maxOf(
-            chipPlaceables.maxOfOrNull { it.height } ?: 0,
-            overflowPlaceable?.height ?: 0
-        ).coerceIn(constraints.minHeight, constraints.maxHeight)
-
-        val layoutWidth = if (constraints.hasBoundedWidth) {
-            constraints.maxWidth
-        } else {
-            val chipsW = chipPlaceables.sumOf { it.width } + gapPx * (chipPlaceables.size - 1).coerceAtLeast(0)
-            val totalW = chipsW + if (overflowPlaceable != null) gapPx + overflowPlaceable.width else 0
-            totalW.coerceIn(constraints.minWidth, constraints.maxWidth)
+    }) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val chips = measurables.map { it.measure(loose) }
+        val chipGap = 6.dp.roundToPx()
+        val groupGap = 8.dp.roundToPx()
+        val rowGap = 6.dp.roundToPx()
+        val widths = IntArray(chips.size) { chips[it].width }
+        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else {
+            widths.sum() + chipGap * (chips.size - 1).coerceAtLeast(0) +
+                if (tagCount in 1 until chips.size) groupGap - chipGap else 0
         }
-
-        layout(layoutWidth, contentHeight) {
-            var x = 0
-            chipPlaceables.forEach { placeable ->
-                val y = (contentHeight - placeable.height) / 2
-                placeable.placeRelative(x, y)
-                x += placeable.width + gapPx
-            }
-            if (overflowPlaceable != null && x + overflowPlaceable.width <= layoutWidth + 2) {
-                val y = (contentHeight - overflowPlaceable.height) / 2
-                overflowPlaceable.placeRelative(x, y)
+        val starts = GazetteListLayout.lineStarts(widths, tagCount, width, chipGap, groupGap)
+        val heights = IntArray(starts.size) { line ->
+            val end = starts.getOrNull(line + 1) ?: chips.size
+            (starts[line] until end).maxOf { chips[it].height }
+        }
+        val height = heights.sum() + rowGap * (starts.size - 1).coerceAtLeast(0)
+        layout(width, height.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+            var y = 0
+            starts.forEachIndexed { line, start ->
+                val end = starts.getOrNull(line + 1) ?: chips.size
+                var x = 0
+                for (index in start until end) {
+                    if (index != start) x += if (index == tagCount) groupGap else chipGap
+                    val chip = chips[index]
+                    chip.placeRelative(x, y + (heights[line] - chip.height) / 2)
+                    x += chip.width
+                }
+                y += heights[line] + rowGap
             }
         }
     }
@@ -1635,72 +1596,72 @@ private fun NoteListCard(
             .then(
                 if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier
             )
-            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
-        color = colors.surface,
-        border = BorderStroke(1.dp, extended.hairlineDivider),
+        shape = RectangleShape,
+        color = colors.background,
         shadowElevation = 0.dp
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
+        Column {
+            HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.hairlineDivider)
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(min = GazetteMetrics.touch)
+                    .padding(top = 11.dp, bottom = 12.dp)
             ) {
-                Text(
-                    text = noteTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (modifiedShort.isNotEmpty()) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = modifiedShort,
-                        style = MaterialTheme.typography.labelSmall.tabular(),
-                        color = colors.onSurfaceVariant
-                    )
-                }
-            }
-
-            if (!entry.parentItemTitle.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.MenuBook,
-                        contentDescription = null,
-                        tint = colors.primary.copy(alpha = 0.8f),
-                        modifier = Modifier.size(13.dp)
-                    )
                     Text(
-                        text = entry.parentItemTitle,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.primary,
-                        maxLines = 1,
+                        text = noteTitle,
+                        style = GazetteType.paperTitle,
+                        color = colors.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (modifiedShort.isNotEmpty()) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = modifiedShort,
+                            style = MaterialTheme.typography.labelSmall.tabular(),
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (!entry.parentItemTitle.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                            contentDescription = null,
+                            tint = colors.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = entry.parentItemTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (previewText.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = previewText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-            }
-
-            if (previewText.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = previewText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
         }
     }
@@ -1776,52 +1737,31 @@ private fun StartupFailureBody(
 }
 
 /**
- * Static cold-start skeleton: six card outlines, no LazyColumn, no intrinsic measurement and no
- * infinite animation, so the first frame is stable and cheap while Room opens.
+ * Keep the skeleton on the same baseline as the first papers while Room opens.
  */
 @Composable
 private fun ListSkeleton(modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val extended = ZoteroStudyTheme.extendedColors
-    Column(
-        modifier = modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
+    Column(modifier = modifier.padding(horizontal = GazetteMetrics.margin)) {
         repeat(6) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = colors.surface,
-                border = BorderStroke(1.dp, extended.hairlineDivider),
-                modifier = Modifier.fillMaxWidth()
+            HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.hairlineDivider)
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(
+                    start = (GazetteListLayout.GUTTER_DP + GazetteListLayout.GUTTER_GAP_DP).dp,
+                    top = 11.dp, bottom = 12.dp
+                )
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(0.85f)
-                            .height(16.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(colors.surfaceVariant.copy(alpha = 0.5f))
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(0.45f)
-                            .height(12.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(colors.surfaceVariant.copy(alpha = 0.35f))
-                    )
-                }
+                Box(Modifier.fillMaxWidth(0.85f).height(16.dp).background(colors.surfaceVariant))
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.fillMaxWidth(0.45f).height(12.dp).background(colors.surfaceContainer))
             }
         }
     }
 }
 
-private fun buildMetadataLine(item: ItemListRow, matchedAuthorLabel: String?): String {
-    val parts = ArrayList<String>(4)
+internal fun buildMetadataLine(item: ItemListRow): String {
+    val parts = ArrayList<String>(3)
     val shortAuthor = item.creatorsSummary.trim()
     if (shortAuthor.isNotEmpty()) {
         parts.add(shortAuthor)
@@ -1835,10 +1775,6 @@ private fun buildMetadataLine(item: ItemListRow, matchedAuthorLabel: String?): S
     val venue = item.publicationTitle.trim()
     if (venue.isNotEmpty()) {
         parts.add(venue)
-    }
-    // The label is passed in built so the format placeholder stays in the string resources.
-    if (!matchedAuthorLabel.isNullOrEmpty()) {
-        parts.add(matchedAuthorLabel)
     }
     return parts.joinToString(" · ")
 }

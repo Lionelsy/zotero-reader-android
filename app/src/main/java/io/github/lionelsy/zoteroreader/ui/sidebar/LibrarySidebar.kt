@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -32,11 +33,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.Notes
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
@@ -48,7 +51,6 @@ import androidx.compose.material.icons.rounded.MarkEmailUnread
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tag
-import androidx.compose.material.icons.rounded.ViewSidebar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -63,16 +65,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.data.db.SyncStateEntity
@@ -84,7 +92,12 @@ import io.github.lionelsy.zoteroreader.ui.NavigationFilter
 import io.github.lionelsy.zoteroreader.ui.SidebarCounts
 import io.github.lionelsy.zoteroreader.ui.StartupRuntimeState
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
-import io.github.lionelsy.zoteroreader.ui.theme.EditorialSerif
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteLeader
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteSectionRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
+import io.github.lionelsy.zoteroreader.ui.theme.gazetteEdge
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 
@@ -163,22 +176,26 @@ fun LibrarySidebar(
             onCollapseSidebar = onCollapseSidebar
         )
 
-        HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+        GazetteMastheadRule()
 
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            contentPadding = PaddingValues(
+                start = GazetteMetrics.margin,
+                top = 12.dp,
+                end = GazetteMetrics.margin,
+                bottom = 24.dp
+            )
         ) {
             // Quick Views
             stickyHeader(key = "static_section_views") {
                 StickySectionHeader {
                     SidebarSectionLabel(
                         title = stringResource(R.string.sidebar_library_section_views_title),
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        modifier = Modifier.padding(bottom = 7.dp)
                     )
                 }
             }
@@ -236,13 +253,12 @@ fun LibrarySidebar(
             // Collections Tree Section: the section label stays pinned while the tree scrolls.
             stickyHeader(key = "static_section_collections") {
                 StickySectionHeader {
-                    Column {
-                        Spacer(modifier = Modifier.height(14.dp))
-                        SidebarSectionLabel(
-                            title = stringResource(R.string.sidebar_library_section_collections_title),
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
+                    Spacer(Modifier.height(GazetteMetrics.sectionGap))
+                    GazetteSectionRule()
+                    SidebarSectionLabel(
+                        title = stringResource(R.string.sidebar_library_section_collections_title),
+                        modifier = Modifier.padding(top = 9.dp, bottom = 7.dp)
+                    )
                 }
             }
 
@@ -268,15 +284,16 @@ fun LibrarySidebar(
                 ) { node ->
                     val isSelected = activeFilter is NavigationFilter.Collection &&
                         activeFilter.collectionKey == node.collection.key
-                    val isPrefetchingThis = prefetchState?.collectionKey == node.collection.key
+                    val activePrefetch = prefetchState?.takeIf { it.collectionKey == node.collection.key }
+                    val isPrefetchingThis = activePrefetch != null
 
                     CollectionTreeRow(
                         node = node,
                         selected = isSelected,
                         isPrefetching = isPrefetchingThis,
-                        prefetchProgressText = if (isPrefetchingThis && prefetchState != null && prefetchState.total > 0) {
-                            "${prefetchState.completed}/${prefetchState.total}"
-                        } else null,
+                        prefetchProgressText = activePrefetch?.takeIf { it.total > 0 }?.let {
+                            "${it.completed}/${it.total}"
+                        },
                         onSelect = {
                             onSelectFilter(
                                 NavigationFilter.Collection(
@@ -300,29 +317,21 @@ fun LibrarySidebar(
             // Tags Browser Section: label + manual/auto segment + search stay pinned together.
             stickyHeader(key = "static_section_tags") {
                 StickySectionHeader {
-                    Column {
-                        Spacer(modifier = Modifier.height(14.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            SidebarSectionLabel(title = stringResource(R.string.sidebar_library_section_tags_title))
-                            TagModeSegmentedPill(
-                                showAutoTags = showAutoTags,
-                                onToggle = onToggleShowAutoTags
-                            )
-                        }
-                        TagFilterInput(
-                            query = tagFilterQuery,
-                            onQueryChange = onTagFilterQueryChange,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp, vertical = 6.dp)
-                        )
-                    }
+                    Spacer(Modifier.height(GazetteMetrics.sectionGap))
+                    GazetteSectionRule()
+                    SidebarSectionLabel(
+                        title = stringResource(R.string.sidebar_library_section_tags_title),
+                        modifier = Modifier.padding(top = 9.dp, bottom = 7.dp)
+                    )
+                    TagModeSegmentedPill(
+                        showAutoTags = showAutoTags,
+                        onToggle = onToggleShowAutoTags
+                    )
+                    TagFilterInput(
+                        query = tagFilterQuery,
+                        onQueryChange = onTagFilterQueryChange,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                    )
                 }
             }
 
@@ -418,72 +427,56 @@ private fun SidebarHeader(
         SyncDotRole.NEVER_SYNCED -> colors.onSurfaceVariant
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 58.dp)
-            .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = colors.primaryContainer,
-            modifier = Modifier.size(34.dp)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val narrow = maxWidth <= GazetteMetrics.narrowWidth
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 58.dp)
+                .padding(horizontal = GazetteMetrics.margin, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(contentAlignment = Alignment.Center) {
+            if (!narrow && LocalDensity.current.fontScale < 1.5f) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.MenuBook,
                     contentDescription = null,
                     tint = colors.primary,
-                    modifier = Modifier.size(19.dp)
+                    modifier = Modifier.size(24.dp)
                 )
+                Spacer(modifier = Modifier.width(10.dp))
             }
-        }
-
-        Spacer(modifier = Modifier.width(10.dp))
-
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = stringResource(R.string.app_name),
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontFamily = EditorialSerif,
-                    fontWeight = FontWeight.Bold
-                ),
-                color = colors.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(statusDotColor)
-                )
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = syncStatus.headline,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (syncStatus.role == SyncDotRole.ERROR) colors.error else colors.onSurfaceVariant,
-                    maxLines = 1,
+                    text = stringResource(R.string.app_name),
+                    style = if (narrow) GazetteType.narrowMasthead else GazetteType.masthead,
+                    color = colors.onSurface,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(statusDotColor))
+                    Text(
+                        text = syncStatus.headline,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (syncStatus.role == SyncDotRole.ERROR) colors.error else colors.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
-        }
-
-        if (showCollapseButton) {
-            IconButton(
-                onClick = onCollapseSidebar,
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.ViewSidebar,
-                    contentDescription = stringResource(R.string.sidebar_library_action_collapse_sidebar),
-                    tint = colors.onSurfaceVariant,
-                    modifier = Modifier.size(19.dp)
-                )
+            if (showCollapseButton) {
+                IconButton(
+                    onClick = onCollapseSidebar,
+                    modifier = Modifier.size(GazetteMetrics.touch)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
+                        contentDescription = stringResource(R.string.sidebar_library_action_collapse_sidebar),
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
             }
         }
     }
@@ -496,8 +489,8 @@ private fun SidebarSectionLabel(
 ) {
     Text(
         text = title,
-        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = GazetteType.section,
+        color = MaterialTheme.colorScheme.onSurface,
         // Section labels are the sidebar's navigation headings: TalkBack can jump between them.
         modifier = modifier.semantics { heading() }
     )
@@ -522,12 +515,12 @@ private fun QuickViewRow(
             .fillMaxWidth()
             // 48dp minimum height keeps the row at the minimum touch target at 100% text.
             .heightIn(min = 48.dp)
-            .clip(MaterialTheme.shapes.medium)
             .background(containerColor)
+            .then(if (selected) Modifier.gazetteEdge(extended.selectedCardBorder) else Modifier)
             // A tab, not a button: the row is one of several mutually exclusive views and TalkBack
             // must read "selected" for the active one.
             .selectable(selected = selected, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .padding(horizontal = 4.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
@@ -537,23 +530,24 @@ private fun QuickViewRow(
             modifier = Modifier.size(18.dp)
         )
         Spacer(modifier = Modifier.width(10.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.titleSmall.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-            ),
-            color = contentColor,
-            // At 252dp + 200% text "Recently read" / "Cached offline" did not fit one line and
-            // the ellipsis cut through a word. A second line keeps every word whole; the row
-            // grows vertically and the count stays centred.
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
+        // Give the label first use of every pixel left after the number. In particular the
+        // dots may disappear at 252dp with a four-digit count and large English text.
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                ),
+                color = contentColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            GazetteLeader(Modifier.weight(1f).padding(start = 8.dp))
+        }
         Spacer(modifier = Modifier.width(8.dp))
         Text(
             text = count.toString(),
-            style = MaterialTheme.typography.labelMedium.tabular(),
+            style = GazetteType.count,
             color = if (selected) colors.primary else colors.onSurfaceVariant
         )
     }
@@ -578,44 +572,36 @@ private fun CollectionTreeRow(
     )
 
     val containerColor = if (selected) extended.selectedCardBackground else Color.Transparent
-    val clampedDepth = node.depth.coerceAtMost(5)
+    val levels = CollectionRowBudget.levels(node.depth)
+    val railWidth = CollectionRowBudget.railDp(node.depth).dp
+    val cancelLabel = stringResource(R.string.sidebar_list_action_cancel_prefetch)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(MaterialTheme.shapes.medium)
             .background(containerColor)
+            .then(if (selected) Modifier.gazetteEdge(extended.selectedCardBorder) else Modifier)
             // The row is the collection's tab; the chevron and the prefetch button inside it stay
             // separately clickable and keep their own nodes.
             .selectable(selected = selected, role = Role.Tab, onClick = onSelect)
-            .padding(start = 6.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        // Subtle vertical indent guide lines for nested collections
-        if (clampedDepth > 0) {
-            Row(
-                modifier = Modifier.height(24.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                repeat(clampedDepth) {
-                    Spacer(modifier = Modifier.width(7.dp))
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .fillMaxHeight()
-                            .background(extended.hairlineDivider)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
+            .padding(start = CollectionRowBudget.START_DP.dp, end = CollectionRowBudget.END_DP.dp)
+            .drawBehind {
+                // One continuous rail, including through a wrapped title, no nested spacers.
+                val step = CollectionRowBudget.RAIL_STEP_DP.dp.toPx()
+                repeat(levels) { level ->
+                    val inset = (level + 0.5f) * step
+                    val x = if (layoutDirection == LayoutDirection.Ltr) inset else size.width - inset
+                    drawLine(extended.hairlineDivider, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
                 }
             }
-        }
-
+            .padding(start = railWidth),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         // Expand/collapse chevron (48dp hit target, the same minimum as the other rows)
         if (node.hasChildren) {
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .clip(MaterialTheme.shapes.medium)
                     .clickable(onClick = onToggleExpand),
                 contentAlignment = Alignment.Center
             ) {
@@ -636,51 +622,21 @@ private fun CollectionTreeRow(
             Spacer(modifier = Modifier.width(48.dp))
         }
 
-        Icon(
-            imageVector = if (selected || node.isExpanded) Icons.Rounded.FolderOpen else Icons.Rounded.Folder,
-            contentDescription = null,
-            tint = if (selected) colors.primary else colors.onSurfaceVariant,
-            modifier = Modifier.size(16.dp)
+        val tail = prefetchProgressText ?: node.recursiveItemCount.takeIf { it > 0 }?.toString()
+        CollectionCaption(
+            name = node.collection.name,
+            selected = selected,
+            expanded = node.isExpanded,
+            tail = tail,
+            progress = prefetchProgressText != null,
+            modifier = Modifier.weight(1f).padding(vertical = 5.dp)
         )
-
-        Spacer(modifier = Modifier.width(7.dp))
-
-        Text(
-            text = node.collection.name,
-            style = MaterialTheme.typography.bodyMedium.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-            ),
-            color = if (selected) colors.primary else colors.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-
-        if (prefetchProgressText != null || node.recursiveItemCount > 0) {
-            Spacer(modifier = Modifier.width(8.dp))
-        }
-
-        if (prefetchProgressText != null) {
-            Text(
-                text = prefetchProgressText,
-                style = MaterialTheme.typography.labelSmall.tabular(),
-                color = colors.secondary,
-                modifier = Modifier.padding(end = 4.dp)
-            )
-        } else if (node.recursiveItemCount > 0) {
-            Text(
-                text = node.recursiveItemCount.toString(),
-                style = MaterialTheme.typography.labelSmall.tabular(),
-                color = if (selected) colors.primary else colors.onSurfaceVariant,
-                modifier = Modifier.padding(end = 2.dp)
-            )
-        }
 
         // Offline prefetch button for the collection (48dp minimum touch target)
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(MaterialTheme.shapes.medium)
+                .semantics { if (isPrefetching) contentDescription = cancelLabel }
                 .clickable(onClick = onPrefetchClick),
             contentAlignment = Alignment.Center
         ) {
@@ -702,6 +658,70 @@ private fun CollectionTreeRow(
     }
 }
 
+/** Measure the real tail once before assigning width to the name, without subcomposing each row. */
+@Composable
+private fun CollectionCaption(
+    name: String,
+    selected: Boolean,
+    expanded: Boolean,
+    tail: String?,
+    progress: Boolean,
+    modifier: Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    Layout(
+        modifier = modifier,
+        content = {
+            Icon(
+                imageVector = if (selected || expanded) Icons.Rounded.FolderOpen else Icons.Rounded.Folder,
+                contentDescription = null,
+                tint = if (selected) colors.primary else colors.onSurfaceVariant,
+                modifier = Modifier.size(CollectionRowBudget.FOLDER_DP.dp)
+            )
+            Text(
+                text = name,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                ),
+                color = if (selected) colors.primary else colors.onSurface,
+                maxLines = if (LocalDensity.current.fontScale >= 1.5f) Int.MAX_VALUE else 3,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (tail != null) {
+                Text(
+                    text = tail,
+                    style = GazetteType.count,
+                    color = when {
+                        progress -> colors.secondary
+                        selected -> colors.primary
+                        else -> colors.onSurfaceVariant
+                    }
+                )
+            }
+        }
+    ) { children, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val width = constraints.maxWidth
+        val end = CollectionRowBudget.TAIL_END_DP.dp.roundToPx()
+        val number = children.getOrNull(2)?.measure(loose.copy(maxWidth = (width - end).coerceAtLeast(0)))
+        val plan = CollectionRowBudget.allocate(width, number?.width ?: 0, progress, fontScale, density)
+        val folder = if (plan.nameStartPx > 0) children[0].measure(loose) else null
+        val title = children[1].measure(loose.copy(maxWidth = plan.nameWidthPx))
+        val topHeight = maxOf(title.height, folder?.height ?: 0)
+        val numberHeight = number?.height ?: 0
+        val height = if (plan.stacked) topHeight + numberHeight else maxOf(topHeight, numberHeight)
+        layout(width, height) {
+            val firstLine = if (plan.stacked) topHeight else height
+            folder?.placeRelative(0, (firstLine - folder.height) / 2)
+            title.placeRelative(plan.nameStartPx, (firstLine - title.height) / 2)
+            number?.placeRelative(
+                (width - end - number.width).coerceAtLeast(0),
+                if (plan.stacked) topHeight else (height - number.height) / 2
+            )
+        }
+    }
+}
+
 @Composable
 private fun TagModeSegmentedPill(
     showAutoTags: Boolean,
@@ -711,20 +731,22 @@ private fun TagModeSegmentedPill(
     val extended = ZoteroStudyTheme.extendedColors
 
     Surface(
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(GazetteMetrics.chipRadius),
         color = colors.surfaceVariant,
-        border = BorderStroke(1.dp, extended.hairlineDivider)
+        border = BorderStroke(1.dp, extended.inputBorder)
     ) {
         Row(
             modifier = Modifier.padding(2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             TagModeSegment(
+                modifier = Modifier.weight(1f),
                 label = stringResource(R.string.sidebar_library_tag_mode_manual),
                 selected = !showAutoTags,
                 onClick = { if (showAutoTags) onToggle(false) }
             )
             TagModeSegment(
+                modifier = Modifier.weight(1.6f),
                 label = stringResource(R.string.sidebar_library_tag_mode_manual_and_automatic),
                 selected = showAutoTags,
                 onClick = { if (!showAutoTags) onToggle(true) }
@@ -737,18 +759,19 @@ private fun TagModeSegmentedPill(
 private fun TagModeSegment(
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier
 ) {
     val colors = MaterialTheme.colorScheme
     Box(
-        modifier = Modifier
+        modifier = modifier
             // A 48dp minimum in both directions keeps the control at the minimum touch target
             // while the label stays labelSmall. Two mutually exclusive modes: a radio group to
             // TalkBack.
             .heightIn(min = 48.dp)
             .widthIn(min = 48.dp)
-            .clip(MaterialTheme.shapes.medium)
-            .background(if (selected) colors.surface else Color.Transparent)
+            .clip(RoundedCornerShape(1.dp))
+            .background(if (selected) colors.onSurface else Color.Transparent)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center
@@ -758,7 +781,7 @@ private fun TagModeSegment(
             style = MaterialTheme.typography.labelSmall.copy(
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
             ),
-            color = if (selected) colors.primary else colors.onSurfaceVariant
+            color = if (selected) colors.background else colors.onSurfaceVariant
         )
     }
 }
@@ -774,9 +797,9 @@ private fun TagFilterInput(
 
     Surface(
         modifier = modifier.heightIn(min = 48.dp),
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(GazetteMetrics.inputRadius),
         color = colors.surface,
-        border = BorderStroke(1.dp, extended.hairlineDivider)
+        border = BorderStroke(1.dp, extended.inputBorder)
     ) {
         Row(
             modifier = Modifier
@@ -847,8 +870,8 @@ private fun TagBrowserRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .clip(MaterialTheme.shapes.medium)
             .background(containerColor)
+            .then(if (selected) Modifier.gazetteEdge(extended.selectedCardBorder) else Modifier)
             // One tag view at a time, so the active tag is a selected tab; the name and the count
             // stay merged into this row's single announcement.
             .selectable(selected = selected, role = Role.Tab, onClick = onClick)
@@ -874,7 +897,7 @@ private fun TagBrowserRow(
         )
         Text(
             text = tagItem.itemCount.toString(),
-            style = MaterialTheme.typography.labelSmall.tabular(),
+            style = GazetteType.count,
             color = if (selected) colors.primary else colors.onSurfaceVariant
         )
     }
