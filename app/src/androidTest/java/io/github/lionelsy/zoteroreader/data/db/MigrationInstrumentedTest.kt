@@ -644,7 +644,7 @@ class MigrationInstrumentedTest {
             val plan = details.joinToString("\n")
             assertTrue(
                 "$label must use index_items_deleted_isTrashed_key, plan was:\n$plan",
-                plan.contains("SEARCH items USING INDEX index_items_deleted_isTrashed_key")
+                Regex("SEARCH (TABLE )?items USING INDEX index_items_deleted_isTrashed_key").containsMatchIn(plan)
             )
             assertFalse(
                 "$label must not use a temporary B-tree, plan was:\n$plan",

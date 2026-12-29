@@ -205,7 +205,7 @@ internal fun pdfLruShouldKeep(plan: PdfBitmapBudgetPlan, pageIndex: Int, tier: P
     if (tier != PdfRenderTier.STANDARD && pageIndex !in plan.lruKeepHighResPages) return false
     return true
 }
-// Prefetch gating (B5): at 1x without pressure keep the baseline plan; above STANDARD or under
+// Prefetch gating: at 1x without pressure keep the baseline plan; above STANDARD or under
 // pressure touch only visible pages and warm only budget-allowed pages.
 internal fun gatePrefetchActionsForBudget(
     actions: List<PdfPrefetchAction>, plan: PdfBitmapBudgetPlan, targetTier: PdfRenderTier

@@ -137,6 +137,7 @@ internal class CacheRefreshCoordinator(
     }
 
     private suspend fun runScan(requestId: Long, includeStats: Boolean): RefreshOutcome? {
+        if (!isCurrent(requestId)) return null
         val stats: CacheStats? = if (!includeStats) null else try {
             loadCacheStats()
         } catch (error: CancellationException) { throw error } catch (error: Throwable) { reportError(error); null }

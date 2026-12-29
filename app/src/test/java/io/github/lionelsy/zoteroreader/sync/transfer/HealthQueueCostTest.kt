@@ -564,6 +564,149 @@ class HealthQueueCostTest {
     }
 
     @Test
+    fun healthQueueCostQueuedInteractiveConflictJoinSwapsRetryResolverFactoryWithResolver() = runTest {
+        val coordinator = newCoordinator()
+
+        // Batch (with retry factory) converted by a queued reader-open must keep the reader
+        // resolver for retry and drop the stale prefetch factory.
+        val blockersA = (0 until 3).map { index ->
+            coordinator.enqueue(
+                attachment = attachment("BLKA$index"),
+                kind = TransferKind.TRANSLATION_BATCH,
+                priority = TransferPriority.INTERACTIVE,
+                resolver = { awaitCancellation() }
+            )
+        }
+        runCurrent()
+        var staleFactoryCreates = 0
+        var batchHeavyCalls = 0
+        val staleFactory = TransferRetryResolverFactory { _ ->
+            staleFactoryCreates++
+            { Result.success(File("/tmp/stale-prefetch-retry.pdf")) }
+        }
+        coordinator.enqueue(
+            attachment = attachment("JOINA"),
+            kind = TransferKind.TRANSLATION_BATCH,
+            priority = TransferPriority.INTERACTIVE,
+            resolver = {
+                batchHeavyCalls++
+                Result.failure(IOException("batch should not run after conversion"))
+            },
+            retryResolverFactory = staleFactory
+        )
+        var readerAttempts = 0
+        val readerFile = File("/tmp/reader-join-retry.pdf")
+        val readerJoined = coordinator.enqueue(
+            attachment = attachment("JOINA"),
+            kind = TransferKind.READER_OPEN,
+            priority = TransferPriority.INTERACTIVE,
+            resolver = {
+                readerAttempts++
+                if (readerAttempts == 1) Result.failure(IOException("transient reader failure"))
+                else Result.success(readerFile)
+            }
+        )
+        assertEquals(
+            "queued batch entry must convert to the interactive kind",
+            TransferKind.READER_OPEN,
+            coordinator.queue.value.items.single { it.attachmentKey == "JOINA" }.kind
+        )
+        blockersA.forEach { assertTrue(it.cancelItem()) }
+        runCurrent()
+
+        val readerFailed = coordinator.queue.value.items.single { it.attachmentKey == "JOINA" }
+        assertEquals(TransferItemState.FAILED, readerFailed.state)
+        assertTrue(readerFailed.retryable)
+        assertEquals(0, staleFactoryCreates)
+        assertEquals(0, batchHeavyCalls)
+        assertEquals(1, readerAttempts)
+        assertEquals(1, coordinator.activeResolverCountForTest())
+        assertEquals(0, coordinator.activeRetryFactoryCountForTest())
+
+        val readerRetried = coordinator.retryItem(readerJoined.transferId)
+        assertNotNull(readerRetried)
+        runCurrent()
+        assertEquals("retry must reuse the interactive resolver, not the batch factory", 2, readerAttempts)
+        assertEquals(0, staleFactoryCreates)
+        assertEquals(0, batchHeavyCalls)
+        assertTrue(readerRetried!!.result.getCompleted().isSuccess)
+        assertEquals(readerFile, readerRetried.result.getCompleted().getOrNull())
+        assertEquals(0, coordinator.activeResolverCountForTest())
+
+        // An interactive queued entry converted by a batch enqueue must keep the batch factory so
+        // the heavy batch resolver is released on retryable failure and rebuilt lightly on retry.
+        val blockersB = (0 until 3).map { index ->
+            coordinator.enqueue(
+                attachment = attachment("BLKB$index"),
+                kind = TransferKind.TRANSLATION_BATCH,
+                priority = TransferPriority.INTERACTIVE,
+                resolver = { awaitCancellation() }
+            )
+        }
+        runCurrent()
+        var redownloadCalls = 0
+        val redownloadJoined = coordinator.enqueue(
+            attachment = attachment("JOINB"),
+            kind = TransferKind.REDOWNLOAD,
+            priority = TransferPriority.INTERACTIVE,
+            redownload = true,
+            resolver = {
+                redownloadCalls++
+                Result.success(File("/tmp/redownload-join.pdf"))
+            }
+        )
+        var batchFactoryCreates = 0
+        var batchFactoryRetryCalls = 0
+        val rebuiltFile = File("/tmp/batch-join-retry.pdf")
+        var convertedBatchCalls = 0
+        val batchRetryFactory = TransferRetryResolverFactory { _ ->
+            batchFactoryCreates++
+            {
+                batchFactoryRetryCalls++
+                Result.success(rebuiltFile)
+            }
+        }
+        coordinator.enqueue(
+            attachment = attachment("JOINB"),
+            kind = TransferKind.TRANSLATION_BATCH,
+            priority = TransferPriority.INTERACTIVE,
+            resolver = {
+                convertedBatchCalls++
+                Result.failure(IOException("transient batch failure"))
+            },
+            retryResolverFactory = batchRetryFactory
+        )
+        assertEquals(
+            "queued redownload entry must convert to the batch kind",
+            TransferKind.TRANSLATION_BATCH,
+            coordinator.queue.value.items.single { it.attachmentKey == "JOINB" }.kind
+        )
+        blockersB.forEach { assertTrue(it.cancelItem()) }
+        runCurrent()
+
+        val batchFailed = coordinator.queue.value.items.single { it.attachmentKey == "JOINB" }
+        assertEquals(TransferItemState.FAILED, batchFailed.state)
+        assertTrue(batchFailed.retryable)
+        assertEquals(0, redownloadCalls)
+        assertEquals(1, convertedBatchCalls)
+        assertEquals(0, coordinator.activeResolverCountForTest())
+        assertEquals(1, coordinator.activeRetryFactoryCountForTest())
+        assertEquals(0, batchFactoryCreates)
+
+        val batchRetried = coordinator.retryItem(redownloadJoined.transferId)
+        assertNotNull(batchRetried)
+        runCurrent()
+        assertEquals(1, batchFactoryCreates)
+        assertEquals(1, batchFactoryRetryCalls)
+        assertEquals("released heavy batch resolver must not run again on retry", 1, convertedBatchCalls)
+        assertEquals(0, redownloadCalls)
+        assertTrue(batchRetried!!.result.getCompleted().isSuccess)
+        assertEquals(rebuiltFile, batchRetried.result.getCompleted().getOrNull())
+        assertEquals(0, coordinator.activeResolverCountForTest())
+        assertEquals(0, coordinator.activeRetryFactoryCountForTest())
+    }
+
+    @Test
     fun healthQueueCostTerminalHistoryIsCappedAndRetainsNewest() = runTest {
         val coordinator = newCoordinator()
         val handles = ArrayList<TransferHandle>(301)

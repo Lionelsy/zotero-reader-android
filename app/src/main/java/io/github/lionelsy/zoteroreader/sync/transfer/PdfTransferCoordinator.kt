@@ -547,6 +547,7 @@ class PdfTransferCoordinator(
                     existing.redownload = redownload
                     markEntryDirtyLocked(existing)
                     existing.resolver = resolver
+                    existing.retryResolverFactory = retryResolverFactory
                     markEntryDirtyLocked(existing)
                     if (independentCaller) {
                         existing.hasIndependentWaiter = true
@@ -839,6 +840,7 @@ class PdfTransferCoordinator(
                     }
                 }
             }
+            val cancelledQueuedIds = mutableListOf<String>()
             entries.values.forEach { entry ->
                 if (entry.state != TransferItemState.QUEUED && entry.state != TransferItemState.RUNNING) {
                     return@forEach
@@ -856,11 +858,13 @@ class PdfTransferCoordinator(
                     }
                     entry.lease?.let { leases += it }
                     settleResolverForStateLocked(entry)
+                    cancelledQueuedIds += entry.id
                 } else {
                     scheduler.removeActive(entry.id)
                     entry.job?.let { jobs += it to entry.attachment.key }
                 }
             }
+            cancelledQueuedIds.forEach { releaseDependentsLocked(it) }
             bumpBatchTickLocked()
             publishApiLocked(force = true)
             try {
@@ -966,6 +970,7 @@ class PdfTransferCoordinator(
                     // A reentrant enqueue during the lease sync may have submitted the entry.
                     scheduler.removeQueued(transferId)
                     markQueueOrderDirtyLocked()
+                    if (entry.resolver != null && entry.resolver !== snapshot.resolver) releaseResolverLocked(entry)
                     restoreEntrySnapshotLocked(snapshot, entry, batches)
                     retryResult.complete(Result.failure(t))
                     sharedLease.close()
@@ -1179,8 +1184,9 @@ class PdfTransferCoordinator(
             RemovalMode.ROLLBACK -> { detachCountersLocked(entry); releaseResolverLocked(entry); entry.retryResolverFactory = null }
             RemovalMode.TRIMMED -> {
                 val sole = entry.batchIds.singleOrNull()
-                if (sole != null) batches[sole]?.recordTrimmedTerminal(entry.attachment.key, entry.state)
-                else if (entry.batchIds.isEmpty()) trimmedSingleTerminalCounts[entry.state] = (trimmedSingleTerminalCounts[entry.state] ?: 0) + 1
+                val soleBatch = sole?.let { batches[it] }
+                if (soleBatch != null) soleBatch.recordTrimmedTerminal(entry.attachment.key, entry.state)
+                else if (entry.batchIds.isEmpty() || sole != null) trimmedSingleTerminalCounts[entry.state] = (trimmedSingleTerminalCounts[entry.state] ?: 0) + 1
                 retainedTerminalCount = (retainedTerminalCount - 1).coerceAtLeast(0)
                 publishMetrics.trimmedTerminalCount++; entry.resolver = null; entry.retryResolverFactory = null
             }
@@ -1278,6 +1284,7 @@ internal fun closeBatchPublishScope(scope: TransferBatchPublishScope) {
         runCatching { keyQuiescer?.beginKeyClear(attachmentKey) }
         synchronized(lock) {
             keyMaintenanceDepth[attachmentKey] = (keyMaintenanceDepth[attachmentKey] ?: 0) + 1
+            val cancelledQueuedIds = mutableListOf<String>()
             entryIdsForAttachmentKeyLocked(attachmentKey).mapNotNull { entries[it] }
                 .filter { it.state == TransferItemState.QUEUED || it.state == TransferItemState.RUNNING }
                 .forEach { entry ->
@@ -1293,11 +1300,13 @@ internal fun closeBatchPublishScope(scope: TransferBatchPublishScope) {
                         }
                         entry.lease?.let { leases += it }
                         settleResolverForStateLocked(entry)
+                        cancelledQueuedIds += entry.id
                     } else {
                         scheduler.removeActive(entry.id)
                         entry.job?.let { jobs += it to attachmentKey }
                     }
                 }
+            cancelledQueuedIds.forEach { releaseDependentsLocked(it) }
             publishApiLocked(force = true)
             try {
                 syncWorkLeaseLocked()

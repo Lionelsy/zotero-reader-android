@@ -2266,6 +2266,10 @@ private fun PdfPageSheet(
                 colorFilter = paperFilter,
                 modifier = Modifier.fillMaxSize()
             )
+        } else if (renderMode == PdfPageRenderMode.RELEASE) {
+            // Off the transformed visible window: a static placeholder keeps the sheet geometry
+            // without a loading spinner or a clickable retry surface for an unreleased page.
+            Box(modifier = Modifier.fillMaxSize())
         } else if (pageState.renderFailed) {
             val renderFailedDescription = stringResource(
                 R.string.reader_pdf_viewer_page_render_failed_a11y,
