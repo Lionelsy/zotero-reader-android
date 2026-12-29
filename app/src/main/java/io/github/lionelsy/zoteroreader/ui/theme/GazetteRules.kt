@@ -11,6 +11,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -44,12 +45,26 @@ internal fun GazetteSectionRule(modifier: Modifier = Modifier) {
 internal fun GazetteLeader(modifier: Modifier = Modifier) {
     val color = ZoteroStudyTheme.extendedColors.gazetteRail
     Canvas(modifier.height(2.dp)) {
-        val step = 4.dp.toPx()
-        var x = step / 2f
-        while (x < size.width) {
-            drawCircle(color, 0.6.dp.toPx(), Offset(x, center.y))
-            x += step
-        }
+        drawGazetteLeader(
+            color = color,
+            startX = 0f,
+            endX = size.width,
+            centerY = center.y
+        )
+    }
+}
+
+internal fun DrawScope.drawGazetteLeader(
+    color: Color,
+    startX: Float,
+    endX: Float,
+    centerY: Float
+) {
+    val step = 4.dp.toPx()
+    var x = startX + step / 2f
+    while (x < endX) {
+        drawCircle(color, 0.6.dp.toPx(), Offset(x, centerY))
+        x += step
     }
 }
 

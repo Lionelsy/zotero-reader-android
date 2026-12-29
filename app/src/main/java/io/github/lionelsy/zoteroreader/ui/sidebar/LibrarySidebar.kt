@@ -82,6 +82,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -97,11 +98,11 @@ import io.github.lionelsy.zoteroreader.ui.SidebarCounts
 import io.github.lionelsy.zoteroreader.ui.StartupRuntimeState
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteHeader
-import io.github.lionelsy.zoteroreader.ui.theme.GazetteLeader
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteSectionRule
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
+import io.github.lionelsy.zoteroreader.ui.theme.drawGazetteLeader
 import io.github.lionelsy.zoteroreader.ui.theme.gazetteEdge
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
@@ -543,6 +544,7 @@ private fun QuickViewRow(
     val containerColor = if (selected) extended.selectedCardBackground else Color.Transparent
     val contentColor = if (selected) colors.primary else colors.onSurface
     val iconColor = if (selected) colors.primary else colors.onSurfaceVariant
+    val labelLayout = remember { arrayOfNulls<TextLayoutResult>(1) }
 
     Row(
         modifier = Modifier
@@ -564,20 +566,42 @@ private fun QuickViewRow(
             modifier = Modifier.size(18.dp)
         )
         Spacer(modifier = Modifier.width(10.dp))
-        // Give the label first use of every pixel left after the number. In particular the
-        // dots may disappear at 252dp with a four-digit count and large English text.
-        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleSmall.copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                ),
-                color = contentColor,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            GazetteLeader(Modifier.weight(1f).padding(start = 8.dp))
-        }
+        // Keep the label filling its weighted slot under tight width constraints so Compose
+        // never produces a loose-constraint overflow false positive and 2-line wrapping gets the
+        // full slot, then paint the dotted leader into whatever trailing space a 1-line label leaves.
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+            ),
+            color = contentColor,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { labelLayout[0] = it },
+            modifier = Modifier
+                .weight(1f)
+                .drawBehind {
+                    val layout = labelLayout[0] ?: return@drawBehind
+                    if (layout.lineCount != 1) return@drawBehind
+                    val gapPx = 8.dp.toPx()
+                    val startX: Float
+                    val endX: Float
+                    if (layoutDirection == LayoutDirection.Ltr) {
+                        startX = layout.getLineRight(0) + gapPx
+                        endX = size.width
+                    } else {
+                        startX = 0f
+                        endX = layout.getLineLeft(0) - gapPx
+                    }
+                    if (endX <= startX) return@drawBehind
+                    drawGazetteLeader(
+                        color = extended.gazetteRail,
+                        startX = startX,
+                        endX = endX,
+                        centerY = size.height / 2f
+                    )
+                }
+        )
         Spacer(modifier = Modifier.width(8.dp))
         Text(
             text = count.toString(),
