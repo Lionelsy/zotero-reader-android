@@ -8,9 +8,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -28,7 +30,9 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.AppUpdateCheckFailure
 import io.github.lionelsy.zoteroreader.ui.UpdateCheckUiState
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
+import io.github.lionelsy.zoteroreader.ui.theme.tabular
 
 /**
  * The status sentence of the "Version and updates" card, one per [UpdateCheckUiState]; null
@@ -95,8 +99,12 @@ internal fun AppUpdateCardContent(
         if (status != null) {
             Text(
                 text = status,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (state is UpdateCheckUiState.Available) colors.primary else colors.onSurface,
+                style = MaterialTheme.typography.bodyMedium.tabular(),
+                color = when (state) {
+                    is UpdateCheckUiState.Failed -> colors.error
+                    is UpdateCheckUiState.Available -> colors.primary
+                    else -> colors.onSurface
+                },
                 // The result replaces the sentence in place; a blind user must hear it without
                 // finding the line again. Polite: it never interrupts the button that was pressed.
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
@@ -111,7 +119,12 @@ internal fun AppUpdateCardContent(
             OutlinedButton(
                 onClick = onCheck,
                 enabled = !checking,
-                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                shape = RoundedCornerShape(1.dp),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = colors.onSurface,
+                    disabledContentColor = colors.onSurfaceVariant
+                ),
                 border = BorderStroke(1.dp, extended.inputBorder)
             ) {
                 if (checking) {
@@ -128,7 +141,10 @@ internal fun AppUpdateCardContent(
             }
             TextButton(
                 onClick = { onOpenUrl(targetPage) },
-                enabled = targetPage.isNotBlank()
+                enabled = targetPage.isNotBlank(),
+                modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                shape = RoundedCornerShape(1.dp),
+                colors = ButtonDefaults.textButtonColors(disabledContentColor = colors.onSurfaceVariant)
             ) {
                 Text(
                     text = stringResource(R.string.settings_update_action_releases),

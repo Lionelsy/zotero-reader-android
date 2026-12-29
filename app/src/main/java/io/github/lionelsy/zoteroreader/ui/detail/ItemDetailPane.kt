@@ -27,7 +27,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -43,6 +42,7 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -68,7 +69,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,6 +85,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -96,7 +97,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -132,10 +133,12 @@ import io.github.lionelsy.zoteroreader.ui.pdf.resolveBilingualPair
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiTerms
-import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteSectionRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -205,7 +208,6 @@ fun ItemDetailPane(
     onRetryDetails: (() -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
-    val extended = ZoteroStudyTheme.extendedColors
 
     val paneState = detailPaneState(
         selectedItemKey = selectedItemKey,
@@ -363,7 +365,7 @@ fun ItemDetailPane(
             onQuickReadPdf = { pdf -> openPdf(pdf) }
         )
 
-        HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
+        GazetteMastheadRule()
 
         // Centered Editorial Reading Column (optimal reading measure on foldable screens)
         Box(
@@ -378,61 +380,21 @@ fun ItemDetailPane(
                     .fillMaxSize()
                     .navigationBarsPadding(),
                 state = detailListState,
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp)
+                contentPadding = PaddingValues(
+                    start = GazetteMetrics.margin,
+                    top = 12.dp,
+                    end = GazetteMetrics.margin,
+                    bottom = 24.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(GazetteMetrics.sectionGap)
             ) {
                 // 1. Academic Header: Type, Citation Key, Title, Expandable Authors, Metadata
                 item(key = "header_${item.key}") {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        // FlowRow, not Row: on a narrow detail column (e.g. a 600dp Medium split
-                        // leaves ~291dp) a long citation key must move to a second line instead
-                        // of squeezing the type chip or overflowing.
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = colors.primaryContainer
-                            ) {
-                                Text(
-                                    text = formatItemTypeLabel(
-                                        item.itemType,
-                                        rememberAppStrings()
-                                    ),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                            if (item.citationKey.isNotBlank()) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = colors.surfaceContainerHigh
-                                ) {
-                                    Text(
-                                        text = "@${item.citationKey}",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                        color = colors.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        Text(
-                            text = item.title.ifBlank {
-                                stringResource(R.string.reader_item_detail_untitled_item)
-                            },
-                            style = MaterialTheme.typography.headlineLarge,
-                            color = colors.onBackground
-                        )
+                        ArticleHeading(item)
 
                         if (authors.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(10.dp))
+                            Spacer(modifier = Modifier.height(9.dp))
                             val shownAuthors = if (authorsExpanded || authors.size <= 4) {
                                 authors
                             } else {
@@ -442,8 +404,8 @@ fun ItemDetailPane(
                             Text(
                                 text = shownAuthors.joinToString(", ") +
                                     if (!authorsExpanded && authors.size > 4) etAl else "",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.onSurfaceVariant
+                                style = GazetteType.byline,
+                                color = colors.onBackground
                             )
                             if (authors.size > 4) {
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -460,17 +422,15 @@ fun ItemDetailPane(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = colors.primary,
                                     modifier = Modifier
-                                        .clip(MaterialTheme.shapes.small)
-                                        .heightIn(min = 48.dp)
+                                        .clip(MaterialTheme.shapes.extraSmall)
+                                        .widthIn(min = GazetteMetrics.touch)
+                                        .heightIn(min = GazetteMetrics.touch)
                                         .clickable { authorsExpanded = !authorsExpanded }
                                         .padding(vertical = 2.dp)
                                 )
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        // Publication / Year / DOI / URL Metadata Card
                         MetadataSummaryCard(
                             item = item,
                             onOpenUrl = onOpenUrl
@@ -487,11 +447,12 @@ fun ItemDetailPane(
                                 ) {
                                     collections.forEach { collection ->
                                         Surface(
-                                            shape = CircleShape,
+                                            shape = MaterialTheme.shapes.extraSmall,
                                             color = colors.primaryContainer,
                                             modifier = Modifier
-                                                .clip(CircleShape)
-                                                .heightIn(min = 48.dp)
+                                                .clip(MaterialTheme.shapes.extraSmall)
+                                                .widthIn(min = GazetteMetrics.touch)
+                                                .heightIn(min = GazetteMetrics.touch)
                                                 .clickable { onSelectCollection(collection) }
                                         ) {
                                             Row(
@@ -540,11 +501,12 @@ fun ItemDetailPane(
                                     }
                                     if (autoTags.isNotEmpty()) {
                                         Surface(
-                                            shape = CircleShape,
+                                            shape = MaterialTheme.shapes.extraSmall,
                                             color = colors.surfaceContainerHigh,
                                             modifier = Modifier
-                                                .clip(CircleShape)
-                                                .heightIn(min = 48.dp)
+                                                .clip(MaterialTheme.shapes.extraSmall)
+                                                .widthIn(min = GazetteMetrics.touch)
+                                                .heightIn(min = GazetteMetrics.touch)
                                                 .clickable { autoTagsExpanded = !autoTagsExpanded }
                                         ) {
                                             Text(
@@ -779,9 +741,8 @@ fun ItemDetailPane(
                     }
                 }
 
-                item(key = "bottom_spacer") {
-                    Spacer(modifier = Modifier.height(24.dp))
-                }
+                // Retain the terminal key for restored list positions; the paper margin owns the inset.
+                item(key = "bottom_spacer") { Spacer(Modifier.height(0.dp)) }
             }
         }
     }
@@ -793,7 +754,7 @@ fun ItemDetailPane(
             title = {
                 Text(
                     text = stringResource(R.string.pdf_source_prompt_title),
-                    style = MaterialTheme.typography.titleMedium
+                    style = GazetteType.confirmTitle
                 )
             },
             text = {
@@ -812,6 +773,11 @@ fun ItemDetailPane(
             },
             confirmButton = {
                 Button(
+                    shape = RoundedCornerShape(1.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.onBackground,
+                        contentColor = colors.background
+                    ),
                     onClick = {
                         showSourcePrompt = false
                         onOpenSettings?.invoke()
@@ -827,7 +793,7 @@ fun ItemDetailPane(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showSourcePrompt = false }) {
+                TextButton(shape = RoundedCornerShape(1.dp), onClick = { showSourcePrompt = false }) {
                     Text(stringResource(R.string.action_not_now))
                 }
             }
@@ -874,7 +840,7 @@ private fun DetailTopBar(
     }
 
     // Narrow details (a 600dp Medium split leaves the pane ~291dp) must be able to wrap: the
-    // read pill and the PDF action each keep their full label on their own line instead of
+    // read control and the PDF action each keep their full label on their own line instead of
     // competing for one fixed-height row.
     val backAction: @Composable () -> Unit = {
         if (showBackButton) {
@@ -893,14 +859,15 @@ private fun DetailTopBar(
         }
     }
 
-    // Read / Unread Toggle Pill
+    // Keep the read action secondary to the PDF action, with an independent hit area.
     val readToggle: @Composable () -> Unit = {
         Surface(
-            shape = CircleShape,
-            color = if (item.isRead) colors.surfaceContainerHigh else colors.primaryContainer,
+            shape = MaterialTheme.shapes.extraSmall,
+            color = if (item.isRead) colors.surface else colors.primaryContainer,
             modifier = Modifier
-                .clip(CircleShape)
-                .heightIn(min = 48.dp)
+                .clip(MaterialTheme.shapes.extraSmall)
+                .widthIn(min = GazetteMetrics.touch)
+                .heightIn(min = GazetteMetrics.touch)
                 .testTag("detail_read_toggle")
                 .clickable(onClick = onToggleReadStatus)
         ) {
@@ -912,7 +879,7 @@ private fun DetailTopBar(
                 Icon(
                     imageVector = if (item.isRead) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                     contentDescription = null,
-                    tint = if (item.isRead) colors.onSurfaceVariant else colors.onPrimaryContainer,
+                    tint = if (item.isRead) colors.onSurfaceVariant else colors.primary,
                     modifier = Modifier.size(15.dp)
                 )
                 Text(
@@ -922,7 +889,7 @@ private fun DetailTopBar(
                         stringResource(R.string.reader_item_detail_mark_read)
                     },
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (item.isRead) colors.onSurfaceVariant else colors.onPrimaryContainer
+                    color = if (item.isRead) colors.onSurfaceVariant else colors.primary
                 )
             }
         }
@@ -938,11 +905,12 @@ private fun DetailTopBar(
                 // is reading another paper by then, it stays a cached copy until asked for).
                 val onlyDownload = downloadStates[onlyPdf.key] as? DownloadState.Downloading
                 Surface(
-                    shape = CircleShape,
-                    color = colors.primary,
+                    shape = RoundedCornerShape(1.dp),
+                    color = colors.onBackground,
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(1.dp))
+                        .widthIn(min = GazetteMetrics.touch)
+                        .heightIn(min = GazetteMetrics.touch)
                         .testTag("detail_pdf_action")
                         .clickable { onQuickReadPdf(onlyPdf) }
                 ) {
@@ -959,7 +927,7 @@ private fun DetailTopBar(
                                     Icons.Rounded.PictureAsPdf
                                 },
                                 contentDescription = null,
-                                tint = colors.onPrimary,
+                                tint = colors.background,
                                 modifier = Modifier.size(15.dp)
                             )
                         } else {
@@ -969,13 +937,13 @@ private fun DetailTopBar(
                                 CircularProgressIndicator(
                                     progress = { downloadProgress },
                                     modifier = Modifier.size(15.dp),
-                                    color = colors.onPrimary,
+                                    color = colors.background,
                                     strokeWidth = 2.dp
                                 )
                             } else {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(15.dp),
-                                    color = colors.onPrimary,
+                                    color = colors.background,
                                     strokeWidth = 2.dp
                                 )
                             }
@@ -1012,10 +980,8 @@ private fun DetailTopBar(
                         }
                         Text(
                             text = readLabel,
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.onPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            style = MaterialTheme.typography.labelMedium.tabular().copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.background
                         )
                     }
                 }
@@ -1024,11 +990,12 @@ private fun DetailTopBar(
                 // of every real filename with current/downloading/failed/last-page state.
                 Box {
                     Surface(
-                        shape = CircleShape,
-                        color = colors.primary,
+                        shape = RoundedCornerShape(1.dp),
+                        color = colors.onBackground,
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(1.dp))
+                            .widthIn(min = GazetteMetrics.touch)
+                            .heightIn(min = GazetteMetrics.touch)
                             .testTag("detail_pdf_action")
                             .clickable { pdfPickerExpanded = true }
                     ) {
@@ -1040,7 +1007,7 @@ private fun DetailTopBar(
                             Icon(
                                 imageVector = Icons.Rounded.PictureAsPdf,
                                 contentDescription = null,
-                                tint = colors.onPrimary,
+                                tint = colors.background,
                                 modifier = Modifier.size(15.dp)
                             )
                             Text(
@@ -1048,7 +1015,7 @@ private fun DetailTopBar(
                                     R.string.reader_item_detail_select_pdf,
                                     pdfAttachments.size
                                 ),
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                style = MaterialTheme.typography.labelMedium.tabular().copy(fontWeight = FontWeight.SemiBold),
                                 color = colors.onPrimary
                             )
                         }
@@ -1056,7 +1023,10 @@ private fun DetailTopBar(
                     DropdownMenu(
                         expanded = pdfPickerExpanded,
                         onDismissRequest = { pdfPickerExpanded = false },
-                        containerColor = colors.surface
+                        shape = RectangleShape,
+                        containerColor = colors.surface,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp
                     ) {
                         pdfPickerEntries.forEach { entry ->
                             DropdownMenuItem(
@@ -1089,8 +1059,7 @@ private fun DetailTopBar(
                                                     colors.error
                                                 } else {
                                                     colors.onSurfaceVariant
-                                                },
-                                                maxLines = 1
+                                                }
                                             )
                                         }
                                         entry.pairSideLabel(strings)?.let { pairLabel ->
@@ -1103,8 +1072,7 @@ private fun DetailTopBar(
                                                     extended.bilingualBadgeText
                                                 } else {
                                                     colors.primary
-                                                },
-                                                maxLines = 1
+                                                }
                                             )
                                         }
                                     }
@@ -1172,7 +1140,6 @@ private fun DetailTopBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     // 58dp is a minimum, not a fixed height: when a label takes a second line
-                    // (the read toggle's, which wraps; the single-PDF action ellipsizes instead)
                     // the row grows with it instead of clipping the buttons (device checklist
                     // UI-45 #1). At Chinese widths the content is 48dp, so the row still measures
                     // exactly 58dp.
@@ -1189,16 +1156,19 @@ private fun DetailTopBar(
     }
 }
 
+/** Keep the venue and publication year with the headline, independent of author expansion. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MetadataSummaryCard(
-    item: ItemEntity,
-    onOpenUrl: (String) -> Unit
-) {
+private fun ArticleHeading(item: ItemEntity) {
     val colors = MaterialTheme.colorScheme
-
-    val year = item.year.ifBlank { Regex("""\b(19|20)\d{2}\b""").find(item.date)?.value.orEmpty() }
-    val issueDetail = buildString {
-        if (item.volume.isNotBlank()) append("Vol. ${item.volume}")
+    val extended = ZoteroStudyTheme.extendedColors
+    val year = item.year.ifBlank { PUBLICATION_YEAR.find(item.date)?.value.orEmpty() }
+    val venue = buildString {
+        append(item.publicationTitle)
+        if (item.volume.isNotBlank()) {
+            if (isNotEmpty()) append("  ·  ")
+            append("Vol. ${item.volume}")
+        }
         if (item.issue.isNotBlank()) {
             if (isNotEmpty()) append(", ")
             append("No. ${item.issue}")
@@ -1208,69 +1178,93 @@ private fun MetadataSummaryCard(
             append("pp. ${item.pages}")
         }
     }
-
-    val hasAnyMeta = year.isNotBlank() ||
-        item.publicationTitle.isNotBlank() ||
-        issueDetail.isNotBlank() ||
-        item.publisher.isNotBlank() ||
-        item.doi.isNotBlank() ||
-        item.url.isNotBlank()
-
-    if (!hasAnyMeta) return
-
-    Surface(
-        shape = MaterialTheme.shapes.large,
-        color = colors.surface
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (item.publicationTitle.isNotBlank() || year.isNotBlank()) {
-                val venueText = listOfNotNull(
-                    item.publicationTitle.takeIf { it.isNotBlank() },
-                    year.takeIf { it.isNotBlank() },
-                    issueDetail.takeIf { it.isNotBlank() }
-                ).joinToString("  ·  ")
-                MetaRow(
-                    label = stringResource(R.string.reader_item_detail_meta_published_in),
-                    value = venueText
+        val type = formatItemTypeLabel(item.itemType, rememberAppStrings())
+        Text(
+            text = if (year.isBlank()) type else "$type  ·  $year",
+            style = GazetteType.folio,
+            color = colors.onPrimary,
+            modifier = Modifier.background(colors.primary).padding(horizontal = 7.dp, vertical = 4.dp)
+        )
+        if (item.citationKey.isNotBlank()) {
+            Text(
+                text = "@${item.citationKey}",
+                style = GazetteType.folio,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.background(colors.surface).padding(horizontal = 7.dp, vertical = 4.dp)
+            )
+        }
+    }
+    if (venue.isNotBlank()) {
+        val label = stringResource(R.string.reader_item_detail_meta_published_in)
+        Text(
+            text = venue,
+            color = extended.gazetteMeta,
+            style = GazetteType.source,
+            fontStyle = if (venue.all { it.code < 256 }) FontStyle.Italic else FontStyle.Normal,
+            modifier = Modifier.padding(top = 7.dp).semantics { contentDescription = "$label · $venue" }
+        )
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+        val narrow = maxWidth + GazetteMetrics.margin * 2 <= GazetteMetrics.narrowWidth
+        Text(
+            text = item.title.ifBlank { stringResource(R.string.reader_item_detail_untitled_item) },
+            style = if (narrow) GazetteType.narrowDetailTitle else GazetteType.detailTitle,
+            color = colors.onBackground,
+            modifier = Modifier.semantics { heading() }
+        )
+    }
+    HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.hairlineDivider)
+}
+
+private val PUBLICATION_YEAR = Regex("""\b(19|20)\d{2}\b""")
+
+@Composable
+private fun MetadataSummaryCard(
+    item: ItemEntity,
+    onOpenUrl: (String) -> Unit
+) {
+    if (item.publisher.isBlank() && item.doi.isBlank() && item.url.isBlank()) return
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        if (item.publisher.isNotBlank()) {
+            MetaRow(
+                label = stringResource(R.string.reader_item_detail_meta_publisher),
+                value = item.publisher
+            )
+        }
+        if (item.doi.isNotBlank()) {
+            val safeDoiUrl = resolveSafeDoiUrl(item.doi)
+            if (safeDoiUrl != null) {
+                MetaLinkRow(
+                    label = "DOI",
+                    displayValue = item.doi.trim(),
+                    valueStyle = GazetteType.doi,
+                    onClick = { onOpenUrl(safeDoiUrl) }
                 )
+            } else {
+                MetaRow(label = "DOI", value = item.doi.trim(), valueStyle = GazetteType.doi)
             }
-            if (item.publisher.isNotBlank()) {
-                MetaRow(
-                    label = stringResource(R.string.reader_item_detail_meta_publisher),
-                    value = item.publisher
+        }
+        if (item.url.isNotBlank()) {
+            val safeUrl = resolveSafeMetadataUrl(item.url)
+            if (safeUrl != null) {
+                MetaLinkRow(
+                    label = stringResource(R.string.reader_item_detail_meta_link),
+                    displayValue = item.url.trim(),
+                    onClick = { onOpenUrl(safeUrl) }
                 )
-            }
-            if (item.doi.isNotBlank()) {
-                val safeDoiUrl = resolveSafeDoiUrl(item.doi)
-                if (safeDoiUrl != null) {
-                    MetaLinkRow(
-                        label = "DOI",
-                        displayValue = item.doi.trim(),
-                        onClick = { onOpenUrl(safeDoiUrl) }
-                    )
-                } else {
-                    MetaRow(label = "DOI", value = item.doi.trim())
-                }
-            }
-            if (item.url.isNotBlank()) {
-                val safeUrl = resolveSafeMetadataUrl(item.url)
-                if (safeUrl != null) {
-                    MetaLinkRow(
-                        label = stringResource(R.string.reader_item_detail_meta_link),
-                        displayValue = item.url.trim(),
-                        onClick = { onOpenUrl(safeUrl) }
-                    )
-                } else {
-                    MetaRow(
-                        label = stringResource(R.string.reader_item_detail_meta_link_plain),
-                        value = item.url.trim()
-                    )
-                }
+            } else {
+                MetaRow(
+                    label = stringResource(R.string.reader_item_detail_meta_link_plain),
+                    value = item.url.trim()
+                )
             }
         }
     }
@@ -1279,7 +1273,8 @@ private fun MetadataSummaryCard(
 @Composable
 private fun MetaRow(
     label: String,
-    value: String
+    value: String,
+    valueStyle: TextStyle = GazetteType.metadata
 ) {
     val colors = MaterialTheme.colorScheme
     Row(
@@ -1289,14 +1284,12 @@ private fun MetaRow(
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            // Full-strength onSurfaceVariant: a 0.8 alpha drops this 12sp label to ~3.8:1
-            // against the surface, below the 4.5:1 WCAG AA threshold.
             color = colors.onSurfaceVariant,
-            modifier = Modifier.widthIn(min = 42.dp, max = 76.dp)
+            modifier = Modifier.widthIn(min = 42.dp, max = 76.dp).padding(end = 6.dp)
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.bodySmall.tabular(),
+            style = valueStyle,
             color = colors.onSurface,
             modifier = Modifier.weight(1f)
         )
@@ -1307,14 +1300,16 @@ private fun MetaRow(
 private fun MetaLinkRow(
     label: String,
     displayValue: String,
+    valueStyle: TextStyle = GazetteType.metadata,
     onClick: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(MaterialTheme.shapes.small)
-            .heightIn(min = 48.dp)
+            .clip(MaterialTheme.shapes.extraSmall)
+            .widthIn(min = GazetteMetrics.touch)
+            .heightIn(min = GazetteMetrics.touch)
             .clickable(onClick = onClick),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1322,7 +1317,7 @@ private fun MetaLinkRow(
             text = label,
             style = MaterialTheme.typography.labelMedium,
             color = colors.onSurfaceVariant,
-            modifier = Modifier.widthIn(min = 42.dp, max = 76.dp)
+            modifier = Modifier.widthIn(min = 42.dp, max = 76.dp).padding(end = 6.dp)
         )
         Icon(
             imageVector = Icons.Rounded.Link,
@@ -1333,9 +1328,9 @@ private fun MetaLinkRow(
         Spacer(modifier = Modifier.width(4.dp))
         Text(
             text = displayValue,
-            style = MaterialTheme.typography.bodySmall.tabular(),
+            style = valueStyle,
             color = colors.primary,
-            maxLines = 1,
+            maxLines = 3,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
@@ -1343,7 +1338,7 @@ private fun MetaLinkRow(
         Icon(
             imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
             contentDescription = stringResource(R.string.reader_item_detail_open_in_browser),
-            tint = colors.primary.copy(alpha = 0.75f),
+            tint = colors.primary,
             modifier = Modifier.size(13.dp)
         )
     }
@@ -1358,11 +1353,12 @@ private fun TagChip(
     val colors = MaterialTheme.colorScheme
 
     Surface(
-        shape = CircleShape,
-        color = if (isAutomatic) colors.surfaceContainerHighest else colors.surfaceContainerLow,
+        shape = MaterialTheme.shapes.extraSmall,
+        color = if (isAutomatic) colors.surfaceVariant else colors.surface,
         modifier = Modifier
-            .clip(CircleShape)
-            .heightIn(min = 48.dp)
+            .clip(MaterialTheme.shapes.extraSmall)
+            .widthIn(min = GazetteMetrics.touch)
+            .heightIn(min = GazetteMetrics.touch)
             .clickable(onClick = onClick)
     ) {
         Row(
@@ -1418,7 +1414,7 @@ private fun PdfAttachmentsSection(
         resolveBilingualPair(pdfAttachments, bilingualPair)
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         DetailSectionHeader(
             title = "PDF",
             count = pdfAttachments.size,
@@ -1435,8 +1431,8 @@ private fun PdfAttachmentsSection(
 
         if (!isOneDriveReady && hasUncachedPdf) {
             Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = colors.surfaceContainerLow,
+                shape = RectangleShape,
+                color = colors.surface,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -1460,11 +1456,12 @@ private fun PdfAttachmentsSection(
                     )
                     if (onOpenSettings != null) {
                         Surface(
-                            shape = CircleShape,
+                            shape = MaterialTheme.shapes.extraSmall,
                             color = colors.primaryContainer,
                             modifier = Modifier
-                                .clip(CircleShape)
-                                .heightIn(min = 48.dp)
+                                .clip(MaterialTheme.shapes.extraSmall)
+                                .widthIn(min = GazetteMetrics.touch)
+                                .heightIn(min = GazetteMetrics.touch)
                                 .clickable(onClick = onOpenSettings)
                         ) {
                             Text(
@@ -1481,8 +1478,8 @@ private fun PdfAttachmentsSection(
 
         if (pdfAttachments.isEmpty()) {
             Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = colors.surfaceContainerLow
+                shape = RectangleShape,
+                color = colors.surface
             ) {
                 Text(
                     text = stringResource(R.string.reader_item_detail_no_pdf),
@@ -1571,16 +1568,24 @@ private fun PdfAttachmentCard(
     // Roles come from the stored pair only; a one-sided/none row leaves both false.
     val isOriginalSide = bilingualPair?.originalAttachmentKey == attachment.key
     val isTranslationSide = bilingualPair?.bilingualAttachmentKey == attachment.key
+    val isBilingual = isBilingualPdf(attachment)
+    // At 200% English, keep the established two-line measure of the longer pending labels.
+    val pendingBadge = if (LocalDensity.current.fontScale >= 1.5f) {
+        Modifier.widthIn(max = 192.dp)
+    } else {
+        Modifier
+    }
 
+    HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.hairlineDivider)
     Surface(
-        shape = MaterialTheme.shapes.large,
-        color = colors.surface,
+        shape = RectangleShape,
+        color = colors.background,
         modifier = Modifier
             .fillMaxWidth()
             .then(
                 if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier
             )
-            .clip(MaterialTheme.shapes.large)
+            .clip(RectangleShape)
             // Tapping a card whose PDF is downloading moves the open intent to that download
             // instead of restarting it; the cancel button in the progress row is the only way to
             // stop it.
@@ -1589,7 +1594,7 @@ private fun PdfAttachmentCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .padding(horizontal = 2.dp, vertical = 8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1597,16 +1602,16 @@ private fun PdfAttachmentCard(
             ) {
                 // Leading Edition Icon
                 Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = if (isBilingualPdf(attachment)) extended.bilingualBadgeBg else colors.primaryContainer,
+                    shape = RectangleShape,
+                    color = if (isBilingual) extended.bilingualBadgeBg else colors.surface,
                     modifier = Modifier.size(40.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = if (isBilingualPdf(attachment)) Icons.Rounded.Translate else Icons.Rounded.PictureAsPdf,
+                            imageVector = if (isBilingual) Icons.Rounded.Translate else Icons.Rounded.PictureAsPdf,
                             contentDescription = null,
                             // The edition hue lives on the icon and the chip; text stays neutral.
-                            tint = if (isBilingualPdf(attachment)) extended.bilingualBadgeIcon else colors.onPrimaryContainer,
+                            tint = if (isBilingual) extended.bilingualBadgeIcon else colors.primary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -1620,17 +1625,17 @@ private fun PdfAttachmentCard(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Surface(
-                            shape = CircleShape,
-                            color = if (isBilingualPdf(attachment)) extended.bilingualBadgeBg else colors.primaryContainer
+                            shape = MaterialTheme.shapes.extraSmall,
+                            color = if (isBilingual) extended.bilingualBadgeBg else colors.surface
                         ) {
                             Text(
-                                text = if (isBilingualPdf(attachment)) {
+                                text = if (isBilingual) {
                                     stringResource(R.string.reader_item_detail_bilingual_copy)
                                 } else {
                                     UiTerms.PDF_NEUTRAL
                                 },
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (isBilingualPdf(attachment)) extended.bilingualBadgeText else colors.onPrimaryContainer,
+                                color = if (isBilingual) extended.bilingualBadgeText else colors.onSurface,
                                 maxLines = 1,
                                 softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
@@ -1643,7 +1648,7 @@ private fun PdfAttachmentCard(
                         // between.
                         if (pairSide != null) {
                             Surface(
-                                shape = CircleShape,
+                                shape = MaterialTheme.shapes.extraSmall,
                                 color = when (pairSide) {
                                     PdfPairSide.TRANSLATION -> extended.bilingualBadgeBg
                                     PdfPairSide.ORIGINAL -> colors.surfaceVariant
@@ -1675,7 +1680,9 @@ private fun PdfAttachmentCard(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                modifier = Modifier.padding(vertical = 2.dp)
+                                modifier = Modifier
+                                    .background(extended.cachedBadgeBg, MaterialTheme.shapes.extraSmall)
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.CloudDone,
@@ -1705,7 +1712,7 @@ private fun PdfAttachmentCard(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                modifier = Modifier.padding(vertical = 2.dp)
+                                modifier = pendingBadge.padding(vertical = 2.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.CloudDownload,
@@ -1736,9 +1743,9 @@ private fun PdfAttachmentCard(
 
                     Text(
                         text = resolvedDisplayName,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        style = GazetteType.byline,
                         color = colors.onSurface,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
 
@@ -1780,7 +1787,11 @@ private fun PdfAttachmentCard(
 
                     DropdownMenu(
                         expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
+                        onDismissRequest = { menuExpanded = false },
+                        shape = RectangleShape,
+                        containerColor = colors.surface,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp
                     ) {
                         // Kept for PDFs with a real text layer: the built-in reader paints page
                         // bitmaps, so text selection / copy / search may work better in an
@@ -1830,7 +1841,8 @@ private fun PdfAttachmentCard(
                             text = {
                                 Text(
                                     stringResource(R.string.reader_item_detail_reload_or_redownload),
-                                    style = MaterialTheme.typography.bodyMedium
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (isOneDriveReady) colors.onSurface else colors.onSurfaceVariant
                                 )
                             },
                             enabled = isOneDriveReady,
@@ -1838,11 +1850,7 @@ private fun PdfAttachmentCard(
                                 Icon(
                                     imageVector = Icons.Rounded.Refresh,
                                     contentDescription = null,
-                                    tint = if (isOneDriveReady) {
-                                        colors.onSurfaceVariant
-                                    } else {
-                                        colors.onSurfaceVariant.copy(alpha = 0.5f)
-                                    },
+                                    tint = colors.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp)
                                 )
                             },
@@ -1856,7 +1864,7 @@ private fun PdfAttachmentCard(
                                 Text(
                                     stringResource(R.string.reader_item_detail_clear_cache),
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = if (isCached) colors.error else colors.onSurfaceVariant.copy(alpha = 0.5f)
+                                    color = if (isCached) colors.error else colors.onSurfaceVariant
                                 )
                             },
                             enabled = isCached,
@@ -1864,7 +1872,7 @@ private fun PdfAttachmentCard(
                                 Icon(
                                     imageVector = Icons.Rounded.DeleteOutline,
                                     contentDescription = null,
-                                    tint = if (isCached) colors.error else colors.onSurfaceVariant.copy(alpha = 0.5f),
+                                    tint = if (isCached) colors.error else colors.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp)
                                 )
                             },
@@ -1922,7 +1930,8 @@ private fun PdfAttachmentCard(
                             text = {
                                 Text(
                                     stringResource(R.string.reader_bilingual_pair_clear),
-                                    style = MaterialTheme.typography.bodyMedium
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (bilingualPair == null) colors.onSurfaceVariant else colors.onSurface
                                 )
                             },
                             enabled = bilingualPair != null,
@@ -1950,8 +1959,7 @@ private fun PdfAttachmentCard(
                                 progress = { progress },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(2.dp)),
+                                    .height(3.dp),
                                 color = colors.primary,
                                 trackColor = colors.primaryContainer
                             )
@@ -1959,8 +1967,7 @@ private fun PdfAttachmentCard(
                             LinearProgressIndicator(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(2.dp)),
+                                    .height(3.dp),
                                 color = colors.primary,
                                 trackColor = colors.primaryContainer
                             )
@@ -1993,7 +2000,8 @@ private fun PdfAttachmentCard(
                                     // 36dp measured under the 48dp accessibility layout target;
                                     // the cancel action is also the only way out of a slow/failed
                                     // download, so it must stay easy to hit.
-                                    .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+                                    .widthIn(min = GazetteMetrics.touch)
+                                    .heightIn(min = GazetteMetrics.touch)
                                     .clip(MaterialTheme.shapes.extraSmall)
                                     .clickable(onClick = onCancelDownload)
                                     .semantics {
@@ -2026,7 +2034,7 @@ private fun PdfAttachmentCard(
                 val failed = downloadState as? DownloadState.Failed
                 if (failed != null) {
                     Surface(
-                        shape = MaterialTheme.shapes.small,
+                        shape = RectangleShape,
                         color = colors.errorContainer,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2036,15 +2044,26 @@ private fun PdfAttachmentCard(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                text = if (failed.isNotFound) {
-                                    stringResource(R.string.reader_item_detail_pdf_not_found)
-                                } else {
-                                    stringResource(R.string.reader_item_detail_download_failed)
-                                },
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.onErrorContainer
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = colors.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (failed.isNotFound) {
+                                        stringResource(R.string.reader_item_detail_pdf_not_found)
+                                    } else {
+                                        stringResource(R.string.reader_item_detail_download_failed)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.onErrorContainer
+                                )
+                            }
                             Text(
                                 text = stringResource(
                                     R.string.reader_item_detail_failure_detail,
@@ -2084,15 +2103,17 @@ private fun AbstractSectionCard(
     val extended = ZoteroStudyTheme.extendedColors
 
     Surface(
-        shape = MaterialTheme.shapes.large,
-        color = colors.surface
+        shape = RectangleShape,
+        color = colors.background
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            GazetteSectionRule()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onToggleExpand)
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .heightIn(min = GazetteMetrics.touch)
+                    .clickable(role = Role.Button, onClick = onToggleExpand)
+                    .padding(vertical = 9.dp)
                     // This card draws its own title instead of going through
                     // SectionTitleWithCount, so without the annotation TalkBack's "navigate by
                     // heading" skips the abstract section.
@@ -2102,7 +2123,7 @@ private fun AbstractSectionCard(
             ) {
                 Text(
                     text = stringResource(R.string.reader_item_detail_abstract),
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    style = GazetteType.section,
                     color = colors.onSurface
                 )
                 Icon(
@@ -2121,12 +2142,11 @@ private fun AbstractSectionCard(
                     HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
                     Text(
                         text = abstractText.trim(),
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            lineHeight = MaterialTheme.typography.bodyLarge.lineHeight
-                        ),
-                        color = colors.onSurface.copy(alpha = 0.9f),
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                        style = GazetteType.abstractBody,
+                        color = colors.onBackground,
+                        modifier = Modifier.padding(vertical = 8.dp)
                     )
+                    HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.hairlineDivider)
                 }
             }
         }
@@ -2164,16 +2184,18 @@ private fun EmbeddedNoteCard(
     }
 
     Surface(
-        shape = MaterialTheme.shapes.large,
-        color = colors.surface,
+        shape = RectangleShape,
+        color = colors.background,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.gazetteRail)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onToggleExpanded)
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                    .heightIn(min = GazetteMetrics.touch)
+                    .clickable(role = Role.Button, onClick = onToggleExpanded)
+                    .padding(vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
@@ -2186,9 +2208,9 @@ private fun EmbeddedNoteCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = noteTitle,
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        style = GazetteType.section,
                         color = colors.onSurface,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (modifiedLabel.isNotEmpty()) {
@@ -2202,77 +2224,77 @@ private fun EmbeddedNoteCard(
                         )
                     }
                 }
+            }
 
-                // The two actions flow: when they do not fit on one line (English, or a large font)
-                // the second one drops below the first instead of squeezing the title to nothing.
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+            // Put the actions on a separate line so long translations cannot starve the title.
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                // Expand / collapse the Compose summary.
+                Surface(
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = colors.surfaceContainerHigh,
+                    modifier = Modifier
+                        .widthIn(min = GazetteMetrics.touch)
+                        .heightIn(min = GazetteMetrics.touch)
+                        .clip(MaterialTheme.shapes.extraSmall)
+                        .clickable(onClick = onToggleExpanded)
+                        .semantics { role = Role.Button }
                 ) {
-                    // Expand / Collapse inline WebView toggle
-                    Surface(
-                        shape = CircleShape,
-                        color = colors.surfaceContainerHigh,
-                        modifier = Modifier
-                            // 40dp measured under the 48dp accessibility layout target.
-                            .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onToggleExpanded)
-                            .semantics { role = Role.Button }
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (expanded) {
-                                    stringResource(R.string.reader_item_detail_collapse_preview)
-                                } else {
-                                    stringResource(R.string.reader_item_detail_expand_preview)
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant
-                            )
-                        }
+                        Text(
+                            text = if (expanded) {
+                                stringResource(R.string.reader_item_detail_collapse_preview)
+                            } else {
+                                stringResource(R.string.reader_item_detail_expand_preview)
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
+                        )
                     }
+                }
 
-                    // Full-screen Book Reading Button
-                    Surface(
-                        shape = CircleShape,
-                        color = colors.primaryContainer,
-                        modifier = Modifier
-                            .then(
-                                if (focusRequester != null) {
-                                    Modifier.focusRequester(focusRequester)
-                                } else {
-                                    Modifier
-                                }
-                            )
-                            // 40dp measured under the 48dp accessibility layout target.
-                            .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onOpenFullScreen)
-                            .semantics { role = Role.Button }
+                // Full-screen Book Reading Button
+                Surface(
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = colors.primaryContainer,
+                    modifier = Modifier
+                        .then(
+                            if (focusRequester != null) {
+                                Modifier.focusRequester(focusRequester)
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .widthIn(min = GazetteMetrics.touch)
+                        .heightIn(min = GazetteMetrics.touch)
+                        .clip(MaterialTheme.shapes.extraSmall)
+                        .clickable(onClick = onOpenFullScreen)
+                        .semantics { role = Role.Button }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.OpenInFull,
-                                contentDescription = stringResource(
-                                    R.string.reader_item_detail_fullscreen_note_a11y
-                                ),
-                                tint = colors.primary,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = stringResource(R.string.reader_item_detail_fullscreen),
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.primary
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInFull,
+                            contentDescription = stringResource(
+                                R.string.reader_item_detail_fullscreen_note_a11y
+                            ),
+                            tint = colors.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.reader_item_detail_fullscreen),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.primary
+                        )
                     }
                 }
             }
@@ -2287,8 +2309,9 @@ private fun EmbeddedNoteCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = GazetteMetrics.touch)
                         .clickable(onClick = onToggleExpanded)
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .padding(vertical = 10.dp)
                 )
             }
 
@@ -2312,13 +2335,13 @@ private fun EmbeddedNoteCard(
                     }
                     Text(
                         text = previewBody,
-                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp, lineHeight = 26.sp),
                         color = colors.onSurface,
                         maxLines = 12,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .padding(horizontal = 8.dp, vertical = 12.dp)
                     )
                     HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
                     Row(
@@ -2326,7 +2349,8 @@ private fun EmbeddedNoteCard(
                             .fillMaxWidth()
                             // The expanded-note footer is a primary "open the full note" action
                             // and must also clear the 48dp layout target.
-                            .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
+                            .widthIn(min = GazetteMetrics.touch)
+                            .heightIn(min = GazetteMetrics.touch)
                             .clickable(onClick = onOpenFullScreen)
                             .semantics { role = Role.Button }
                             .padding(horizontal = 14.dp, vertical = 9.dp),
@@ -2347,6 +2371,7 @@ private fun EmbeddedNoteCard(
                     }
                 }
             }
+            HorizontalDivider(thickness = GazetteMetrics.hairline, color = extended.gazetteRail)
         }
     }
 }
@@ -2380,6 +2405,7 @@ internal fun annotationCardTarget(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnnotationCard(
     annotation: AnnotationEntity,
@@ -2398,14 +2424,15 @@ private fun AnnotationCard(
     }
 
     Surface(
-        shape = MaterialTheme.shapes.medium,
+        shape = RectangleShape,
         color = extended.quoteTint,
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = GazetteMetrics.touch)
             .then(
                 if (onOpenAtPage != null) {
                     Modifier
-                        .clip(MaterialTheme.shapes.medium)
+                        .clip(RectangleShape)
                         .clickable(onClick = onOpenAtPage)
                 } else {
                     Modifier
@@ -2417,29 +2444,29 @@ private fun AnnotationCard(
                 .fillMaxWidth()
                 .drawWithContent {
                     drawContent()
-                    val barWidthPx = 3.5.dp.toPx()
+                    val barWidthPx = 3.dp.toPx()
                     drawRect(
                         color = barColor,
                         topLeft = Offset.Zero,
                         size = Size(barWidthPx, size.height)
                     )
                 }
-                .padding(start = 15.5.dp, end = 12.dp, top = 10.dp, bottom = 10.dp)
+                .padding(start = 13.dp, end = 10.dp, top = 8.dp, bottom = 8.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.FormatQuote,
                     contentDescription = null,
-                    tint = barColor,
+                    tint = colors.onSurfaceVariant,
                     modifier = Modifier.size(14.dp)
                 )
                 if (pageHint != null) {
                     Surface(
-                        shape = CircleShape,
-                        color = colors.surface
+                        shape = MaterialTheme.shapes.extraSmall,
+                        color = colors.background
                     ) {
                         Text(
                             text = pageHint,
@@ -2457,17 +2484,13 @@ private fun AnnotationCard(
                     color = colors.onSurfaceVariant
                 )
                 if (unavailableReason != null) {
-                    Spacer(modifier = Modifier.weight(1f))
                     Text(
                         text = unavailableReason,
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                        color = colors.error,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        color = colors.error
                     )
                 }
                 if (onOpenAtPage != null) {
-                    Spacer(modifier = Modifier.weight(1f))
                     Icon(
                         imageVector = Icons.Rounded.PictureAsPdf,
                         contentDescription = null,
@@ -2493,7 +2516,7 @@ private fun AnnotationCard(
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -2530,8 +2553,13 @@ private fun DetailSectionHeader(
     val colors = MaterialTheme.colorScheme
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
-    val titleStyle = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-    val countStyle = MaterialTheme.typography.labelSmall.tabular()
+    val compact = !subtitle.isNullOrBlank() || onAction != null
+    val titleStyle = if (compact) {
+        MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+    } else {
+        GazetteType.section
+    }
+    val countStyle = if (compact) MaterialTheme.typography.labelSmall.tabular() else GazetteType.count
     val subtitleStyle = MaterialTheme.typography.labelSmall
     val actionStyle = MaterialTheme.typography.labelMedium
 
@@ -2545,79 +2573,99 @@ private fun DetailSectionHeader(
         return with(density) { widthPx.toDp().value }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val subtitleText = subtitle?.takeIf { it.isNotBlank() }
-        val actionText = actionLabel?.takeIf { onAction != null }
-        // 340dp used to be the entire rule, picked for the Chinese sentence. The English Notes
-        // subtitle is about twice as wide and was cut to "Tap a title to previ…" in a 400dp
-        // three-pane detail (device checklist UI-46 #1). The row now also has to fit every part
-        // at the current font scale; keeping 340dp as a floor means every Chinese header lands
-        // on exactly the layout it had.
-        val placeSubtitleInline = detailSectionHeaderFitsInline(
-            availableWidthDp = maxWidth.value,
-            titleWidthDp = measuredWidthDp(title, titleStyle),
-            countBadgeWidthDp = measuredWidthDp(count.toString(), countStyle) +
-                DETAIL_SECTION_COUNT_BADGE_PADDING_DP,
-            subtitleWidthDp = subtitleText?.let { measuredWidthDp(it, subtitleStyle) } ?: 0f,
-            actionWidthDp = actionText?.let {
-                maxOf(
-                    DETAIL_SECTION_ACTION_MIN_WIDTH_DP,
-                    measuredWidthDp(it, actionStyle) + DETAIL_SECTION_ACTION_PADDING_DP
-                )
-            } ?: 0f
-        )
-        if (placeSubtitleInline) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                SectionTitleWithCount(title = title, count = count)
-                Spacer(modifier = Modifier.weight(1f))
-                if (!subtitle.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+    Column(Modifier.fillMaxWidth()) {
+        GazetteSectionRule()
+        // Preserve the existing 20dp measurement budget. At fractional densities, rounding
+        // 13dp and 7dp separately can lose two pixels and cross the 340dp inline threshold.
+        val inset = with(density) {
+            (20.dp.roundToPx() - GazetteMetrics.margin.roundToPx()).coerceAtLeast(0).toDp()
+        }
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 7.dp)
+        ) {
+            val subtitleText = subtitle?.takeIf { it.isNotBlank() }
+            val actionText = actionLabel?.takeIf { onAction != null }
+            // 340dp used to be the entire rule, picked for the Chinese sentence. The English Notes
+            // subtitle is about twice as wide and was cut to "Tap a title to previ…" in a 400dp
+            // three-pane detail (device checklist UI-46 #1). The row now also has to fit every part
+            // at the current font scale; keeping 340dp as a floor means every Chinese header lands
+            // on exactly the layout it had.
+            val placeSubtitleInline = detailSectionHeaderFitsInline(
+                availableWidthDp = maxWidth.value,
+                titleWidthDp = measuredWidthDp(title, titleStyle),
+                countBadgeWidthDp = measuredWidthDp(count.toString(), countStyle) +
+                    DETAIL_SECTION_COUNT_BADGE_PADDING_DP,
+                subtitleWidthDp = subtitleText?.let { measuredWidthDp(it, subtitleStyle) } ?: 0f,
+                actionWidthDp = actionText?.let {
+                    maxOf(
+                        DETAIL_SECTION_ACTION_MIN_WIDTH_DP,
+                        measuredWidthDp(it, actionStyle) + DETAIL_SECTION_ACTION_PADDING_DP
                     )
-                }
-                if (actionLabel != null && onAction != null) {
-                    TextButton(onClick = onAction) {
+                } ?: 0f
+            )
+            if (placeSubtitleInline) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SectionTitleWithCount(
+                        title = title,
+                        count = count,
+                        titleStyle = titleStyle,
+                        countStyle = countStyle
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (!subtitle.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = actionLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.primary
+                            text = subtitle,
+                            style = subtitleStyle,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                    if (actionLabel != null && onAction != null) {
+                        TextButton(onClick = onAction) {
+                            Text(
+                                text = actionLabel,
+                                style = actionStyle,
+                                color = colors.primary
+                            )
+                        }
+                    }
                 }
-            }
-        } else {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                SectionTitleWithCount(title = title, count = count)
-                if (!subtitle.isNullOrBlank()) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant
-                        // Deliberately uncapped: at 200% text the English sentence needs three
-                        // lines, and it is the only text saying what these cards do.
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    SectionTitleWithCount(
+                        title = title,
+                        count = count,
+                        titleStyle = titleStyle,
+                        countStyle = countStyle
                     )
-                }
-                if (actionLabel != null && onAction != null) {
-                    TextButton(
-                        onClick = onAction,
-                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
-                    ) {
+                    if (!subtitle.isNullOrBlank()) {
                         Text(
-                            text = actionLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.primary
+                            text = subtitle,
+                            style = subtitleStyle,
+                            color = colors.onSurfaceVariant
+                            // Deliberately uncapped: at 200% text the English sentence needs three
+                            // lines, and it is the only text saying what these cards do.
                         )
+                    }
+                    if (actionLabel != null && onAction != null) {
+                        TextButton(
+                            onClick = onAction,
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
+                        ) {
+                            Text(
+                                text = actionLabel,
+                                style = actionStyle,
+                                color = colors.primary
+                            )
+                        }
                     }
                 }
             }
@@ -2626,7 +2674,12 @@ private fun DetailSectionHeader(
 }
 
 @Composable
-internal fun SectionTitleWithCount(title: String, count: Int) {
+internal fun SectionTitleWithCount(
+    title: String,
+    count: Int,
+    titleStyle: TextStyle = GazetteType.section,
+    countStyle: TextStyle = GazetteType.count
+) {
     val colors = MaterialTheme.colorScheme
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -2634,20 +2687,20 @@ internal fun SectionTitleWithCount(title: String, count: Int) {
     ) {
         Text(
             text = title,
-            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            style = titleStyle,
             color = colors.onBackground,
             // Every section header (inline and stacked alike) renders its title here, so this one
             // heading annotation makes TalkBack's "navigate by heading" reach all of them.
             modifier = Modifier.semantics { heading() }
         )
         Surface(
-            shape = CircleShape,
+            shape = MaterialTheme.shapes.extraSmall,
             color = colors.surfaceVariant
         ) {
             Text(
                 text = count.toString(),
-                style = MaterialTheme.typography.labelSmall.tabular(),
-                color = colors.onSurfaceVariant,
+                style = countStyle,
+                color = colors.primary,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
             )
         }
@@ -2700,12 +2753,13 @@ private fun DetailJumpChip(
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        shape = CircleShape,
+        shape = MaterialTheme.shapes.extraSmall,
         color = colors.surfaceContainerHigh,
         modifier = Modifier
             // Section-anchor chips include "笔记 N"; 40dp was below the accessibility target.
-            .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-            .clip(CircleShape)
+            .widthIn(min = GazetteMetrics.touch)
+            .heightIn(min = GazetteMetrics.touch)
+            .clip(MaterialTheme.shapes.extraSmall)
             .clickable(onClick = onClick)
             .semantics { role = Role.Button }
     ) {
@@ -2767,63 +2821,80 @@ fun EmptyDetailPane(
     firstRunGuideVisible: Boolean = false
 ) {
     val colors = MaterialTheme.colorScheme
-    BoxWithConstraints(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.background)
-    ) {
-        // At 200% text in landscape this block is taller than the pane and used to be clipped at
-        // both ends. The scrollable is kept, while heightIn(min = maxHeight) keeps the content
-        // vertically centred when it does fit, so the 1x layout is unchanged.
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .heightIn(min = maxHeight)
-                .padding(32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
+    // Balance the masthead with the same inset below the page. Center against the entire
+    // pane in short landscape windows, even when only the top rule is visible.
+    val ruleHeight = with(LocalDensity.current) { GazetteMetrics.ruleHeightPx(density).toDp() }
+    Column(modifier.fillMaxSize().background(colors.background)) {
+        GazetteMastheadRule()
+        CenteredDetailBody(Modifier.weight(1f)) {
             Surface(
-                shape = MaterialTheme.shapes.large,
-                color = colors.surfaceContainerLow,
+                shape = RectangleShape,
+                color = colors.surface,
                 modifier = Modifier
-                    .size(56.dp)
+                    .size(48.dp)
                     .testTag(DETAIL_EMPTY_PANE_CONTENT_TEST_TAG)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.MenuBook,
                         contentDescription = null,
-                        tint = colors.outline,
+                        tint = colors.primary,
                         modifier = Modifier.size(28.dp)
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = if (firstRunGuideVisible) {
-                    stringResource(R.string.reader_item_detail_empty_first_run_title)
+            StateMessage(
+                title = if (firstRunGuideVisible) {
+                    R.string.reader_item_detail_empty_first_run_title
                 } else {
-                    stringResource(R.string.reader_item_detail_empty_title)
+                    R.string.reader_item_detail_empty_title
                 },
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.onSurface,
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = if (firstRunGuideVisible) {
-                    stringResource(R.string.reader_item_detail_empty_first_run_subtitle)
+                subtitle = if (firstRunGuideVisible) {
+                    R.string.reader_item_detail_empty_first_run_subtitle
                 } else {
-                    stringResource(R.string.reader_item_detail_empty_subtitle)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-                textAlign = TextAlign.Center
+                    R.string.reader_item_detail_empty_subtitle
+                }
             )
         }
+        Spacer(Modifier.height(ruleHeight))
     }
+}
+
+@Composable
+private fun CenteredDetailBody(modifier: Modifier, content: @Composable () -> Unit) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = maxHeight)
+                .padding(horizontal = 24.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun StateMessage(title: Int, subtitle: Int) {
+    val colors = MaterialTheme.colorScheme
+    Spacer(Modifier.height(12.dp))
+    Text(
+        text = stringResource(title),
+        style = GazetteType.section,
+        color = colors.onBackground,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.semantics { heading() }
+    )
+    Spacer(Modifier.height(6.dp))
+    Text(
+        text = stringResource(subtitle),
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.onSurfaceVariant,
+        textAlign = TextAlign.Center
+    )
 }
 
 /**
@@ -2840,33 +2911,19 @@ private fun DetailLoadingPane(
     modifier: Modifier = Modifier
 ) {
     val colors = MaterialTheme.colorScheme
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.background)
-            .padding(32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        CircularProgressIndicator(
-            modifier = Modifier.size(30.dp),
-            color = colors.primary,
-            strokeWidth = 2.5.dp
-        )
-        Spacer(modifier = Modifier.height(14.dp))
-        Text(
-            text = stringResource(R.string.reader_item_detail_loading_title),
-            style = MaterialTheme.typography.titleMedium,
-            color = colors.onSurface,
-            textAlign = TextAlign.Center
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = stringResource(R.string.reader_item_detail_loading_subtitle),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onSurfaceVariant,
-            textAlign = TextAlign.Center
-        )
+    Column(modifier.fillMaxSize().background(colors.background).statusBarsPadding()) {
+        GazetteMastheadRule()
+        CenteredDetailBody(Modifier.weight(1f).navigationBarsPadding()) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(30.dp),
+                color = colors.primary,
+                strokeWidth = 2.5.dp
+            )
+            StateMessage(
+                title = R.string.reader_item_detail_loading_title,
+                subtitle = R.string.reader_item_detail_loading_subtitle
+            )
+        }
     }
 }
 
@@ -2907,32 +2964,27 @@ private fun DetailUnavailablePane(
                 )
             }
         }
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(32.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = stringResource(title),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.onSurface,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = stringResource(subtitle),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-                if (onRetry != null) {
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Button(onClick = onRetry) {
-                        Text(stringResource(R.string.reader_item_detail_retry))
-                    }
+        GazetteMastheadRule()
+        CenteredDetailBody(Modifier.weight(1f).navigationBarsPadding()) {
+            Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = colors.error,
+                modifier = Modifier.size(28.dp)
+            )
+            StateMessage(title, subtitle)
+            if (onRetry != null) {
+                Spacer(Modifier.height(14.dp))
+                Button(
+                    onClick = onRetry,
+                    shape = RoundedCornerShape(1.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.onBackground,
+                        contentColor = colors.background
+                    ),
+                    modifier = Modifier.heightIn(min = GazetteMetrics.touch)
+                ) {
+                    Text(stringResource(R.string.reader_item_detail_retry))
                 }
             }
         }
@@ -2941,7 +2993,6 @@ private fun DetailUnavailablePane(
 
 private val creatorsJsonParser = Json { ignoreUnknownKeys = true }
 private const val NOTE_PREVIEW_LIMIT = 6
-private const val NOTE_LOADING_INDICATOR_DELAY_MS = 150L
 private val WHITESPACE_RUN_REGEX = Regex("""\s+""")
 private val STRICT_DOI_REGEX = Regex("""^10\.\d{4,9}/\S+$""")
 private val BARE_DOMAIN_URL_REGEX = Regex("""^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(/.*)?$""")

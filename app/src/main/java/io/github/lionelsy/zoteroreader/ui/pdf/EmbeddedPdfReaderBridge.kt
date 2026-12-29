@@ -3,6 +3,7 @@ package io.github.lionelsy.zoteroreader.ui.reader
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.Dp
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
@@ -51,7 +52,8 @@ fun EmbeddedPdfReaderScreen(
     smartFitEnabled: Boolean? = null,
     onSmartFitEnabledChange: ((Boolean) -> Unit)? = null,
     /** Last light paper remembered for the night toggle; null falls back to the theme default. */
-    lastLightPaperTint: PdfPaperTint? = null
+    lastLightPaperTint: PdfPaperTint? = null,
+    onTopBarHeightChanged: (Dp) -> Unit = {}
 ) {
     val pdfFile = remember(session.filePath) { File(session.filePath) }
     val siblingAttachments = remember(session.activeAttachment, session.alternateAttachments) {
@@ -104,6 +106,7 @@ fun EmbeddedPdfReaderScreen(
         smartFitEnabled = smartFitEnabled,
         onSmartFitEnabledChange = onSmartFitEnabledChange,
         lastLightPaperTint = lastLightPaperTint,
+        onTopBarHeightChanged = onTopBarHeightChanged,
         modifier = modifier
     )
 }

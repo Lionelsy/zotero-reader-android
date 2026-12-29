@@ -91,6 +91,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -114,6 +115,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -180,6 +182,10 @@ import io.github.lionelsy.zoteroreader.ui.sidebar.FirstRunGuideCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.SyncCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiTerms
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteSectionRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
@@ -830,39 +836,46 @@ fun SettingsScreen(
             // Keep the settings header and cards clear of landscape cutouts and side bars.
             .horizontalSafeDrawingPadding()
     ) {
-        // Top Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
+        BoxWithConstraints(
+            Modifier.align(Alignment.CenterHorizontally).widthIn(max = 720.dp).fillMaxWidth()
         ) {
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = stringResource(R.string.settings_back_content_description),
-                    tint = colors.onSurface
-                )
+            val titleStyle = if (maxWidth <= GazetteMetrics.narrowWidth) {
+                GazetteType.narrowMasthead
+            } else {
+                GazetteType.masthead
             }
-            Spacer(modifier = Modifier.width(4.dp))
             Column {
-                Text(
-                    text = stringResource(R.string.settings_title),
-                    style = MaterialTheme.typography.titleLarge,
-                    color = colors.onBackground
-                )
-                Text(
-                    text = stringResource(R.string.settings_subtitle),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .padding(horizontal = GazetteMetrics.margin, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(GazetteMetrics.touch)) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = stringResource(R.string.settings_back_content_description),
+                            tint = colors.onBackground
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_title),
+                            style = titleStyle,
+                            color = colors.onBackground,
+                            modifier = Modifier.semantics { heading() }
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_subtitle),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extended.gazetteMeta
+                        )
+                    }
+                }
+                GazetteMastheadRule()
             }
         }
-
-        HorizontalDivider(thickness = 1.dp, color = extended.hairlineDivider)
 
         Box(
             modifier = Modifier
@@ -877,8 +890,11 @@ fun SettingsScreen(
                     .fillMaxSize()
                     .navigationBarsPadding()
                     .imePadding(),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp)
+                contentPadding = PaddingValues(
+                    start = GazetteMetrics.margin, end = GazetteMetrics.margin,
+                    top = 12.dp, bottom = 24.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(GazetteMetrics.sectionGap)
             ) {
                 // =============================================================
                 // Top Diagnostics Banner: Sanitized Last Crash Report (if any)
@@ -919,12 +935,14 @@ fun SettingsScreen(
                     SettingsCard(
                         icon = Icons.Rounded.Key,
                         title = stringResource(R.string.settings_zotero_card_title),
+                        measuredForm = true,
+                        firstSection = crashText.isNullOrBlank(),
                         subtitle = stringResource(R.string.settings_zotero_card_subtitle)
                     ) {
                         // Masked Saved Key Banner (NEVER shows plaintext)
                         if (settings.hasZoteroApiKey) {
                             Surface(
-                                shape = MaterialTheme.shapes.medium,
+                                shape = RectangleShape,
                                 color = colors.surfaceContainerLow,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -974,7 +992,7 @@ fun SettingsScreen(
 
                                     if (keyHasWriteWarning) {
                                         Surface(
-                                            shape = MaterialTheme.shapes.medium,
+                                            shape = RectangleShape,
                                             color = extended.warningBg,
                                             modifier = Modifier.fillMaxWidth()
                                         ) {
@@ -1036,7 +1054,7 @@ fun SettingsScreen(
                                 imeAction = ImeAction.Done
                             ),
                             singleLine = true,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(GazetteMetrics.inputRadius),
                             colors = editorialTextFieldColors(),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1048,12 +1066,12 @@ fun SettingsScreen(
 
                         // Direct link to where a read-only Key is created (first-run guide target).
                         Surface(
-                            shape = MaterialTheme.shapes.medium,
+                            shape = RectangleShape,
                             color = colors.surfaceContainerLow,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
-                                .clip(MaterialTheme.shapes.medium)
+                                .clip(RectangleShape)
                                 .clickable { openExternalUrl(UiTerms.ZOTERO_KEYS_URL) }
                         ) {
                             Row(
@@ -1109,7 +1127,7 @@ fun SettingsScreen(
                         if (missingNotesScope) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Surface(
-                                shape = MaterialTheme.shapes.medium,
+                                shape = RectangleShape,
                                 color = extended.warningBg,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -1168,10 +1186,10 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Button(
                                 onClick = {
@@ -1189,16 +1207,13 @@ fun SettingsScreen(
                                     }
                                 },
                                 enabled = canChangeApiKey,
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.primary,
-                                    contentColor = colors.onPrimary
-                                )
+                                shape = RoundedCornerShape(1.dp),
+                                colors = settingsActionColors()
                             ) {
                                 if (isValidating) {
                                     CircularProgressIndicator(
                                         strokeWidth = 2.dp,
-                                        color = colors.onPrimary,
+                                        color = if (canChangeApiKey) colors.background else colors.onSurfaceVariant,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
@@ -1216,10 +1231,14 @@ fun SettingsScreen(
 
                             if (settings.hasZoteroApiKey) {
                                 OutlinedButton(
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = colors.onSurface,
+                                        disabledContentColor = colors.onSurfaceVariant
+                                    ),
                                     onClick = onSyncIncremental,
                                     enabled = !syncProgress.isRunning && !busy,
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, extended.hairlineDivider)
+                                    shape = RoundedCornerShape(1.dp),
+                                    border = BorderStroke(1.dp, extended.inputBorder)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Sync,
@@ -1340,6 +1359,7 @@ fun SettingsScreen(
                             Icons.Rounded.CloudOff
                         },
                         title = stringResource(R.string.settings_onedrive_card_title),
+                        measuredForm = true,
                         subtitle = stringResource(R.string.settings_onedrive_card_subtitle),
                         modifier = Modifier.bringIntoViewRequester(oneDriveFocusRequester)
                     ) {
@@ -1352,7 +1372,7 @@ fun SettingsScreen(
                         // Account Status Box
                         if (isSignedIn) {
                             Surface(
-                                shape = MaterialTheme.shapes.medium,
+                                shape = RectangleShape,
                                 color = colors.surfaceContainerLow,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -1541,7 +1561,7 @@ fun SettingsScreen(
                             ),
                             keyboardActions = KeyboardActions(onDone = { saveOneDriveConfig(false) }),
                             singleLine = true,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(GazetteMetrics.inputRadius),
                             colors = editorialTextFieldColors(),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1567,7 +1587,7 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
-                                .clip(MaterialTheme.shapes.medium)
+                                .clip(RectangleShape)
                                 .background(colors.surfaceContainerLow)
                                 .clickable {
                                     clipboard.setText(AnnotatedString(OAuthConstants.REDIRECT_URI))
@@ -1617,7 +1637,7 @@ fun SettingsScreen(
                             },
                             placeholder = { Text("Zotero/storage", style = MaterialTheme.typography.bodySmall) },
                             singleLine = true,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(GazetteMetrics.inputRadius),
                             colors = editorialTextFieldColors(),
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -1634,11 +1654,8 @@ fun SettingsScreen(
                             Button(
                                 onClick = submitOneDriveSignIn,
                                 enabled = !oneDriveSignInPending && !busy,
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.primary,
-                                    contentColor = colors.onPrimary
-                                )
+                                shape = RoundedCornerShape(1.dp),
+                                colors = settingsActionColors()
                             ) {
                                 Text(
                                     text = if (isSignedIn) {
@@ -1651,10 +1668,14 @@ fun SettingsScreen(
                             }
 
                             OutlinedButton(
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = colors.onSurface,
+                                    disabledContentColor = colors.onSurfaceVariant
+                                ),
                                 onClick = { saveOneDriveConfig(false) },
                                 enabled = !busy,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, extended.hairlineDivider)
+                                shape = RoundedCornerShape(1.dp),
+                                border = BorderStroke(1.dp, extended.inputBorder)
                             ) {
                                 Text(
                                     stringResource(R.string.settings_onedrive_save_path),
@@ -1666,7 +1687,7 @@ fun SettingsScreen(
                         if (oneDriveSignInPending) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Surface(
-                                shape = MaterialTheme.shapes.medium,
+                                shape = RectangleShape,
                                 color = colors.surfaceContainerLow
                             ) {
                                 Row(
@@ -1775,7 +1796,7 @@ fun SettingsScreen(
                                         ),
                                         keyboardActions = KeyboardActions(onDone = { submitPastedCallback() }),
                                         singleLine = true,
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = RoundedCornerShape(GazetteMetrics.inputRadius),
                                         colors = editorialTextFieldColors(),
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -1797,11 +1818,8 @@ fun SettingsScreen(
                                             onClick = submitPastedCallback,
                                             enabled = pastedCallbackUrl.isNotBlank() &&
                                                 pastedCallbackError == null && !busy,
-                                            shape = RoundedCornerShape(10.dp),
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = colors.primary,
-                                                contentColor = colors.onPrimary
-                                            )
+                                            shape = RoundedCornerShape(1.dp),
+                                            colors = settingsActionColors()
                                         ) {
                                             Text(
                                                 text = stringResource(R.string.settings_paste_callback_action),
@@ -1886,7 +1904,7 @@ fun SettingsScreen(
                                             when (banner.tone) {
                                                 LocalMirrorBannerTone.SUCCESS -> {
                                                     Surface(
-                                                        shape = MaterialTheme.shapes.medium,
+                                                        shape = RectangleShape,
                                                         color = extended.cachedBadgeBg,
                                                         modifier = Modifier.fillMaxWidth()
                                                     ) {
@@ -1914,7 +1932,7 @@ fun SettingsScreen(
                                                 }
                                                 LocalMirrorBannerTone.WARNING -> {
                                                     Surface(
-                                                        shape = MaterialTheme.shapes.medium,
+                                                        shape = RectangleShape,
                                                         color = extended.warningBg,
                                                         modifier = Modifier.fillMaxWidth()
                                                     ) {
@@ -1966,7 +1984,7 @@ fun SettingsScreen(
                                             }
                                         },
                                         enabled = !busy,
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = RoundedCornerShape(1.dp),
                                         border = BorderStroke(1.dp, extended.inputBorder)
                                     ) {
                                         Icon(
@@ -2030,7 +2048,7 @@ fun SettingsScreen(
                             switchTag = "settings_night_invert"
                         )
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        SettingsRowDivider()
 
                         SettingsSwitchRow(
                             title = stringResource(R.string.settings_pref_auto_tags_title),
@@ -2040,7 +2058,7 @@ fun SettingsScreen(
                             enabled = !busy
                         )
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        SettingsRowDivider()
 
                         SettingsLanguageRow(
                             title = stringResource(R.string.settings_language_title),
@@ -2053,7 +2071,7 @@ fun SettingsScreen(
                             onClick = { showLanguageDialog = true }
                         )
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        SettingsRowDivider()
 
                         SettingsThemeRow(
                             selected = settings.themeMode,
@@ -2069,6 +2087,7 @@ fun SettingsScreen(
                     SettingsCard(
                         icon = Icons.Rounded.Storage,
                         title = stringResource(R.string.settings_local_cache_title),
+                        measuredForm = true,
                         subtitle = stringResource(R.string.settings_local_cache_subtitle)
                     ) {
                         // Cache Usage Visualization
@@ -2079,10 +2098,10 @@ fun SettingsScreen(
                             (cacheStats.totalBytes.toFloat() / settings.cacheLimitBytes.toFloat()).coerceIn(0f, 1f)
                         }
 
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
                                 text = stringResource(R.string.settings_cache_usage_title),
@@ -2114,7 +2133,7 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(6.dp)
-                                .clip(RoundedCornerShape(4.dp)),
+                                .clip(RectangleShape),
                             color = if (usedFraction > 0.88f) colors.tertiary else colors.secondary,
                             trackColor = colors.surfaceVariant
                         )
@@ -2133,7 +2152,7 @@ fun SettingsScreen(
                         // now comes from the measured widest label and the options flow into as
                         // many equal-width rows as that needs.
                         Surface(
-                            shape = MaterialTheme.shapes.medium,
+                            shape = RoundedCornerShape(GazetteMetrics.chipRadius),
                             color = colors.surfaceVariant,
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -2159,7 +2178,7 @@ fun SettingsScreen(
                                 val columns = cacheLimitColumnCount(maxWidth.value, widestLabelWidthDp)
                                 val optionWidth = cacheLimitOptionWidthDp(maxWidth.value, columns).dp
                                 FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().selectableGroup(),
                                     horizontalArrangement = Arrangement.spacedBy(CACHE_LIMIT_OPTION_GAP_DP.dp),
                                     verticalArrangement = Arrangement.spacedBy(CACHE_LIMIT_OPTION_GAP_DP.dp)
                                 ) {
@@ -2172,8 +2191,8 @@ fun SettingsScreen(
                                                 // `selectable` exposes the checked state to TalkBack
                                                 // (the old background/weight-only cue was silent).
                                                 .heightIn(min = 48.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(if (selected) colors.surface else Color.Transparent)
+                                                .clip(RoundedCornerShape(1.dp))
+                                                .background(if (selected) colors.onSurface else Color.Transparent)
                                                 .selectable(
                                                     selected = selected,
                                                     enabled = !busy,
@@ -2188,7 +2207,7 @@ fun SettingsScreen(
                                                 style = optionStyle.copy(
                                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                                                 ),
-                                                color = if (selected) colors.primary else colors.onSurfaceVariant
+                                                color = if (selected) colors.background else colors.onSurfaceVariant
                                             )
                                         }
                                     }
@@ -2201,8 +2220,12 @@ fun SettingsScreen(
                         OutlinedButton(
                             onClick = { showClearCacheDialog = true },
                             enabled = !busy,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, extended.hairlineDivider),
+                            shape = RoundedCornerShape(1.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = colors.error,
+                                disabledContentColor = colors.onSurfaceVariant
+                            ),
+                            border = BorderStroke(1.dp, colors.error),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(
@@ -2226,11 +2249,12 @@ fun SettingsScreen(
                     SettingsCard(
                         icon = Icons.Rounded.Shield,
                         title = stringResource(R.string.settings_security_status_title),
+                        measuredForm = true,
                         subtitle = stringResource(R.string.settings_security_status_subtitle)
                     ) {
                         // Security Overview & Keystore Encryption Status Box
                         Surface(
-                            shape = MaterialTheme.shapes.medium,
+                            shape = RectangleShape,
                             color = if (settings.isSecureStorageAvailable) {
                                 extended.cachedBadgeBg
                             } else {
@@ -2325,7 +2349,7 @@ fun SettingsScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(RoundedCornerShape(GazetteMetrics.chipRadius))
                                         .clickable { techDetailsExpanded = !techDetailsExpanded }
                                         .padding(vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically
@@ -2369,7 +2393,7 @@ fun SettingsScreen(
                                         )
                                         if (displayNonFatals.isNotEmpty()) {
                                             Surface(
-                                                shape = MaterialTheme.shapes.medium,
+                                                shape = RectangleShape,
                                                 color = colors.surfaceContainerLow,
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
@@ -2411,9 +2435,12 @@ fun SettingsScreen(
                         OutlinedButton(
                             onClick = { showClearCredentialsDialog = true },
                             enabled = !busy,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error),
+                            shape = RoundedCornerShape(1.dp),
+                            border = BorderStroke(1.dp, colors.error),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = colors.error,
+                                disabledContentColor = colors.onSurfaceVariant
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(
@@ -2461,7 +2488,7 @@ fun SettingsScreen(
                             onSelect = { tint -> onSelectPaperTint?.invoke(tint) }
                         )
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        SettingsRowDivider()
 
                         SettingsSwitchRow(
                             title = stringResource(R.string.settings_reader_comfort_keep_screen_on_title),
@@ -2472,7 +2499,7 @@ fun SettingsScreen(
                             switchTag = "settings_keep_screen_on"
                         )
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        SettingsRowDivider()
 
                         SettingsSwitchRow(
                             title = stringResource(R.string.settings_reader_comfort_smart_fit_title),
@@ -2518,7 +2545,7 @@ fun SettingsScreen(
                             enabled = !busy
                         )
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        SettingsRowDivider()
 
                         SettingsChoiceRow(
                             title = stringResource(R.string.settings_translation_format_title),
@@ -2536,7 +2563,7 @@ fun SettingsScreen(
                             onClick = { showTranslationFormatDialog = true }
                         )
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        SettingsRowDivider()
 
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Text(
@@ -2584,7 +2611,7 @@ fun SettingsScreen(
 
                         OutlinedButton(
                             onClick = { showPrivacyPolicy = true },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(1.dp),
                             border = BorderStroke(1.dp, extended.inputBorder)
                         ) {
                             Icon(
@@ -2627,7 +2654,7 @@ fun SettingsScreen(
                             onClick = {
                                 showLicenses = true
                             },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(1.dp),
                             border = BorderStroke(1.dp, extended.inputBorder)
                         ) {
                             Icon(
@@ -2715,7 +2742,7 @@ fun SettingsScreen(
             title = {
                 Text(
                     stringResource(R.string.settings_clear_cache_dialog_title),
-                    style = MaterialTheme.typography.titleMedium
+                    style = GazetteType.confirmTitle
                 )
             },
             text = {
@@ -2737,7 +2764,8 @@ fun SettingsScreen(
                         onClearAllPdfCache()
                     },
                     enabled = !busy,
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary)
+                    shape = RoundedCornerShape(1.dp),
+                    colors = settingsActionColors(destructive = true)
                 ) {
                     Text(stringResource(R.string.settings_clear_cache_confirm))
                 }
@@ -2757,7 +2785,7 @@ fun SettingsScreen(
             title = {
                 Text(
                     stringResource(R.string.settings_clear_all_dialog_title),
-                    style = MaterialTheme.typography.titleMedium
+                    style = GazetteType.confirmTitle
                 )
             },
             text = {
@@ -2782,10 +2810,8 @@ fun SettingsScreen(
                         onClearAllCredentials()
                     },
                     enabled = !busy,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.error,
-                        contentColor = colors.onError
-                    )
+                    shape = RoundedCornerShape(1.dp),
+                    colors = settingsActionColors(destructive = true)
                 ) {
                     Text(stringResource(R.string.settings_clear_all_confirm))
                 }
@@ -2974,7 +3000,7 @@ private fun SettingsPrivacyPolicyDialog(onClose: () -> Unit) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = stringResource(R.string.privacy_policy_title),
-                            style = MaterialTheme.typography.titleLarge,
+                            style = GazetteType.masthead,
                             color = colors.onBackground
                         )
                         Text(
@@ -2998,7 +3024,7 @@ private fun SettingsPrivacyPolicyDialog(onClose: () -> Unit) {
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RectangleShape,
                             color = extended.warningBg,
                             border = BorderStroke(1.dp, extended.warningBorder),
                             modifier = Modifier.fillMaxWidth()
@@ -3040,7 +3066,7 @@ private fun SettingsPrivacyPolicyDialog(onClose: () -> Unit) {
                                 privacyPolicyError = null
                                 privacyReloadToken += 1
                             },
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(1.dp)
                         ) {
                             Text(stringResource(R.string.settings_privacy_retry))
                         }
@@ -3166,7 +3192,7 @@ private fun SettingsLicensesDialog(onClose: () -> Unit) {
                                 else ->
                                     openDocument.title.orEmpty()
                             },
-                            style = MaterialTheme.typography.titleLarge,
+                            style = GazetteType.masthead,
                             color = colors.onBackground
                         )
                         Text(
@@ -3196,9 +3222,9 @@ private fun SettingsLicensesDialog(onClose: () -> Unit) {
                         )
                         LICENSE_DOCUMENTS.forEach { document ->
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RectangleShape,
                                 color = colors.surface,
-                                border = BorderStroke(1.dp, extended.hairlineDivider),
+                                border = BorderStroke(1.dp, extended.inputBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
@@ -3254,7 +3280,7 @@ private fun SettingsLicensesDialog(onClose: () -> Unit) {
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RectangleShape,
                             color = extended.warningBg,
                             border = BorderStroke(1.dp, extended.warningBorder),
                             modifier = Modifier.fillMaxWidth()
@@ -3287,7 +3313,7 @@ private fun SettingsLicensesDialog(onClose: () -> Unit) {
                                 licenseError = null
                                 licenseReloadToken += 1
                             },
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(1.dp)
                         ) {
                             Text(stringResource(R.string.settings_license_retry))
                         }
@@ -3362,7 +3388,7 @@ private fun SettingsConfirmationDialog(
     )
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        title = { Text(title, style = GazetteType.confirmTitle) },
         text = {
             // The message must stay scrollable at 200% font instead of clipping the buttons.
             Box(
@@ -3381,10 +3407,8 @@ private fun SettingsConfirmationDialog(
             Button(
                 onClick = onConfirm,
                 enabled = !busy,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isSignOut) colors.error else colors.primary,
-                    contentColor = if (isSignOut) colors.onError else colors.onPrimary
-                )
+                shape = RoundedCornerShape(1.dp),
+                colors = settingsActionColors(destructive = isSignOut)
             ) {
                 Text(confirmLabel)
             }
@@ -3403,58 +3427,50 @@ internal fun SettingsCard(
     title: String,
     subtitle: String,
     modifier: Modifier = Modifier,
+    firstSection: Boolean = false,
+    measuredForm: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    val extended = ZoteroStudyTheme.extendedColors
 
-    Surface(
-        shape = MaterialTheme.shapes.large,
-        color = colors.surface,
-        border = null,
-        modifier = modifier.fillMaxWidth()
-    ) {
-        Column(
+    // Preserve the existing 34dp per-side budget for the measured forms. In particular
+    // a 360dp pane still has 292dp for backup actions, the sync footer and badge layout.
+    val inset = if (measuredForm) 34.dp - GazetteMetrics.margin else 4.dp
+    Column(modifier = modifier.fillMaxWidth().background(colors.background)) {
+        if (!firstSection) GazetteSectionRule()
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp)
+                .padding(top = if (firstSection) 0.dp else 9.dp, bottom = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = colors.primaryContainer,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = null,
-                            tint = colors.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colors.onSurface,
-                        // One heading per settings card: TalkBack can jump between cards instead of
-                        // swiping through every control of the page-long list.
-                        modifier = Modifier.semantics { heading() }
-                    )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant
-                    )
-                }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = GazetteType.section,
+                    color = colors.onBackground,
+                    modifier = Modifier.semantics { heading() }
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall.tabular(),
+                    color = extended.gazetteMeta
+                )
             }
-
-            Spacer(modifier = Modifier.height(14.dp))
+            Icon(icon, contentDescription = null, tint = colors.primary, modifier = Modifier.size(18.dp))
+        }
+        SettingsRowDivider()
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = inset).padding(top = 8.dp)) {
             content()
         }
     }
+}
+
+@Composable
+private fun SettingsRowDivider() {
+    HorizontalDivider(thickness = GazetteMetrics.hairline, color = ZoteroStudyTheme.extendedColors.hairlineDivider)
 }
 
 @Composable
@@ -3464,7 +3480,7 @@ private fun SettingsPaperTintTiles(
     onSelect: (PdfPaperTint) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val tileShape = MaterialTheme.shapes.medium
+    val tileShape = RoundedCornerShape(GazetteMetrics.chipRadius)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3545,9 +3561,8 @@ private fun SettingsSwitchRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .clip(MaterialTheme.shapes.medium)
             .clickable(enabled = enabled) { onCheckedChange(!checked) }
-            .padding(vertical = 4.dp),
+            .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -3572,7 +3587,15 @@ private fun SettingsSwitchRow(
             ),
             colors = SwitchDefaults.colors(
                 checkedThumbColor = colors.onPrimary,
-                checkedTrackColor = colors.primary
+                checkedTrackColor = colors.primary,
+                uncheckedTrackColor = colors.surfaceVariant,
+                uncheckedThumbColor = colors.onSurfaceVariant,
+                uncheckedBorderColor = colors.outline,
+                disabledCheckedTrackColor = colors.onSurfaceVariant,
+                disabledCheckedThumbColor = colors.background,
+                disabledUncheckedTrackColor = colors.surfaceVariant,
+                disabledUncheckedThumbColor = colors.onSurfaceVariant,
+                disabledUncheckedBorderColor = colors.outline
             )
         )
     }
@@ -3610,32 +3633,41 @@ private fun SettingsChoiceRow(
     onClick: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    val keyStyle = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+    val valueStyle = MaterialTheme.typography.labelLarge.tabular()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clip(MaterialTheme.shapes.medium)
+            .heightIn(min = GazetteMetrics.touch)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                color = colors.onSurface
+        BoxWithConstraints(Modifier.weight(1f)) {
+            val stack = securityPostureValueStacks(
+                availableWidthDp = maxWidth.value,
+                labelWidthDp = rememberedTextWidthDp(title, keyStyle),
+                valueWidthDp = rememberedTextWidthDp(subtitle, valueStyle)
             )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.onSurfaceVariant
-            )
+            if (stack) {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(title, style = keyStyle, color = colors.onBackground)
+                    Text(subtitle, style = valueStyle, color = colors.onSurfaceVariant)
+                }
+            } else {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, style = keyStyle, color = colors.onBackground)
+                    Spacer(Modifier.weight(1f))
+                    Text(subtitle, style = valueStyle, color = colors.onSurfaceVariant)
+                }
+            }
         }
         if (enabled) {
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = null,
-                tint = colors.onSurfaceVariant,
+                tint = colors.primary,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -3658,7 +3690,7 @@ private fun AppLanguageDialog(
         title = {
             Text(
                 text = stringResource(R.string.settings_language_title),
-                style = MaterialTheme.typography.titleMedium
+                style = GazetteType.confirmTitle
             )
         },
         text = {
@@ -3673,7 +3705,8 @@ private fun AppLanguageDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(1.dp))
+                            .background(if (language == selected) colors.onSurface else Color.Transparent)
                             .selectable(
                                 selected = language == selected,
                                 role = Role.RadioButton,
@@ -3684,13 +3717,17 @@ private fun AppLanguageDialog(
                     ) {
                         RadioButton(
                             selected = language == selected,
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = colors.background,
+                                unselectedColor = colors.onSurfaceVariant
+                            ),
                             onClick = null
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = stringResource(appLanguageLabelRes(language)),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurface
+                            color = if (language == selected) colors.background else colors.onSurface
                         )
                     }
                 }
@@ -3756,7 +3793,7 @@ private fun ThemeModeDialog(
         title = {
             Text(
                 text = stringResource(R.string.settings_theme_title),
-                style = MaterialTheme.typography.titleMedium
+                style = GazetteType.confirmTitle
             )
         },
         text = {
@@ -3771,7 +3808,8 @@ private fun ThemeModeDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(1.dp))
+                            .background(if (mode == selected) colors.onSurface else Color.Transparent)
                             .selectable(
                                 selected = mode == selected,
                                 role = Role.RadioButton,
@@ -3782,13 +3820,17 @@ private fun ThemeModeDialog(
                     ) {
                         RadioButton(
                             selected = mode == selected,
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = colors.background,
+                                unselectedColor = colors.onSurfaceVariant
+                            ),
                             onClick = null
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = stringResource(SettingsThemeSelection.labelRes(mode)),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurface
+                            color = if (mode == selected) colors.background else colors.onSurface
                         )
                     }
                 }
@@ -3811,7 +3853,7 @@ private fun StatusPillBadge(
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        shape = CircleShape,
+        shape = RoundedCornerShape(GazetteMetrics.chipRadius),
         color = bgColor
     ) {
         Row(
@@ -3834,6 +3876,7 @@ private fun StatusPillBadge(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CrashDiagnosticsCard(
     reportText: String,
@@ -3846,7 +3889,7 @@ private fun CrashDiagnosticsCard(
     val extended = ZoteroStudyTheme.extendedColors
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RectangleShape,
         color = extended.warningBg,
         border = BorderStroke(1.dp, extended.warningBorder),
         modifier = Modifier.fillMaxWidth()
@@ -3863,8 +3906,8 @@ private fun CrashDiagnosticsCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Surface(
-                    shape = RoundedCornerShape(9.dp),
-                    color = colors.surface.copy(alpha = 0.8f),
+                    shape = RectangleShape,
+                    color = colors.surface,
                     modifier = Modifier.size(34.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -3879,7 +3922,8 @@ private fun CrashDiagnosticsCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = stringResource(R.string.settings_crash_title),
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        style = GazetteType.section,
+                        modifier = Modifier.semantics { heading() },
                         color = extended.warningText
                     )
                     Text(
@@ -3890,14 +3934,14 @@ private fun CrashDiagnosticsCard(
                 }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 OutlinedButton(
                     onClick = onToggleExpand,
-                    shape = RoundedCornerShape(9.dp),
+                    shape = RoundedCornerShape(1.dp),
                     border = BorderStroke(1.dp, extended.warningBorder),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 ) {
@@ -3921,11 +3965,8 @@ private fun CrashDiagnosticsCard(
 
                 Button(
                     onClick = onCopyReport,
-                    shape = RoundedCornerShape(9.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.primary,
-                        contentColor = colors.onPrimary
-                    ),
+                    shape = RoundedCornerShape(1.dp),
+                    colors = settingsActionColors(),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Icon(
@@ -3940,8 +3981,6 @@ private fun CrashDiagnosticsCard(
                     )
                 }
 
-                Spacer(modifier = Modifier.weight(1f))
-
                 TextButton(onClick = onClearReport) {
                     Text(
                         text = stringResource(R.string.settings_crash_clear),
@@ -3953,9 +3992,9 @@ private fun CrashDiagnosticsCard(
 
             androidx.compose.animation.AnimatedVisibility(visible = expanded) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RectangleShape,
                     color = colors.surface,
-                    border = BorderStroke(1.dp, extended.hairlineDivider),
+                    border = BorderStroke(1.dp, extended.inputBorder),
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 240.dp)
@@ -3989,7 +4028,7 @@ private fun SecurityNoticeBadge(
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        shape = MaterialTheme.shapes.medium,
+        shape = RectangleShape,
         color = colors.surfaceContainerLow,
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -4199,11 +4238,28 @@ private fun SecurityPostureRow(
 }
 
 @Composable
+private fun settingsActionColors(destructive: Boolean = false) = with(MaterialTheme.colorScheme) {
+    ButtonDefaults.buttonColors(
+        containerColor = if (destructive) error else onSurface,
+        contentColor = if (destructive) onError else background,
+        disabledContainerColor = surfaceVariant,
+        disabledContentColor = onSurfaceVariant
+    )
+}
+
+@Composable
 private fun editorialTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedBorderColor = MaterialTheme.colorScheme.primary,
     unfocusedBorderColor = ZoteroStudyTheme.extendedColors.inputBorder,
+    unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    focusedLabelColor = MaterialTheme.colorScheme.primary,
     focusedContainerColor = MaterialTheme.colorScheme.surface,
-    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+    disabledBorderColor = ZoteroStudyTheme.extendedColors.inputBorder,
+    disabledLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    disabledTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    disabledPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant
 )
 
 /**
@@ -4241,6 +4297,7 @@ private fun ConfigBackupCard(
     SettingsCard(
         icon = Icons.Rounded.Save,
         title = stringResource(R.string.settings_backup_card_title),
+        measuredForm = true,
         subtitle = stringResource(R.string.settings_backup_card_subtitle)
     ) {
         Text(
@@ -4561,7 +4618,7 @@ private fun ConfigBackupDialogHost(
                     } else {
                         stringResource(R.string.settings_backup_import_dialog_title)
                     },
-                    style = MaterialTheme.typography.titleMedium
+                    style = GazetteType.confirmTitle
                 )
             },
             text = {
@@ -4607,7 +4664,7 @@ private fun ConfigBackupDialogHost(
                             imeAction = if (isExport) ImeAction.Next else ImeAction.Done
                         ),
                         singleLine = true,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(GazetteMetrics.inputRadius),
                         colors = editorialTextFieldColors(),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -4641,7 +4698,7 @@ private fun ConfigBackupDialogHost(
                                 imeAction = ImeAction.Done
                             ),
                             singleLine = true,
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(GazetteMetrics.inputRadius),
                             colors = editorialTextFieldColors(),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -4782,7 +4839,8 @@ private fun ConfigBackupDialogHost(
                     enabled = !working &&
                         passphrase.length >= minPassphraseLength &&
                         (!isExport || passphrase == confirmPassphrase),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary)
+                    shape = RoundedCornerShape(1.dp),
+                    colors = settingsActionColors()
                 ) {
                     Text(
                         if (isExport) {
@@ -4851,10 +4909,12 @@ private fun BackupActionButton(
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(1.dp),
         colors = ButtonDefaults.filledTonalButtonColors(
-            containerColor = colors.primaryContainer,
-            contentColor = colors.onPrimaryContainer
+            containerColor = colors.onSurface,
+            contentColor = colors.background,
+            disabledContainerColor = colors.surfaceVariant,
+            disabledContentColor = colors.onSurfaceVariant
         ),
         contentPadding = PaddingValues(
             horizontal = BACKUP_ACTION_HORIZONTAL_PADDING_DP.dp,
@@ -4894,7 +4954,7 @@ private fun ZoteroAccountSwitchDialog(
     val colors = MaterialTheme.colorScheme
     AlertDialog(
         onDismissRequest = onCancel,
-        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        title = { Text(title, style = GazetteType.confirmTitle) },
         text = {
             // The disclosure is long; at 200% font it must scroll instead of clipping the buttons.
             Box(
@@ -4913,10 +4973,8 @@ private fun ZoteroAccountSwitchDialog(
             Button(
                 onClick = onConfirm,
                 enabled = enabled,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.error,
-                    contentColor = colors.onError
-                )
+                shape = RoundedCornerShape(1.dp),
+                colors = settingsActionColors(destructive = true)
             ) {
                 Text(confirmLabel)
             }

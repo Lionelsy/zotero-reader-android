@@ -150,6 +150,12 @@ class NoteDocumentPaletteOutputTest {
             expected.quoteBackground,
             declaration(css, "blockquote", "background-color")
         )
+        assertEquals(label, "normal", declaration(css, "h1, h2, h3, h4", "letter-spacing"))
+        assertEquals(label, "700", declaration(css, "h1, h2, h3, h4", "font-weight"))
+        assertEquals(label, "8px 1em", declaration(css, "blockquote", "padding"))
+        assertEquals(label, "0", declaration(css, "blockquote", "border-radius"))
+        assertEquals(label, "0", declaration(css, "pre", "border-radius"))
+        assertEquals(label, "2px", declaration(css, "code", "border-radius"))
         assertEquals(label, expected.textSecondary, declaration(css, "blockquote", "color"))
         assertEquals(label, expected.codeBackground, declaration(css, "code", "background-color"))
         assertEquals(label, "1px solid ${expected.border}", declaration(css, "code", "border"))

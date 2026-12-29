@@ -130,6 +130,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -186,7 +187,12 @@ import io.github.lionelsy.zoteroreader.ui.detail.resolveSafeNoteHtml
 import io.github.lionelsy.zoteroreader.ui.horizontalSafeDrawingPadding
 import io.github.lionelsy.zoteroreader.ui.rememberAppStrings
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
+import io.github.lionelsy.zoteroreader.ui.theme.DarkStudyExtendedColors
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMastheadRule
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
+import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.LightPdfReaderPalette
+import io.github.lionelsy.zoteroreader.ui.theme.LightStudyExtendedColors
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
@@ -623,7 +629,9 @@ fun PdfViewerScreen(
     /** Last light paper remembered for the night toggle; null falls back to the theme default. */
     lastLightPaperTint: PdfPaperTint? = null,
     sessionGeneration: Long = 0L,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** Includes the status bar, the optional second row and the printed rule. */
+    onTopBarHeightChanged: (Dp) -> Unit = {}
 ) {
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -1564,7 +1572,9 @@ fun PdfViewerScreen(
                     .align(Alignment.TopCenter)
                     .onSizeChanged { size ->
                         if (size.height > 0) {
-                            measuredTopBarHeight = with(density) { size.height.toDp() }
+                            val height = with(density) { size.height.toDp() }
+                            measuredTopBarHeight = height
+                            onTopBarHeightChanged(height)
                         }
                     }
             ) {
@@ -2332,6 +2342,11 @@ private fun PdfPageSheet(
     }
 }
 
+// The reader can be dark even when the app is light. Use the chrome flag for the rules too.
+private fun readerRule(darkChrome: Boolean): Color =
+    if (darkChrome) DarkStudyExtendedColors.gazetteRule else LightStudyExtendedColors.gazetteRule
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PdfTopOverlayBar(
     paperTitle: String,
@@ -2379,7 +2394,6 @@ internal fun PdfTopOverlayBar(
     // dark-themed app the chrome is dark whatever the paper, and the button has to say whether
     // the night paper itself is showing.
     val nightPage = paperTint.isNight
-    val glassSurface = palette.glassSurface
     val menuContainerColor = palette.menuContainer
     val contentColor = palette.textPrimary
     val mutedColor = palette.chromeSecondaryText
@@ -2400,9 +2414,11 @@ internal fun PdfTopOverlayBar(
     )
 
     Surface(
-        color = glassSurface,
+        color = palette.glassSurface,
         contentColor = contentColor,
-        shadowElevation = 2.dp,
+        shape = RectangleShape,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -2481,10 +2497,7 @@ internal fun PdfTopOverlayBar(
                             text = paperTitle.ifBlank {
                                 currentAttachment.filename.ifBlank { defaultDocumentTitle }
                             },
-                            style = MaterialTheme.typography.titleSmall.copy(
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = (-0.1).sp
-                            ),
+                            style = GazetteType.section,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             color = contentColor
@@ -2497,10 +2510,10 @@ internal fun PdfTopOverlayBar(
                                     append(currentAttachment.filename)
                                 }
                             },
-                            style = MaterialTheme.typography.labelSmall,
+                            style = GazetteType.metadata,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            color = mutedColor
+                            color = if (isCurrentBilingual) palette.bilingualAccent else mutedColor
                         )
                     }
 
@@ -2585,6 +2598,10 @@ internal fun PdfTopOverlayBar(
                         DropdownMenu(
                             expanded = overflowExpanded,
                             onDismissRequest = { overflowExpanded = false },
+                            shape = RoundedCornerShape(GazetteMetrics.chipRadius),
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
+                            border = BorderStroke(1.dp, borderColor),
                             containerColor = menuContainerColor
                         ) {
                             // Low-frequency controls move here when the PDF pane is too narrow
@@ -2754,17 +2771,20 @@ internal fun PdfTopOverlayBar(
                                                 val pairLabel = entry.pairSideLabel(strings)
                                                 val status = entry.statusLabel(strings)
                                                 if (pairLabel != null || status != null) {
-                                                    Row(
+                                                    FlowRow(
                                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                        verticalAlignment = Alignment.CenterVertically
+                                                        verticalArrangement = Arrangement.spacedBy(2.dp)
                                                     ) {
                                                         if (pairLabel != null) {
                                                             Text(
                                                                 text = pairLabel,
                                                                 style = MaterialTheme.typography.labelSmall
                                                                     .copy(fontWeight = FontWeight.SemiBold),
-                                                                color = accentColor,
-                                                                maxLines = 1
+                                                                color = if (entry.isBilingual) {
+                                                                    palette.bilingualAccent
+                                                                } else {
+                                                                    accentColor
+                                                                }
                                                             )
                                                         }
                                                         if (status != null) {
@@ -2774,8 +2794,7 @@ internal fun PdfTopOverlayBar(
                                                                 color = resolvePdfPickerStatusTextColor(
                                                                     palette = palette,
                                                                     isFailed = entry.isFailed
-                                                                ),
-                                                                maxLines = 1
+                                                                )
                                                             )
                                                         }
                                                     }
@@ -2789,7 +2808,12 @@ internal fun PdfTopOverlayBar(
                                                 } else {
                                                     Icons.Rounded.PictureAsPdf
                                                 },
-                                                contentDescription = null
+                                                contentDescription = null,
+                                                tint = when {
+                                                    entry.isFailed -> palette.menuErrorText
+                                                    entry.isBilingual -> palette.bilingualAccent
+                                                    else -> mutedColor
+                                                }
                                             )
                                         },
                                         trailingIcon = when {
@@ -2835,7 +2859,7 @@ internal fun PdfTopOverlayBar(
                                 PaperTintMenuSection(
                                     paperTint = paperTint,
                                     textColor = contentColor,
-                                    mutedColor = mutedColor,
+                                    outlineColor = palette.border,
                                     accentColor = accentColor,
                                     onSelect = onPaperTintChange
                                 )
@@ -2908,7 +2932,7 @@ internal fun PdfTopOverlayBar(
                     }
                 }
 
-                HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+                GazetteMastheadRule(color = readerRule(nightInvert))
             }
         }
     }
@@ -2962,14 +2986,9 @@ private fun BilingualCapsuleSwitcher(
     val palette = resolvePdfReaderPalette(nightInvert)
     val trackColor = palette.capsuleTrack
     val inactiveTextColor = palette.capsuleInactiveText
-    // Match global semantic encoding: Academic Navy for Original PDF, Bilingual Amber for BabelDOC Dual.
-    val originalActiveBg = palette.accent
-    val originalActiveFg = palette.onAccent
-    val bilingualActiveBg = palette.bilingualAccent
-    val bilingualActiveFg = palette.onBilingualAccent
-
+    // Ink on the selected segment. The edition label and picker carry translation gold.
     Surface(
-        shape = CircleShape,
+        shape = RoundedCornerShape(GazetteMetrics.chipRadius),
         color = trackColor,
         border = BorderStroke(
             PdfTopBarCapsuleBorder,
@@ -2984,8 +3003,8 @@ private fun BilingualCapsuleSwitcher(
                 label = "PDF",
                 selected = !isBilingualSelected,
                 isLoading = isLoadingOriginal,
-                activeBg = originalActiveBg,
-                activeTextColor = originalActiveFg,
+                activeBg = palette.textPrimary,
+                activeTextColor = palette.glassSurface,
                 inactiveTextColor = inactiveTextColor,
                 onClick = onSelectOriginal
             )
@@ -2993,8 +3012,8 @@ private fun BilingualCapsuleSwitcher(
                 label = stringResource(R.string.reader_pdf_viewer_bilingual_capsule),
                 selected = isBilingualSelected,
                 isLoading = isLoadingBilingual,
-                activeBg = bilingualActiveBg,
-                activeTextColor = bilingualActiveFg,
+                activeBg = palette.textPrimary,
+                activeTextColor = palette.glassSurface,
                 inactiveTextColor = inactiveTextColor,
                 onClick = onSelectBilingual
             )
@@ -3012,23 +3031,19 @@ internal fun CapsuleSegment(
     inactiveTextColor: Color,
     onClick: () -> Unit
 ) {
-    val containerBg = when {
-        selected -> activeBg
-        isLoading -> activeBg.copy(alpha = 0.22f)
-        else -> LightPdfReaderPalette.transparent
-    }
+    val containerBg = if (selected) activeBg else LightPdfReaderPalette.transparent
     val fgColor = when {
         selected -> activeTextColor
         isLoading -> activeBg
         else -> inactiveTextColor
     }
     Surface(
-        shape = CircleShape,
+        shape = RoundedCornerShape(1.dp),
         color = containerBg,
         modifier = Modifier
             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
             .widthIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-            .clip(CircleShape)
+            .clip(RoundedCornerShape(1.dp))
             // selectable() exposes both the tap action and the current selection to TalkBack;
             // a plain clickable() segment announced only its label and hid which side was active.
             .selectable(
@@ -3056,8 +3071,7 @@ internal fun CapsuleSegment(
             }
             Text(
                 text = label,
-                fontSize = PdfTopBarLabelFontSize,
-                fontWeight = if (selected || isLoading) FontWeight.SemiBold else FontWeight.Medium,
+                style = pdfTopBarMeasureLabelStyle(LocalTextStyle.current),
                 color = fgColor
             )
         }
@@ -3075,24 +3089,20 @@ internal fun ToolbarModeToggleButton(
     onClick: () -> Unit
 ) {
     val palette = resolvePdfReaderPalette(nightInvert)
-    val bg = when {
-        active && nightInvert -> accentColor.copy(alpha = 0.22f)
-        active && !nightInvert -> accentColor.copy(alpha = 0.14f)
-        else -> palette.transparent
-    }
+    val bg = if (active) palette.capsuleTrack else palette.transparent
     val fg = when {
         active -> accentColor
         else -> palette.toolbarToggleForeground
     }
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(GazetteMetrics.chipRadius),
         color = bg,
-        border = if (active) BorderStroke(0.8.dp, accentColor.copy(alpha = 0.55f)) else null,
+        border = if (active) BorderStroke(1.dp, accentColor) else null,
         modifier = Modifier
             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
             .widthIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(GazetteMetrics.chipRadius))
             // The toggle stays a button, but now reports "selected" so the active split mode is
             // announced instead of being conveyed only by the tinted background.
             .selectable(selected = active, role = Role.Button, onClick = onClick)
@@ -3118,8 +3128,7 @@ internal fun ToolbarModeToggleButton(
             if (label != null) {
                 Text(
                     text = label,
-                    fontSize = PdfTopBarLabelFontSize,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    style = pdfTopBarMeasureLabelStyle(LocalTextStyle.current),
                     color = fg
                 )
             }
@@ -3127,6 +3136,7 @@ internal fun ToolbarModeToggleButton(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PdfBottomScrubberBar(
     currentPageIndex: Int,
@@ -3183,7 +3193,6 @@ private fun PdfBottomScrubberBar(
     }
 
     val palette = resolvePdfReaderPalette(nightInvert)
-    val glassBg = palette.glassSurface
     // The chip is an icon-less "125% · 重置" label; without an explicit action label TalkBack
     // reads only the percentage and never says that activating it resets the zoom.
     val strings = rememberAppStrings()
@@ -3195,44 +3204,38 @@ private fun PdfBottomScrubberBar(
     val onAccentColor = palette.onAccent
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Floating live page preview badge while dragging the scrubber.
+        // Live folio preview above the permanent navigation controls.
         AnimatedVisibility(
             visible = isScrubbing,
             enter = fadeIn(),
             exit = fadeOut()
         ) {
             Surface(
-                shape = CircleShape,
+                shape = RoundedCornerShape(GazetteMetrics.chipRadius),
                 color = accentColor,
                 contentColor = onAccentColor,
-                shadowElevation = 4.dp,
                 modifier = Modifier.padding(bottom = 8.dp)
             ) {
                 Text(
                     text = pageLabel,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    style = GazetteType.count.copy(fontSize = 13.sp),
+                    modifier = Modifier.padding(horizontal = GazetteMetrics.margin, vertical = 6.dp)
                 )
             }
         }
 
         Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = glassBg,
-            shadowElevation = 3.dp,
+            shape = RectangleShape,
+            color = palette.glassSurface,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                modifier = Modifier.navigationBarsPadding().padding(horizontal = GazetteMetrics.margin)
             ) {
+                HorizontalDivider(thickness = GazetteMetrics.sectionRule, color = readerRule(nightInvert))
                 val canGoPrevious = nav.canGoPrevious
                 val canGoNext = nav.canGoNext
                 val previousPageLabel = if (isTwoPageSpread) {
@@ -3261,68 +3264,68 @@ private fun PdfBottomScrubberBar(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
                             contentDescription = previousPageLabel,
-                            tint = if (canGoPrevious) textColor else mutedColor.copy(alpha = 0.45f)
+                            tint = if (canGoPrevious) textColor else mutedColor
                         )
                     }
 
-                    Text(
-                        text = pageLabel,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = textColor,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    if (scale > ZOOM_ACTIVE_EPSILON) {
-                        Surface(
-                            shape = CircleShape,
-                            color = accentColor.copy(alpha = 0.16f),
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable(
-                                    role = Role.Button,
-                                    onClickLabel = resetZoomLabel,
-                                    onClick = onResetZoom
-                                )
-                                .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = strings.format(
-                                        R.string.reader_pdf_viewer_zoom_percent_reset,
-                                        (scale * 100).roundToInt()
-                                    ),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = accentColor,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    } else {
-                        val progressPct = if (pageCount <= 1) {
-                            100
-                        } else {
-                            ((displayPageIndex.toFloat() / (pageCount - 1).toFloat()) * 100f)
-                                .roundToInt()
-                                .coerceIn(0, 100)
-                        }
+                    // Measure the centre independently of the two 48dp navigation buttons.
+                    // A long page range and zoom reset can wrap without displacing either action.
+                    FlowRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         Text(
-                            text = "$progressPct%",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            color = mutedColor
+                            text = pageLabel,
+                            style = GazetteType.count.copy(fontSize = 13.sp),
+                            color = textColor,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.align(Alignment.CenterVertically)
                         )
+                        if (scale > ZOOM_ACTIVE_EPSILON) {
+                            Surface(
+                                shape = RoundedCornerShape(GazetteMetrics.chipRadius),
+                                color = palette.capsuleTrack,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(GazetteMetrics.chipRadius))
+                                    .clickable(
+                                        role = Role.Button,
+                                        onClickLabel = resetZoomLabel,
+                                        onClick = onResetZoom
+                                    )
+                                    .widthIn(min = GazetteMetrics.touch)
+                                    .heightIn(min = GazetteMetrics.touch)
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = strings.format(
+                                            R.string.reader_pdf_viewer_zoom_percent_reset,
+                                            (scale * 100).roundToInt()
+                                        ),
+                                        style = GazetteType.folio,
+                                        color = accentColor,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        } else {
+                            val progressPct = if (pageCount <= 1) {
+                                100
+                            } else {
+                                ((displayPageIndex.toFloat() / (pageCount - 1).toFloat()) * 100f)
+                                    .roundToInt()
+                                    .coerceIn(0, 100)
+                            }
+                            Text(
+                                text = "$progressPct%",
+                                style = GazetteType.count,
+                                color = mutedColor,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
+                        }
                     }
 
                     IconButton(
@@ -3333,7 +3336,7 @@ private fun PdfBottomScrubberBar(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = nextPageLabel,
-                            tint = if (canGoNext) textColor else mutedColor.copy(alpha = 0.45f)
+                            tint = if (canGoNext) textColor else mutedColor
                         )
                     }
                 }
@@ -3462,14 +3465,14 @@ private fun PdfLoadingOverlay(
             Spacer(modifier = Modifier.height(14.dp))
             Text(
                 text = stringResource(R.string.reader_pdf_viewer_opening),
-                style = MaterialTheme.typography.titleSmall,
+                style = GazetteType.section,
                 color = textColor
             )
             if (filename.isNotBlank()) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = filename,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = GazetteType.metadata,
                     color = mutedColor,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -3494,7 +3497,6 @@ internal fun PdfErrorOverlay(
     val titleColor = palette.textPrimary
     val detailColor = palette.errorCardDetailText
     val accentColor = palette.accent
-    val onAccentColor = palette.onAccent
     val borderColor = palette.errorCardBorder
     val secondaryActions = secondaryErrorActions(presentation)
 
@@ -3505,10 +3507,9 @@ internal fun PdfErrorOverlay(
         contentAlignment = Alignment.Center
     ) {
         Surface(
-            shape = RoundedCornerShape(22.dp),
+            shape = RectangleShape,
             color = cardBg,
             border = BorderStroke(1.dp, borderColor),
-            shadowElevation = 4.dp,
             modifier = Modifier.fillMaxWidth(0.92f)
         ) {
             Column(
@@ -3523,13 +3524,13 @@ internal fun PdfErrorOverlay(
                 Icon(
                     imageVector = Icons.Rounded.ErrorOutline,
                     contentDescription = null,
-                    tint = accentColor,
+                    tint = palette.menuErrorText,
                     modifier = Modifier.size(40.dp)
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
                     text = presentation.title,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    style = GazetteType.confirmTitle,
                     color = titleColor,
                     textAlign = TextAlign.Center
                 )
@@ -3552,9 +3553,11 @@ internal fun PdfErrorOverlay(
                     when (presentation.primaryAction) {
                         PdfErrorPrimaryAction.REDOWNLOAD -> Button(
                             onClick = onRedownload,
+                            shape = RoundedCornerShape(1.dp),
+                            modifier = Modifier.heightIn(min = GazetteMetrics.touch),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = accentColor,
-                                contentColor = onAccentColor
+                                containerColor = palette.textPrimary,
+                                contentColor = palette.glassSurface
                             )
                         ) {
                             Icon(
@@ -3568,9 +3571,11 @@ internal fun PdfErrorOverlay(
 
                         PdfErrorPrimaryAction.RETRY_OPEN -> Button(
                             onClick = onRetryOpen,
+                            shape = RoundedCornerShape(1.dp),
+                            modifier = Modifier.heightIn(min = GazetteMetrics.touch),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = accentColor,
-                                contentColor = onAccentColor
+                                containerColor = palette.textPrimary,
+                                contentColor = palette.glassSurface
                             )
                         ) {
                             Icon(
@@ -3584,9 +3589,11 @@ internal fun PdfErrorOverlay(
 
                         PdfErrorPrimaryAction.OPEN_EXTERNAL -> Button(
                             onClick = onOpenExternal,
+                            shape = RoundedCornerShape(1.dp),
+                            modifier = Modifier.heightIn(min = GazetteMetrics.touch),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = accentColor,
-                                contentColor = onAccentColor
+                                containerColor = palette.textPrimary,
+                                contentColor = palette.glassSurface
                             )
                         ) {
                             Icon(
@@ -3613,6 +3620,8 @@ internal fun PdfErrorOverlay(
                             secondaryActions.forEach { action ->
                                 when (action) {
                                     PdfErrorSecondaryAction.RETRY_OPEN -> TextButton(
+                                        modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                                        shape = RoundedCornerShape(1.dp),
                                         onClick = onRetryOpen
                                     ) {
                                         Text(
@@ -3622,6 +3631,8 @@ internal fun PdfErrorOverlay(
                                     }
 
                                     PdfErrorSecondaryAction.REDOWNLOAD -> TextButton(
+                                        modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                                        shape = RoundedCornerShape(1.dp),
                                         onClick = onRedownload
                                     ) {
                                         Text(
@@ -3631,6 +3642,8 @@ internal fun PdfErrorOverlay(
                                     }
 
                                     PdfErrorSecondaryAction.OPEN_EXTERNAL -> TextButton(
+                                        modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                                        shape = RoundedCornerShape(1.dp),
                                         onClick = onOpenExternal
                                     ) {
                                         Text(
@@ -3652,6 +3665,7 @@ internal fun PdfErrorOverlay(
  * Built-in safe read-only split-screen study panel displaying Zotero book-grade HTML notes
  * via [NoteWebView] (zero JavaScript, zero external network subresources) and PDF annotations.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DefaultSplitStudyNotesPane(
     notes: List<NoteSummaryRow>,
@@ -3741,7 +3755,7 @@ private fun DefaultSplitStudyNotesPane(
             Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = stringResource(R.string.reader_pdf_viewer_split_title),
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                style = GazetteType.section,
                 color = titleColor,
                 modifier = Modifier.weight(1f)
             )
@@ -3755,12 +3769,13 @@ private fun DefaultSplitStudyNotesPane(
             }
         }
 
-        // Segmented tabs: Notes / Highlights
-        Row(
+        // Keep both actions reachable when a translated label grows beyond half the pane.
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = GazetteMetrics.margin, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             SplitPaneTabChip(
                 label = stringResource(
@@ -3785,8 +3800,8 @@ private fun DefaultSplitStudyNotesPane(
         }
 
         HorizontalDivider(
-            thickness = 0.5.dp,
-            color = borderColor,
+            thickness = GazetteMetrics.sectionRule,
+            color = readerRule(nightInvert),
             modifier = Modifier.padding(top = 8.dp)
         )
 
@@ -3847,7 +3862,7 @@ private fun DefaultSplitStudyNotesPane(
                             )
                         }
                     }
-                    HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+                    HorizontalDivider(thickness = GazetteMetrics.hairline, color = borderColor)
                 }
 
                 // Compact note meta strip (title + last modified) above the on-demand body.
@@ -3874,7 +3889,7 @@ private fun DefaultSplitStudyNotesPane(
                         if (noteTitle.isNotBlank()) {
                             Text(
                                 text = noteTitle,
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                style = GazetteType.paperTitle,
                                 color = titleColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -3888,13 +3903,16 @@ private fun DefaultSplitStudyNotesPane(
                                     note.dateModified,
                                     strings = rememberAppStrings()
                                 ),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
+                                style = GazetteType.folio,
                                 color = mutedColor
                             )
                         }
                         if (bodyForSelected != null) {
-                            TextButton(onClick = { bodyController.collapse() }) {
+                            TextButton(
+                                onClick = { bodyController.collapse() },
+                                shape = RoundedCornerShape(1.dp),
+                                modifier = Modifier.heightIn(min = GazetteMetrics.touch)
+                            ) {
                                 Text(
                                     text = stringResource(R.string.reader_pdf_viewer_collapse_body),
                                     style = MaterialTheme.typography.labelSmall,
@@ -3903,7 +3921,7 @@ private fun DefaultSplitStudyNotesPane(
                             }
                         }
                     }
-                    HorizontalDivider(thickness = 0.5.dp, color = borderColor)
+                    HorizontalDivider(thickness = GazetteMetrics.hairline, color = borderColor)
                 }
 
                 when {
@@ -3954,13 +3972,15 @@ private fun DefaultSplitStudyNotesPane(
                             Text(
                                 text = stringResource(R.string.reader_pdf_viewer_note_load_failed),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = mutedColor,
+                                color = palette.menuErrorText,
                                 textAlign = TextAlign.Center
                             )
                             Spacer(modifier = Modifier.height(8.dp))
-                            TextButton(onClick = {
-                                paneScope.launch { bodyController.expand(note.key) }
-                            }) {
+                            TextButton(
+                                modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                                shape = RoundedCornerShape(1.dp),
+                                onClick = { paneScope.launch { bodyController.expand(note.key) } }
+                            ) {
                                 Text(
                                     stringResource(R.string.reader_pdf_viewer_note_retry),
                                     color = accentColor
@@ -3974,7 +3994,8 @@ private fun DefaultSplitStudyNotesPane(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = GazetteMetrics.margin, vertical = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             if (previewSnippet.isNotEmpty()) {
@@ -3988,7 +4009,12 @@ private fun DefaultSplitStudyNotesPane(
                             }
                             Button(
                                 onClick = { paneScope.launch { bodyController.expand(note.key) } },
-                                colors = ButtonDefaults.buttonColors(containerColor = accentColor)
+                                modifier = Modifier.heightIn(min = GazetteMetrics.touch),
+                                shape = RoundedCornerShape(1.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.textPrimary,
+                                    contentColor = palette.glassSurface
+                                )
                             ) {
                                 Text(stringResource(R.string.reader_pdf_viewer_expand_body))
                             }
@@ -4010,7 +4036,7 @@ private fun DefaultSplitStudyNotesPane(
                 )
             } else {
                 LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
+                    contentPadding = PaddingValues(GazetteMetrics.margin),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
@@ -4054,12 +4080,12 @@ private fun DefaultSplitStudyNotesPane(
                             annotation.parentAttachmentKey.isNotBlank() &&
                             ownerAttachment == null
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RectangleShape,
                             color = cardBg,
-                            border = BorderStroke(0.7.dp, borderColor),
+                            border = BorderStroke(1.dp, borderColor),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .heightIn(min = GazetteMetrics.touch)
                                 .clickable(enabled = hasJumpableTarget) {
                                     when (val action = tapAction) {
                                         is AnnotationTapAction.JumpToPage ->
@@ -4084,16 +4110,17 @@ private fun DefaultSplitStudyNotesPane(
                                     }
                                     .padding(start = 15.5.dp, end = 12.dp, top = 12.dp, bottom = 12.dp)
                             ) {
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Icon(
                                             imageVector = Icons.Rounded.FormatQuote,
                                             contentDescription = null,
-                                            tint = highlightColor,
+                                            // The rail preserves the author's original tint. Use ink for the glyph.
+                                            tint = mutedColor,
                                             modifier = Modifier.size(14.dp)
                                         )
                                         Spacer(modifier = Modifier.width(4.dp))
@@ -4118,9 +4145,7 @@ private fun DefaultSplitStudyNotesPane(
                                     if (pageText.isNotEmpty()) {
                                         Text(
                                             text = pageText,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
+                                            style = GazetteType.folio,
                                             color = if (hasJumpableTarget) accentColor else mutedColor
                                         )
                                     }
@@ -4130,20 +4155,17 @@ private fun DefaultSplitStudyNotesPane(
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
                                         text = stringResource(R.string.reader_pdf_viewer_annotation_pdf_unavailable),
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = mutedColor,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.menuErrorText
                                     )
-                                } else if (showOwnerLabel && ownerLabel != null) {
+                                } else if (showOwnerLabel) {
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
                                         text = stringResource(
                                             R.string.reader_pdf_viewer_annotation_owner,
                                             ownerLabel
                                         ),
-                                        fontSize = 10.sp,
+                                        style = MaterialTheme.typography.labelSmall,
                                         color = mutedColor,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -4193,21 +4215,16 @@ internal fun SplitPaneTabChip(
     onClick: () -> Unit
 ) {
     val palette = resolvePdfReaderPalette(nightInvert)
-    val bg = when {
-        selected -> accentColor.copy(alpha = if (nightInvert) 0.24f else 0.14f)
-        else -> palette.splitTabInactiveBackground
-    }
-    val fg = when {
-        selected -> accentColor
-        else -> palette.splitTabInactiveForeground
-    }
+    val bg = if (selected) palette.textPrimary else palette.splitTabInactiveBackground
+    val fg = if (selected) palette.glassSurface else palette.splitTabInactiveForeground
     Surface(
-        shape = CircleShape,
+        shape = RoundedCornerShape(GazetteMetrics.chipRadius),
+        border = BorderStroke(1.dp, if (selected) accentColor else palette.border),
         color = bg,
         modifier = Modifier
             .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
             .widthIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp)
-            .clip(CircleShape)
+            .clip(RoundedCornerShape(GazetteMetrics.chipRadius))
             // Notes/Annotations tabs and the note chips inside the split pane must announce which
             // tab or note is currently selected, and keep a >=48dp layout target.
             .selectable(selected = selected, role = Role.Tab, onClick = onClick)
@@ -4244,13 +4261,13 @@ private fun SplitPaneEmptyState(
             Icon(
                 imageVector = Icons.Rounded.Description,
                 contentDescription = null,
-                tint = mutedColor.copy(alpha = 0.55f),
+                tint = mutedColor,
                 modifier = Modifier.size(32.dp)
             )
             Spacer(modifier = Modifier.height(10.dp))
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleSmall,
+                style = GazetteType.section,
                 color = mutedColor,
                 textAlign = TextAlign.Center
             )
@@ -4258,7 +4275,7 @@ private fun SplitPaneEmptyState(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = mutedColor.copy(alpha = 0.8f),
+                color = mutedColor,
                 textAlign = TextAlign.Center,
                 lineHeight = 18.sp
             )
@@ -4354,18 +4371,19 @@ private fun PdfKeepScreenOnEffect(enabled: Boolean) {
 private fun PaperTintMenuSection(
     paperTint: PdfPaperTint,
     textColor: Color,
-    mutedColor: Color,
+    outlineColor: Color,
     accentColor: Color,
     onSelect: (PdfPaperTint) -> Unit
 ) {
     Column(
-        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+        // Four 48dp targets, three 8dp gaps and two 12dp edges.
+        modifier = Modifier.widthIn(min = 240.dp).padding(horizontal = 12.dp, vertical = 4.dp)
     ) {
         Text(
             text = stringResource(R.string.reader_pdf_viewer_paper_tint),
-            style = MaterialTheme.typography.labelSmall,
-            color = mutedColor,
-            modifier = Modifier.padding(start = 16.dp, bottom = 4.dp)
+            style = GazetteType.paperTitle,
+            color = textColor,
+            modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
         )
         // The four swatches share the menu's width equally (the menu is at most 280dp wide), so
         // the row never overflows on a narrow pane or under a large font scale.
@@ -4383,7 +4401,7 @@ private fun PaperTintMenuSection(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = PdfReaderAccessibility.MIN_TOUCH_TARGET_DP.dp + 16.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(GazetteMetrics.chipRadius))
                         .selectable(
                             selected = selected,
                             role = Role.RadioButton,
@@ -4398,7 +4416,7 @@ private fun PaperTintMenuSection(
                         color = Color(tint.pageSheetSurfaceArgb),
                         border = BorderStroke(
                             width = if (selected) 2.dp else 1.dp,
-                            color = if (selected) accentColor else mutedColor
+                            color = if (selected) accentColor else outlineColor
                         ),
                         modifier = Modifier.size(40.dp)
                     ) {
@@ -4424,8 +4442,6 @@ private fun PaperTintMenuSection(
                         text = tintName,
                         style = MaterialTheme.typography.labelSmall,
                         color = if (selected) accentColor else textColor,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
                         textAlign = TextAlign.Center
                     )
                 }

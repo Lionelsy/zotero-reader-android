@@ -84,6 +84,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lionelsy.zoteroreader.R
@@ -1467,6 +1468,9 @@ fun MainScreen(
 
                 Box(modifier = Modifier.fillMaxSize()) {
                     val switching = pdfState.switchingProgress
+                    // The measured toolbar includes status insets, the optional second row and
+                    // both print rules. Its height can change at the same window width.
+                    var readerTop by remember { mutableStateOf<Dp?>(null) }
                     EmbeddedPdfReaderScreen(
                         session = pdfState.session,
                         notes = pdfState.noteSummaries,
@@ -1488,11 +1492,11 @@ fun MainScreen(
                         smartFitEnabled = settings.pdfSmartFitEnabled,
                         onSmartFitEnabledChange = viewModel::setPdfSmartFitEnabled,
                         lastLightPaperTint = settings.pdfLastLightPaperTint,
+                        onTopBarHeightChanged = { readerTop = it },
                         modifier = Modifier.fillMaxSize()
                     )
 
                     // A compact transfer panel appears only while switching to an uncached PDF.
-                    // Clear the 2nd compact capsule row (~108dp) so it never overlaps the switcher controls.
                     // The ViewModel only publishes progress for the current switch request; the extra
                     // key check prevents rendering an overlay for an attachment that already committed.
                     val switchingTarget = switching?.takeIf {
@@ -1500,10 +1504,12 @@ fun MainScreen(
                     }
                     if (switchingTarget != null) {
                         val dlState = downloadStates[switchingTarget.targetAttachment.key]
-                        val overlayTopPadding = if (isExpandedScreen && !pdfState.session.showSplitNotes) {
-                            68.dp
+                        val measuredTop = readerTop
+                        // Only the first frame before measurement needs an inset fallback.
+                        val topSpacing = if (measuredTop != null) {
+                            Modifier.padding(top = measuredTop + 8.dp)
                         } else {
-                            114.dp
+                            Modifier.statusBarsPadding().padding(top = 138.dp)
                         }
                         PdfSwitchDownloadOverlay(
                             targetLabel = switchingTarget.targetAttachment.filename
@@ -1516,9 +1522,9 @@ fun MainScreen(
                             onCancel = viewModel::cancelPdfAttachmentSwitch,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .statusBarsPadding()
+                                .then(topSpacing)
                                 .horizontalSafeDrawingPadding()
-                                .padding(top = overlayTopPadding, start = 16.dp, end = 16.dp),
+                                .padding(horizontal = 13.dp),
                             paperTint = settings.pdfPaperTint,
                             nightInvert = settings.pdfNightInvert
                         )

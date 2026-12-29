@@ -32,40 +32,42 @@ private const val RENDER_ALLOCATION_BUDGET_BYTES: Long = 4_500_000L
 private const val NOTICE_RENDER_ALLOCATION_BUDGET_BYTES: Long = 4_500_000L
 private const val ZH_NOTICE_RENDER_ALLOCATION_BUDGET_BYTES: Long = 12_000_000L
 
+// Oxblood Gazette golden documents. Substituting the 48a5072 style block alone
+// reproduced all 33 previous document hashes. Keep the entire document under test.
 private val GOLDEN_SHA256: Map<String, String> = linkedMapOf(
-    "01_plain_zh_locale_cn" to "f9191e58607a73c15531f470f776bf9cceec06c6973d46472c5f01f49511a547",
-    "02_plain_zh_locale_us" to "42a112d47cead44027503b79f847f36e106a7291435a9970d934dbd2f143fd29",
-    "03_plain_en_locale_us" to "c736fe3645629fe40a7cf9b381aa4c2ffeb816ed78b5ba6624ee78bb73bc6ca6",
-    "04_plain_en_locale_cn" to "d25bf66419e962646d0e8d22eb08048e333dd45e3ad87c76fa5324940588605c",
-    "05_indent_ragged_spaces_tab" to "a3c789a38f958c6bb2afda8a40416d7bea526792ef0340d709adc49209b3382e",
-    "06_indent_nbsp_u3000_blank_lines" to "f753187359d0422e4a8c8b88f232f2e160b9d209766af187c8f7b2457c098361",
-    "07_crlf_and_lone_cr" to "7575b6d60a03d68338d055a82e308c4ca53896b384729d716667d861fe3c36f2",
-    "08_cjk_emoji_surrogate_pre_invalid_lang" to "f6ffa563e179fa5fa5f26926c002515a3949fe5cefc9e3cdd0ac58142d689c57",
-    "09_keyed_inline_unavailable_missing" to "77c2a66f3fdb13df0f707852dd4cd81448cd26f98229a7afd33db2766d2956e1",
-    "10_keyed_oversized_limits" to "39e903e3e8e570e7014fb5b1eb1eacc0a2364cb8208be1223e94d355bd3a1a69",
-    "11_keyed_repeated_four_exact_budget" to "6d37ace839c6b99b2828d9f2e4681c284b95d24702a58878fc9f8b3231d60100",
-    "12_keyed_repeated_four_tight_budget" to "146842a6e9be58ad16756bdd3044ed56568f2955a09963e2d86e5eefbc2ef99d",
-    "13_keyed_thirty_two_occurrences" to "c3835d6073ae8818bcffbe71056127487213d66e9e75b1ea15b4c8ea90bf9da1",
-    "14_authored_data_uri_valid" to "8e42b6e58fdbc1590329b294d2295ece65c21ae7d487057b69636907c0374f55",
-    "15_authored_invalid_svg_oversized" to "ef7c7e593935d4d64c25afdaf5963b7eacca4ce115144b66269dac0195a54086",
-    "16_authored_and_keyed_budget_competition" to "e96fbc57e837fc96151408460b2a4ce64ac355f63a53be4c7e4ae11ddb01e1fd",
-    "17_notice_oversized_marker_midbody_zh" to "506eddf47bd0a8c0718e7576e8b352b53f4ffadcc0c5f0b1e97db31bc4c65e48",
-    "18_notice_truncated_end_crlf_multiline_en" to "467e992f9e18b7b6874e15ad054a172847f87639344eb1511cb8d3a6570153e9",
-    "19_notice_legacy_zh_sentences_en" to "aa38126847c46cd8c1f4fea6fe29d0fdbb04a4e294e0428799fa4dd98b9feb30",
-    "20_notice_marker_legacy_extra_attr_zh" to "b3053dd4601a1114c1170c7276ed8d37db027dd7fb5bad887efc4a1049b27308",
-    "21_notice_marker_only_zh" to "1eaa032594f49510755996969d11ded9b9fec6e105b30a3dfaae3d45937d9f14",
-    "22_empty_note_ignores_images" to "3cd4e6c159937753c84444dc66919c3af144fafee677bfeeef38e9ca80906747",
-    "23_blank_spaces_zh_locale" to "d9707bbb8b8ddeda62786c97261c91239cf18dd06b50da6fd2ab06d2b76496d1",
-    "24_blank_newline_tab_nbsp_u3000" to "b32b0d00ef7a02ef44f147caf4c6a23b1d8d7c57c9bf32938543bfe18707b5b0",
-    "25_oversized_exact_limit_1048576" to "f4e6fc506072ce7eaddc6356b8fc528b2d88c62384b75a19df2034d4266e1c97",
-    "26_oversized_limit_plus_one_1048577" to "4ced46c31292c02530048a5d671f12acad8b6860934406175ba24b05a3d9e30e",
-    "27_explicit_lang_ja" to "9547501330517ebbd90e9ec353cc464862aa1f446738ccee967bd8c156273e03",
-    "28_alt_special_entities_and_overlong" to "baedf1bd19ffb2a454f3a2b1230a665f4caf6687beb98c5a5ab7c1bdfe3c4df4",
-    "29_alt_1024_specials_fallback" to "2801d277082ddcfc692734ee7a37affac06c4353da8c1ee1c3ae671c55263c0c",
-    "30_script_style_language_blank_lang" to "2a4a54755eb7b430dccf77ce41f81e751bb7368f31b7060a728bd2661545753f",
-    "31_sample_boundary_39999_han" to "ba296067822c36ad3fa12dc74a583dccd854cc17e50fdae799fc3d50d1de1306",
-    "32_sample_boundary_40000_han" to "001ed9fea5ff5fa6bbfa1ba0e5b1fe534e406755e6b100fa315c44eeac8eb3ae",
-    "33_sample_boundary_40001_han" to "66ba24c947d0bfec78b1b2d77880849c88b6ae743f553bcdf24ef99339684773"
+    "01_plain_zh_locale_cn" to "f501ca3faad7fce642047de6fde72ec3680e3c9cd51d20da9a9cbad61cabbd5f",
+    "02_plain_zh_locale_us" to "61d387fc96c7bd691dad5beeada4b9463d50c364ce9d3d32dca36e176830d7e1",
+    "03_plain_en_locale_us" to "254848a342191b1a405e4c181f1029670638ab6d0f52847e6ee6c78ae9907c1a",
+    "04_plain_en_locale_cn" to "4323636d58ca601b4d21d22f0aca431c9deef8cf77b9fa85c0f4e9432c8455ff",
+    "05_indent_ragged_spaces_tab" to "78e8e95b2edbc4ec4fa4ad11e53e97c0bef50e083298568b25ff8c36ff09d697",
+    "06_indent_nbsp_u3000_blank_lines" to "da7a010d9b1a8a19709f282f9d0f7933f95b8486e38607572f0f581fbf6f24e2",
+    "07_crlf_and_lone_cr" to "8b764f3e284660d2b99d6227446e62cefdd1d7668679ae41b342785fe20b3b28",
+    "08_cjk_emoji_surrogate_pre_invalid_lang" to "4fcd3afe9b50c0d72f9ed80e33285ef128682016f0a2c59bcc66fae9aa4bf1cb",
+    "09_keyed_inline_unavailable_missing" to "e284f600d85e0ea611cc7e029c1a97471ad78258ad154fd80ec2e916ec41bb11",
+    "10_keyed_oversized_limits" to "297d27d32e72bb83eefdaf052b98ce220d685ab7d7318f7238889c1c0eb9ed4c",
+    "11_keyed_repeated_four_exact_budget" to "5bde946d9faf3da5759576daad625d18333f4f70cdf34da0e1ffc4b2884dcbce",
+    "12_keyed_repeated_four_tight_budget" to "1e61a461f0afd498f0ebb9a2abc787fd01b94b748b855306320dd49b6328e02e",
+    "13_keyed_thirty_two_occurrences" to "a23aa3a6058994ac47b0792a70d50b923adeb898c4c870afeb35dc67a16d5bc2",
+    "14_authored_data_uri_valid" to "676627231103d8b45eebee50cdb98366d5555b27353d54575cd900492ee103a0",
+    "15_authored_invalid_svg_oversized" to "29af824df4afc0354ad0f45f1b3f057be42a4199a552ab472566a5d1c9debe08",
+    "16_authored_and_keyed_budget_competition" to "c6b52d57e8d84c94d1984e19d6c3c088fdf00ed6e77165c162a870410f59033e",
+    "17_notice_oversized_marker_midbody_zh" to "c95d1948a6667827a56ccf958007970b5e5cd473ca04c6b033d14bf056843f16",
+    "18_notice_truncated_end_crlf_multiline_en" to "a0a25e8a2d4565aa63512652a74611bd906503aa7bb32ae5ec9f17db1fa5c96f",
+    "19_notice_legacy_zh_sentences_en" to "6fc7a3bf70c1dfa01d6d34b4f6d8c770cf02c2f146be2958d818d9dc92e3f888",
+    "20_notice_marker_legacy_extra_attr_zh" to "22c694d92e1f8284aacc24c1581d9f79561998622da4d5cdd3a89933f18a400e",
+    "21_notice_marker_only_zh" to "73e33b9f254814fcb03b2caaacd9ec69e4068f28afce0026b5518a858bb43ab9",
+    "22_empty_note_ignores_images" to "e9eb77b757fdc0b2a06edc7fc1c9e19946a5c65f9a35e41a9debf6d9a0afa7f4",
+    "23_blank_spaces_zh_locale" to "54a4a0ad6c2fc04051737b65500fe723bfa7eb5e83764ad7f546742c3168d938",
+    "24_blank_newline_tab_nbsp_u3000" to "25beba4cbd76701d41fee67bfdab5d7fe84d474cc304c5726f478cca7ce15d89",
+    "25_oversized_exact_limit_1048576" to "7cf9be570890d0c7b6728e640522c3ab5624564b7f22403a71d0a05bcaecd5b8",
+    "26_oversized_limit_plus_one_1048577" to "92b84bd0514e0a1e4862cd00ea93fd659d86a17887df7ebe27b96e1b346ecc87",
+    "27_explicit_lang_ja" to "5dcdbf4cd2a7f3c0855ba0cc9fd841e279cb2b58c0df2f35a145d52850f547ac",
+    "28_alt_special_entities_and_overlong" to "8c449fb2744b1ce1ae3428e13da070ece48fc2a124ff2e8d4b94cf600adaee11",
+    "29_alt_1024_specials_fallback" to "29a4cdf7ba625684c49dbdaec3609d26d4d39d445e3047fec1a462c0b4b791a1",
+    "30_script_style_language_blank_lang" to "61c0a5aa7bf779033432ba0f30c6bcab5c06eec2e7b01b67f05d9683959b8d08",
+    "31_sample_boundary_39999_han" to "20792c513a359d22c21072ce780893666d40161c284ec671c8f64b15842fa0ee",
+    "32_sample_boundary_40000_han" to "6241398d315400f8f82d6f4365feeba55888fc8cd3fb90d17b6457837a2f102d",
+    "33_sample_boundary_40001_han" to "4479775a0c609d2e813b3310c2d8ddf1f911c89d74ee2fae25678f02885a4e54"
 )
 
 /**
@@ -74,8 +76,7 @@ private val GOLDEN_SHA256: Map<String, String> = linkedMapOf(
  * The three allocation tests (ASCII normal, ASCII notice, Chinese UTF-16 notice) fail on the
  * baseline `bccf882` renderer with the calibrated budgets: the baseline copies the whole
  * editorial document through whole-string replace/trimIndent steps and encodes each inlined
- * image into a full data URI string. The golden tests capture the exact bytes the baseline emits
- * for the documented corpus so the memory work can be proven byte-identical.
+ * image into a full data URI string. Golden checks cover the current complete HTML, including CSS, for the documented corpus.
  */
 class NoteEditorialBaselineMemoryTest {
 
