@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.ui.theme
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import kotlin.math.roundToInt
 
 /**
@@ -129,6 +130,7 @@ data class PdfReaderPalette(
     val pageSheetShadowBaseArgb: Int,
     val pageSheetShadowAmbientAlpha: Float,
     val pageSheetShadowSpotAlpha: Float,
+    // Historical API name. The bar is now opaque on every paper tint.
     val glassSurfaceArgb: Int,
     val menuContainerArgb: Int,
     val splitPaneBackgroundArgb: Int,
@@ -203,85 +205,85 @@ data class PdfReaderPalette(
     val annotationHighlightFallback: Color get() = Color(annotationHighlightFallbackArgb)
 }
 
-/** Light reader chrome (oat canvas, cream glass) around the untouched white page. */
+/** Gazette paper and ink on the controls surrounding the original white page. */
 val LightPdfReaderPalette: PdfReaderPalette = PdfReaderPalette(
-    canvasArgb = 0xFFE9E0D2.toInt(),
+    canvasArgb = PaperSurface.toArgb(),
     pageSheetSurfaceArgb = PdfReaderAccessibility.pagePlaceholderSurfaceLightArgb,
     pageSheetBorderArgb = null,
     pageSheetShadowBaseArgb = 0xFF000000.toInt(),
     pageSheetShadowAmbientAlpha = 0.14f,
     pageSheetShadowSpotAlpha = 0.18f,
-    glassSurfaceArgb = 0xEBFBF5EB.toInt(),
-    menuContainerArgb = 0xFFFBF5EB.toInt(),
-    splitPaneBackgroundArgb = 0xFFF5EEE3.toInt(),
-    splitPaneDividerArgb = 0xFFE4D9C9.toInt(),
-    splitPaneCardArgb = 0xFFFDF8F0.toInt(),
-    borderArgb = 0xFFE4D9C9.toInt(),
-    errorCardArgb = 0xFFFBF5EB.toInt(),
-    errorCardBorderArgb = 0xFFE4D9C9.toInt(),
-    capsuleTrackArgb = 0xFFDCCFB9.toInt(),
-    capsuleTrackBorderArgb = 0xFFCDBFA6.toInt(),
-    sliderInactiveTrackArgb = 0xFFDCCFB9.toInt(),
-    splitTabInactiveBackgroundArgb = 0xFFF0E6D6.toInt(),
+    glassSurfaceArgb = PaperBackground.toArgb(),
+    menuContainerArgb = PaperSurface.toArgb(),
+    splitPaneBackgroundArgb = PaperBackground.toArgb(),
+    splitPaneDividerArgb = PaperOutline.toArgb(),
+    splitPaneCardArgb = PaperSurface.toArgb(),
+    borderArgb = PaperOutline.toArgb(),
+    errorCardArgb = PaperSurface.toArgb(),
+    errorCardBorderArgb = BrickLight.toArgb(),
+    capsuleTrackArgb = PaperSurface.toArgb(),
+    capsuleTrackBorderArgb = PaperOutline.toArgb(),
+    sliderInactiveTrackArgb = PaperOutline.toArgb(),
+    splitTabInactiveBackgroundArgb = PaperSurfaceVariant.toArgb(),
     transparentArgb = 0x00000000,
-    textPrimaryArgb = 0xFF2F2721.toInt(),
-    chromeSecondaryTextArgb = 0xFF6A5C4E.toInt(),
-    menuErrorTextArgb = 0xFFA33A2E.toInt(),
+    textPrimaryArgb = PaperOnSurface.toArgb(),
+    chromeSecondaryTextArgb = PaperOnSurfaceVariant.toArgb(),
+    menuErrorTextArgb = BrickLight.toArgb(),
     pageSheetErrorContentArgb = PdfPaperTint.ORIGINAL_WHITE.pageSheetErrorContentArgb,
     pagePlaceholderLabelArgb = PdfReaderAccessibility.pagePlaceholderLabelLightArgb,
-    loadingPrimaryTextArgb = 0xFF2F2721.toInt(),
-    loadingSecondaryTextArgb = 0xFF6A5C4E.toInt(),
-    errorCardDetailTextArgb = 0xFF6A5C4E.toInt(),
-    splitPaneBodyTextArgb = 0xFF3A2F27.toInt(),
-    splitPaneSecondaryTextArgb = 0xFF6A5C4E.toInt(),
-    capsuleInactiveTextArgb = 0xFF5F5044.toInt(),
-    toolbarToggleForegroundArgb = 0xFF3D322A.toInt(),
-    splitTabInactiveForegroundArgb = 0xFF5F5044.toInt(),
-    accentArgb = 0xFF974B29.toInt(),
-    onAccentArgb = 0xFFFFF6EE.toInt(),
-    bilingualAccentArgb = 0xFF7D5410.toInt(),
-    onBilingualAccentArgb = 0xFFFFFFFF.toInt(),
+    loadingPrimaryTextArgb = PaperOnSurface.toArgb(),
+    loadingSecondaryTextArgb = PaperOnSurfaceVariant.toArgb(),
+    errorCardDetailTextArgb = PaperOnSurfaceVariant.toArgb(),
+    splitPaneBodyTextArgb = PaperOnSurface.toArgb(),
+    splitPaneSecondaryTextArgb = PaperOnSurfaceVariant.toArgb(),
+    capsuleInactiveTextArgb = PaperOnSurfaceVariant.toArgb(),
+    toolbarToggleForegroundArgb = PaperOnSurface.toArgb(),
+    splitTabInactiveForegroundArgb = PaperOnSurfaceVariant.toArgb(),
+    accentArgb = OxbloodLight.toArgb(),
+    onAccentArgb = OnOxbloodLight.toArgb(),
+    bilingualAccentArgb = HoneyLight.toArgb(),
+    onBilingualAccentArgb = OnHoneyLight.toArgb(),
     annotationHighlightFallbackArgb = 0xFFE8B931.toInt()
 )
 
-/** Dark reader chrome (cocoa canvas, cocoa glass) around the soft-inverted night page. */
+/** Charcoal controls surrounding the soft-inverted night page. */
 val DarkPdfReaderPalette: PdfReaderPalette = PdfReaderPalette(
-    canvasArgb = 0xFF0F0C0A.toInt(),
+    canvasArgb = CocoaSurfaceContainerLowest.toArgb(),
     pageSheetSurfaceArgb = PdfReaderAccessibility.pagePlaceholderSurfaceNightArgb,
-    pageSheetBorderArgb = 0xFF332A24.toInt(),
+    pageSheetBorderArgb = CocoaOutlineVariant.toArgb(),
     pageSheetShadowBaseArgb = 0xFF000000.toInt(),
     pageSheetShadowAmbientAlpha = 0.14f,
     pageSheetShadowSpotAlpha = 0.18f,
-    glassSurfaceArgb = 0xE8211B17.toInt(),
-    menuContainerArgb = 0xFF211B17.toInt(),
-    splitPaneBackgroundArgb = 0xFF171311.toInt(),
-    splitPaneDividerArgb = 0xFF332A24.toInt(),
-    splitPaneCardArgb = 0xFF211B17.toInt(),
-    borderArgb = 0xFF332A24.toInt(),
-    errorCardArgb = 0xFF1C1714.toInt(),
-    errorCardBorderArgb = 0xFF3A3029.toInt(),
-    capsuleTrackArgb = 0xFF3A3029.toInt(),
-    capsuleTrackBorderArgb = 0xFF4A3D33.toInt(),
-    sliderInactiveTrackArgb = 0xFF3A3029.toInt(),
-    splitTabInactiveBackgroundArgb = 0xFF27201B.toInt(),
+    glassSurfaceArgb = CocoaBackground.toArgb(),
+    menuContainerArgb = CocoaSurface.toArgb(),
+    splitPaneBackgroundArgb = CocoaBackground.toArgb(),
+    splitPaneDividerArgb = CocoaOutline.toArgb(),
+    splitPaneCardArgb = CocoaSurface.toArgb(),
+    borderArgb = CocoaOutline.toArgb(),
+    errorCardArgb = CocoaSurface.toArgb(),
+    errorCardBorderArgb = BrickDark.toArgb(),
+    capsuleTrackArgb = CocoaSurface.toArgb(),
+    capsuleTrackBorderArgb = CocoaOutline.toArgb(),
+    sliderInactiveTrackArgb = CocoaOutline.toArgb(),
+    splitTabInactiveBackgroundArgb = CocoaSurfaceVariant.toArgb(),
     transparentArgb = 0x00000000,
-    textPrimaryArgb = 0xFFF3EADF.toInt(),
-    chromeSecondaryTextArgb = 0xFFC3B3A1.toInt(),
-    menuErrorTextArgb = 0xFFF2A08E.toInt(),
+    textPrimaryArgb = CocoaOnSurface.toArgb(),
+    chromeSecondaryTextArgb = CocoaOnSurfaceVariant.toArgb(),
+    menuErrorTextArgb = BrickDark.toArgb(),
     pageSheetErrorContentArgb = PdfPaperTint.NIGHT.pageSheetErrorContentArgb,
     pagePlaceholderLabelArgb = PdfReaderAccessibility.pagePlaceholderLabelNightArgb,
-    loadingPrimaryTextArgb = 0xFFF3EADF.toInt(),
-    loadingSecondaryTextArgb = 0xFFA99C8D.toInt(),
-    errorCardDetailTextArgb = 0xFFB3A593.toInt(),
-    splitPaneBodyTextArgb = 0xFFE9DDD0.toInt(),
-    splitPaneSecondaryTextArgb = 0xFFC3B3A1.toInt(),
-    capsuleInactiveTextArgb = 0xFFC3B3A1.toInt(),
-    toolbarToggleForegroundArgb = 0xFFE9DDD0.toInt(),
-    splitTabInactiveForegroundArgb = 0xFFC3B3A1.toInt(),
-    accentArgb = 0xFFEBA986.toInt(),
-    onAccentArgb = 0xFF3B1A0B.toInt(),
-    bilingualAccentArgb = 0xFFE2BE7A.toInt(),
-    onBilingualAccentArgb = 0xFF3B2A08.toInt(),
+    loadingPrimaryTextArgb = CocoaOnSurface.toArgb(),
+    loadingSecondaryTextArgb = CocoaOnSurfaceVariant.toArgb(),
+    errorCardDetailTextArgb = CocoaOnSurfaceVariant.toArgb(),
+    splitPaneBodyTextArgb = CocoaOnSurface.toArgb(),
+    splitPaneSecondaryTextArgb = CocoaOnSurfaceVariant.toArgb(),
+    capsuleInactiveTextArgb = CocoaOnSurfaceVariant.toArgb(),
+    toolbarToggleForegroundArgb = CocoaOnSurface.toArgb(),
+    splitTabInactiveForegroundArgb = CocoaOnSurfaceVariant.toArgb(),
+    accentArgb = OxbloodDark.toArgb(),
+    onAccentArgb = OnOxbloodDark.toArgb(),
+    bilingualAccentArgb = HoneyDark.toArgb(),
+    onBilingualAccentArgb = OnHoneyDark.toArgb(),
     annotationHighlightFallbackArgb = 0xFFE8B931.toInt()
 )
 
@@ -323,11 +325,8 @@ fun resolvePdfReaderPalette(nightInvert: Boolean): PdfReaderPalette =
 /**
  * Selects the reader palette for a paper tint.
  *
- * The chrome follows the paper, not the app: the canvas and the tool bars are dark whenever the
- * page is [PdfPaperTint.NIGHT], even while the app itself is light, and they are also dark when
- * the app is in its dark theme ([appDarkTheme]) so a dark-themed app never flashes a bright
- * reader. The page-sheet tokens always follow [tint] alone, so light text is never placed on a
- * light page nor dark text on a dark one. The result is one of a few shared instances.
+ * Night paper or [appDarkTheme] selects dark chrome. The sheet, placeholder and error
+ * labels follow [tint] alone. Each combination returns a shared instance.
  */
 fun resolvePdfReaderPalette(tint: PdfPaperTint, appDarkTheme: Boolean): PdfReaderPalette = when {
     tint == PdfPaperTint.NIGHT -> DarkPdfReaderPalette

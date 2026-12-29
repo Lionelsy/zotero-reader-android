@@ -10,7 +10,7 @@ import org.junit.Test
 /**
  * Contract for the note WebView document palette.
  *
- * Plain JVM tests pin the exact light/dark token table (the v1.3.0 warm paper / cocoa palette),
+ * Plain JVM tests pin the exact light/dark token table (warm paper and charcoal),
  * resolver selection, paper background switching, CSS formatting, theme-token alignment and WCAG
  * contrast without a Compose runtime.
  */
@@ -53,34 +53,34 @@ class NotePaletteTest {
         assertToneTokens(
             paletteName = "light",
             palette = LightNotePalette,
-            documentBackground = 0xFFFDF8F0.toInt(),
-            paperBackground = 0xFFF8F0E2.toInt(),
-            textPrimary = 0xFF2F2721.toInt(),
-            textSecondary = 0xFF6A5C4E.toInt(),
-            accent = 0xFF974B29.toInt(),
-            border = 0xFFE4D9C9.toInt(),
-            quoteBackground = 0xFFECE3D5.toInt(),
-            codeBackground = 0xFFF3EBDD.toInt(),
-            tableHeaderBackground = 0xFFF1E9DC.toInt(),
+            documentBackground = 0xFFE8DEC9.toInt(),
+            paperBackground = 0xFFF3ECDD.toInt(),
+            textPrimary = 0xFF1D1A16.toInt(),
+            textSecondary = 0xFF5B5144.toInt(),
+            accent = 0xFF8A1F24.toInt(),
+            border = 0xFFC4BAAA.toInt(),
+            quoteBackground = 0xFFE8DEC9.toInt(),
+            codeBackground = 0xFFE8DEC9.toInt(),
+            tableHeaderBackground = 0xFFEFE5D3.toInt(),
             markBackground = 0xFFF7E3A8.toInt(),
             markText = 0xFF5A3A08.toInt()
         )
     }
 
     @Test
-    fun darkPaletteMatchesTheCocoaNoteColors() {
+    fun darkPaletteMatchesTheWarmCharcoalNoteColors() {
         assertToneTokens(
             paletteName = "dark",
             palette = DarkNotePalette,
-            documentBackground = 0xFF211B17.toInt(),
-            paperBackground = 0xFF27201B.toInt(),
-            textPrimary = 0xFFF3EADF.toInt(),
-            textSecondary = 0xFFC3B3A1.toInt(),
-            accent = 0xFFEBA986.toInt(),
-            border = 0xFF332A24.toInt(),
-            quoteBackground = 0xFF2E2620.toInt(),
-            codeBackground = 0xFF2E2620.toInt(),
-            tableHeaderBackground = 0xFF2E2620.toInt(),
+            documentBackground = 0xFF28221F.toInt(),
+            paperBackground = 0xFF1B1715.toInt(),
+            textPrimary = 0xFFF4EBDD.toInt(),
+            textSecondary = 0xFFC7B7A3.toInt(),
+            accent = 0xFFEAA09A.toInt(),
+            border = 0xFF554940.toInt(),
+            quoteBackground = 0xFF28221F.toInt(),
+            codeBackground = 0xFF302925.toInt(),
+            tableHeaderBackground = 0xFF28221F.toInt(),
             markBackground = 0xFF4A3B1A.toInt(),
             markText = 0xFFF5DFA6.toInt()
         )
@@ -100,7 +100,7 @@ class NotePaletteTest {
             PaperOnSurfaceVariant.toArgb(),
             LightNotePalette.textSecondaryArgb
         )
-        assertEquals("light accent", TerracottaLight.toArgb(), LightNotePalette.accentArgb)
+        assertEquals("light accent", OxbloodLight.toArgb(), LightNotePalette.accentArgb)
         assertEquals("light border", PaperOutlineVariant.toArgb(), LightNotePalette.borderArgb)
         assertEquals(
             "light border matches the hairline divider",
@@ -112,13 +112,13 @@ class NotePaletteTest {
             LightStudyExtendedColors.quoteTint.toArgb(),
             LightNotePalette.quoteBackgroundArgb
         )
+        assertEquals("light code background", PaperSurfaceVariant.toArgb(), LightNotePalette.codeBackgroundArgb)
         assertEquals("light table header background", PaperSurfaceContainer.toArgb(), LightNotePalette.tableHeaderBackgroundArgb)
         assertEquals(
             "light mark text",
             OnHoneyContainerLight.toArgb(),
             LightNotePalette.markTextArgb
         )
-        // The note paper is warmer than the document so the reading surface reads as paper.
         assertTrue(
             "the light reading paper is not the document surface",
             LightNotePalette.paperBackgroundArgb != LightNotePalette.documentBackgroundArgb
@@ -136,7 +136,7 @@ class NotePaletteTest {
             CocoaOnSurfaceVariant.toArgb(),
             DarkNotePalette.textSecondaryArgb
         )
-        assertEquals("dark accent", TerracottaDark.toArgb(), DarkNotePalette.accentArgb)
+        assertEquals("dark accent", OxbloodDark.toArgb(), DarkNotePalette.accentArgb)
         assertEquals("dark border", CocoaOutlineVariant.toArgb(), DarkNotePalette.borderArgb)
         assertEquals(
             "dark border matches the hairline divider",
@@ -149,6 +149,11 @@ class NotePaletteTest {
             DarkNotePalette.quoteBackgroundArgb
         )
         assertEquals("dark code background", CocoaSurfaceVariant.toArgb(), DarkNotePalette.codeBackgroundArgb)
+        assertEquals("dark table header background", CocoaSurfaceContainer.toArgb(), DarkNotePalette.tableHeaderBackgroundArgb)
+        assertTrue(
+            "the dark reading paper is distinct from the document surface",
+            DarkNotePalette.paperBackgroundArgb != DarkNotePalette.documentBackgroundArgb
+        )
     }
 
     @Test
@@ -198,35 +203,35 @@ class NotePaletteTest {
                 palette.backgroundColorArgb(usePaperBackground = true)
             )
         }
-        assertEquals("#FDF8F0", LightNotePalette.backgroundColorCss(usePaperBackground = false))
-        assertEquals("#F8F0E2", LightNotePalette.backgroundColorCss(usePaperBackground = true))
-        assertEquals("#211B17", DarkNotePalette.backgroundColorCss(usePaperBackground = false))
-        assertEquals("#27201B", DarkNotePalette.backgroundColorCss(usePaperBackground = true))
+        assertEquals("#E8DEC9", LightNotePalette.backgroundColorCss(usePaperBackground = false))
+        assertEquals("#F3ECDD", LightNotePalette.backgroundColorCss(usePaperBackground = true))
+        assertEquals("#28221F", DarkNotePalette.backgroundColorCss(usePaperBackground = false))
+        assertEquals("#1B1715", DarkNotePalette.backgroundColorCss(usePaperBackground = true))
     }
 
     @Test
     fun cssPropertiesAreUppercaseSixDigitHexColors() {
         assertEquals(
             "light text primary css",
-            "#2F2721",
+            "#1D1A16",
             LightNotePalette.textPrimaryCss
         )
-        assertEquals("#6A5C4E", LightNotePalette.textSecondaryCss)
-        assertEquals("#974B29", LightNotePalette.accentCss)
-        assertEquals("#E4D9C9", LightNotePalette.borderCss)
-        assertEquals("#ECE3D5", LightNotePalette.quoteBackgroundCss)
-        assertEquals("#F3EBDD", LightNotePalette.codeBackgroundCss)
-        assertEquals("#F1E9DC", LightNotePalette.tableHeaderBackgroundCss)
+        assertEquals("#5B5144", LightNotePalette.textSecondaryCss)
+        assertEquals("#8A1F24", LightNotePalette.accentCss)
+        assertEquals("#C4BAAA", LightNotePalette.borderCss)
+        assertEquals("#E8DEC9", LightNotePalette.quoteBackgroundCss)
+        assertEquals("#E8DEC9", LightNotePalette.codeBackgroundCss)
+        assertEquals("#EFE5D3", LightNotePalette.tableHeaderBackgroundCss)
         assertEquals("#F7E3A8", LightNotePalette.markBackgroundCss)
         assertEquals("#5A3A08", LightNotePalette.markTextCss)
 
-        assertEquals("#F3EADF", DarkNotePalette.textPrimaryCss)
-        assertEquals("#C3B3A1", DarkNotePalette.textSecondaryCss)
-        assertEquals("#EBA986", DarkNotePalette.accentCss)
-        assertEquals("#332A24", DarkNotePalette.borderCss)
-        assertEquals("#2E2620", DarkNotePalette.quoteBackgroundCss)
-        assertEquals("#2E2620", DarkNotePalette.codeBackgroundCss)
-        assertEquals("#2E2620", DarkNotePalette.tableHeaderBackgroundCss)
+        assertEquals("#F4EBDD", DarkNotePalette.textPrimaryCss)
+        assertEquals("#C7B7A3", DarkNotePalette.textSecondaryCss)
+        assertEquals("#EAA09A", DarkNotePalette.accentCss)
+        assertEquals("#554940", DarkNotePalette.borderCss)
+        assertEquals("#28221F", DarkNotePalette.quoteBackgroundCss)
+        assertEquals("#302925", DarkNotePalette.codeBackgroundCss)
+        assertEquals("#28221F", DarkNotePalette.tableHeaderBackgroundCss)
         assertEquals("#4A3B1A", DarkNotePalette.markBackgroundCss)
         assertEquals("#F5DFA6", DarkNotePalette.markTextCss)
     }
@@ -246,24 +251,25 @@ class NotePaletteTest {
         val backgroundArgb: Int
     )
 
-    private fun contrastPairs(palette: NotePalette): List<ContrastPair> = listOf(
-        ContrastPair("primary text on document background", palette.textPrimaryArgb, palette.documentBackgroundArgb),
-        ContrastPair("primary text on paper background", palette.textPrimaryArgb, palette.paperBackgroundArgb),
-        ContrastPair("secondary text on document background", palette.textSecondaryArgb, palette.documentBackgroundArgb),
-        ContrastPair("secondary text on paper background", palette.textSecondaryArgb, palette.paperBackgroundArgb),
-        ContrastPair("secondary text on quote background", palette.textSecondaryArgb, palette.quoteBackgroundArgb),
-        ContrastPair(
-            "secondary text on table header background",
-            palette.textSecondaryArgb,
-            palette.tableHeaderBackgroundArgb
-        ),
-        ContrastPair("mark text on mark background", palette.markTextArgb, palette.markBackgroundArgb),
-        ContrastPair("accent on document background", palette.accentArgb, palette.documentBackgroundArgb),
-        ContrastPair("accent on paper background", palette.accentArgb, palette.paperBackgroundArgb),
-        ContrastPair("accent on quote background", palette.accentArgb, palette.quoteBackgroundArgb),
-        ContrastPair("primary text on quote background", palette.textPrimaryArgb, palette.quoteBackgroundArgb),
-        ContrastPair("primary text on code background", palette.textPrimaryArgb, palette.codeBackgroundArgb)
-    )
+    private fun contrastPairs(palette: NotePalette): List<ContrastPair> {
+        val foregrounds = listOf(
+            "primary" to palette.textPrimaryArgb,
+            "secondary" to palette.textSecondaryArgb,
+            "accent" to palette.accentArgb
+        )
+        val surfaces = listOf(
+            "document" to palette.documentBackgroundArgb,
+            "paper" to palette.paperBackgroundArgb,
+            "quote" to palette.quoteBackgroundArgb,
+            "code" to palette.codeBackgroundArgb,
+            "table header" to palette.tableHeaderBackgroundArgb
+        )
+        return surfaces.flatMap { (surfaceName, background) ->
+            foregrounds.map { (textName, foreground) ->
+                ContrastPair("$textName on $surfaceName", foreground, background)
+            }
+        } + ContrastPair("mark text on mark background", palette.markTextArgb, palette.markBackgroundArgb)
+    }
 
     @Test
     fun noteTextPairsClearWcagAaInLightAndDark() {

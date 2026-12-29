@@ -160,12 +160,12 @@ class ThemeModeResolutionTest {
                 val notePalette = resolveNotePalette(noteDark)
                 if (resolved) {
                     assertSame("note uses the dark palette for $label", DarkNotePalette, notePalette)
-                    assertEquals("#F3EADF", notePalette.textPrimaryCss)
-                    assertEquals("#C3B3A1", notePalette.textSecondaryCss)
+                    assertEquals("#F4EBDD", notePalette.textPrimaryCss)
+                    assertEquals("#C7B7A3", notePalette.textSecondaryCss)
                 } else {
                     assertSame("note uses the light palette for $label", LightNotePalette, notePalette)
-                    assertEquals("#2F2721", notePalette.textPrimaryCss)
-                    assertEquals("#6A5C4E", notePalette.textSecondaryCss)
+                    assertEquals("#1D1A16", notePalette.textPrimaryCss)
+                    assertEquals("#5B5144", notePalette.textSecondaryCss)
                 }
 
                 // The PDF reader palette is owned by its night-invert switch, not the app mode.

@@ -11,15 +11,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
 import kotlin.math.pow
 
 internal val EditorialLightColorScheme = lightColorScheme(
-    primary = TerracottaLight,
-    onPrimary = OnTerracottaLight,
-    primaryContainer = TerracottaContainerLight,
-    onPrimaryContainer = OnTerracottaContainerLight,
+    primary = OxbloodLight,
+    surfaceTint = OxbloodLight,
+    scrim = Color.Black,
+    onPrimary = OnOxbloodLight,
+    primaryContainer = OxbloodContainerLight,
+    onPrimaryContainer = OnOxbloodContainerLight,
     secondary = SageLight,
     onSecondary = OnSageLight,
     secondaryContainer = SageContainerLight,
@@ -48,16 +51,18 @@ internal val EditorialLightColorScheme = lightColorScheme(
     surfaceDim = PaperSurfaceContainerHighest,
     surfaceBright = PaperSurfaceContainerLowest,
     // Snackbar / inverse surfaces: without these Material3 falls back to baseline purple tokens.
-    inverseSurface = PaperOnBackground, // 13.9:1 with inverseOnSurface
+    inverseSurface = PaperOnBackground,
     inverseOnSurface = PaperBackground,
-    inversePrimary = TerracottaDark, // 5.3:1 on inverseSurface
+    inversePrimary = OxbloodDark,
 )
 
 internal val EditorialDarkColorScheme = darkColorScheme(
-    primary = TerracottaDark,
-    onPrimary = OnTerracottaDark,
-    primaryContainer = TerracottaContainerDark,
-    onPrimaryContainer = OnTerracottaContainerDark,
+    primary = OxbloodDark,
+    surfaceTint = OxbloodDark,
+    scrim = Color.Black,
+    onPrimary = OnOxbloodDark,
+    primaryContainer = OxbloodContainerDark,
+    onPrimaryContainer = OnOxbloodContainerDark,
     secondary = SageDark,
     onSecondary = OnSageDark,
     secondaryContainer = SageContainerDark,
@@ -85,24 +90,18 @@ internal val EditorialDarkColorScheme = darkColorScheme(
     outlineVariant = CocoaOutlineVariant,
     surfaceDim = CocoaSurfaceContainerLowest,
     surfaceBright = CocoaSurfaceContainerHighest,
-    // Inverse of the dark scheme is the warm-paper light surface.
-    inverseSurface = PaperSurface, // 12.9:1 with inverseOnSurface
-    inverseOnSurface = PaperOnBackground,
-    inversePrimary = TerracottaLight, // 5.9:1 on inverseSurface
+    inverseSurface = CocoaOnBackground,
+    inverseOnSurface = CocoaBackground,
+    inversePrimary = OxbloodLight,
 )
 
-/**
- * Four corner tiers, read through `MaterialTheme.shapes` by the B+ components:
- * 8dp for small tiles and tags (extraSmall), 14dp for buttons and blocks inside a card
- * (small / medium), 20dp for cards (large) and 28dp for sheets and dialogs (extraLarge).
- * Pills use [androidx.compose.foundation.shape.CircleShape] directly.
- */
-private val EditorialShapes = Shapes(
-    extraSmall = RoundedCornerShape(8.dp),
-    small = RoundedCornerShape(14.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+// Gazette columns are square. These radii apply to the remaining Material controls.
+internal val EditorialShapes = Shapes(
+    extraSmall = RoundedCornerShape(2.dp),
+    small = RoundedCornerShape(2.dp),
+    medium = RoundedCornerShape(4.dp),
+    large = RoundedCornerShape(8.dp),
+    extraLarge = RoundedCornerShape(12.dp)
 )
 
 val LocalStudyColors = staticCompositionLocalOf { LightStudyExtendedColors }
@@ -134,8 +133,7 @@ object ZoteroStudyTheme {
 }
 
 /**
- * Editorial Academic theme — deliberately preserves our curated Warm Paper & Cocoa
- * palette rather than overriding it with volatile wallpaper dynamic colors.
+ * Oxblood Gazette keeps its paper and charcoal palettes independent of wallpaper colors.
  *
  * [themeMode] selects the app appearance: [ThemeMode.SYSTEM] follows the device dark-theme
  * configuration, [ThemeMode.LIGHT] forces the light editorial palette, and [ThemeMode.DARK]
@@ -160,12 +158,7 @@ fun ZoteroStudyTheme(
     } else {
         EditorialLightColorScheme.forContrast(highContrast, dark = false)
     }
-    val extended = when {
-        highContrast && darkTheme -> DarkHighContrastStudyExtendedColors
-        highContrast -> LightHighContrastStudyExtendedColors
-        darkTheme -> DarkStudyExtendedColors
-        else -> LightStudyExtendedColors
-    }
+    val extended = resolveStudyExtendedColors(darkTheme, highContrast)
 
     CompositionLocalProvider(
         LocalStudyColors provides extended,
@@ -181,7 +174,15 @@ fun ZoteroStudyTheme(
     }
 }
 
-private fun ColorScheme.forContrast(highContrast: Boolean, dark: Boolean): ColorScheme {
+internal fun resolveStudyExtendedColors(darkTheme: Boolean, highContrast: Boolean): StudyExtendedColors =
+    when {
+        highContrast && darkTheme -> DarkHighContrastStudyExtendedColors
+        highContrast -> LightHighContrastStudyExtendedColors
+        darkTheme -> DarkStudyExtendedColors
+        else -> LightStudyExtendedColors
+    }
+
+internal fun ColorScheme.forContrast(highContrast: Boolean, dark: Boolean): ColorScheme {
     if (!highContrast) return this
     val strongOutline = if (dark) CocoaOutlineHighContrast else PaperOutlineHighContrast
     return copy(

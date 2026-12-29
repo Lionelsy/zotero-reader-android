@@ -9,7 +9,7 @@ import org.junit.Test
 /**
  * Behaviour tests for the note HTML/CSS palette output.
  *
- * The document and its loading placeholder must keep producing the exact legacy colours in every
+ * The document and its loading placeholder must keep producing the exact Gazette colours in every
  * light/dark and paper/non-paper combination, share the same restrictive CSP, and keep the
  * sanitizer's forced dark-theme contrast colours unchanged.
  */
@@ -35,29 +35,29 @@ class NoteDocumentPaletteOutputTest {
     }
 
     private val lightColors = ExpectedNoteColors(
-        documentBackground = "#FDF8F0",
-        paperBackground = "#F8F0E2",
-        textPrimary = "#2F2721",
-        textSecondary = "#6A5C4E",
-        accent = "#974B29",
-        border = "#E4D9C9",
-        quoteBackground = "#ECE3D5",
-        codeBackground = "#F3EBDD",
-        tableHeaderBackground = "#F1E9DC",
+        documentBackground = "#E8DEC9",
+        paperBackground = "#F3ECDD",
+        textPrimary = "#1D1A16",
+        textSecondary = "#5B5144",
+        accent = "#8A1F24",
+        border = "#C4BAAA",
+        quoteBackground = "#E8DEC9",
+        codeBackground = "#E8DEC9",
+        tableHeaderBackground = "#EFE5D3",
         markBackground = "#F7E3A8",
         markText = "#5A3A08"
     )
 
     private val darkColors = ExpectedNoteColors(
-        documentBackground = "#211B17",
-        paperBackground = "#27201B",
-        textPrimary = "#F3EADF",
-        textSecondary = "#C3B3A1",
-        accent = "#EBA986",
-        border = "#332A24",
-        quoteBackground = "#2E2620",
-        codeBackground = "#2E2620",
-        tableHeaderBackground = "#2E2620",
+        documentBackground = "#28221F",
+        paperBackground = "#1B1715",
+        textPrimary = "#F4EBDD",
+        textSecondary = "#C7B7A3",
+        accent = "#EAA09A",
+        border = "#554940",
+        quoteBackground = "#28221F",
+        codeBackground = "#302925",
+        tableHeaderBackground = "#28221F",
         markBackground = "#4A3B1A",
         markText = "#F5DFA6"
     )
@@ -68,11 +68,12 @@ class NoteDocumentPaletteOutputTest {
     private fun buildDocument(
         rawHtml: String,
         isDarkTheme: Boolean,
-        usePaperBackground: Boolean
+        usePaperBackground: Boolean,
+        isCompactPreview: Boolean = false
     ): String = buildEditorialNoteHtml(
         rawHtml = rawHtml,
         isDarkTheme = isDarkTheme,
-        isCompactPreview = false,
+        isCompactPreview = isCompactPreview,
         usePaperBackground = usePaperBackground,
         strings = strings
     )
@@ -111,17 +112,23 @@ class NoteDocumentPaletteOutputTest {
     private fun assertDocumentUsesExpectedColors(
         isDarkTheme: Boolean,
         usePaperBackground: Boolean,
+        isCompactPreview: Boolean,
         expected: ExpectedNoteColors
     ) {
-        val label = "dark=$isDarkTheme paper=$usePaperBackground"
+        val label = "dark=$isDarkTheme paper=$usePaperBackground compact=$isCompactPreview"
         val document = buildDocument(
             rawHtml = "<p>Note body</p>",
             isDarkTheme = isDarkTheme,
-            usePaperBackground = usePaperBackground
+            usePaperBackground = usePaperBackground,
+            isCompactPreview = isCompactPreview
         )
+        assertTrue(label, document.contains(EXPECTED_CSP_META))
         val css = extractCssRules(document)
         val background = expected.background(usePaperBackground)
 
+        assertEquals(label, if (isCompactPreview) "14.5px" else "16px", declaration(css, "html, body", "font-size"))
+        assertEquals(label, "1.78", declaration(css, "html, body", "line-height"))
+        assertEquals(label, if (isCompactPreview) "100%" else "720px", declaration(css, ".editorial-root", "max-width"))
         assertEquals(label, background, declaration(css, "html, body", "background-color"))
         assertEquals(label, expected.textPrimary, declaration(css, "html, body", "color"))
         assertEquals(label, expected.textPrimary, declaration(css, "h1, h2, h3, h4", "color"))
@@ -170,18 +177,21 @@ class NoteDocumentPaletteOutputTest {
     }
 
     @Test
-    fun editorialDocumentKeepsLegacyColorsInEveryThemeAndPaperCombination() {
+    fun editorialDocumentUsesGazetteColorsInEveryThemeAndPaperCombination() {
         for ((isDarkTheme, usePaperBackground) in listOf(
             false to false,
             false to true,
             true to false,
             true to true
         )) {
-            assertDocumentUsesExpectedColors(
-                isDarkTheme = isDarkTheme,
-                usePaperBackground = usePaperBackground,
-                expected = colorsFor(isDarkTheme)
-            )
+            for (isCompactPreview in listOf(false, true)) {
+                assertDocumentUsesExpectedColors(
+                    isDarkTheme = isDarkTheme,
+                    usePaperBackground = usePaperBackground,
+                    isCompactPreview = isCompactPreview,
+                    expected = colorsFor(isDarkTheme)
+                )
+            }
         }
     }
 
@@ -190,14 +200,13 @@ class NoteDocumentPaletteOutputTest {
         val lightCss = extractCssRules(
             buildDocument("<p><a href=\"https://example.com\">link</a></p>", false, true)
         )
-        // The link underline is the note accent (terracotta) at the same one-third alpha the
-        // legacy blue used; the link text itself is the full-strength accent.
-        assertEquals("1px solid #974B2955", declaration(lightCss, "a", "border-bottom"))
+        // Only the underline uses one-third alpha. The link text keeps the full accent.
+        assertEquals("1px solid #8A1F2455", declaration(lightCss, "a", "border-bottom"))
 
         val darkCss = extractCssRules(
             buildDocument("<p><a href=\"https://example.com\">link</a></p>", true, false)
         )
-        assertEquals("1px solid #EBA98655", declaration(darkCss, "a", "border-bottom"))
+        assertEquals("1px solid #EAA09A55", declaration(darkCss, "a", "border-bottom"))
     }
 
     @Test
