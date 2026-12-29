@@ -59,7 +59,7 @@ Key 的验证与保存拆成两步：`verifyApiKey` 只做网络和解析，不�
 
 `MainViewModel` 不直接调用网络，只组合 Room `Flow`、偏好和服务状态。列表使用 `ItemListRow` 投影，不加载摘要/笔记全文；搜索的执行与视图范围见 2.5。Room 流用 `stateIn(..., WhileSubscribed(5_000))` 共享，列表不在屏上时停止收集。
 
-只读列表/元数据投影（侧栏计数、分组树、标签、条目列表元数据、笔记列表）在同步突发期间做相邻去重与 500 毫秒采样合并。合并贴在 DAO 分支内部、紧贴 Room Flow（`daoProjectionFlow` 的 `flatMapLatest` lambda 内），采样等待才会挂起对 Room 流的收集，把背压传导到查询协程（20 次突发表失效只触发约 2–3 次查询）；同步结束立即重订阅并推送最新快照，非同步期间逐条即时透传。主列表的 `asSnapshot` 同样位于 DAO 分支内；笔记多词搜索对每个词源分别合并后再求交；`syncState`、详情、PDF 注释/笔记/双语配对与继续阅读有效性等实时流不做合并。`sampleWhileRunning` 的 500 毫秒窗口与 `distinctUntilChanged` 语义是本批冻结契约。
+只读列表/元数据投影（侧栏计数、分组树、标签、条目列表元数据、笔记列表）在同步突发期间做相邻去重与 500 毫秒采样合并。合并贴在 DAO 分支内部、紧贴 Room Flow（`daoProjectionFlow` 的 `flatMapLatest` lambda 内），采样等待才会挂起对 Room 流的收集，把背压传导到查询协程（20 次突发表失效只触发约 2–3 次查询）；同步结束立即重订阅并推送最新快照，非同步期间逐条即时透传。主列表的 `asSnapshot` 同样位于 DAO 分支内；笔记多词搜索对每个词源分别合并后再求交；`syncState`、详情、PDF 注释/笔记/双语配对与继续阅读有效性等实时流不做合并。`sampleWhileRunning` 的 500 毫秒窗口与 `distinctUntilChanged` 语义是固定行为约定。
 
 ### 2.5 搜索
 

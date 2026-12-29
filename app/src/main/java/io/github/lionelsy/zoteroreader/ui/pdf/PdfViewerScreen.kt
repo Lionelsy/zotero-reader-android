@@ -2268,7 +2268,7 @@ private fun PdfPageSheet(
             )
         } else if (renderMode == PdfPageRenderMode.RELEASE) {
             // Off the transformed visible window: a static placeholder keeps the sheet geometry
-            // without a loading spinner or a clickable retry surface for an unreleased page.
+            // without a loading spinner or a clickable retry surface for a page outside that window.
             Box(modifier = Modifier.fillMaxSize())
         } else if (pageState.renderFailed) {
             val renderFailedDescription = stringResource(

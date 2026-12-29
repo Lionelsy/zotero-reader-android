@@ -273,8 +273,8 @@ internal class PdfPageRenderSession<R : Any, B : Any> {
         cancelJobs()
         clearBitmapState()
     }
-    // Drops the strong bitmap reference of a still-composed session (page left the transformed
-    // visible window) without tearing it down; identity-guarded per renderer/page.
+    // Cancels attached render/prefetch jobs and drops the strong bitmap reference of a still-composed
+    // session (page left the transformed visible window) without tearing it down; identity-guarded.
     fun clearBitmap(renderer: R, pageIndex: Int) {
         if (this.renderer !== renderer || this.pageIndex != pageIndex) return
         cancelJobs()
