@@ -6,7 +6,26 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Canonical comparison key for local-mirror paths. Only `trim()` and the `content://` scheme
+ * case are normalized; authority, path, query and percent-encoding stay byte-exact so two
+ * different OS SAF grants are never claimed to be the same tree. Comparison only: take/release
+ * calls keep the trimmed original string (scheme case preserved).
+ */
+internal fun normalizeLocalMirrorPathForComparison(path: String): String {
+    val trimmed = path.trim()
+    return if (trimmed.startsWith("content://", ignoreCase = true)) {
+        "content://" + trimmed.substring("content://".length)
+    } else {
+        trimmed
+    }
+}
+
+/** True when both paths name the same folder under [normalizeLocalMirrorPathForComparison]. */
+internal fun sameLocalMirrorPath(a: String, b: String): Boolean =
+    normalizeLocalMirrorPathForComparison(a) == normalizeLocalMirrorPathForComparison(b)
 
 /**
  * Pure classification for [OneDriveFileManager.checkLocalMirrorStatus]'s collected OS facts.
@@ -82,8 +101,8 @@ internal fun planLocalMirrorUpdate(
     return when (outcome) {
         is LocalMirrorUpdateOutcome.Connected -> LocalMirrorUpdatePlan(
             persistedPath = trimmed,
-            releasePreviousPath = previousPath.takeIf {
-                it != trimmed && it.startsWith("content://", ignoreCase = true)
+            releasePreviousPath = localMirrorGrantToTake(previousPath)?.takeIf {
+                !sameLocalMirrorPath(it, trimmed)
             },
             snackbar = LocalMirrorUpdateSnackbar.Connected(R.string.viewmodel_local_folder_connected)
         )
@@ -121,6 +140,8 @@ internal fun planLocalMirrorClear(previousPath: String): LocalMirrorClearPlan =
 /**
  * Latest-probe token shared by [MainViewModel.updateLocalMirrorPath] and its status refresh.
  * A decision for an older pick is stale; a wipe during the probe aborts and releases the grant.
+ * Each generation records the normalized path of the pick that started it; a no-arg [begin]
+ * (status refresh / existing tests) advances the generation without protecting any URI.
  */
 internal sealed interface LocalMirrorProbeDecision {
     data object Apply : LocalMirrorProbeDecision
@@ -129,20 +150,47 @@ internal sealed interface LocalMirrorProbeDecision {
 }
 
 internal class LocalMirrorProbeGate {
-    private val latest = AtomicLong(0L)
+    private data class State(val generation: Long, val requestPath: String?)
 
-    fun begin(): Long = latest.incrementAndGet()
+    private val state = AtomicReference(State(generation = 0L, requestPath = null))
 
-    fun current(): Long = latest.get()
+    /** Advances the generation without registering a protected request path (status refresh). */
+    fun begin(): Long = advance(null)
+
+    /** Advances the generation and records the normalized path of this pick as the latest request. */
+    fun begin(requestedPath: String): Long =
+        advance(normalizeLocalMirrorPathForComparison(requestedPath))
+
+    fun current(): Long = state.get().generation
+
+    /** The normalized path of the latest generation, or null when it was a no-path generation. */
+    fun latestRequestPath(): String? = state.get().requestPath
+
+    /**
+     * The newer generation's request path, or null when [updateId] is still the latest generation:
+     * a probe that is still the latest request must never use itself to protect its own grant.
+     */
+    fun latestRequestPathIfNewerThan(updateId: Long): String? =
+        state.get().let { snapshot ->
+            if (snapshot.generation != updateId) snapshot.requestPath else null
+        }
+
+    private fun advance(requestPath: String?): Long {
+        while (true) {
+            val previous = state.get()
+            val next = State(generation = previous.generation + 1L, requestPath = requestPath)
+            if (state.compareAndSet(previous, next)) return next.generation
+        }
+    }
 
     fun applyDecision(updateId: Long, clearing: Boolean): LocalMirrorProbeDecision = when {
-        latest.get() != updateId -> LocalMirrorProbeDecision.Stale
+        state.get().generation != updateId -> LocalMirrorProbeDecision.Stale
         clearing -> LocalMirrorProbeDecision.AbortAndRelease
         else -> LocalMirrorProbeDecision.Apply
     }
 
     fun applyDecision(updateId: Long, clearing: () -> Boolean): LocalMirrorProbeDecision = when {
-        latest.get() != updateId -> LocalMirrorProbeDecision.Stale
+        state.get().generation != updateId -> LocalMirrorProbeDecision.Stale
         clearing() -> LocalMirrorProbeDecision.AbortAndRelease
         else -> LocalMirrorProbeDecision.Apply
     }
@@ -164,24 +212,37 @@ internal fun localMirrorGrantToTake(requestedPath: String): String? {
 }
 
 /**
- * The grant a rejected pick must give back: the one just taken for its SAF tree, unless the pick
- * is the folder already configured. Re-picking the configured folder keeps its live grant, and a
- * direct path has no grant to release.
+ * The grant a rejected, superseded, failed or aborted pick gives back: the one just taken for
+ * its SAF tree unless [previousPath], live [configuredPath], or a same-URI [newerRequestPath]
+ * still owns it. A newer pick for a different URI does not protect the old grant; a direct or
+ * blank path has none to release. Returns the trimmed original (scheme case preserved).
  */
-internal fun rejectedSafGrantToRelease(requestedPath: String, previousPath: String): String? {
+internal fun rejectedSafGrantToRelease(
+    requestedPath: String,
+    previousPath: String,
+    configuredPath: String = previousPath,
+    newerRequestPath: String? = null
+): String? {
     val trimmed = requestedPath.trim()
+    val normalized = normalizeLocalMirrorPathForComparison(trimmed)
     return trimmed.takeIf {
-        it != previousPath.trim() && it.startsWith("content://", ignoreCase = true)
+        trimmed.startsWith("content://", ignoreCase = true) &&
+            normalized != normalizeLocalMirrorPathForComparison(previousPath) &&
+            normalized != normalizeLocalMirrorPathForComparison(configuredPath) &&
+            (newerRequestPath == null ||
+                normalized != normalizeLocalMirrorPathForComparison(newerRequestPath))
     }
 }
 
 /**
- * Runs one local-mirror probe in the required order: probe readability, then check the
- * stale/clearing guards before deciding what to persist. A superseded pick or a wipe during the
- * probe never produces a persistence plan. The caller takes the SAF grant synchronously before
- * launching this probe, so a wipe cannot outrun the grant; any pick that does not become the
- * configured folder releases the grant just taken for it (unless it re-picked the configured
- * folder), including when it is superseded, cleared or fails while probing.
+ * Runs one local-mirror probe: probe readability, then stale/clearing guards before deciding.
+ * A superseded pick or a wipe never produces a persistence plan; the caller takes the SAF grant
+ * synchronously first, so a wipe cannot outrun it. A pick that does not become the configured
+ * folder gives its just-taken grant back unless the shared URI is still owned by the configured
+ * folder ([configuredPath], read live, defaulting to start-time [previousPath]) or by a newer
+ * pick for the same tree ([LocalMirrorProbeGate.latestRequestPathIfNewerThan]); this covers
+ * superseded, failed/cancelled and clearing-aborted probes. A rejected latest request passes
+ * `newerRequestPath = null` so it cannot protect itself; configured-folder protection still applies.
  */
 internal suspend fun probeLocalMirrorUpdate(
     gate: LocalMirrorProbeGate,
@@ -191,13 +252,21 @@ internal suspend fun probeLocalMirrorUpdate(
     probeStatus: suspend (String) -> LocalMirrorStatus,
     releaseSafGrant: suspend (String) -> Unit,
     isClearing: () -> Boolean,
-    strings: AppStrings
+    strings: AppStrings,
+    configuredPath: () -> String = { previousPath }
 ): LocalMirrorProbeOutcome {
     val trimmed = requestedPath.trim()
     val status = try {
         probeStatus(trimmed)
     } catch (t: Throwable) {
-        releaseChangedSafPick(trimmed, previousPath, releaseSafGrant, onCancelled = t is CancellationException)
+        releaseChangedSafPick(
+            requestedPath = trimmed,
+            previousPath = previousPath,
+            configuredPath = configuredPath(),
+            newerRequestPath = gate.latestRequestPathIfNewerThan(updateId),
+            releaseSafGrant = releaseSafGrant,
+            onCancelled = t is CancellationException
+        )
         throw t
     }
     // A newer pick/clear superseded this one while the probe was running; the gate checks that
@@ -205,17 +274,40 @@ internal suspend fun probeLocalMirrorUpdate(
     val decision = gate.applyDecision(updateId, isClearing)
     return when (decision) {
         LocalMirrorProbeDecision.Stale -> {
-            releaseChangedSafPick(trimmed, previousPath, releaseSafGrant, onCancelled = false)
+            releaseChangedSafPick(
+                requestedPath = trimmed,
+                previousPath = previousPath,
+                configuredPath = configuredPath(),
+                newerRequestPath = gate.latestRequestPathIfNewerThan(updateId),
+                releaseSafGrant = releaseSafGrant,
+                onCancelled = false
+            )
             LocalMirrorProbeOutcome.Superseded
         }
         LocalMirrorProbeDecision.AbortAndRelease -> {
-            releaseSafGrant(trimmed)
+            // A wipe must not release a URI that a newer pick or the current configuration owns;
+            // the same ownership rule as the stale and rejected paths applies here.
+            releaseChangedSafPick(
+                requestedPath = trimmed,
+                previousPath = previousPath,
+                configuredPath = configuredPath(),
+                newerRequestPath = gate.latestRequestPathIfNewerThan(updateId),
+                releaseSafGrant = releaseSafGrant,
+                onCancelled = false
+            )
             LocalMirrorProbeOutcome.AbortedForClear
         }
         LocalMirrorProbeDecision.Apply -> {
             val outcome = decideLocalMirrorUpdate(trimmed, status, strings)
             if (outcome is LocalMirrorUpdateOutcome.Rejected) {
-                rejectedSafGrantToRelease(trimmed, previousPath)?.let { releaseSafGrant(it) }
+                // This probe is still the latest request and cannot protect itself through
+                // `newerRequestPath`; only the configured folder keeps its live grant.
+                rejectedSafGrantToRelease(
+                    requestedPath = trimmed,
+                    previousPath = previousPath,
+                    configuredPath = configuredPath(),
+                    newerRequestPath = null
+                )?.let { releaseSafGrant(it) }
             }
             LocalMirrorProbeOutcome.Decided(
                 planLocalMirrorUpdate(
@@ -231,10 +323,17 @@ internal suspend fun probeLocalMirrorUpdate(
 private suspend fun releaseChangedSafPick(
     requestedPath: String,
     previousPath: String,
+    configuredPath: String,
+    newerRequestPath: String?,
     releaseSafGrant: suspend (String) -> Unit,
     onCancelled: Boolean
 ) {
-    val grant = rejectedSafGrantToRelease(requestedPath, previousPath) ?: return
+    val grant = rejectedSafGrantToRelease(
+        requestedPath = requestedPath,
+        previousPath = previousPath,
+        configuredPath = configuredPath,
+        newerRequestPath = newerRequestPath
+    ) ?: return
     if (onCancelled) {
         withContext(NonCancellable) { releaseSafGrant(grant) }
     } else {

@@ -193,6 +193,7 @@ internal fun safeDownloadFailureMessage(t: Throwable, strings: AppStrings): Stri
             t.message?.takeIf { it.isNotBlank() } ?: strings[R.string.data_onedrive_file_attachment_not_found]
         is PreSignedUrlExpiredException -> strings[R.string.data_onedrive_file_download_link_expired]
         is GraphUnauthorizedException -> strings[R.string.data_onedrive_file_auth_failed_sign_in_again_unauthorized]
+        is GraphThrottleCooldownException -> strings[R.string.data_onedrive_file_download_throttled]
         is GraphDownloadHttpException -> if (t.httpCode in OneDriveGraphClient.THROTTLE_HTTP_CODES) {
             strings[R.string.data_onedrive_file_download_throttled]
         } else {
@@ -1945,6 +1946,13 @@ class OneDriveFileManager internal constructor(
     internal val graphClient: OneDriveGraphClient = OneDriveGraphClient(okHttpClient, graphBaseUrl, strings)
     internal var clock: () -> Long = { System.currentTimeMillis() }
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+
+    /** Monotonic clock for the shared gate; tests inject `{ testScheduler.currentTime }`.
+     * Separate from [clock] (epoch wall clock for `lastOpenedAt`/mtime only). */
+    internal var throttleClock: () -> Long = { System.nanoTime() / 1_000_000L }
+    /** Shared 429/503 gate for every Graph metadata/content call of this manager (per instance,
+     * never a companion object); the lambda reads [throttleClock] on every check. */
+    internal val throttleGate: OneDriveThrottleGate = OneDriveThrottleGate(clock = { throttleClock() })
     internal var cacheLimitProvider: () -> Long = { prefs.cacheLimitBytes }
     internal var unverifiedCopyLister: (File) -> Array<File>? = { it.listFiles() }
     internal var unverifiedCopyDeleter: (File) -> Boolean = { it.delete() }
@@ -4776,6 +4784,12 @@ class OneDriveFileManager internal constructor(
                 updateState(safeKey, DownloadState.Idle)
                 return Result.failure(PrefetchBudgetExceededException(safeKey))
             }
+            // Budget exhausted: skip remaining remote candidates (incl. unknown-size rows with
+            // `cachedSizeBytes <= 0`) before slot/token/metadata; local hits already returned.
+            if (prefetchBudget != null && prefetchBudget.remainingBytes <= 0L) {
+                updateState(safeKey, DownloadState.Idle)
+                return Result.failure(PrefetchBudgetExceededException(safeKey))
+            }
             updateState(safeKey, DownloadState.Downloading(safeKey, bytesRead = 0L, totalBytes = -1L))
 
             awaitDownloadSlot(operation, handle, safeKey)
@@ -4792,13 +4806,30 @@ class OneDriveFileManager internal constructor(
             }
 
             var retriedAuth = false
-            var resolveResult = graphClient.resolveDriveItem(
-                accessToken = accessToken,
-                basePath = prefs.oneDriveBasePath,
-                attachment = attachment,
-                handle = handle
-            )
-
+            var resolveResult: GraphResolveResult? = null
+            var fastFailedByCooldown = false
+            // Every metadata request first passes the shared gate: short cooldown -> wait for the
+            // shared deadline in cancellable slices; long (> cap) cooldown -> fail fast, no request.
+            suspend fun resolveOnceWithThrottleGate(attempt: Int) {
+                if (fastFailedByCooldown) return
+                try {
+                    awaitSharedThrottlePermit(
+                        safeKey = safeKey,
+                        handle = handle,
+                        operation = operation,
+                        attempt = attempt
+                    )
+                    resolveResult = graphClient.resolveDriveItem(
+                        accessToken = accessToken,
+                        basePath = prefs.oneDriveBasePath,
+                        attachment = attachment,
+                        handle = handle
+                    )
+                } catch (_: GraphThrottleCooldownException) {
+                    fastFailedByCooldown = true
+                }
+            }
+            resolveOnceWithThrottleGate(attempt = 0)
             if (resolveResult is GraphResolveResult.Unauthorized) {
                 retriedAuth = true
                 accessToken = authService.forceRefreshAccessToken().getOrElse { err ->
@@ -4807,55 +4838,48 @@ class OneDriveFileManager internal constructor(
                     val safeErr = if (err is OneDriveAuthException) err else safeDownloadException(err, msg)
                     return Result.failure(safeErr)
                 }
-                resolveResult = graphClient.resolveDriveItem(
-                    accessToken = accessToken,
-                    basePath = prefs.oneDriveBasePath,
-                    attachment = attachment,
-                    handle = handle
-                )
+                resolveOnceWithThrottleGate(attempt = 0)
             }
-
-            // Graph throttling (HTTP 429/503) on the metadata lookup: wait once, honouring the
-            // server's Retry-After up to [maxThrottleWaitSeconds], then retry the lookup. If the
-            // server asks for more than the cap we do NOT shorten the wait - the retry is skipped
-            // and the throttled failure surfaces. A second throttle answer falls through to the
-            // Error branch below with a static "too many requests" message.
+            // Every real 429/503 advances the shared gate (even when this entry will not retry);
+            // then wait for the shared deadline and retry once. Over cap: true deadline recorded,
+            // this entry fails, later entries fast-fail in that window (no request).
             var throttledResolveRetries = 0
-            while (true) {
+            while (!fastFailedByCooldown) {
                 val throttleError = resolveResult as? GraphResolveResult.Error ?: break
                 val isThrottled = (throttleError.httpCode ?: 0) in OneDriveGraphClient.THROTTLE_HTTP_CODES
-                if (!isThrottled || throttledResolveRetries >= MAX_THROTTLED_RESOLVE_RETRIES) break
-                val waitMs = throttleWaitMillis(
-                    retryAfterSeconds = throttleError.retryAfterSeconds,
-                    maxWaitSeconds = maxThrottleWaitSeconds
-                ) ?: break
+                if (!isThrottled) break
+                val outcome = recordGraphThrottle(throttleError.retryAfterSeconds)
+                if (throttledResolveRetries >= MAX_THROTTLED_RESOLVE_RETRIES) break
+                if (outcome.ownWaitMillis == null) break
                 throttledResolveRetries++
                 runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_throttle_wait:$throttledResolveRetries") }
                 progressGate.reset()
                 updateState(safeKey, DownloadState.Downloading(safeKey, bytesRead = 0L, totalBytes = -1L))
-                awaitCancellableRetryDelay(
-                    waitMs = waitMs,
-                    safeKey = safeKey,
-                    handle = handle,
-                    operation = operation,
-                    reason = DownloadWaitReason.THROTTLED,
-                    attempt = throttledResolveRetries
-                )
-                resolveResult = graphClient.resolveDriveItem(
-                    accessToken = accessToken,
-                    basePath = prefs.oneDriveBasePath,
-                    attachment = attachment,
-                    handle = handle
-                )
+                try {
+                    awaitSharedThrottlePermit(
+                        safeKey = safeKey,
+                        handle = handle,
+                        operation = operation,
+                        attempt = throttledResolveRetries,
+                        initialWaitMillis = outcome.ownWaitMillis
+                    )
+                } catch (_: GraphThrottleCooldownException) {
+                    fastFailedByCooldown = true
+                    break
+                }
+                resolveOnceWithThrottleGate(attempt = throttledResolveRetries)
             }
-
-            val driveItem = when (resolveResult) {
-                is GraphResolveResult.Found -> resolveResult.item
+            val driveItem: GraphDriveItemDto = if (fastFailedByCooldown) {
+                val safeErrMsg = strings[R.string.data_onedrive_file_resolve_throttled]
+                updateState(safeKey, DownloadState.Failed(safeKey, safeErrMsg, isNotFound = false))
+                return Result.failure(SafeDownloadException(safeErrMsg))
+            } else when (val resolved = resolveResult) {
+                is GraphResolveResult.Found -> resolved.item
                 is GraphResolveResult.NotFound -> {
-                    val safeNotFoundMsg = SecretRedactor.redactText(resolveResult.message)
+                    val safeNotFoundMsg = SecretRedactor.redactText(resolved.message)
                     updateState(safeKey, DownloadState.Failed(safeKey, safeNotFoundMsg, isNotFound = true))
                     // Keep the reason-specific text (e.g. WRONG_NAME_ONLY's actual candidates)
-                    // visible to the reader snackbar, not only in the inline detail banner.
+                    // visible to the reader snackbar, not only the inline detail banner.
                     return Result.failure(SafeAttachmentNotFoundException(safeNotFoundMsg))
                 }
                 is GraphResolveResult.Unauthorized -> {
@@ -4864,11 +4888,11 @@ class OneDriveFileManager internal constructor(
                     return Result.failure(OneDriveAuthException(msg, oauthError = "session_expired", requiresReauth = true))
                 }
                 is GraphResolveResult.Error -> {
-                    val isThrottled = (resolveResult.httpCode ?: 0) in OneDriveGraphClient.THROTTLE_HTTP_CODES
+                    val isThrottled = (resolved.httpCode ?: 0) in OneDriveGraphClient.THROTTLE_HTTP_CODES
                     val safeErrMsg = if (isThrottled) {
                         strings[R.string.data_onedrive_file_resolve_throttled]
                     } else {
-                        SecretRedactor.redactText(resolveResult.message)
+                        SecretRedactor.redactText(resolved.message)
                             .ifBlank { strings[R.string.data_onedrive_file_resolve_failed] }
                     }
                     updateState(safeKey, DownloadState.Failed(safeKey, safeErrMsg, isNotFound = false))
@@ -4876,10 +4900,11 @@ class OneDriveFileManager internal constructor(
                         SafeDownloadException(
                             safeErrMsg,
                             requiresOneDrivePathSettings =
-                                resolveResult.pathError?.isOneDriveBasePathProblem == true
+                                resolved.pathError?.isOneDriveBasePathProblem == true
                         )
                     )
                 }
+                null -> error("OneDrive metadata resolution produced no result and no cooldown fast-fail")
             }
 
             if (handle.isCancelled || operation.isCancelled) {
@@ -4958,12 +4983,15 @@ class OneDriveFileManager internal constructor(
                 }
             }
 
+            var attempt = 0
             // One full download attempt, including the pre-signed URL -> authenticated /content ->
             // token-refresh fallback chain. Kept as a local suspend function so the bounded
             // transient-retry loop below can replay the WHOLE chain from scratch; every replay
             // deletes the partial .part file first (no Range/resume: server support is unverified).
             suspend fun runDownloadAttempt(): Result<Long> {
+                // Every Graph call (initial, fallback or refreshed) first passes the shared throttle gate; a long cooldown throws [GraphThrottleCooldownException] without a request.
                 return try {
+                    awaitSharedThrottlePermit(safeKey, handle, operation, attempt)
                     Result.success(
                         graphClient.downloadToPartFile(
                             item = driveItem,
@@ -4981,6 +5009,7 @@ class OneDriveFileManager internal constructor(
                     cleanupFileQuietly(tempPartFile)
                     downloadReservation?.releaseAll()
                     try {
+                        awaitSharedThrottlePermit(safeKey, handle, operation, attempt)
                         Result.success(
                             graphClient.downloadToPartFile(
                                 item = driveItem,
@@ -5003,6 +5032,7 @@ class OneDriveFileManager internal constructor(
                                 val safeErr = if (err is OneDriveAuthException) err else safeDownloadException(err, msg)
                                 return Result.failure(safeErr)
                             }
+                            awaitSharedThrottlePermit(safeKey, handle, operation, attempt)
                             Result.success(
                                 graphClient.downloadToPartFile(
                                     item = driveItem,
@@ -5029,6 +5059,7 @@ class OneDriveFileManager internal constructor(
                             val safeErr = if (err is OneDriveAuthException) err else safeDownloadException(err, msg)
                             return Result.failure(safeErr)
                         }
+                        awaitSharedThrottlePermit(safeKey, handle, operation, attempt)
                         Result.success(
                             graphClient.downloadToPartFile(
                                 item = driveItem,
@@ -5046,12 +5077,11 @@ class OneDriveFileManager internal constructor(
                 }
             }
 
-            // Bounded whole-file retry for transient transport failures (socket timeout/reset,
-            // "unexpected end of stream") and Graph throttling (429/503, honouring Retry-After).
-            // Terminal failures - auth, other HTTP statuses, path validation, cancellation - are
-            // re-thrown untouched to the existing catch chain below.
+            // Bounded whole-file retry for transient transport failures and Graph throttling.
+            // Every real 429/503 advances the shared gate (even without replay); throttle replay
+            // waits for the shared deadline, a long cooldown fails fast; terminal failures
+            // (incl. a cooldown fast-fail) re-throw to the existing catch chain below.
             var bytesDownloaded = 0L
-            var attempt = 0
             while (true) {
                 attempt++
                 try {
@@ -5066,6 +5096,13 @@ class OneDriveFileManager internal constructor(
                     throw ce
                 } catch (t: Throwable) {
                     if (t is PrefetchBudgetExceededException) throw t
+                    if (t is GraphThrottleCooldownException) throw t
+                    val throttled = isThrottleFailure(t)
+                    val throttleOutcome = if (throttled) {
+                        recordGraphThrottle((t as GraphDownloadHttpException).retryAfterSeconds)
+                    } else {
+                        null
+                    }
                     val delayMs = transientDownloadRetryDelayMs(t, maxThrottleWaitSeconds)
                     if (delayMs == null || attempt >= MAX_TRANSIENT_DOWNLOAD_ATTEMPTS ||
                         handle.isCancelled || operation.isCancelled
@@ -5077,18 +5114,24 @@ class OneDriveFileManager internal constructor(
                     runCatching { SafeCrashRecorder.leaveBreadcrumb("onedrive_download_retry:$attempt") }
                     progressGate.reset()
                     updateState(safeKey, DownloadState.Downloading(safeKey, bytesRead = 0L, totalBytes = -1L))
-                    awaitCancellableRetryDelay(
-                        waitMs = delayMs,
-                        safeKey = safeKey,
-                        handle = handle,
-                        operation = operation,
-                        reason = if (isThrottleFailure(t)) {
-                            DownloadWaitReason.THROTTLED
-                        } else {
-                            DownloadWaitReason.TRANSIENT
-                        },
-                        attempt = attempt
-                    )
+                    if (throttled) {
+                        awaitSharedThrottlePermit(
+                            safeKey = safeKey,
+                            handle = handle,
+                            operation = operation,
+                            attempt = attempt,
+                            initialWaitMillis = throttleOutcome?.ownWaitMillis
+                        )
+                    } else {
+                        awaitCancellableRetryDelay(
+                            waitMs = delayMs,
+                            safeKey = safeKey,
+                            handle = handle,
+                            operation = operation,
+                            reason = DownloadWaitReason.TRANSIENT,
+                            attempt = attempt
+                        )
+                    }
                 }
             }
 
@@ -5470,6 +5513,70 @@ class OneDriveFileManager internal constructor(
         }
     }
 
+    /** Records one real Graph 429/503 answer on the shared gate using the current cap. */
+    private fun recordGraphThrottle(retryAfterSeconds: Long?): OneDriveThrottleGate.ThrottleOutcome =
+        throttleGate.recordThrottle(retryAfterSeconds, maxThrottleWaitSeconds)
+
+    /**
+     * Waits for the shared gate, or throws [GraphThrottleCooldownException] in a long (> cap)
+     * cooldown. Wait slices are <= [RETRY_DELAY_CANCEL_POLL_MS] and re-check
+     * `handle/operation.isCancelled`, so a flag-only cancel is honoured within 500 ms virtual
+     * time. Publishes the existing [DownloadWaitReason.THROTTLED] notice; [initialWaitMillis]
+     * keeps the first notice's total equal to the entry's own Retry-After for the 1 s contract.
+     */
+    private suspend fun awaitSharedThrottlePermit(
+        safeKey: String,
+        handle: ActiveDownloadHandle,
+        operation: ActiveOperation,
+        attempt: Int,
+        initialWaitMillis: Long? = null
+    ) {
+        var published: DownloadWaitNotice? = null
+        var shownSeconds = 0L
+        try {
+            while (true) {
+                if (handle.isCancelled || operation.isCancelled) {
+                    throw DownloadCancelledException(safeKey)
+                }
+                currentCoroutineContext().ensureActive()
+                when (val permit = throttleGate.check()) {
+                    OneDriveThrottleGate.Permit.Proceed -> return
+                    is OneDriveThrottleGate.Permit.FastFail ->
+                        throw GraphThrottleCooldownException(permit.remainingSeconds)
+                    is OneDriveThrottleGate.Permit.Wait -> {
+                        val remainingMs = permit.remainingMillis
+                        val seconds = waitRemainingSeconds(remainingMs)
+                        val previous = published
+                        if (previous == null) {
+                            val firstWaitMs = initialWaitMillis ?: remainingMs
+                            val first = DownloadWaitNotice(
+                                attachmentKey = safeKey,
+                                reason = DownloadWaitReason.THROTTLED,
+                                attempt = attempt,
+                                totalMillis = firstWaitMs,
+                                remainingMillis = firstWaitMs
+                            )
+                            published = first
+                            shownSeconds = waitRemainingSeconds(firstWaitMs)
+                            publishWaitNotice(first)
+                        } else if (seconds != shownSeconds) {
+                            val updated = previous.copy(
+                                totalMillis = maxOf(previous.totalMillis, remainingMs),
+                                remainingMillis = remainingMs
+                            )
+                            published = updated
+                            shownSeconds = seconds
+                            publishWaitNotice(updated)
+                        }
+                        delay(minOf(remainingMs, RETRY_DELAY_CANCEL_POLL_MS))
+                    }
+                }
+            }
+        } finally {
+            clearWaitNotice(safeKey)
+        }
+    }
+
     private fun updateState(attachmentKey: String, state: DownloadState) {
         _downloadStates.update { current ->
             if (state is DownloadState.Idle) {
@@ -5598,7 +5705,8 @@ class OneDriveFileManager internal constructor(
             val requestedSeconds = (retryAfterSeconds ?: DEFAULT_THROTTLE_WAIT_SECONDS)
                 .coerceAtLeast(1L)
             if (requestedSeconds > maxWaitSeconds.coerceAtLeast(1L)) return null
-            return requestedSeconds * 1000L
+            // Saturate instead of wrapping negative on an absurd Retry-After header.
+            return requestedSeconds.coerceAtMost(Long.MAX_VALUE / 1000L) * 1000L
         }
 
         /**
@@ -5620,6 +5728,7 @@ class OneDriveFileManager internal constructor(
                 t.httpCode in OneDriveGraphClient.THROTTLE_HTTP_CODES ->
                 throttleWaitMillis(t.retryAfterSeconds, maxThrottleWaitSeconds)
             t is GraphDownloadHttpException -> null
+            t is GraphThrottleCooldownException -> null
             t is PreSignedUrlExpiredException ||
                 t is GraphUnauthorizedException ||
                 t is OneDriveAuthException ||
