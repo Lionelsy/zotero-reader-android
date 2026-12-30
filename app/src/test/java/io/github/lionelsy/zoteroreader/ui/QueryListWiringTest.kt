@@ -40,8 +40,8 @@ import java.io.IOException
 /**
  * Behaviour tests for the query/list seam layer:
  *
- * - notes and item searches keep the full-text SQL shape (whole-library notes, per-word LIKE
- *   passes intersected by key, FTS + LIKE merged, hidden-author labels, the word cap);
+ * - notes and item searches keep the full-text SQL shape (whole-library notes, a single
+ *   multi-term LIKE statement, FTS + LIKE merged, hidden-author labels, the word cap);
  * - a scoped search intersects whole-library hits with the view's own rows without inheriting a
  *   SQL order;
  * - every searched non-root view offers the whole-library action;

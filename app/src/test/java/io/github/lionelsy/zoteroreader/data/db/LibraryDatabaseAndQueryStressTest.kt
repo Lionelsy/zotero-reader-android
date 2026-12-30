@@ -87,8 +87,8 @@ class LibraryDatabaseAndQueryStressTest {
         val fiveThousandTokens = (1..5_000).joinToString(" ") { "token$it" }
         val longSingleToken = "x".repeat(500)
         // A query that needs more tokens than one MATCH may carry must not be silently truncated:
-        // an empty result sends the caller to the per-word LIKE intersection, which requires every
-        // word instead of only the first MAX_FTS_TOKENS.
+        // an empty result sends the caller to the single multi-term LIKE statement, which requires
+        // every word instead of only the first MAX_FTS_TOKENS.
         assertEquals(
             "",
             LibraryQueryHelpers.buildFtsMatchQuery("$longSingleToken $fiveThousandTokens")

@@ -8,8 +8,8 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
  * Main-thread snapshot for the cold-start staging machine; never reads AppPreferences (unbound:
  * startup-seed path from settings.value.localStorageMirrorPath; bound: live value). [currentEpoch]
  * is MainViewModel.libraryEpoch() ((clearAllEpoch shl 32) | zoteroAccountEpoch); [clearEpoch] is
- * clearAllEpoch alone, separating a clear-all generation change (grants already released: no
- * release on drop) from an account switch.
+ * clearAllEpoch alone, separating a clear-all generation change from an account switch. Every
+ * drop returns the staged grant through the same configured/newer protection rule.
  */
 internal data class LocalMirrorStartupSnapshot(
     val deferred: Boolean,
