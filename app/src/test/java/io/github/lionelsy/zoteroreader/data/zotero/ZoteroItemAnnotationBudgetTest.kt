@@ -433,6 +433,33 @@ class ZoteroItemAnnotationBudgetTest {
             ZoteroCreatorDto(creatorType = "author", firstName = "Ctrl", lastName = "\u0001".repeat(1_024)),
             secondDecoded[0]
         )
+
+        val keptCreatorsItem = ZoteroJsonParser.parseLibraryItem(
+            "ITEM0003",
+            12L,
+            "journalArticle",
+            null,
+            obj(
+                "itemType" to str("journalArticle"),
+                "title" to str("Kept Creator Summary Clip"),
+                "creators" to creatorsElement(
+                    listOf(
+                        ZoteroCreatorDto(
+                            creatorType = "author",
+                            firstName = "Ada",
+                            lastName = "L".repeat(12_000)
+                        )
+                    )
+                )
+            )
+        ).item
+
+        val keptCreatorsJsonBytes = ZoteroJsonParser.utf8ByteLength(keptCreatorsItem.creatorsJson)
+        assertTrue(keptCreatorsJsonBytes in 12_001..131_072)
+        assertTrue(keptCreatorsItem.creatorsJson.contains("L".repeat(12_000)))
+        assertEquals("L".repeat(8_192), keptCreatorsItem.creatorsSummary)
+        assertEquals(8_192, ZoteroJsonParser.utf8ByteLength(keptCreatorsItem.creatorsSummary))
+        assertTrue(itemRowUtf8Bytes(keptCreatorsItem) <= 524_288)
     }
 
     @Test
