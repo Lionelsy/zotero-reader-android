@@ -54,21 +54,22 @@ internal fun <D : Any, T> Flow<D?>.daoProjectionFlow(
 /** Coalesced DAO sources handed to [noteSummariesForQueryFlow]. */
 internal class NoteSummarySources(
     val allNotes: () -> Flow<List<NoteSummaryRow>>,
-    val searchNotes: (String) -> Flow<List<NoteSummaryRow>>
+    val searchNotes: (List<String>) -> Flow<List<NoteSummaryRow>>
 )
+
 /**
  * Per-source sync coalescing for the notes-list query: each DAO source is wrapped individually
- * before the multi-token `combine` inside [noteSummariesForQueryFlow], so the sample delay
- * backpressures every token's Room flow; coalescing only the combined output would let `combine`
- * drain all token queries eagerly.
+ * before [noteSummariesForQueryFlow] collects it, so the sample delay backpressures the Room flow
+ * itself; coalescing only the projected output would let the collector drain the query eagerly.
+ * The multi-word search is one DAO source (one combined SQL statement), so it is wrapped as one.
  */
 internal fun coalescedNoteSources(
     allNotes: () -> Flow<List<NoteSummaryRow>>,
-    searchNotes: (String) -> Flow<List<NoteSummaryRow>>,
+    searchNotes: (List<String>) -> Flow<List<NoteSummaryRow>>,
     syncRunning: Flow<Boolean>
 ): NoteSummarySources = NoteSummarySources(
     allNotes = { allNotes().coalesceDuringSync(syncRunning) },
-    searchNotes = { pattern -> searchNotes(pattern).coalesceDuringSync(syncRunning) }
+    searchNotes = { terms -> searchNotes(terms).coalesceDuringSync(syncRunning) }
 )
 
 /** Sidebar badges projected from one SQL snapshot; the caller coalesces the DAO source. */

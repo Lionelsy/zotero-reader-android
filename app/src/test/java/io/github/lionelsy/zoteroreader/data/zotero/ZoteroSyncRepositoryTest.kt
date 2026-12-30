@@ -1,5 +1,6 @@
 package io.github.lionelsy.zoteroreader.data.zotero
 
+import androidx.sqlite.db.SupportSQLiteQuery
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AnnotationEntity
@@ -16,6 +17,7 @@ import io.github.lionelsy.zoteroreader.data.db.FtsNotesPageRequest
 import io.github.lionelsy.zoteroreader.data.db.ItemFtsEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemFtsSourceRow
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
+import io.github.lionelsy.zoteroreader.data.db.ItemLocalStateRow
 import io.github.lionelsy.zoteroreader.data.db.ItemListMetaRow
 import io.github.lionelsy.zoteroreader.data.db.ItemManualTagRow
 import io.github.lionelsy.zoteroreader.data.db.ItemNoteCountRow
@@ -6479,6 +6481,10 @@ class ZoteroSyncRepositoryTest {
 
         override fun searchItemListRowsLike(pattern: String): Flow<List<ItemSearchListRow>> = flowOf(emptyList())
 
+        override fun searchItemListRowsLikeTerms(query: SupportSQLiteQuery): Flow<List<ItemSearchListRow>> = flowOf(emptyList())
+
+        override fun searchNoteSummariesByTerms(query: SupportSQLiteQuery): Flow<List<NoteSummaryRow>> = flowOf(emptyList())
+
         override fun observeAllNoteSummaries(): Flow<List<NoteSummaryRow>> =
             flowOf(notes.values.filter { !it.isDeleted }.map { it.toSummaryRow() })
 
@@ -6835,6 +6841,13 @@ class ZoteroSyncRepositoryTest {
         override suspend fun getItemsByKeys(keys: List<String>): List<ItemEntity> {
             require(keys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${keys.size}" }
             return keys.mapNotNull { items[it] }
+        }
+
+        override suspend fun getItemLocalStatesByKeys(keys: List<String>): List<ItemLocalStateRow> {
+            require(keys.size <= 999) { "SQLite 999 bind-parameter limit exceeded: ${keys.size}" }
+            return keys.mapNotNull { k ->
+                items[k]?.let { ItemLocalStateRow(it.key, it.isRead, it.lastReadAt, it.hasPdfAttachment, it.hasBilingualDualPdf, it.hasCachedPdf) }
+            }
         }
 
         override suspend fun getAnnotationVersionsByKeys(

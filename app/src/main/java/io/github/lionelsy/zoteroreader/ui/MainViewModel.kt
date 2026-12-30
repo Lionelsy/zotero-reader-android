@@ -7,6 +7,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.sqlite.db.SimpleSQLiteQuery
 import io.github.lionelsy.zoteroreader.OAuthCallbackStatus
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.OAuthPasteResult
@@ -23,10 +24,10 @@ import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.db.ItemListMetaRow
-import io.github.lionelsy.zoteroreader.data.db.ItemSearchListRow
 import io.github.lionelsy.zoteroreader.data.db.LastReadAtWriteCoalescer
 import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
+import io.github.lionelsy.zoteroreader.data.db.MultiTermSearchSql
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteLoadResult
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
@@ -2452,23 +2453,26 @@ class MainViewModel(
      * Notes-list search must look at the whole note body, but the list itself may only receive the
      * bounded preview projection. The old implementation filtered [NoteSummaryRow.previewText] in
      * Kotlin, which is `SUBSTR(plainText, 1, 500)`, so a keyword after character 500 was silently
-     * unreachable. A non-empty query now runs [LibraryDao.searchNoteSummaries], which matches
-     * `notes.plainText` (plus note title / parent item title) in SQLite and still selects only the
-     * 500-character preview. Multiple whitespace-separated words must all match (one SQL pass per
-     * word, intersected by note key), mirroring the item list. A query over
+     * unreachable. A non-empty query now runs [LibraryDao.searchNoteSummariesByTerms], one
+     * combined SQL statement built by [MultiTermSearchSql.noteSearchSql] that matches
+     * `notes.plainText` (plus note title / parent item title) in SQLite across every word and
+     * still selects only the 500-character preview. A query over
      * [LibraryQueryHelpers.classifySearchQuery]'s limits (more than 200 trimmed chars or more than
      * [LibraryQueryHelpers.MAX_FTS_TOKENS] words) shows no rows and runs no SQL; the list pane
      * shows the shared limit notice.
      */
     private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> =
         daoFlow { dao ->
-            // Coalesce each DAO source before noteSummariesForQueryFlow's multi-token combine,
-            // so the sample delay backpressures every token query instead of the combine
-            // draining them eagerly.
+            // Coalesce each DAO source before noteSummariesForQueryFlow collects it, so the
+            // sample delay backpressures the multi-term Room query instead of the collector
+            // draining it eagerly.
             val sources = coalescedNoteSources(
                 allNotes = { dao.observeAllNoteSummaries() },
-                searchNotes = { pattern ->
-                    dao.searchNoteSummaries(pattern).perfTraceFirstEmission("vm.search.notes")
+                searchNotes = { terms ->
+                    val bound = MultiTermSearchSql.noteSearchSql(terms)
+                    dao.searchNoteSummariesByTerms(
+                        SimpleSQLiteQuery(bound.sql, bound.args.toTypedArray<Any?>())
+                    ).perfTraceFirstEmission("vm.search.notes")
                 },
                 syncRunning = syncRunning
             )
@@ -6180,22 +6184,9 @@ class MainViewModel(
     }
 
     /**
-     * One LIKE pass per whitespace-separated word, intersected by item key. SQLite still receives
-     * one pattern per call, so the statement keeps a single parameter; the intersection is what
-     * makes every word required while letting the words match different columns (one in the
-     * title, another in an author's name). One word stays exactly one query.
-     */
-    private fun likeRowsForTerms(terms: List<String>): Flow<List<ItemSearchListRow>> =
-        likeRowsForTermsFlow(
-            terms = terms,
-            searchLike = { pattern -> libraryDao.searchItemListRowsLike(pattern) },
-            onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
-        )
-
-    /**
      * FTS stays one MATCH query on the full query (its tokenizer already requires every word),
-     * unless the query needs more tokens than one MATCH may carry: then the per-word LIKE
-     * intersection is the whole search. The shared classification
+     * unless the query needs more tokens than one MATCH may carry: then the single multi-word
+     * LIKE statement is the whole search. The shared classification
      * ([LibraryQueryHelpers.classifySearchQuery]) is checked once, before either side runs;
      * over-limit queries run neither FTS nor LIKE.
      */
@@ -6208,8 +6199,11 @@ class MainViewModel(
             searchFts = { ftsQuery ->
                 dao.searchItemListRowsFts(ftsQuery).perfTraceFirstEmission("vm.search.fts")
             },
-            searchLike = { pattern ->
-                dao.searchItemListRowsLike(pattern).perfTraceFirstEmission("vm.search.like")
+            searchLike = { terms ->
+                val bound = MultiTermSearchSql.itemLikeSearchSql(terms)
+                dao.searchItemListRowsLikeTerms(
+                    SimpleSQLiteQuery(bound.sql, bound.args.toTypedArray<Any?>())
+                ).perfTraceFirstEmission("vm.search.like")
             },
             onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) },
             onAuthorHits = { safeQuery, matchedAuthors ->

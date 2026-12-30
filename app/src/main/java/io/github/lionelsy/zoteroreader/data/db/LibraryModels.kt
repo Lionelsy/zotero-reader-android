@@ -58,6 +58,18 @@ data class SyncedRecordKeyVersion(
     val version: Long
 )
 
+/** Narrow local-only projection of one `items` row used by
+ *  [LibraryDao.upsertItemsPreservingLocalState]: five local columns plus the primary key, never a
+ *  text column, so legacy oversized rows stay CursorWindow-safe on the merge read. */
+data class ItemLocalStateRow(
+    val key: String,
+    val isRead: Boolean = false,
+    val lastReadAt: Long = 0L,
+    val hasPdfAttachment: Boolean = false,
+    val hasBilingualDualPdf: Boolean = false,
+    val hasCachedPdf: Boolean = false
+)
+
 data class NoteWithItemInfo(
     @Embedded val note: NoteEntity,
     val parentItemTitle: String?
