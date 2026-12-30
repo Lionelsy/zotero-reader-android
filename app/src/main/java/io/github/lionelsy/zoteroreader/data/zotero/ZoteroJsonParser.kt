@@ -62,6 +62,45 @@ object ZoteroJsonParser {
     internal const val OVERSIZED_NOTE_TRUNCATED_NOTICE_HTML =
         "\n" + NoteStoredNotice.TRUNCATED_END_MARKER
 
+    // Item / annotation row UTF-8 byte budgets (protect the ~2 MB CursorWindow).
+    // Hard ceiling for the sum of every string column of one `items` row (UTF-8 bytes); the
+    // per-column caps below sum to 491,792 bytes (annotations: 328,512).
+
+    internal const val MAX_ITEM_ROW_TEXT_UTF8_BYTES = 512 * 1024
+    internal const val MAX_ANNOTATION_ROW_TEXT_UTF8_BYTES = 512 * 1024
+
+    /** Keys (`items.key`, `annotations.key`, `annotations.parentAttachmentKey`): validated, never truncated. */
+    internal const val MAX_TEXT_KEY_UTF8_BYTES = 64
+    internal const val MAX_ITEM_TYPE_UTF8_BYTES = 64
+    internal const val MAX_ITEM_TITLE_UTF8_BYTES = 8 * 1024
+    internal const val MAX_CREATORS_JSON_UTF8_BYTES = 128 * 1024
+    internal const val MAX_CREATORS_SUMMARY_UTF8_BYTES = 8 * 1024
+    internal const val MAX_ITEM_DATE_UTF8_BYTES = 256
+    internal const val MAX_ITEM_YEAR_UTF8_BYTES = 16
+    internal const val MAX_ITEM_PUBLICATION_TITLE_UTF8_BYTES = 4 * 1024
+    internal const val MAX_ITEM_DOI_UTF8_BYTES = 1024
+    internal const val MAX_ITEM_URL_UTF8_BYTES = 8 * 1024
+    internal const val MAX_ITEM_ABSTRACT_UTF8_BYTES = 192 * 1024
+    internal const val MAX_ITEM_EXTRA_UTF8_BYTES = 128 * 1024
+    internal const val MAX_ITEM_CITATION_KEY_UTF8_BYTES = 1024
+    internal const val MAX_ITEM_VOLUME_UTF8_BYTES = 256
+    internal const val MAX_ITEM_ISSUE_UTF8_BYTES = 256
+    internal const val MAX_ITEM_PAGES_UTF8_BYTES = 256
+    internal const val MAX_ITEM_PUBLISHER_UTF8_BYTES = 1024
+    internal const val MAX_ITEM_DATE_ADDED_UTF8_BYTES = 64
+    internal const val MAX_ITEM_DATE_MODIFIED_UTF8_BYTES = 64
+
+    internal const val MAX_ANNOTATION_TYPE_UTF8_BYTES = 64
+    internal const val MAX_ANNOTATION_TEXT_UTF8_BYTES = 192 * 1024
+    internal const val MAX_ANNOTATION_COMMENT_UTF8_BYTES = 128 * 1024
+    internal const val MAX_ANNOTATION_COLOR_UTF8_BYTES = 64
+    internal const val MAX_ANNOTATION_PAGE_LABEL_UTF8_BYTES = 256
+    internal const val MAX_ANNOTATION_SORT_INDEX_UTF8_BYTES = 256
+    internal const val MAX_ANNOTATION_DATE_MODIFIED_UTF8_BYTES = 64
+
+    /** Per-string-field sub-cap applied to a creator only when `creatorsJson` must be trimmed. */
+    internal const val MAX_CREATOR_FIELD_UTF8_BYTES = 1024
+
     private val USER_ID_REGEX = Regex("""^\d{1,12}$""")
     private val YEAR_REGEX = Regex("""(?<!\d)(1\d{3}|2\d{3})(?!\d)""")
     private val CITATION_KEY_EXTRA_REGEX = Regex("""(?i)^citation\s*key\s*:\s*(.+)$""")
@@ -433,95 +472,74 @@ object ZoteroJsonParser {
         meta: ZoteroItemMetaDto?,
         data: JsonObject
     ): ParsedLibraryItem {
-        val title = firstNonBlank(
-            data.optString("title"),
-            data.optString("caseName"),
-            data.optString("nameOfAct"),
-            data.optString("subject"),
-            data.optString("shortTitle")
-        ).ifEmpty { "(Untitled)" }
+        // Keys join item_collections / item_tags / item_fts: validate, never truncate.
+        require(utf8ByteLength(key) <= MAX_TEXT_KEY_UTF8_BYTES) { "item key exceeds UTF-8 budget" }
+
+        val title = clipUtf8(
+            firstNonBlank(data.optString("title"), data.optString("caseName"), data.optString("nameOfAct"), data.optString("subject"), data.optString("shortTitle")).ifEmpty { "(Untitled)" },
+            MAX_ITEM_TITLE_UTF8_BYTES
+        )
 
         val creators = parseCreators(data["creators"])
-        val creatorsJson = if (creators.isEmpty()) {
-            "[]"
-        } else {
-            json.encodeToString(ListSerializer(ZoteroCreatorDto.serializer()), creators)
-        }
-        val creatorsSummary = formatCreatorsSummary(creators, meta?.creatorSummary)
+        val boundedCreators = boundCreatorsJson(creators)
+        val creatorsSummary = clipUtf8(
+            formatCreatorsSummary(boundedCreators.keptCreators, meta?.creatorSummary),
+            MAX_CREATORS_SUMMARY_UTF8_BYTES
+        )
 
         val rawDate = data.optString("date").ifEmpty { meta?.parsedDate?.trim().orEmpty() }
         val year = extractYear(
-            meta?.parsedDate,
-            data.optString("date"),
-            data.optString("issueDate"),
-            data.optString("filingDate")
+            meta?.parsedDate, data.optString("date"), data.optString("issueDate"), data.optString("filingDate")
         )
 
-        val publicationTitle = firstNonBlank(
-            data.optString("publicationTitle"),
-            data.optString("proceedingsTitle"),
-            data.optString("bookTitle"),
-            data.optString("repository"),
-            data.optString("conferenceName"),
-            data.optString("websiteTitle"),
-            data.optString("blogTitle"),
-            data.optString("forumTitle"),
-            data.optString("seriesTitle"),
-            data.optString("institution"),
-            data.optString("university"),
-            data.optString("archive")
+        val publicationTitle = clipUtf8(
+            firstNonBlank(
+                data.optString("publicationTitle"), data.optString("proceedingsTitle"), data.optString("bookTitle"),
+                data.optString("repository"), data.optString("conferenceName"), data.optString("websiteTitle"),
+                data.optString("blogTitle"), data.optString("forumTitle"), data.optString("seriesTitle"),
+                data.optString("institution"), data.optString("university"), data.optString("archive")
+            ),
+            MAX_ITEM_PUBLICATION_TITLE_UTF8_BYTES
         )
 
-        val extra = data.optRawString("extra").trim()
-        val doi = firstNonBlank(
-            data.optString("DOI"),
-            data.optString("doi"),
-            extractDoiFromExtra(extra)
+        // DOI and citation key are derived from the untruncated extra first, then each result
+        // gets its own column cap; extra is clipped separately below.
+        val rawExtra = data.optRawString("extra").trim()
+        val doi = clipUtf8(
+            firstNonBlank(data.optString("DOI"), data.optString("doi"), extractDoiFromExtra(rawExtra)),
+            MAX_ITEM_DOI_UTF8_BYTES
         )
-        val citationKey = extractCitationKey(data.optString("citationKey"), extra)
-        val publisher = firstNonBlank(
-            data.optString("publisher"),
-            data.optString("institution"),
-            data.optString("university")
+        val citationKey = clipUtf8(
+            extractCitationKey(data.optString("citationKey"), rawExtra),
+            MAX_ITEM_CITATION_KEY_UTF8_BYTES
+        )
+        val publisher = clipUtf8(
+            firstNonBlank(data.optString("publisher"), data.optString("institution"), data.optString("university")), MAX_ITEM_PUBLISHER_UTF8_BYTES
         )
 
         val isTrashed = data["deleted"].asTruthyFlag()
 
         val item = ItemEntity(
-            key = key,
-            itemType = itemType,
-            title = title,
-            creatorsJson = creatorsJson,
-            creatorsSummary = creatorsSummary,
-            date = rawDate,
-            year = year,
-            publicationTitle = publicationTitle,
-            doi = doi,
-            url = data.optString("url"),
-            abstractNote = data.optRawString("abstractNote").trim(),
-            extra = extra,
-            citationKey = citationKey,
-            volume = data.optString("volume"),
-            issue = data.optString("issue"),
-            pages = data.optString("pages"),
-            publisher = publisher,
-            dateAdded = data.optString("dateAdded"),
-            dateModified = data.optString("dateModified").ifEmpty { data.optString("dateAdded") },
-            version = version,
-            deleted = false,
-            isTrashed = isTrashed
+            key = key, itemType = clipUtf8(itemType, MAX_ITEM_TYPE_UTF8_BYTES), title = title,
+            creatorsJson = boundedCreators.creatorsJson, creatorsSummary = creatorsSummary,
+            date = clipUtf8(rawDate, MAX_ITEM_DATE_UTF8_BYTES), year = clipUtf8(year, MAX_ITEM_YEAR_UTF8_BYTES),
+            publicationTitle = publicationTitle, doi = doi,
+            url = clipUtf8(data.optString("url"), MAX_ITEM_URL_UTF8_BYTES),
+            abstractNote = clipUtf8(data.optRawString("abstractNote").trim(), MAX_ITEM_ABSTRACT_UTF8_BYTES),
+            extra = clipUtf8(rawExtra, MAX_ITEM_EXTRA_UTF8_BYTES), citationKey = citationKey,
+            volume = clipUtf8(data.optString("volume"), MAX_ITEM_VOLUME_UTF8_BYTES),
+            issue = clipUtf8(data.optString("issue"), MAX_ITEM_ISSUE_UTF8_BYTES),
+            pages = clipUtf8(data.optString("pages"), MAX_ITEM_PAGES_UTF8_BYTES),
+            publisher = publisher, dateAdded = clipUtf8(data.optString("dateAdded"), MAX_ITEM_DATE_ADDED_UTF8_BYTES),
+            dateModified = clipUtf8(data.optString("dateModified").ifEmpty { data.optString("dateAdded") }, MAX_ITEM_DATE_MODIFIED_UTF8_BYTES),
+            version = version, deleted = false, isTrashed = isTrashed
         )
 
         val collectionRefs = data.optStringList("collections")
             .map { colKey -> ItemCollectionCrossRef(itemKey = key, collectionKey = colKey) }
-
         val parsedTags = parseItemTags(key, data["tags"])
 
-        return ParsedLibraryItem(
-            item = item,
-            collectionRefs = collectionRefs,
-            tags = parsedTags
-        )
+        return ParsedLibraryItem(item = item, collectionRefs = collectionRefs, tags = parsedTags)
     }
 
     internal fun parseAttachment(
@@ -664,26 +682,25 @@ object ZoteroJsonParser {
         data: JsonObject
     ): AnnotationEntity? {
         val parentAttachmentKey = parseParentKey(data["parentItem"]) ?: return null
-        val type = data.optString("annotationType").ifEmpty { "highlight" }
-        val text = data.optRawString("annotationText").trim()
-        val comment = data.optRawString("annotationComment").trim()
-        val color = data.optString("annotationColor")
-        val pageLabel = data.optString("annotationPageLabel")
-        val sortIndex = data.optString("annotationSortIndex")
-        val dateModified = data.optString("dateModified").ifEmpty { data.optString("dateAdded") }
+        // Keys are validated, never truncated; an oversized key or parent fails the record.
+        if (utf8ByteLength(key) > MAX_TEXT_KEY_UTF8_BYTES) return null
+        if (utf8ByteLength(parentAttachmentKey) > MAX_TEXT_KEY_UTF8_BYTES) return null
+        val type = clipUtf8(data.optString("annotationType").ifEmpty { "highlight" }, MAX_ANNOTATION_TYPE_UTF8_BYTES)
+        val text = clipUtf8(data.optRawString("annotationText").trim(), MAX_ANNOTATION_TEXT_UTF8_BYTES)
+        val comment = clipUtf8(data.optRawString("annotationComment").trim(), MAX_ANNOTATION_COMMENT_UTF8_BYTES)
+        val color = clipUtf8(data.optString("annotationColor"), MAX_ANNOTATION_COLOR_UTF8_BYTES)
+        val pageLabel = clipUtf8(data.optString("annotationPageLabel"), MAX_ANNOTATION_PAGE_LABEL_UTF8_BYTES)
+        val sortIndex = clipUtf8(data.optString("annotationSortIndex"), MAX_ANNOTATION_SORT_INDEX_UTF8_BYTES)
+        val dateModified = clipUtf8(
+            data.optString("dateModified").ifEmpty { data.optString("dateAdded") },
+            MAX_ANNOTATION_DATE_MODIFIED_UTF8_BYTES
+        )
 
         return AnnotationEntity(
-            key = key,
-            parentAttachmentKey = parentAttachmentKey,
-            type = type,
-            text = text,
-            comment = comment,
-            color = color,
-            pageLabel = pageLabel,
-            sortIndex = sortIndex,
-            dateModified = dateModified,
-            version = version,
-            isDeleted = data["deleted"].asTruthyFlag()
+            key = key, parentAttachmentKey = parentAttachmentKey, type = type,
+            text = text, comment = comment, color = color, pageLabel = pageLabel,
+            sortIndex = sortIndex, dateModified = dateModified,
+            version = version, isDeleted = data["deleted"].asTruthyFlag()
         )
     }
 
@@ -831,6 +848,56 @@ object ZoteroJsonParser {
         }
         return text
     }
+
+    /** Returns [text] unchanged (same reference) if its UTF-8 encoding fits in [maxBytes]; else
+     *  truncates on a code-point boundary. Pure truncation: no marker, no U+FFFD. */
+    internal fun clipUtf8(text: String, maxBytes: Int): String =
+        if (utf8ByteLength(text) <= maxBytes) text else truncateToUtf8Bytes(text, maxBytes)
+
+    /** Result of bounding `items.creatorsJson`: valid JSON array, its exact [keptCreators], and
+     *  [truncated] (true only when the full list exceeded [MAX_CREATORS_JSON_UTF8_BYTES]). */
+    internal data class BoundedCreatorsJson(
+        val creatorsJson: String,
+        val keptCreators: List<ZoteroCreatorDto>,
+        val truncated: Boolean
+    )
+
+    /** Keeps `creatorsJson` a valid JSON array <= [MAX_CREATORS_JSON_UTF8_BYTES] UTF-8 bytes by
+     *  keeping a prefix of whole [ZoteroCreatorDto] objects re-serialized with the same [json]
+     *  encoder (never slicing JSON text). In the overflow path each kept creator's string fields
+     *  are first clipped to [MAX_CREATOR_FIELD_UTF8_BYTES] so the first creator always fits. */
+    internal fun boundCreatorsJson(creators: List<ZoteroCreatorDto>): BoundedCreatorsJson {
+        if (creators.isEmpty()) return BoundedCreatorsJson("[]", emptyList(), truncated = false)
+        val full = json.encodeToString(ListSerializer(ZoteroCreatorDto.serializer()), creators)
+        if (utf8ByteLength(full) <= MAX_CREATORS_JSON_UTF8_BYTES) {
+            return BoundedCreatorsJson(full, creators, truncated = false)
+        }
+        val kept = ArrayList<ZoteroCreatorDto>(minOf(creators.size, 64))
+        val out = StringBuilder("[")
+        var usedBytes = 1 // opening '['
+        for (creator in creators) {
+            val bounded = creator.withBoundedFields()
+            val encoded = json.encodeToString(ZoteroCreatorDto.serializer(), bounded)
+            val encodedBytes = utf8ByteLength(encoded)
+            val separatorBytes = if (kept.isEmpty()) 0 else 1 // ','
+            // +1 reserves the closing ']' so the final array never exceeds the column cap.
+            if (usedBytes + separatorBytes + encodedBytes + 1 > MAX_CREATORS_JSON_UTF8_BYTES) break
+            if (kept.isNotEmpty()) out.append(',')
+            out.append(encoded)
+            usedBytes += separatorBytes + encodedBytes
+            kept.add(bounded)
+        }
+        out.append(']')
+        if (kept.isEmpty()) return BoundedCreatorsJson("[]", emptyList(), truncated = true)
+        return BoundedCreatorsJson(out.toString(), kept, truncated = true)
+    }
+
+    private fun ZoteroCreatorDto.withBoundedFields(): ZoteroCreatorDto = ZoteroCreatorDto(
+        creatorType = clipUtf8(creatorType, MAX_CREATOR_FIELD_UTF8_BYTES),
+        firstName = firstName?.let { clipUtf8(it, MAX_CREATOR_FIELD_UTF8_BYTES) },
+        lastName = lastName?.let { clipUtf8(it, MAX_CREATOR_FIELD_UTF8_BYTES) },
+        name = name?.let { clipUtf8(it, MAX_CREATOR_FIELD_UTF8_BYTES) }
+    )
 
     /**
      * Bounded linear scanner that strips inline `data:<mime>;base64,<payload>` URIs (payload length

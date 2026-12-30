@@ -211,24 +211,19 @@ class SyncProjectionCoalescingTest {
         assertEquals(2, daoB.queries)
     }
     @Test
-    fun coalescedNoteSources_backpressuresEveryTokenQueryBeforeCombine() = runTest {
+    fun coalescedNoteSources_backpressuresTheSingleMultiTermSourceDuringSync() = runTest {
         val running = MutableStateFlow(true)
-        val alpha = RoomLikeProjection("alpha")
-        val beta = RoomLikeProjection("beta")
+        val notes = RoomLikeProjection("notes")
         val allNotesCalls = mutableListOf<String>()
+        val capturedTerms = mutableListOf<List<String>>()
         val sources = coalescedNoteSources(
             allNotes = {
                 allNotesCalls += "all"
-                error("multi-token query must not read allNotes")
+                error("multi-term query must not read allNotes")
             },
-            searchNotes = { pattern ->
-                when (pattern) {
-                    LibraryQueryHelpers.buildLikePattern("alpha") ->
-                        alpha.flow.map { n -> listOf(NoteSummaryRow(key = "N$n")) }
-                    LibraryQueryHelpers.buildLikePattern("beta") ->
-                        beta.flow.map { n -> listOf(NoteSummaryRow(key = "N$n")) }
-                    else -> error("unexpected pattern $pattern")
-                }
+            searchNotes = { terms ->
+                capturedTerms += terms
+                notes.flow.map { n -> listOf(NoteSummaryRow(key = "N$n")) }
             },
             syncRunning = running
         )
@@ -243,35 +238,31 @@ class SyncProjectionCoalescingTest {
         }
         runCurrent()
         assertEquals(listOf(listOf("N1")), seen)
-        assertEquals(1, alpha.queries)
-        assertEquals(1, beta.queries)
+        assertEquals(1, notes.queries)
+        assertEquals(0, notes.cancellations)
+        assertEquals(listOf(listOf("alpha", "beta")), capturedTerms)
         assertEquals(emptyList<String>(), allNotesCalls)
         repeat(20) {
-            alpha.invalidate()
-            beta.invalidate()
+            notes.invalidate()
             runCurrent()
             advanceTimeBy(20)
         }
         runCurrent()
-        assertEquals("twenty invalidations run at most one extra query per token", 2, alpha.queries)
-        assertEquals(2, beta.queries)
+        assertEquals("twenty invalidations run at most one extra query", 2, notes.queries)
         assertEquals("nothing inside the window is forwarded", listOf(listOf("N1")), seen)
         advanceTimeBy(100)
         runCurrent()
-        assertEquals(3, alpha.queries)
-        assertEquals(3, beta.queries)
-        assertEquals("every token advanced before the intersection", listOf("N2"), seen.last())
+        assertEquals(3, notes.queries)
+        assertEquals("the newest snapshot is delivered after the window", listOf("N2"), seen.last())
         running.value = false
         runCurrent()
-        assertEquals(4, alpha.queries)
-        assertEquals(4, beta.queries)
+        assertEquals(4, notes.queries)
         assertEquals(listOf("N4"), seen.last())
-        alpha.invalidate()
-        beta.invalidate()
+        notes.invalidate()
         runCurrent()
-        assertEquals(5, alpha.queries)
-        assertEquals(5, beta.queries)
+        assertEquals(5, notes.queries)
         assertEquals(listOf("N5"), seen.last())
+        assertEquals(listOf(listOf("alpha", "beta")), capturedTerms)
     }
     @Test
     fun coalescedNoteSources_coalescesTheUnfilteredNotesSource() = runTest {

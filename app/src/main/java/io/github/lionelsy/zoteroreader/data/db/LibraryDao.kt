@@ -3,8 +3,10 @@ package io.github.lionelsy.zoteroreader.data.db
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.Query
+import androidx.room.RawQuery
 import androidx.room.Transaction
 import androidx.room.Upsert
+import androidx.sqlite.db.SupportSQLiteQuery
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.AppStrings
 import kotlinx.coroutines.flow.Flow
@@ -377,6 +379,25 @@ abstract class LibraryDao {
     @Query(ITEM_LIST_LIKE_SEARCH_SQL)
     abstract fun searchItemListRowsLike(pattern: String): Flow<List<ItemSearchListRow>>
 
+    /**
+     * The multi-word `LIKE` half of the item search as ONE statement, built by
+     * [MultiTermSearchSql.itemLikeSearchSql]. Every word is an `AND` group (each an `OR` over the
+     * nine branches of [ITEM_LIST_LIKE_SEARCH_SQL]), so SQLite returns only the final
+     * intersection rows instead of N full-library row lists combined in Kotlin.
+     *
+     * `observedEntities` mirrors the tables the statement touches (`items`, `item_fts`,
+     * `item_tags`, `notes`), exactly the set Room derives for [ITEM_LIST_LIKE_SEARCH_SQL].
+     */
+    @RawQuery(
+        observedEntities = [
+            ItemEntity::class,
+            ItemFtsEntity::class,
+            ItemTagEntity::class,
+            NoteEntity::class
+        ]
+    )
+    abstract fun searchItemListRowsLikeTerms(query: SupportSQLiteQuery): Flow<List<ItemSearchListRow>>
+
     @Query(ALL_NOTE_SUMMARIES_SQL)
     abstract fun observeAllNoteSummaries(): Flow<List<NoteSummaryRow>>
 
@@ -394,6 +415,15 @@ abstract class LibraryDao {
      */
     @Query(NOTE_SUMMARY_SEARCH_SQL)
     abstract fun searchNoteSummaries(pattern: String): Flow<List<NoteSummaryRow>>
+
+    /**
+     * The multi-word notes-list search as ONE statement, built by
+     * [MultiTermSearchSql.noteSearchSql]. Every word is an `AND` group over `notes.plainText`,
+     * `notes.title` and the parent item title; `observedEntities` mirrors `notes` and `items`,
+     * the tables touched by [NOTE_SUMMARY_SEARCH_SQL].
+     */
+    @RawQuery(observedEntities = [NoteEntity::class, ItemEntity::class])
+    abstract fun searchNoteSummariesByTerms(query: SupportSQLiteQuery): Flow<List<NoteSummaryRow>>
 
     @Query(
         """
@@ -951,6 +981,15 @@ abstract class LibraryDao {
         return result
     }
 
+    /**
+     * Narrow local-only projection used by [upsertItemsPreservingLocalState]: five local columns
+     * plus the primary key, never `title`/`abstractNote`/`extra`/`creatorsJson`. Keeps the merge
+     * read CursorWindow-safe for legacy rows written before the parser enforced its UTF-8
+     * budgets. [getItemsByKeys] stays for callers that need full entities.
+     */
+    @Query(ITEM_LOCAL_STATES_BY_KEYS_SQL)
+    abstract suspend fun getItemLocalStatesByKeys(keys: List<String>): List<ItemLocalStateRow>
+
     @Query("SELECT * FROM items WHERE deleted = 0 AND isTrashed = 0")
     abstract suspend fun getAllActiveItems(): List<ItemEntity>
 
@@ -1290,9 +1329,9 @@ abstract class LibraryDao {
     @Transaction
     open suspend fun upsertItemsPreservingLocalState(items: List<ItemEntity>) {
         if (items.isEmpty()) return
-        val existingMap = HashMap<String, ItemEntity>(items.size)
+        val existingMap = HashMap<String, ItemLocalStateRow>(items.size)
         items.map { it.key }.chunked(SQLITE_BIND_CHUNK).forEach { chunk ->
-            getItemsByKeys(chunk).forEach { existingMap[it.key] = it }
+            getItemLocalStatesByKeys(chunk).forEach { existingMap[it.key] = it }
         }
         val merged = items.map { incoming ->
             val prev = existingMap[incoming.key]
@@ -1300,10 +1339,8 @@ abstract class LibraryDao {
                 incoming
             } else {
                 incoming.copy(
-                    isRead = prev.isRead,
-                    lastReadAt = prev.lastReadAt,
-                    hasPdfAttachment = prev.hasPdfAttachment,
-                    hasBilingualDualPdf = prev.hasBilingualDualPdf,
+                    isRead = prev.isRead, lastReadAt = prev.lastReadAt,
+                    hasPdfAttachment = prev.hasPdfAttachment, hasBilingualDualPdf = prev.hasBilingualDualPdf,
                     hasCachedPdf = prev.hasCachedPdf
                 )
             }
@@ -2050,6 +2087,18 @@ abstract class LibraryDao {
             FROM items
             WHERE lastReadAt > 0
             ORDER BY `key` ASC
+        """
+
+        /**
+         * Exact statement behind [getItemLocalStatesByKeys]. Kept as a `const` so
+         * [io.github.lionelsy.zoteroreader.data.db.ItemLocalStateSqlTest] can run the same SQL on
+         * sqlite-jdbc: the projection returns exactly the six narrow columns and never
+         * materializes an oversized text column.
+         */
+        internal const val ITEM_LOCAL_STATES_BY_KEYS_SQL = """
+            SELECT `key`, isRead, lastReadAt, hasPdfAttachment, hasBilingualDualPdf, hasCachedPdf
+            FROM items
+            WHERE `key` IN (:keys)
         """
 
         /**

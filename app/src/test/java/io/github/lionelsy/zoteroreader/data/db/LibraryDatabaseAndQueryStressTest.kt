@@ -2,6 +2,7 @@ package io.github.lionelsy.zoteroreader.data.db
 
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteQuery
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import kotlinx.coroutines.flow.Flow
@@ -86,8 +87,8 @@ class LibraryDatabaseAndQueryStressTest {
         val fiveThousandTokens = (1..5_000).joinToString(" ") { "token$it" }
         val longSingleToken = "x".repeat(500)
         // A query that needs more tokens than one MATCH may carry must not be silently truncated:
-        // an empty result sends the caller to the per-word LIKE intersection, which requires every
-        // word instead of only the first MAX_FTS_TOKENS.
+        // an empty result sends the caller to the single multi-term LIKE statement, which requires
+        // every word instead of only the first MAX_FTS_TOKENS.
         assertEquals(
             "",
             LibraryQueryHelpers.buildFtsMatchQuery("$longSingleToken $fiveThousandTokens")
@@ -1688,6 +1689,10 @@ class LibraryDatabaseAndQueryStressTest {
 
         override fun searchItemListRowsLike(pattern: String): Flow<List<ItemSearchListRow>> = flowOf(emptyList())
 
+        override fun searchItemListRowsLikeTerms(query: SupportSQLiteQuery): Flow<List<ItemSearchListRow>> = flowOf(emptyList())
+
+        override fun searchNoteSummariesByTerms(query: SupportSQLiteQuery): Flow<List<NoteSummaryRow>> = flowOf(emptyList())
+
         override fun observeAllNoteSummaries(): Flow<List<NoteSummaryRow>> =
             flowOf(
                 notes.values.filter { !it.isDeleted && it.hasLiveParent() }.map { n ->
@@ -2005,6 +2010,13 @@ class LibraryDatabaseAndQueryStressTest {
         override suspend fun getItemsByKeys(keys: List<String>): List<ItemEntity> {
             checkBindLimit(keys, "getItemsByKeys")
             return keys.mapNotNull { items[it] }
+        }
+
+        override suspend fun getItemLocalStatesByKeys(keys: List<String>): List<ItemLocalStateRow> {
+            checkBindLimit(keys, "getItemLocalStatesByKeys")
+            return keys.mapNotNull { k ->
+                items[k]?.let { ItemLocalStateRow(it.key, it.isRead, it.lastReadAt, it.hasPdfAttachment, it.hasBilingualDualPdf, it.hasCachedPdf) }
+            }
         }
 
         override suspend fun getAnnotationVersionsByKeys(
@@ -2371,5 +2383,122 @@ class LibraryDatabaseAndQueryStressTest {
         override suspend fun deleteSyncState() {
             syncState = null
         }
+    }
+
+    private class OversizedItemRowGuardDao : CursorWindowGuardedLibraryDao() {
+        override suspend fun getItemsByKeys(keys: List<String>): List<ItemEntity> {
+            return keys.mapNotNull { items[it] }.onEach { item ->
+                val rowBytesUtf8 = item.title.toByteArray(Charsets.UTF_8).size +
+                    item.abstractNote.toByteArray(Charsets.UTF_8).size +
+                    item.extra.toByteArray(Charsets.UTF_8).size +
+                    item.creatorsJson.toByteArray(Charsets.UTF_8).size
+                if (rowBytesUtf8 > 2_000_000) {
+                    throw IllegalStateException(
+                        "Simulated SQLiteBlobTooBigException: Row too big ($rowBytesUtf8 bytes) in getItemsByKeys"
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun upsertItemsPreservingLocalState_mergesLegacyOversizedItemWithoutWholeRowRead() = runBlocking {
+        val dao = OversizedItemRowGuardDao()
+        val legacyOversized = ItemEntity(
+            key = "LEGACY_BIG",
+            itemType = "journalArticle",
+            title = "Legacy " + "T".repeat(600_000),
+            creatorsJson = "[]",
+            abstractNote = "A".repeat(1_500_000),
+            extra = "E".repeat(100_000),
+            version = 1L,
+            isRead = true,
+            lastReadAt = 777L,
+            hasPdfAttachment = true,
+            hasBilingualDualPdf = true,
+            hasCachedPdf = true
+        )
+        dao.upsertItems(listOf(legacyOversized))
+        val guardError = runCatching { dao.getItemsByKeys(listOf(legacyOversized.key)) }.exceptionOrNull()
+        val guardMessage = (guardError as? IllegalStateException)?.message.orEmpty()
+        assertTrue(
+            "the oversized legacy row must trip the whole-row guard, got: $guardError",
+            guardError is IllegalStateException &&
+                guardMessage.startsWith("Simulated SQLiteBlobTooBigException")
+        )
+        val incoming = ItemEntity(
+            key = "LEGACY_BIG",
+            itemType = "journalArticle",
+            title = "Healed title",
+            creatorsJson = "[]",
+            abstractNote = "short abstract",
+            extra = "",
+            version = 2L,
+            isRead = false,
+            lastReadAt = 0L,
+            hasPdfAttachment = false,
+            hasBilingualDualPdf = false,
+            hasCachedPdf = false
+        )
+        dao.upsertItemsPreservingLocalState(listOf(incoming))
+        val merged = dao.items.getValue("LEGACY_BIG")
+        assertEquals("Healed title", merged.title)
+        assertEquals("short abstract", merged.abstractNote)
+        assertEquals("", merged.extra)
+        assertEquals(2L, merged.version)
+        assertTrue(merged.isRead)
+        assertEquals(777L, merged.lastReadAt)
+        assertTrue(merged.hasPdfAttachment)
+        assertTrue(merged.hasBilingualDualPdf)
+        assertTrue(merged.hasCachedPdf)
+    }
+
+    @Test
+    fun upsertItemsPreservingLocalState_preservesLocalStateOnNormalMerge() = runBlocking {
+        val dao = CursorWindowGuardedLibraryDao()
+        val existing = ItemEntity(
+            key = "ITEM_MERGE",
+            itemType = "journalArticle",
+            title = "Old title",
+            abstractNote = "old abstract",
+            extra = "old extra",
+            version = 1L,
+            isRead = true,
+            lastReadAt = 555L,
+            hasPdfAttachment = true,
+            hasBilingualDualPdf = true,
+            hasCachedPdf = true
+        )
+        dao.upsertItems(listOf(existing))
+        val incomingUpdate = existing.copy(
+            title = "New title",
+            abstractNote = "new abstract",
+            extra = "new extra",
+            version = 2L,
+            isRead = false,
+            lastReadAt = 0L,
+            hasPdfAttachment = false,
+            hasBilingualDualPdf = false,
+            hasCachedPdf = false
+        )
+        val incomingNew = ItemEntity(
+            key = "ITEM_NEW",
+            itemType = "journalArticle",
+            title = "Brand new",
+            abstractNote = "fresh body",
+            version = 1L
+        )
+        dao.upsertItemsPreservingLocalState(listOf(incomingUpdate, incomingNew))
+        val merged = dao.items.getValue("ITEM_MERGE")
+        assertEquals("New title", merged.title)
+        assertEquals("new abstract", merged.abstractNote)
+        assertEquals("new extra", merged.extra)
+        assertEquals(2L, merged.version)
+        assertTrue(merged.isRead)
+        assertEquals(555L, merged.lastReadAt)
+        assertTrue(merged.hasPdfAttachment)
+        assertTrue(merged.hasBilingualDualPdf)
+        assertTrue(merged.hasCachedPdf)
+        assertEquals(incomingNew, dao.items.getValue("ITEM_NEW"))
     }
 }

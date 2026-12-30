@@ -40,8 +40,8 @@ import java.io.IOException
 /**
  * Behaviour tests for the query/list seam layer:
  *
- * - notes and item searches keep the full-text SQL shape (whole-library notes, per-word LIKE
- *   passes intersected by key, FTS + LIKE merged, hidden-author labels, the word cap);
+ * - notes and item searches keep the full-text SQL shape (whole-library notes, a single
+ *   multi-term LIKE statement, FTS + LIKE merged, hidden-author labels, the word cap);
  * - a scoped search intersects whole-library hits with the view's own rows without inheriting a
  *   SQL order;
  * - every searched non-root view offers the whole-library action;
@@ -95,7 +95,7 @@ class QueryListWiringTest {
     @Test
     fun noteSearchMatchesTheWholePlainTextButTheListStillOnlyGetsTheBoundedPreview() = runTest {
         val allNotesCalls = mutableListOf<Int>()
-        val patterns = mutableListOf<String>()
+        val patterns = mutableListOf<List<String>>()
         val all = listOf(note("N1", "preview"))
 
         val empty = noteSummariesForQueryFlow(
@@ -113,34 +113,35 @@ class QueryListWiringTest {
         val multi = noteSummariesForQueryFlow(
             query = "alpha beta",
             allNotes = { error("a non-empty query must search notes") },
-            searchNotes = { pattern ->
-                patterns += pattern
-                when (pattern) {
-                    LibraryQueryHelpers.buildLikePattern("alpha") -> flowOf(listOf(note("N1"), note("N2")))
-                    LibraryQueryHelpers.buildLikePattern("beta") -> flowOf(listOf(note("N2"), note("N3")))
-                    else -> error("unexpected pattern: $pattern")
+            searchNotes = { terms ->
+                patterns += terms
+                when (terms) {
+                    listOf("alpha", "beta") -> flowOf(listOf(note("N2")))
+                    else -> error("unexpected terms: $terms")
                 }
             },
             onError = { _, _ -> }
         ).first()
         assertEquals(
-            listOf(LibraryQueryHelpers.buildLikePattern("alpha"), LibraryQueryHelpers.buildLikePattern("beta")),
+            listOf(listOf("alpha", "beta")),
             patterns
         )
         assertEquals("every word must match the same note", listOf("N2"), multi.map { it.key })
 
         var singleCalls = 0
+        val singleTerms = mutableListOf<List<String>>()
         val single = noteSummariesForQueryFlow(
             query = "alpha",
             allNotes = { error("unused") },
-            searchNotes = { pattern ->
+            searchNotes = { terms ->
                 singleCalls += 1
-                assertEquals(LibraryQueryHelpers.buildLikePattern("alpha"), pattern)
+                singleTerms += terms
                 flowOf(listOf(note("N1")))
             },
             onError = { _, _ -> }
         ).first()
         assertEquals(1, singleCalls)
+        assertEquals(listOf(listOf("alpha")), singleTerms)
         assertEquals(listOf("N1"), single.map { it.key })
 
         var cappedCalls = 0
@@ -184,22 +185,18 @@ class QueryListWiringTest {
 
     @Test
     fun literatureSearchKeepsTheExistingFtsPlusLikeSemantics() = runTest {
-        val patterns = mutableListOf<String>()
+        val patterns = mutableListOf<List<String>>()
         val likeErrors = mutableListOf<String>()
         val likeRows = likeRowsForTermsFlow(
             terms = listOf("alpha", "beta"),
-            searchLike = { pattern ->
-                patterns += pattern
-                when (pattern) {
-                    LibraryQueryHelpers.buildLikePattern("alpha") -> flowOf(listOf(searchRow("A"), searchRow("B")))
-                    LibraryQueryHelpers.buildLikePattern("beta") -> flowOf(listOf(searchRow("B"), searchRow("C")))
-                    else -> error("unexpected pattern: $pattern")
-                }
+            searchLike = { terms ->
+                patterns += terms
+                flowOf(listOf(searchRow("B")))
             },
             onError = { tag, _ -> likeErrors += tag }
         ).first()
         assertEquals(
-            listOf(LibraryQueryHelpers.buildLikePattern("alpha"), LibraryQueryHelpers.buildLikePattern("beta")),
+            listOf(listOf("alpha", "beta")),
             patterns
         )
         assertEquals(listOf("B"), likeRows.map { it.item.key })
@@ -214,7 +211,7 @@ class QueryListWiringTest {
         assertEquals(listOf("search_like"), likeErrors)
 
         val ftsQueries = mutableListOf<String>()
-        val combinedPatterns = mutableListOf<String>()
+        val combinedPatterns = mutableListOf<List<String>>()
         val authorHits = mutableListOf<Pair<String, Map<String, String>>>()
         val combinedErrors = mutableListOf<String>()
         val combined = searchItemsCombinedFlow(
@@ -223,12 +220,11 @@ class QueryListWiringTest {
                 ftsQueries += ftsQuery
                 flowOf(listOf(searchRow("A"), searchRow("B")))
             },
-            searchLike = { pattern ->
-                combinedPatterns += pattern
-                when (pattern) {
-                    LibraryQueryHelpers.buildLikePattern("attention") -> flowOf(listOf(searchRow("B")))
-                    LibraryQueryHelpers.buildLikePattern("Jaehoon") -> flowOf(listOf(searchRow("B"), searchRow("C")))
-                    else -> error("unexpected pattern: $pattern")
+            searchLike = { terms ->
+                combinedPatterns += terms
+                when (terms) {
+                    listOf("attention", "Jaehoon") -> flowOf(listOf(searchRow("B")))
+                    else -> error("unexpected terms: $terms")
                 }
             },
             onError = { tag, _ -> combinedErrors += tag },
@@ -236,10 +232,7 @@ class QueryListWiringTest {
         ).first()
         assertEquals(listOf(LibraryQueryHelpers.buildFtsMatchQuery("attention Jaehoon")), ftsQueries)
         assertEquals(
-            listOf(
-                LibraryQueryHelpers.buildLikePattern("attention"),
-                LibraryQueryHelpers.buildLikePattern("Jaehoon")
-            ),
+            listOf(listOf("attention", "Jaehoon")),
             combinedPatterns
         )
         assertEquals(

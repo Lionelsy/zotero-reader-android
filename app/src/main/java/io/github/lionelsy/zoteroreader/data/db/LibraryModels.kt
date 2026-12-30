@@ -58,6 +58,18 @@ data class SyncedRecordKeyVersion(
     val version: Long
 )
 
+/** Narrow local-only projection of one `items` row used by
+ *  [LibraryDao.upsertItemsPreservingLocalState]: five local columns plus the primary key, never a
+ *  text column, so legacy oversized rows stay CursorWindow-safe on the merge read. */
+data class ItemLocalStateRow(
+    val key: String,
+    val isRead: Boolean = false,
+    val lastReadAt: Long = 0L,
+    val hasPdfAttachment: Boolean = false,
+    val hasBilingualDualPdf: Boolean = false,
+    val hasCachedPdf: Boolean = false
+)
+
 data class NoteWithItemInfo(
     @Embedded val note: NoteEntity,
     val parentItemTitle: String?
@@ -556,9 +568,9 @@ object LibraryQueryHelpers {
      *
      * Returns an empty string if there are no searchable tokens, or if the query needs more than
      * [MAX_FTS_TOKENS] tokens. In the latter case a truncated MATCH would keep rows that match
-     * only the first tokens, so the caller must fall back to the per-word `LIKE` intersection
-     * ([splitSearchTerms]), which applies the same cap and reports an over-limit query instead of
-     * running one LIKE scan per word.
+     * only the first tokens, so the caller must fall back to the single multi-term `LIKE` statement
+     * built from [splitSearchTerms]'s terms, which applies the same cap and reports an over-limit
+     * query instead of scanning only a prefix of the words.
      */
     fun buildFtsMatchQuery(rawQuery: String): String {
         val bounded = rawQuery.trim().take(MAX_RAW_QUERY_SCAN_CHARS)
@@ -614,18 +626,19 @@ object LibraryQueryHelpers {
      *
      * Whitespace separates words, so "世界模型 检索" and "adaptive decoding" are both two words.
      * The words are trimmed, deduplicated case-insensitively and each bounded to
-     * [MAX_LIKE_QUERY_LENGTH] characters. Every word is kept: the per-word results are
-     * intersected, so dropping a word would weaken the "every word must match" rule. A blank
-     * query (or one that is only whitespace) yields no words and therefore no search.
+     * [MAX_LIKE_QUERY_LENGTH] characters. Every word is kept: each term gets its own `AND` group
+     * in the single multi-term statement, so SQLite intersects them in one query and dropping a
+     * word would weaken the "every word must match" rule. A blank or whitespace-only query yields
+     * no words and therefore no search.
      *
      * After deduplication, a query with more than [MAX_FTS_TOKENS] words is reported through
      * [SearchTermSplit.exceedsLimit] instead of being cut to the first [MAX_FTS_TOKENS]: the item
-     * and notes searches run one LIKE query per word, so a huge paste would otherwise fan out into
-     * dozens of full-table scans. The count is taken over every whitespace-separated word of the
-     * whole query, not of a total-length-truncated prefix, so many long words cannot hide behind
-     * a total-length truncation. The caller must show no rows when the flag is set;
-     * [SearchTermSplit.terms] still holds the words seen up to and including the one that crossed
-     * the cap.
+     * and note searches build one `AND` group per word into a single multi-term LIKE statement, so
+     * a huge paste would otherwise inflate the generated `AND` groups and full-table scans. The
+     * count is taken over every whitespace-separated word of the whole query, not of a
+     * total-length-truncated prefix, so many long words cannot hide behind a total-length
+     * truncation. The caller must show no rows when the flag is set; [SearchTermSplit.terms] still
+     * holds the words seen up to and including the one that crossed the cap.
      */
     fun splitSearchTerms(rawQuery: String): SearchTermSplit {
         val trimmed = rawQuery.trim()
@@ -689,8 +702,9 @@ object LibraryQueryHelpers {
 
     /**
      * Keeps the rows whose [key] appears in every one of [lists], preserving the order (and the
-     * first occurrence) of the first list. A multi-word search runs one LIKE query per word and
-     * intersects their results, so every word has to match the same item or note.
+     * first occurrence) of the first list. Retained for tests and the unenabled keys-only
+     * fallback; production multi-word search now intersects inside SQLite via a single multi-term
+     * statement, so every word has to match the same item or note.
      */
     fun <T> intersectByKey(lists: List<List<T>>, key: (T) -> String): List<T> {
         if (lists.isEmpty()) return emptyList()

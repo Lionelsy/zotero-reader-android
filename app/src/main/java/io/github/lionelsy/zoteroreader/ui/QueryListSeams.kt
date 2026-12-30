@@ -19,14 +19,16 @@ import kotlinx.coroutines.flow.onEach
 
 /**
  * Notes-list search seam: full-text matching against `notes.plainText` in SQLite (never the
- * 500-char list preview), one pass per whitespace-separated word, intersected by note key.
- * A query past [LibraryQueryHelpers.MAX_FTS_TOKENS] shows no rows instead of running one scan per
- * word. An empty query returns the whole notes projection.
+ * 500-char list preview), one combined SQL pass over every whitespace-separated word (AND across
+ * words, OR across the note body / note title / parent item title), so every word must match the
+ * same note while the words may match different fields. A query past
+ * [LibraryQueryHelpers.MAX_FTS_TOKENS] shows no rows instead of running a scan. An empty query
+ * returns the whole notes projection.
  */
 internal fun noteSummariesForQueryFlow(
     query: String,
     allNotes: () -> Flow<List<NoteSummaryRow>>,
-    searchNotes: (String) -> Flow<List<NoteSummaryRow>>,
+    searchNotes: (List<String>) -> Flow<List<NoteSummaryRow>>,
     onError: (String, Throwable) -> Unit
 ): Flow<List<NoteSummaryRow>> =
     when (val classification = LibraryQueryHelpers.classifySearchQuery(query)) {
@@ -36,42 +38,32 @@ internal fun noteSummariesForQueryFlow(
         }
         is SearchQueryClassification.OverLimitChars,
         is SearchQueryClassification.OverLimitTerms -> flowOf(emptyList())
-        is SearchQueryClassification.Valid -> {
-            val searches = classification.tokens.map { term ->
-                searchNotes(LibraryQueryHelpers.buildLikePattern(term)).catch { e ->
+        is SearchQueryClassification.Valid ->
+            if (classification.tokens.isEmpty()) {
+                flowOf(emptyList())
+            } else {
+                searchNotes(classification.tokens).catch { e ->
                     onError("flow_note_search", e)
                     emit(emptyList())
                 }
             }
-            if (searches.size <= 1) {
-                searches.firstOrNull() ?: flowOf(emptyList())
-            } else {
-                combine(searches) { results ->
-                    LibraryQueryHelpers.intersectByKey(results.toList()) { it.key }
-                }
-            }
-        }
     }
 
 /**
- * One LIKE pass per whitespace-separated word, intersected by item key. SQLite still receives one
- * pattern per call, so the statement keeps a single parameter; the intersection is what makes
- * every word required while letting the words match different columns. One word stays one query.
+ * The multi-word `LIKE` half of the item search: all words travel to one combined query (built
+ * by `MultiTermSearchSql.itemLikeSearchSql`), so SQLite returns only the final intersection rows
+ * instead of one full-library row list per word. One word stays exactly one query. A failed
+ * lookup degrades to an empty list and one `search_like` error report.
  */
 internal fun likeRowsForTermsFlow(
     terms: List<String>,
-    searchLike: (String) -> Flow<List<ItemSearchListRow>>,
+    searchLike: (List<String>) -> Flow<List<ItemSearchListRow>>,
     onError: (String, Throwable) -> Unit
 ): Flow<List<ItemSearchListRow>> {
-    val searches = terms.map { term ->
-        searchLike(LibraryQueryHelpers.buildLikePattern(term)).catch { e ->
-            onError("search_like", e)
-            emit(emptyList())
-        }
-    }
-    if (searches.size <= 1) return searches.firstOrNull() ?: flowOf(emptyList())
-    return combine(searches) { results ->
-        LibraryQueryHelpers.intersectByKey(results.toList()) { it.item.key }
+    if (terms.isEmpty()) return flowOf(emptyList())
+    return searchLike(terms).catch { e ->
+        onError("search_like", e)
+        emit(emptyList())
     }
 }
 
@@ -82,15 +74,15 @@ internal data class SearchRowsSnapshot(
 
 /**
  * FTS stays one MATCH query on the full query (its tokenizer already requires every word), unless
- * the query needs more tokens than one MATCH may carry: then the per-word LIKE intersection is the
- * whole search, so no word is silently dropped. The word cap is checked once, before either side
- * runs. Both projections carry `creatorsJson` so a hit on a second or third author can be labelled
- * even though `creatorsSummary` hides that name.
+ * the query needs more tokens than one MATCH may carry: then the single multi-word LIKE statement
+ * is the whole search, so no word is silently dropped. The word cap is checked once, before either
+ * side runs. Both projections carry `creatorsJson` so a hit on a second or third author can be
+ * labelled even though `creatorsSummary` hides that name.
  */
 internal fun searchItemsCombinedFlow(
     query: String,
     searchFts: (String) -> Flow<List<ItemSearchListRow>>,
-    searchLike: (String) -> Flow<List<ItemSearchListRow>>,
+    searchLike: (List<String>) -> Flow<List<ItemSearchListRow>>,
     onError: (String, Throwable) -> Unit,
     onAuthorHits: (String, Map<String, String>) -> Unit
 ): Flow<List<ItemListRow>> {

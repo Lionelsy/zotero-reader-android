@@ -260,7 +260,7 @@ class HealthUnknownSizeBudgetTest {
             "expected PrefetchBudgetExceededException, got ${result.exceptionOrNull()}",
             result.exceptionOrNull() is PrefetchBudgetExceededException
         )
-        assertEquals("only the metadata lookup may be sent", 1, server.requestCount)
+        assertEquals("no Graph request may be sent at zero balance", 0, server.requestCount)
         assertFalse("no key directory may be created", File(cacheDir, UNKNOWN_KEY).exists())
         assertFalse("no target may exist", targetFile().exists())
         assertTrue("no .part may remain", partFiles().isEmpty())

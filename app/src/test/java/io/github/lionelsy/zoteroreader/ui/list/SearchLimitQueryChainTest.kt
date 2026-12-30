@@ -207,25 +207,43 @@ class SearchLimitQueryChainTest {
 
         var fts = 0
         var like = 0
+        val likeTerms = mutableListOf<List<String>>()
         val itemRows = searchItemsCombinedFlow(
             query = applied.last(),
             searchFts = { fts++; flowOf(listOf(searchRow("A"))) },
-            searchLike = { like++; flowOf(listOf(searchRow("A"))) },
+            searchLike = { terms ->
+                like++
+                likeTerms += terms
+                flowOf(listOf(searchRow("A")))
+            },
             onError = { _, _ -> },
             onAuthorHits = { _, _ -> }
         ).first()
         assertEquals(1, fts)
-        assertEquals(4, like)
+        assertEquals(1, like)
+        assertEquals(
+            listOf(listOf("a".repeat(50), "b".repeat(50), "c".repeat(50), "d".repeat(47))),
+            likeTerms
+        )
         assertEquals(listOf("A"), itemRows.map { it.key })
 
         var noteCalls = 0
+        val noteTerms = mutableListOf<List<String>>()
         val noteRows = noteSummariesForQueryFlow(
             query = applied.last(),
             allNotes = { error("unused") },
-            searchNotes = { noteCalls++; flowOf(listOf(note("N1"))) },
+            searchNotes = { terms ->
+                noteCalls++
+                noteTerms += terms
+                flowOf(listOf(note("N1")))
+            },
             onError = { _, _ -> }
         ).first()
-        assertEquals(4, noteCalls)
+        assertEquals(1, noteCalls)
+        assertEquals(
+            listOf(listOf("a".repeat(50), "b".repeat(50), "c".repeat(50), "d".repeat(47))),
+            noteTerms
+        )
         assertEquals(listOf("N1"), noteRows.map { it.key })
         assertEquals(LibraryQueryHelpers.MAX_LIKE_QUERY_LENGTH, SEARCH_MAX_CHARS)
     }
@@ -245,27 +263,40 @@ class SearchLimitQueryChainTest {
         runCurrent()
         assertEquals(raw, applied.last())
 
+        val expectedTerms = (1..32).map { "w$it" }
         var fts = 0
         var like = 0
+        val likeTerms = mutableListOf<List<String>>()
         val itemRows = searchItemsCombinedFlow(
             query = applied.last(),
             searchFts = { fts++; flowOf(listOf(searchRow("A"))) },
-            searchLike = { like++; flowOf(listOf(searchRow("A"))) },
+            searchLike = { terms ->
+                like++
+                likeTerms += terms
+                flowOf(listOf(searchRow("A")))
+            },
             onError = { _, _ -> },
             onAuthorHits = { _, _ -> }
         ).first()
         assertEquals(1, fts)
-        assertEquals(32, like)
+        assertEquals(1, like)
+        assertEquals(listOf(expectedTerms), likeTerms)
         assertEquals(listOf("A"), itemRows.map { it.key })
 
         var noteCalls = 0
+        val noteTerms = mutableListOf<List<String>>()
         val noteRows = noteSummariesForQueryFlow(
             query = applied.last(),
             allNotes = { error("unused") },
-            searchNotes = { noteCalls++; flowOf(listOf(note("N1"))) },
+            searchNotes = { terms ->
+                noteCalls++
+                noteTerms += terms
+                flowOf(listOf(note("N1")))
+            },
             onError = { _, _ -> }
         ).first()
-        assertEquals(32, noteCalls)
+        assertEquals(1, noteCalls)
+        assertEquals(listOf(expectedTerms), noteTerms)
         assertEquals(listOf("N1"), noteRows.map { it.key })
     }
 
@@ -327,25 +358,37 @@ class SearchLimitQueryChainTest {
 
         var fts = 0
         var like = 0
+        val likeTerms = mutableListOf<List<String>>()
         val itemRows = searchItemsCombinedFlow(
             query = applied.last(),
             searchFts = { fts++; flowOf(listOf(searchRow("A"))) },
-            searchLike = { like++; flowOf(listOf(searchRow("A"))) },
+            searchLike = { terms ->
+                like++
+                likeTerms += terms
+                flowOf(listOf(searchRow("A")))
+            },
             onError = { _, _ -> },
             onAuthorHits = { _, _ -> }
         ).first()
         assertEquals(1, fts)
-        assertEquals(2, like)
+        assertEquals(1, like)
+        assertEquals(listOf(listOf("attention", "Jaehoon")), likeTerms)
         assertEquals(listOf("A"), itemRows.map { it.key })
 
         var noteCalls = 0
+        val noteTerms = mutableListOf<List<String>>()
         val noteRows = noteSummariesForQueryFlow(
             query = applied.last(),
             allNotes = { error("unused") },
-            searchNotes = { noteCalls++; flowOf(listOf(note("N1"))) },
+            searchNotes = { terms ->
+                noteCalls++
+                noteTerms += terms
+                flowOf(listOf(note("N1")))
+            },
             onError = { _, _ -> }
         ).first()
-        assertEquals(2, noteCalls)
+        assertEquals(1, noteCalls)
+        assertEquals(listOf(listOf("attention", "Jaehoon")), noteTerms)
         assertEquals(listOf("N1"), noteRows.map { it.key })
     }
 }

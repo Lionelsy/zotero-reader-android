@@ -346,7 +346,7 @@ class MixedSourceMirrorMatchFailureTest {
             failure is PrefetchBudgetExceededException
         )
         assertFalse(failure is LocalMirrorMatchException)
-        assertEquals(1, server.requestCount)
+        assertEquals("zero balance must win before any metadata request", 0, server.requestCount)
     }
 
     @Test

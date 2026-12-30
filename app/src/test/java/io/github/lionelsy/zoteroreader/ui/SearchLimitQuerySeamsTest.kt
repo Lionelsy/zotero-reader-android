@@ -181,34 +181,40 @@ class SearchLimitQuerySeamsTest {
 
         var itemFts32 = 0
         var itemLike32 = 0
+        val itemLikeTerms32 = mutableListOf<List<String>>()
         val itemRows32 = searchItemsCombinedFlow(
             query = words32,
             searchFts = {
                 itemFts32 += 1
                 flowOf(listOf(searchRow("A")))
             },
-            searchLike = {
+            searchLike = { terms ->
                 itemLike32 += 1
+                itemLikeTerms32 += terms
                 flowOf(listOf(searchRow("A")))
             },
             onError = { _, _ -> },
             onAuthorHits = { _, _ -> }
         ).first()
         assertEquals(1, itemFts32)
-        assertEquals(32, itemLike32)
+        assertEquals(1, itemLike32)
+        assertEquals(listOf((1..32).map { "w$it" }), itemLikeTerms32)
         assertEquals(listOf(itemRow("A")), itemRows32)
 
         var noteCalls32 = 0
+        val noteTerms32 = mutableListOf<List<String>>()
         val noteRows32 = noteSummariesForQueryFlow(
             query = words32,
             allNotes = { error("a non-empty query must search notes") },
-            searchNotes = {
+            searchNotes = { terms ->
                 noteCalls32 += 1
+                noteTerms32 += terms
                 flowOf(listOf(note("N1")))
             },
             onError = { _, _ -> }
         ).first()
-        assertEquals(32, noteCalls32)
+        assertEquals(1, noteCalls32)
+        assertEquals(listOf((1..32).map { "w$it" }), noteTerms32)
         assertEquals(listOf(note("N1")), noteRows32)
 
         val overLimitInputs = listOf(
@@ -259,16 +265,16 @@ class SearchLimitQuerySeamsTest {
         val q = "a".repeat(200)
         var itemFts200 = 0
         var itemLike200 = 0
-        val itemLikePatterns = mutableListOf<String>()
+        val itemLikePatterns = mutableListOf<List<String>>()
         val itemRows200 = searchItemsCombinedFlow(
             query = q,
             searchFts = {
                 itemFts200 += 1
                 flowOf(listOf(searchRow("B")))
             },
-            searchLike = { pattern ->
+            searchLike = { terms ->
                 itemLike200 += 1
-                itemLikePatterns += pattern
+                itemLikePatterns += terms
                 flowOf(listOf(searchRow("A")))
             },
             onError = { _, _ -> },
@@ -276,23 +282,23 @@ class SearchLimitQuerySeamsTest {
         ).first()
         assertEquals("a 200-char single token must not reach FTS (64-char prefix cap)", 0, itemFts200)
         assertEquals(1, itemLike200)
-        assertEquals(listOf(LibraryQueryHelpers.buildLikePattern(q)), itemLikePatterns)
+        assertEquals(listOf(listOf(q)), itemLikePatterns)
         assertEquals(listOf(itemRow("A")), itemRows200)
 
         var noteCalls200 = 0
-        val notePatterns200 = mutableListOf<String>()
+        val notePatterns200 = mutableListOf<List<String>>()
         val noteRows200 = noteSummariesForQueryFlow(
             query = q,
             allNotes = { error("a non-empty query must search notes") },
-            searchNotes = { pattern ->
+            searchNotes = { terms ->
                 noteCalls200 += 1
-                notePatterns200 += pattern
+                notePatterns200 += terms
                 flowOf(listOf(note("N1")))
             },
             onError = { _, _ -> }
         ).first()
         assertEquals(1, noteCalls200)
-        assertEquals(listOf(LibraryQueryHelpers.buildLikePattern(q)), notePatterns200)
+        assertEquals(listOf(listOf(q)), notePatterns200)
         assertEquals(listOf(note("N1")), noteRows200)
     }
 
@@ -306,7 +312,7 @@ class SearchLimitQuerySeamsTest {
             var ftsCalls = 0
             var likeCalls = 0
             var authorCalls = 0
-            val patterns = mutableListOf<String>()
+            val patterns = mutableListOf<List<String>>()
             val hits = mutableListOf<Pair<String, Map<String, String>>>()
             val rows = searchItemsCombinedFlow(
                 query = q,
@@ -314,9 +320,9 @@ class SearchLimitQuerySeamsTest {
                     ftsCalls += 1
                     flowOf(listOf(ftsRow("B")))
                 },
-                searchLike = { pattern ->
+                searchLike = { terms ->
                     likeCalls += 1
-                    patterns += pattern
+                    patterns += terms
                     flowOf(listOf(likeRow("A")))
                 },
                 onError = { _, _ -> },
@@ -327,7 +333,7 @@ class SearchLimitQuerySeamsTest {
             ).first()
             assertEquals("a token over 64 chars must not call searchFts", 0, ftsCalls)
             assertEquals(1, likeCalls)
-            assertEquals(listOf(LibraryQueryHelpers.buildLikePattern(q)), patterns)
+            assertEquals(listOf(listOf(q)), patterns)
             assertEquals(1, authorCalls)
             assertEquals(listOf(q to emptyMap<String, String>()), hits)
             assertEquals(listOf(itemRow("A")), rows)
@@ -336,21 +342,24 @@ class SearchLimitQuerySeamsTest {
         val mixed = "short " + "a".repeat(70)
         var mixedFtsCalls = 0
         var mixedLikeCalls = 0
+        val mixedLikeTerms = mutableListOf<List<String>>()
         searchItemsCombinedFlow(
             query = mixed,
             searchFts = {
                 mixedFtsCalls += 1
                 flowOf(listOf(ftsRow("B")))
             },
-            searchLike = {
+            searchLike = { terms ->
                 mixedLikeCalls += 1
+                mixedLikeTerms += terms
                 flowOf(listOf(likeRow("A")))
             },
             onError = { _, _ -> },
             onAuthorHits = { _, _ -> }
         ).first()
         assertEquals("one >64-char token in a multi-word query drops FTS", 0, mixedFtsCalls)
-        assertEquals(2, mixedLikeCalls)
+        assertEquals(1, mixedLikeCalls)
+        assertEquals(listOf(listOf("short", "a".repeat(70))), mixedLikeTerms)
 
         val q64 = "a".repeat(64)
         var fts64 = 0
@@ -517,34 +526,40 @@ class SearchLimitQuerySeamsTest {
 
         var recoverFts = 0
         var recoverLike = 0
+        val recoverLikeTerms = mutableListOf<List<String>>()
         val recoverItemRows = searchItemsCombinedFlow(
             query = "attention Jaehoon",
             searchFts = {
                 recoverFts += 1
                 flowOf(listOf(searchRow("A")))
             },
-            searchLike = {
+            searchLike = { terms ->
                 recoverLike += 1
+                recoverLikeTerms += terms
                 flowOf(listOf(searchRow("A")))
             },
             onError = { _, _ -> },
             onAuthorHits = { _, _ -> }
         ).first()
         assertEquals(1, recoverFts)
-        assertEquals(2, recoverLike)
+        assertEquals(1, recoverLike)
+        assertEquals(listOf(listOf("attention", "Jaehoon")), recoverLikeTerms)
         assertEquals(listOf(itemRow("A")), recoverItemRows)
 
         var recoverNotes = 0
+        val recoverNoteTerms = mutableListOf<List<String>>()
         val recoverNoteRows = noteSummariesForQueryFlow(
             query = "attention Jaehoon",
             allNotes = { error("a non-empty query must search notes") },
-            searchNotes = {
+            searchNotes = { terms ->
                 recoverNotes += 1
+                recoverNoteTerms += terms
                 flowOf(listOf(note("N1")))
             },
             onError = { _, _ -> }
         ).first()
-        assertEquals(2, recoverNotes)
+        assertEquals(1, recoverNotes)
+        assertEquals(listOf(listOf("attention", "Jaehoon")), recoverNoteTerms)
         assertEquals(listOf(note("N1")), recoverNoteRows)
     }
 

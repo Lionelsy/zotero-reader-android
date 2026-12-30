@@ -1275,6 +1275,7 @@ class OneDriveGraphClientTest {
         // Virtual time: the download coroutine's delay() runs on the test scheduler, so a 60s
         // Retry-After costs no wall-clock time while still being asserted exactly.
         fileManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        fileManager.throttleClock = { testScheduler.currentTime }
         val pdfBytes = "%PDF-1.7\nServed only after the full Retry-After".toByteArray()
         val attachment = AttachmentEntity(
             key = "THROTTLE60",
@@ -1331,6 +1332,7 @@ class OneDriveGraphClientTest {
     @Test
     fun download503_withRetryAfter60_isNotRetriedBefore60Seconds() = runTest {
         fileManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        fileManager.throttleClock = { testScheduler.currentTime }
         val pdfBytes = "%PDF-1.7\nDownload served after the full Retry-After".toByteArray()
         val attachment = AttachmentEntity(
             key = "THROTTLE62",
@@ -1365,6 +1367,7 @@ class OneDriveGraphClientTest {
         // 503 is the second Graph throttling status; this pins the lookup path for it just like
         // the 429 test above. A clamp back to 30s would make requestCount > 1 at 59,999 ms.
         fileManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        fileManager.throttleClock = { testScheduler.currentTime }
         val pdfBytes = "%PDF-1.7\nServed only after the full 503 lookup Retry-After".toByteArray()
         val attachment = AttachmentEntity(
             key = "THROTTLE65",
@@ -1398,6 +1401,7 @@ class OneDriveGraphClientTest {
     fun download429_withRetryAfter60_isNotRetriedBefore60Seconds() = runTest {
         // The retry loop must honour Retry-After for download 429 as well, not only 503.
         fileManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        fileManager.throttleClock = { testScheduler.currentTime }
         val pdfBytes = "%PDF-1.7\nDownload served after the full 429 Retry-After".toByteArray()
         val attachment = AttachmentEntity(
             key = "THROTTLE64",

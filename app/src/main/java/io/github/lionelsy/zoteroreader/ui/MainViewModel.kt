@@ -7,6 +7,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.sqlite.db.SimpleSQLiteQuery
 import io.github.lionelsy.zoteroreader.OAuthCallbackStatus
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.OAuthPasteResult
@@ -23,10 +24,10 @@ import io.github.lionelsy.zoteroreader.data.db.ItemCoreDetails
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemListRow
 import io.github.lionelsy.zoteroreader.data.db.ItemListMetaRow
-import io.github.lionelsy.zoteroreader.data.db.ItemSearchListRow
 import io.github.lionelsy.zoteroreader.data.db.LastReadAtWriteCoalescer
 import io.github.lionelsy.zoteroreader.data.db.LibraryDao
 import io.github.lionelsy.zoteroreader.data.db.LibraryQueryHelpers
+import io.github.lionelsy.zoteroreader.data.db.MultiTermSearchSql
 import io.github.lionelsy.zoteroreader.data.db.NoteEntity
 import io.github.lionelsy.zoteroreader.data.db.NoteLoadResult
 import io.github.lionelsy.zoteroreader.data.db.NoteSummaryRow
@@ -45,9 +46,9 @@ import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorAttachmentMissin
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorCopyMismatchException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorPermissionRevokedException
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorProbeGate
-import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorProbeOutcome
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorStatus
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorUnavailableException
+import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorUpdateRunner
 import io.github.lionelsy.zoteroreader.data.onedrive.LocalMirrorUpdateSnackbar
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveAuthException
 import io.github.lionelsy.zoteroreader.data.onedrive.OneDriveFileManager
@@ -63,9 +64,6 @@ import io.github.lionelsy.zoteroreader.data.onedrive.TranslationBatchPrefetchSer
 import io.github.lionelsy.zoteroreader.data.onedrive.TranslationBatchRequest
 import io.github.lionelsy.zoteroreader.data.onedrive.TranslationPaperInput
 import io.github.lionelsy.zoteroreader.data.onedrive.isOfflineTruth
-import io.github.lionelsy.zoteroreader.data.onedrive.localMirrorGrantToTake
-import io.github.lionelsy.zoteroreader.data.onedrive.planLocalMirrorClear
-import io.github.lionelsy.zoteroreader.data.onedrive.probeLocalMirrorUpdate
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.AppSettingsSnapshot
 import io.github.lionelsy.zoteroreader.data.prefs.ContinueReadingSession
@@ -1983,6 +1981,22 @@ class MainViewModel(
     /** Monotonic id for local-folder probes so an older IO result cannot overwrite a newer one. */
     private val localFolderProbe = LocalMirrorProbeGate()
 
+    /**
+     * Stages a SAF folder pick that arrives before the deferred startup runtime is bound and
+     * replays it once settingsLoaded turns true; every effect is thin wiring onto existing
+     * ViewModel helpers so the staging/replay decisions stay JVM-testable.
+     */
+    private val localMirrorStartup = LocalMirrorStartupCoordinator(
+        strings = deps.strings,
+        registerSafRequest = { path -> localFolderProbe.begin(path) },
+        takeSafGrant = ::takeLocalMirrorSafGrant,
+        releaseSafGrant = ::releasePersistedSafPermission,
+        launchPick = { path, grantAlreadyTaken ->
+            localMirrorUpdateRunner.update(path, grantAlreadyTaken)
+        },
+        emitReject = { message -> emitSnackbar(message) }
+    )
+
     /** Single coordinator for cache statistics and offline truth: every refresh takes a new
      * generation, one request = one optional stats traversal + one single-pass offline scan, and
      * only the newest generation may clear stale pointers, publish keys or drop states. The three
@@ -2452,23 +2466,26 @@ class MainViewModel(
      * Notes-list search must look at the whole note body, but the list itself may only receive the
      * bounded preview projection. The old implementation filtered [NoteSummaryRow.previewText] in
      * Kotlin, which is `SUBSTR(plainText, 1, 500)`, so a keyword after character 500 was silently
-     * unreachable. A non-empty query now runs [LibraryDao.searchNoteSummaries], which matches
-     * `notes.plainText` (plus note title / parent item title) in SQLite and still selects only the
-     * 500-character preview. Multiple whitespace-separated words must all match (one SQL pass per
-     * word, intersected by note key), mirroring the item list. A query over
+     * unreachable. A non-empty query now runs [LibraryDao.searchNoteSummariesByTerms], one
+     * combined SQL statement built by [MultiTermSearchSql.noteSearchSql] that matches
+     * `notes.plainText` (plus note title / parent item title) in SQLite across every word and
+     * still selects only the 500-character preview. A query over
      * [LibraryQueryHelpers.classifySearchQuery]'s limits (more than 200 trimmed chars or more than
      * [LibraryQueryHelpers.MAX_FTS_TOKENS] words) shows no rows and runs no SQL; the list pane
      * shows the shared limit notice.
      */
     private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> =
         daoFlow { dao ->
-            // Coalesce each DAO source before noteSummariesForQueryFlow's multi-token combine,
-            // so the sample delay backpressures every token query instead of the combine
-            // draining them eagerly.
+            // Coalesce each DAO source before noteSummariesForQueryFlow collects it, so the
+            // sample delay backpressures the multi-term Room query instead of the collector
+            // draining it eagerly.
             val sources = coalescedNoteSources(
                 allNotes = { dao.observeAllNoteSummaries() },
-                searchNotes = { pattern ->
-                    dao.searchNoteSummaries(pattern).perfTraceFirstEmission("vm.search.notes")
+                searchNotes = { terms ->
+                    val bound = MultiTermSearchSql.noteSearchSql(terms)
+                    dao.searchNoteSummariesByTerms(
+                        SimpleSQLiteQuery(bound.sql, bound.args.toTypedArray<Any?>())
+                    ).perfTraceFirstEmission("vm.search.notes")
                 },
                 syncRunning = syncRunning
             )
@@ -2773,6 +2790,11 @@ class MainViewModel(
 
     private fun handleStartupRuntimeFailure(error: Throwable) {
         SafeCrashRecorder.recordNonFatal("viewmodel_startup_runtime", error)
+        // The binder publishes FAILED only after onLoaded returns, so pass FAILED explicitly:
+        // a staged cold-start pick is dropped now and never replayed after a retry.
+        localMirrorStartup.onLifecycle(
+            localMirrorStartupSnapshot(startupStateOverride = StartupRuntimeState.FAILED)
+        )
         emitStartupFailureNotice()
     }
 
@@ -2929,7 +2951,10 @@ class MainViewModel(
 
     private fun maybeFinishStartup() {
         if (!deferredRuntime) return
-        if (startupRuntimeState.value == StartupRuntimeState.FAILED) return
+        if (startupRuntimeState.value == StartupRuntimeState.FAILED) {
+            localMirrorStartup.onLifecycle(localMirrorStartupSnapshot())
+            return
+        }
         if (!StartupGatePolicy.canMarkSettingsLoaded(
                 settingsArrived = startupSettingsArrived,
                 ownerBound = startupOwnerBound,
@@ -2938,8 +2963,15 @@ class MainViewModel(
                 registrationComplete = startupObserverGate.isComplete,
                 state = startupRuntimeState.value
             )
-        ) return
+        ) {
+            localMirrorStartup.onLifecycle(localMirrorStartupSnapshot())
+            return
+        }
         _settingsLoaded.value = true
+        // Same main-thread step as settingsLoaded turning true: replay a staged cold-start SAF
+        // pick once (the staging machine clears its slot before returning Replay; a clear,
+        // failure, startup-resume clear or epoch change observed here drops it instead).
+        localMirrorStartup.onLifecycle(localMirrorStartupSnapshot())
     }
 
     private fun observeMirrorPathChanges(prefs: AppPreferences) {
@@ -5418,88 +5450,100 @@ class MainViewModel(
     }
 
     /**
-     * Applies a user-selected local folder.
-     *
-     * The SAF grant and the real readability probe are both required before anything is persisted:
-     * `takePersistableUriPermission` may fail (revoked provider, OEM restriction) and a non-empty
-     * path alone is *not* a connection. On failure the previous configuration is kept and a
-     * recoverable message points back at the folder picker; no "已连接" is ever shown for a folder
-     * the app cannot read. A rejected folder's just-taken grant is released again (unless the pick
-     * re-picked the configured folder), while the previous configuration keeps its own grant.
+     * Applies a user-selected local folder. Entry goes through [LocalMirrorStartupCoordinator]:
+     * a pick that arrives while the deferred startup runtime is still binding (the sole block is
+     * deferred && !settingsLoaded) is staged with its SAF grant taken synchronously and never
+     * rejected as preparing or clearing; clearing / config-backup busy / FAILED still get the
+     * existing gate wording. [LocalMirrorUpdateRunner] stays the single probe/persist flow and
+     * is shared with replay.
      */
     fun updateLocalMirrorPath(mirrorPathOrTreeUri: String) {
-        if (rejectWhileBusy()) return
-        val trimmed = mirrorPathOrTreeUri.trim()
-        val previous = prefs.localStorageMirrorPath
-        val updateId = localFolderProbe.begin()
+        localMirrorStartup.onPick(mirrorPathOrTreeUri, localMirrorStartupSnapshot())
+    }
 
-        if (trimmed.isEmpty()) {
-            val clear = planLocalMirrorClear(previous)
-            clear.releaseSafPath?.let { releasePersistedSafPermission(it) }
-            prefs.localStorageMirrorPath = clear.persistedPath
-            emitSnackbar(deps.strings[clear.snackbarRes])
-            refreshLocalFolderStatus()
-            return
-        }
-
-        // Take the persistable SAF grant here, not in the screen: this runs at the exact moment the
-        // gate is checked, so a folder picker returning while a clear is running can never leave an
-        // OS grant behind after the clear released all grants.
-        localMirrorGrantToTake(trimmed)?.let { path ->
-            runCatching {
-                application.contentResolver.takePersistableUriPermission(
-                    Uri.parse(path),
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }.onFailure {
-                SafeCrashRecorder.recordNonFatal("saf_take_permission", it)
-            }
-        }
-
-        viewModelScope.launch(safeCoroutineHandler) {
-            val result = probeLocalMirrorUpdate(
-                gate = localFolderProbe,
-                updateId = updateId,
-                requestedPath = trimmed,
-                previousPath = previous,
-                probeStatus = { path ->
-                    withContext(Dispatchers.IO) {
-                        OneDriveFileManager.checkLocalMirrorStatus(application, path, deps.strings)
-                    }
-                },
-                releaseSafGrant = { path ->
-                    withContext(Dispatchers.IO) { releasePersistedSafPermission(path) }
-                },
-                isClearing = { isClearingAllData.value },
-                strings = deps.strings
-            )
-            when (result) {
-                LocalMirrorProbeOutcome.Superseded,
-                LocalMirrorProbeOutcome.AbortedForClear -> return@launch
-                is LocalMirrorProbeOutcome.Decided -> {
-                    val plan = result.plan
-                    plan.persistedPath?.let { prefs.localStorageMirrorPath = it }
-                    plan.releasePreviousPath?.let { path ->
-                        withContext(Dispatchers.IO) { releasePersistedSafPermission(path) }
-                    }
-                    when (val snackbar = plan.snackbar) {
-                        is LocalMirrorUpdateSnackbar.Rejected -> {
-                            // Keep the previous path; never persist a folder we could not verify.
-                            SafeCrashRecorder.leaveBreadcrumb("saf_grant_rejected")
-                            emitSnackbar(
-                                message = snackbar.message,
-                                actionLabel = deps.strings[snackbar.actionLabelRes],
-                                action = { openSettingsFor(SettingsFocus.ONEDRIVE) }
-                            )
-                        }
-                        is LocalMirrorUpdateSnackbar.Connected ->
-                            emitSnackbar(deps.strings[snackbar.messageRes])
-                        is LocalMirrorUpdateSnackbar.Disabled ->
-                            emitSnackbar(deps.strings[snackbar.messageRes])
-                    }
-                    refreshLocalFolderStatus()
+    private val localMirrorUpdateRunner: LocalMirrorUpdateRunner by lazy(LazyThreadSafetyMode.NONE) {
+        LocalMirrorUpdateRunner(
+            gate = localFolderProbe,
+            currentEpoch = { libraryEpoch() },
+            isStaleEpoch = { epoch -> isStaleClearEpoch(epoch) },
+            isClearing = { isClearingAllData.value },
+            launchWriter = { name, block -> launchClearableWriter(name) { block() } },
+            configuredPath = { prefs.localStorageMirrorPath },
+            takeSafGrant = ::takeLocalMirrorSafGrant,
+            persistPath = { path -> prefs.localStorageMirrorPath = path },
+            releasePreviousPath = { path ->
+                withContext(Dispatchers.IO) { releasePersistedSafPermission(path) }
+            },
+            releaseSafGrantNow = { path -> releasePersistedSafPermission(path) },
+            releaseSafGrant = { path ->
+                withContext(Dispatchers.IO) { releasePersistedSafPermission(path) }
+            },
+            probeStatus = { path ->
+                withContext(Dispatchers.IO) {
+                    OneDriveFileManager.checkLocalMirrorStatus(application, path, deps.strings)
                 }
+            },
+            emitSnackbar = { snackbar -> emitLocalMirrorSnackbar(snackbar) },
+            refreshStatus = { refreshLocalFolderStatus() },
+            strings = deps.strings
+        )
+    }
+
+    private fun emitLocalMirrorSnackbar(snackbar: LocalMirrorUpdateSnackbar) {
+        when (snackbar) {
+            is LocalMirrorUpdateSnackbar.Rejected -> {
+                // Keep the previous path; never persist a folder we could not verify.
+                SafeCrashRecorder.leaveBreadcrumb("saf_grant_rejected")
+                emitSnackbar(
+                    message = snackbar.message,
+                    actionLabel = deps.strings[snackbar.actionLabelRes],
+                    action = { openSettingsFor(SettingsFocus.ONEDRIVE) }
+                )
             }
+            is LocalMirrorUpdateSnackbar.Connected ->
+                emitSnackbar(deps.strings[snackbar.messageRes])
+            is LocalMirrorUpdateSnackbar.Disabled ->
+                emitSnackbar(deps.strings[snackbar.messageRes])
+        }
+    }
+
+    /**
+     * Snapshot for [LocalMirrorStartupCoordinator]. Reads no unbound [prefs]: while the deferred
+     * runtime is loading the configured path is the startup-seed value exposed by [settings].
+     * The clear-all flags come from the already-started application controller so clearing and
+     * an owed note are visible before the deferred owner is bound; a completed startup resume
+     * (result present but nothing running or pending) no longer taints a later pick.
+     * [startupStateOverride] lets [handleStartupRuntimeFailure] pass FAILED because the binder
+     * publishes FAILED only after `onLoaded` returns (StartupRuntimeBinder.kt:65-89).
+     */
+    private fun localMirrorStartupSnapshot(
+        startupStateOverride: StartupRuntimeState? = null
+    ): LocalMirrorStartupSnapshot {
+        val clearAll = application.clearAllData
+        return LocalMirrorStartupSnapshot(
+            deferred = deferredRuntime,
+            settingsLoaded = _settingsLoaded.value,
+            startupState = startupStateOverride ?: startupRuntimeState.value,
+            isClearing = clearAll.isRunning.value,
+            configBackupBusy = configBackupBusy.value,
+            currentEpoch = libraryEpoch(),
+            clearEpoch = clearAllEpoch.get(),
+            configuredPath = boundPrefs?.localStorageMirrorPath ?: settings.value.localStorageMirrorPath,
+            pendingNoteUnresolved = clearAll.pendingNoteUnresolved.value,
+            startupResumePresent = clearAll.startupResumeResult.value != null &&
+                (clearAll.isRunning.value || clearAll.pendingNoteUnresolved.value)
+        )
+    }
+
+    /** Takes the persistable read grant for a SAF tree and records a non-fatal diagnostic on failure. */
+    private fun takeLocalMirrorSafGrant(path: String) {
+        runCatching {
+            application.contentResolver.takePersistableUriPermission(
+                Uri.parse(path),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }.onFailure {
+            SafeCrashRecorder.recordNonFatal("saf_take_permission", it)
         }
     }
 
@@ -6180,22 +6224,9 @@ class MainViewModel(
     }
 
     /**
-     * One LIKE pass per whitespace-separated word, intersected by item key. SQLite still receives
-     * one pattern per call, so the statement keeps a single parameter; the intersection is what
-     * makes every word required while letting the words match different columns (one in the
-     * title, another in an author's name). One word stays exactly one query.
-     */
-    private fun likeRowsForTerms(terms: List<String>): Flow<List<ItemSearchListRow>> =
-        likeRowsForTermsFlow(
-            terms = terms,
-            searchLike = { pattern -> libraryDao.searchItemListRowsLike(pattern) },
-            onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
-        )
-
-    /**
      * FTS stays one MATCH query on the full query (its tokenizer already requires every word),
-     * unless the query needs more tokens than one MATCH may carry: then the per-word LIKE
-     * intersection is the whole search. The shared classification
+     * unless the query needs more tokens than one MATCH may carry: then the single multi-word
+     * LIKE statement is the whole search. The shared classification
      * ([LibraryQueryHelpers.classifySearchQuery]) is checked once, before either side runs;
      * over-limit queries run neither FTS nor LIKE.
      */
@@ -6208,8 +6239,11 @@ class MainViewModel(
             searchFts = { ftsQuery ->
                 dao.searchItemListRowsFts(ftsQuery).perfTraceFirstEmission("vm.search.fts")
             },
-            searchLike = { pattern ->
-                dao.searchItemListRowsLike(pattern).perfTraceFirstEmission("vm.search.like")
+            searchLike = { terms ->
+                val bound = MultiTermSearchSql.itemLikeSearchSql(terms)
+                dao.searchItemListRowsLikeTerms(
+                    SimpleSQLiteQuery(bound.sql, bound.args.toTypedArray<Any?>())
+                ).perfTraceFirstEmission("vm.search.like")
             },
             onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) },
             onAuthorHits = { safeQuery, matchedAuthors ->
