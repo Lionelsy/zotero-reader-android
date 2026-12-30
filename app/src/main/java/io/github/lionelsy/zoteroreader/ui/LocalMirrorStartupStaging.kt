@@ -41,13 +41,16 @@ internal sealed interface LocalMirrorStartupDecision {
  * startup runtime is bound (the root OpenDocumentTree launcher replays its result on frame one).
  * Main-thread confined, pure Kotlin; every branch is a JVM behaviour test.
  *
- * Entry keeps StartupGatePolicy.writeBlockReason as the single priority source: clearing, config
- * backup busy and FAILED still reject with the exact existing wording. Only when the sole block is
- * deferred && !settingsLoaded (state LOADING or READY, not clearing, not backing up) is a non-empty
- * content:// tree URI staged; blank/direct paths keep the preparing reply. A staged entry is
- * dropped (never replayed) on startup failure, observed clearing / owed clear note / startup-resume
- * clear, clear-epoch change and account-epoch change, in that priority order; only an untainted
- * entry replays once settingsLoaded is true and no config-backup runs (LOADING is legal).
+ * Entry keeps StartupGatePolicy.writeBlockReason as the single priority source: clearing, an
+ * unresolved clear note, config backup busy and FAILED still reject with the exact existing
+ * wording. Only when the sole block is deferred && !settingsLoaded (state LOADING or READY, not
+ * clearing/pending/backing up) is a non-empty content:// tree URI staged; blank/direct paths keep
+ * the preparing reply. A staged entry is dropped (never replayed) on startup failure, observed
+ * clearing / owed clear note / active startup-resume clear, clear-epoch change and account-epoch
+ * change, in that priority order; every drop returns the staged grant through the same
+ * configured/newer protection rule, so a grant taken after a wipe snapshot is never leaked. Only
+ * an untainted entry replays once settingsLoaded is true and no config-backup runs (LOADING is
+ * legal); a completed startup-resume clear no longer blocks a later pick.
  */
 internal class LocalMirrorStartupStaging(private val strings: AppStrings) {
     private var stagedPath: String? = null
@@ -71,7 +74,7 @@ internal class LocalMirrorStartupStaging(private val strings: AppStrings) {
             isClearing = snapshot.isClearing,
             configBackupBusy = snapshot.configBackupBusy,
             strings = strings,
-            clearAllNoteUnresolved = false
+            clearAllNoteUnresolved = snapshot.pendingNoteUnresolved
         )
         if (blocked == null) {
             return LocalMirrorStartupDecision.Proceed(
@@ -85,6 +88,7 @@ internal class LocalMirrorStartupStaging(private val strings: AppStrings) {
         val stageable = snapshot.deferred && !snapshot.settingsLoaded &&
             snapshot.startupState != StartupRuntimeState.FAILED &&
             !snapshot.isClearing && !snapshot.configBackupBusy &&
+            !snapshot.pendingNoteUnresolved && !snapshot.startupResumePresent &&
             localMirrorGrantToTake(trimmed) != null
         if (stageable) {
             val releaseOld = stagedPath?.let { old ->
@@ -121,7 +125,7 @@ internal class LocalMirrorStartupStaging(private val strings: AppStrings) {
             if (reason.isClearRelated) clearObserved = true
             return LocalMirrorStartupDecision.DropAndRelease(
                 droppedPath = path,
-                releaseSafPath = releaseOnDrop(path, reason, snapshot),
+                releaseSafPath = releaseOnDrop(path, snapshot),
                 reason = reason
             )
         }
@@ -140,8 +144,9 @@ internal class LocalMirrorStartupStaging(private val strings: AppStrings) {
     }
 
     private fun dropReason(snapshot: LocalMirrorStartupSnapshot): LocalMirrorStartupDropReason? = when {
-        snapshot.isClearing || snapshot.pendingNoteUnresolved -> LocalMirrorStartupDropReason.CLEARING
+        snapshot.isClearing -> LocalMirrorStartupDropReason.CLEARING
         snapshot.startupResumePresent -> LocalMirrorStartupDropReason.STARTUP_RESUME_CLEAR
+        snapshot.pendingNoteUnresolved -> LocalMirrorStartupDropReason.CLEARING
         snapshot.clearEpoch != stagedClearEpoch -> LocalMirrorStartupDropReason.CLEAR_EPOCH_CHANGED
         snapshot.currentEpoch != stagedEpoch -> LocalMirrorStartupDropReason.ACCOUNT_EPOCH_CHANGED
         snapshot.startupState == StartupRuntimeState.FAILED -> LocalMirrorStartupDropReason.STARTUP_FAILED
@@ -150,20 +155,13 @@ internal class LocalMirrorStartupStaging(private val strings: AppStrings) {
 
     private fun releaseOnDrop(
         path: String,
-        reason: LocalMirrorStartupDropReason,
         snapshot: LocalMirrorStartupSnapshot
-    ): String? = when (reason) {
-        LocalMirrorStartupDropReason.CLEARING,
-        LocalMirrorStartupDropReason.STARTUP_RESUME_CLEAR,
-        LocalMirrorStartupDropReason.CLEAR_EPOCH_CHANGED -> null
-        LocalMirrorStartupDropReason.ACCOUNT_EPOCH_CHANGED,
-        LocalMirrorStartupDropReason.STARTUP_FAILED -> rejectedSafGrantToRelease(
-            requestedPath = path,
-            previousPath = snapshot.configuredPath,
-            configuredPath = snapshot.configuredPath,
-            newerRequestPath = null
-        )
-    }
+    ): String? = rejectedSafGrantToRelease(
+        requestedPath = path,
+        previousPath = snapshot.configuredPath,
+        configuredPath = snapshot.configuredPath,
+        newerRequestPath = null
+    )
 
     private fun abandonStaged(newerRequestPath: String?, snapshot: LocalMirrorStartupSnapshot): String? {
         val old = stagedPath ?: return null
@@ -183,7 +181,7 @@ internal class LocalMirrorStartupStaging(private val strings: AppStrings) {
         stagedPath = null
         grantTaken = false
         if (reason.isClearRelated) clearObserved = true
-        return releaseOnDrop(path, reason, snapshot)
+        return releaseOnDrop(path, snapshot)
     }
 }
 

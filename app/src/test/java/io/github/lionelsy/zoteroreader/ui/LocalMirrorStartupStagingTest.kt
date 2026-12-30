@@ -472,14 +472,15 @@ class LocalMirrorStartupStagingTest {
     }
 
     @Test
-    fun clearingAndRecoveryFlagsDropStagedPickWithoutReleaseAndSuppressReplay() {
+    fun clearingAndRecoveryFlagsDropStagedPickWithReleaseAndSuppressReplay() {
         val strings = chinese
         val a = "content://picked/a"
         val b = "content://picked/b"
         val c = "content://picked/c"
+        val d = "content://picked/d"
         val configured = "content://configured/other"
 
-        // 1) Observing a clear drops the staged pick without releasing and records the observed clear.
+        // 1) Observing a clear drops the staged pick, releases its non-configured grant and records the clear.
         val effects = Effects()
         val coordinator = effects.coordinator(strings)
         assertEquals(
@@ -490,12 +491,13 @@ class LocalMirrorStartupStagingTest {
         assertEquals(
             LocalMirrorStartupDecision.DropAndRelease(
                 a,
-                releaseSafPath = null,
+                releaseSafPath = a,
                 reason = LocalMirrorStartupDropReason.CLEARING
             ),
             dropped
         )
-        assertTrue(effects.release.isEmpty())
+        assertEquals(listOf(a), effects.release)
+        assertEquals(listOf("begin:$a", "take:$a", "release:$a"), effects.events)
         assertNull(coordinator.pendingPath)
         assertTrue(coordinator.observedClear)
 
@@ -511,7 +513,7 @@ class LocalMirrorStartupStagingTest {
         )
         assertTrue(effects.launch.isEmpty())
 
-        // 3) An unresolved clear note is treated as clearing too and never releases.
+        // 3) An unresolved clear note is treated as clearing too and releases its grant.
         val noteEffects = Effects()
         val noteCoordinator = noteEffects.coordinator(strings)
         assertEquals(
@@ -528,14 +530,14 @@ class LocalMirrorStartupStagingTest {
         assertEquals(
             LocalMirrorStartupDecision.DropAndRelease(
                 b,
-                releaseSafPath = null,
+                releaseSafPath = b,
                 reason = LocalMirrorStartupDropReason.CLEARING
             ),
             noteDropped
         )
-        assertTrue(noteEffects.release.isEmpty())
+        assertEquals(listOf(b), noteEffects.release)
 
-        // 4) A pending startup-resume clear drops with its own reason and still never releases.
+        // 4) A refused startup-resume clear (owed note + resume result) drops with its own reason and releases.
         val resumeEffects = Effects()
         val resumeCoordinator = resumeEffects.coordinator(strings)
         assertEquals(
@@ -545,7 +547,7 @@ class LocalMirrorStartupStagingTest {
         val resumeDropped = resumeCoordinator.onLifecycle(
             snap(
                 startupResumePresent = true,
-                pendingNoteUnresolved = false,
+                pendingNoteUnresolved = true,
                 isClearing = false,
                 settingsLoaded = false,
                 configuredPath = configured
@@ -554,12 +556,12 @@ class LocalMirrorStartupStagingTest {
         assertEquals(
             LocalMirrorStartupDecision.DropAndRelease(
                 c,
-                releaseSafPath = null,
+                releaseSafPath = c,
                 reason = LocalMirrorStartupDropReason.STARTUP_RESUME_CLEAR
             ),
             resumeDropped
         )
-        assertTrue(resumeEffects.release.isEmpty())
+        assertEquals(listOf(c), resumeEffects.release)
         assertNull(
             resumeCoordinator.onLifecycle(
                 snap(
@@ -570,10 +572,74 @@ class LocalMirrorStartupStagingTest {
             )
         )
         assertTrue(resumeEffects.launch.isEmpty())
+
+        // 5) A staged pick that is the configured folder is protected from release on a clear drop.
+        val protectedEffects = Effects()
+        val protectedCoordinator = protectedEffects.coordinator(strings)
+        assertEquals(
+            LocalMirrorStartupDecision.Stage(a, true, null),
+            protectedCoordinator.onPick(a, snap(configuredPath = a))
+        )
+        val protectedDrop = protectedCoordinator.onLifecycle(
+            snap(isClearing = true, configuredPath = a)
+        )
+        assertEquals(
+            LocalMirrorStartupDecision.DropAndRelease(
+                a,
+                releaseSafPath = null,
+                reason = LocalMirrorStartupDropReason.CLEARING
+            ),
+            protectedDrop
+        )
+        assertTrue(protectedEffects.release.isEmpty())
+
+        // 6) While the clear note is unresolved a new pick is rejected with the existing note wording
+        // and takes no grant; a completed startup resume (no running/pending clear) stages then replays.
+        val pendingEffects = Effects()
+        val pendingCoordinator = pendingEffects.coordinator(strings)
+        val pendingReject = pendingCoordinator.onPick(
+            d,
+            snap(
+                pendingNoteUnresolved = true,
+                configuredPath = configured
+            )
+        )
+        assertEquals(
+            LocalMirrorStartupDecision.Reject(strings[R.string.viewmodel_clear_note_remains], null),
+            pendingReject
+        )
+        assertTrue(pendingEffects.take.isEmpty())
+        assertTrue(pendingEffects.release.isEmpty())
+        assertEquals(listOf(strings[R.string.viewmodel_clear_note_remains]), pendingEffects.emit)
+
+        val completedEffects = Effects()
+        val completedCoordinator = completedEffects.coordinator(strings)
+        assertEquals(
+            LocalMirrorStartupDecision.Stage(d, true, null),
+            completedCoordinator.onPick(
+                d,
+                snap(
+                    startupResumePresent = false,
+                    pendingNoteUnresolved = false,
+                    configuredPath = configured
+                )
+            )
+        )
+        assertEquals(
+            LocalMirrorStartupDecision.Replay(d, grantTaken = true, epoch = 0L),
+            completedCoordinator.onLifecycle(
+                snap(
+                    settingsLoaded = true,
+                    startupState = StartupRuntimeState.READY,
+                    configuredPath = configured
+                )
+            )
+        )
+        assertEquals(listOf("$d:true"), completedEffects.launch)
     }
 
     @Test
-    fun clearEpochChangeDropsWithoutReleaseAndFreshPickAfterClearStagesThenReplays() {
+    fun clearEpochChangeDropsWithReleaseAndFreshPickAfterClearStagesThenReplays() {
         val strings = chinese
         val a = "content://picked/a"
         val b = "content://picked/b"
@@ -583,7 +649,7 @@ class LocalMirrorStartupStagingTest {
         val e1 = epochOf(c1, 0L)
         val configured = "content://configured/other"
 
-        // 1) A clear-all epoch change drops the staged pick without releasing and records the clear.
+        // 1) A clear-all epoch change drops the staged pick, releases its grant and records the clear.
         val effects = Effects()
         val coordinator = effects.coordinator(strings)
         assertEquals(
@@ -602,12 +668,12 @@ class LocalMirrorStartupStagingTest {
         assertEquals(
             LocalMirrorStartupDecision.DropAndRelease(
                 a,
-                releaseSafPath = null,
+                releaseSafPath = a,
                 reason = LocalMirrorStartupDropReason.CLEAR_EPOCH_CHANGED
             ),
             dropped
         )
-        assertTrue(effects.release.isEmpty())
+        assertEquals(listOf(a), effects.release)
         assertNull(coordinator.pendingPath)
         assertTrue(coordinator.observedClear)
 
@@ -653,7 +719,7 @@ class LocalMirrorStartupStagingTest {
         assertEquals(
             LocalMirrorStartupDecision.DropAndRelease(
                 a,
-                releaseSafPath = null,
+                releaseSafPath = a,
                 reason = LocalMirrorStartupDropReason.CLEARING
             ),
             secondCoordinator.onLifecycle(
@@ -665,6 +731,7 @@ class LocalMirrorStartupStagingTest {
                 )
             )
         )
+        assertEquals(listOf(a), secondEffects.release)
         assertNull(
             secondCoordinator.onLifecycle(
                 snap(
@@ -756,7 +823,7 @@ class LocalMirrorStartupStagingTest {
         )
         assertTrue(configuredEffects.release.isEmpty())
 
-        // 3) A clearing snapshot wins over both epoch changes and still releases nothing.
+        // 3) A clearing snapshot wins over both epoch changes and releases the staged grant.
         val clearingEffects = Effects()
         val clearingCoordinator = clearingEffects.coordinator(strings)
         assertEquals(
@@ -777,12 +844,12 @@ class LocalMirrorStartupStagingTest {
         assertEquals(
             LocalMirrorStartupDecision.DropAndRelease(
                 a,
-                releaseSafPath = null,
+                releaseSafPath = a,
                 reason = LocalMirrorStartupDropReason.CLEARING
             ),
             clearingDrop
         )
-        assertTrue(clearingEffects.release.isEmpty())
+        assertEquals(listOf(a), clearingEffects.release)
     }
 
     @Test
@@ -795,7 +862,7 @@ class LocalMirrorStartupStagingTest {
         val failed = strings[R.string.viewmodel_startup_load_failed]
         val backupBusy = strings[R.string.viewmodel_config_backup_in_progress]
 
-        // 1) A clearing snapshot rejects the pick and reconciles the staged entry without releasing it.
+        // 1) A clearing snapshot rejects the pick and releases the tainted staged grant.
         val clearingEffects = Effects()
         val clearingCoordinator = clearingEffects.coordinator(strings)
         assertEquals(
@@ -806,11 +873,11 @@ class LocalMirrorStartupStagingTest {
             b,
             snap(isClearing = true, configuredPath = configured)
         )
-        assertEquals(LocalMirrorStartupDecision.Reject(clearing, null), clearingReject)
+        assertEquals(LocalMirrorStartupDecision.Reject(clearing, a), clearingReject)
         assertNull(clearingCoordinator.pendingPath)
         assertEquals(listOf(clearing), clearingEffects.emit)
         assertEquals(listOf(a), clearingEffects.take)
-        assertTrue(clearingEffects.release.isEmpty())
+        assertEquals(listOf(a), clearingEffects.release)
 
         // 2) A failed snapshot rejects and releases the tainted staged grant when it is not configured.
         val failedEffects = Effects()

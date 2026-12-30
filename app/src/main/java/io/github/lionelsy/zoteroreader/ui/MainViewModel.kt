@@ -5510,23 +5510,30 @@ class MainViewModel(
     /**
      * Snapshot for [LocalMirrorStartupCoordinator]. Reads no unbound [prefs]: while the deferred
      * runtime is loading the configured path is the startup-seed value exposed by [settings].
+     * The clear-all flags come from the already-started application controller so clearing and
+     * an owed note are visible before the deferred owner is bound; a completed startup resume
+     * (result present but nothing running or pending) no longer taints a later pick.
      * [startupStateOverride] lets [handleStartupRuntimeFailure] pass FAILED because the binder
      * publishes FAILED only after `onLoaded` returns (StartupRuntimeBinder.kt:65-89).
      */
     private fun localMirrorStartupSnapshot(
         startupStateOverride: StartupRuntimeState? = null
-    ): LocalMirrorStartupSnapshot = LocalMirrorStartupSnapshot(
-        deferred = deferredRuntime,
-        settingsLoaded = _settingsLoaded.value,
-        startupState = startupStateOverride ?: startupRuntimeState.value,
-        isClearing = isClearingAllData.value,
-        configBackupBusy = configBackupBusy.value,
-        currentEpoch = libraryEpoch(),
-        clearEpoch = clearAllEpoch.get(),
-        configuredPath = boundPrefs?.localStorageMirrorPath ?: settings.value.localStorageMirrorPath,
-        pendingNoteUnresolved = clearAllNoteUnresolved.value,
-        startupResumePresent = clearAllHandoff.startupResumeResult.value != null
-    )
+    ): LocalMirrorStartupSnapshot {
+        val clearAll = application.clearAllData
+        return LocalMirrorStartupSnapshot(
+            deferred = deferredRuntime,
+            settingsLoaded = _settingsLoaded.value,
+            startupState = startupStateOverride ?: startupRuntimeState.value,
+            isClearing = clearAll.isRunning.value,
+            configBackupBusy = configBackupBusy.value,
+            currentEpoch = libraryEpoch(),
+            clearEpoch = clearAllEpoch.get(),
+            configuredPath = boundPrefs?.localStorageMirrorPath ?: settings.value.localStorageMirrorPath,
+            pendingNoteUnresolved = clearAll.pendingNoteUnresolved.value,
+            startupResumePresent = clearAll.startupResumeResult.value != null &&
+                (clearAll.isRunning.value || clearAll.pendingNoteUnresolved.value)
+        )
+    }
 
     /** Takes the persistable read grant for a SAF tree and records a non-fatal diagnostic on failure. */
     private fun takeLocalMirrorSafGrant(path: String) {

@@ -298,6 +298,75 @@ class NoteSummaryMultiTermSearchSqlTest {
             listOf("NOTE_SNAKE_OVER", "NOTE_PERCENT_OVER", "NOTE_SLASH_OVER").forEach { key ->
                 assertFalse(allKeys.contains(key))
             }
+
+            // 2) Every one of the 3 note LIKE branches matches "_" literally.
+            insertNote(
+                connection,
+                key = "NOTE_TEXT_HIT",
+                parentItemKey = null,
+                title = "ordinary note",
+                plainText = "contains plain_x_y",
+                dateModified = stamp(13)
+            )
+            insertNote(
+                connection,
+                key = "NOTE_TEXT_MISS",
+                parentItemKey = null,
+                title = "ordinary note",
+                plainText = "contains plainXxY",
+                dateModified = stamp(12)
+            )
+            insertNote(
+                connection,
+                key = "NOTE_TITLE_HIT",
+                parentItemKey = null,
+                title = "contains note_title_x_y",
+                plainText = "body only",
+                dateModified = stamp(11)
+            )
+            insertNote(
+                connection,
+                key = "NOTE_TITLE_MISS",
+                parentItemKey = null,
+                title = "contains note_titleXxY",
+                plainText = "body only",
+                dateModified = stamp(10)
+            )
+            insertItem(connection, "ITEM_PARENT_TITLE_HIT", "contains parent_title_x_y")
+            insertItem(connection, "ITEM_PARENT_TITLE_MISS", "contains parent_titleXxY")
+            insertNote(
+                connection,
+                key = "NOTE_PARENT_TITLE_HIT",
+                parentItemKey = "ITEM_PARENT_TITLE_HIT",
+                title = "ordinary note",
+                plainText = "body only",
+                dateModified = stamp(9)
+            )
+            insertNote(
+                connection,
+                key = "NOTE_PARENT_TITLE_MISS",
+                parentItemKey = "ITEM_PARENT_TITLE_MISS",
+                title = "ordinary note",
+                plainText = "body only",
+                dateModified = stamp(8)
+            )
+
+            val literalPairs = listOf(
+                Triple("plain_x_y", "NOTE_TEXT_HIT", "NOTE_TEXT_MISS"),
+                Triple("note_title_x_y", "NOTE_TITLE_HIT", "NOTE_TITLE_MISS"),
+                Triple("parent_title_x_y", "NOTE_PARENT_TITLE_HIT", "NOTE_PARENT_TITLE_MISS")
+            )
+            assertEquals(MultiTermSearchSql.NOTE_BRANCHES_PER_TERM, literalPairs.size)
+            literalPairs.forEach { (term, hitKey, missKey) ->
+                val matchedKeys = assertNoteTermsMatchLegacy(
+                    connection,
+                    listOf(term),
+                    listOf(hitKey),
+                    3
+                ).map { it.key }
+                assertEquals(listOf(hitKey), matchedKeys)
+                assertFalse(matchedKeys.contains(missKey))
+            }
         }
     }
 

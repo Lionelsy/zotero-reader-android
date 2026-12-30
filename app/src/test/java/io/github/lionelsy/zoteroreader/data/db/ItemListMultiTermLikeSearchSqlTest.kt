@@ -268,6 +268,120 @@ class ItemListMultiTermLikeSearchSqlTest {
             listOf("ITEM_CITE_OVER", "ITEM_PERCENT_OVER", "ITEM_SLASH_OVER").forEach { key ->
                 assertFalse(allResultKeys.contains(key))
             }
+
+            // 2) Every one of the 9 item LIKE branches matches "_" literally: an escaped
+            // branch_x_y pattern hits only the branch_x_y row, never the branchXxY row.
+            val literalPairs = listOf(
+                "title_x_y" to (
+                    StoredItem(key = "BR_TITLE_HIT", title = "contains title_x_y token", dateModified = stamp(20)) to
+                        StoredItem(key = "BR_TITLE_MISS", title = "contains titleXxY token", dateModified = stamp(19))
+                    ),
+                "summary_x_y" to (
+                    StoredItem(
+                        key = "BR_SUMMARY_HIT",
+                        creatorsSummary = "contains summary_x_y",
+                        dateModified = stamp(18)
+                    ) to StoredItem(
+                        key = "BR_SUMMARY_MISS",
+                        creatorsSummary = "contains summaryXxY",
+                        dateModified = stamp(17)
+                    )
+                    ),
+                "fts_x_y" to (
+                    StoredItem(
+                        key = "BR_FTS_HIT",
+                        creatorsSummary = "Org",
+                        creatorsJson = storedCreators(ZoteroCreatorDto(name = "fts_x_y")),
+                        dateModified = stamp(16)
+                    ) to StoredItem(
+                        key = "BR_FTS_MISS",
+                        creatorsSummary = "Org",
+                        creatorsJson = storedCreators(ZoteroCreatorDto(name = "ftsXxY")),
+                        dateModified = stamp(15)
+                    )
+                    ),
+                "abstract_x_y" to (
+                    StoredItem(
+                        key = "BR_ABSTRACT_HIT",
+                        abstractNote = "contains abstract_x_y",
+                        dateModified = stamp(14)
+                    ) to StoredItem(
+                        key = "BR_ABSTRACT_MISS",
+                        abstractNote = "contains abstractXxY",
+                        dateModified = stamp(13)
+                    )
+                    ),
+                "journal_x_y" to (
+                    StoredItem(
+                        key = "BR_JOURNAL_HIT",
+                        publicationTitle = "contains journal_x_y",
+                        dateModified = stamp(12)
+                    ) to StoredItem(
+                        key = "BR_JOURNAL_MISS",
+                        publicationTitle = "contains journalXxY",
+                        dateModified = stamp(11)
+                    )
+                    ),
+                "cite_x_y" to (
+                    StoredItem(
+                        key = "BR_CITE_HIT",
+                        citationKey = "contains cite_x_y",
+                        dateModified = stamp(10)
+                    ) to StoredItem(
+                        key = "BR_CITE_MISS",
+                        citationKey = "contains citeXxY",
+                        dateModified = stamp(9)
+                    )
+                    ),
+                "doi_x_y" to (
+                    StoredItem(
+                        key = "BR_DOI_HIT",
+                        doi = "10.1000/doi_x_y",
+                        dateModified = stamp(8)
+                    ) to StoredItem(
+                        key = "BR_DOI_MISS",
+                        doi = "10.1000/doiXxY",
+                        dateModified = stamp(7)
+                    )
+                    ),
+                "tag_x_y" to (
+                    StoredItem(
+                        key = "BR_TAG_HIT",
+                        tags = listOf("tag_x_y"),
+                        dateModified = stamp(6)
+                    ) to StoredItem(
+                        key = "BR_TAG_MISS",
+                        tags = listOf("tagXxY"),
+                        dateModified = stamp(5)
+                    )
+                    ),
+                "note_x_y" to (
+                    StoredItem(
+                        key = "BR_NOTE_HIT",
+                        notes = listOf(StoredNote(key = "NOTE_BR_NOTE_HIT", plainText = "note_x_y")),
+                        dateModified = stamp(4)
+                    ) to StoredItem(
+                        key = "BR_NOTE_MISS",
+                        notes = listOf(StoredNote(key = "NOTE_BR_NOTE_MISS", plainText = "noteXxY")),
+                        dateModified = stamp(3)
+                    )
+                    )
+            )
+            assertEquals(MultiTermSearchSql.ITEM_BRANCHES_PER_TERM, literalPairs.size)
+            literalPairs.forEach { (term, pair) ->
+                val hit = pair.first
+                val miss = pair.second
+                insertItem(connection, hit)
+                insertItem(connection, miss)
+                val matchedKeys = assertTermsMatchLegacy(
+                    connection,
+                    terms = listOf(term),
+                    expectedKeys = listOf(hit.key),
+                    expectedBindCount = 9
+                ).map { it.item.key }
+                assertEquals(listOf(hit.key), matchedKeys)
+                assertFalse(matchedKeys.contains(miss.key))
+            }
         }
     }
 
