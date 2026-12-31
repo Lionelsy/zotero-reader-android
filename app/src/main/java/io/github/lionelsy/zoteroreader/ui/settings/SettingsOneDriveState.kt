@@ -258,7 +258,7 @@ internal fun rememberSettingsOneDriveState(
         )
     }
 
-    return remember(clientIdState, basePathState) {
+    return remember(clientIdState, basePathState, mirrorStatusState) {
         SettingsOneDriveState(
             clientIdState = clientIdState,
             basePathState = basePathState,
