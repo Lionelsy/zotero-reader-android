@@ -212,74 +212,29 @@ class MainViewModel(
 
     private val runtimeWiring: MainViewModelRuntimeWiring by lazy(LazyThreadSafetyMode.NONE) { MainViewModelRuntimeWiring(deferredRuntime, runtimeServices, boundCoordinator = { boundTransferCoordinator }, boundGate = { boundMaintenanceGate }, boundClearAllOwner = { boundClearAllOwner }, boundSyncController = { boundSyncController }, applicationCoordinator = { application.transferCoordinator }, applicationClearAllOwner = { application.clearAllData.asClearAllDataOwner() }, applicationSyncController = { application.syncController }) }
 
-    @Volatile
-    private var boundPrefs: AppPreferences? = null
-
-    @Volatile
-    private var boundZoteroSync: ZoteroSyncService? = null
-
-    @Volatile
-    private var boundOneDriveAuth: OneDriveAuthService? = null
-
-    @Volatile
-    private var boundOneDriveFiles: OneDriveFileService? = null
-
-    @Volatile
-    private var boundPdfCache: PdfCacheService? = null
-
-    @Volatile
-    private var boundClearAllOwner: ClearAllDataOwner? = null
-
-    @Volatile
-    private var boundSyncController: SyncController? = null
-
-    @Volatile
-    private var boundTransferCoordinator: PdfTransferCoordinator? = null
-
-    @Volatile
-    private var boundMaintenanceGate: MaintenanceGate? = null
-
-    private val libraryDaoSlot = MutableStateFlow<LibraryDao?>(
-        if (deferredRuntime) null else deps.database.libraryDao()
+    private val runtimeBinding = MainViewModelRuntimeBinding(
+        deps = deps,
+        application = application,
+        deferredRuntime = deferredRuntime,
+        startupSeed = startupSeed,
+        scope = viewModelScope,
+        onBound = { bound -> bindStartupRuntime(bound) },
+        onFailure = { error -> handleStartupRuntimeFailure(error) }
     )
 
-    private val libraryDao: LibraryDao
-        get() = libraryDaoSlot.value ?: error("Library database is not bound yet")
+    private val libraryDaoSlot: MutableStateFlow<LibraryDao?> get() = runtimeBinding.libraryDaoSlot
+    private val libraryDao: LibraryDao get() = runtimeBinding.libraryDao
+    private val prefs: AppPreferences get() = runtimeBinding.prefs
+    private val zoteroSync: ZoteroSyncService get() = runtimeBinding.zoteroSync
+    private val oneDriveAuth: OneDriveAuthService get() = runtimeBinding.oneDriveAuth
+    private val oneDriveFiles: OneDriveFileService get() = runtimeBinding.oneDriveFiles
+    private val pdfCache: PdfCacheService get() = runtimeBinding.pdfCache
 
-    private val prefs: AppPreferences
-        get() = boundPrefs ?: if (deferredRuntime) {
-            error("Preferences are not bound yet")
-        } else {
-            deps.prefs
-        }
-
-    private val zoteroSync: ZoteroSyncService
-        get() = boundZoteroSync ?: if (deferredRuntime) {
-            error("Zotero sync is not bound yet")
-        } else {
-            deps.zoteroSync
-        }
-
-    private val oneDriveAuth: OneDriveAuthService
-        get() = boundOneDriveAuth ?: if (deferredRuntime) {
-            error("OneDrive auth is not bound yet")
-        } else {
-            deps.oneDriveAuth
-        }
-
-    private val oneDriveFiles: OneDriveFileService
-        get() = boundOneDriveFiles ?: if (deferredRuntime) {
-            error("OneDrive files are not bound yet")
-        } else {
-            deps.oneDriveFiles
-        }
-
-    private val pdfCache: PdfCacheService
-        get() = boundPdfCache ?: if (deferredRuntime) {
-            error("PDF cache is not bound yet")
-        } else {
-            deps.pdfCache
-        }
+    private val boundPrefs: AppPreferences? get() = runtimeBinding.boundPrefs
+    private val boundClearAllOwner: ClearAllDataOwner? get() = runtimeBinding.boundClearAllOwner
+    private val boundSyncController: SyncController? get() = runtimeBinding.boundSyncController
+    private val boundTransferCoordinator: PdfTransferCoordinator? get() = runtimeBinding.boundTransferCoordinator
+    private val boundMaintenanceGate: MaintenanceGate? get() = runtimeBinding.boundMaintenanceGate
 
     private val syncController: SyncController
         get() = runtimeWiring.syncControllerOrNull ?: if (deferredRuntime) {
@@ -341,13 +296,12 @@ class MainViewModel(
         resolver
     )
 
-    private val _runtimeReady = MutableStateFlow(!deferredRuntime)
-    private val _settingsLoaded = MutableStateFlow(!deferredRuntime)
-    val settingsLoaded: StateFlow<Boolean> = _settingsLoaded.asStateFlow()
+    private val _runtimeReady: MutableStateFlow<Boolean> get() = runtimeBinding.runtimeReady
+    private val _settingsLoaded: MutableStateFlow<Boolean> get() = runtimeBinding.settingsLoadedFlow
+    val settingsLoaded: StateFlow<Boolean> get() = runtimeBinding.settingsLoaded
 
-    private val transferQueueSlot: MutableStateFlow<TransferQueueSnapshot> =
-        MutableStateFlow(TransferQueueSnapshot())
-    val transferQueue: StateFlow<TransferQueueSnapshot> = transferQueueSlot.asStateFlow()
+    private val transferQueueSlot: MutableStateFlow<TransferQueueSnapshot> get() = runtimeBinding.transferQueueSlot
+    val transferQueue: StateFlow<TransferQueueSnapshot> get() = runtimeBinding.transferQueue
     val transferNotices: StateFlow<List<io.github.lionelsy.zoteroreader.sync.transfer.TransferNotice>> =
         if (deferredRuntime || runtimeServices != null) {
             MutableStateFlow(emptyList())
@@ -371,18 +325,6 @@ class MainViewModel(
     private var startupAccountArrived = !deferredRuntime
     private val startupObserverGate = StartupObserverGate()
 
-    private data class BoundRuntime(
-        val prefs: AppPreferences,
-        val libraryDao: LibraryDao,
-        val zoteroSync: ZoteroSyncService,
-        val oneDriveAuth: OneDriveAuthService,
-        val oneDriveFiles: OneDriveFileService,
-        val pdfCache: PdfCacheService,
-        val clearAllOwner: ClearAllDataOwner,
-        val syncController: SyncController,
-        val transferCoordinator: PdfTransferCoordinator,
-        val maintenanceGate: MaintenanceGate
-    )
 
     private val safeCoroutineHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable !is CancellationException) {
@@ -638,7 +580,7 @@ class MainViewModel(
      * reset), so a switch operation has to capture it after advancing its own account epoch.
      */
     private fun libraryEpoch(): Long =
-        (clearAllEpoch.get() shl 32) or (zoteroAccountEpoch.get() and 0xffffffffL)
+        composeLibraryEpoch(clearAllEpoch = clearAllEpoch.get(), zoteroAccountEpoch = zoteroAccountEpoch.get())
 
     /** Monotonic id for local-folder probes so an older IO result cannot overwrite a newer one. */
     private val localFolderProbe = LocalMirrorProbeGate()
@@ -723,55 +665,48 @@ class MainViewModel(
         }
     )
 
-    private val clearAllHandoff = ClearAllHandoff(
-        owner = runtimeWiring.handoffOwner,
+    private val stateWiring = MainViewModelStateWiring(
         clearableWriters = clearableWriters,
-        cancelDownload = { attachmentKey ->
-            val coordinator = runtimeWiring.explicitCoordinator
-            if (coordinator != null) {
-                coordinator.cancelActiveForKey(attachmentKey, TransferCancelReason.USER)
-            } else {
-                oneDriveFiles.cancelDownload(attachmentKey)
-            }
-        },
-        onWritersStopped = { stoppedWriters ->
-            runCatching {
-                SafeCrashRecorder.leaveBreadcrumb("clear_all_stopped=${stoppedWriters.size}")
-            }
-        },
-        forgetStoppedWriters = { pointers.forgetStoppedWriters() },
-        refusedMessage = { deps.strings[R.string.viewmodel_clear_start_refused] },
-        inProgressMessage = { deps.strings[R.string.viewmodel_clearing_in_progress] },
-        maintenanceBusyMessage = { deps.strings[R.string.viewmodel_clear_aborted_maintenance] },
-        bumpClearEpoch = {
-            clearAllEpoch.incrementAndGet()
-            // Clear-all also ends any in-flight OneDrive sign-in callback generation.
-            oneDriveOAuthEpoch.incrementAndGet()
-        },
-        endOneDriveSignIn = { endOneDriveSignInPendingForClearAll() },
-        cancelOAuthCallbacks = { runtimeCancelOAuthCallbacks() },
-        resetLibraryPointers = { resetLibraryPointersForClearAll() },
-        emitSnackbar = { message -> emitSnackbar(message) },
+        clearAllEpoch = clearAllEpoch,
+        oneDriveOAuthEpoch = oneDriveOAuthEpoch,
+        snackbarQueue = snackbarQueue,
+        strings = { deps.strings },
+        runtimeOwner = { runtimeWiring.handoffOwner },
+        runtimeCoordinator = { runtimeWiring.explicitCoordinator },
+        runtimeCancelOAuthCallbacks = { runtimeCancelOAuthCallbacks() },
+        cancelLegacyDownload = { attachmentKey -> oneDriveFiles.cancelDownload(attachmentKey) },
         ownerProvider = if (deferredRuntime) {
             { application.clearAllData.asClearAllDataOwner() }
         } else {
             null
-        }
-    )
-
-    private val keyChange = ZoteroKeyChangeController(
-        state = { _zoteroKeyValidation.value },
-        setState = { _zoteroKeyValidation.value = it },
+        },
+        keyValidationState = { _zoteroKeyValidation.value },
+        setKeyValidationState = { _zoteroKeyValidation.value = it },
         verifyApiKey = { key -> zoteroSync.verifyApiKey(key) },
         saveVerifiedApiKey = { info, confirmedSwitchFromUserId ->
             zoteroSync.saveVerifiedApiKey(info, confirmedSwitchFromUserId)
         },
-        resetSelectionAndReaderSession = { resetSelectionAndReaderSession() },
-        isStaleEpoch = { startedEpoch -> isStaleClearEpoch(startedEpoch) },
-        strings = deps.strings,
-        onSaved = { info, switchedAccount -> onZoteroApiKeySaved(info, switchedAccount) },
-        onError = { error -> showZoteroKeyError(error) }
+        onZoteroKeySaved = { info, switchedAccount -> onZoteroApiKeySaved(info, switchedAccount) },
+        onZoteroKeyError = { error -> showZoteroKeyError(error) },
+        currentResetGeneration = { pointers.resetGeneration.value },
+        launchNote = { block -> viewModelScope.launch(safeCoroutineHandler) { block() } },
+        loadNote = ::loadNoteSafely,
+        currentEpoch = { libraryEpoch() },
+        isStaleEpoch = ::isStaleClearEpoch,
+        publishNoteLoading = { _openNoteLoading.value = it },
+        publishNoteTarget = { _openNoteTarget.value = it },
+        emitSnackbar = { message -> emitSnackbar(message) },
+        dismissBatchConfirm = { dismissBatchConfirm() },
+        endOneDriveSignInPendingForClearAll = { endOneDriveSignInPendingForClearAll() },
+        forgetStoppedWriters = { pointers.forgetStoppedWriters() },
+        resetPointersSelection = { pointers.resetSelectionAndReaderSession() },
+        resetPointersForClearAll = { pointers.resetForClearAll() },
+        resetPdfProgress = { pdfProgressCoordinator.reset(); pdfProgressWriter.reset() },
+        clearContinueReadingForLibraryReset = { clearContinueReadingForLibraryReset() }
     )
+
+    private val clearAllHandoff: ClearAllHandoff get() = stateWiring.clearAllHandoff
+    private val keyChange: ZoteroKeyChangeController get() = stateWiring.keyChange
 
     /**
      * True from the moment "clear all" starts until the database/vault wipe completes. The sync
@@ -790,111 +725,56 @@ class MainViewModel(
      */
     private val clearAllNoteUnresolved: StateFlow<Boolean> = clearAllHandoff.pendingNoteUnresolved
 
-    /** Drops a selection write-back captured under a stale reset generation or during a clear. */
-    private val selectionWriteback = SelectionWritebackGate(
-        currentResetGeneration = { pointers.resetGeneration.value },
-        clearingNow = { isClearingAllData.value }
-    )
-
-    /**
-     * Owns the full-screen note open path: a newer request invalidates and cancels the previous
-     * read, and only the newest request may publish loading state, a note target or the
-     * unavailable notice. Main dispatcher only.
-     */
-    private val noteOpenSession = NoteOpenSession(
-        launch = { block -> viewModelScope.launch(safeCoroutineHandler) { block() } },
-        loadNote = ::loadNoteSafely,
-        currentEpoch = { libraryEpoch() },
-        isStaleEpoch = ::isStaleClearEpoch,
-        isBlocked = { isClearingAllData.value },
-        publishLoading = { _openNoteLoading.value = it },
-        publishTarget = { _openNoteTarget.value = it },
-        publishUnavailable = { emitSnackbar(deps.strings[R.string.viewmodel_note_unavailable]) }
-    )
+    private val selectionWriteback: SelectionWritebackGate get() = stateWiring.selectionWriteback
+    private val noteOpenSession: NoteOpenSession get() = stateWiring.noteOpenSession
 
     // -------------------------------------------------------------------------
     // Reactive Flows from Preferences, Services & Room
     // -------------------------------------------------------------------------
 
-    private val settingsSlot: MutableStateFlow<AppSettingsSnapshot>? = if (deferredRuntime) {
-        MutableStateFlow(requireNotNull(startupSeed).toPlaceholderSettings())
-    } else {
-        null
-    }
-    val settings: StateFlow<AppSettingsSnapshot> = settingsSlot ?: prefs.settingsFlow
+    private val settingsSlot: MutableStateFlow<AppSettingsSnapshot>? get() = runtimeBinding.settingsSlot
+    val settings: StateFlow<AppSettingsSnapshot> get() = runtimeBinding.settings
 
-    private val syncProgressSlot: MutableStateFlow<SyncProgress>? = if (deferredRuntime) {
-        MutableStateFlow(SyncProgress())
-    } else {
-        null
-    }
-    val syncProgress: StateFlow<SyncProgress> = syncProgressSlot ?: zoteroSync.syncProgress
+    private val syncProgressSlot: MutableStateFlow<SyncProgress>? get() = runtimeBinding.syncProgressSlot
+    val syncProgress: StateFlow<SyncProgress> get() = runtimeBinding.syncProgress
 
-    private val oneDriveAccountSlot: MutableStateFlow<OneDriveAccountInfo>? = if (deferredRuntime) {
-        MutableStateFlow(requireNotNull(startupSeed).toPlaceholderAccount())
-    } else {
-        null
-    }
-    val oneDriveAccount: StateFlow<OneDriveAccountInfo> =
-        oneDriveAccountSlot ?: oneDriveAuth.accountState
+    private val oneDriveAccountSlot: MutableStateFlow<OneDriveAccountInfo>? get() = runtimeBinding.oneDriveAccountSlot
+    val oneDriveAccount: StateFlow<OneDriveAccountInfo> get() = runtimeBinding.oneDriveAccount
 
-    private val downloadStatesSlot: MutableStateFlow<Map<String, DownloadState>>? = if (deferredRuntime) {
-        MutableStateFlow(emptyMap())
-    } else {
-        null
-    }
-    val downloadStates: StateFlow<Map<String, DownloadState>> =
-        downloadStatesSlot ?: oneDriveFiles.downloadStates
+    private val downloadStatesSlot: MutableStateFlow<Map<String, DownloadState>>? get() = runtimeBinding.downloadStatesSlot
+    val downloadStates: StateFlow<Map<String, DownloadState>> get() = runtimeBinding.downloadStates
 
-    private val downloadWaitNoticesSlot: MutableStateFlow<Map<String, DownloadWaitNotice>>? = if (deferredRuntime) {
-        MutableStateFlow(emptyMap())
-    } else {
-        null
-    }
-    val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>> =
-        downloadWaitNoticesSlot ?: downloadWaitNoticesOf(oneDriveFiles)
+    private val downloadWaitNoticesSlot: MutableStateFlow<Map<String, DownloadWaitNotice>>? get() = runtimeBinding.downloadWaitNoticesSlot
+    val downloadWaitNotices: StateFlow<Map<String, DownloadWaitNotice>> get() = runtimeBinding.downloadWaitNotices
 
     /**
      * Boolean sync gate used to `sample` the list projections only while a sync is running, so a
      * long sync does not rebuild the 10k-row tag map / 1.2k-row note-count map on every batch.
      */
-    private val syncRunning: Flow<Boolean> = syncProgress
-        .map { it.isRunning }
-        .distinctUntilChanged()
+    private val syncRunning: Flow<Boolean> = projectionSyncRunning(syncProgress)
 
     /**
      * Emits nothing until the deferred runtime publishes the DAO, then switches to each query.
      * Legacy/tests already start with the slot filled, so their flows behave as before.
      */
     private fun <T> daoFlow(block: (LibraryDao) -> Flow<T>): Flow<T> =
-        libraryDaoSlot.filterNotNull().flatMapLatest(block)
+        projectionDaoFlow<LibraryDao, T>(libraryDaoSlot, block)
 
-    /**
-     * DAO flow for read-only list/metadata projections whose output is a pure function of the
-     * current DB snapshot: [daoProjectionFlow] puts the sync-burst coalescing inside the DAO
-     * branch, right on the Room flow, so a burst backpressures the query instead of buffering
-     * behind `flatMapLatest`'s internal channel.
-     */
-    private fun <T> coalescedDaoFlow(block: (LibraryDao) -> Flow<T>): Flow<T> =
-        libraryDaoSlot.daoProjectionFlow<LibraryDao, T>(syncRunning, block)
+    private val projectionError: (String, Throwable) -> Unit = { tag, e ->
+        SafeCrashRecorder.recordNonFatal(tag, e)
+    }
 
-    private val syncStateUpdates: Flow<SyncStateEntity?> = daoFlow { it.observeSyncState() }
-        .catch { e ->
-            SafeCrashRecorder.recordNonFatal("flow_sync_state", e)
-            emit(null)
-        }
+    private val syncStateUpdates: Flow<SyncStateEntity?> =
+        projectionSyncStateUpdates(libraryDaoSlot, projectionError)
 
-    val syncState: StateFlow<SyncStateEntity?> = syncStateUpdates
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    val syncState: StateFlow<SyncStateEntity?> = projectionSyncState(viewModelScope, syncStateUpdates)
 
     /**
      * False until the first `sync_state` emission (including "no row" as null). Without this a
      * just-saved API Key with no successful sync yet was indistinguishable from a cold start:
      * `syncState == null` rendered "正在读取文库…" forever and suppressed the first-run guide.
      */
-    val syncStateLoaded: StateFlow<Boolean> = syncStateUpdates
-        .map { true }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    val syncStateLoaded: StateFlow<Boolean> = projectionSyncStateLoaded(viewModelScope, syncStateUpdates)
 
     /**
      * True while the persisted sync error is the error of a "re-fetch everything" that did not
@@ -908,36 +788,26 @@ class MainViewModel(
      * change keeps the two halves together: a run reports that it stopped running only after both
      * are written, and dropping the pull rewrites the row.
      */
-    val fullRefetchPending: StateFlow<Boolean> = fullRefetchPendingFlow(
-        syncStateUpdates = syncStateUpdates,
-        syncRunning = syncRunning,
-        persistedFailureIsFullRefetch = { prefs.lastSyncFailureWasFullRefetch }
-    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+    val fullRefetchPending: StateFlow<Boolean> = projectionFullRefetchPending(
+        viewModelScope, syncStateUpdates, syncRunning
+    ) { prefs.lastSyncFailureWasFullRefetch }
 
     // One SQL snapshot instead of five independent COUNT flows: one items/attachments/notes
     // invalidation now runs a single query, and the five badges can never disagree mid-frame.
     // The projection is coalesced during sync bursts like the list projections, so a batch that
     // rewrites items does not republish the same five counters into Compose for every write.
-    val sidebarCounts: StateFlow<SidebarCounts> = projectSidebarCounts(
-        source = coalescedDaoFlow { it.observeSidebarCounts(limit = 50) },
-        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
-    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SidebarCounts())
+    val sidebarCounts: StateFlow<SidebarCounts> =
+        projectionSidebarCounts(viewModelScope, libraryDaoSlot, syncRunning, projectionError)
 
-    val collectionTreeNodes: StateFlow<List<CollectionTreeNode>> = projectCollectionTree(
-        collectionsSource = coalescedDaoFlow { it.observeCollectionsWithCount() },
-        membershipsSource = coalescedDaoFlow { it.observeActiveCollectionItemMemberships() },
-        collapsed = _collapsedCollectionKeys,
-        pinned = _pinnedCollectionKeys,
-        onExpanded = { expanded -> _expandedCollectionKeys.value = expanded },
-        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
-    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val collectionTreeNodes: StateFlow<List<CollectionTreeNode>> = projectionCollectionTreeNodes(
+        viewModelScope, libraryDaoSlot, syncRunning, _collapsedCollectionKeys, _pinnedCollectionKeys,
+        { expanded -> _expandedCollectionKeys.value = expanded }, projectionError
+    )
 
-    val visibleTags: StateFlow<List<TagWithCount>> = projectVisibleTags(
-        showAutoTags = settings.map { it.showAutoTags },
-        tagSource = { includeAuto -> coalescedDaoFlow { it.observeTags(includeAutomatic = includeAuto) } },
-        filterQuery = _tagFilterQuery,
-        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
-    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val visibleTags: StateFlow<List<TagWithCount>> = projectionVisibleTags(
+        viewModelScope, libraryDaoSlot, syncRunning,
+        settings.map { it.showAutoTags }, _tagFilterQuery, projectionError
+    )
 
     /**
      * The sidebar "show automatic tags" switch as a distinct stream, so the tag list is
@@ -949,51 +819,14 @@ class MainViewModel(
     // One per-item metadata query feeds both list badges. Previously the note-count map and the
     // manual-tag map each ran their own full-table scan, so a sync batch invalidated both and the
     // two projections could briefly disagree within a frame.
-    private val itemListMeta: StateFlow<List<ItemListMetaRow>> = projectItemListMeta(
-        source = coalescedDaoFlow { it.observeListItemMeta() },
-        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
-    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    private val itemListMeta: StateFlow<List<ItemListMetaRow>> =
+        projectionItemListMeta(viewModelScope, libraryDaoSlot, syncRunning, projectionError)
 
-    val noteCountsByItem: StateFlow<Map<String, Int>> = itemListMeta
-        .map { rows ->
-            val counts = HashMap<String, Int>(rows.size)
-            for (row in rows) {
-                if (row.itemKey.isNotBlank()) {
-                    counts[row.itemKey] = row.noteCount
-                }
-            }
-            counts as Map<String, Int>
-        }
-        .flowOn(Dispatchers.Default)
-        .catch { e ->
-            SafeCrashRecorder.recordNonFatal("flow_note_counts", e)
-            emit(emptyMap())
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+    val noteCountsByItem: StateFlow<Map<String, Int>> =
+        projectNoteCountsByItem(viewModelScope, itemListMeta, projectionError)
 
-    val manualTagsByItem: StateFlow<Map<String, List<String>>> = itemListMeta
-        .map { rows ->
-            val grouped = HashMap<String, MutableList<String>>()
-            for (row in rows) {
-                if (row.itemKey.isBlank()) continue
-                // `CHAR(10)`-separated by the SQL projection; real Zotero tag names never
-                // contain a newline, so no escaping is needed.
-                row.manualTagsText.split('\n')
-                    .filter { it.isNotBlank() }
-                    .forEach { tag ->
-                        grouped.getOrPut(row.itemKey) { mutableListOf() }.add(tag)
-                    }
-            }
-            grouped.mapValues { (_, list) ->
-                list.distinct().sortedBy { it.lowercase() }
-            }
-        }
-        .flowOn(Dispatchers.Default)
-        .catch { e ->
-            SafeCrashRecorder.recordNonFatal("flow_manual_tags", e)
-            emit(emptyMap())
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+    val manualTagsByItem: StateFlow<Map<String, List<String>>> =
+        projectManualTagsByItem(viewModelScope, itemListMeta, projectionError)
 
     /**
      * Debounced, trimmed search term (full length: length and word limits are classified by
@@ -1007,13 +840,23 @@ class MainViewModel(
      * Carries the full trimmed query; over-limit queries are classified by the list pane's
      * UiCopy.searchLimitNotice from this same value and show the explicit limit state instead of rows.
      */
-    val appliedSearchQuery: StateFlow<String> = debouncedSearchQueryFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
+    val appliedSearchQuery: StateFlow<String> =
+        projectionAppliedSearchQuery(viewModelScope, debouncedSearchQueryFlow)
 
-    /** The query [byItemKey] was computed for, so a late emission cannot label another search. */
-    private data class SearchAuthorHits(val query: String, val byItemKey: Map<String, String>)
-
-    private val _searchAuthorHits = MutableStateFlow<SearchAuthorHits?>(null)
+    private val listProjectionState = ListProjectionState(
+        scope = viewModelScope, libraryDaoSlot = libraryDaoSlot, syncRunning = syncRunning,
+        navigationFilter = _navigationFilter, debouncedQuery = debouncedSearchQueryFlow,
+        showAutoTags = showAutoTagsFlow, sortOrder = _sortOrder,
+        onAutoTagScopeChanged = {
+            viewModelScope.launch(safeCoroutineHandler) {
+                pointers.listSelection.clear()
+                dismissBatchConfirm()
+            }
+        },
+        onListLoadFailed = { emitSnackbar(deps.strings[R.string.viewmodel_library_load_failed]) },
+        onError = projectionError,
+        searchItems = { dao, searchTerm -> searchItemsCombined(dao, searchTerm) }
+    )
 
     /**
      * For the rows currently found by search: the author a hit matched that `creatorsSummary`
@@ -1021,312 +864,65 @@ class MainViewModel(
      * search and while the results still belong to the previous term.
      */
     val searchMatchedAuthors: StateFlow<Map<String, String>> =
-        combine(_searchAuthorHits, appliedSearchQuery) { hits, query ->
-            hits?.takeIf { it.query == query && it.byItemKey.isNotEmpty() }?.byItemKey
-                ?: emptyMap()
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+        projectSearchMatchedAuthors(viewModelScope, listProjectionState.searchAuthorHits, appliedSearchQuery)
 
-    private val _itemsLoaded = MutableStateFlow(false)
-    private val _notesLoaded = MutableStateFlow(false)
+    val displayedList: StateFlow<DisplayedList<ItemListRow>?> = listProjectionState.displayedList
 
-    /**
-     * The list key each pane last started loading for. A subscriber that reconnects to the same
-     * list (a rotation, a fold, coming back from settings) is not a new query, so it must not put
-     * the pane back behind the skeleton; a real filter/search change is and does.
-     */
-    private val lastItemsQueryKey = ListLoadResetTracker<ListRowsScope>()
-    private val lastNotesQueryKey = ListLoadResetTracker<ListQueryKey>()
+    val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?> = listProjectionState.displayedNoteList
 
-    /**
-     * Every emission pairs the rows with the [ListQueryKey] they were loaded for, so the two can
-     * never reach the UI apart (see [DisplayedList]). [ListRowsScope] is the load-gate key so
-     * flipping "show automatic tags" on a tag view shows the skeleton once; the saved key and
-     * scroll anchor stay on the same list. [ListRowsScope.includeAutomatic] is the effective
-     * value, so the switch only restarts rows in tag views. Any effective flip fires
-     * `onAutoTagScopeChanged`, which drops the list selection and pending batch confirmation —
-     * also when the preference is changed outside [setShowAutoTags] (e.g. a config backup
-     * restore); [setShowAutoTags] keeps its synchronous clear, idempotent with this callback.
-     */
-    private val keyedFilteredItems: Flow<Pair<ListQueryKey, RowsSnapshot>> = itemListRowsFlow(
-        navigationFilter = _navigationFilter,
-        debouncedQuery = debouncedSearchQueryFlow,
-        showAutoTags = showAutoTagsFlow,
-        onScopeStart = { scope -> lastItemsQueryKey.begin(scope) { _itemsLoaded.value = false } },
-        rowsFor = { scope ->
-            listRowsFor(
-                source = resolveListSource(scope.key.filter, scope.key.query),
-                filter = scope.key.filter,
-                query = scope.key.query,
-                includeAutomatic = scope.includeAutomatic
-            )
-        },
-        onError = { e ->
-            SafeCrashRecorder.recordNonFatal("flow_filtered_items", e)
-            emitSnackbar(deps.strings[R.string.viewmodel_library_load_failed])
-        },
-        onAutoTagScopeChanged = {
-            viewModelScope.launch(safeCoroutineHandler) {
-                pointers.listSelection.clear()
-                dismissBatchConfirm()
-            }
-        }
+    val listContentLoaded: StateFlow<Boolean> = listProjectionState.listContentLoaded
+
+    private val detailLookupBinding = projectSelectedDetailLookup<ItemCoreDetails, List<NoteSummaryRow>>(
+        scope = viewModelScope, selectedItemKey = _selectedItemKey, emptyNotes = { emptyList() },
+        core = { key -> daoFlow { it.observeItemCoreDetails(key) } },
+        notes = { key -> daoFlow { it.observeNoteSummariesForItem(key) } },
+        onError = projectionError, emitDetailsUnavailable = { emitSnackbar(deps.strings[R.string.viewmodel_item_details_unavailable]) }
     )
-
-    private fun listRowsFor(
-        source: ListSource,
-        filter: NavigationFilter,
-        query: String,
-        includeAutomatic: Boolean
-    ): Flow<RowsSnapshot> = daoFlow { dao ->
-        itemListRowsFor(
-            dao = dao,
-            source = source,
-            filter = filter,
-            query = query,
-            includeAutomatic = includeAutomatic,
-            syncRunning = syncRunning,
-            searchItems = { searchTerm -> searchItemsCombined(dao, searchTerm) }
-        )
-    }
-
-    /**
-     * Null until a list has arrived, and again when something outside the list query failed: an
-     * empty list is shown, but no key, so the scroll anchor is never asked about a list that was
-     * not loaded.
-     *
-     * Shared while subscribed, as the list was before its rows travelled with a key. The first
-     * value a subscriber gets is null and not another list's key, so the anchor only ever sees
-     * lists that were really loaded; and the Room query does not run again while no pane shows
-     * the list (a phone in the reader, the settings screen), which it would if the flow were
-     * shared for the whole life of the ViewModel.
-     */
-    val displayedList: StateFlow<DisplayedList<ItemListRow>?> = displayedItemsFlow(
-        keyedItems = keyedFilteredItems,
-        sortOrder = _sortOrder,
-        scope = viewModelScope,
-        onError = { e -> SafeCrashRecorder.recordNonFatal("flow_displayed_items", e) },
-        // After catch, so a failed query still marks the list as "loaded" and the skeleton stops.
-        onLoaded = { _itemsLoaded.value = true }
-    )
-
-    // On-demand CursorWindow-safe projection: never selects full htmlContent for the notes list.
-    // Keyed like the item list (see [DisplayedList]): the notes list is scrolled to the top when
-    // its key changes, which for this list means another search term, or coming back to the notes
-    // view from another one. The key carries no sort order: this list keeps its own order.
-    val displayedNoteList: StateFlow<DisplayedList<NoteSummaryRow>?> = projectDisplayedNotes(
-        navigationFilter = _navigationFilter,
-        debouncedQuery = debouncedSearchQueryFlow,
-        noteSummaries = { query -> noteSummariesForQuery(query) },
-        resetTracker = lastNotesQueryKey,
-        onReset = { _notesLoaded.value = false },
-        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
-    )
-        .onEach { _notesLoaded.value = true }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
-
-    /**
-     * Notes-list search must look at the whole note body, but the list itself may only receive the
-     * bounded preview projection. The old implementation filtered [NoteSummaryRow.previewText] in
-     * Kotlin, which is `SUBSTR(plainText, 1, 500)`, so a keyword after character 500 was silently
-     * unreachable. A non-empty query now runs [LibraryDao.searchNoteSummariesByTerms], one
-     * combined SQL statement built by [MultiTermSearchSql.noteSearchSql] that matches
-     * `notes.plainText` (plus note title / parent item title) in SQLite across every word and
-     * still selects only the 500-character preview. A query over
-     * [LibraryQueryHelpers.classifySearchQuery]'s limits (more than 200 trimmed chars or more than
-     * [LibraryQueryHelpers.MAX_FTS_TOKENS] words) shows no rows and runs no SQL; the list pane
-     * shows the shared limit notice.
-     */
-    private fun noteSummariesForQuery(query: String): Flow<List<NoteSummaryRow>> =
-        daoFlow { dao ->
-            // Coalesce each DAO source before noteSummariesForQueryFlow collects it, so the
-            // sample delay backpressures the multi-term Room query instead of the collector
-            // draining it eagerly.
-            val sources = coalescedNoteSources(
-                allNotes = { dao.observeAllNoteSummaries() },
-                searchNotes = { terms ->
-                    val bound = MultiTermSearchSql.noteSearchSql(terms)
-                    dao.searchNoteSummariesByTerms(
-                        SimpleSQLiteQuery(bound.sql, bound.args.toTypedArray<Any?>())
-                    ).perfTraceFirstEmission("vm.search.notes")
-                },
-                syncRunning = syncRunning
-            )
-            noteSummariesForQueryFlow(
-                query = query,
-                allNotes = sources.allNotes,
-                searchNotes = sources.searchNotes,
-                onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) }
-            )
-        }
-
-    /**
-     * Cold-start gate for the list area: false until the projection backing the *current* view has
-     * emitted once, so the first frame shows a skeleton instead of the "no items yet" empty state.
-     * Eagerly shared because it is a single boolean that sinks with the navigation filter.
-     */
-    val listContentLoaded: StateFlow<Boolean> = combine(
-        _navigationFilter.map { it is NavigationFilter.AllNotes }.distinctUntilChanged(),
-        _itemsLoaded,
-        _notesLoaded
-    ) { notesView, itemsLoaded, notesLoaded ->
-        ListLoadGate.isLoaded(notesView, itemsLoaded, notesLoaded)
-    }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
-
-    /**
-     * The aggregate behind the right-hand pane: loading, ready, gone (deleted or in the trash
-     * since the selection was made) or failed. Shared only while the pane is on screen, like the
-     * projection it replaces; every value names the key it answers for ([DetailLookup]).
-     */
-    private val detailLookupController =
-        SelectedDetailLookupController<ItemCoreDetails, List<NoteSummaryRow>>(
-            selectedItemKey = _selectedItemKey,
-            core = { key -> daoFlow { it.observeItemCoreDetails(key) } },
-            notes = { key -> daoFlow { it.observeNoteSummariesForItem(key) } },
-            emptyNotes = { emptyList() },
-            onCoreFailure = { e ->
-                SafeCrashRecorder.recordNonFatal("flow_item_details", e)
-                emitSnackbar(deps.strings[R.string.viewmodel_item_details_unavailable])
-            },
-            onNotesFailure = { e ->
-                SafeCrashRecorder.recordNonFatal("flow_item_note_summaries", e)
-            },
-            onLookupFailure = { e ->
-                SafeCrashRecorder.recordNonFatal("flow_selected_item_details", e)
-            }
-        )
 
     val selectedDetailLookup: StateFlow<DetailLookup<ItemCoreDetails, List<NoteSummaryRow>>> =
-        detailLookupController.lookupFlow()
-            .flowOn(Dispatchers.Default)
-            .retryWhen { failure, _ ->
-                // Nothing that belongs to one lookup gets this far (`detailLookups` answers that
-                // for its own key): this is a fault outside them. Say the lookup failed, then
-                // start the flow again once the selection changes or the user retries, instead of
-                // ending it with a "重试" that could never work.
-                SafeCrashRecorder.recordNonFatal("flow_selected_item_details_outside", failure)
-                val failedKey = _selectedItemKey.value
-                val failedAttempt = detailLookupController.retryCount.value
-                emit(DetailLookup.Failed(failedKey))
-                detailLookupController.awaitNextAttempt(failedKey, failedAttempt)
-                true
-            }
-            .stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5_000),
-                DetailLookup.Loading(_selectedItemKey.value)
-            )
+        detailLookupBinding.lookupFlow
 
     /** Runs the lookup for the selected item again; the detail pane offers this after a failure. */
     fun retrySelectedItemDetails() {
-        detailLookupController.retry()
+        detailLookupBinding.retry()
     }
 
     // Summary-only projection for the PDF split pane: opening a 75-note paper must not read a
     // single htmlContent/plainText body. `observeNoteSummariesForItem` selects key/title/dates
     // and only a bounded SUBSTR preview; bodies are fetched one at a time in the split pane.
-    private val activePdfNoteSummaries: Flow<List<NoteSummaryRow>> = pdfNoteSummariesFlow(
-        pdfSession = _pdfSession,
-        observeSummaries = { key -> daoFlow { it.observeNoteSummariesForItem(key) } },
-        onError = { e -> SafeCrashRecorder.recordNonFatal("flow_pdf_note_summaries", e) }
-    )
+    private val activePdfNoteSummaries: Flow<List<NoteSummaryRow>> =
+        projectActivePdfNoteSummaries(_pdfSession, { key -> daoFlow { it.observeNoteSummariesForItem(key) } }, projectionError)
 
-    private val activePdfAnnotations: Flow<List<AnnotationEntity>> = _pdfSession
-        .map { it?.itemKey }
-        .distinctUntilChanged()
-        .flatMapLatest { itemKey ->
-            if (itemKey == null) {
-                flowOf(emptyList())
-            } else {
-                daoFlow { it.observeAnnotationsForItem(itemKey) }.catch { e ->
-                    SafeCrashRecorder.recordNonFatal("flow_pdf_annotations", e)
-                    emit(emptyList())
-                }
-            }
-        }
+    private val activePdfAnnotations: Flow<List<AnnotationEntity>> =
+        projectActivePdfAnnotations(_pdfSession, { key -> daoFlow { it.observeAnnotationsForItem(key) } }, projectionError)
 
     /**
      * The manual pair of the item the reader currently has open. Keyed by the session rather than
      * the selection so a reader opened from the list (where nothing is selected in the detail
      * pane) still reads the same stored row as the detail entry.
      */
-    private val activePdfBilingualPair: Flow<BilingualPairEntity?> = bilingualPairForItemKeys(
-        itemKeys = _pdfSession.map { it?.itemKey },
-        observe = { itemKey -> daoFlow { it.observeBilingualPair(itemKey) } },
-        onError = { _, e -> SafeCrashRecorder.recordNonFatal("flow_pdf_bilingual_pair", e) }
-    )
+    private val activePdfBilingualPair: Flow<BilingualPairEntity?> =
+        projectActivePdfBilingualPair(_pdfSession, { itemKey -> daoFlow { it.observeBilingualPair(itemKey) } }, projectionError)
 
     /**
      * The stored manual original <-> translation choice of the selected item. The detail pane uses
      * it for the attachment-menu state and the PDF picker labels; the pure pair rules treat a
      * half-filled row as "not effective" and fall back to automatic detection.
      */
-    val selectedBilingualPair: StateFlow<BilingualPairEntity?> = bilingualPairForItemKeys(
-        itemKeys = _selectedItemKey,
-        observe = { itemKey -> daoFlow { it.observeBilingualPair(itemKey) } },
-        onError = { _, e -> SafeCrashRecorder.recordNonFatal("flow_selected_bilingual_pair", e) }
-    )
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
-
-    val openPdfState: StateFlow<OpenPdfReaderState?> = combine(
-        _pdfSession,
-        activePdfNoteSummaries,
-        activePdfAnnotations,
-        _pdfSwitchProgress,
-        activePdfBilingualPair
-    ) { session, noteSummaries, annotations, switchProgress, bilingualPair ->
-        openPdfReaderStateFor(
-            session = session,
-            noteSummaries = noteSummaries,
-            annotations = annotations,
-            switchProgress = switchProgress,
-            bilingualPair = bilingualPair
-        )
-    }
-        .flowOn(Dispatchers.Default)
-        .catch { e ->
-            SafeCrashRecorder.recordNonFatal("flow_open_pdf_state", e)
-            emit(null)
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
-
-    private val runtimeBinder = StartupRuntimeBinder<BoundRuntime>(
-        scope = viewModelScope,
-        load = {
-            BoundRuntime(
-                prefs = deps.prefs,
-                libraryDao = deps.database.libraryDao(),
-                zoteroSync = deps.zoteroSync,
-                oneDriveAuth = deps.oneDriveAuth,
-                oneDriveFiles = deps.oneDriveFiles,
-                pdfCache = deps.pdfCache,
-                clearAllOwner = application.clearAllData.asClearAllDataOwner(),
-                syncController = application.syncController,
-                transferCoordinator = application.transferCoordinator,
-                maintenanceGate = application.maintenanceGate
-            )
-        },
-        onLoaded = { result ->
-            result.fold(
-                onSuccess = { bound ->
-                    try {
-                        bindStartupRuntime(bound)
-                    } catch (c: CancellationException) {
-                        throw c
-                    } catch (error: Throwable) {
-                        handleStartupRuntimeFailure(error)
-                        throw error
-                    }
-                },
-                onFailure = { error -> handleStartupRuntimeFailure(error) }
-            )
-        }
+    val selectedBilingualPair: StateFlow<BilingualPairEntity?> = projectSelectedBilingualPair(
+        viewModelScope, _selectedItemKey, { itemKey -> daoFlow { it.observeBilingualPair(itemKey) } }, projectionError
     )
 
-    val startupRuntimeState: StateFlow<StartupRuntimeState> =
-        if (deferredRuntime) runtimeBinder.state
-        else MutableStateFlow(StartupRuntimeState.READY).asStateFlow()
+    val openPdfState: StateFlow<OpenPdfReaderState?> = projectOpenPdfState(
+        viewModelScope, _pdfSession, activePdfNoteSummaries, activePdfAnnotations,
+        _pdfSwitchProgress, activePdfBilingualPair, projectionError
+    )
+
+    private val runtimeBinder: StartupRuntimeBinder<BoundRuntime>
+        get() = runtimeBinding.startupBinder
+
+    val startupRuntimeState: StateFlow<StartupRuntimeState>
+        get() = runtimeBinding.startupRuntimeState
 
     init {
         if (deferredRuntime) {
@@ -1352,18 +948,7 @@ class MainViewModel(
     }
 
     private fun bindStartupRuntime(bound: BoundRuntime) {
-        boundPrefs = bound.prefs
-        boundZoteroSync = bound.zoteroSync
-        boundOneDriveAuth = bound.oneDriveAuth
-        boundOneDriveFiles = bound.oneDriveFiles
-        boundPdfCache = bound.pdfCache
-        boundClearAllOwner = bound.clearAllOwner
-        boundSyncController = bound.syncController
-        boundTransferCoordinator = bound.transferCoordinator
-        boundMaintenanceGate = bound.maintenanceGate
-        // Publish the DAO last so DAO-backed projections observe a fully bound prefs/auth graph.
-        libraryDaoSlot.value = bound.libraryDao
-        _runtimeReady.value = true
+        runtimeBinding.bind(bound)
         hydrateContinueReadingFromPrefs(bound.prefs)
         val registrationComplete = startupObserverGate.runSteps(startupObserverSteps(bound))
         check(registrationComplete && startupObserverGate.isComplete) {
@@ -4551,39 +4136,8 @@ class MainViewModel(
         }
     }
 
-    /**
-     * Drops every pointer into the current library: the selected item, the reader session, the
-     * open note, the collection prefetch and the shared list filters (navigation filter, search
-     * term and sidebar tag filter go back to All Items and empty strings; `resetGeneration`
-     * advances so in-flight selection write-backs are dropped). For an account switch, which
-     * has no clear-all generation of its own, this is the equivalent of the pointer resets in [clearAllCredentials]
-     * plus the in-flight teardown of [closePdfReader]: `readerCoordinator.reset()` is what keeps an
-     * open or switch that is still running from publishing a session for a file that is about to be
-     * deleted.
-     *
-     * The prefetch is cancelled instead of being left to end by itself: it keeps downloading files
-     * for rows that are about to be deleted, and its progress card and summary would describe a
-     * collection of the account the user has just left.
-     *
-     * Main dispatcher only (the coordinator and the job maps are not thread-safe).
-     */
     private fun resetSelectionAndReaderSession() {
-        noteOpenSession.reset()
-        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
-        dismissBatchConfirm()
-        pointers.resetSelectionAndReaderSession()
-        pdfProgressCoordinator.reset(); pdfProgressWriter.reset()
-        clearContinueReadingForLibraryReset()
-    }
-
-    /** Same shared-pointer drop for "clear all data"; the list filters go back to defaults too. */
-    private fun resetLibraryPointersForClearAll() {
-        noteOpenSession.reset()
-        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
-        dismissBatchConfirm()
-        pointers.resetForClearAll()
-        pdfProgressCoordinator.reset(); pdfProgressWriter.reset()
-        clearContinueReadingForLibraryReset()
+        stateWiring.resetSelectionAndReaderSession()
     }
 
     fun setShowAutoTags(enabled: Boolean) {
@@ -4836,16 +4390,13 @@ class MainViewModel(
         name: String,
         attachmentKey: String? = null,
         block: suspend () -> Unit
-    ): Job {
-        val job = viewModelScope.launch(safeCoroutineHandler) { block() }
-        clearableWriters.track(name, job, attachmentKey)
-        job.invokeOnCompletion { clearableWriters.untrack(job) }
-        return job
-    }
+    ): Job = launchTrackedClearableWriter(
+        viewModelScope, safeCoroutineHandler, clearableWriters, name, attachmentKey, block
+    )
 
     /** True when the clear generation changed after [startedEpoch] was captured. */
     private fun isStaleClearEpoch(startedEpoch: Long): Boolean =
-        isStaleClearResult(resultEpoch = startedEpoch, currentEpoch = libraryEpoch())
+        isStaleLibraryEpoch(startedEpoch = startedEpoch, currentEpoch = libraryEpoch())
 
     /** Refreshes cache statistics and offline truth in one generation of [cacheRefreshCoordinator]:
      * one stats traversal + one single-pass offline scan, replacing every paired call. */
@@ -4925,33 +4476,26 @@ class MainViewModel(
         }
     }
 
-    /**
-     * FTS stays one MATCH query on the full query (its tokenizer already requires every word),
-     * unless the query needs more tokens than one MATCH may carry: then the single multi-word
-     * LIKE statement is the whole search. The shared classification
-     * ([LibraryQueryHelpers.classifySearchQuery]) is checked once, before either side runs;
-     * over-limit queries run neither FTS nor LIKE.
-     */
+    /** Binds the projections `searchItemsCombined` builder to [dao] and this ViewModel's author-hit sink. */
     private fun searchItemsCombined(
         dao: LibraryDao,
         query: String
-    ): Flow<List<ItemListRow>> =
-        searchItemsCombinedFlow(
-            query = query,
-            searchFts = { ftsQuery ->
-                dao.searchItemListRowsFts(ftsQuery).perfTraceFirstEmission("vm.search.fts")
-            },
-            searchLike = { terms ->
-                val bound = MultiTermSearchSql.itemLikeSearchSql(terms)
-                dao.searchItemListRowsLikeTerms(
-                    SimpleSQLiteQuery(bound.sql, bound.args.toTypedArray<Any?>())
-                ).perfTraceFirstEmission("vm.search.like")
-            },
-            onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) },
-            onAuthorHits = { safeQuery, matchedAuthors ->
-                _searchAuthorHits.value = SearchAuthorHits(safeQuery, matchedAuthors)
-            }
-        )
+    ): Flow<List<ItemListRow>> = searchItemsCombined(
+        query = query,
+        searchFts = { ftsQuery ->
+            dao.searchItemListRowsFts(ftsQuery).perfTraceFirstEmission("vm.search.fts")
+        },
+        searchLike = { terms ->
+            val bound = MultiTermSearchSql.itemLikeSearchSql(terms)
+            dao.searchItemListRowsLikeTerms(
+                SimpleSQLiteQuery(bound.sql, bound.args.toTypedArray<Any?>())
+            ).perfTraceFirstEmission("vm.search.like")
+        },
+        onError = { tag, e -> SafeCrashRecorder.recordNonFatal(tag, e) },
+        onAuthorHits = { safeQuery, matchedAuthors ->
+            listProjectionState.publishAuthorHits(safeQuery, matchedAuthors)
+        }
+    )
 
     private fun formatAttachmentError(error: Throwable): String =
         formatAttachmentErrorMessage(error, deps.strings)

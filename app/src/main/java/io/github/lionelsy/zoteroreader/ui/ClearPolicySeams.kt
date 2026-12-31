@@ -1,6 +1,9 @@
 package io.github.lionelsy.zoteroreader.ui
 
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -183,3 +186,34 @@ internal class ReaderRequestCoordinator {
 
     fun snapshot(): Snapshot = Snapshot(current, progressTargetKey)
 }
+
+/**
+ * Registers a ViewModel writer with [clearableWriters] and removes it on completion. The
+ * registration happens right after `launch`, on the main thread, before any suspension can
+ * expose the job to a clear-all running on the same dispatcher.
+ */
+internal fun launchTrackedClearableWriter(
+    scope: CoroutineScope,
+    exceptionHandler: CoroutineExceptionHandler,
+    clearableWriters: ClearAllWriters,
+    name: String,
+    attachmentKey: String? = null,
+    block: suspend () -> Unit
+): Job {
+    val job = scope.launch(exceptionHandler) { block() }
+    clearableWriters.track(name, job, attachmentKey)
+    job.invokeOnCompletion { clearableWriters.untrack(job) }
+    return job
+}
+
+/**
+ * The composite library epoch: the clear-all generation lives in the upper 32 bits and the
+ * Zotero account generation in the lower 32 bits, so either advancing invalidates older async
+ * results while the same composite stays current.
+ */
+internal fun composeLibraryEpoch(clearAllEpoch: Long, zoteroAccountEpoch: Long): Long =
+    (clearAllEpoch shl 32) or (zoteroAccountEpoch and 0xffffffffL)
+
+/** True when the composite library epoch moved on after [startedEpoch] was captured. */
+internal fun isStaleLibraryEpoch(startedEpoch: Long, currentEpoch: Long): Boolean =
+    isStaleClearResult(resultEpoch = startedEpoch, currentEpoch = currentEpoch)
