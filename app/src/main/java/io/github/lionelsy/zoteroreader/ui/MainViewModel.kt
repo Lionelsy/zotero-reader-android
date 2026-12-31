@@ -309,16 +309,7 @@ class MainViewModel(
             application.transferCoordinator.notices
         }
 
-    private val _batchConfirmState = MutableStateFlow<BatchDownloadConfirmState?>(null)
-    val batchConfirmState: StateFlow<BatchDownloadConfirmState?> = _batchConfirmState.asStateFlow()
-
-    private var batchConfirmRequest: TranslationBatchRequest? = null
-    private var batchConfirmToken = 0L
-    private var batchConfirmDebounceJob: Job? = null
-    private var activeTranslationBatchJob: Job? = null
-    private var activeTranslationBatchId: String? = null
-    private var activeCollectionBatchId: String? = null
-    private val collectionBatchIds = HashMap<String, String>()
+    val batchConfirmState: StateFlow<BatchDownloadConfirmState?> get() = batchController.batchConfirmState
 
     private var startupSettingsArrived = !deferredRuntime
     private var startupOwnerBound = !deferredRuntime
@@ -503,32 +494,20 @@ class MainViewModel(
     // OneDrive sign-in waiting state (browser hand-back is asynchronous)
     // -------------------------------------------------------------------------
 
-    private val _oneDriveSignInPending = MutableStateFlow(false)
-    val oneDriveSignInPending: StateFlow<Boolean> = _oneDriveSignInPending.asStateFlow()
+    private val _oneDriveSignInPending: StateFlow<Boolean> get() = signInController.pending
+    val oneDriveSignInPending: StateFlow<Boolean> get() = _oneDriveSignInPending
 
     private val _oneDriveAuthBrowserLabel: MutableStateFlow<String?> get() = pointers.oneDriveAuthBrowserLabel
     val oneDriveAuthBrowserLabel: StateFlow<String?> = pointers.oneDriveAuthBrowserLabel.asStateFlow()
 
-    private var signInExpiryPollJob: Job? = null
-
     /** Serialises the encrypted sign-in-attempt marker writes off the main thread. */
-    private val oneDriveSignInAttemptWriteMutex = Mutex()
+    private val oneDriveSignInAttemptWriteMutex: Mutex get() = signInController.writeMutex
 
     /** Supersedes earlier attempt-marker writes when a newer start/cancel/clear takes over. */
-    private val oneDriveSignInAttemptEpoch = AtomicLong(0L)
+    private val oneDriveSignInAttemptEpoch: AtomicLong get() = signInController.attemptEpoch
 
     /** Prevents two taps while the authorize intent is being built off the main thread. */
-    private val oneDriveSignInIntentInFlight = AtomicBoolean(false)
-
-    /**
-     * Clear-generation captured when the app-level OAuth exchange reported `Processing`, and
-     * whether that report arrived while a clear-all was already running. Both are read only on the
-     * main dispatcher (StateFlow collector); they let [observeOAuthCallbackResults] recognize a
-     * `Success` that belongs to a sign-in started before/at the wipe even though the exchange
-     * itself lives in the Application scope and cannot be cancelled from here.
-     */
-    private var oauthCallbackEpoch: Long? = null
-    private var oauthCallbackStartedWhileClearing = false
+    private val oneDriveSignInIntentInFlight: AtomicBoolean get() = signInController.intentInFlight
 
     private val settingsFocusState = SettingsFocusState()
     val settingsFocus: StateFlow<SettingsFocus> = settingsFocusState.focus
@@ -882,6 +861,22 @@ class MainViewModel(
     val startupRuntimeState: StateFlow<StartupRuntimeState>
         get() = runtimeBinding.startupRuntimeState
 
+    private val signInController: OneDriveSignInController = OneDriveSignInController(
+        scope = viewModelScope, safeHandler = safeCoroutineHandler, strings = { deps.strings },
+        snackbarQueue = snackbarQueue, isClearingAllData = isClearingAllData,
+        oneDriveOAuthEpoch = { oneDriveOAuthEpoch.get() },
+        oauthStatuses = runtimeServices?.oauthCallbacks?.status
+            ?: if (runtimeServices == null) application.oauthCallbackStatus else null,
+        consumeOAuthCallbackStatus = {
+            val host = runtimeServices?.oauthCallbacks
+            if (host != null) host.consumeStatus() else application.consumeOAuthCallbackStatus()
+        },
+        oneDriveAuth = { oneDriveAuth }, writeAttemptMarker = { value, expectedEpoch ->
+            writeOneDriveSignInAttemptAt(value, expectedEpoch)
+        },
+        rejectWhileBusy = ::rejectWhileBusy, emitSnackbar = { message -> emitSnackbar(message) }
+    )
+
     private val readerSession: PdfReaderSessionController = PdfReaderSessionController(
         scope = viewModelScope, safeHandler = safeCoroutineHandler, strings = { deps.strings },
         libraryDao = { libraryDao }, oneDriveFiles = { oneDriveFiles }, prefs = { prefs },
@@ -923,6 +918,30 @@ class MainViewModel(
         showLocalFolderUnavailable = { status -> readerSession.showLocalFolderUnavailable(status) },
         isAnyPdfSourceUsable = { readerSession.isAnyPdfSourceUsable() },
         pdfTasks = readerSession.pdfTasks
+    )
+
+    private val batchController: TranslationBatchController = TranslationBatchController(
+        scope = viewModelScope, safeHandler = safeCoroutineHandler, strings = { deps.strings },
+        snackbarQueue = snackbarQueue, libraryDao = { libraryDao }, pdfCache = { pdfCache },
+        oneDriveFiles = { oneDriveFiles }, prefs = { prefs }, settings = settings,
+        localFolderStatus = localFolderStatus, selectedItemKeys = selectedItemKeys, pdfSession = _pdfSession,
+        prefetchState = _prefetchState, activePrefetchJob = { activePrefetchJob },
+        setActivePrefetchJob = { activePrefetchJob = it },
+        libraryEpoch = ::libraryEpoch, isStaleClearEpoch = ::isStaleClearEpoch,
+        launchWriter = ::launchClearableWriter, emitSnackbar = { message -> emitSnackbar(message) },
+        formatAttachmentError = ::formatAttachmentError, showAttachmentFailure = ::showAttachmentFailure,
+        showOneDriveNotReady = ::showOneDriveNotReady,
+        showLocalFolderUnavailable = { status -> readerSession.showLocalFolderUnavailable(status) },
+        refreshCacheStats = ::refreshCacheStats, rejectWhileBusy = ::rejectWhileBusy,
+        hasOneDriveSource = ::hasOneDriveSource, hasLocalFolderSource = ::hasLocalFolderSource,
+        isOneDriveOrMirrorConfigured = ::isOneDriveOrMirrorConfigured,
+        exitListSelection = { pointers.listSelection.exit() },
+        scheduleOfflineTruthRefreshAfterStops = { ownerJob, attachmentKey ->
+            readerSession.scheduleOfflineTruthRefreshAfterStops(ownerJob, attachmentKey)
+        },
+        transferQueueSlot = transferQueueSlot,
+        runtimeCoordinator = { runtimeWiring.explicitCoordinator },
+        transferCoordinator = { runtimeWiring.apiCoordinator }
     )
 
     private val feedback = MainViewModelFeedback(
@@ -1269,122 +1288,15 @@ class MainViewModel(
         }
     }
 
-    private fun observeOAuthCallbackResults() {
-        val host = runtimeServices?.oauthCallbacks
-        val statuses = host?.status
-            ?: if (runtimeServices == null) application.oauthCallbackStatus else return
-        viewModelScope.launch(safeCoroutineHandler) {
-            statuses.collect { status ->
-                when (status) {
-                    OAuthCallbackStatus.Idle -> Unit
-                    OAuthCallbackStatus.Processing -> {
-                        // The exchange runs in the Application scope and has no cancellation
-                        // handle this ViewModel can reach. Remember which clear generation it
-                        // belongs to so a late Success can be recognized and discarded instead of
-                        // resurrecting a signed-in UI after the wipe.
-                        oauthCallbackEpoch = oneDriveOAuthEpoch.get()
-                        oauthCallbackStartedWhileClearing = isClearingAllData.value
-                        snackbarQueue.enqueue(
-                            UiSnackbar(
-                                deps.strings[R.string.viewmodel_onedrive_finishing_sign_in],
-                                topic = OAUTH_PROCESSING_TOPIC
-                            )
-                        )
-                    }
-                    is OAuthCallbackStatus.Success -> {
-                        snackbarQueue.removeTopic(OAUTH_PROCESSING_TOPIC)
-                        val stale = consumeOAuthGeneration()
-                        if (stale) {
-                            if (host != null) host.consumeStatus() else application.consumeOAuthCallbackStatus()
-                            // The exchange wrote tokens/profile after the wipe. It cannot be
-                            // cancelled from here, so erase its result again rather than showing
-                            // "connected" over an empty credential store.
-                            viewModelScope.launch(safeCoroutineHandler) {
-                                try {
-                                    oneDriveAuth.signOut()
-                                } catch (c: CancellationException) {
-                                    throw c
-                                } catch (t: Throwable) {
-                                    SafeCrashRecorder.recordNonFatal("clear_all_stale_oauth", t)
-                                }
-                            }
-                            emitSnackbar(deps.strings[R.string.viewmodel_onedrive_stale_result_cleared])
-                        } else {
-                            endOneDriveSignInPendingNow()
-                            val identity = status.account.email
-                                ?: status.account.displayName
-                                ?: deps.strings[R.string.viewmodel_microsoft_account]
-                            emitSnackbar(
-                                deps.strings.format(R.string.viewmodel_onedrive_connected, identity)
-                            )
-                            if (host != null) host.consumeStatus() else application.consumeOAuthCallbackStatus()
-                        }
-                    }
-                    is OAuthCallbackStatus.Failure -> {
-                        snackbarQueue.removeTopic(OAUTH_PROCESSING_TOPIC)
-                        val stale = consumeOAuthGeneration()
-                        if (stale) {
-                            if (host != null) host.consumeStatus() else application.consumeOAuthCallbackStatus()
-                            emitSnackbar(deps.strings[R.string.viewmodel_onedrive_stale_result_ignored])
-                        } else {
-                            endOneDriveSignInPendingNow()
-                            emitSnackbar(status.message)
-                            if (host != null) host.consumeStatus() else application.consumeOAuthCallbackStatus()
-                        }
-                    }
-                }
-            }
-        }
-    }
+    private fun observeOAuthCallbackResults() = signInController.observeOAuthCallbackResults()
 
-    /**
-     * True when the currently reported OAuth result belongs to a sign-in that started before (or
-     * during) a clear-all: the generation differs, the exchange began while clearing, or the clear
-     * is still running. Resets the per-exchange markers so the next `Processing` starts clean.
-     */
-    private fun consumeOAuthGeneration(): Boolean {
-        val startedEpoch = oauthCallbackEpoch
-        oauthCallbackEpoch = null
-        val startedWhileClearing = oauthCallbackStartedWhileClearing
-        oauthCallbackStartedWhileClearing = false
-        if (startedEpoch == null) {
-            // No `Processing` was observed (e.g. the result predates this ViewModel). It is only
-            // stale if a clear is running right now.
-            return startedWhileClearing || isClearingAllData.value
-        }
-        return isStaleClearResult(
-            resultEpoch = startedEpoch,
-            currentEpoch = oneDriveOAuthEpoch.get(),
-            startedWhileClearing = startedWhileClearing,
-            clearingNow = isClearingAllData.value
-        )
-    }
-
-    /**
-     * Restores the "waiting for browser" panel after process death while a PKCE session is still
-     * inside its 10-minute TTL. Browser label is unknown in that case (harmless).
-     */
-    private fun restoreOneDriveSignInPendingState() {
-        viewModelScope.launch(safeCoroutineHandler) {
-            val active = withContext(Dispatchers.IO) {
-                runCatching { oneDriveAuth.hasActiveOAuthSession() }.getOrDefault(false)
-            }
-            if (active) {
-                startOneDriveSignInExpiryPolling()
-            }
-        }
-    }
+    private fun restoreOneDriveSignInPendingState() = signInController.restoreOneDriveSignInPendingState()
 
     /** Clears the waiting-for-browser UI state; the encrypted marker is written off the main thread. */
-    private fun clearOneDriveSignInPendingUi() {
-        signInExpiryPollJob?.cancel()
-        signInExpiryPollJob = null
-        _oneDriveSignInPending.value = false
-    }
+    private fun clearOneDriveSignInPendingUi() = signInController.clearOneDriveSignInPendingUi()
 
     /** Supersedes any earlier attempt-marker write that has not reached the encrypted store yet. */
-    private fun nextOneDriveSignInAttemptEpoch(): Long =
-        oneDriveSignInAttemptEpoch.incrementAndGet()
+    private fun nextOneDriveSignInAttemptEpoch(): Long = signInController.nextOneDriveSignInAttemptEpoch()
 
     /**
      * Writes the sign-in attempt marker through the encrypted store off the main thread. The write
@@ -1418,49 +1330,18 @@ class MainViewModel(
         startOneDriveSignInExpiryPolling(attemptEpoch)
     }
 
-    private fun startOneDriveSignInExpiryPolling(
-        attemptEpoch: Long = oneDriveSignInAttemptEpoch.get()
-    ) {
-        _oneDriveSignInPending.value = true
-        signInExpiryPollJob?.cancel()
-        signInExpiryPollJob = viewModelScope.launch(safeCoroutineHandler) {
-            while (isActive) {
-                delay(ONE_DRIVE_SIGN_IN_POLL_INTERVAL_MS)
-                val active = withContext(Dispatchers.IO) {
-                    runCatching { oneDriveAuth.hasActiveOAuthSession() }.getOrDefault(false)
-                }
-                if (!active) {
-                    // A newer sign-in or cancel superseded this poll; leave its state alone.
-                    if (attemptEpoch == oneDriveSignInAttemptEpoch.get()) {
-                        _oneDriveSignInPending.value = false
-                        // The PKCE session expired naturally; close the exported-callback window
-                        // too, otherwise a forged/late redirect can toast for the rest of the
-                        // 15-minute attempt window after the 10-minute PKCE TTL.
-                        writeOneDriveSignInAttemptAt(0L, attemptEpoch)
-                        signInExpiryPollJob = null
-                    }
-                    break
-                }
-            }
-        }
-    }
+    private fun startOneDriveSignInExpiryPolling(attemptEpoch: Long) =
+        signInController.startOneDriveSignInExpiryPolling(attemptEpoch)
 
     /** Coroutine callers: clears the UI state and waits for the marker clear off the main thread. */
-    private suspend fun endOneDriveSignInPendingNow() {
-        clearOneDriveSignInPendingUi()
-        val attemptEpoch = nextOneDriveSignInAttemptEpoch()
-        writeOneDriveSignInAttemptAt(0L, attemptEpoch)
-    }
+    private suspend fun endOneDriveSignInPendingNow() = signInController.endOneDriveSignInPendingNow()
 
     /**
      * Clear-all removes the marker as part of [AppPreferences.clearAllSecrets]'s secret wipe. A
      * separate write here could race the container destruction, so only the UI state is cleared
      * now and any in-flight attempt write is superseded.
      */
-    private fun endOneDriveSignInPendingForClearAll() {
-        clearOneDriveSignInPendingUi()
-        nextOneDriveSignInAttemptEpoch()
-    }
+    private fun endOneDriveSignInPendingForClearAll() = signInController.endOneDriveSignInPendingForClearAll()
 
     /** User-initiated cancel; keeps tokens of an already signed-in account. */
     fun cancelOneDriveSignIn() {
@@ -1688,13 +1569,7 @@ class MainViewModel(
         pointers.listSelection.toggleAllVisible(visibleItemKeys)
     }
 
-    fun dismissBatchConfirm() {
-        batchConfirmToken++
-        batchConfirmDebounceJob?.cancel()
-        batchConfirmDebounceJob = null
-        batchConfirmRequest = null
-        _batchConfirmState.value = null
-    }
+    fun dismissBatchConfirm() = batchController.dismissBatchConfirm()
 
     fun toggleExpandedSidebar() {
         _isSidebarVisibleOnExpanded.value = !_isSidebarVisibleOnExpanded.value
@@ -1950,619 +1825,26 @@ class MainViewModel(
         )
     }
 
-    fun prefetchCollection(collectionKey: String, collectionName: String) {
-        if (rejectWhileBusy()) return
-        if (!isOneDriveOrMirrorConfigured()) {
-            showPrefetchSourceUnavailable()
-            return
-        }
-        val service = pdfCache as? TranslationBatchPrefetchService
-        if (service == null) {
-            legacyPrefetchCollection(collectionKey, collectionName)
-            return
-        }
-        if (isTranslationBatchRunning()) {
-            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
-            return
-        }
-        openTranslationBatchForCollection(service, collectionKey, collectionName)
-    }
+    fun prefetchCollection(collectionKey: String, collectionName: String) =
+        batchController.prefetchCollection(collectionKey, collectionName)
 
     /** Opens the shared translation-batch confirm card for the current list selection. */
-    fun openTranslationBatchForSelection() {
-        if (rejectWhileBusy()) return
-        val keys = selectedItemKeys.value.toList()
-        if (keys.isEmpty()) return
-        if (!isOneDriveOrMirrorConfigured()) {
-            showPrefetchSourceUnavailable()
-            return
-        }
-        val service = pdfCache as? TranslationBatchPrefetchService
-        if (service == null) {
-            emitSnackbar(deps.strings[R.string.translation_batch_failed_prefix])
-            return
-        }
-        if (isTranslationBatchRunning()) {
-            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
-            return
-        }
-        dismissBatchConfirm()
-        val requestId = ++batchConfirmToken
-        val startedEpoch = libraryEpoch()
-        val sourceLabel = deps.strings.format(R.string.transfer_batch_label_selected, keys.size.toString())
-        startBatchPlanning(
-            requestId = requestId,
-            startedEpoch = startedEpoch,
-            sourceLabel = sourceLabel,
-            originCollectionKey = null,
-            originCollectionName = null,
-            service = service,
-            loadRequest = { loadSelectedBatchRequest(keys) }
-        )
-    }
-
-    private fun openTranslationBatchForCollection(
-        service: TranslationBatchPrefetchService,
-        collectionKey: String,
-        collectionName: String
-    ) {
-        dismissBatchConfirm()
-        val requestId = ++batchConfirmToken
-        val startedEpoch = libraryEpoch()
-        startBatchPlanning(
-            requestId = requestId,
-            startedEpoch = startedEpoch,
-            sourceLabel = collectionName,
-            originCollectionKey = collectionKey,
-            originCollectionName = collectionName,
-            service = service,
-            loadRequest = { loadCollectionBatchRequest(collectionKey) }
-        )
-    }
-
-    private fun startBatchPlanning(
-        requestId: Long,
-        startedEpoch: Long,
-        sourceLabel: String,
-        originCollectionKey: String?,
-        originCollectionName: String?,
-        service: TranslationBatchPrefetchService,
-        loadRequest: suspend () -> TranslationBatchRequest
-    ) {
-        val localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
-        viewModelScope.launch(safeCoroutineHandler) {
-            try {
-                val request = withContext(Dispatchers.IO) { loadRequest() }
-                if (isStaleClearEpoch(startedEpoch) || requestId != batchConfirmToken) return@launch
-                val planResult = withContext(Dispatchers.IO) {
-                    service.planTranslationBatch(request, localOnly)
-                }
-                if (isStaleClearEpoch(startedEpoch) || requestId != batchConfirmToken) return@launch
-                planResult.fold(
-                    onSuccess = { plan ->
-                        batchConfirmRequest = request
-                        _batchConfirmState.value = BatchDownloadConfirmState(
-                            requestId = requestId,
-                            sourceLabel = sourceLabel,
-                            plan = plan,
-                            scope = request.policy.scope,
-                            formatPreference = request.policy.formatPreference,
-                            originCollectionKey = originCollectionKey,
-                            originCollectionName = originCollectionName
-                        )
-                    },
-                    onFailure = { error ->
-                        batchConfirmRequest = null
-                        _batchConfirmState.value = null
-                        emitSnackbar(
-                            deps.strings.format(
-                                R.string.batch_confirm_plan_failed,
-                                formatAttachmentError(error)
-                            )
-                        )
-                    }
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                if (!isStaleClearEpoch(startedEpoch) && requestId == batchConfirmToken) {
-                    batchConfirmRequest = null
-                    _batchConfirmState.value = null
-                    emitSnackbar(
-                        deps.strings.format(
-                            R.string.batch_confirm_plan_failed,
-                            formatAttachmentError(t)
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    private suspend fun loadSelectedBatchRequest(keys: List<String>): TranslationBatchRequest {
-        val itemsByKey = libraryDao.getItemsByKeysChunked(keys).associateBy { it.key }
-        val orderedItems = keys.map { key ->
-            itemsByKey[key] ?: ItemEntity(
-                key = key,
-                itemType = "",
-                title = "",
-                deleted = true
-            )
-        }
-        val attachmentsByItem = libraryDao
-            .getAttachmentsForItemsChunked(keys)
-            .groupBy { it.parentItemKey.orEmpty() }
-        val pairsByItem = libraryDao
-            .getBilingualPairsForItemsChunked(keys)
-            .associateBy { it.itemKey }
-        val preference = prefs.translationPdfFormatPreference
-        return TranslationBatchRequest(
-            papers = orderedItems.map { item ->
-                TranslationPaperInput(
-                    item = item,
-                    attachments = attachmentsByItem[item.key].orEmpty(),
-                    manualPair = pairsByItem[item.key]
-                )
-            },
-            policy = TranslationSelectionPolicy(
-                formatPreference = preference,
-                scope = TranslationDownloadScope.TRANSLATIONS_ONLY
-            )
-        )
-    }
-
-    private suspend fun loadCollectionBatchRequest(collectionKey: String): TranslationBatchRequest {
-        val collectionKeys = libraryDao.getCollectionTreeKeys(collectionKey)
-            .ifEmpty { listOf(collectionKey) }
-        val attachmentsByItem = libraryDao
-            .getPdfAttachmentsInCollections(collectionKeys)
-            .filter { !it.isDeleted && it.isPdf() && !it.parentItemKey.isNullOrBlank() }
-            .groupBy { it.parentItemKey.orEmpty() }
-        val orderedKeys = attachmentsByItem.keys.toList()
-        val itemsByKey = libraryDao.getItemsByKeysChunked(orderedKeys).associateBy { it.key }
-        val pairsByItem = libraryDao
-            .getBilingualPairsForItemsChunked(orderedKeys)
-            .associateBy { it.itemKey }
-        val preference = prefs.translationPdfFormatPreference
-        return TranslationBatchRequest(
-            papers = orderedKeys.mapNotNull { key ->
-                val item = itemsByKey[key] ?: return@mapNotNull null
-                TranslationPaperInput(
-                    item = item,
-                    attachments = attachmentsByItem[key].orEmpty(),
-                    manualPair = pairsByItem[key]
-                )
-            },
-            policy = TranslationSelectionPolicy(
-                formatPreference = preference,
-                scope = TranslationDownloadScope.TRANSLATIONS_ONLY
-            )
-        )
-    }
+    fun openTranslationBatchForSelection() = batchController.openTranslationBatchForSelection()
 
     /** Temporary scope pill on the confirm card; debounced recomputation never auto-starts. */
-    fun updateBatchConfirmScope(scope: TranslationDownloadScope) {
-        val state = _batchConfirmState.value ?: return
-        updateBatchConfirmPolicy(scope = scope, formatPreference = state.formatPreference)
-    }
+    fun updateBatchConfirmScope(scope: TranslationDownloadScope) =
+        batchController.updateBatchConfirmScope(scope)
 
     /** Temporary format-priority pill on the confirm card; does not write back to Settings. */
-    fun updateBatchConfirmFormatPreference(preference: TranslationFormatPreference) {
-        val state = _batchConfirmState.value ?: return
-        updateBatchConfirmPolicy(scope = state.scope, formatPreference = preference)
-    }
-
-    private fun updateBatchConfirmPolicy(
-        scope: TranslationDownloadScope,
-        formatPreference: TranslationFormatPreference
-    ) {
-        val current = _batchConfirmState.value ?: return
-        if (current.scope == scope && current.formatPreference == formatPreference) return
-        val request = batchConfirmRequest ?: return
-        val service = pdfCache as? TranslationBatchPrefetchService ?: return
-        val updatedRequest = request.copy(
-            policy = TranslationSelectionPolicy(
-                formatPreference = formatPreference,
-                scope = scope
-            )
-        )
-        val requestId = ++batchConfirmToken
-        batchConfirmDebounceJob?.cancel()
-        val startedEpoch = libraryEpoch()
-        val localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
-        _batchConfirmState.value = current.copy(
-            requestId = requestId,
-            scope = scope,
-            formatPreference = formatPreference,
-            updating = true,
-            errorMessage = null
-        )
-        batchConfirmDebounceJob = viewModelScope.launch(safeCoroutineHandler) {
-            delay(BATCH_CONFIRM_DEBOUNCE_MS)
-            if (isStaleClearEpoch(startedEpoch) || requestId != batchConfirmToken) return@launch
-            val planResult = try {
-                withContext(Dispatchers.IO) {
-                    service.planTranslationBatch(updatedRequest, localOnly)
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                Result.failure(t)
-            }
-            if (isStaleClearEpoch(startedEpoch) || requestId != batchConfirmToken) return@launch
-            planResult.fold(
-                onSuccess = { plan ->
-                    batchConfirmRequest = updatedRequest
-                    _batchConfirmState.value = _batchConfirmState.value
-                        ?.takeIf { it.requestId == requestId }
-                        ?.copy(plan = plan, updating = false, errorMessage = null)
-                },
-                onFailure = { error ->
-                    _batchConfirmState.value = _batchConfirmState.value
-                        ?.takeIf { it.requestId == requestId }
-                        ?.copy(
-                            updating = false,
-                            errorMessage = deps.strings.format(
-                                R.string.batch_confirm_plan_failed,
-                                formatAttachmentError(error)
-                            )
-                        )
-                }
-            )
-        }
-    }
+    fun updateBatchConfirmFormatPreference(preference: TranslationFormatPreference) =
+        batchController.updateBatchConfirmFormatPreference(preference)
 
     /** Explicit user confirmation only: no policy change or timer ever starts a batch. */
-    fun confirmBatchDownload() {
-        if (rejectWhileBusy()) return
-        val state = _batchConfirmState.value ?: return
-        if (state.requestId != batchConfirmToken) return
-        if (!state.canStart) return
-        val request = batchConfirmRequest ?: return
-        val service = pdfCache as? TranslationBatchPrefetchService ?: return
-        if (isTranslationBatchRunning()) {
-            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
-            return
-        }
-        val startedEpoch = libraryEpoch()
-        val batchId = "translation-batch-${state.requestId}-$startedEpoch"
-        val execution = TranslationBatchExecutionRequest(
-            targets = state.plan.downloadTargets,
-            policy = TranslationSelectionPolicy(
-                formatPreference = state.formatPreference,
-                scope = state.scope
-            ),
-            batchId = batchId,
-            batchLabel = state.sourceLabel,
-            localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
-            protectedAttachmentKey = _pdfSession.value?.activeAttachment?.key,
-            protectedAttachmentKeyProvider = { _pdfSession.value?.activeAttachment?.key },
-            maxNewCacheBytes = state.plan.downloadBudgetBytes,
-            selectedPaperCount = state.plan.selectedPaperCount,
-            noTranslationPapers = state.plan.papersWithoutTranslation,
-            ambiguousPapers = state.plan.papersAmbiguous,
-            alreadyOfflineFiles = state.plan.alreadyOfflineFiles,
-            alreadyOfflinePapers = state.plan.papersAlreadyOffline
-        )
-        val originCollectionKey = state.originCollectionKey
-        val originCollectionName = state.originCollectionName
-        val sourceLabel = state.sourceLabel
-        dismissBatchConfirm()
-        if (originCollectionKey == null) {
-            pointers.listSelection.exit()
-        }
-        val reservation: ForegroundLeaseReservation? = if (execution.targets.isNotEmpty()) {
-            transferCoordinator?.reserveForegroundLease()
-        } else {
-            null
-        }
-        val reservationScope = ForegroundReservationScope(reservation)
-        try {
-            startTranslationBatchExecution(
-                service = service,
-                execution = execution,
-                sourceLabel = sourceLabel,
-                originCollectionKey = originCollectionKey,
-                originCollectionName = originCollectionName,
-                startedEpoch = startedEpoch,
-                reservationScope = reservationScope
-            )
-        } catch (t: Throwable) {
-            reservationScope.close()
-            throw t
-        }
-    }
+    fun confirmBatchDownload() = batchController.confirmBatchDownload()
 
-    private fun startTranslationBatchExecution(
-        service: TranslationBatchPrefetchService,
-        execution: TranslationBatchExecutionRequest,
-        sourceLabel: String,
-        originCollectionKey: String?,
-        originCollectionName: String?,
-        startedEpoch: Long,
-        reservationScope: ForegroundReservationScope
-    ) {
-        val batchId = execution.batchId.orEmpty()
-        val job = launchClearableWriter(name = "translation-batch:$batchId") {
-            reservationScope.runBatch {
-                if (originCollectionKey != null) {
-                    _prefetchState.value = CollectionPrefetchState(
-                        collectionKey = originCollectionKey,
-                        collectionName = originCollectionName ?: sourceLabel,
-                        completed = 0,
-                        total = 0
-                    )
-                }
-                val result = service.prefetchTranslationBatch(
-                    request = execution,
-                    onProgress = { completed, total, _ ->
-                        if (!isStaleClearEpoch(startedEpoch) && originCollectionKey != null) {
-                            _prefetchState.value = CollectionPrefetchState(
-                                collectionKey = originCollectionKey,
-                                collectionName = originCollectionName ?: sourceLabel,
-                                completed = completed,
-                                total = total
-                            )
-                        }
-                    },
-                    onItemState = {}
-                )
-                if (isStaleClearEpoch(startedEpoch)) return@runBatch
-                if (originCollectionKey != null) _prefetchState.value = null
-                result.onSuccess { report ->
-                    emitSnackbar(translationBatchSummary(sourceLabel, report, deps.strings))
-                    refreshCacheStats()
-                }.onFailure { error ->
-                    if (error !is CancellationException) {
-                        showAttachmentFailure(
-                            prefix = deps.strings[R.string.translation_batch_failed_prefix],
-                            error = error
-                        )
-                    }
-                }
-            }
-        }
-        activeTranslationBatchJob = job
-        activeTranslationBatchId = batchId
-        if (originCollectionKey != null) {
-            collectionBatchIds[originCollectionKey] = batchId
-            activeCollectionBatchId = batchId
-        }
-        activePrefetchJob = job
-        job.invokeOnCompletion {
-            reservationScope.close()
-            if (activeTranslationBatchJob === job) {
-                activeTranslationBatchJob = null
-                activeTranslationBatchId = null
-            }
-            if (originCollectionKey != null && collectionBatchIds[originCollectionKey] == batchId) {
-                collectionBatchIds.remove(originCollectionKey)
-                if (activeCollectionBatchId == batchId) activeCollectionBatchId = null
-            }
-            if (activePrefetchJob === job) activePrefetchJob = null
-        }
-    }
+    fun cancelCollectionPrefetch() = batchController.cancelCollectionPrefetch()
 
-    private fun isTranslationBatchRunning(): Boolean {
-        if (activeTranslationBatchJob?.isActive == true) return true
-        val queue = runtimeWiring.explicitCoordinator?.queue?.value ?: transferQueueSlot.value
-        return queue.items.any { item ->
-            (item.kind == TransferKind.TRANSLATION_BATCH ||
-                item.kind == TransferKind.COLLECTION_PREFETCH) &&
-                (item.state == io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState.QUEUED ||
-                    item.state == io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState.RUNNING)
-        }
-    }
-
-    private fun legacyPrefetchCollection(collectionKey: String, collectionName: String) {
-        if (isPrefetchBusy()) {
-            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
-            return
-        }
-        val startedEpoch = libraryEpoch()
-        // A newly requested prefetch supersedes an unanswered over-limit prompt.
-        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
-        val job = launchClearableWriter(name = "pdf-prefetch:$collectionKey") {
-            val plan = planPrefetchOrNull(collectionKey)
-            if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
-            if (plan != null && plan.exceedsCacheLimit) {
-                snackbarQueue.enqueue(
-                    UiSnackbar(
-                        message = prefetchLimitPromptMessage(collectionName, plan, deps.strings),
-                        actionLabel = deps.strings[R.string.viewmodel_prefetch_limit_continue],
-                        action = {
-                            startConfirmedPrefetch(
-                                collectionKey = collectionKey,
-                                collectionName = collectionName,
-                                startedEpoch = startedEpoch,
-                                maxNewCacheBytes = plan.downloadBudgetBytes
-                            )
-                        },
-                        persistent = true,
-                        mustRead = true,
-                        topic = PREFETCH_LIMIT_PROMPT_TOPIC
-                    )
-                )
-                return@launchClearableWriter
-            }
-            runPrefetchCollection(
-                collectionKey = collectionKey,
-                collectionName = collectionName,
-                startedEpoch = startedEpoch,
-                maxNewCacheBytes = plan?.downloadBudgetBytes
-            )
-        }
-        activePrefetchJob = job
-        job.invokeOnCompletion {
-            if (activePrefetchJob === job) activePrefetchJob = null
-        }
-    }
-
-    private fun isPrefetchBusy(): Boolean =
-        _prefetchState.value != null ||
-            activePrefetchJob?.isActive == true ||
-            activeTranslationBatchJob?.isActive == true
-
-    private fun showPrefetchSourceUnavailable() {
-        if (settings.value.localStorageMirrorPath.isNotBlank()) {
-            readerSession.showLocalFolderUnavailable(localFolderStatus.value)
-        } else {
-            showOneDriveNotReady()
-        }
-    }
-
-    private suspend fun planPrefetchOrNull(collectionKey: String): PrefetchPlan? {
-        val preflight = pdfCache as? PrefetchPreflightService ?: return null
-        return try {
-            preflight.planPrefetch(
-                collectionKey = collectionKey,
-                includeSubcollections = true,
-                localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource())
-            ).getOrNull()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    /**
-     * Runs the prefetch the user confirmed after the over-limit prompt. The prompt may have waited
-     * a long time, so the clear generation, busy gate, configured source and remaining cache
-     * budget are checked again before anything downloads.
-     */
-    private fun startConfirmedPrefetch(
-        collectionKey: String,
-        collectionName: String,
-        startedEpoch: Long,
-        maxNewCacheBytes: Long?
-    ) {
-        if (isStaleClearEpoch(startedEpoch)) return
-        if (rejectWhileBusy()) return
-        if (!isOneDriveOrMirrorConfigured()) {
-            showPrefetchSourceUnavailable()
-            return
-        }
-        if (isPrefetchBusy()) {
-            emitSnackbar(deps.strings[R.string.viewmodel_prefetch_already_running])
-            return
-        }
-        snackbarQueue.removeTopic(PREFETCH_LIMIT_PROMPT_TOPIC)
-        val job = launchClearableWriter(name = "pdf-prefetch:$collectionKey") {
-            // The cache may have grown while the prompt waited; recompute the plan so the batch is
-            // bounded by the space free now instead of the snapshot shown when it was queued.
-            val freshPlan = planPrefetchOrNull(collectionKey)
-            if (isStaleClearEpoch(startedEpoch)) return@launchClearableWriter
-            val freshBudget = if (freshPlan != null) freshPlan.downloadBudgetBytes else maxNewCacheBytes
-            runPrefetchCollection(
-                collectionKey = collectionKey,
-                collectionName = collectionName,
-                startedEpoch = startedEpoch,
-                maxNewCacheBytes = freshBudget
-            )
-        }
-        activePrefetchJob = job
-        job.invokeOnCompletion {
-            if (activePrefetchJob === job) activePrefetchJob = null
-        }
-    }
-
-    private suspend fun runPrefetchCollection(
-        collectionKey: String,
-        collectionName: String,
-        startedEpoch: Long,
-        maxNewCacheBytes: Long?
-    ) {
-        val protectedKey = _pdfSession.value?.activeAttachment?.key
-        _prefetchState.value = CollectionPrefetchState(
-            collectionKey = collectionKey,
-            collectionName = collectionName,
-            completed = 0,
-            total = 0
-        )
-        val onProgress: (Int, Int) -> Unit = { completed, total ->
-            // A cancelled prefetch can still be finishing its current attachment; never
-            // let that late callback put the progress card back after the wipe.
-            if (!isStaleClearEpoch(startedEpoch)) {
-                _prefetchState.value = CollectionPrefetchState(
-                    collectionKey = collectionKey,
-                    collectionName = collectionName,
-                    completed = completed,
-                    total = total
-                )
-            }
-        }
-        val reportService = pdfCache as? PrefetchReportService
-        val result: Result<PrefetchReport> = if (reportService != null) {
-            reportService.prefetchCollectionWithReport(
-                collectionKey = collectionKey,
-                includeSubcollections = true,
-                protectedAttachmentKey = protectedKey,
-                // Same source decision as `resolveAttachmentFile`: a folder without a OneDrive
-                // source is the batch's only source (PrefetchReportService.localOnly).
-                localOnly = prefetchLocalOnly(hasOneDriveSource(), hasLocalFolderSource()),
-                maxNewCacheBytes = maxNewCacheBytes,
-                onProgress = onProgress
-            )
-        } else {
-            pdfCache.prefetchCollection(
-                collectionKey = collectionKey,
-                includeSubcollections = true,
-                onProgress = onProgress
-            ).map { count ->
-                // Unknown breakdown for a plain service: report the terminal count it returned
-                // as retained cache and leave eviction/failure unreported.
-                PrefetchReport(
-                    retainedCache = count,
-                    mirrored = 0,
-                    evicted = 0,
-                    failed = 0,
-                    total = count
-                )
-            }
-        }
-        if (isStaleClearEpoch(startedEpoch)) return
-        _prefetchState.value = null
-        completePrefetchRun(
-            collectionName = collectionName,
-            result = result,
-            isStaleEpoch = { isStaleClearEpoch(startedEpoch) },
-            strings = deps.strings,
-            emitSnackbar = ::emitSnackbar,
-            onSuccess = {
-                refreshCacheStats()
-            },
-            onFailure = { prefix, error ->
-                showAttachmentFailure(prefix = prefix, error = error)
-            }
-        )
-    }
-
-    fun cancelCollectionPrefetch() {
-        val job = activePrefetchJob
-        val collectionBatchId = activeCollectionBatchId
-        val coordinator = transferCoordinator
-        if (collectionBatchId != null && coordinator != null) {
-            coordinator.cancelBatch(collectionBatchId)
-        } else if (job != null) {
-            // Stop only the operations owned by this prefetch job; a reader open queued behind one
-            // of its downloads for the same attachment stays alive.
-            (oneDriveFiles as? ScopedDownloadCanceller)?.cancelOperationsOwnedBy(job)
-        }
-        job?.cancel()
-        if (job != null && activePrefetchJob === job) activePrefetchJob = null
-        if (collectionBatchId != null) activeCollectionBatchId = null
-        _prefetchState.value = null
-        refreshCacheStats()
-        if (job != null) {
-            readerSession.scheduleOfflineTruthRefreshAfterStops(ownerJob = job, attachmentKey = null)
-        }
-        emitSnackbar(deps.strings[R.string.viewmodel_prefetch_cancelled])
-    }
-
-    fun cancelTransferBatch(batchId: String) {
-        transferCoordinator?.cancelBatch(batchId)
-    }
+    fun cancelTransferBatch(batchId: String) = batchController.cancelTransferBatch(batchId)
 
     // -------------------------------------------------------------------------
     // Zotero Sync, OneDrive OAuth & Settings Actions
@@ -3064,15 +2346,7 @@ class MainViewModel(
         return null
     }
 
-    fun signOutOneDrive() {
-        if (rejectWhileBusy()) return
-        clearOneDriveSignInPendingUi()
-        val attemptEpoch = nextOneDriveSignInAttemptEpoch()
-        viewModelScope.launch(safeCoroutineHandler) {
-            writeOneDriveSignInAttemptAt(0L, attemptEpoch)
-            enqueueOneDriveSignOutNotice(oneDriveAuth, deps.strings, snackbarQueue)
-        }
-    }
+    fun signOutOneDrive() = signInController.signOutOneDrive()
 
     /**
      * Portable config backup: Zotero Key, OneDrive app ID + refresh token, reading preferences and
@@ -3328,24 +2602,15 @@ class MainViewModel(
         prefs.autoSyncEnabled = enabled
     }
 
-    fun cancelAllTransfers() {
-        transferCoordinator?.cancelAll(TransferCancelReason.USER)
-    }
+    fun cancelAllTransfers() = batchController.cancelAllTransfers()
 
-    fun cancelTransferItem(transferId: String) {
-        transferCoordinator?.cancelItem(transferId, TransferCancelReason.USER)
-    }
+    fun cancelTransferItem(transferId: String) = batchController.cancelTransferItem(transferId)
 
-    fun retryTransferItem(transferId: String) {
-        transferCoordinator?.retryItem(transferId)
-    }
+    fun retryTransferItem(transferId: String) = batchController.retryTransferItem(transferId)
 
-    fun clearFinishedTransfers() {
-        transferCoordinator?.clearFinished()
-    }
+    fun clearFinishedTransfers() = batchController.clearFinishedTransfers()
 
-    fun consumeTransferNotice(id: Long): Boolean =
-        runtimeWiring.explicitCoordinator?.consumeNotice(id) ?: false
+    fun consumeTransferNotice(id: Long): Boolean = batchController.consumeTransferNotice(id)
 
     fun setThemeMode(mode: ThemeMode) {
         prefs.themeMode = mode
@@ -3695,7 +2960,6 @@ class MainViewModel(
     }
 
     companion object {
-        private const val ONE_DRIVE_SIGN_IN_POLL_INTERVAL_MS = 5_000L
         const val UNLIMITED_CACHE_BYTES: Long = UNLIMITED_CACHE_LIMIT_BYTES // 1 TB sentinel
 
         @JvmStatic
