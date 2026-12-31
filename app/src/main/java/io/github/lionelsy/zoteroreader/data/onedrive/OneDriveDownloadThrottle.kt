@@ -23,8 +23,8 @@ internal class OneDriveDownloadThrottle(
     /**
      * Bounded concurrency for OneDrive transfers. Several PDFs may download at once, but not all
      * of them on one connection pool: a download that finds no slot waits for the next release
-     * ([awaitDownloadSlot]) instead of a second mutex, so the per-key lock above stays the only
-     * serialization point for one attachment.
+     * ([awaitDownloadSlot]) instead of a second mutex, so the per-key lock in
+     * `OneDriveFileManager` stays the only serialization point for one attachment.
      */
     private val downloadSlots = Semaphore(maxConcurrentDownloads.coerceAtLeast(1))
 
