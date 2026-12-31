@@ -3,7 +3,8 @@ package io.github.lionelsy.zoteroreader.ui.pdf
 import io.github.lionelsy.zoteroreader.ui.detail.resolveNoteDarkTheme
 import io.github.lionelsy.zoteroreader.ui.theme.DarkPdfReaderPalette
 import io.github.lionelsy.zoteroreader.ui.theme.LightPdfReaderPalette
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfReadingComfort
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
 import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfReaderPalette
 import org.junit.Assert.assertEquals

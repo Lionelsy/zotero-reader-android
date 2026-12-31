@@ -15,9 +15,9 @@ import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.sync.MaintenanceGate
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationEvidence
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormat
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationSelectionPolicy
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationEvidence
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormat
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationSelectionPolicy
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CancellationException

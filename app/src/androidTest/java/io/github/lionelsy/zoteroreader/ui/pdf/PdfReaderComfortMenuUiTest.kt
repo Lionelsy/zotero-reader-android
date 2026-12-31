@@ -40,7 +40,7 @@ import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
 import io.github.lionelsy.zoteroreader.ui.MainScreen
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import java.io.ByteArrayOutputStream
 import java.io.File

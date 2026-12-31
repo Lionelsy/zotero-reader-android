@@ -8,10 +8,10 @@ import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.sync.transfer.PdfTransferCoordinator
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferBatchState
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationEvidence
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormat
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationSelectionPolicy
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationEvidence
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormat
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationSelectionPolicy
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher

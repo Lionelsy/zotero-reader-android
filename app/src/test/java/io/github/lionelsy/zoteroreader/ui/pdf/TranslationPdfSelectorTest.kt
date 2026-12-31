@@ -4,6 +4,14 @@ import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.domain.BilingualPdfDetector
+import io.github.lionelsy.zoteroreader.domain.translation.PaperTranslationSelection
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationDownloadScope
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationEvidence
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormat
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationPdfSelector
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationSelectionPolicy
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationSkipReason
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

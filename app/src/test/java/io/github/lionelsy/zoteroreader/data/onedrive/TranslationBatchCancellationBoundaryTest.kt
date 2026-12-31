@@ -15,9 +15,9 @@ import io.github.lionelsy.zoteroreader.sync.transfer.TransferHandle
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferKind
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferPriority
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationEvidence
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormat
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationSelectionPolicy
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationEvidence
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormat
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationSelectionPolicy
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred

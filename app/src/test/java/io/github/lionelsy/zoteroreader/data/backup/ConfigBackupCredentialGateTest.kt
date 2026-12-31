@@ -13,7 +13,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.ResilientSecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.TestGeneralPrefsStore
 import io.github.lionelsy.zoteroreader.data.prefs.persistentPrefs
 import io.github.lionelsy.zoteroreader.data.zotero.ZoteroAccountSwitchPolicy
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

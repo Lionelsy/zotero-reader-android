@@ -1,8 +1,8 @@
 package io.github.lionelsy.zoteroreader.ui.transfer
 
 import io.github.lionelsy.zoteroreader.data.onedrive.TranslationBatchPlan
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationDownloadScope
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference
 
 /**
  * One pending bottom confirmation card shared by list multi-select and collection prefetch.

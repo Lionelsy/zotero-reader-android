@@ -114,9 +114,9 @@ import io.github.lionelsy.zoteroreader.ui.pdf.AndroidPdfOpenVerifier
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfOpenVerifier
 import android.os.Looper
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfSwitchPagePlan
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationSelectionPolicy
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationDownloadScope
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationSelectionPolicy
 import io.github.lionelsy.zoteroreader.ui.pdf.openedPdfSession
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfNoteSummariesFlow
 import io.github.lionelsy.zoteroreader.ui.pdf.pdfSessionAfterPageReport
@@ -133,7 +133,7 @@ import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocusState
 import io.github.lionelsy.zoteroreader.ui.settings.applyOneDriveConfigSave
 import io.github.lionelsy.zoteroreader.ui.settings.planOneDriveConfigSave
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.transfer.BatchDownloadConfirmState
 import io.github.lionelsy.zoteroreader.ui.transfer.translationBatchSummary
 import io.github.lionelsy.zoteroreader.sync.MaintenanceGate
@@ -5926,7 +5926,7 @@ class MainViewModel(
         prefs.themeMode = mode
     }
 
-    fun setTranslationPdfFormatPreference(preference: io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference) {
+    fun setTranslationPdfFormatPreference(preference: io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference) {
         if (rejectWhileBusy()) return
         prefs.translationPdfFormatPreference = preference
     }

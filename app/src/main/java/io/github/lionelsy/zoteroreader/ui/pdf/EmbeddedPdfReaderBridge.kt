@@ -13,7 +13,7 @@ import io.github.lionelsy.zoteroreader.domain.PdfDocumentSession
 import io.github.lionelsy.zoteroreader.domain.PdfReaderUiCallbacks
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfViewerScreen
 import io.github.lionelsy.zoteroreader.ui.pdf.resolveSessionLandingPage
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import java.io.File
 
 /**

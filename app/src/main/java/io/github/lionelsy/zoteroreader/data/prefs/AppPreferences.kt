@@ -9,9 +9,9 @@ import io.github.lionelsy.zoteroreader.domain.AppStrings
 import io.github.lionelsy.zoteroreader.domain.ItemSortOrder
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
-import io.github.lionelsy.zoteroreader.ui.pdf.PdfReadingComfort
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfReadingComfort
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow

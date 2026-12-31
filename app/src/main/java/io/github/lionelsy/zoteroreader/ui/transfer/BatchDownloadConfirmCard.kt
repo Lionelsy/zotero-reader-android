@@ -46,8 +46,8 @@ import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.domain.UNLIMITED_CACHE_LIMIT_BYTES
 import io.github.lionelsy.zoteroreader.ui.detail.formatBytes
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationDownloadScope
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteMetrics
 import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme

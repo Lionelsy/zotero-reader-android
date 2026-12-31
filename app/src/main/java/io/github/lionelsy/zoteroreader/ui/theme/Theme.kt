@@ -14,6 +14,10 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import io.github.lionelsy.zoteroreader.domain.ThemeMode
+import io.github.lionelsy.zoteroreader.domain.reading.PAGE_PLACEHOLDER_LABEL_LIGHT_ARGB
+import io.github.lionelsy.zoteroreader.domain.reading.PAGE_PLACEHOLDER_LABEL_NIGHT_ARGB
+import io.github.lionelsy.zoteroreader.domain.reading.PAGE_PLACEHOLDER_SURFACE_LIGHT_ARGB
+import io.github.lionelsy.zoteroreader.domain.reading.PAGE_PLACEHOLDER_SURFACE_NIGHT_ARGB
 import kotlin.math.pow
 
 internal val EditorialLightColorScheme = lightColorScheme(
@@ -214,17 +218,17 @@ object PdfReaderAccessibility {
      * 11sp page-number placeholder label on the white light page sheet.
      * #6F6A61 measures 5.37:1; the previous #9A9388 measured only 3.04:1.
      */
-    val pagePlaceholderLabelLightArgb: Int = 0xFF6F6A61.toInt()
+    val pagePlaceholderLabelLightArgb: Int = PAGE_PLACEHOLDER_LABEL_LIGHT_ARGB
 
     /**
      * 11sp page-number placeholder label on the #19191B night page sheet.
      * #9EA8B8 measures 7.31:1; the previous #778191 measured only 4.46:1.
      */
-    val pagePlaceholderLabelNightArgb: Int = 0xFF9EA8B8.toInt()
+    val pagePlaceholderLabelNightArgb: Int = PAGE_PLACEHOLDER_LABEL_NIGHT_ARGB
 
     /** Actual page-sheet surfaces the placeholder label is drawn on. */
-    val pagePlaceholderSurfaceLightArgb: Int = 0xFFFFFFFF.toInt()
-    val pagePlaceholderSurfaceNightArgb: Int = 0xFF19191B.toInt()
+    val pagePlaceholderSurfaceLightArgb: Int = PAGE_PLACEHOLDER_SURFACE_LIGHT_ARGB
+    val pagePlaceholderSurfaceNightArgb: Int = PAGE_PLACEHOLDER_SURFACE_NIGHT_ARGB
 
     /** WCAG 2.x relative-luminance contrast ratio of two opaque ARGB colors. */
     fun contrastRatio(foregroundArgb: Int, backgroundArgb: Int): Double {

@@ -105,8 +105,8 @@ import io.github.lionelsy.zoteroreader.ui.list.labelRes
 import io.github.lionelsy.zoteroreader.ui.list.toDismissal
 import io.github.lionelsy.zoteroreader.ui.list.toUiState
 import io.github.lionelsy.zoteroreader.ui.pdf.PdfOverlayPalettePolicy
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationDownloadScope
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference
 import io.github.lionelsy.zoteroreader.ui.reader.EmbeddedPdfReaderScreen
 import io.github.lionelsy.zoteroreader.ui.settings.LocalFolderPickerResult
 import io.github.lionelsy.zoteroreader.ui.settings.SettingsFocus
@@ -122,7 +122,7 @@ import io.github.lionelsy.zoteroreader.ui.transfer.TransferQueueSheet
 import io.github.lionelsy.zoteroreader.ui.transfer.canRetryFromQueueBar
 import io.github.lionelsy.zoteroreader.ui.sidebar.UiCopy
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import io.github.lionelsy.zoteroreader.ui.theme.tabular
 import kotlinx.coroutines.launch

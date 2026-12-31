@@ -2,6 +2,8 @@ package io.github.lionelsy.zoteroreader.ui.pdf
 
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.ContinueReadingEdition
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormat
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationPdfSelector
 
 /** Classifies the PDF layout of an attachment for the stored continue-reading record. */
 internal fun resolveContinueReadingEdition(attachment: AttachmentEntity): ContinueReadingEdition {

@@ -1,7 +1,7 @@
 package io.github.lionelsy.zoteroreader.data.prefs
 
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import io.github.lionelsy.zoteroreader.util.SafeCrashRecorder
 import java.io.IOException
 import javax.crypto.AEADBadTagException

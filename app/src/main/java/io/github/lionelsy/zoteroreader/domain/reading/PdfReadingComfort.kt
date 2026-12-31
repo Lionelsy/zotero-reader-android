@@ -1,7 +1,4 @@
-package io.github.lionelsy.zoteroreader.ui.pdf
-
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
-import io.github.lionelsy.zoteroreader.ui.theme.mapSolidColorArgb
+package io.github.lionelsy.zoteroreader.domain.reading
 
 /**
  * Reading-comfort policy for the built-in PDF reader: which paper tint the reader opens with,
