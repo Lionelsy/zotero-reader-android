@@ -3,7 +3,6 @@ package io.github.lionelsy.zoteroreader.domain
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import io.github.lionelsy.zoteroreader.data.db.AppDatabase
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import kotlinx.coroutines.flow.StateFlow
@@ -879,20 +878,21 @@ interface AppUpdateService {
 // Application Dependency Container Contract
 // -----------------------------------------------------------------------------
 
-interface AppDependencies {
-    val database: AppDatabase
-    val prefs: AppPreferences
-    /**
-     * User-facing text for everything built without a Composable; follows the app's language
-     * (the system language, or the per-app language picked in Settings on Android 13+).
-     */
-    val strings: AppStrings
-    val zoteroSync: ZoteroSyncService
-    val oneDriveAuth: OneDriveAuthService
-    val oneDriveFiles: OneDriveFileService
-    /** Local-only note image reader used by the note reader; never downloads or syncs. */
-    val noteImages: NoteImageLocalService
-    val pdfCache: PdfCacheService
-    val externalOpener: ExternalPdfOpenerService
-    val appUpdates: AppUpdateService
-}
+interface AppUpdateSource { val appUpdates: AppUpdateService }
+
+/**
+ * Read-only dependency container of the application. Its members are the union of the leaf
+ * contracts in `AppDependencyContracts.kt`; `deps.strings`, `deps.database`, ... resolve through
+ * inheritance with their original names and types.
+ */
+interface AppDependencies :
+    AppDatabaseSource,
+    AppPreferencesSource,
+    AppStringsSource,
+    ZoteroSyncSource,
+    OneDriveAuthSource,
+    OneDriveFileSource,
+    NoteImageSource,
+    PdfCacheSource,
+    ExternalOpenerSource,
+    AppUpdateSource
