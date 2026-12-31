@@ -89,7 +89,6 @@ internal class MainViewModelAccountActions(
     private val emitActionable: (String, String, () -> Unit) -> Unit,
     private val openSettingsFor: (SettingsFocus) -> Unit,
     private val rejectWhileBusy: () -> Boolean,
-    private val rejectWhileBusyForSync: () -> Boolean,
     private val refreshCacheStats: () -> Unit,
     private val refreshLocalFolderStatus: () -> Unit,
     private val runtimeCoordinator: () -> PdfTransferCoordinator?,

@@ -847,7 +847,7 @@ class MainViewModel(
         emitSnackbar = { message -> emitSnackbar(message) },
         emitActionable = { message, actionLabel, action -> emitSnackbar(message, actionLabel, action) },
         openSettingsFor = ::openSettingsFor, rejectWhileBusy = ::rejectWhileBusy,
-        rejectWhileBusyForSync = ::rejectWhileBusyForSync, refreshCacheStats = ::refreshCacheStats,
+        refreshCacheStats = ::refreshCacheStats,
         refreshLocalFolderStatus = ::refreshLocalFolderStatus,
         runtimeCoordinator = { runtimeWiring.explicitCoordinator },
         runtimeGate = { runtimeWiring.maintenanceGate },
