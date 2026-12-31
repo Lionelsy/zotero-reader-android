@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -227,6 +228,7 @@ class ConfigBackupWriteGateInstrumentedTest {
         val oneDriveTokenExpiresAt: Long,
         val oneDriveScopeStatus: OneDriveScopeStatus,
         val oneDriveSessionScopePresent: Boolean,
+        val oneDriveLegacyScopePresent: Boolean,
         val oneDriveSessionCommitId: String?,
         val oneDriveSessionCommitPending: String?,
         val pdfNightInvert: Boolean,
@@ -253,6 +255,7 @@ class ConfigBackupWriteGateInstrumentedTest {
             oneDriveTokenExpiresAt = prefs.oneDriveTokenExpiresAt,
             oneDriveScopeStatus = prefs.oneDriveScopeStatus,
             oneDriveSessionScopePresent = importSnapshot.oneDriveSessionScopePresent,
+            oneDriveLegacyScopePresent = importSnapshot.oneDriveLegacyScopePresent,
             oneDriveSessionCommitId = importSnapshot.oneDriveSessionCommitId,
             oneDriveSessionCommitPending = importSnapshot.oneDriveSessionCommitPending,
             pdfNightInvert = prefs.pdfNightInvert,
@@ -275,8 +278,12 @@ class ConfigBackupWriteGateInstrumentedTest {
         prefs.oneDriveAccountDisplayName = snapshot.oneDriveAccountDisplayName
         prefs.oneDriveAccessToken = snapshot.oneDriveAccessToken
         prefs.oneDriveTokenExpiresAt = snapshot.oneDriveTokenExpiresAt
-        if (snapshot.oneDriveSessionScopePresent) {
+        if (snapshot.oneDriveSessionScopePresent || snapshot.oneDriveSessionCommitId != null) {
             prefs.oneDriveScopeStatus = snapshot.oneDriveScopeStatus
+        } else if (snapshot.oneDriveLegacyScopePresent) {
+            check(prefs.restoreOneDriveScopeForRollback(snapshot.oneDriveScopeStatus, legacyFormat = true)) {
+                "config backup write gate test could not restore the legacy OneDrive scope"
+            }
         } else {
             prefs.clearOneDriveScopeForRollback()
         }
@@ -576,6 +583,12 @@ class ConfigBackupWriteGateInstrumentedTest {
             runCatching { external?.close() }
             openJob?.cancel()
             applyJob?.cancel()
+            // The adopted-session restore writes preferences synchronously and ignores
+            // cancellation, so let both jobs settle before restoring the container snapshot.
+            withTimeoutOrNull(5_000L) {
+                applyJob?.join()
+                openJob?.join()
+            }
             viewModel.viewModelScope.cancel()
             testScope.cancel()
             restorePrefs(before)
