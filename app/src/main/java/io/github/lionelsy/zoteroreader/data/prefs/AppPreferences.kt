@@ -75,7 +75,8 @@ internal data class ImportCredentialSnapshot(
     val cacheLimitBytes: Long, val showAutoTags: Boolean, val pdfNightInvert: Boolean,
     val pdfPaperTint: PdfPaperTint?, val pdfKeepScreenOn: Boolean, val pdfSmartFitEnabled: Boolean,
     val oneDriveIssuedClientId: String? = null, val oneDriveSessionCommitId: String? = null,
-    val oneDriveSessionScopePresent: Boolean = false, val oneDriveSessionCommitPending: String? = null,
+    val oneDriveSessionScopePresent: Boolean = false, val oneDriveLegacyScopePresent: Boolean = false,
+    val oneDriveSessionCommitPending: String? = null,
     val zoteroIdentityApplyPending: String? = null, val oneDriveSessionApplyPending: String? = null
 )
 
@@ -2224,6 +2225,7 @@ class AppPreferences internal constructor(
             oneDriveIssuedClientId = if (quarantined) null else OneDriveClientIdBinding.normalize(issued.value),
             oneDriveSessionCommitId = if (quarantined) null else commitIdRaw,
             oneDriveSessionScopePresent = scopeRaw != null,
+            oneDriveLegacyScopePresent = legacyScope != null,
             oneDriveSessionCommitPending = if (marker.ok) marker.value else null,
             zoteroIdentityApplyPending = if (zApply.ok) zApply.value else null,
             oneDriveSessionApplyPending = if (odApply.ok) odApply.value else null
