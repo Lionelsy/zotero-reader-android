@@ -271,7 +271,11 @@ class ConfigBackupWriteGateInstrumentedTest {
         val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val services = MainViewModel.isolatedRuntimeServicesForTests(files, testScope)
         val savedRefreshToken = prefs.oneDriveRefreshToken
+        val savedClientId = prefs.oneDriveClientId
         // A usable OneDrive source so opening the slow attachment is not refused as unconfigured.
+        // A refresh token is exported only together with its client id (the payload validator
+        // rejects a token without one), so the positive export control needs both.
+        prefs.oneDriveClientId = "export-client"
         prefs.oneDriveRefreshToken = "refresh-token-of-the-test"
         val viewModel = MainViewModel(
             Dependencies(app, sync, auth, prefs, database = db, oneDriveFiles = files),
@@ -533,6 +537,7 @@ class ConfigBackupWriteGateInstrumentedTest {
             viewModel.viewModelScope.cancel()
             testScope.cancel()
             restorePrefs(before)
+            prefs.oneDriveClientId = savedClientId
             prefs.oneDriveRefreshToken = savedRefreshToken
             db.close()
         }
