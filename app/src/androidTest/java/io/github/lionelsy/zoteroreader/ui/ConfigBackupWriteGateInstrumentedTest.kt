@@ -14,6 +14,7 @@ import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.data.prefs.AppPreferences
 import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
+import io.github.lionelsy.zoteroreader.data.prefs.SecretBatchCommitOutcome
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.OneDriveAccountInfo
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -72,6 +74,17 @@ class ConfigBackupWriteGateInstrumentedTest {
     // non-persistable. If Android Keystore fails to initialise on the device, the import assertions
     // below surface that device fault.
     private val prefs: AppPreferences = AppPreferences(app, app.strings)
+
+    private var savedClientIdForCleanup: String? = null
+    private var savedRefreshTokenForCleanup: String? = null
+    private var cleanupArmed = false
+
+    @After
+    fun restoreSharedCredentialsIfSetupFailed() {
+        if (!cleanupArmed) return
+        prefs.oneDriveClientId = savedClientIdForCleanup
+        prefs.oneDriveRefreshToken = savedRefreshTokenForCleanup
+    }
 
     private class RecordingSyncService : ZoteroSyncService {
         private val _syncProgress = MutableStateFlow(SyncProgress())
@@ -208,32 +221,45 @@ class ConfigBackupWriteGateInstrumentedTest {
         val oneDriveSignInAttemptAt: Long,
         val oneDriveRefreshToken: String?,
         val oneDriveIssuedClientId: String?,
+        val oneDriveAccountEmail: String?,
+        val oneDriveAccountDisplayName: String?,
         val oneDriveAccessToken: String?,
         val oneDriveTokenExpiresAt: Long,
         val oneDriveScopeStatus: OneDriveScopeStatus,
+        val oneDriveSessionScopePresent: Boolean,
+        val oneDriveSessionCommitId: String?,
+        val oneDriveSessionCommitPending: String?,
         val pdfNightInvert: Boolean,
         val showAutoTags: Boolean,
         val autoSyncEnabled: Boolean
     )
 
-    private fun snapshotPrefs(): PrefsSnapshot = PrefsSnapshot(
-        zoteroApiKey = prefs.zoteroApiKey,
-        zoteroUserId = prefs.zoteroUserId,
-        zoteroUsername = prefs.zoteroUsername,
-        zoteroReadOnlyVerified = prefs.zoteroReadOnlyVerified,
-        oneDriveClientId = prefs.oneDriveClientId,
-        oneDriveBasePath = prefs.oneDriveBasePath,
-        localStorageMirrorPath = prefs.localStorageMirrorPath,
-        oneDriveSignInAttemptAt = prefs.oneDriveSignInAttemptAt,
-        oneDriveRefreshToken = prefs.oneDriveRefreshToken,
-        oneDriveIssuedClientId = prefs.oneDriveIssuedClientId,
-        oneDriveAccessToken = prefs.oneDriveAccessToken,
-        oneDriveTokenExpiresAt = prefs.oneDriveTokenExpiresAt,
-        oneDriveScopeStatus = prefs.oneDriveScopeStatus,
-        pdfNightInvert = prefs.pdfNightInvert,
-        showAutoTags = prefs.showAutoTags,
-        autoSyncEnabled = prefs.autoSyncEnabled
-    )
+    private fun snapshotPrefs(): PrefsSnapshot {
+        val importSnapshot = prefs.readImportCredentialSnapshot()
+        return PrefsSnapshot(
+            zoteroApiKey = prefs.zoteroApiKey,
+            zoteroUserId = prefs.zoteroUserId,
+            zoteroUsername = prefs.zoteroUsername,
+            zoteroReadOnlyVerified = prefs.zoteroReadOnlyVerified,
+            oneDriveClientId = prefs.oneDriveClientId,
+            oneDriveBasePath = prefs.oneDriveBasePath,
+            localStorageMirrorPath = prefs.localStorageMirrorPath,
+            oneDriveSignInAttemptAt = prefs.oneDriveSignInAttemptAt,
+            oneDriveRefreshToken = prefs.oneDriveRefreshToken,
+            oneDriveIssuedClientId = prefs.oneDriveIssuedClientId,
+            oneDriveAccountEmail = prefs.oneDriveAccountEmail,
+            oneDriveAccountDisplayName = prefs.oneDriveAccountDisplayName,
+            oneDriveAccessToken = prefs.oneDriveAccessToken,
+            oneDriveTokenExpiresAt = prefs.oneDriveTokenExpiresAt,
+            oneDriveScopeStatus = prefs.oneDriveScopeStatus,
+            oneDriveSessionScopePresent = importSnapshot.oneDriveSessionScopePresent,
+            oneDriveSessionCommitId = importSnapshot.oneDriveSessionCommitId,
+            oneDriveSessionCommitPending = importSnapshot.oneDriveSessionCommitPending,
+            pdfNightInvert = prefs.pdfNightInvert,
+            showAutoTags = prefs.showAutoTags,
+            autoSyncEnabled = prefs.autoSyncEnabled
+        )
+    }
 
     private fun restorePrefs(snapshot: PrefsSnapshot) {
         prefs.zoteroApiKey = snapshot.zoteroApiKey
@@ -245,10 +271,23 @@ class ConfigBackupWriteGateInstrumentedTest {
         prefs.localStorageMirrorPath = snapshot.localStorageMirrorPath
         prefs.oneDriveSignInAttemptAt = snapshot.oneDriveSignInAttemptAt
         prefs.oneDriveRefreshToken = snapshot.oneDriveRefreshToken
-        prefs.oneDriveIssuedClientId = snapshot.oneDriveIssuedClientId
+        prefs.oneDriveAccountEmail = snapshot.oneDriveAccountEmail
+        prefs.oneDriveAccountDisplayName = snapshot.oneDriveAccountDisplayName
         prefs.oneDriveAccessToken = snapshot.oneDriveAccessToken
         prefs.oneDriveTokenExpiresAt = snapshot.oneDriveTokenExpiresAt
-        prefs.oneDriveScopeStatus = snapshot.oneDriveScopeStatus
+        if (snapshot.oneDriveSessionScopePresent) {
+            prefs.oneDriveScopeStatus = snapshot.oneDriveScopeStatus
+        } else {
+            prefs.clearOneDriveScopeForRollback()
+        }
+        val origin = prefs.restoreOneDriveSessionOrigin(
+            snapshot.oneDriveIssuedClientId,
+            snapshot.oneDriveSessionCommitId,
+            snapshot.oneDriveSessionCommitPending
+        )
+        check(origin == SecretBatchCommitOutcome.PERSISTED) {
+            "config backup write gate test could not restore the OneDrive session origin: $origin"
+        }
         prefs.pdfNightInvert = snapshot.pdfNightInvert
         prefs.showAutoTags = snapshot.showAutoTags
         prefs.autoSyncEnabled = snapshot.autoSyncEnabled
@@ -272,6 +311,9 @@ class ConfigBackupWriteGateInstrumentedTest {
         val services = MainViewModel.isolatedRuntimeServicesForTests(files, testScope)
         val savedRefreshToken = prefs.oneDriveRefreshToken
         val savedClientId = prefs.oneDriveClientId
+        savedClientIdForCleanup = savedClientId
+        savedRefreshTokenForCleanup = savedRefreshToken
+        cleanupArmed = true
         // A usable OneDrive source so opening the slow attachment is not refused as unconfigured.
         // A refresh token is exported only together with its client id (the payload validator
         // rejects a token without one), so the positive export control needs both.
@@ -539,6 +581,7 @@ class ConfigBackupWriteGateInstrumentedTest {
             restorePrefs(before)
             prefs.oneDriveClientId = savedClientId
             prefs.oneDriveRefreshToken = savedRefreshToken
+            cleanupArmed = false
             db.close()
         }
     }
