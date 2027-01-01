@@ -445,7 +445,7 @@ class ConfigBackupWriteGateInstrumentedTest {
                 assertEquals(0, sync.lockCalls)
                 assertEquals(before, snapshotPrefs())
                 val blockedExport = viewModel.exportConfigBackup(
-                    "passphrase".toCharArray(),
+                    "BackupPassphrase-2026!".toCharArray(),
                     includeReadingProgress = false
                 )
                 assertTrue(blockedExport.isFailure)
@@ -457,7 +457,7 @@ class ConfigBackupWriteGateInstrumentedTest {
                 lease?.close()
             }
             val exported = viewModel.exportConfigBackup(
-                "passphrase".toCharArray(),
+                "BackupPassphrase-2026!".toCharArray(),
                 includeReadingProgress = false
             )
             assertTrue(

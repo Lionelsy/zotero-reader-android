@@ -15,6 +15,7 @@
 # Test-only constructors and accessors on app types that the instrumentation tests
 # call directly (for example default-argument overloads).
 -keep class io.github.lionelsy.zoteroreader.data.backup.ConfigBackupPayload { *; }
+-keep class io.github.lionelsy.zoteroreader.data.backup.OneDriveConfigBackup { *; }
 -keep class io.github.lionelsy.zoteroreader.data.backup.PreferencesConfigBackup { *; }
 -keep class io.github.lionelsy.zoteroreader.data.backup.ZoteroConfigBackup { *; }
 -keep class io.github.lionelsy.zoteroreader.data.db.AppDatabase$Companion { *; }
@@ -24,9 +25,12 @@
 -keep class io.github.lionelsy.zoteroreader.data.db.LibraryDao { *; }
 -keep class io.github.lionelsy.zoteroreader.data.prefs.AppPreferences { *; }
 -keep class io.github.lionelsy.zoteroreader.data.prefs.ContainerDestruction { *; }
+-keep class io.github.lionelsy.zoteroreader.data.prefs.ImportCredentialSnapshot { *; }
 -keep class io.github.lionelsy.zoteroreader.data.prefs.KeystoreSecretMigrationTarget { *; }
 -keep class io.github.lionelsy.zoteroreader.data.prefs.LegacyMigrationResult { *; }
 -keep class io.github.lionelsy.zoteroreader.data.prefs.LegacySecretMigration { *; }
+-keep class io.github.lionelsy.zoteroreader.data.prefs.SecretBatchCommitOutcome { *; }
 -keep class io.github.lionelsy.zoteroreader.data.prefs.SecretWipeResult { *; }
 -keep class io.github.lionelsy.zoteroreader.ui.MainViewModel { *; }
+-keep class io.github.lionelsy.zoteroreader.ui.MainViewModelRuntimeServices { *; }
 -keep class io.github.lionelsy.zoteroreader.ui.UiSnackbar { *; }
