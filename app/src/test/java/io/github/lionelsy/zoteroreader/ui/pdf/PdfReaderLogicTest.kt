@@ -4,6 +4,7 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
+import io.github.lionelsy.zoteroreader.domain.translation.isSupplementLikePdfFilename
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

@@ -1,4 +1,4 @@
-package io.github.lionelsy.zoteroreader.ui.pdf
+package io.github.lionelsy.zoteroreader.domain.translation
 
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity

@@ -32,7 +32,7 @@ import io.github.lionelsy.zoteroreader.data.prefs.InMemoryGeneralPrefsStore
 import io.github.lionelsy.zoteroreader.domain.AppDependencies
 import io.github.lionelsy.zoteroreader.ui.MainScreen
 import io.github.lionelsy.zoteroreader.ui.MainViewModel
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals

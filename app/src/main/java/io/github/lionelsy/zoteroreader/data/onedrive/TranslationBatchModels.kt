@@ -3,12 +3,12 @@ package io.github.lionelsy.zoteroreader.data.onedrive
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.BilingualPairEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
-import io.github.lionelsy.zoteroreader.ui.pdf.PaperTranslationSelection
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationEvidence
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormat
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationSelectionPolicy
+import io.github.lionelsy.zoteroreader.domain.translation.PaperTranslationSelection
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationDownloadScope
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationEvidence
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormat
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationSelectionPolicy
 
 /** One active paper with all its attachments and optional manual original/translation pair. */
 data class TranslationPaperInput(

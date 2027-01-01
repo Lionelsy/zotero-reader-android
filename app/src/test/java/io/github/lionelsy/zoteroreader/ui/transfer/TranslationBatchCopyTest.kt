@@ -5,8 +5,8 @@ import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ResourceFileAppStrings
 import io.github.lionelsy.zoteroreader.data.onedrive.TranslationBatchReport
 import io.github.lionelsy.zoteroreader.ui.BATCH_CONFIRM_DEBOUNCE_MS
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationDownloadScope
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormatPreference
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationDownloadScope
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormatPreference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -159,8 +159,8 @@ class TranslationBatchCopyTest {
                         filename = "Paper_zh-CN_mono.pdf",
                         contentType = "application/pdf"
                     ),
-                    evidence = io.github.lionelsy.zoteroreader.ui.pdf.TranslationEvidence.FILENAME_MARKER,
-                    format = io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormat.MONO
+                    evidence = io.github.lionelsy.zoteroreader.domain.translation.TranslationEvidence.FILENAME_MARKER,
+                    format = io.github.lionelsy.zoteroreader.domain.translation.TranslationFormat.MONO
                 )
             )
         )

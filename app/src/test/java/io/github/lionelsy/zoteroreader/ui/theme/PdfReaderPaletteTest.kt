@@ -1,6 +1,9 @@
 package io.github.lionelsy.zoteroreader.ui.theme
 
 import androidx.compose.ui.graphics.toArgb
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.SOFT_NIGHT_INVERT_COLOR_MATRIX
+import io.github.lionelsy.zoteroreader.domain.reading.mapSolidColorArgb
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull

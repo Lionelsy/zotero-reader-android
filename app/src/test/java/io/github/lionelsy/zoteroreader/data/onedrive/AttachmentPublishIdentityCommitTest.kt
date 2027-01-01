@@ -1264,6 +1264,11 @@ class AttachmentPublishIdentityCommitTest {
 
         assertTrue("an already-fresh SAF hit must succeed: ${result.exceptionOrNull()}", result.isSuccess)
         assertEquals(
+            "an already-fresh SAF hit must be served by the mirror path, not a cache fallback",
+            AttachmentResolutionSource.MIRROR,
+            manager.lastResolutionSource(key)
+        )
+        assertEquals(
             "the existing target must be returned",
             target.canonicalPath,
             result.getOrThrow().canonicalPath

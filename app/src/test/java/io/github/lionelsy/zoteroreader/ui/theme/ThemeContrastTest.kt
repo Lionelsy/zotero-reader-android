@@ -3,6 +3,7 @@ package io.github.lionelsy.zoteroreader.ui.theme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue

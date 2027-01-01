@@ -25,8 +25,17 @@ import io.github.lionelsy.zoteroreader.domain.CacheStats
 import io.github.lionelsy.zoteroreader.domain.DownloadState
 import io.github.lionelsy.zoteroreader.domain.OneDriveFileService
 import io.github.lionelsy.zoteroreader.domain.PdfCacheService
+import io.github.lionelsy.zoteroreader.sync.MaintenanceGate
+import io.github.lionelsy.zoteroreader.sync.transfer.ForegroundWorkTracker
+import io.github.lionelsy.zoteroreader.sync.transfer.PdfTransferCoordinator
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferKind
+import io.github.lionelsy.zoteroreader.sync.transfer.TransferPriority
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +45,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -116,6 +127,31 @@ class PdfReaderWiringInstrumentedTest {
         override val pdfCache: PdfCacheService
     ) : AppDependencies by app
 
+    private class IsolatedRuntime(
+        val gate: MaintenanceGate,
+        val coordinator: PdfTransferCoordinator,
+        val services: MainViewModelRuntimeServices,
+        val scope: CoroutineScope
+    )
+
+    private fun isolatedRuntime(files: OneDriveFileService): IsolatedRuntime {
+        val gate = MaintenanceGate()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val coordinator = PdfTransferCoordinator(
+            scope = scope,
+            fileServiceProvider = { files },
+            maintenanceGate = gate,
+            workTracker = ForegroundWorkTracker(),
+            ioDispatcher = Dispatchers.IO
+        )
+        return IsolatedRuntime(
+            gate,
+            coordinator,
+            MainViewModelRuntimeServices(transferCoordinator = coordinator, maintenanceGate = gate),
+            scope
+        )
+    }
+
     private fun onePagePdf(label: String): ByteArray {
         val content = "BT /F1 12 Tf 20 100 Td ($label) Tj ET"
         val objects = listOf(
@@ -167,6 +203,7 @@ class PdfReaderWiringInstrumentedTest {
             }
             val itemKey = "PAGE_ITEM"
             val attachmentKey = "PAGE_ATT"
+            val freshKey = "PAGE_FRESH"
             val item = ItemEntity(
                 key = itemKey,
                 itemType = "journalArticle",
@@ -183,7 +220,15 @@ class PdfReaderWiringInstrumentedTest {
             val dao = db.libraryDao()
             dao.upsertItems(listOf(item))
             dao.upsertAttachments(listOf(attachment))
-            val files = FakePdfFileService(mapOf(attachmentKey to Result.success(pdfFile)))
+            val files = FakePdfFileService(
+                mapOf(
+                    attachmentKey to Result.success(pdfFile),
+                    freshKey to Result.success(pdfFile)
+                )
+            )
+            val runtime = isolatedRuntime(files)
+            val coordinator = runtime.coordinator
+            val gate = runtime.gate
             val viewModel = MainViewModel(
                 TestDependencies(
                     app = app,
@@ -193,7 +238,8 @@ class PdfReaderWiringInstrumentedTest {
                     oneDriveFiles = files,
                     pdfCache = EmptyPdfCache()
                 ),
-                app
+                app,
+                runtimeServices = runtime.services
             )
             try {
                 viewModel.selectItem(itemKey)
@@ -226,8 +272,74 @@ class PdfReaderWiringInstrumentedTest {
                     afterItem.lastReadAt
                 )
                 assertEquals(opened.isRead, afterItem.isRead)
+
+                // The open must run through the injected coordinator as an interactive reader claim.
+                val openEntry = withTimeout(10_000L) {
+                    coordinator.queue.first { q ->
+                        q.items.any {
+                            it.attachmentKey == attachmentKey && it.state == TransferItemState.SUCCEEDED
+                        }
+                    }
+                }.items.first { it.attachmentKey == attachmentKey }
+                assertEquals(TransferKind.READER_OPEN, openEntry.kind)
+                assertEquals(TransferPriority.INTERACTIVE, openEntry.priority)
+                withTimeout(10_000L) {
+                    while (gate.activeSharedCount != 0) delay(10L)
+                }
+
+                // With an exclusive maintenance lease held elsewhere, an open is refused before it
+                // reaches the file service and the current session stays in the reader.
+                val fresh = AttachmentEntity(
+                    key = freshKey,
+                    parentItemKey = itemKey,
+                    filename = "Fresh.pdf",
+                    contentType = "application/pdf",
+                    lastReadPage = 0,
+                    totalPages = 1
+                )
+                val exclusive = requireNotNull(gate.tryAcquireExclusive()) {
+                    "the idle maintenance gate must grant an exclusive lease"
+                }
+                try {
+                    viewModel.openAttachmentInReader(item, fresh, listOf(fresh))
+                    val queued = withTimeout(10_000L) {
+                        viewModel.currentSnackbar.filterNotNull().first()
+                    }
+                    viewModel.onSnackbarShown(queued.id)
+                    assertTrue("a refused open must report a failure", queued.snackbar.message.isNotBlank())
+                    assertFalse(
+                        "an exclusive maintenance lease must stop the open before the file service",
+                        freshKey in files.asked
+                    )
+                    assertNull(
+                        "an exclusive maintenance lease must refuse the transfer before it is queued",
+                        coordinator.queue.value.items.firstOrNull { it.attachmentKey == freshKey }
+                    )
+                    assertEquals(
+                        "a refused open must leave the current PDF in the reader",
+                        attachmentKey,
+                        viewModel.openPdfState.value?.session?.activeAttachment?.key
+                    )
+                } finally {
+                    exclusive.close()
+                }
+
+                // Releasing the maintenance lease lets the same open through: the proof is not vacuous.
+                viewModel.openAttachmentInReader(item, fresh, listOf(fresh))
+                withTimeout(10_000L) {
+                    coordinator.queue.first { q ->
+                        q.items.any {
+                            it.attachmentKey == freshKey && it.state == TransferItemState.SUCCEEDED
+                        }
+                    }
+                }
+                assertTrue(
+                    "the released open must reach the file service",
+                    freshKey in files.asked
+                )
             } finally {
                 viewModel.viewModelScope.cancel()
+                runtime.scope.cancel()
                 db.close()
                 pdfFile.delete()
             }
@@ -273,6 +385,8 @@ class PdfReaderWiringInstrumentedTest {
             gates = mapOf(backgroundKey to letTheDownloadFinish)
         )
         val cache = EmptyPdfCache()
+        val runtime = isolatedRuntime(files)
+        val coordinator = runtime.coordinator
         val viewModel = MainViewModel(
             TestDependencies(
                 app = app,
@@ -282,7 +396,8 @@ class PdfReaderWiringInstrumentedTest {
                 oneDriveFiles = files,
                 pdfCache = cache
             ),
-            app
+            app,
+            runtimeServices = runtime.services
         )
         try {
             runBlocking {
@@ -305,14 +420,29 @@ class PdfReaderWiringInstrumentedTest {
                 viewModel.openAttachmentInReader(item, background, everyCandidate)
             }
             composeRule.waitUntil(10_000) { backgroundKey in files.asked }
+            composeRule.waitUntil(10_000) {
+                coordinator.queue.value.items.any {
+                    it.attachmentKey == backgroundKey && it.state == TransferItemState.RUNNING
+                }
+            }
             composeRule.runOnIdle { viewModel.openAttachmentInReader(item, source, everyCandidate) }
             composeRule.waitUntil(10_000) {
                 viewModel.openPdfState.value?.session?.activeAttachment?.key == sourceKey
             }
             composeRule.waitForIdle()
+            composeRule.waitUntil(10_000) {
+                coordinator.queue.value.items.any {
+                    it.attachmentKey == sourceKey && it.state == TransferItemState.SUCCEEDED
+                }
+            }
             val readsBeforeTheDownloadFinished = cache.statsReads
 
             composeRule.runOnIdle { letTheDownloadFinish.complete(Unit) }
+            composeRule.waitUntil(10_000) {
+                coordinator.queue.value.items.any {
+                    it.attachmentKey == backgroundKey && it.state == TransferItemState.SUCCEEDED
+                }
+            }
 
             // The download was not cancelled with the move to another PDF, and its file only
             // brings the cache numbers up to date: the reader stays on the PDF asked for last.
@@ -339,6 +469,13 @@ class PdfReaderWiringInstrumentedTest {
                 viewModel.failedPdfSwitchKeys.value.contains(targetKey)
             }
             composeRule.waitForIdle()
+            composeRule.waitUntil(10_000) {
+                coordinator.queue.value.items.any {
+                    it.attachmentKey == targetKey &&
+                        it.state == TransferItemState.FAILED &&
+                        it.failureMessage != null
+                }
+            }
 
             composeRule.onNodeWithContentDescription(moreActions).performClick()
             composeRule.waitForIdle()
@@ -349,6 +486,7 @@ class PdfReaderWiringInstrumentedTest {
                 .assertIsDisplayed()
         } finally {
             viewModel.viewModelScope.cancel()
+            runtime.scope.cancel()
             db.close()
             pdfFile.delete()
         }

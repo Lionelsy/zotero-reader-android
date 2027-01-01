@@ -32,6 +32,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.lionelsy.zoteroreader.R
 import io.github.lionelsy.zoteroreader.ZoteroOdApplication
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
+import io.github.lionelsy.zoteroreader.domain.translation.PdfBilingualTargets
 import io.github.lionelsy.zoteroreader.ui.theme.ZoteroStudyTheme
 import java.util.Locale
 import org.junit.Assert.assertEquals

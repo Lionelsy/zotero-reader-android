@@ -1,6 +1,7 @@
 package io.github.lionelsy.zoteroreader.ui.pdf
 
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfReadingComfort
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame

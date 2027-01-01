@@ -3,8 +3,8 @@ package io.github.lionelsy.zoteroreader.data.onedrive
 import io.github.lionelsy.zoteroreader.data.db.AttachmentEntity
 import io.github.lionelsy.zoteroreader.data.db.ItemEntity
 import io.github.lionelsy.zoteroreader.sync.transfer.TransferItemState
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationEvidence
-import io.github.lionelsy.zoteroreader.ui.pdf.TranslationFormat
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationEvidence
+import io.github.lionelsy.zoteroreader.domain.translation.TranslationFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async

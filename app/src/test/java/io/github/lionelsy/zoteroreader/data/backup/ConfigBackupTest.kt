@@ -13,8 +13,8 @@ import io.github.lionelsy.zoteroreader.data.prefs.OneDriveScopeStatus
 import io.github.lionelsy.zoteroreader.data.prefs.PersistentFakeSecretStore
 import io.github.lionelsy.zoteroreader.data.prefs.SecretStore
 import io.github.lionelsy.zoteroreader.domain.AppStrings
-import io.github.lionelsy.zoteroreader.ui.pdf.PdfReadingComfort
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfReadingComfort
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

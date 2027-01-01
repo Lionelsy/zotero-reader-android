@@ -91,7 +91,7 @@ internal class StagedProgressReadException(
  * [restorePendingAfterSync] gives up silently, so a restore can never fail an import that already
  * wrote its configuration or a sync that already committed.
  */
-internal class ReadingProgressRestore(
+class ReadingProgressRestore internal constructor(
     /** Staged rows, e.g. `filesDir/imported-reading-progress.json`. */
     private val pendingFile: File,
     private val currentUserId: () -> String?,

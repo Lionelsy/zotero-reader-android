@@ -87,6 +87,14 @@ internal object ConfigImportGate {
     }
 }
 
+internal object ConfigExportGate {
+    fun blockReason(isClearing: Boolean, maintenanceBusy: Boolean, strings: AppStrings): String? = when {
+        isClearing -> strings[R.string.viewmodel_clearing_in_progress]
+        maintenanceBusy -> strings[R.string.viewmodel_maintenance_in_progress]
+        else -> null
+    }
+}
+
 /**
  * The ViewModel's side of a configuration backup import, separated from Android and the ViewModel
  * so the wiring can be driven on the JVM:

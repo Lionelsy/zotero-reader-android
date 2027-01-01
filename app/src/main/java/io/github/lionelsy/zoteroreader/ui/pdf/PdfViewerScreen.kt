@@ -198,7 +198,9 @@ import io.github.lionelsy.zoteroreader.ui.theme.GazetteType
 import io.github.lionelsy.zoteroreader.ui.theme.LightPdfReaderPalette
 import io.github.lionelsy.zoteroreader.ui.theme.LightStudyExtendedColors
 import io.github.lionelsy.zoteroreader.ui.theme.LocalDarkTheme
-import io.github.lionelsy.zoteroreader.ui.theme.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfPaperTint
+import io.github.lionelsy.zoteroreader.domain.reading.PdfReadingComfort
+import io.github.lionelsy.zoteroreader.domain.translation.PdfBilingualTargets
 import io.github.lionelsy.zoteroreader.ui.theme.PdfReaderAccessibility
 import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfPickerStatusTextColor
 import io.github.lionelsy.zoteroreader.ui.theme.resolvePdfReaderPalette
@@ -447,6 +449,11 @@ internal val PdfSplitNoteSelectionsSaver: Saver<PdfSplitNoteSelections, List<Str
     restore = { PdfSplitNoteSelections.decode(it) }
 )
 
+internal val PdfPaperTintSavedStateSaver: Saver<PdfPaperTint?, String> = Saver(
+    save = { it?.name }, restore = { n -> PdfPaperTint.entries.firstOrNull { it.name == n } })
+internal val PdfLightPaperTintSavedStateSaver: Saver<PdfPaperTint, String> = Saver(
+    save = { it.name }, restore = { n -> PdfPaperTint.entries.firstOrNull { it.name == n } ?: PdfPaperTint.WARM_PAPER })
+
 /**
  * Split-notes / two-page layout decisions for the reader.
  *
@@ -652,8 +659,8 @@ fun PdfViewerScreen(
     // Paper tint (v1.3.0). The host's choice wins; otherwise the reader remembers its own, and a
     // missing choice migrates the legacy night-invert switch instead of resetting it.
     val appDarkTheme = LocalDarkTheme.current
-    var localPaperTint by rememberSaveable { mutableStateOf<PdfPaperTint?>(null) }
-    var lastNonNightTint by rememberSaveable {
+    var localPaperTint by rememberSaveable(stateSaver = PdfPaperTintSavedStateSaver) { mutableStateOf<PdfPaperTint?>(null) }
+    var lastNonNightTint by rememberSaveable(stateSaver = PdfLightPaperTintSavedStateSaver) {
         mutableStateOf(
             PdfReadingComfort.lastLightPaperTintFor(
                 selectedTint = paperTint ?: localPaperTint,
